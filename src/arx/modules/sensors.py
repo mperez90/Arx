@@ -1897,11 +1897,13 @@ def _own_identity_write(ev: list[str]) -> bool:
 
 
 def read_auditd_events() -> list[dict]:
-    from arx.modules import pkgtx  # perezoso: pkgtx importa este módulo
+    from arx.modules import pkgaccounts, pkgtx  # perezoso: pkgtx importa este módulo
     events = []
     raw = _audit_new("arx_ident")
     pkgtx.remember(raw)  # los nombres de los inodos, también de lo que el tope de abajo deja fuera
     checker, plain, updates, now = pkgtx.Checker(), [], {}, time.time()
+    made: list[tuple] = []   # lo que escribió una herramienta de cuentas lanzada por un paquete: lo decide el contenido
+    foreign = False
     for ev in pkgtx.take_deferred() + raw[-MAX_EVENTS:]:  # lo que esperaba el cierre de una transacción, primero
         if _nothing_there(ev):
             continue
@@ -1911,6 +1913,10 @@ def read_auditd_events() -> list[dict]:
             continue  # el paquete dueño sigue en transacción: se decide cuando cierre, o en 5 min (high)
         if _own_identity_write(ev):
             continue  # Arx conteniendo o deshaciendo (usermod, la copia buena del vault): ya está en su incidente
+        if state == "explained" and verdict.get("accounts"):
+            made.append((ev, verdict))
+            continue
+        foreign = foreign or pkgaccounts.touches(ev)
         if state == "explained":
             update = updates.setdefault(verdict["key"], {**verdict, "files": [], "writers": [], "n": 0})
             update["files"] += [p for p in verdict["files"] if p not in update["files"]]
@@ -1918,6 +1924,18 @@ def read_auditd_events() -> list[dict]:
             update["n"] += 1
         else:
             plain.append(ev)
+    if foreign:
+        pkgaccounts.taint()      # alguien más cambió las cuentas a la vez: lo nuevo no se atribuye al paquete
+    if made and pkgaccounts.adopt(sorted({p for _ev, v in made for p in v["packages"]}),
+                                  sorted({str(v.get("auid")) for _ev, v in made})):
+        for _ev, verdict in made:
+            update = updates.setdefault(verdict["key"], {**verdict, "files": [], "writers": [], "n": 0})
+            update["files"] += [p for p in verdict["files"] if p not in update["files"]]
+            update["writers"] += [w for w in (verdict["writer"],) if w not in update["writers"]]
+            update["n"] += 1
+            update["accounts"] = True
+    else:
+        plain += [ev for ev, _v in made]
     pkgtx.save_deferred()
     # Un mismo acto (quien, con qué programa, sobre qué fichero) son varias llamadas: `install` borra, abre, cambia
     # dueño, permisos y atributos. Eran seis avisos altos por un solo cambio legítimo (servidor de pruebas, despliegue
@@ -1959,7 +1977,8 @@ def read_auditd_events() -> list[dict]:
                        "why": tr("written inside the transaction of the signed package that owns the files; the "
                                  "content is still checked against the baseline"),
                        "target": {"package": u["package"], "version": u["version"], "files": u["files"],
-                                  "writers": u["writers"], "events": u["n"]},
+                                  "writers": u["writers"], "events": u["n"], "packages": u["packages"],
+                                  **({"accounts": True} if u.get("accounts") else {})},
                        "fp_key": f"auditd|package|{u['key']}"})
     canary_events = _audit_new("arx_canary")[-MAX_EVENTS:]
     if canary_events:   # 0.1.2 · canarios: quién abrió un cebo con eco, para la historia de su eco externo

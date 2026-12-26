@@ -627,6 +627,7 @@ class Checker:
     def __init__(self):
         self._owner: dict[str, str | None] = {}
         self._tool: dict[str, bool] = {}
+        self._signed: dict[str, bool] = {}
         self._dpkg: bool | None = None
 
     def dpkg_ok(self) -> bool:
@@ -646,6 +647,15 @@ class Checker:
             except Exception:  # noqa: BLE001
                 self._owner[path] = None
         return self._owner[path]
+
+    def signed(self, pkg: str) -> bool:
+        """¿Viene de un repositorio firmado la versión INSTALADA de `pkg`?"""
+        if pkg not in self._signed:
+            try:
+                self._signed[pkg] = bool(provenance.signed_origin(pkg, installed_only=True)[0])
+            except Exception:  # noqa: BLE001
+                self._signed[pkg] = False
+        return self._signed[pkg]
 
     def tool(self, exe: str) -> bool:
         """¿Es `exe` un binario de un paquete firmado, sin alterar? (un hijo de un script de mantenimiento)"""
@@ -709,7 +719,7 @@ def _judge(records: list[str], checker: Checker) -> tuple[str, dict | None]:
         writer = "script"
     owners: dict[str, dict] = {}
     stems = []
-    pending = alive = False
+    pending = alive = accounts = False
     for path in files:
         stem = _stem(path)
         pkg = checker.owner(stem)
@@ -717,6 +727,21 @@ def _judge(records: list[str], checker: Checker) -> tuple[str, dict | None]:
             # systemd-tmpfiles lanzado por el scriptlet de un paquete (probado) dentro de una transacción: aprovisiona
             # lo que pide su configuración (los ficheros de /root en Rocky 9), aunque no sean de ningún paquete
             owners.setdefault("systemd-tmpfiles", {"ver": "-", "t1": 0})
+            if stem not in stems:
+                stems.append(stem)
+            continue
+        if not pkg and lineage is not None and exe in ACCOUNT_TOOLS and _ACCOUNT_FILE.match(path):
+            # la herramienta de cuentas que lanzó el script del paquete: que esté dentro de su transacción se decide
+            # aquí; qué cuentas quedaron, `pkgaccounts`
+            mine, wait = _account_windows(lineage, f["at"], checker)
+            if wait:
+                pending = True
+                alive = alive or rpm_host
+            elif not mine:
+                return "unexplained", None
+            owners.update(mine)
+            accounts = True
+            stem = _ACCOUNT_FILE.match(path).group("file") or path
             if stem not in stems:
                 stems.append(stem)
             continue
@@ -749,7 +774,38 @@ def _judge(records: list[str], checker: Checker) -> tuple[str, dict | None]:
     return "explained", {"packages": names, "package": ", ".join(names), "files": stems, "writer": writer,
                          "proof": "ancestry" if lineage is not None else ("dpkg" if writer == "dpkg" else "window"),
                          "version": ", ".join(owners[n]["ver"] for n in names),
-                         "key": "|".join(f"{n}|{owners[n]['ver']}" for n in names)}
+                         "key": "|".join(f"{n}|{owners[n]['ver']}" for n in names),
+                         **({"accounts": True, "auid": sc.get("auid")} if accounts else {})}
+
+
+# Las herramientas con las que un paquete crea su cuenta de sistema, y los ficheros que escriben (con sus temporales:
+# `passwd+`, `passwd-`, `passwd.1234`, `passwd.lock`, y el nombre al azar de systemd-sysusers)
+ACCOUNT_TOOLS = frozenset(d + t for d in ("/usr/sbin/", "/usr/bin/", "/sbin/") for t in (
+    "useradd", "groupadd", "usermod", "groupmod", "chage", "chfn", "chpasswd", "gpasswd", "passwd", "systemd-sysusers"))
+_ACCOUNT_FILE = re.compile(r"^(?:(?P<file>/etc/(?:passwd|group|shadow|gshadow|subuid|subgid))(?:[+-]|\.lock|\.\d+)?"
+                           r"|/etc/\.pwd\.lock|/etc/\.#(?:passwd|group|shadow|gshadow)[A-Za-z0-9]{6,20})$")
+MAX_TX_PACKAGES = 60       # un scriptlet de rpm no dice de qué paquete es: se miran todos los de su transacción
+
+
+def _account_windows(lineage: dict, at: float, checker: Checker) -> tuple[dict, bool]:
+    """({paquete: ventana}, ¿sigue abierta?) de la transacción cuyo script lanzó la herramienta de cuentas. Vacío si no
+    se sabe cuál es, si se cortó, o si algún paquete no viene de un repositorio firmado."""
+    if lineage["package"]:
+        name = lineage["package"]
+        w = transaction(name, at)
+        if not w or w.get("cut"):
+            return {}, False
+        if w["t1"] is None:
+            return {}, True
+        return ({name: w}, False) if checker.signed(name) else ({}, False)
+    manager = lineage.get("manager")
+    mine = {name: w for name, ws in windows().items() for w in ws
+            if manager and w.get("pid") == int(manager) and w["t0"] <= at < w["t1"] + 1.0}
+    if not mine:
+        return {}, _manager_alive(manager)
+    if len(mine) > MAX_TX_PACKAGES or not all(checker.signed(n) for n in mine):
+        return {}, False
+    return mine, False
 
 
 TMPFILES = "/usr/bin/systemd-tmpfiles"

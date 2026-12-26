@@ -236,6 +236,15 @@ def _covering(pid: int, at: float) -> dict | None:
     return best
 
 
+def ran(exe: str, since: float) -> bool:
+    """¿Lo ejecutó desde `since` el script de mantenimiento de un paquete, o algo que cuelga de uno?"""
+    try:
+        with _lock:
+            return any(e.get("exe") == exe and e["at"] >= since for e in _ring.values())
+    except Exception:  # noqa: BLE001
+        return False
+
+
 def ancestry(pid: int, ppid: int, at: float) -> dict | None:
     """{"package", "script"} si el proceso `pid`, hijo de `ppid`, escribió en `at` siendo descendiente de un script de
     mantenimiento de dpkg (visto en tiempo real); None si no se puede probar."""

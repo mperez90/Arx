@@ -1,0 +1,467 @@
+"""Arx · un paquete firmado que se instala es UN incidente (0.1.3).
+
+Instalar redis-server crea una cuenta, un servicio, programas y un puerto: cada pieza la ve un detector distinto. Aquí se
+juntan en un solo incidente que dice qué se instaló, quién lo pidió y qué dejó en el servidor.
+
+Entra en el resumen solo lo que se prueba, pieza a pieza: el fichero es de un paquete de la instalación en curso, de un
+repositorio firmado, intacto y con la confianza terminada (`guard._pkg_file_strict`); la cuenta la explicó `pkgaccounts`;
+quien escucha en el puerto es un programa del paquete dentro de una unidad del paquete. Lo que no cuadra sigue su camino y
+avisa por separado. Las transacciones son las de `pkgtx`: aquí no se lleva otro registro de ellas.
+
+Gravedad: baja; media si deja un puerto abierto a la red o es una herramienta de acceso remoto o de red; alta si es las dos
+cosas. Nada se junta si la cuenta que lo pidió tiene una historia de ataque abierta."""
+from __future__ import annotations
+
+import os
+import re
+import time
+
+from arx import config
+from arx.i18n import tr
+from arx.modules import vitals
+from arx.textio import textlines
+
+RUN_GAP_S = 30.0        # dos acciones de paquete separadas por menos son la misma instalación
+RUN_RECENT_S = 1800.0   # cuánto después se sigue contando un servicio o un programa suyo
+PORT_AFTER_S = 600.0    # y un puerto: el servicio arranca al instalarse, o enseguida
+SETTLE_S = 45.0         # tras cerrar, lo que tardan en verse servicio y puerto
+HOLD_S = 300.0          # un aviso que sale una sola vez espera como mucho esto a que se decida
+MAX_RUNS, MAX_PORTS, MAX_HELD, MAX_NAMED = 32, 128, 64, 4
+KIND = "package_installed"
+APT_HISTORY = "/var/log/apt/history.log"
+
+# Paquetes que dan entrada desde fuera, sacan tráfico por otro sitio o unen dos redes: que haya uno nuevo se mira
+# aunque venga firmado, porque quien entra en un servidor también los instala con apt o dnf.
+NETWORK_TOOLS = frozenset({
+    # acceso remoto
+    "openssh-server", "dropbear", "dropbear-bin", "telnetd", "inetutils-telnetd", "telnet-server", "rsh-server",
+    "cockpit", "cockpit-ws", "xrdp", "x11vnc", "tigervnc-standalone-server", "tigervnc-server", "tightvncserver",
+    "novnc", "websockify", "shellinabox", "ttyd", "tmate", "anydesk", "teamviewer", "rustdesk", "guacd", "webmin",
+    # proxies y túneles
+    "squid", "tinyproxy", "privoxy", "dante-server", "microsocks", "3proxy", "shadowsocks-libev", "tor", "i2pd",
+    "stunnel4", "stunnel", "socat", "chisel", "frp", "cloudflared", "ngrok", "autossh", "sshuttle", "iodine",
+    "proxychains4", "redsocks",
+    # redes privadas
+    "openvpn", "wireguard", "wireguard-tools", "strongswan", "strongswan-starter", "libreswan", "openconnect", "ocserv",
+    "tailscale", "zerotier-one", "netbird", "nebula", "tinc", "n2n", "softether-vpnserver"})
+# Los programas que el propio gestor de paquetes pone en marcha
+MANAGERS = frozenset(d + t for d in ("/usr/bin/", "/bin/", "/usr/sbin/", "/sbin/") for t in (
+    "apt", "apt-get", "aptitude", "dpkg", "dpkg-deb", "dpkg-split", "dpkg-trigger", "dpkg-preconfigure", "rpm", "dnf",
+    "dnf5", "dnf-3", "microdnf", "yum"))
+_state: dict = {"data": None}
+
+
+def _path():
+    return config.state_dir() / "pkg-story.json"
+
+
+def _load() -> dict:
+    if _state["data"] is None:
+        d = config.read_json(_path(), {})
+        d = d if isinstance(d, dict) else {}
+        for k, kind in (("runs", dict), ("ports", dict), ("held", list)):
+            if not isinstance(d.get(k), kind):
+                d[k] = kind()
+        _state["data"] = d
+    return _state["data"]
+
+
+def clear() -> None:
+    _state["data"] = None
+
+
+# ── la instalación en curso ──────────────────────────────────────────────────
+def installs(now: float) -> list[dict]:
+    """Las instalaciones recientes: [{key, t0, t1, packages: {nombre: versión}}]; `t1` None si aún no ha cerrado."""
+    from arx.modules import pkgtx
+    acts = []
+    for name, ws in pkgtx.windows().items():
+        for w in ws:
+            end = pkgtx._end(w)
+            begin = w["t1"] if "pid" in w else w["t0"]   # (en rpm la ventana empieza antes de la operación, por si acaso)
+            if end is None or now - end < RUN_RECENT_S:
+                acts.append((begin, end, name, w))
+    runs: list[dict] = []
+    for begin, end, name, w in sorted(acts, key=lambda a: a[0]):
+        last = runs[-1] if runs else None
+        if last is None or last["t1"] is not None and begin - last["t1"] > RUN_GAP_S:
+            last = {"key": str(int(begin)), "t0": begin, "t1": begin, "packages": {}}
+            runs.append(last)
+        last["t1"] = None if end is None or last["t1"] is None else max(last["t1"], end)
+        if w["kind"] in pkgtx._PUTS:
+            last["packages"][name] = str(w.get("ver") or "")
+    return [r for r in runs if r["packages"]]
+
+
+def _requester(run: dict) -> tuple[list, str]:
+    """(quiénes, para saber si tienen una historia abierta; nombre que se enseña). Vacío si no consta."""
+    from arx.modules import intrusion, pkgaccounts, pkgdb, pkgtx
+    who = [a for m in pkgaccounts.made().values() if set(m["packages"]) & set(run["packages"]) for a in m["auids"]]
+    if pkgdb.backend() == "rpm":
+        who += [str(o.get("auid")) for o in pkgtx._load_ops() if run["t0"] <= o["at"] <= (run["t1"] or o["at"])]
+    names = [n for w in who if (n := intrusion._name_of_uid(w) if str(w).isdigit() and w != "4294967295" else None)]
+    if not names:   # lo que anotó apt (del entorno de sudo)
+        names = _apt_requester(run)
+    return sorted(set(names)), ", ".join(sorted(set(names))[:3])
+
+
+def _apt_requester(run: dict) -> list[str]:
+    from arx.modules import actionlog
+    try:
+        with open(APT_HISTORY, "rb") as f:
+            f.seek(max(0, os.fstat(f.fileno()).st_size - 65536))
+            text = f.read().decode("utf-8", "replace")
+    except OSError:
+        return []
+    out, start, by = [], None, None
+    for line in textlines(text):
+        k, _, v = line.partition(": ")
+        if k == "Start-Date":
+            start, by = actionlog._local_epoch(v.replace("  ", " ").strip()), None
+        elif k == "Requested-By" and (m := re.match(r"^(\S+) \(\d+\)", v.strip())):
+            by = m.group(1)
+        elif k == "End-Date" and start is not None:
+            end = actionlog._local_epoch(v.replace("  ", " ").strip())
+            if by and end is not None and start <= run["t0"] + 2 and end >= run["t0"] - 2:
+                out.append(by)
+            start = None
+    return out
+
+
+# ── cada pieza ───────────────────────────────────────────────────────────────
+def _file(path: str, packages) -> str:
+    """«ok» | «pending» | «no»: el fichero es de uno de esos paquetes, y está como lo dejó un repositorio firmado."""
+    from arx.modules import guard, provenance
+    try:
+        pkg = provenance.package_of(path)
+    except provenance.NoAnswer:
+        return "pending"
+    if not pkg or pkg.partition(":")[0] not in packages:
+        return "no"
+    return guard._pkg_file_strict(path)
+
+
+def _worst(verdicts: list[str]) -> str:
+    return "no" if not verdicts or "no" in verdicts else "pending" if "pending" in verdicts else "ok"
+
+
+def _unit(unit: str, packages) -> str:
+    """La unidad, sus añadidos, lo que ejecuta y sus ficheros de entorno son de la instalación (lo que ejecuta puede ser
+    de otro paquete firmado: un intérprete)."""
+    from arx.modules import guard, provenance
+    if not unit or guard._TRANSIENT.search(unit):
+        return "no"
+    frag, drops = guard._unit_files(unit)
+    if not frag or frag.startswith("/run/"):
+        return "no"
+    out = [_file(frag, packages)] + [guard._pkg_file_strict(p) for p in drops]
+    entries = guard._exec_entries(unit)
+    if not entries:
+        return "no"
+    for path, argv in entries:
+        out += [guard._pkg_file_strict(p) for p in (path, *guard._interp_scripts(path, argv))]
+    for path in guard._unit_env_files(unit):
+        path = path.lstrip("-")
+        if os.path.lexists(path) and guard._pkg_file_strict(path) != "ok":
+            pkg = provenance.package_of(path)
+            out.append("ok" if pkg and provenance.conffile_intact(path, pkg) is True else "no")
+    return _worst(out)
+
+
+def _port(target: dict, packages) -> tuple[str, dict]:
+    """(veredicto, {exes, units}) de quien escucha en un puerto."""
+    from arx.modules import containers, exeid, provenance, sensors
+    pids = provenance._listener_pids(str(target.get("proto")), int(target["port"]))
+    if not pids or any(containers.of_pid(p) for p in pids):
+        return "no", {}
+    exes, units, out = set(), set(), []
+    for pid in pids:
+        unit = sensors._unit_of_pid(str(pid))
+        try:
+            exe = os.readlink(f"/proc/{pid}/exe")
+        except OSError:
+            return "pending", {}
+        if exe.endswith(" (deleted)") or not unit or exeid.another(pid, exe):
+            return "no", {}
+        if exe not in exes:
+            out.append(_file(exe, packages))
+        if unit not in units:
+            out.append(_unit(unit, packages))
+        exes.add(exe)
+        units.add(unit)
+    return _worst(out), {"exes": sorted(exes), "units": sorted(units)}
+
+
+def _harm(exe: str, f: dict) -> bool:
+    from arx.modules import provenance, response
+    return bool(provenance.harm_signals(exe, response._pids_for_exe(exe), f))
+
+
+def _item(f: dict, run: dict, now: float, base: dict) -> tuple[str, dict]:
+    """(«ok» | «pending» | «no», lo que aporta al resumen) de un hallazgo dentro de una instalación."""
+    from arx.modules import baseline, guard, procring
+    kind, item, target = f.get("kind"), str(f.get("item") or ""), f.get("target") or {}
+    packages = run["packages"]
+    if kind == "services":
+        v = _unit(item, packages)
+        return ("no", {}) if v == "ok" and not baseline.accept("services", item) else (v, {"services": item})
+    if kind == "executables" and item.startswith("/"):
+        v = _file(item, packages)
+        own = v != "no"
+        if not own and (item in MANAGERS or procring.ran(item, run["t0"] - 5)):
+            v = guard._pkg_file_strict(item)   # lo que puso en marcha la instalación, de otro paquete firmado
+        if v == "ok" and (_harm(item, f) or own and not baseline.accept("executables", item)):
+            return "no", {}
+        return v, {"programs": item} if own else {}
+    if kind == "listen_ports" and target.get("port") and not target.get("gone"):
+        if run["t1"] is not None and now - run["t1"] > PORT_AFTER_S:
+            return "no", {}
+        v, by = _port(target, packages)
+        if v == "ok":
+            learning = not (base.get("meta") or {}).get("sealed") or baseline.in_maturation(base)
+            if not (learning and baseline.accept("listen_ports", item)):
+                ports = _load()["ports"]
+                ports[item] = {**by, "packages": sorted(packages), "at": now}
+                for old in sorted(ports, key=lambda p: ports[p]["at"])[:-MAX_PORTS]:
+                    del ports[old]
+        return v, {"ports": item}
+    return "no", {}
+
+
+def _known_port(f: dict) -> bool:
+    """Un puerto ya contado: sigue abierto por el mismo programa de paquete, en la misma unidad. Si no, vuelve a avisar."""
+    known = _load()["ports"].get(str(f.get("item")))
+    if not known or (f.get("target") or {}).get("gone"):
+        return False
+    v, by = _port(f["target"], known["packages"])
+    if v == "pending":
+        f["postponed"] = True
+        return False
+    if v == "ok" and set(by["exes"]) <= set(known["exes"]) and set(by["units"]) <= set(known["units"]):
+        return True
+    del _load()["ports"][str(f["item"])]
+    return False
+
+
+def _passwd(f: dict, base: dict) -> str:
+    """El cambio de /etc/passwd que ve la integridad: «ok» si todo lo añadido son cuentas ya explicadas (y la base pasa a
+    tenerlas); «pending» mientras la transacción no cierre."""
+    from arx.modules import baseline, burst, cfgsem, integrity, pkgaccounts
+    if "|perm:" in str(f.get("fp_key") or ""):
+        return "no"
+    before = (base.get("integrity_files") or {}).get("/etc/passwd")
+    now = integrity.state("/etc/passwd", "passwd")
+    if not before or not now or not now.get("ok") or any(before.get(k) != now.get(k) for k in ("mode", "uid", "gid")):
+        return "no"
+    change = cfgsem.classify("passwd", integrity._parsed(before), integrity._parsed(now))
+    if change is None or change.removed:
+        return "no"
+    lines = {" ".join(m["line"].split()) for m in pkgaccounts.made().values()}
+    if change.added and all(" ".join(str(x).split()) in lines for x in change.added):
+        state = {**now, "by_package": True}
+        baseline.adopt_integrity_files({"/etc/passwd": state})
+        base["integrity_files"]["/etc/passwd"] = state
+        burst.forget("/etc/passwd")
+        return "ok"
+    return "pending" if pkgaccounts.waiting() else "no"
+
+
+# ── el resumen ───────────────────────────────────────────────────────────────
+def _exposed(item: str) -> bool:
+    return not item.endswith(" local")
+
+
+def _port_text(item: str) -> str:
+    proto, port = item.split(" ")[:2]
+    return port if proto == "tcp" else f"{port}/{proto}"
+
+
+def _join(items: list[str], n: int = MAX_NAMED) -> str:
+    more = len(items) - n
+    return ", ".join(items[:n]) + (tr(" and {n} more", n=more) if more > 0 else "")
+
+
+def _named(run: dict, story: dict) -> list[str]:
+    """Los paquetes que aportan algo primero; del resto se dice cuántos son."""
+    from arx.modules import provenance
+    count: dict[str, int] = {}
+    paths = [(p, 1) for p in story.get("programs", [])]
+    for unit in story.get("services", []):
+        from arx.modules import guard
+        paths.append((guard._unit_files(unit)[0], 10))
+    for path, weight in paths:
+        try:
+            pkg = (provenance.package_of(path) or "").partition(":")[0]
+        except provenance.NoAnswer:
+            continue
+        if pkg in run["packages"]:
+            count[pkg] = count.get(pkg, 0) + weight
+    tools = [p for p in run["packages"] if p in NETWORK_TOOLS]
+    first = tools + sorted((p for p in count if p not in tools), key=lambda p: (-count[p], p))
+    return first + sorted(p for p in run["packages"] if p not in first)
+
+
+def _finding(run: dict, story: dict) -> dict:
+    from arx.modules import pkgdb
+    packages, names = run["packages"], _named(run, story)
+    out = [p for p in story.get("ports", []) if _exposed(p)]
+    local = [p for p in story.get("ports", []) if not _exposed(p)]
+    tools = [p for p in names if p in NETWORK_TOOLS]
+    sev = "high" if out and tools else "med" if out or tools else "low"
+    _who, by = _requester(run)
+    manager = "dnf" if pkgdb.backend() == "rpm" else "apt"
+    # se nombran los que dejaron algo; las bibliotecas que vinieron con ellos, en número
+    shown = names[:max(1, min(MAX_NAMED, len(story.get("services", [])) + len(tools)))]
+    what = _join([f"{p} {re.sub('^[0-9]+:', '', packages[p])}".strip() for p in shown] +
+                 [""] * (len(names) - len(shown)), len(shown))
+    said = tr("{what} was installed (signed repository; {manager}, started by {who})", what=what, manager=manager,
+              who=by) if by else tr("{what} was installed (signed repository; {manager})", what=what, manager=manager)
+    left = []
+    if story.get("accounts"):
+        left.append(tr("system account {names} (it cannot log in)", names=_join(story["accounts"])))
+    if story.get("services"):
+        left.append(tr("service {names}", names=_join([s.removesuffix(".service") for s in story["services"]])))
+    if local:
+        left.append(tr("local port {names}", names=_join([_port_text(p) for p in local])))
+    detail = said + (": " + ", ".join(left) if left else "")
+    if out:
+        detail = tr("port {names} is now open to the network", names=_join([_port_text(p) for p in out])) + " · " + detail
+    why = tr("everything it left on the server belongs to the package and is intact; whatever did not match has its own "
+             "alert")
+    if tools:
+        why = tr("{names} gives remote access or carries traffic elsewhere: check that somebody here wanted it",
+                 names=_join(tools)) + " · " + why
+    elif out:
+        why = tr("anyone who reaches this server on the network can reach it: if it should not be so, close the port or "
+                 "limit it in its configuration") + " · " + why
+    return {"sev": sev, "kind": KIND, "detail": detail[:400], "why": why,
+            "target": {"packages": {p: packages[p] for p in names[:40]}, "accounts": story.get("accounts", []),
+                       "services": story.get("services", []), "ports": story.get("ports", []),
+                       "programs": story.get("programs", [])[:40], "by": by},
+            "fp_key": f"{KIND}|{run['key']}"}
+
+
+def _tell(run: dict, now: float) -> dict | None:
+    """El incidente de esta instalación, cuando ya ha dejado todo, o su puesta al día si después dejó algo más."""
+    from arx.modules import pkgaccounts
+    if run["t1"] is None:
+        return None
+    # una cuenta ya probada entra aunque su aviso propio no llegue (un grupo de cuentas se cuenta en otro sitio)
+    mine = [n for n, m in pkgaccounts.made().items() if set(m["packages"]) & set(run["packages"]) and
+            m["at"] >= run["t0"] - 5]
+    if mine:
+        have = _load()["runs"].setdefault(run["key"], {}).setdefault("accounts", [])
+        have += [n for n in mine if n not in have]
+    story = _load()["runs"].get(run["key"])
+    if not story:
+        return None
+    if not any(story.get(k) for k in ("accounts", "services", "ports", "programs")):
+        return None
+    if not any(_exposed(p) for p in story.get("ports", [])) and now - run["t1"] < SETTLE_S:
+        return None
+    f = _finding(run, story)
+    if f["detail"] == story.get("told"):
+        return None
+    n = int(story.get("n") or 0) + 1
+    if n > 1:
+        rises = ("low", "med", "high").index(f["sev"]) > ("low", "med", "high").index(story.get("sev", "low"))
+        at = time.strftime("%Y-%m-%dT%H:%M:%S+00:00", time.gmtime(now))
+        f["burst"] = {"n": n, "window_s": int(max(0, now - run["t0"])), "phase": "escalated" if rises else "update",
+                      "changes": [{"at": at, "sev": f["sev"], "what": f["detail"][:200]}], "omitted": n - 1}
+    story.update(told=f["detail"], n=n, sev=f["sev"])
+    return f
+
+
+def absorb(findings: list[dict], base: dict) -> list[dict]:
+    """Los hallazgos del barrido, con lo que instaló un paquete firmado contado en un solo incidente."""
+    from arx.modules import pkgaccounts
+    now = time.time()
+    d = _load()
+    before = repr(d)
+    held = [h for h in d["held"] if isinstance(h, dict) and isinstance(h.get("f"), dict)]
+    d["held"] = []
+    candidates = findings + [{**h["f"], "_held": h["at"]} for h in held]
+    try:
+        runs = installs(now)
+        blocked: dict[str, bool] = {}
+        out: list[dict] = []
+        for f in sorted(candidates, key=lambda f: f.get("kind") == "auditd"):   # lo de auditd, cuando ya se sabe el resto
+            since = f.pop("_held", None)
+            try:
+                v = _place(f, runs, blocked, now, base)
+            except Exception as _err:  # noqa: BLE001 - una pieza que no se puede juzgar avisa como siempre
+                vitals.swallowed("pkgstory.absorb", _err)
+                v = "no"
+            if v == "ok":
+                continue
+            if v == "hold" and now - (since or now) < HOLD_S and len(d["held"]) < MAX_HELD:
+                d["held"].append({"at": since or now, "f": f})
+                continue
+            if v == "pending":
+                f["postponed"] = True
+            out.append(f)
+        for r in runs:
+            if (told := _tell(r, now)) is not None:
+                out.append(told)
+        alive = {r["key"] for r in runs}
+        for key in [k for k in d["runs"] if k not in alive][:max(0, len(d["runs"]) - MAX_RUNS)]:
+            del d["runs"][key]
+        return out
+    finally:
+        if repr(d) != before:
+            config.write_json(_path(), d, soft=True)
+        pkgaccounts.advance()
+
+
+def _place(f: dict, runs: list[dict], blocked: dict, now: float, base: dict) -> str:
+    """«ok»: ya está en el resumen de su instalación. «pending»: se decide en otro barrido. «hold»: igual, para lo que
+    sale una sola vez. «no»: sigue su camino."""
+    from arx.modules import pkgaccounts
+    kind = f.get("kind")
+    if kind == "listen_ports" and _known_port(f):
+        return "ok"
+    if f.get("postponed") or not runs or kind not in ("services", "executables", "listen_ports", "account_new",
+                                                      "integrity", "auditd"):
+        return "no"
+
+    def story(run: dict) -> dict:
+        return _load()["runs"].setdefault(run["key"], {})
+
+    def barred(run: dict) -> bool:
+        if run["key"] not in blocked:
+            blocked[run["key"]] = pkgaccounts.open_story(_requester(run)[0])
+        return blocked[run["key"]]
+
+    def add(run: dict, key: str, item: str) -> None:
+        have = story(run).setdefault(key, [])
+        if item not in have and len(have) < 200:
+            have.append(item)
+    target = f.get("target") or {}
+    if kind == "integrity":
+        return _passwd(f, base) if target.get("path") == "/etc/passwd" else "no"
+    if kind == "account_new":
+        if f.get("sev") not in ("info", "low"):
+            return "no"
+        made = pkgaccounts.made().get(str(target.get("user")))
+        if made is None or made["line"].split(":")[2] != str(target.get("uid")):
+            return "hold" if pkgaccounts.waiting() else "no"
+        run = next((r for r in reversed(runs) if set(r["packages"]) & set(made["packages"])), None)
+        if run is None or barred(run):
+            return "no"
+        add(run, "accounts", str(target["user"]))
+        return "ok"
+    if kind == "auditd":
+        names = {str(p).partition(":")[0] for p in target.get("packages") or []}
+        if f.get("sev") != "info" or not names:
+            return "no"
+        run = next((r for r in reversed(runs) if names <= set(r["packages"])), None)
+        return "ok" if run and any(story(run).values()) and not barred(run) else "no"
+    verdicts = []
+    for run in reversed(runs):
+        v, part = _item(f, run, now, base) if not barred(run) else ("no", {})
+        if v == "ok":
+            for key, item in part.items():
+                add(run, key, item)
+            return "ok"
+        verdicts.append(v)
+    return "pending" if "pending" in verdicts else "no"

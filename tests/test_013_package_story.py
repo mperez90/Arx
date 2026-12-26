@@ -1,0 +1,293 @@
+"""0.1.3: lo que un paquete firmado hace al instalarse es un incidente; lo que no cuadra avisa por separado."""
+import os
+import sys
+import tempfile
+import time
+import unittest
+from pathlib import Path
+from unittest import mock
+
+os.environ["ARX_LANG"] = "es"
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
+from arx.modules import guard, intrusion, pkgaccounts, pkgstory, pkgtx, procring  # noqa: E402
+
+PASSWD = "root:x:0:0:root:/root:/bin/bash\nmpz:x:1000:1000::/home/mpz:/bin/bash\nwww-data:x:33:33::/var/www:/usr/sbin/nologin\n"
+GROUP = "root:x:0:\nsudo:x:27:mpz\nadm:x:4:\nssl-cert:x:110:\nwww-data:x:33:\nmpz:x:1000:\n"
+SHADOW = "root:*:1::::::\nmpz:$6$a:1::::::\nwww-data:*:1::::::\n"
+GSHADOW = "root:*::\nsudo:*::mpz\nadm:*::\nssl-cert:!::\nwww-data:*::\nmpz:!::\n"
+NEW = {"/etc/passwd": "redis:x:111:112::/var/lib/redis:/usr/sbin/nologin\n", "/etc/group": "redis:x:112:\n",
+       "/etc/shadow": "redis:!:1::::::\n", "/etc/gshadow": "redis:!::\n"}
+
+
+class Base(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        env = mock.patch.dict(os.environ, {"ARX_CONFIG_DIR": self.tmp.name, "ARX_STATE_DIR": self.tmp.name})
+        env.start()
+        self.addCleanup(env.stop)
+        for m in (pkgaccounts, pkgstory):
+            m.clear()
+            self.addCleanup(m.clear)
+        self.files = {"/etc/passwd": PASSWD, "/etc/group": GROUP, "/etc/shadow": SHADOW, "/etc/gshadow": GSHADOW}
+        self.patch(pkgaccounts, "_read", lambda p: self.files.get(p, ""))
+        self.patch(pkgaccounts, "_signature", lambda: [hash(str(self.files))])
+        self.patch(pkgaccounts, "_power_groups", lambda: {"sudo", "adm", "root", "docker"})
+        from arx.modules import doors
+        self.patch(doors, "shadow_marks", lambda: {f[0]: "local:" + f[1] for f in
+                                                  (x.split(":") for x in self.files["/etc/shadow"].splitlines())})
+
+    def patch(self, obj, name, value):
+        p = mock.patch.object(obj, name, value)
+        p.start()
+        self.addCleanup(p.stop)
+
+    def add(self, **over):
+        for path, line in {**NEW, **{f"/etc/{k}": v for k, v in over.items()}}.items():
+            self.files[path] = self.files.get(path, "") + line
+
+
+class Accounts(Base):
+    def change(self):
+        return pkgaccounts.delta(self.before, pkgaccounts.snapshot(), 1000, {"sudo", "adm", "root", "docker"})
+
+    def setUp(self):
+        super().setUp()
+        self.before = pkgaccounts.snapshot()
+
+    def test_system_account(self):
+        self.add()
+        self.assertEqual(list(self.change()), ["redis"])
+
+    def test_added_to_a_plain_group(self):
+        self.add()
+        self.files["/etc/group"] = self.files["/etc/group"].replace("ssl-cert:x:110:", "ssl-cert:x:110:redis")
+        self.assertEqual(list(self.change()), ["redis"])
+
+    def test_nothing_new(self):
+        self.assertEqual(self.change(), {})
+
+    def test_one_field_that_does_not_match(self):
+        for name, over in {
+            "shell": {"passwd": "redis:x:111:112::/var/lib/redis:/bin/bash\n"},
+            "shell vacía": {"passwd": "redis:x:111:112::/var/lib/redis:\n"},
+            "uid 0": {"passwd": "redis:x:0:112::/var/lib/redis:/usr/sbin/nologin\n"},
+            "uid 00": {"passwd": "redis:x:00:112::/var/lib/redis:/usr/sbin/nologin\n"},
+            "uid repetido": {"passwd": "redis:x:33:112::/var/lib/redis:/usr/sbin/nologin\n"},
+            "uid de persona": {"passwd": "redis:x:1001:112::/var/lib/redis:/usr/sbin/nologin\n"},
+            "grupo primario con poder": {"passwd": "redis:x:111:27::/var/lib/redis:/usr/sbin/nologin\n"},
+            "contraseña en passwd": {"passwd": "redis::111:112::/var/lib/redis:/usr/sbin/nologin\n"},
+            "sin bloquear": {"shadow": "redis:$6$x:1::::::\n"},
+            "contraseña vacía": {"shadow": "redis::1::::::\n"},
+            "grupo con poder": {"group": "docker:x:112:\n"},
+            "grupo nuevo con una persona": {"group": "redis:x:112:mpz\n"},
+            "gid repetido": {"group": "redis:x:112:\nother:x:27:\n"},
+            "grupo con contraseña": {"gshadow": "redis:$6$x::\n"},
+            "administrador del grupo": {"gshadow": "redis:!:mpz:\n"},
+        }.items():
+            with self.subTest(name):
+                saved = dict(self.files)
+                self.add(**over)
+                self.assertIsNone(self.change())
+                self.files = saved
+
+    def test_what_was_there_changed(self):
+        for name, path, a, b in (("miembro de sudo", "/etc/group", "sudo:x:27:mpz", "sudo:x:27:mpz,redis"),
+                                 ("otra persona en un grupo", "/etc/group", "ssl-cert:x:110:", "ssl-cert:x:110:mpz"),
+                                 ("shell", "/etc/passwd", "/var/www:/usr/sbin/nologin", "/var/www:/bin/bash"),
+                                 ("contraseña", "/etc/shadow", "mpz:$6$a", "mpz:$6$b"),
+                                 ("cuenta desbloqueada", "/etc/shadow", "www-data:*", "www-data:$6$c"),
+                                 ("cuenta quitada", "/etc/passwd", PASSWD.splitlines()[2] + "\n", "")):
+            with self.subTest(name):
+                saved = dict(self.files)
+                self.add()
+                self.files[path] = self.files[path].replace(a, b)
+                self.assertIsNone(self.change())
+                self.files = saved
+
+
+class World(Base):
+    def setUp(self):
+        super().setUp()
+        self.windows = {}
+        self.patch(pkgtx, "windows", lambda: self.windows)
+        self.patch(pkgtx, "_deferred", [])
+        self.patch(pkgtx, "_load_deferred", lambda: None)
+        from arx.modules.response import policy
+        self.patch(policy, "_package_manager_running", lambda *a: False)
+        self.patch(intrusion, "_name_of_uid", lambda u: {"1000": "mpz"}.get(str(u)))
+        self.actors = {}
+        self.patch(intrusion, "load", lambda: {"actors": self.actors, "contained": []})
+
+
+class Adopt(World):
+    def test_without_a_reference_nothing_is_explained(self):
+        self.add()
+        self.assertFalse(pkgaccounts.adopt(["redis-server"], ["1000"]))
+
+    def test_explained_and_kept(self):
+        pkgaccounts.advance()
+        self.add()
+        self.assertTrue(pkgaccounts.adopt(["redis-server"], ["1000"]))
+        pkgaccounts.clear()   # otro arranque
+        self.assertIn("redis", pkgaccounts.made())
+
+    def test_somebody_else_wrote_at_the_same_time(self):
+        pkgaccounts.advance()
+        self.add()
+        pkgaccounts.taint()
+        self.assertFalse(pkgaccounts.adopt(["redis-server"], ["1000"]))
+
+    def test_the_reference_waits_for_the_transaction(self):
+        pkgaccounts.advance()
+        self.add()
+        self.windows = {"redis-server": [{"t0": time.time() - 5, "t1": None, "ver": "1", "kind": "install"}]}
+        pkgaccounts.advance()
+        self.assertNotIn("redis", pkgaccounts._load()["ref"]["passwd"])
+        self.windows = {}
+        pkgaccounts.advance()
+        self.assertIn("redis", pkgaccounts._load()["ref"]["passwd"])
+
+    def test_whoever_asked_has_an_open_story(self):
+        pkgaccounts.advance()
+        self.add()
+        from datetime import datetime, timezone
+        sig = {"cls": intrusion.PERSIST, "at": datetime.now(timezone.utc).isoformat()}
+        self.actors = {"mpz": {"signals": [{**sig, "cls": intrusion.ACCESS}]}}
+        self.assertTrue(pkgaccounts.adopt(["redis-server"], ["1000"]))
+        self.actors = {"mpz": {"signals": [sig]}}
+        self.assertFalse(pkgaccounts.adopt(["redis-server"], ["1000"]))
+        self.actors = {"other": {"contained_at": "x"}}
+        self.assertTrue(pkgaccounts.adopt(["redis-server"], ["1000"]))
+        self.assertFalse(pkgaccounts.adopt(["redis-server"], ["4294967295"]))   # sin saber quién
+
+
+class Story(World):
+    def setUp(self):
+        super().setUp()
+        from arx.modules import baseline, burst, provenance
+        now = time.time()
+        self.windows = {"redis-server": [{"t0": now - 60, "t1": now - 50, "ver": "5:7.0.15-1", "kind": "install"}]}
+        self.accepted = []
+        self.owner = {"/usr/bin/redis-server": "redis-server", "/usr/bin/dash": "dash", "/usr/bin/other": "other"}
+        self.strict = {}
+        self.port = ("ok", {"exes": ["/usr/bin/redis-server"], "units": ["redis-server.service"]})
+        self.patch(baseline, "accept", lambda k, i: self.accepted.append((k, i)) or True)
+        self.patch(baseline, "in_maturation", lambda b: False)
+        self.patch(burst, "forget", lambda p: None)
+        self.patch(provenance, "package_of", lambda p: self.owner.get(p))
+        self.patch(guard, "_pkg_file_strict", lambda p: self.strict.get(p, "ok"))
+        self.patch(guard, "_unit_files", lambda u: ("/usr/lib/systemd/system/" + u, []))
+        self.owner["/usr/lib/systemd/system/redis-server.service"] = "redis-server"
+        self.patch(guard, "_exec_entries", lambda u: [("/usr/bin/redis-server", [])])
+        self.patch(guard, "_unit_env_files", lambda u: [])
+        self.patch(pkgstory, "_port", lambda t, p: self.port)
+        self.patch(pkgstory, "_harm", lambda e, f: False)
+        self.patch(pkgstory, "_requester", lambda r: (["mpz"], "mpz"))
+        self.patch(procring, "ran", lambda exe, since: False)
+        self.base = {"meta": {"sealed": "x"}}
+
+    @staticmethod
+    def service(name="redis-server.service"):
+        return {"kind": "services", "set": "services", "item": name, "sev": "med", "detail": "s", "target": {}}
+
+    @staticmethod
+    def listen(item="tcp 6379 local"):
+        proto, port, exposed = item.split()
+        return {"kind": "listen_ports", "set": "listen_ports", "item": item, "sev": "high", "detail": "p",
+                "target": {"proto": proto, "port": int(port), "exposed": exposed}}
+
+    def sweep(self, *findings):
+        return pkgstory.absorb([dict(f) for f in findings], self.base)
+
+    def test_one_incident(self):
+        out = self.sweep(self.service(), self.listen())
+        self.assertEqual([(f["kind"], f["sev"]) for f in out], [("package_installed", "low")])
+        self.assertIn("se instaló redis-server 7.0.15-1 (repositorio firmado; apt, lanzado por mpz)", out[0]["detail"])
+        self.assertIn("servicio redis-server, puerto local 6379", out[0]["detail"])
+        self.assertEqual(self.sweep(self.listen()), [])       # y no se repite
+        self.assertEqual(self.accepted, [("services", "redis-server.service")])
+        self.assertIsNone(intrusion.signal_of(out[0]) if hasattr(intrusion, "signal_of") else None)
+
+    def test_open_to_the_network(self):
+        out = self.sweep(self.service(), self.listen("tcp 6379 all"))
+        self.assertEqual(out[0]["sev"], "med")
+        self.assertTrue(out[0]["detail"].startswith("queda abierto a la red el puerto 6379"))
+
+    def test_remote_access_open_to_the_network(self):
+        self.windows = {"dropbear": self.windows["redis-server"]}
+        self.owner = {k: "dropbear" for k in self.owner}
+        self.assertEqual(self.sweep(self.service(), self.listen("tcp 22 all"))[0]["sev"], "high")
+
+    def test_a_later_port_updates_the_same_incident(self):
+        a = self.sweep(self.service())[0]
+        b = self.sweep(self.listen("tcp 6379 all"))[0]
+        self.assertEqual(a["fp_key"], b["fp_key"])
+        self.assertEqual(b["burst"]["phase"], "escalated")
+
+    def test_what_does_not_match_alerts_on_its_own(self):
+        for name, change in {"fichero cambiado": lambda: self.strict.update({"/usr/bin/redis-server": "no"}),
+                             "unidad de otro": lambda: self.owner.update(
+                                 {"/usr/lib/systemd/system/redis-server.service": "other"}),
+                             "sin dueño": lambda: self.owner.clear(),
+                             "sin instalación": lambda: self.windows.clear()}.items():
+            with self.subTest(name):
+                owner, strict, windows = dict(self.owner), dict(self.strict), dict(self.windows)
+                change()
+                self.assertEqual([f["kind"] for f in self.sweep(self.service())], ["services"])
+                self.owner, self.strict, self.windows = owner, strict, windows
+        self.assertEqual(self.accepted, [])
+
+    def test_a_port_of_something_else(self):
+        self.port = ("no", {})
+        self.assertEqual([f["kind"] for f in self.sweep(self.listen())], ["listen_ports"])
+
+    def test_a_known_port_that_changes_hands(self):
+        self.sweep(self.listen())
+        self.port = ("ok", {"exes": ["/usr/bin/other"], "units": ["redis-server.service"]})
+        self.windows = {}
+        self.assertEqual([f["kind"] for f in self.sweep(self.listen())], ["listen_ports"])
+
+    def test_undecided_waits(self):
+        self.strict["/usr/bin/redis-server"] = "pending"
+        self.assertTrue(self.sweep(self.service())[0]["postponed"])
+
+    def test_open_story_joins_nothing(self):
+        self.actors = {"mpz": {"contained_at": "x"}}
+        self.assertEqual([f["kind"] for f in self.sweep(self.service())], ["services"])
+
+    def test_programs_the_install_ran(self):
+        f = {"kind": "executables", "set": "executables", "item": "/usr/bin/dash", "sev": "low", "target": {}}
+        self.assertEqual(self.sweep(f), [f])
+        with mock.patch.object(procring, "ran", lambda exe, since: True):
+            self.assertEqual(self.sweep(f), [])
+        self.assertEqual(self.accepted, [])   # es de otro paquete: no pasa a la base
+
+    def test_the_account(self):
+        self.windows, windows = {}, self.windows
+        pkgaccounts.advance()
+        self.windows = windows
+        self.add()
+        new = {"kind": "account_new", "sev": "info", "detail": "a", "target": {"user": "redis", "uid": 111}}
+        self.assertEqual([f["kind"] for f in self.sweep(new)], ["account_new"])   # nadie probó de quién es
+        self.assertTrue(pkgaccounts.adopt(["redis-server"], ["1000"]))
+        out = self.sweep(new)
+        self.assertEqual([f["kind"] for f in out], ["package_installed"])
+        self.assertIn("cuenta de sistema redis (sin acceso)", out[0]["detail"])
+        self.assertEqual([f["kind"] for f in self.sweep({**new, "target": {"user": "redis", "uid": 5}})], ["account_new"])
+
+    def test_the_account_while_the_transaction_is_open(self):
+        self.windows, windows = {}, self.windows
+        pkgaccounts.advance()
+        self.windows = {"redis-server": [{**windows["redis-server"][0], "t1": None}]}
+        self.add()
+        new = {"kind": "account_new", "sev": "info", "detail": "a", "target": {"user": "redis", "uid": 111}}
+        with mock.patch.object(pkgtx, "_end", lambda w: w["t1"]):
+            self.assertEqual(self.sweep(new), [])
+            self.assertEqual(len(pkgstory._load()["held"]), 1)
+        self.windows = {}
+        self.assertEqual([f["kind"] for f in self.sweep()], ["account_new"])   # nadie la explicó: sale
+
+
+if __name__ == "__main__":
+    unittest.main()

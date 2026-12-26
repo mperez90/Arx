@@ -137,6 +137,12 @@ def _apply(reg: dict, key: str, f: dict, now: float) -> bool:
     return True
 
 
+def forget(path: str) -> None:
+    """La ráfaga de un cambio que se explicó y no llegó a ser un incidente: el siguiente empieza de cero."""
+    if _registry().pop(path, None) is not None:
+        _save()
+
+
 def coalesce(findings: list[dict], now: float | None = None) -> list[dict]:
     """Aplica las ráfagas a los hallazgos de integridad de UN barrido completo (los que `integrity.drift` devolvió). Reescribe
     la huella de los estados intermedios y les pone `burst`. Un fichero que ya no está desviado (volvió a como estaba, o se
