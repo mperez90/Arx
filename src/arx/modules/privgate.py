@@ -9,9 +9,9 @@ demás ejecuciones y aperturas del servidor, no lee ninguno.
   · Vale para todas las cuentas, también root y quien administra. Lo que no casa se saca de la caché del núcleo y se
     lee otra vez: si ya casa, corre (y se avisa); si no, no lo ejecuta nadie hasta que case.
   · Cada cuenta tiene un cupo de lo que se resume por ella (privcontent.Budget). Con él agotado sus ejecuciones esperan
-    a que le quepa; root no tiene. A los DEADLINE_S se contesta siempre: a quien agotó su cupo, que no; a los demás, que
-    sí, y se cuenta cuántas y de qué cuentas (el servidor no dio para comprobarlas a tiempo, y el guardián las compara
-    igual al ejecutarse).
+    a que le quepa; root no tiene. A los DEADLINE_S se contesta siempre: a quien agotó su cupo, que no; si ya se sabe que
+    el contenido es otro, que no a nadie; a los demás, que sí, y se cuenta cuántas y de qué cuentas (el servidor no dio
+    para comprobarlas a tiempo, y el guardián las compara igual al ejecutarse).
 """
 from __future__ import annotations
 
@@ -109,6 +109,10 @@ class Checker:
         over = not paid and not self.closed and self.budget.wait(w["account"], st.st_size, time.monotonic()) > 0
         self._answer(w, not (over or bad))
         if bad:
+            with self.cond:
+                self.counts["denied"] += 1
+                if self.current is not None and self.current["st"] is st:
+                    self.current["late"] = self.current.get("late", 0) + 1
             return
         why = "quota" if over else "load"
         with self.cond:
@@ -182,18 +186,20 @@ class Checker:
 
     def _check(self, job: dict) -> None:
         path, stamp, sha = job["ref"]
+        key = (job["st"].st_dev, job["st"].st_ino)
         with self.cond:
-            fd = os.dup(job["waiting"][0]["efd"]) if job["waiting"] else -1
+            first = job["waiting"][0] if job["waiting"] else {}
+            fd = os.dup(first["efd"]) if first else -1
         if fd < 0:
             return
         try:
             self.counts["checked"] += 1
             # otra versión del fichero: la comprueba el guardián
-            how, found = privcontent.compare(fd, job["st"], sha, MAX_BYTES, tick=self.overdue) \
+            how, found = privcontent.compare(fd, job["st"], sha, MAX_BYTES, tick=self.overdue,
+                                             differs=lambda: self.bad.__setitem__(key, (stamp, path))) \
                 if statsig.stamp(os.fstat(fd)) == stamp else ("other", None)
         finally:
             os.close(fd)
-        key = (job["st"].st_dev, job["st"].st_ino)
         with self.cond:
             rest, job["waiting"] = job["waiting"], []
             if how == "memory":
@@ -203,9 +209,9 @@ class Checker:
         for w in rest:
             self._answer(w, how != "memory")
         if how in ("clean", "memory"):
-            denied = len(rest) if how == "memory" else 0
-            self.counts["denied"] += denied
-            w = rest[0] if rest else {}
+            self.counts["denied"] += len(rest) if how == "memory" else 0
+            denied = len(rest) + job.get("late", 0) if how == "memory" else 0
+            w = rest[0] if rest else first
             self.tell({"at": time.time(), "action": "content_changed", "path": path, "pid": w.get("pid"),
                        "uid": w.get("uid"), "sha256": found, "expected": sha, "clean": how == "clean", "denied": denied})
 
