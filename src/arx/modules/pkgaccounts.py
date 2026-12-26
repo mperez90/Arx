@@ -1,4 +1,4 @@
-"""Arx · las cuentas de sistema que crea un paquete firmado al instalarse (0.1.3).
+"""Arx · las cuentas de sistema que un paquete firmado crea al instalarse y borra al purgarse (0.1.3).
 
 `pkgtx` prueba QUIÉN escribió /etc/passwd, group, shadow y gshadow (la herramienta de cuentas que lanzó el script de un
 paquete firmado, dentro de su transacción). Aquí se prueba QUÉ quedó escrito, contra cómo estaban las cuentas antes de la
@@ -201,12 +201,45 @@ def delta(before: dict, now: dict, uid_min: int = 1000, power: set[str] | None =
     return {n: ":".join(f) for n, f in made.items()}
 
 
-def _change() -> dict[str, str] | None:
+def without(before: dict, now: dict, uid_min: int = 1000, power: set[str] | None = None) -> tuple[dict, dict] | None:
+    """({cuenta que ya no está: su línea}, la foto de antes sin ellas). Solo cuentas y grupos de sistema, bloqueados y
+    sin poder; None si falta cualquier otra cosa. Lo demás que haya cambiado lo dice `delta` contra esa foto."""
+    power = _power_groups() if power is None else power
+    lost = {n: f for n, f in before["passwd"].items() if n not in now["passwd"]}
+    groups = {n: f for n, f in before["group"].items() if n not in now["group"]}
+    if not lost and not groups:
+        return {}, before
+    strong = {f[2] for n, f in before["group"].items() if n in power} | {"0"}
+    for n, f in lost.items():
+        if not f[2].isascii() or not f[2].isdigit() or not 0 < int(f[2]) < uid_min or f[3] in strong or \
+                n not in before["locked"] or n in now["marks"] or n in now["locked"] or \
+                any(n in g[3].split(",") for name, g in before["group"].items() if name in power):
+            return None
+    for n, f in groups.items():
+        if n in power or not f[2].isascii() or not f[2].isdigit() or not 0 < int(f[2]) < uid_min or \
+                {m for m in f[3].split(",") if m} - set(lost) or any(u[3] == f[2] for u in now["passwd"].values()):
+            return None
+
+    def stay(names: str) -> str:
+        return ",".join(m for m in names.split(",") if m not in lost)
+    return {n: ":".join(f) for n, f in lost.items()}, {
+        **before, "passwd": {n: f for n, f in before["passwd"].items() if n not in lost},
+        "group": {n: [*f[:3], stay(f[3])] for n, f in before["group"].items() if n not in groups},
+        "gshadow": {n: v for n, v in before["gshadow"].items() if n not in groups},
+        "marks": {n: m for n, m in (before["marks"] or {}).items() if n not in lost},
+        "locked": [n for n in before["locked"] if n not in lost],
+        "sub": {p: [x for x in lines if x.split(":")[0] not in lost] for p, lines in before["sub"].items()}}
+
+
+def _change() -> tuple[dict[str, str], dict[str, str]] | None:
+    """(cuentas nuevas, cuentas que ya no están) si no hay nada más ni nada que no cuadre; si no, None."""
     ref = _load().get("ref")
     if not isinstance(ref, dict):
         return None
-    now = snapshot()
-    return delta(ref, now, _uid_min(), _power_groups()) if now else None
+    now, uid_min, power = snapshot(), _uid_min(), _power_groups()
+    left = without(ref, now, uid_min, power) if now else None
+    new = delta(left[1], now, uid_min, power) if left else None
+    return None if new is None else (new, left[0])
 
 
 def touches(ev: list[str]) -> bool:
@@ -219,12 +252,13 @@ def touches(ev: list[str]) -> bool:
 
 
 def taint() -> None:
-    """Alguien más escribió las cuentas mientras tanto: lo que haya de nuevo y sin explicar no será del paquete."""
+    """Alguien más escribió las cuentas mientras tanto: lo nuevo, o lo que falte, sin explicar no será del paquete."""
     d = _load()
     ref, now = d.get("ref"), snapshot()
     if not isinstance(ref, dict) or not now:
         return
     fresh = {n for n in now["passwd"] if n not in ref["passwd"]} - set(d.get("made") or {})
+    fresh |= {n for n in ref["passwd"] if n not in now["passwd"]} - set(d.get("gone") or {})
     if fresh - set(d.get("foreign") or ()):
         d["foreign"] = sorted(fresh | set(d.get("foreign") or ()))
         _save()
@@ -254,19 +288,31 @@ def open_story(who) -> bool:
     return any(live(a) for user, a in actors.items() if isinstance(a, dict) and (unknown or user in names))
 
 
-def adopt(packages: list[str], auids: list[str]) -> bool:
-    """¿Lo que quedó en las cuentas es solo lo que un paquete crea al instalarse? Si lo es, se apunta de qué paquetes."""
+def adopt(packages: list[str], auids: list[str], quits: bool = False) -> bool:
+    """¿Lo que quedó en las cuentas es solo lo que un paquete crea al instalarse o, si `quits`, borra al quitarse? Si lo
+    es, se apunta de qué paquetes."""
     try:
         d = _load()
         change = _change()
-        if change is None or set(change) & set(d.get("foreign") or ()) or open_story(auids):
+        if change is None:
             return False
-        made = d.setdefault("made", {})
-        for name, line in change.items():
+        new, lost = change
+        if lost and not quits or (set(new) | set(lost)) & set(d.get("foreign") or ()) or open_story(auids):
+            return False
+        made, gone = d.setdefault("made", {}), d.setdefault("gone", {})
+        if quits:   # (y la que nació y se fue antes de que la referencia llegara a tenerla)
+            have = _records(_read("/etc/passwd")) or {}
+            lost = {**({n: m["line"] for n, m in made.items() if n not in have} if have else {}), **lost}
+        for name, line in lost.items():
+            if (gone.get(name) or {}).get("line") != line:
+                gone[name] = {"line": line, "at": time.time(), "packages": packages, "auids": auids}
+        for name, line in new.items():
             if (made.get(name) or {}).get("line") != line:
                 made[name] = {"line": line, "at": time.time(), "packages": packages, "auids": auids}
         for name in sorted(made, key=lambda n: made[n]["at"])[:-MAX_MADE]:
             del made[name]
+        for name in sorted(gone, key=lambda n: gone[n]["at"])[:-MAX_MADE]:
+            del gone[name]
         _save()
         return True
     except Exception as _err:  # noqa: BLE001 - sin poder saberlo, se avisa como siempre
@@ -280,8 +326,13 @@ def made() -> dict[str, dict]:
     return dict(_load().get("made") or {})
 
 
+def gone() -> dict[str, dict]:
+    """Las que borró el guion de su paquete al quitarlo, igual."""
+    return dict(_load().get("gone") or {})
+
+
 def waiting() -> bool:
-    """¿Hay cuentas nuevas, todas correctas, cuya escritura aún espera el cierre de la transacción?"""
+    """¿Hay cuentas nuevas (o que ya no están), todas correctas, cuya escritura aún espera el cierre de la transacción?"""
     from arx.modules import pkgtx
     pkgtx._load_deferred()
     now = time.time()   # (auditd cuenta lo último en el barrido siguiente al cierre)
@@ -289,7 +340,8 @@ def waiting() -> bool:
             not any(w.get("t1") is not None and 0 <= now - w["t1"] < LATE_S for ws in pkgtx.windows().values() for w in ws):
         return False
     change = _change()
-    return bool(change) and not set(change) & set(_load().get("foreign") or ())
+    names = set(change[0]) | set(change[1]) if change else set()
+    return bool(names) and not names & set(_load().get("foreign") or ())
 
 
 def advance() -> None:
@@ -298,12 +350,16 @@ def advance() -> None:
     from arx.modules.response import policy
     d = _load()
     sig = _signature()
-    if d.get("ref") and d.get("sig") == sig and not d.get("foreign") and not d.get("made"):
+    if d.get("ref") and d.get("sig") == sig and not d.get("foreign") and not d.get("made") and \
+            not d.get("gone"):
         return
     now = time.time()
     old = [n for n, m in (d.get("made") or {}).items() if not 0 <= now - m["at"] < KEEP_S]
     for n in old:
         del d["made"][n]
+    for n in [n for n, m in (d.get("gone") or {}).items() if not 0 <= now - m["at"] < KEEP_S]:
+        del d["gone"][n]
+        old.append(n)
     if d.get("ref") and d.get("sig") == sig and not d.get("foreign"):
         if old:
             _save()
@@ -318,5 +374,6 @@ def advance() -> None:
             _save()
         return
     lines = {n: ":".join(v) for n, v in snap["passwd"].items()}   # (una cuenta borrada, si vuelve, nace en otra instalación)
-    d.update(ref=snap, sig=sig, foreign=[], made={n: m for n, m in (d.get("made") or {}).items() if lines.get(n) == m["line"]})
+    d.update(ref=snap, sig=sig, foreign=[], made={n: m for n, m in (d.get("made") or {}).items() if lines.get(n) == m["line"]},
+             gone={n: m for n, m in (d.get("gone") or {}).items() if n not in lines})
     _save()

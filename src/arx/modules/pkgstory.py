@@ -376,8 +376,8 @@ def _known_port(f: dict) -> bool:
 
 
 def _passwd(f: dict, base: dict) -> str:
-    """El cambio de /etc/passwd que ve la integridad: «ok» si todo lo añadido son cuentas ya explicadas (y la base pasa a
-    tenerlas); «pending» mientras la transacción no cierre."""
+    """El cambio de /etc/passwd que ve la integridad: «ok» si todo lo añadido y todo lo quitado son cuentas ya explicadas (y
+    la base pasa a estar así); «pending» mientras la transacción no cierre."""
     from arx.modules import baseline, burst, cfgsem, integrity, pkgaccounts
     if "|perm:" in str(f.get("fp_key") or ""):
         return "no"
@@ -386,10 +386,14 @@ def _passwd(f: dict, base: dict) -> str:
     if not before or not now or not now.get("ok") or any(before.get(k) != now.get(k) for k in ("mode", "uid", "gid")):
         return "no"
     change = cfgsem.classify("passwd", integrity._parsed(before), integrity._parsed(now))
-    if change is None or change.removed:
+    if change is None:
         return "no"
-    lines = {" ".join(m["line"].split()) for m in pkgaccounts.made().values()}
-    if change.added and all(" ".join(str(x).split()) in lines for x in change.added):
+
+    def told(lines, accounts: dict) -> bool:
+        known = {" ".join(m["line"].split()) for m in accounts.values()}
+        return all(" ".join(str(x).split()) in known for x in lines)
+    if (change.added or change.removed) and told(change.added, pkgaccounts.made()) and \
+            told(change.removed, pkgaccounts.gone()):
         state = {**now, "by_package": True}
         baseline.adopt_integrity_files({"/etc/passwd": state})
         base["integrity_files"]["/etc/passwd"] = state
@@ -587,8 +591,9 @@ def _no_unit(unit: str) -> bool:
     return not frag or not os.path.exists(frag) or os.path.realpath(frag) == "/dev/null"
 
 
-def _tell_gone(run: dict, now: float) -> dict | None:
+def _tell_gone(run: dict, runs: list[dict], now: float) -> dict | None:
     """El incidente de una retirada, si se llevó algo de lo que Arx vigila o quitó algo que protege."""
+    from arx.modules import pkgaccounts
     if run["t1"] is None or now - run["t1"] < SETTLE_S:
         return None
     d = _load()
@@ -599,10 +604,14 @@ def _tell_gone(run: dict, now: float) -> dict | None:
         del d["ports"][p]
     guards = sorted(p for p in run["packages"] if p in PROTECTORS)
     story = d["runs"].get(run["key"]) or {}
-    if not guards and not ports and not any(story.get(k) for k in ("services", "ports", "files")):
+    lost = [n for n, m in pkgaccounts.gone().items() if _run_of(m, runs) is run]
+    if not guards and not ports and not lost and \
+            not any(story.get(k) for k in ("accounts", "services", "ports", "files")):
         return None
     story = d["runs"].setdefault(run["key"], story)
     story["ports"] = story.get("ports", []) + [p for p in ports if p not in story.get("ports", [])]
+    if lost:
+        story["accounts"] = story.get("accounts", []) + [n for n in lost if n not in story.get("accounts", [])]
     return _again(run, story, _finding_gone(run, story, guards), now)
 
 
@@ -620,6 +629,8 @@ def _finding_gone(run: dict, story: dict, guards: list[str]) -> dict:
     said = tr("{what} was removed ({manager}, started by {who})", what=what, manager=manager, who=by) if by else \
         tr("{what} was removed ({manager})", what=what, manager=manager)
     left = []
+    if story.get("accounts"):
+        left.append(tr("system account {names}", names=_join(story["accounts"])))
     if story.get("services"):
         left.append(tr("service {names}", names=_join([s.removesuffix(".service") for s in story["services"]])))
     if story.get("ports"):
@@ -633,7 +644,8 @@ def _finding_gone(run: dict, story: dict, guards: list[str]) -> dict:
     return {"sev": "med" if guards else "low", "kind": KIND_GONE,
             "detail": (said + (": " + tr("with it went {names}", names=", ".join(left)) if left else ""))[:400], "why": why,
             "target": {"packages": {p: packages[p] for p in names[:40]}, "services": story.get("services", []),
-                       "ports": story.get("ports", []), "files": story.get("files", [])[:40], "by": by},
+                       "ports": story.get("ports", []), "files": story.get("files", [])[:40],
+                       "accounts": story.get("accounts", []), "by": by},
             "fp_key": f"{KIND_GONE}|{run['key']}"}
 
 
@@ -670,7 +682,7 @@ def absorb(findings: list[dict], base: dict) -> list[dict]:
             if (told := _tell(r, runs, now)) is not None:
                 out.append(told)
         for r in gone:
-            if (told := _tell_gone(r, now)) is not None:
+            if (told := _tell_gone(r, gone, now)) is not None:
                 out.append(told)
         alive = {r["key"] for r in runs + gone}
         for key in [k for k in d["runs"] if k not in alive][:max(0, len(d["runs"]) - MAX_RUNS)]:
@@ -682,6 +694,15 @@ def absorb(findings: list[dict], base: dict) -> list[dict]:
         pkgaccounts.advance()
 
 
+def _quit_account(f: dict, gone, blocked: dict) -> bool:
+    """El apunte de auditd de la cuenta que borró el guion de un paquete al quitarlo: lo cuenta esa retirada."""
+    from arx.modules import pkgaccounts
+    names = {str(p).partition(":")[0] for p in (f.get("target") or {}).get("packages") or []}
+    run = next((r for r in reversed(gone) if names and names <= set(r["packages"])), None)
+    return f.get("sev") == "info" and run is not None and not _barred(run, blocked) and \
+        any(_run_of(m, gone) is run for m in pkgaccounts.gone().values())
+
+
 def _place(f: dict, runs: list[dict], blocked: dict, now: float, base: dict, gone=()) -> str:
     """«ok»: ya está en el resumen de su instalación. «pending»: se decide en otro barrido. «hold»: igual, para lo que
     sale una sola vez. «no»: sigue su camino."""
@@ -689,6 +710,11 @@ def _place(f: dict, runs: list[dict], blocked: dict, now: float, base: dict, gon
     kind = f.get("kind")
     if kind == "integrity" and (v := _went(f, gone, blocked, base)) is not None:
         return v
+    if gone and not runs and not f.get("postponed") and kind == "integrity" and \
+            (f.get("target") or {}).get("path") == "/etc/passwd":
+        return _passwd(f, base)
+    if kind == "auditd" and (f.get("target") or {}).get("accounts") and _quit_account(f, gone, blocked):
+        return "ok"
     if kind == "listen_ports" and not runs:
         return "ok" if _known_port(f) else "no"
     if f.get("postponed") or not runs or kind not in ("services", "executables", "listen_ports", "account_new",

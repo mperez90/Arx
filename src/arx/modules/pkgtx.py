@@ -182,6 +182,9 @@ def _tail_lines(path: str) -> list[str]:
     return textlines(data.decode("utf-8", "replace"))
 
 
+_QUITS = frozenset({"remove", "purge"})   # las acciones de dpkg que quitan un paquete
+
+
 def _parse(lines: list[str]) -> dict[str, list[dict]]:
     """{paquete: [{t0, t1, ver, kind}]}: cada acción abre una ventana y su línea de estado final la cierra. Si dpkg se
     interrumpió, esa línea no llega nunca: la cierra el arranque del dpkg siguiente (corre uno a la vez), y `seen` dice
@@ -211,7 +214,8 @@ def _parse(lines: list[str]) -> dict[str, list[dict]]:
             puts = kind in ("install", "upgrade") and len(parts) >= 6
             ver = parts[5] if puts else parts[4]
             out.setdefault(name, []).append({"t0": t, "t1": None, "ver": ver, "kind": kind,
-                                             **({"old": parts[4]} if puts else {})})
+                                             **({"old": parts[4]} if puts else {}),
+                                             **({"arch": parts[3].partition(":")[2]} if kind in _QUITS else {})})
             left.append(out[name][-1])
         elif kind == "status" and len(parts) >= 6:
             t = at
@@ -657,6 +661,18 @@ class Checker:
                 self._signed[pkg] = False
         return self._signed[pkg]
 
+    def was_signed(self, pkg: str, window: dict) -> bool:
+        """¿Venía de un repositorio firmado un paquete que esa ventana quitó? Lo que se comprobó mientras estaba o, si no
+        dio tiempo, que un repositorio firmado sirva justo esa versión."""
+        try:
+            from arx.modules import pkgseal, users
+            said = pkgseal.was_signed(pkg, str(window.get("ver")))
+            if said is None and window.get("arch") and pkgdb.backend() != "rpm":
+                said = users._in_lists({"name": pkg, "version": window["ver"], "arch": window["arch"]})
+            return said is True
+        except Exception:  # noqa: BLE001 - sin saberlo, no se explica nada
+            return False
+
     def tool(self, exe: str) -> bool:
         """¿Es `exe` un binario de un paquete firmado, sin alterar? (un hijo de un script de mantenimiento)"""
         if exe not in self._tool:
@@ -775,16 +791,22 @@ def _judge(records: list[str], checker: Checker) -> tuple[str, dict | None]:
                          "proof": "ancestry" if lineage is not None else ("dpkg" if writer == "dpkg" else "window"),
                          "version": ", ".join(owners[n]["ver"] for n in names),
                          "key": "|".join(f"{n}|{owners[n]['ver']}" for n in names),
-                         **({"accounts": True, "auid": sc.get("auid")} if accounts else {})}
+                         **({"accounts": True, "auid": sc.get("auid"),
+                             "quits": all(w.get("kind") in _QUITS for w in owners.values())} if accounts else {})}
 
 
-# Las herramientas con las que un paquete crea su cuenta de sistema, y los ficheros que escriben (con sus temporales:
+# Las herramientas con las que un paquete crea (o borra, al purgarlo) su cuenta de sistema, y los ficheros que escriben (con sus temporales:
 # `passwd+`, `passwd-`, `passwd.1234`, `passwd.lock`, y el nombre al azar de systemd-sysusers)
 ACCOUNT_TOOLS = frozenset(d + t for d in ("/usr/sbin/", "/usr/bin/", "/sbin/") for t in (
-    "useradd", "groupadd", "usermod", "groupmod", "chage", "chfn", "chpasswd", "gpasswd", "passwd", "systemd-sysusers"))
+    "useradd", "groupadd", "usermod", "groupmod", "chage", "chfn", "chpasswd", "gpasswd", "passwd", "systemd-sysusers",
+    "userdel", "groupdel"))
 _ACCOUNT_FILE = re.compile(r"^(?:(?P<file>/etc/(?:passwd|group|shadow|gshadow|subuid|subgid))(?:[+-]|\.lock|\.\d+)?"
                            r"|/etc/\.pwd\.lock|/etc/\.#(?:passwd|group|shadow|gshadow)[A-Za-z0-9]{6,20})$")
 MAX_TX_PACKAGES = 60       # un scriptlet de rpm no dice de qué paquete es: se miran todos los de su transacción
+
+
+def _from_signed(name: str, w: dict, checker: Checker) -> bool:
+    return checker.was_signed(name, w) if w["kind"] in _QUITS else checker.signed(name)
 
 
 def _account_windows(lineage: dict, at: float, checker: Checker) -> tuple[dict, bool]:
@@ -797,13 +819,13 @@ def _account_windows(lineage: dict, at: float, checker: Checker) -> tuple[dict, 
             return {}, False
         if w["t1"] is None:
             return {}, True
-        return ({name: w}, False) if checker.signed(name) else ({}, False)
+        return ({name: w}, False) if _from_signed(name, w, checker) else ({}, False)
     manager = lineage.get("manager")
     mine = {name: w for name, ws in windows().items() for w in ws
             if manager and w.get("pid") == int(manager) and w["t0"] <= at < w["t1"] + 1.0}
     if not mine:
         return {}, _manager_alive(manager)
-    if len(mine) > MAX_TX_PACKAGES or not all(checker.signed(n) for n in mine):
+    if len(mine) > MAX_TX_PACKAGES or not all(_from_signed(n, w, checker) for n, w in mine.items()):
         return {}, False
     return mine, False
 

@@ -1928,7 +1928,8 @@ def read_auditd_events() -> list[dict]:
     if foreign:
         pkgaccounts.taint()      # alguien más cambió las cuentas a la vez: lo nuevo no se atribuye al paquete
     if made and pkgaccounts.adopt(sorted({p for _ev, v in made for p in v["packages"]}),
-                                  sorted({str(v.get("auid")) for _ev, v in made})):
+                                  sorted({str(v.get("auid")) for _ev, v in made}),
+                                  quits=any(v.get("quits") for _ev, v in made)):
         for _ev, verdict in made:
             update = updates.setdefault(verdict["key"], {**verdict, "files": [], "writers": [], "n": 0})
             update["files"] += [p for p in verdict["files"] if p not in update["files"]]

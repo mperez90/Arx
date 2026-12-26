@@ -216,6 +216,83 @@ class Adopt(World):
         self.assertFalse(pkgaccounts.adopt(["redis-server"], ["4294967295"]))   # sin saber quién
 
 
+class Quit(World):
+    """La cuenta que borra el guion de un paquete al purgarlo."""
+
+    def setUp(self):
+        super().setUp()
+        self.add()
+        pkgaccounts.advance()
+
+    def drop(self, name="redis"):
+        for p in self.files:
+            self.files[p] = "".join(x for x in self.files[p].splitlines(True) if not x.startswith(name + ":"))
+
+    def test_explained(self):
+        self.drop()
+        self.assertFalse(pkgaccounts.adopt(["redis-server"], ["1000"]))   # no se estaba quitando nada
+        self.assertTrue(pkgaccounts.adopt(["redis-server"], ["1000"], quits=True))
+        pkgaccounts.clear()
+        self.assertEqual(pkgaccounts.gone()["redis"]["line"], NEW["/etc/passwd"].strip())
+
+    def test_one_that_never_reached_the_reference(self):
+        self.files["/etc/passwd"] += "mosq:x:112:112::/:/usr/sbin/nologin\n"
+        self.files["/etc/shadow"] += "mosq:!:1::::::\n"
+        self.assertTrue(pkgaccounts.adopt(["mosquitto"], ["1000"]))
+        self.drop("mosq")
+        self.assertTrue(pkgaccounts.adopt(["mosquitto"], ["1000"], quits=True))
+        self.assertEqual(list(pkgaccounts.gone()), ["mosq"])
+
+    def test_forgotten_when_it_is_back(self):
+        before = dict(self.files)
+        self.drop()
+        self.assertTrue(pkgaccounts.adopt(["redis-server"], ["1000"], quits=True))
+        self.files.clear()
+        self.files.update(before, **{"/etc/subuid": "mpz:1:1\n"})
+        pkgaccounts.advance()
+        self.assertEqual(pkgaccounts.gone(), {})
+
+    def test_what_does_not_match(self):
+        def edit(path, a, b):
+            self.assertIn(a, self.files[path])
+            self.files[path] = self.files[path].replace(a, b)
+        good = dict(self.files)
+        for name, change in {
+                "una persona": lambda: self.drop("mpz"),
+                "además, otra contraseña": lambda: edit("/etc/shadow", "$6$a", "$6$b"),
+                "además, alguien en sudo": lambda: edit("/etc/group", "sudo:x:27:mpz", "sudo:x:27:mpz,www-data"),
+                "además, otro uid": lambda: edit("/etc/passwd", "www-data:x:33", "www-data:x:0"),
+                "queda su contraseña": lambda: self.files.update({"/etc/shadow": good["/etc/shadow"]}),
+                "un grupo con poder": lambda: self.drop("adm"),
+                "el grupo de otra cuenta": lambda: edit("/etc/group", "www-data:x:33:\n", "")}.items():
+            with self.subTest(name):
+                self.files.clear()
+                self.files.update(good)
+                self.drop()
+                change()
+                self.assertFalse(pkgaccounts.adopt(["redis-server"], ["1000"], quits=True))
+        self.assertEqual(pkgaccounts.gone(), {})
+
+    def test_one_that_could_do_things(self):
+        for path, a, b in (("/etc/group", "sudo:x:27:mpz", "sudo:x:27:mpz,redis"), ("/etc/shadow", "redis:!:", "redis:$6$z:")):
+            with self.subTest(path):
+                good = dict(self.files)
+                self.files[path] = self.files[path].replace(a, b)
+                pkgaccounts.advance()
+                self.drop()
+                self.files["/etc/group"] = self.files["/etc/group"].replace(",redis", "")
+                self.assertFalse(pkgaccounts.adopt(["redis-server"], ["1000"], quits=True))
+                self.files.update(good)
+
+    def test_somebody_else_or_an_open_story(self):
+        self.drop()
+        self.actors = {"mpz": {"contained_at": "x"}}
+        self.assertFalse(pkgaccounts.adopt(["redis-server"], ["1000"], quits=True))
+        self.actors = {}
+        pkgaccounts.taint()
+        self.assertFalse(pkgaccounts.adopt(["redis-server"], ["1000"], quits=True))
+
+
 class Story(World):
     def setUp(self):
         super().setUp()
@@ -560,6 +637,36 @@ class Removed(Story):
         Path(self.conf).write_text("otro")
         self.assertEqual([f["kind"] for f in self.sweep(self.missing(self.conf))], ["integrity"])
 
+    def account(self, line="redis:x:111:112::/var/lib/redis:/usr/sbin/nologin", left=("redis",)):
+        """El barrido en el que se ve que ya no está la cuenta del paquete."""
+        from arx.modules import cfgsem, integrity
+        pkgaccounts._load()["gone"] = {n: {"line": line, "at": time.time(), "packages": ["redis-server"],
+                                           "auids": ["1000"]} for n in left}
+        row = {"ok": True, "mode": 0o644, "uid": 0, "gid": 0, "size": 1}
+        self.base["integrity_files"]["/etc/passwd"] = dict(row)
+        self.patch(integrity, "state", lambda p, g: dict(row, new=1))
+        self.patch(integrity, "_parsed", lambda s: PASSWD if s.get("new") else PASSWD + NEW["/etc/passwd"])
+        self.patch(cfgsem, "classify", lambda g, a, b: cfgsem.Change(
+            "med", "x", removed=sorted(set(a.splitlines()) - set(b.splitlines()))))
+        return self.sweep(self.missing("/etc/passwd", "med"),
+                          {"kind": "auditd", "sev": "info", "detail": "x",
+                           "target": {"packages": ["redis-server"], "accounts": True}})
+
+    def test_the_account_its_script_removes(self):
+        self.remove()
+        out = self.account()
+        self.assertEqual([(f["kind"], f["sev"]) for f in out], [("package_removed", "low")])
+        self.assertIn("cuenta de sistema redis", out[0]["detail"])
+        self.assertEqual(self.sweep(), [])
+
+    def test_an_account_nobody_explained(self):
+        self.remove()
+        self.assertEqual([f["kind"] for f in self.account(left=())], ["auditd", "integrity"][::-1])
+
+    def test_another_line_than_the_one_removed(self):
+        self.remove()
+        self.assertIn("integrity", [f["kind"] for f in self.account(line="redis:x:112:112::/:/usr/sbin/nologin")])
+
     def test_it_waits_while_it_is_open(self):
         self.remove()
         self.windows = {"redis-server": [{**self.gone["redis-server"][0], "t1": None}]}
@@ -624,6 +731,34 @@ class AccountTool(Base):
         state, v = self.judge()
         self.assertEqual((state, v["accounts"], v["auid"], v["packages"]), ("explained", True, "1000", ["redis-server"]))
         self.assertEqual(v["files"], ["/etc/passwd"])
+
+    def test_the_account_a_purge_removes(self):
+        state, v = self.judge(exe="/usr/sbin/userdel", kind="purge")
+        self.assertEqual((state, v["accounts"], v["quits"]), ("explained", True, True))
+        self.assertFalse(self.judge(exe="/usr/sbin/userdel")[1]["quits"])   # al configurarse no se quita nada
+        self.assertEqual(self.judge(exe="/usr/sbin/userdel", kind="purge", lineage=False)[0], "unexplained")
+
+    def test_where_a_removed_package_came_from(self):
+        from arx.modules import pkgseal
+        w = {"ver": "2", "kind": "purge", "arch": "arm64"}
+        good = {"ver": "2", "lvl": "signed"}
+        for name, store, listed, want in (
+                ("se comprobó", {"pkgs": {"p:arm64": good}}, False, True),
+                ("se recuerda", {"left": {"p:arm64": {"ver": "2", "signed": True}}}, False, True),
+                ("sin tiempo a comprobarlo", {"pkgs": {"p:arm64": {"ver": "2", "lvl": "pending"}}}, True, True),
+                ("nadie lo sirve", {}, False, False), ("no se sabe", {}, None, False),
+                ("otra versión", {"left": {"p:arm64": {"ver": "1", "signed": True}}}, False, False),
+                ("suelto", {"pkgs": {"p:arm64": {"ver": "2", "lvl": "local"}}}, True, False),
+                ("cambiado", {"pkgs": {"p:arm64": {**good, "bad": {"kind": "tamper"}}}}, True, False),
+                ("con otros guiones", {"pkgs": {"p:arm64": {**good, "scr_bad": {"names": ["postrm"]}}}}, True, False)):
+            with self.subTest(name), mock.patch.object(pkgseal, "load", lambda s=store: s), \
+                    mock.patch.object(pkgseal, "bound", lambda s=None: "ok"), \
+                    mock.patch.object(pkgtx.pkgdb, "backend", lambda: "dpkg"), \
+                    mock.patch.object(users, "_in_lists", lambda st, r=listed: r):
+                self.assertIs(pkgtx.Checker().was_signed("p", w), want)
+        with mock.patch.object(pkgseal, "load", lambda: {"pkgs": {"p:arm64": good}}), \
+                mock.patch.object(pkgseal, "bound", lambda s=None: "tampered"):
+            self.assertFalse(pkgtx.Checker().was_signed("p", w))
 
     def test_the_open_transaction_waits(self):
         self.assertNotIn(self.judge(t1=None)[0], ("explained", "unexplained"))
