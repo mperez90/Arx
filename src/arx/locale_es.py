@@ -2371,6 +2371,8 @@ ES = {
         'por {exe} (pid {pid}, uid {uid}{session})',
     '{n} of them run commands or grant trust and belong to no package: {files}':
         '{n} de ellos ejecutan órdenes o dan confianza y no son de ningún paquete: {files}',
+    'the same package that was here when Arx sealed this host; its repository already serves a newer version':
+        'el mismo paquete que ya estaba al sellar Arx este servidor; su repositorio ya sirve una versión más nueva',
     'the installed version is not served by a signed repository':
         'la versión instalada no la sirve ningún repositorio firmado',
     "'{path}' belongs to Arx itself: it is not restored or quarantined":

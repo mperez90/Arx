@@ -41,6 +41,7 @@ from __future__ import annotations
 import collections
 import os
 import re
+import stat
 import time
 
 from arx.modules import integrity, pkgdb, procring, provenance, sensors, statsig
@@ -724,6 +725,15 @@ def manager_in_transaction(records: list[str], checker: Checker | None = None) -
     else:
         manager = exe == integrity.DPKG
     return manager and sc.get("uid") == "0" and _any_window(f["at"])
+
+
+def touched_directory(records: list[str]) -> bool | None:
+    """¿Lo que tocó el evento eran directorios? Por el modo que el núcleo apuntó de cada ruta (`mode=042750`), que es el
+    del momento; None si el evento no lo trae."""
+    f = facts(records)
+    kinds = [stat.S_ISDIR(int(p["mode"], 8)) for p in (f or {}).get("paths", ())
+             if p.get("nametype") != "PARENT" and re.fullmatch(r"[0-7]{5,7}", p.get("mode") or "")]
+    return all(kinds) if kinds else None
 
 
 def _any_window(at: float) -> bool:
