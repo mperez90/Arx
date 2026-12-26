@@ -259,7 +259,7 @@ jobs:
       - name: As root in a Debian 13 VM (its current kernel)
         if: ${{ !cancelled() && steps.packages.outcome == 'success' }}
         run: |
-          mapfile -t ids < <(sed -n 's/^\([^ #]*\)  # corre en el trabajo root, en la VM Debian 13 (núcleo de Debian al día)$/\1/p' .github/skips/test.txt | grep -v '^test_0112_nucleo_uso_root')
+          mapfile -t ids < <(sed -n 's/^\([^ #]*\)  # corre en el trabajo root, en la VM Debian 13 (núcleo de Debian al día)$/\1/p' .github/skips/test.txt)
           [ "${#ids[@]}" -gt 0 ]   # testigo: la lista dice qué corre aquí
           k=()
           for i in "${ids[@]}"; do k+=(-k "$i"); done
