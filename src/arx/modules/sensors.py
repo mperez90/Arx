@@ -3317,9 +3317,10 @@ FOLLOW_MAX_LINES = 20000  # tope de la cola; lo que no cabe se cuenta y el barri
 FOLLOW_RESTART_S = 30.0
 FOLLOW_PROBE_S = 900.0    # en silencio tanto tiempo: una consulta al journal para saber si es silencio o atasco
 FOLLOW_PROBE_GRACE_S = 60.0
+FOLLOW_MATCH_S = 60.0     # cada cuánto se mira si hay programas nuevos que seguir (unos `stat`)
 _follow: dict = {"proc": None, "lines": [], "lost": 0, "cursor": None, "started": 0.0, "lock": None, "on": False,
                  "thread": None, "last_at": None, "last_ts": None, "started_wall": None, "probed": 0.0,
-                 "paused_at": None, "error": None}
+                 "paused_at": None, "error": None, "match": None, "match_at": 0.0}
 
 
 def _follow_cmd(cursor_text: str | None) -> list[str]:
@@ -3418,6 +3419,7 @@ def follow_start() -> bool:
     except OSError:
         text = None
     try:
+        _follow.update(match=[*_svc_match(), *_smbd_match()], match_at=time.monotonic())
         argv = _follow_cmd(text or None)
         exe, env = runcmd.prepare(argv)   # journalctl del sistema, con el entorno mínimo (como runcmd.run)
         proc = subprocess.Popen(argv, executable=exe, env=env, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
@@ -3538,6 +3540,11 @@ def _follow_drain() -> list[str] | None:
         if where is not None:
             _write_text_atomic(where / "journal-sshd.cursor", last)
             treeops.remove(where / 'journal-sshd.fresh')
+    now = time.monotonic()
+    if _follow["match"] is not None and now - _follow["match_at"] >= FOLLOW_MATCH_S:   # B51: un servicio instalado después de arrancar el seguidor
+        _follow["match_at"] = now
+        if [*_svc_match(), *_smbd_match()] != _follow["match"]:
+            follow_restart()   # desde el cursor recién guardado: lo que ese servicio ya escribió también llega
     return _sshd_entries_from(lines)
 
 
