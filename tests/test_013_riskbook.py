@@ -98,6 +98,20 @@ class Story(Book):
         self.put(step("user:bob", 0, "access", 3), step("user:bob", 10, "privesc", 4), step("user:bob", 20, "persist"))
         self.assertIsNotNone(self.story("bob", 20))   # who does not administer has no such work
 
+    def test_an_access_is_new_only_the_first_time(self):
+        first, later = [f"s{riskbook.digest('b|7')}"], [f"s{riskbook.digest('b|9')}"]
+        for name, a, b in (("alice", first, later), ("carol", None, None), ("erin", None, later)):   # with its session known or not
+            with self.subTest(name):
+                self.put({**step(f"user:{name}", 0, "access", 3, refs=a), "fp": "aa11aa11"},
+                         {**step(f"user:{name}", 10, "access", 3, refs=b), "fp": "aa11aa11"},
+                         step(f"user:{name}", 10.02, "privesc", 4, refs=b))
+                self.assertIsNone(self.story(name, 10.02, level=4))
+        # read in the other order, it is still the session of the first time that counts
+        self.put({**step("user:dave", 10, "access", 3, refs=later), "fp": "aa11aa12"},
+                 {**step("user:dave", 0, "access", 3, refs=first), "fp": "aa11aa12"},
+                 step("user:dave", 2, "privesc", 4, refs=first))
+        self.assertIsNotNone(self.story("dave", 2, level=4))
+
     def test_unless_it_was_done_in_the_session_of_a_new_access(self):
         ref = [f"s{riskbook.digest('b|7')}"]
         self.put(step("user:alice", 0, "access", 3, refs=ref), step("user:alice", 2, "privesc", 4, refs=ref))
@@ -255,6 +269,11 @@ class Date(Book):
         book = riskbook._mem["book"]
         self.assertEqual((sorted(book["subjects"]), list(book["forgot"])), (["user:bob", "user:zoe"], ["ab12ab12"]))
         self.assertEqual(book["subjects"]["user:zoe"][0]["l"], int(self.at(6).timestamp()))   # not a step of the future
+
+    def test_with_the_date_behind_a_new_step_stays(self):
+        self.put(step("user:zoe", -200, "exec"))
+        self.assertEqual(self.kinds(-200), [])
+        self.assertEqual(sorted(riskbook._mem["book"]["subjects"]), ["user:bob", "user:zoe"])
 
     def test_a_date_that_holds_is_the_date(self):
         self.assertEqual(self.kinds(200), ["risk_book_clock"])

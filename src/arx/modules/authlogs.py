@@ -393,9 +393,10 @@ def _form_fired(e: dict, ip: str, path: str) -> str:
         return "sure" if e["strong"] or status == 401 else ""
     if status == 200 and _says_failed(path):
         return "sure"
-    if not e["strong"] or status not in (200, 302, 303) or _says_failed(path):
+    if not e["strong"] or status not in (200, 302, 303):
         return ""
-    # con 200 o una redirección, la respuesta no dice si se entró: una oficina entera que entra por la mañana desde una
+    # con 200 o una redirección, la respuesta no dice si se entró (en WordPress 302 es haber entrado, salvo con un
+    # complemento que también redirige al fallar): una oficina entera que entra por la mañana desde una
     # dirección pide además la portada, los estilos, las páginas; quien prueba contraseñas solo manda el formulario
     return "unsure" if _others.get(ip, 0) - e["others0"] < e["n"] // 2 else ""
 
@@ -688,7 +689,7 @@ def scan(now: float | None = None, services: dict | None = None, journal: dict |
             if verdict == "brute" and not w.get("named") and len(w.get("users") or {}) < CLIENT_USERS:
                 # recién instalado no se sabe todavía quién entra bien desde dónde: el correo de una oficina con la
                 # contraseña cambiada es igual que un ataque a una cuenta. Contra muchas cuentas ya no se parece
-                learning = authsvc._base_state()[0] if learning is None else learning
+                learning = authsvc.logins_unknown() if learning is None else learning
                 verdict, cold = ("client", True) if learning else (verdict, False)
             if verdict is None or w.get("fired") in (verdict, "brute") or (w.get("fired") and not w.get("seen")):
                 continue
