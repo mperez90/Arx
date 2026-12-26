@@ -13240,6 +13240,8 @@ ES = {
         "⚠ el gate de Arx no contesta: el cambio está escrito, y el gate lo toma cuando vuelva. Arréglalo:  {cmd}",
     "Arx's gate stopped answering before taking the change: nothing was changed. Fix it and repeat the command:  {cmd}":
         "el gate de Arx dejó de contestar antes de tomar el cambio: no se cambió nada. Arréglalo y repite la orden:  {cmd}",
+    "ℹ Arx's gate was stopped and it is the one that checks the accounts: starting it for this…":
+        "ℹ el gate de Arx estaba parado y es quien comprueba las cuentas: se arranca para esto…",
     "Arx's gate did not take the change ({why}): nothing was changed":
         "el gate de Arx no tomó el cambio ({why}): no se cambió nada",
     "the accounts file":

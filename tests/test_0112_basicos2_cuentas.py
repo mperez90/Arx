@@ -89,5 +89,55 @@ class WithoutAccounts(_Accounts):
         self.assertIs(config.load_config_disk()["flood"]["enabled"], False)
 
 
+class TheGateComesBackToRemoveArx(unittest.TestCase):
+    def bring(self, unit, answers=(True,), wrote=True):
+        calls, answers = [], iter(answers)
+        with mock.patch.object(accounts, "_gate_unit_state", lambda: unit), \
+                mock.patch.object(accounts, "gate_rules", lambda: next(answers)), \
+                mock.patch.object(gate, "install_unit", lambda: calls.append("unit") or wrote), \
+                mock.patch.object(gate, "systemctl", lambda *a: calls.append(a[0]) or True), \
+                mock.patch.object(gate.time, "sleep", lambda s: None), contextlib.redirect_stderr(io.StringIO()):
+            return gate.bring_back(), calls
+
+    def test_without_its_unit_it_is_written_and_started(self):
+        self.assertEqual(self.bring(("not-found", "inactive"), (False, False, True)),
+                         (True, ["unit", "daemon-reload", "start"]))
+
+    def test_stopped_it_is_started_and_never_enabled(self):
+        self.assertEqual(self.bring(("loaded", "inactive")), (True, ["daemon-reload", "start"]))
+
+    def test_running_without_an_answer_or_unknown_it_is_left_alone(self):
+        for unit in (("loaded", "active"), ("loaded", "deactivating"), ("", "")):
+            self.assertEqual(self.bring(unit), (False, []))
+
+    def test_the_permit_asks_for_it_before_the_account(self):
+        import argparse
+        from arx import cli
+        order = []
+        ns = argparse.Namespace(check=None, remove=True, to=None)
+        for n in ("mark_refused", "refused", "file", "status", "digest"):
+            setattr(ns, n, None)
+        with mock.patch.object(os, "geteuid", lambda: 0), mock.patch.object(accounts, "governed", lambda: True), \
+                mock.patch.object(accounts, "gate_state", lambda: "silent"), \
+                mock.patch.object(gate, "bring_back", lambda: order.append("gate")), \
+                mock.patch.object(accounts, "authorize_creds", lambda *a, **k: order.append("cuenta")):
+            self.assertEqual(cli.cmd_authorize_upgrade(ns), 1)
+        self.assertEqual(order, ["gate", "cuenta"])
+
+
+class NothingLeftToHold(unittest.TestCase):
+    def nothing(self, governed=False, there=False, gone=True):
+        with mock.patch.object(accounts, "governed", lambda: governed), \
+                mock.patch.object(service.os.path, "lexists", lambda p: there), \
+                mock.patch.object(selfprotect, "unit_gone", lambda u: gone):
+            return service._nothing_to_hold()
+
+    def test_only_without_accounts_and_with_nothing_of_arx_running(self):
+        self.assertTrue(self.nothing())
+        self.assertFalse(self.nothing(governed=True))
+        self.assertFalse(self.nothing(there=True))
+        self.assertFalse(self.nothing(gone=False))
+
+
 if __name__ == "__main__":
     unittest.main()
