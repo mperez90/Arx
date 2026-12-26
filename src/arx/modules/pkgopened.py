@@ -24,7 +24,7 @@ from arx.i18n import tr
 from arx.modules import upgrade_permit as up
 
 BOOK = "package-opened.json"
-SUMS = "package-files"        # lo lee el postrm: «sha256  ruta», rutas relativas a /
+SUMS = "package-files"        # + «.<pid de dpkg>»: uno por operación. Lo lee el postrm: «sha256  ruta»
 MISMATCH = "package-mismatch"  # lo escribe el postrm: las rutas que no cuadraron
 TTL_S = 3600
 KEEP = 8
@@ -108,6 +108,7 @@ def approve(snap, version: str, run=None, pid: int | None = None) -> dict | None
     item = {"ver": version, "sha256": snap.sha256, **got, "mgr": [asker[1], st[1]] if st else None,
             "until": time.time() + TTL_S, "plazo": obstime.stamp(TTL_S)}
     _save([i for i in _load() if i.get("sha256") != snap.sha256 or i.get("mgr") != item["mgr"]][-(KEEP - 1):] + [item])
+    _write_sums(item)      # ya: una reparación tras un corte no llama al prerm, y su postrm también comprueba
     return item
 
 
@@ -148,26 +149,35 @@ def _version_in(cidir: str) -> str | None:
 
 
 def _write_sums(item: dict) -> None:
-    p = _file(SUMS)
+    """La lista para el postrm, solo para esta operación: la primera línea dice la versión y qué dpkg (pid y nacimiento),
+    y el postrm la usa si las dos son las suyas."""
+    if not item.get("mgr"):
+        return
+    pid, born = item["mgr"]
+    p = _file(f"{SUMS}.{pid}")
     if not p:
         return
-    body = "".join(f"{d}  {n}\n" for n, d in sorted(item["data"].items()) if "\n" not in n and "\\" not in n)
+    body = f"# {item['ver']} {pid} {born}\n" + "".join(f"{d}  {n}\n" for n, d in sorted(item["data"].items()) if "\n" not in n and "\\" not in n)
     config.write_file(p, os.fsencode(body))
 
 
 def _late_approval(cur: dict, run) -> tuple[bool, str, dict | None]:
-    """El gancho no dejó nada apuntado: se mira ahora el paquete que nombra este dpkg, si sus guiones son estos."""
+    """El gancho no dejó nada apuntado: se mira ahora el paquete que nombra este dpkg, si sus guiones son estos. Sin
+    respuesta (ni mensaje ni apunte), lo primero dice si hubo un paquete que no se pudo leer."""
     try:
         found = up.transaction_packages(strict=True)
     except ValueError:
         found = []
+    unread = False
     for path, v in found:
         snap = up.snap_of(path)
         got = contents(snap, run) if snap else None
-        if got and got["ctrl"] == cur:
+        if got is None:
+            unread = True
+        elif got["ctrl"] == cur:
             ok, msg = up.check("upgrade", v, background=True, path=path)
             return ok, msg, (approve(snap, v, run) if ok else None)
-    return False, "", None
+    return unread, "", None
 
 
 def control(cidir: str, run=None) -> tuple[bool, str]:
@@ -176,7 +186,7 @@ def control(cidir: str, run=None) -> tuple[bool, str]:
     if cur is None:
         return True, ""
     items = _mine(_load())
-    for i in items:
+    for i in reversed(items):
         if i.get("ctrl") == cur:
             _write_sums(i)
             return True, ""
@@ -192,7 +202,12 @@ def control(cidir: str, run=None) -> tuple[bool, str]:
         _write_sums(item)
     if item or msg:
         return ok, msg
-    return up.check("upgrade", ver, background=True)
+    unread = ok
+    ok, msg = up.check("upgrade", ver, background=True)
+    if unread and not ok:   # no es que no valga: no se ha podido mirar (dpkg-deb no acabó a tiempo, un disco muy cargado…)
+        msg = "arx: " + tr("the Arx package ({to}) could not be read to check it, and nothing was changed: run the same "
+                           "command again", to=str(ver or "?")[:60])
+    return ok, msg
 
 
 def after(info: str = "/var/lib/dpkg/info", version: str | None = None) -> list[str]:

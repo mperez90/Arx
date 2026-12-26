@@ -17,10 +17,34 @@ T=""; command -v timeout >/dev/null 2>&1 && T="timeout -k 5 $GUARD_TIMEOUT"
 # 0.1.3: los guiones de los paquetes instalados (prerm, postrm…) son lo que dpkg va a ejecutar ahora. Si alguno es
 # posterior a la última vez que Arx los miró, se le pregunta: avisa del que ya no es el del paquete. Nunca para a dpkg.
 SCRIPTS_STAMP=/run/arx/pkg-scripts.stamp
+SCRIPTS_WAITED=/run/arx/pkg-scripts.waited
+stat_field() { sed 's/^.*) /- - /' "/proc/$1/stat" 2>/dev/null | cut -d' ' -f"$2"; }   # el nombre puede llevar espacios
+dpkg_pid() {   # el dpkg que lanza este gancho
+  p=$PPID
+  for _ in 1 2 3 4 5; do
+    [ "$(cat "/proc/$p/comm" 2>/dev/null)" = dpkg ] && break
+    p=$(stat_field "$p" 4); [ "${p:-0}" -gt 1 ] 2>/dev/null || return 0
+  done
+  echo "$p"
+}
+# 0.1.3: la lista de ficheros de un paquete vale para el dpkg que la pidió (la usa el postrm): las de otros que ya no
+# corren (uno cortado a mitad) se quitan al empezar cada operación
+for l in /run/arx/package-files /run/arx/package-files.*; do
+  [ -f "$l" ] || continue
+  read -r _ _ lp lb < "$l" || lb=""
+  [ -n "${lb:-}" ] && [ "$(stat_field "$lp" 22)" = "$lb" ] || rm -f -- "$l"
+done
 if [ -f "$SCRIPTS_STAMP" ] && [ -n "$(find /var/lib/dpkg/info -maxdepth 1 -cnewer "$SCRIPTS_STAMP" \( -name '*.preinst' \
     -o -name '*.postinst' -o -name '*.prerm' -o -name '*.postrm' -o -name '*.config' -o -name '*.triggers' \) \
     -print 2>/dev/null | head -n 1)" ]; then
-  $T /usr/bin/arx authorize-upgrade --check scripts </dev/null || true
+  # Un solo tope para toda la transacción (la orden que lanza a dpkg, que con apt son varias operaciones): si Arx no
+  # contestó en una, en las demás no se le vuelve a preguntar.
+  S=""; command -v timeout >/dev/null 2>&1 && S="timeout -k 1 5"
+  tx=$(dpkg_pid); tx=$(stat_field "$tx" 4); tx="$tx $(stat_field "$tx" 22)"
+  if [ "$(cat "$SCRIPTS_WAITED" 2>/dev/null)" != "$tx" ] || [ -z "$(find "$SCRIPTS_WAITED" -mmin -30 2>/dev/null)" ]; then
+    rc=0; $S /usr/bin/arx authorize-upgrade --check scripts </dev/null || rc=$?
+    if [ "$rc" = 124 ] || [ "$rc" = 137 ]; then (umask 077; printf '%s\n' "$tx" > "$SCRIPTS_WAITED") 2>/dev/null || true; fi
+  fi
 fi
 case "${DPKG_HOOK_ACTION:-}" in remove|configure|triggers|trigproc) exit 0 ;; esac
 # Con cuentas (revisión 0.1.2, S-H3), un tope agotado es «negado»: la lentitud se puede provocar (un DNS lento, la

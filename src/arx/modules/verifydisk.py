@@ -280,6 +280,10 @@ def dpkg_check(disk: Disk) -> dict | None:
     conf = _dpkg_conffiles(disk)
     div = _diversions(disk)
     owned: set[str] = {disk.canon(to) for to, _by in div.values()}
+
+    def lists(by: str, name: str) -> bool:
+        return any(name in textlines((disk.read(f"/var/lib/dpkg/info/{n}") or b"").decode("utf-8", "surrogateescape"))
+                   for n in info if n.endswith(".list") and n[:-5].partition(":")[0] == by.partition(":")[0])
     changed, checked = [], 0
     for name in sorted(info):
         if name.endswith(".list"):
@@ -296,7 +300,7 @@ def dpkg_check(disk: Disk) -> dict | None:
             path = "/" + rel
             if path in conf:
                 continue
-            path = pkgdb.placed(path, pkg, div)
+            path = pkgdb.placed(path, pkg, div, lambda p: disk.stat(p) is not None, lists)
             got = disk.hash(path, "md5")
             if got is None:
                 continue          # ausente: los docs y las traducciones se excluyen en muchas imágenes

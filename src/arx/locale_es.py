@@ -7897,6 +7897,16 @@ ES = {
         '{by} permitió quitar Arx durante 15 min',
     '{by} allowed going back to Arx {to} for 15 min':
         '{by} permitió volver a Arx {to} durante 15 min',
+    'the Arx package ({to}) could not be read to check it, and nothing was changed: run the same command again':
+        'el paquete de Arx ({to}) no se pudo leer para comprobarlo y no se ha cambiado nada: repite la misma orden',
+    'nothing to check: Arx was not installed here with dnf5':
+        'nada que mirar: Arx no se instaló aquí con dnf5',
+    'dnf5 asks Arx before it installs an Arx package':
+        'dnf5 pregunta a Arx antes de instalar un paquete de Arx',
+    'dnf5 does not ask Arx before it installs an Arx package (the plugin libdnf5-plugin-actions is not installed); the Arx package itself still checks it':
+        'dnf5 no pregunta a Arx antes de instalar un paquete de Arx (no está el complemento libdnf5-plugin-actions); el propio paquete de Arx sigue comprobándolo',
+    'dnf5 asks Arx before it installs an Arx package, but this version of libdnf5-plugin-actions cannot stop the transaction (5.2.11 or newer can); the Arx package itself still checks it':
+        'dnf5 pregunta a Arx antes de instalar un paquete de Arx, pero esta versión de libdnf5-plugin-actions no puede parar la transacción (desde la 5.2.11, sí); el propio paquete de Arx sigue comprobándolo',
     'the Arx package that dpkg opened is not the one that was checked ({to}): refused':
         'el paquete de Arx que abrió dpkg no es el que se comprobó ({to}): negado',
     'the files of an Arx package were not the ones that were checked ({files}): the change was undone':

@@ -244,8 +244,8 @@ UNKNOWN = {"unknown": True}   # la foto de un fichero que no se pudo leer al arr
 SEALED_FILES = ("config", "mode", "pause", "remote")   # los ficheros cuya foto avalada se sella (U1/U4)
 REQUEST_DEADLINE_S = 5.0     # lo que puede tardar en llegar una petición entera
 STALE_GUARD_S = 14 * 60
-PKG_TOOLS = ("dpkg", "rpm", "dnf", "dnf-3", "dnf5", "yum", "microdnf", "apt", "apt-get", "unattended-upgr",
-             "unattended-upgrade", "packagekitd")
+PKG_TOOLS = ("dpkg", "rpm", "dnf", "dnf-3", "dnf4", "dnf5", "dnf-automatic", "dnf5daemon-server", "yum", "microdnf",
+             "apt", "apt-get", "unattended-upgr", "unattended-upgrade", "packagekitd")
 
 
 PACKAGE_STOP_S = 300.0     # lo que vale el aviso del guardián de que se va por el paquete de Arx (para el gate)

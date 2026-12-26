@@ -295,7 +295,7 @@ def cmd_authorize_upgrade(args: argparse.Namespace) -> int:
         # Sin poder leerla, como hasta ahora: con cuentas, negado
         import sys
         try:
-            found = up.transaction_packages(strict=True)
+            found = up.transaction_packages(strict=True) or up.asking_packages()
         except ValueError:
             found = []
         for path, v in found:

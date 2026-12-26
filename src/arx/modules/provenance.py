@@ -210,7 +210,8 @@ def verify_package_why(pkg: str, root: str | None = None) -> tuple[tuple[list[st
         return None, "unreadable"
     changed, missing, checked = [], [], 0
     for rel, digest in parsed.items():
-        rel = pkgdb.placed("/" + rel, pkg, div).lstrip("/")
+        there = (lambda p: bool(at := os.path.join(root, p.lstrip("/"))) and os.path.lexists(at))
+        rel = pkgdb.placed("/" + rel, pkg, div, there).lstrip("/")
         path = os.path.join(root, rel)
         if not os.path.lexists(path):
             missing.append("/" + rel)

@@ -1664,6 +1664,28 @@ def check_yara(c: dict) -> dict:
                                  "other files", n=len(fs)))
 
 
+DNF5 = "/usr/bin/dnf5"
+DNF5_ACTIONS = "/etc/dnf/libdnf5-plugins/actions.d/arx.actions"
+
+
+def check_dnf5(c: dict) -> dict:
+    """0.1.3: dnf5 pregunta a Arx por su complemento de acciones (packaging/dnf5-actions). Lo que falte, dicho."""
+    if not os.path.exists(DNF5) or not runcmd.tool("rpm") or not (_run(["rpm", "-q", "arx"]) or (1,))[0] == 0:
+        return _check("dnf5", OK, tr("nothing to check: Arx was not installed here with dnf5"))
+    try:
+        with open(DNF5_ACTIONS, encoding="utf-8", errors="replace", newline="\n") as f:
+            text = f.read(65536)
+    except OSError:
+        return _check("dnf5", WARN, tr("dnf5 does not ask Arx before it installs an Arx package (the plugin "
+                                       "libdnf5-plugin-actions is not installed); the Arx package itself still checks it"),
+                      "sudo dnf install libdnf5-plugin-actions")
+    if "raise_error" not in text:
+        return _check("dnf5", WARN, tr("dnf5 asks Arx before it installs an Arx package, but this version of "
+                                       "libdnf5-plugin-actions cannot stop the transaction (5.2.11 or newer can); the Arx "
+                                       "package itself still checks it"), "sudo dnf upgrade dnf5 libdnf5-plugin-actions")
+    return _check("dnf5", OK, tr("dnf5 asks Arx before it installs an Arx package"))
+
+
 CHECKS = (("version", check_version), ("service", check_service), ("gate_pin", check_gate_pin), ("gate_secrets", check_gate_secrets),
           ("peer_identity", check_peer_identity), ("exec_watch", check_exec_watch),
           ("file_watch", check_file_watch), ("vitals", check_vitals), ("auditd", check_auditd), ("maintenance", check_maintenance),
@@ -1674,7 +1696,8 @@ CHECKS = (("version", check_version), ("service", check_service), ("gate_pin", c
           ("blocks", check_blocks), ("fuse", check_fuse), ("packages", check_packages), ("log_anchor", check_log_anchor),
            ("tpm", check_tpm), ("switches", check_kernel_switches), ("kshield", check_kshield),
            ("privileged", check_privileged), ("valuable", check_valuable), ("own_sockets", check_own_sockets),
-           ("dns_boot", check_dns_boot), ("samba", check_samba), ("yara", check_yara))
+           ("dns_boot", check_dns_boot), ("samba", check_samba), ("yara", check_yara),
+           ("dnf5", check_dnf5))
 
 
 # ── ejecución y salida ───────────────────────────────────────────────────────

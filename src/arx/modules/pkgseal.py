@@ -1045,7 +1045,7 @@ def _scripts_stamp(started_ns: int) -> None:
         path = base / SCRIPTS_STAMP
         config.write_file(path, "")
         os.utime(path, ns=(started_ns, started_ns))
-    except Exception:  # noqa: BLE001 - sin la marca, el gancho pregunta siempre
+    except Exception:  # noqa: BLE001 - sin la marca, el gancho no pregunta y lo mira la pasada del servicio
         pass
 
 
@@ -1067,6 +1067,8 @@ def hook_scripts() -> list[dict]:
     if new and said_path is not None:
         with contextlib.suppress(Exception):
             config.write_file(said_path, json.dumps((said + [f["item"] for f in new])[-500:]))
+    if not new:
+        _scripts_stamp(started)     # todo lo que hay está dicho: hasta que cambie otro guion no se vuelven a leer
     return new
 
 

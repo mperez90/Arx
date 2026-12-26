@@ -655,9 +655,10 @@ def pkg_kind(path: str) -> str:
 
 
 MANAGER_BINS = ("/usr/bin/dpkg", "/usr/bin/rpm", "/usr/bin/apt", "/usr/bin/apt-get", "/usr/bin/microdnf",
-                "/usr/bin/dnf5", "/usr/libexec/packagekitd", "/usr/lib/packagekit/packagekitd")
-MANAGER_SCRIPTS = ("/usr/bin/dnf", "/usr/bin/dnf-3", "/usr/bin/yum", "/usr/bin/unattended-upgrade",
-                   "/usr/bin/unattended-upgrades")
+                "/usr/bin/dnf5", "/usr/bin/dnf5daemon-server", "/usr/libexec/packagekitd",
+                "/usr/lib/packagekit/packagekitd")
+MANAGER_SCRIPTS = ("/usr/bin/dnf", "/usr/bin/dnf-3", "/usr/bin/dnf4", "/usr/bin/yum", "/usr/bin/dnf-automatic",
+                   "/usr/bin/unattended-upgrade", "/usr/bin/unattended-upgrades")
 
 
 def _manager_idents() -> set:
@@ -744,6 +745,43 @@ def transaction_packages(proc: str = "/proc", run=None, strict: bool = False) ->
     """L3-5: como transaction_targets, con la ruta de cada paquete: [(ruta, versión)] (ruta None si no se sabe)."""
     return [(None, x) if isinstance(x, str) else tuple(x)
             for x in transaction_targets(proc, run, strict, with_paths=True)]
+
+
+def asking_packages(proc: str = "/proc", run=None) -> list[tuple[str, str]]:
+    """[(ruta, versión)] de los paquetes de Arx que tiene abiertos quien instala, aunque su programa no sea de los gestores
+    conocidos (uno que usa la biblioteca de rpm): el más cercano de los padres de esta orden que tenga alguno. Uno que no
+    se puede leer es ValueError, como en `transaction_targets`."""
+    from arx.modules import selfprotect
+    pid = os.getppid()
+    for _ in range(ASK_DEPTH):
+        if pid <= 1:
+            break
+        paths = set()
+        try:
+            fds = os.listdir(f"{proc}/{pid}/fd")
+        except OSError:
+            fds = []
+        for fd in fds[:4096]:
+            try:
+                t = os.readlink(f"{proc}/{pid}/fd/{fd}")
+            except OSError:
+                continue
+            if t.startswith("/") and selfprotect.arx_package_file(t):
+                paths.add(t)
+        if len(paths) > MAX_PACKAGES:
+            raise ValueError("too many packages")
+        if paths:
+            out = []
+            for path in sorted(paths):
+                snap = snapshot(path)
+                v = _package_version(snap.path, run) if snap else None
+                if not v:
+                    raise ValueError("unreadable package")
+                out.append((snap.path, v))
+            return out
+        st = selfprotect._stat(pid)
+        pid = st[0] if st else 0
+    return []
 
 
 def transaction_targets(proc: str = "/proc", run=None, strict: bool = False, with_paths: bool = False) -> list:

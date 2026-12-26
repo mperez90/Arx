@@ -148,8 +148,11 @@ class Dpkg(unittest.TestCase):
         self.assertEqual(pkgseal.hook_scripts(), [])
         self.assertTrue(os.path.exists(os.path.join(self.run, pkgseal.SCRIPTS_STAMP)))
         self.write("prerm", "#!/bin/sh\necho other\n")
+        stamp = os.path.join(self.run, pkgseal.SCRIPTS_STAMP)
+        os.utime(stamp, (1, 1))
         self.assertEqual([f["sev"] for f in pkgseal.hook_scripts()], ["high"])
         self.assertEqual(pkgseal.hook_scripts(), [])
+        self.assertGreater(os.stat(stamp).st_mtime, 1)        # ya está dicho: no se vuelve a leer hasta otro cambio
         with open(os.path.join(self.run, pkgseal.SCRIPTS_SAID)) as f:
             self.assertEqual(len(json.load(f)), 1)
 

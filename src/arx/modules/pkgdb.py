@@ -326,6 +326,33 @@ def _same_package(a: str, b: str) -> bool:
     return a.partition(":")[0] == b.partition(":")[0]
 
 
+def _lists(pkg: str, name: str) -> bool:
+    """¿Trae ese paquete un fichero con ese nombre? De su lista, sin procesos. Sin lista (un paquete a medias), no."""
+    try:
+        files = [n for n in os.listdir(INFO_DIR) if n.endswith(".list") and _same_package(n[:-5], pkg)]
+    except OSError:
+        return False
+    for n in files:
+        try:
+            with open(os.path.join(INFO_DIR, n), "rb") as fh:
+                if name in fh.read().decode("utf-8", "surrogateescape").split("\n"):
+                    return True
+        except OSError:
+            continue
+    return False
+
+
+def _there(path: str) -> bool:
+    return os.path.lexists(path)
+
+
+def moved(name: str, to: str, by: str, there=None, lists=None) -> bool:
+    """¿Ha apartado ya ese desvío el fichero? `dpkg-divert` sin `--rename` solo lo apunta: el fichero sigue en su sitio
+    hasta que dpkg vuelve a instalar el paquete. Está apartado si hay algo en el destino, o si el nombre original lo ocupa
+    ya el fichero del paquete que lo desvió."""
+    return (there or _there)(to) or (by != ":" and (lists or _lists)(by, name))
+
+
 def listed(path: str) -> list[tuple[str, str | None, str | None]]:
     """Con qué nombres puede traer un paquete el fichero que hay en `path`: [(nombre, solo este paquete, todos menos
     este)], el más probable primero. Sin desvíos, las variantes de la ruta y cualquier paquete."""
@@ -333,11 +360,11 @@ def listed(path: str) -> list[tuple[str, str | None, str | None]]:
     if not div:
         return [(v, None, None) for v in variants(path)]
     back = {to: orig for orig, (to, _by) in div.items()}
-    out = []
+    out: list[tuple[str, str | None, str | None]] = []
     for v in variants(path):
         if v in back:                                    # lo apartó un desvío: su dueño lo llama por el original
             out.append((back[v], None, div[back[v]][1]))
-        out.append((v, div[v][1], None) if v in div else (v, None, None))
+        out.append((v, div[v][1], None) if v in div and moved(v, *div[v]) else (v, None, None))
     return out
 
 
@@ -350,10 +377,11 @@ def names(path: str, pkg: str) -> list[str]:
     return list(dict.fromkeys(n for n, only, but in listed(path) if _fits(pkg, only, but)))
 
 
-def placed(name: str, pkg: str, div: Mapping[str, tuple[str, str]] | None = None) -> str:
-    """Dónde está en el disco el fichero que `pkg` lista como `name`: ahí, o adonde lo apartó el desvío de otro."""
+def placed(name: str, pkg: str, div: Mapping[str, tuple[str, str]] | None = None, there=None, lists=None) -> str:
+    """Dónde está en el disco el fichero que `pkg` lista como `name`: ahí, o adonde lo apartó el desvío de otro. `there`
+    y `lists`, para mirarlo en otra raíz o en otro disco."""
     to = (diversions() if div is None else div).get(name)
-    return name if to is None or _same_package(pkg, to[1]) else to[0]
+    return name if to is None or _same_package(pkg, to[1]) or not moved(name, *to, there, lists) else to[0]
 
 
 def _pick(path_names: list[tuple[str, str | None, str | None]], found: Mapping[str, list[str]]) -> str | None:

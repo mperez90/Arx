@@ -56,9 +56,9 @@ def rpm_trigger() -> str:
                           check=True).stdout
     from _pkg_scripts import inline
     spec = inline(spec)
-    head = "\n%triggerprein -- arx <= %{version}-%{release}\n"
+    head = "\n%triggerprein -- arx\n"
     assert spec.count(head) == 1
-    return "#!/bin/sh\n" + spec.split(head, 1)[1].split("\n%postun\n", 1)[0] + "\n"
+    return "#!/bin/sh\n" + spec.split(head, 1)[1].split("\n%postun\n", 1)[0].replace("%%", "%") + "\n"
 
 
 class _Down(_Scripts):
@@ -290,6 +290,41 @@ class TheRpmDowngrade(_Down):
         self.assertEqual(r.returncode, 1)
         self.assertEqual(self.state("arx-gate.service"), "active")
         self.assertTrue(os.path.exists(self.gdropin))
+
+    def rpm(self, *, cmp_new="0"):
+        """rpm de mentira: instalada la 0.1.3-1; `cmp_new`, lo que da comparar la que se instala con ella."""
+        p = os.path.join(self.bin, "rpm")
+        with open(p, "w") as f:
+            f.write('#!/bin/sh\ncase "$*" in *vercmp*"\'0.1.3-1\', \'0.1.3-1\'"*) echo 0 ;; *vercmp*) echo %s ;; '
+                    '"-q "*) echo 0.1.3-1 ;; *) exit 1 ;; esac\n' % cmp_new)
+        os.chmod(p, 0o755)
+
+    def stays(self, rc):
+        r, calls = self.run_script(rpm_trigger())
+        self.assertEqual(r.returncode, rc, r.stderr)
+        self.assertEqual([self.state(u) for u in ("arx.service", "arx-gate.service")], ["active"] * 2)
+        self.assertTrue(os.path.exists(self.gdropin))
+        self.assertIn("arx authorize-upgrade --check upgrade", calls)
+
+    def test_the_same_version_again_does_not_stop_arx(self):
+        self.rpm()
+        self.put("arx.check.out", "0.1.3-1")
+        self.stays(0)
+
+    def test_a_newer_one_is_checked_and_its_own_scripts_do_the_rest(self):
+        self.rpm(cmp_new="1")
+        self.put("arx.check.out", "0.1.4-1")
+        self.stays(0)
+        self.put("arx.check.rc", "3")
+        self.stays(1)
+
+    def test_no_answer_about_a_newer_one(self):
+        self.rpm(cmp_new="1")
+        self.put("arx.check.out", "0.1.4-1")
+        self.put("arx.check.rc", "124")
+        self.stays(0)
+        self.governed()
+        self.stays(0)                      # el permiso de una cuenta es para las anteriores
 
 
 class TheGateLeavesOnlyForTheTransactionThatUsedThePermit(unittest.TestCase):

@@ -1,0 +1,28 @@
+#!/bin/sh
+# Arx (0.1.3): lo que hace que dnf5 pregunte a Arx antes de instalar un paquete de Arx. Lo llama el .rpm cuando cambia Arx o
+# el complemento de acciones de dnf5 (libdnf5-plugin-actions), y escribe el fichero que ese complemento entiende: dnf5 no
+# arranca con una opción que no conoce, y `raise_error` (que la negativa pare la transacción) está desde 5.2.11. En uno
+# anterior la pregunta se hace igual y quien para el paquete es el %triggerprein del .rpm. Sin el complemento, no hay fichero.
+# La primera línea lleva el sha256 del resto: si alguien lo cambió, se queda como está.
+TEMPLATE=/usr/lib/arx/dnf5-arx.actions
+DIR=/etc/dnf/libdnf5-plugins/actions.d
+F=$DIR/arx.actions
+MARK="# Written by Arx; if you change it, Arx leaves it as it is. sha256 of the rest: "
+sum() { sha256sum | cut -d ' ' -f 1; }
+if [ -e "$F" ] || [ -L "$F" ]; then
+  [ -f "$F" ] && [ ! -L "$F" ] && [ "$(head -n 1 "$F")" = "$MARK$(tail -n +2 "$F" | sum)" ] || exit 0
+fi
+if ! have=$(rpm -q --qf '%{VERSION}\n' libdnf5-plugin-actions 2>/dev/null); then
+  rm -f "$F"
+  exit 0
+fi
+[ -d "$DIR" ] && [ -r "$TEMPLATE" ] || exit 0
+strict=1
+for v in $have; do          # a mitad de una actualización hay dos: vale lo que entienden las dos
+  case "$v" in *[!A-Za-z0-9.+~^_-]*) strict=0; continue ;; esac
+  lua="%{lua: print(rpm.vercmp('$v', '5.2.11'))}"
+  case "$(rpm --eval "$lua" 2>/dev/null)" in 0|1) ;; *) strict=0 ;; esac
+done
+tmp=$DIR/.arx-actions.$$
+body() { if [ "$strict" = 1 ]; then cat "$TEMPLATE"; else sed 's/ raise_error=1//' "$TEMPLATE"; fi; }
+{ printf '%s%s\n' "$MARK" "$(body | sum)" && body; } > "$tmp" && chmod 0644 "$tmp" && mv -f "$tmp" "$F" || { rm -f "$tmp"; exit 1; }

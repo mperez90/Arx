@@ -348,7 +348,7 @@ late() {   # 124/137: el tope; con cuentas, «negado»
 CI="${DPKG_ADMINDIR:-/var/lib/dpkg}/tmp.ci"
 refused() { rm -f "$CI/prerm"; exit 1; }
 if [ "$1" = "upgrade" ] && [ -n "$2" ]; then
-  rm -f /run/arx/package-files /run/arx/package-mismatch
+  rm -f "/run/arx/package-files.$PPID" /run/arx/package-files /run/arx/package-mismatch
   if [ -d "$CI" ]; then
     rc=0; $T arx authorize-upgrade --check opened --file "$CI" || rc=$?
     if [ "$rc" = 124 ] || [ "$rc" = 137 ]; then
@@ -448,21 +448,37 @@ set -e
 # desempaquetado nunca reemplazó los ficheros viejos (medido: en este punto el zipapp en disco es el anterior),
 # así que se vuelve a arrancar el Arx que corría. Al venir de ≤0.0.8, su postinst abort-upgrade no lo haría.
 @ARX_PKG_STOP@
-case "$1" in abort-upgrade|abort-install) rm -f /run/arx/package-transaction /run/arx/planned-stop ;; esac
+case "$1" in abort-upgrade|abort-install) rm -f /run/arx/package-transaction /run/arx/planned-stop "/run/arx/package-files.$PPID" ;; esac
 # 0.1.3: los ficheros nuevos ya están en su sitio y dpkg aún puede deshacer: tienen que ser los del paquete que se dejó
-# pasar (la lista la dejó el prerm). Uno que no: se sale con error, y dpkg repone los de antes. Un fichero desviado
-# (dpkg-divert) se mira donde está. El postrm del paquete nuevo, que dpkg prueba después, es este mismo.
-SUMS=/run/arx/package-files
+# pasar. La lista la deja Arx (el gancho o el prerm) para este dpkg (su pid y su nacimiento) y esta versión; la de otra
+# operación no vale. Uno que no cuadra: se sale con error, y dpkg repone los de antes. Se compara el resumen, no lo que
+# diga un programa (cambia con el idioma). Un fichero desviado (dpkg-divert) se mira donde está. El postrm del paquete
+# nuevo, que dpkg prueba después, es este mismo.
+SUMS="/run/arx/package-files.$PPID"
+case "$1" in upgrade) to="$2" ;; failed-upgrade) to="$3" ;; *) to="" ;; esac
+if [ "$1" = "upgrade" ] || [ "$1" = "failed-upgrade" ]; then
+  born=$(sed 's/^.*) /- - /' "/proc/$PPID/stat" 2>/dev/null | cut -d' ' -f22) || born=""
+  if [ -s "$SUMS" ] && { read -r _ lv lp lb < "$SUMS" || true; } && \
+     { [ "$lp" != "$PPID" ] || [ -z "$born" ] || [ "$lb" != "$born" ] || { [ -n "$to" ] && [ "$lv" != "$to" ]; }; }; then
+    rm -f "$SUMS"
+  fi
+fi
 if { [ "$1" = "upgrade" ] || [ "$1" = "failed-upgrade" ]; } && [ -s "$SUMS" ] && command -v sha256sum >/dev/null 2>&1; then
   bad=""
-  [ -f /usr/bin/arx ] || bad="usr/bin/arx"
-  for f in $(cd / && sha256sum -c --ignore-missing --quiet "$SUMS" 2>/dev/null | sed -n 's/: FAILED.*$//p'); do
+  sum() { if [ -f "$1" ]; then sha256sum < "$1" | cut -d' ' -f1; fi; }
+  while read -r want f; do
+    [ "$want" = "#" ] && continue
+    if [ ! -e "/$f" ] && [ ! -L "/$f" ]; then     # dpkg puede no ponerlo (path-exclude); el programa, siempre
+      [ "$f" = usr/bin/arx ] && bad="$bad $f"
+      continue
+    fi
+    [ "$(sum "/$f")" = "$want" ] && continue
     real=$(dpkg-divert --truename "/$f" 2>/dev/null) || real=""
-    [ -n "$real" ] || real="/$f"
-    want=$(awk -v f="$f" '$2 == f {print $1}' "$SUMS")
-    [ "$real" != "/$f" ] && { [ ! -e "$real" ] || [ "$(sha256sum < "$real" | cut -d' ' -f1)" = "$want" ]; } && continue
+    if [ -n "$real" ] && [ "$real" != "/$f" ]; then
+      if [ ! -e "$real" ] || [ "$(sum "$real")" = "$want" ]; then continue; fi
+    fi
     bad="$bad $f"
-  done
+  done < "$SUMS"
   if [ -n "$bad" ]; then
     printf '%s\n' $bad > /run/arx/package-mismatch
     msg="arx: the files dpkg unpacked are not the ones of the package that was checked:$bad. The change is undone"

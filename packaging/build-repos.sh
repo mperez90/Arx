@@ -182,6 +182,6 @@ rpmkeys --dbpath "$VERIFY/rpmdb" --define '_pkgverify_level signature' --checksi
 # paquete que rpm 4.16 da por no firmado. Lo que cuenta es la firma de cabecera v4 (RSAHEADER), la que leen todos los rpm
 # desde 4.14, y tiene que ser de la llave que firma (id de 16 hex). La CI, además, la verifica con rpm 4.16 (Rocky 9).
 KEYID=$(printf '%s' "${FIRST%!}" | tail -c 16 | tr 'A-F' 'a-f')
-rpm -qp --qf '%{RSAHEADER:pgpsig}\n' "$OUT/rpm/$NAME" 2>/dev/null | grep -qi "key id $KEYID" \
+LC_ALL=C rpm -qp --qf '%{RSAHEADER:pgpsig}\n' "$OUT/rpm/$NAME" 2>/dev/null | grep -qi "key id $KEYID" \
   || { echo "the .rpm has no v4 header signature by $FIRST: rpm 4.x (EL9, Amazon Linux 2023) would see it unsigned"; exit 1; }
 echo "OK: $OUT (apt $VERSION, rpm $NAME) signed by ${SIGNERS[*]}; Valid-Until in ${VALID_DAYS} d"

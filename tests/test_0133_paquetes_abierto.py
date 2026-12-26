@@ -84,8 +84,10 @@ class Opened(unittest.TestCase):
                 f.write(b)
 
     def sums(self):
-        with open(os.path.join(self.run_dir, pkgopened.SUMS), encoding="utf-8") as f:
-            return dict(reversed(ln.split("  ")) for ln in f.read().split("\n") if ln)
+        with open(os.path.join(self.run_dir, pkgopened.SUMS + ".4242"), encoding="utf-8") as f:
+            head, *rest = f.read().split("\n")
+        self.assertEqual(head, "# 9.9.9 4242 7")          # de qué versión y de qué dpkg es
+        return dict(reversed(ln.split("  ")) for ln in rest if ln)
 
     def test_the_package_that_was_checked_goes_on_and_leaves_its_list_of_files(self):
         self.assertIsNotNone(self.approve())
@@ -121,6 +123,21 @@ class Opened(unittest.TestCase):
         with open(p, "w", encoding="utf-8") as f:
             json.dump(d, f)
         self.assertEqual(pkgopened._load(), [])
+
+    def test_without_a_dpkg_that_asks_there_is_no_list(self):
+        with mock.patch.object(up, "asking_manager", lambda pid: None):
+            self.approve()
+        self.assertEqual([n for n in os.listdir(self.run_dir) if n.startswith(pkgopened.SUMS)], [])
+
+    def test_a_package_that_cannot_be_read_again_says_to_repeat_the_command(self):
+        self.extract()
+        with mock.patch.object(up, "transaction_packages", lambda strict=False: [("/gone.deb", "9.9.9")]), \
+                mock.patch.object(up, "snap_of", lambda p: None), \
+                mock.patch.object(up, "check", lambda *a, **k: (False, "no")):
+            ok, msg = pkgopened.control(self.ci, self.run_deb)
+        self.assertFalse(ok)
+        self.assertIn("9.9.9", msg)
+        self.assertRegex(msg, "same command again|misma orden")
 
     def test_nothing_unpacked_is_nothing_to_say(self):
         self.assertEqual(pkgopened.control(os.path.join(self.d, "none"), self.run_deb), (True, ""))
@@ -206,6 +223,13 @@ class Sh(unittest.TestCase):
             f.write('{"accounts_since": 1}')
         self.assertEqual(self.ask("0.1.2-1", RC="124")[0], 1)
         self.assertEqual(self.ask("0.1.4-1", "/c/arx.rpm", RC="124", CMP="1")[0], 0)
+
+    def test_what_rpm_says_when_arx_is_not_installed_is_no_version(self):
+        for said in ("package arx is not installed", "el paquete arx no esta instalado", "arx-0.0.1-1"):
+            self.put("rpm", 'case "$1" in -q) echo "%s"; exit 1 ;; --eval) echo 1 ;; esac' % said)
+            open(self.calls, "w").close()
+            rc, calls, _ = self.ask("0.1.4-1", RC="3")     # nada instalado: no es una mayor, se pregunta
+            self.assertEqual((rc, calls != ""), (1, True), said)
 
     def test_a_newer_one_without_a_file_is_not_asked_and_a_downloaded_one_is_found(self):
         self.assertEqual(self.ask("0.1.4-1", CMP="1", RC="3")[:2], (0, ""))

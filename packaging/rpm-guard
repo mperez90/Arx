@@ -13,7 +13,8 @@ governed() { grep -qs '"accounts_since"' /etc/arx/config.json || grep -qs '"acco
   || grep -qs '"governs": *true' /var/lib/arx/gate-auth.json; }
 enforced() { grep -qsE '^[[:space:]]*(sk-|ssh-|ecdsa-)' /usr/lib/arx/keys/maintainers /var/lib/arx/maintainers.pinned; }
 higher=0
-cur=$($T rpm -q --qf '%{VERSION}-%{RELEASE}\n' arx 2>/dev/null | tail -n 1) || cur=""
+cur=$($T rpm -q --qf '%{VERSION}-%{RELEASE}\n' arx 2>/dev/null) || cur=""   # sin Arx, rpm lo dice por la salida: decide su código
+cur=$(printf '%s\n' "$cur" | tail -n 1)
 case "$v$cur" in *[!A-Za-z0-9.+~^_-]*) ;; *)
   lua="%{lua: print(rpm.vercmp('$v', '$cur'))}"
   [ -n "$cur" ] && cmp=$(rpm --eval "$lua" 2>/dev/null) && [ "$cmp" = 1 ] && higher=1 ;;

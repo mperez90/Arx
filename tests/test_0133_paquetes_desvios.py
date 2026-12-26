@@ -77,8 +77,41 @@ class Host(unittest.TestCase):
                 mock.patch.object(pkgdb, "_q", lambda argv, timeout, ok=(0,): out):
             self.assertEqual(pkgdb.owners([TOOL, REAL]), {TOOL: "wrap", REAL: "base"})
 
+    def on_disk(self, *names):
+        p = mock.patch.object(pkgdb, "_there", lambda path: path in names)
+        p.start()
+        self.addCleanup(p.stop)
+
+    def test_a_diversion_that_did_not_move_the_file_leaves_its_owner(self):
+        """`dpkg-divert --local --no-rename`: el fichero sigue en su sitio y es de su paquete."""
+        self.divert(":")
+        (self.info / "wrap.list").unlink()
+        self.on_disk(TOOL)
+        pkgdb.clear()
+        self.assertEqual(pkgdb.owners([TOOL])[TOOL], "base")
+        self.assertEqual(pkgdb.owners_in_lists([TOOL])[TOOL], "base")
+        self.assertIn(TOOL, pkgdb.names(TOOL, "base"))
+        self.assertEqual(pkgdb.placed(TOOL, "base"), TOOL)
+        self.on_disk(TOOL, REAL)
+        pkgdb.clear()
+        self.assertEqual(pkgdb.placed(TOOL, "base"), REAL)
+
+    def test_the_package_is_checked_where_its_file_is(self):
+        self.divert(":")
+        root = self.d / "root"
+        for rel, data in (("usr/bin/tool", b"base"), ("bin/old", b"old")):
+            (root / rel).parent.mkdir(parents=True, exist_ok=True)
+            (root / rel).write_bytes(data)
+        with mock.patch.object(provenance, "PKG_ROOT", str(root)), \
+                mock.patch.object(provenance, "_md5sums_files", lambda pkg: [str(self.info / f"{pkg}.md5sums")]), \
+                mock.patch.object(provenance, "_sealed_manifest", lambda *a: None):
+            self.assertEqual(provenance.verify_package("base"), ([], []))
+            (root / "usr/bin/tool").write_bytes(b"other")
+            self.assertEqual(provenance.verify_package("base"), ([TOOL], []))
+
     def test_a_local_diversion_leaves_the_name_without_owner(self):
         self.divert(":")
+        self.on_disk(TOOL, REAL)
         (self.info / "wrap.list").unlink()
         self.assertEqual(pkgdb.owners([TOOL, REAL]), {TOOL: None, REAL: "base"})
 
@@ -90,6 +123,7 @@ class Host(unittest.TestCase):
 
     def test_merged_usr_and_diversion_together(self):
         self.divert(":", "/bin/old", "/bin/old.real")
+        self.on_disk("/bin/old.real")
         self.assertEqual(pkgdb.owner("/usr/bin/old.real"), "base")
         self.assertIsNone(pkgdb.owner("/usr/bin/old"))
         self.assertEqual(pkgdb.owner(TOOL), "base")
