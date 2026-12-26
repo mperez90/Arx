@@ -109,6 +109,7 @@ NAMES = {
     "T1546.018": "Event Triggered Execution: Python Startup Hooks",
     "T1552.005": "Unsecured Credentials: Cloud Instance Metadata API",
     "T1542": "Pre-OS Boot",
+    "T1189": "Drive-by Compromise",
     "T1595.003": "Active Scanning: Wordlist Scanning",
     "T1611": "Escape to Host",
     "T1613": "Container and Resource Discovery",
@@ -205,6 +206,8 @@ BY_KIND: dict[str, tuple[str, ...]] = {
     "ctr_runtime_socket": ("T1611", "T1609"),
     "webshell_invoked": ("T1505.003",),
     "web_script_modified": ("T1505.003",),
+    "web_page_modified": ("T1189",),
+    "web_memory_code": ("T1505.003", "T1620"),
     "web_scan": ("T1595.003",),
     "web_attack": ("T1190",),
 }

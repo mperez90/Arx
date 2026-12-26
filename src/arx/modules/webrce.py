@@ -19,8 +19,8 @@ recién soltado ya se está llamando. Dos piezas:
     Si a un script de la cuenta de un sitio le pone la firma otro programa (una tarea programada, un despliegue) o no se vio
     quién: alto, sin mover nada, y una vez por cada línea que no la llevaba antes;
   · el registro de acceso (las mismas líneas que ya lee authsvc, sin releerlas):
-      - una petición con éxito a un script que el servidor web escribió hace menos de 24 h es `webshell_invoked`
-        (crítico): el script a la cuarentena y la IP que lo llama, bloqueada (salvo una IP propia o interna: detrás de
+      - una petición a un script que el servidor web escribió hace menos de 24 h, o la primera que recibe por mucho que
+        lleve ahí (el libro de rutas, webbook), es `webshell_invoked` (crítico con firma): el script a la cuarentena y la IP que lo llama, bloqueada (salvo una IP propia o interna: detrás de
         un proxy inverso todas llegan desde él);
       - una ráfaga de 404 (≥ BURST_404 en un minuto) de una IP es `web_scan` (medio) y los patrones de ataque (Log4Shell,
         recorrer directorios, /etc/passwd, inyección SQL, `<?php` en la URL, escáneres por su agente) son `web_attack`
@@ -41,7 +41,7 @@ import time
 import urllib.parse
 
 from arx import fsname, memo
-from arx.modules import vitals, webroots, webworkers
+from arx.modules import vitals, webapps, webbook, webpages, webroots, webworkers
 
 FAN_CLASS_NOTIF, FAN_CLOEXEC, FAN_NONBLOCK, FAN_UNLIMITED_MARKS = 0x0, 0x1, 0x2, 0x20
 FAN_CLOSE_WRITE, FAN_EVENT_ON_CHILD, FAN_Q_OVERFLOW = 0x8, 0x08000000, 0x4000
@@ -56,8 +56,7 @@ INSIDE_MAX = 2000             # lo que se mira dentro de un directorio recién c
 MARK_NOW_MAX = 2000           # directorios de dentro de uno que llegó hecho que se vigilan en el momento…
 LOOK_NOW_MAX = 50000          # …y entradas que se miran para encontrarlos
 EVENTS_MAX = 1024
-FRESH_TTL_S = 24 * 3600
-FRESH_MAX = 1024
+FRESH_TTL_S = webbook.FRESH_TTL_S
 BURST_404 = 60
 BULK_REWRITE = 20             # scripts reescritos en BULK_WINDOW_S por el servidor web: una actualización
 BULK_WINDOW_S = 300
@@ -67,6 +66,7 @@ TELL_EVERY_S = 3600
 PROXY_MIN_LINES = 50          # con tantas líneas en el minuto, una IP que trae…
 PROXY_SHARE = 0.3             # …esta parte del tráfico parece un proxy: se dice (ronda 3: ya no exime, un atacante
                               # se ganaba la exención con 60 peticiones propias en un sitio con poco tráfico)
+_DEEP = re.compile(r"/(?:node_modules|\.git|\.svn|site-packages|gems)(?:/|$)")
 CONNTRACK = "/proc/net/nf_conntrack"
 SEEN_TRUSTED_LOG, SEEN_WEB_LOG = 1, 2   # conexiones TCP establecidas que se exigen según quién puede escribir el log
 _traffic = {"t0": 0.0, "n": 0}
@@ -75,7 +75,7 @@ _events = webworkers.FairQueue(EVENTS_MAX, lambda ev: (ev.get("uid"), bool(ev.ge
 _doubt = webworkers.FairQueue(EVENTS_MAX, lambda d: (d[0].get("uid"), bool(d[0].get("signature"))),
                               webworkers.missed)   # (aviso, pid, cuándo): aún no se sabe quién escribió
 DOUBT_NS = 5_000_000_000
-_fresh = webworkers.Shares(FRESH_MAX)   # ruta → (cuándo, cuenta, ¿sospechoso?)
+_fresh = webbook._files        # el libro de rutas: quién escribió cada script y cuándo se pidió por primera vez
 _ips: "collections.OrderedDict[str, dict]" = collections.OrderedDict()
 _hits = webworkers.FairQueue(256, lambda h: h.get("path"))
 _by_handle: dict[bytes, set] = {}   # identificador del núcleo → los directorios que lo tienen (dos discos pueden repetirlo)
@@ -110,16 +110,11 @@ def note_fresh(path: str, user: str | None = None, now: float | None = None, ris
     """Un script que el servidor web acaba de escribir (lo llaman webroots y el vigía de fanotify). `risky`: con firma
     de webshell o en un directorio de subidas, donde no va código (si no, un plugin instalado desde el panel y después
     usado se parecería a un webshell en uso)."""
-    now = time.time() if now is None else now
-    with _lock:
-        _fresh.put(path, (now, user, bool(risky)), (user, bool(risky)))
+    webbook.born(path, user, now, risky)
 
 
 def fresh(path: str, now: float | None = None) -> tuple | None:
-    now = time.time() if now is None else now
-    with _lock:
-        hit = _fresh.get(path)
-    return hit if hit and now - hit[0] <= FRESH_TTL_S else None
+    return webbook.recent(path, now)
 
 
 # ── el registro de acceso ────────────────────────────────────────────────────
@@ -164,15 +159,16 @@ def http_line(line: str, now: float | None = None, roots: list[str] | None = Non
         return
     now = time.time() if now is None else now
     ip, method, url, status, ua = m.group(1), m.group(3), m.group(4), int(m.group(5)), m.group(6) or ""
-    if len(_fresh):
-        roots = roots if roots is not None else _roots()
-        for root, path in _candidates(url, roots):
-            hit = fresh(path, now)
+    if webroots.SCRIPT_EXT.search(_decode(url.split("?", 1)[0])) or script_path(url):
+        for root, path in _candidates(url, roots if roots is not None else _roots()):
+            hit = webbook.asked(path, now)
             if hit:
                 _hits.append({"ip": ip, "url": url[:300], "status": status, "path": path, "root": root,
-                              "written": hit[0], "user": hit[1], "risky": hit[2] if len(hit) > 2 else True,
+                              "written": hit[0], "user": hit[1], "risky": hit[2], "late": hit[3],
                               "at": now, "method": method, "log": log})
                 break
+            if status < 400 and not webbook.known(path) and webroots.known(path):
+                webbook.seen_before(path, root, now)
     with _lock:
         _traffic["n"] = _traffic["n"] + 1 if now - _traffic["t0"] <= 60 else 1
         if now - _traffic["t0"] > 60:
@@ -225,7 +221,8 @@ def _web_dirs() -> dict[str, str | None]:
     """{directorio: «dispositivo:inodo»} de las raíces web, según el último barrido (None: cambió hace un momento)."""
     out: dict[str, str | None] = {}
     for root, s in webroots.state().items():
-        for d, sig in list((s.get("dirs") or {}).items())[:MARKS_EACH]:
+        dirs = sorted((s.get("dirs") or {}).items(), key=lambda x: _DEEP.search(x[0]) is not None)   # las dependencias, al final
+        for d, sig in dirs[:MARKS_EACH]:
             out[d] = ":".join(sig.split(":", 2)[:2]) if isinstance(sig, str) else None
         out.setdefault(root, None)
         if len(out) >= MARKS_MAX:
@@ -397,10 +394,12 @@ def handle(fd: int, pid: int, roots: list[str], web_uids: set[int], now: float |
         except OSError:
             return None
     script, sites = webroots.SCRIPT_EXT.search(path) is not None, webworkers.site_uids() - set(web_uids)
-    if not script and not sites:
-        return None
     root = next((r for r in roots if path.startswith(r.rstrip("/") + "/")), None)
     if root is None:
+        return None
+    code = webapps.code(path)      # lo que ejecuta una aplicación de Node, Python, Ruby o Java
+    page = script or code or webpages.PAGE_EXT.search(path) is not None
+    if not page and not sites:
         return None
     try:
         st = os.fstat(fd)
@@ -411,9 +410,15 @@ def handle(fd: int, pid: int, roots: list[str], web_uids: set[int], now: float |
     who = webworkers.writer(pid) if script else webworkers.writer_soon(pid)
     at = time.monotonic_ns()
     webworkers.note(st, who, pid, script)   # también lo que aún no se llama script: un cambio de nombre lo convierte en uno
-    if not script:
+    if not page:
         return None
     uid, exe = _writer(pid)
+    webpages.note(root, path, st, who, uid, exe, pid, at, now, web_uids, code)
+    if not script:
+        if code:
+            webbook.wrote(path, root, who, uid, exe, now)
+        return None
+    webbook.wrote(path, root, "web" if uid in web_uids and who is None else who, uid, exe, now)
     if uid is None:
         uid = st.st_uid   # ya terminó: el dueño del fichero (lo que crea el servidor web es suyo)
     by_web = uid in web_uids or who == "web"
@@ -842,6 +847,8 @@ def sweep(learning: bool, sets: dict, now: float | None = None) -> list[dict]:
                 out.append(webroots._unseen(ev["path"], ev["root"], ev["who"], changed=True))
             continue
         existed = existed and fresh(ev["path"], now) is None
+        if not ev["signature"] and webapps.unpacked(ev["path"], ev["root"]):
+            continue   # el servidor de aplicaciones extrajo el .war que alguien desplegó
         if not existed:   # nuevo: si alguien lo llama por HTTP en 24 h, es un webshell en uso
             note_fresh(ev["path"], user, now, risky=ev["signature"])   # sin firma de webshell no se actúa (S5)
         if ev["signature"]:
@@ -892,12 +899,17 @@ def sweep(learning: bool, sets: dict, now: float | None = None) -> list[dict]:
         risky = h.get("risky", True)
         why_not = block_reason(h["ip"], h.get("log"), h.get("status")) if risky else "no signature"
         internal = why_not is not None
+        late = bool(h.get("late"))
+        days = max(1, int((h["at"] - h["written"]) // 86400))
         busy = proxy_like(h["ip"])
         out.append({
             # sin firma y fuera de las subidas puede ser un plugin recién instalado desde el panel: alto, sin actuar
-            "sev": "crit" if risky else "high", "kind": "webshell_invoked",
-            "detail": tr("{ip} called {url} ({status}): a script the web server itself wrote {m} min ago", ip=h["ip"],
-                         url=h["url"], status=h["status"], m=max(0, int((h["at"] - h["written"]) // 60))),
+            # y la primera petición a uno sin firma de hace días, medio
+            "sev": "crit" if risky else "med" if late else "high", "kind": "webshell_invoked",
+            "detail": tr("{ip} called {url} ({status}): the first request for a script the web server itself wrote {d} "
+                         "days ago", ip=h["ip"], url=h["url"], status=h["status"], d=days) if late else
+            tr("{ip} called {url} ({status}): a script the web server itself wrote {m} min ago", ip=h["ip"],
+               url=h["url"], status=h["status"], m=max(0, int((h["at"] - h["written"]) // 60))),
             "why": (tr("a page that the web server wrote and someone then calls is a webshell being used: code chosen by "
                        "the caller runs inside the server") if risky else
                     tr("a script the web server wrote and someone then calls: a web shell in use, or a plugin just "
@@ -942,6 +954,8 @@ def sweep(learning: bool, sets: dict, now: float | None = None) -> list[dict]:
                 "why": tr("Log4Shell probes, directory traversal, SQL injection or a scanner's own name: logged for "
                           "this address's story; the web server's answer decides whether it worked"),
                 "target": {"ip": ip, "patterns": kinds}, "fp_key": f"web_attack|{ip}"})
+    webbook.check(now)
+    webbook.flush(now)
     return out
 
 

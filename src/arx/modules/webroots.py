@@ -36,7 +36,7 @@ import time
 
 from arx import config, fsname, memo
 from arx.i18n import tr
-from arx.modules import safepath, statsig, webwalk, webworkers
+from arx.modules import safepath, statsig, vitals, webwalk, webworkers
 from arx.textio import textlines
 from arx.statelock import serialized
 
@@ -189,7 +189,29 @@ _SYSTEM_PREFIXES = ("/proc", "/sys", "/dev", "/etc", "/boot", "/bin", "/sbin", "
 
 
 def roots(conf_root: str = "") -> list[str]:
-    """Las raíces web declaradas (y /var/www/*), existentes, sin anidadas ni rutas del sistema."""
+    """Las raíces web: las declaradas y las de lo que sirve una aplicación, por lo que hace su proceso (webapps)."""
+    out = declared(conf_root)
+    if conf_root:
+        return out
+    from arx.modules import webapps
+    try:
+        more = webapps.roots()
+    except Exception as _err:  # noqa: BLE001 - quedan las declaradas
+        vitals.swallowed("webroots.roots", _err)
+        return out
+    # una aplicación que contiene una raíz declarada (su `public`) no la sustituye: la historia de esa raíz sigue donde está
+    for r in more:
+        if not any(r == o or r.startswith(o + "/") or o.startswith(r + "/") for o in out):
+            out.append(r)
+    return sorted(out)[:ROOTS_MAX]
+
+
+def known_roots() -> list[str]:
+    return _roots_now()
+
+
+def declared(conf_root: str = "") -> list[str]:
+    """Las raíces web declaradas (y /var/www/*), existentes, sin anidadas ni rutas del sistema: lo que se sirve tal cual."""
     files = {k: list(v) for k, v in webworkers.conf_files(conf_root).items()}
     for server, patterns in _CONF_GLOBS.items():
         known = set(files.setdefault(server, []))
@@ -199,7 +221,8 @@ def roots(conf_root: str = "") -> list[str]:
         for path in paths:
             for m in _ROOT_RES[server].finditer(webworkers.read_conf(path)):
                 found.append(m.group(1).rstrip("/") or "/")
-    found = list(dict.fromkeys(found))
+    from arx.modules import webapps
+    found = list(dict.fromkeys(found + webapps.pool_roots(conf_root)))
     for top in sorted(glob.glob(conf_root + "/var/www/*")):
         inside = [r for r in found if r.startswith(top + "/")]
         # un directorio que reúne varios sitios (/var/www/vhosts): cada sitio, su raíz y su cupo de directorios
@@ -511,7 +534,7 @@ class _Sweep:
                 continue
             if st.st_ino != ino:
                 _waiting[path] = (st.st_ino, root, new, False)
-                _note_new(path, st)
+                _note_new(path, st, root)
                 continue
             self.script(site, path, st, new, same, path.rpartition("/")[0] not in site.dirs, waited=True)
 
@@ -542,7 +565,7 @@ class _Sweep:
                 continue
             same = isinstance(had, list) and len(had) > 1 and had[1] == st.st_ino
             if site.seeded and not same:   # 0.1.3 (F2): a new script in a web root, whoever wrote it, for the action log
-                _note_new(e.path, st)
+                _note_new(e.path, st, site.root)
             self.script(site, e.path, st, new=had is None, same=same, loose=loose)
         for gone in site.of_dir(d) - present:   # si vuelve, es nuevo otra vez
             site.drop(gone)
@@ -550,6 +573,7 @@ class _Sweep:
     def script(self, site: _Site, path: str, st: os.stat_result, new: bool, same: bool = False, loose: bool = False,
                waited: bool = False) -> None:
         """Un script nuevo (`new`), otro fichero en la misma ruta, o el mismo (`same`) cambiado sin que se viera quién."""
+        from arx.modules import webapps
         root, author = site.root, _author(st, self.uids, self.sites, path, site.root)
         if author is None:
             site.remember(path, st, loose)
@@ -576,6 +600,8 @@ class _Sweep:
             if lines and news(path, root, lines):
                 self.out.append(injected(path, root, st.st_uid))
             return
+        if not lines and webapps.unpacked(path, root):
+            return   # el servidor de aplicaciones extrajo el .war que alguien desplegó
         _fresh(path, bool(lines))   # 0.1.2 · cobertura-red (06-H10): si se llama por HTTP en 24 h; sin firma no se actúa (S5)
         if lines:
             news(path, root, lines)
@@ -651,7 +677,13 @@ NEW_MAX = 256
 _new: list[dict] = []
 
 
-def _note_new(path: str, st: os.stat_result) -> None:
+def _note_new(path: str, st: os.stat_result, root: str = "") -> None:
+    from arx.modules import webbook
+    try:
+        if root and not webbook.known(path):   # nadie avisó de su escritura (llegó con otro nombre, o de otro sitio)
+            webbook.wrote(path, root, webworkers.writer_of(st, path, root), st.st_uid, None, st.st_ctime)
+    except Exception as _err:  # noqa: BLE001 - el libro es un apunte
+        vitals.swallowed("webroots._note_new", _err)
     _new.append({"path": path, "uid": st.st_uid, "ino": st.st_ino, "dev": st.st_dev, "t": st.st_mtime})
     del _new[:-NEW_MAX]
 

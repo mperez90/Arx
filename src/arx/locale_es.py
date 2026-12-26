@@ -15394,4 +15394,60 @@ ES = {
         'NO se contuvo la cuenta {name}: no se pudo hacer nada del plan.',
     'The details, on the server:  arx users contain {name}':
         'El detalle, en el servidor:  arx users contain {name}',
+    'putting the page back is yours to do: only you know which copy is the good one':
+        'devolver la página a su sitio te toca a ti: solo tú sabes qué copia es la buena',
+    'restarting the service clears the code and the evidence with it: keep a copy of the process first':
+        'reiniciar el servicio quita el código y también la prueba: guarda antes una copia del proceso',
+    '{ip} called {url} ({status}): the first request for a script the web server itself wrote {d} days ago':
+        '{ip} llamó a {url} ({status}): la primera petición a un script que escribió el propio servidor web hace {d} días',
+    'code or data that goes to an outside address from a page runs in the browser of every visitor: that is how card numbers and passwords are taken from a site. Look at that file and at who wrote it; if the change is yours: arx accept':
+        'el código de una página que habla con una dirección externa se ejecuta en el navegador de cada visitante: así se roban tarjetas y contraseñas en un sitio. Mira ese fichero y quién lo escribió; si el cambio es tuyo: arx accept',
+    'the program that answers the visitors changed what it runs, and no person or deployment did it: it keeps running after a restart. Compare it with your copy; if it does this on its own: arx accept':
+        'el programa que atiende a los visitantes cambió lo que ejecuta, y no lo hizo ninguna persona ni un despliegue: sigue ahí tras un reinicio. Compáralo con tu copia; si lo hace él solo: arx accept',
+    'the web server put {host}, an outside address that this site never used, in {path}':
+        'el servidor web puso {host}, una dirección externa que este sitio nunca había usado, en {path}',
+    '{path} now uses {host}, an outside address that this site never used, and no person or deployment wrote it':
+        '{path} usa ahora {host}, una dirección externa que este sitio nunca había usado, y no lo escribió ninguna persona ni un despliegue',
+    'the web server rewrote {n} pages of {root} and it was not an update':
+        'el servidor web reescribió {n} páginas de {root} y no era una actualización',
+    'many pages changed at once by the server itself, without a panel update or a deployment: see what they have in common; if the change is yours: arx accept':
+        'muchas páginas cambiadas a la vez por el propio servidor, sin una actualización desde el panel ni un despliegue: mira qué tienen en común; si el cambio es tuyo: arx accept',
+    'an application rewrote its own code: {path}':
+        'una aplicación reescribió su propio código: {path}',
+    'an application wrote new code for itself: {path}':
+        'una aplicación se escribió código nuevo: {path}',
+    'the web server wrote hidden code that runs by itself in {path}':
+        'el servidor web escribió en {path} código oculto que se ejecuta solo',
+    'the file decodes text and runs it: a page of the site has no reason to hide what it does. Compare it with your copy; if the change is yours: arx accept':
+        'el fichero descifra un texto y lo ejecuta: una página del sitio no tiene por qué ocultar lo que hace. Compárala con tu copia; si el cambio es tuyo: arx accept',
+    'the web server replaced the front page of the site: {path}':
+        'el servidor web sustituyó la portada del sitio: {path}',
+    'its title is another one and no deployment did it: a defaced site looks like this. Look at the page; if the change is yours: arx accept':
+        'su título es otro y no lo hizo un despliegue: así se ve un sitio desfigurado. Mira la página; si el cambio es tuyo: arx accept',
+    'the web server added a script to an existing page: {path}':
+        'el servidor web añadió un script a una página que ya existía: {path}',
+    'a page that the server rewrites on its own, with a script it did not have, can be code put in it by someone else. Look at what it loads; if the change is yours: arx accept':
+        'una página que el servidor reescribe por su cuenta, con un script que no tenía, puede llevar código puesto por otro. Mira qué carga; si el cambio es tuyo: arx accept',
+    '{unit}: the application is using code that was deleted after loading it: {path}':
+        '{unit}: la aplicación usa código que se borró después de cargarlo: {path}',
+    'code that lives only in the memory of the process answers visitors and leaves no file to find; it goes away with a restart, and so does the evidence. Keep a copy of the process before restarting the service, then look for how it got in. If it is a tool of yours (monitoring, a library): arx accept':
+        'el código que solo vive en la memoria del proceso atiende a los visitantes sin dejar un fichero que encontrar; se va con un reinicio, y la prueba con él. Guarda una copia del proceso antes de reiniciar el servicio y busca después por dónde entró. Si es una herramienta tuya (monitorización, una biblioteca): arx accept',
+    '{unit}: an agent was loaded into the running Java process, which was not started with one':
+        '{unit}: se cargó un agente en el proceso de Java en marcha, que no arrancó con ninguno',
+    '{unit}: the Node debugger is open on port {port}, and the process was not started with it':
+        '{unit}: el depurador de Node está abierto en el puerto {port}, y el proceso no arrancó con él',
+    '{unit}: the application runs native code from memory, with no file: {path}':
+        '{unit}: la aplicación ejecuta código nativo desde memoria, sin fichero: {path}',
+    '{unit}: the application began to do what it never did: {what}':
+        '{unit}: la aplicación empezó a hacer lo que nunca hacía: {what}',
+    '{unit}: a PHP worker has been on the same request for {m} min, and a script that the web server wrote and someone called then was deleted: {path}':
+        '{unit}: un trabajador de PHP lleva {m} min en la misma petición, y un script que escribió el servidor web y alguien llamó entonces ya está borrado: {path}',
+    '{unit}: a PHP worker has been on the same request for {m} min and started {exe}, which the service had never run':
+        '{unit}: un trabajador de PHP lleva {m} min en la misma petición y lanzó {exe}, que el servicio nunca había ejecutado',
+    'it started {exe}, which it had never run':
+        'lanzó {exe}, que nunca había ejecutado',
+    'it connected to an address it had never used':
+        'se conectó a una dirección que nunca había usado',
+    'and it had just loaded new code after a long time without any':
+        'y acababa de cargar código nuevo tras mucho tiempo sin hacerlo',
 }

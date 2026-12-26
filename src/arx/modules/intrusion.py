@@ -68,7 +68,8 @@ _PRIVESC_GROUPS |= {"polkit"}
 # tipo → (clase, fuerza máxima, táctica)
 _COB_RED = {"imds_access": ("cred", 4, "TA0006"), "beacon": ("c2", 3, "TA0011"), "dns_tunnel": ("c2", 3, "TA0011"),
             "c2_command": ("c2", 3, "TA0011"), "dns_over_https": ("c2", 2, "TA0011"), "ssh_lateral": ("discovery", 3, "TA0008"),
-            "webshell_invoked": ("exec", 4, "TA0002"), "web_script_modified": ("exec", 4, "TA0003")}
+            "webshell_invoked": ("exec", 4, "TA0002"), "web_script_modified": ("exec", 4, "TA0003"),
+            "web_page_modified": ("exec", 3, "TA0003"), "web_memory_code": ("exec", 4, "TA0003")}
 # 0.1.2 · canarios (decisión 5 de la revisión de la pista): el eco externo de un cebo que una cuenta LEYÓ aquí según
 # auditd (canaries.note_audit; nunca un barrido de ≥ 3 cebos ni un programa de respaldo) es una clase propia, fuerza 3,
 # credenciales robadas usadas fuera. Sola no confirma (no es inequívoca: puede ser el administrador probando su cebo);

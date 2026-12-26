@@ -96,7 +96,7 @@ def leaks(webroots: list[str] | None = None, key_dirs=KEY_DIRS) -> list[dict]:
     if webroots is None:
         try:
             from arx.modules import webroots as wr
-            webroots = wr.roots()
+            webroots = wr.declared()   # la carpeta de una aplicación no se sirve tal cual: su .env está en su sitio
         except Exception:  # noqa: BLE001
             webroots = []
     seen = 0

@@ -91,7 +91,7 @@ _ENTRY = frozenset({"sshd", "login", "remote", "cockpit", "xrdp-sesman", "xdm", 
 _UPLOADERS = frozenset({"vsftpd", "ftp", "proftpd", "pure-ftpd", "samba"})   # sus sesiones pueden no tener terminal
 HOSTS, RESOLV = "/etc/hosts", "/etc/resolv.conf"
 _PORT_PIDS = re.compile(r"pid=(\d+)")
-_EMPTY = {"servers": frozenset(), "boxes": frozenset(), "uids": frozenset(), "confs": ()}
+_EMPTY = {"servers": frozenset(), "boxes": frozenset(), "uids": frozenset(), "confs": (), "apps": ()}
 
 _lock = threading.Lock()
 _state: dict = {"at": None, "live": _EMPTY, "declared": frozenset(), "declared_at": None, "track": False}
@@ -229,27 +229,47 @@ def _uid(pid: int) -> int | None:
         return None
 
 
+_listening: dict = {"any": {}}   # pid → los puertos TCP que atiende, de la última vez que se miró
+
+
 def _listeners() -> set[int]:
     """Los procesos que atienden un puerto web, sea cual sea su programa."""
     from arx.modules import recon
     out: set[int] = set()
+    every: dict[int, set[int]] = {}
     for p in recon.collect_ports():
         port = str(p.get("local") or "").rsplit(":", 1)[-1]
-        if str(p.get("proto") or "").startswith("tcp") and port.isdigit() and int(port) in WEB_PORTS:
-            out |= {int(x) for x in _PORT_PIDS.findall(str(p.get("process") or ""))}
+        if str(p.get("proto") or "").startswith("tcp") and port.isdigit():
+            its = {int(x) for x in _PORT_PIDS.findall(str(p.get("process") or ""))}
+            for x in its:
+                every.setdefault(x, set()).add(int(port))
+            if int(port) in WEB_PORTS:
+                out |= its
+    _listening["any"] = every
     return out
 
 
 def scan() -> dict:
-    """{servers, boxes, uids, confs}: las unidades y los contenedores con un servidor web o de PHP, las cuentas de todo lo
-    que sirve webs y los ficheros de configuración con los que corren nginx y Apache."""
-    from arx.modules import containers, proctable
+    """{servers, boxes, uids, confs, apps}: las unidades y los contenedores con un servidor web o de PHP, las cuentas de todo
+    lo que sirve webs, los ficheros de configuración con los que corren nginx y Apache y los procesos que sirven una
+    aplicación, con sus raíces (webapps)."""
+    from arx.modules import containers, egress, proctable, webapps
+    _listening["any"] = {}
     try:
         listening = _listeners()
     except Exception as _err:  # noqa: BLE001 - sin los puertos quedan los programas conocidos
         vitals.swallowed("webworkers.scan", _err)
         listening = set()
     servers, boxes, uids, confs = set(), set(), set(), []
+    apps: list[dict] = []
+    each: collections.Counter = collections.Counter()
+
+    def serving(pid: int, base: str, text: str, uid: int | None) -> None:
+        unit = group_of(_v2(text)) or ""
+        if len(apps) < webapps.APPS_MAX and each[unit] < webapps.APPS_EACH and pid != os.getpid() and \
+                not egress.own(_v2(text)) and (one := webapps.app(pid, base, unit, uid)):
+            each[unit] += 1
+            apps.append(one)
     for pid in proctable.pids():
         exe = (proctable.exe_link(pid) or "").removesuffix(" (deleted)")
         base = os.path.basename(exe)
@@ -257,6 +277,10 @@ def scan() -> dict:
         words = _cmdline(pid).replace(b"\0", b" ") if not server and _RUNTIMES.match(base) else b""
         server = server or (base == "java" and _JAVA_SERVERS.search(words) is not None)
         if not server and pid not in listening and not _APP_SERVERS.search(words):
+            if words and pid in _listening["any"]:   # atiende otro puerto: una aplicación detrás de un proxy
+                text = proctable.cgroup_text(pid) or ""
+                if not containers.identify(text) and (group_of(_v2(text)) or not _v2(text)):
+                    serving(pid, base, text, _uid(pid))
             continue
         text = proctable.cgroup_text(pid) or ""
         box = containers.identify(text)
@@ -271,9 +295,12 @@ def scan() -> dict:
         uid = _uid(pid)
         if uid and not box:
             uids.add(uid)
+        if not box:
+            serving(pid, base, text, uid)
         if uid == 0 and server and not box:
             confs += [c for c in _conf_of(exe, _cmdline(pid)) if c not in confs]
-    return {"servers": frozenset(servers), "boxes": frozenset(boxes), "uids": frozenset(uids), "confs": tuple(confs[:16])}
+    return {"servers": frozenset(servers), "boxes": frozenset(boxes), "uids": frozenset(uids), "confs": tuple(confs[:16]),
+            "apps": tuple(apps)}
 
 
 def refresh(now: float | None = None, force: bool = False) -> dict:
@@ -291,6 +318,11 @@ def refresh(now: float | None = None, force: bool = False) -> dict:
         return _state["live"]
     with _lock:
         _state.update(at=now, live=got, declared=declared, declared_at=_state["declared_at"] if fresh and not force else now)
+    try:
+        from arx.modules import webapps
+        webapps.note(got.get("apps") or ())
+    except Exception as _err:  # noqa: BLE001 - quedan las raíces de antes
+        vitals.swallowed("webworkers.apps", _err)
     try:
         _follow()
     except Exception as _err:  # noqa: BLE001 - sin seguirlos, lo de uno que ya terminó queda sin autor

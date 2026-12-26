@@ -107,6 +107,9 @@ class Web(unittest.TestCase):
     def test_a_404_or_an_old_page_is_not_a_webshell_in_use(self):
         old = self._write("old.php", b"<?php echo 1;")
         webrce.note_fresh(old, None, NOW - 2 * 86400)
+        webrce.http_line(line("203.0.113.66", "/old.php"), NOW - 2 * 86400 + 60, roots=[self.root])   # already in use then
+        webrce.sweep(False, {}, now=NOW - 2 * 86400 + 61)
+        webrce._state["told"].clear()
         webrce.http_line(line("203.0.113.66", "/old.php"), NOW, roots=[self.root])
         self.assertEqual([f for f in webrce.sweep(False, {}, now=NOW + 1) if f["kind"] == "webshell_invoked"], [])
 
