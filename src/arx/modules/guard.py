@@ -95,7 +95,10 @@ _verdict_stats_path = metrics.verdict_stats_path
 
 _SEV_RANK = notify.SEV_RANK
 SUID_EVERY_S = 3600          # el recorrido SUID es caro: cada hora, no cada barrido
-SWITCH_INTERVAL_S = 0.001    # B6: el turno del intérprete en el servicio (ver la medida en las notas de 0.1.2)
+SWITCH_INTERVAL_S = 0.001    # B6: el turno del intérprete en el servicio
+# 1 ms frente a 2 ms, Debian 13 con 2 CPU y dos hilos calculando, tres pasadas de 60 s cada uno: un hilo que despierta
+# sigue con p50 1,2-1,3 ms y p99 5,7-6,8 ms frente a p50 2,2-2,3 ms y p99 10,8-10,9 ms; CPU igual (1,0) y el trabajo
+# hecho no se distingue entre pasadas (5700-10000 frente a 5600-8100 por segundo)
 # ── minuto cero (rc7, punto 4 de Mauricio) ────────────────────────────────────
 # El guardián vigila desde que se instala, también mientras aprende: lo inequívoco se avisa y se contiene ya; lo que
 # depende de «lo normal de este servidor» (ejecutables, servicios, puertos, destinos nuevos…) es aprendizaje hasta que
