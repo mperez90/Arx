@@ -1741,12 +1741,14 @@ _main_cache: dict = {}         # unidad → (pid, comienzo en ticks, cuándo se 
 _forged: dict = {}             # unidad → el pid que systemd da y no es Arx (N1)
 _ambiguous: dict = {}          # unidad → los candidatos, cuando hay más de uno (verificación final N1)
 _unresolved: dict = {}         # unidad → cuándo se miró sin encontrar a nadie (para no recorrer /proc en cada pregunta)
+_left_memory: dict = {}        # unidad → ((pid, arranque), cuándo se le vio sin memoria y con más hilos)
 _doubt: dict = {}              # unidad → por qué hay duda: "many" (dos o más) o "early" (uno nacido antes del lanzamiento)
 _refused: dict = {}            # unidad → {pid: por qué no es Arx} de los que llevan su orden y no pasan la comprobación
 _mains_seen: dict = {}         # unidad → los últimos aceptados: [(pid, comienzo en ticks, arxprog.image)]
 MAINS_KEEP = 4
 _images: dict = {}             # unidad → lo que corría (arxprog.image) el proceso aceptado: si cambia, se comprueba otra vez
 MAIN_RECHECK_S = 10.0          # cada cuánto, con el MainPID ya aceptado, se mira si systemd dice otro
+LEAVING_S = 5.0                # lo que se espera a que salgan los demás hilos de un proceso que ya soltó su memoria
 UNRESOLVED_RECHECK_S = 1.5     # sin nadie (unidad parada, o rearrancando), cada cuánto se vuelve a buscar
 LINEAGE_DEPTH = 16
 
@@ -2345,7 +2347,7 @@ def _kernel_dev(st_dev: int) -> int:
 def forget_identity() -> None:
     """Olvida lo que se sabe de quién es Arx (un gate que arranca de cero; las pruebas)."""
     for d in (_main_cache, _forged, _ambiguous, _unresolved, _doubt, _ident_known, _refused, _images, _unit_code_seen,
-              _mains_seen, _launched, _unit_at):
+              _mains_seen, _launched, _unit_at, _left_memory):
         d.clear()
     _unit_silent[0] = float("-inf")
     _dns_known["gate"] = None
@@ -2605,9 +2607,10 @@ def _gone(pid: int) -> bool:
     return False
 
 
-def _memory_gone(pid: int) -> bool:
-    """¿Soltó ya ese proceso su memoria, entero? Está terminando: no tiene programa ni orden que mirar, y no se puede decir
-    ni que sea de Arx ni que no. Con más hilos el proceso sigue (solo terminó el primero), y ese se mira como siempre."""
+def _leaving(unit: str, pid: int, now: float) -> bool:
+    """¿Está terminando ese proceso? Ya soltó su memoria: no tiene programa ni orden que mirar, y no se puede decir ni que
+    sea de Arx ni que no. Con más hilos puede ser que aún no hayan salido todos (el primero suelta la memoria antes que los
+    demás) o que solo terminara el primero y el proceso siga: el que sigue así LEAVING_S después se mira como siempre."""
     try:
         os.readlink(f"/proc/{int(pid)}/exe")
     except FileNotFoundError:
@@ -2617,6 +2620,13 @@ def _memory_gone(pid: int) -> bool:
             return True                            # terminó mientras se miraba
         except OSError:
             return False
+        if alone:
+            return True
+        st = _stat(pid)
+        who = (pid, st[1] if st else None)
+        if _left_memory.get(unit, (None, 0.0))[0] != who:
+            _left_memory[unit] = (who, now)
+        return now - _left_memory[unit][1] < LEAVING_S
     except OSError:
         return False
     return False
@@ -2716,7 +2726,7 @@ def _main_pid(unit: str, now: float | None = None) -> int | None:
         refused = _refused.setdefault(unit, {})
         carries = _stat(claimed) is not None and _looks_like_arx(claimed, unit)
         forged = carries and claimed not in refused                              # parece Arx, pero es de antes
-        if not carries and _stat(claimed) is not None and _age(claimed) >= NEWBORN_S and not _memory_gone(claimed):
+        if not carries and _stat(claimed) is not None and _age(claimed) >= NEWBORN_S and not _leaving(unit, claimed, now):
             refused[claimed] = "command: " + " ".join((_exe_argv(claimed) or ("", ["?"]))[1][:8])[:200]
         refresh_soon()
     if forged and not _finishing(unit, claimed):

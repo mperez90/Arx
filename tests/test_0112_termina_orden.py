@@ -24,7 +24,7 @@ def _raises(err):
 
 
 class TheEndOfTheMainProcess(_Launch):
-    def ask(self, exe, tasks, ident=("", [])):
+    def ask(self, exe, tasks, ident=("", []), at=(0.0,)):
         """Lo que se anota de un principal que ya no parece Arx, con lo que /proc dice de él."""
         self.procs[PID] = (1, 100, *ident)
         self.main[UNIT] = PID
@@ -33,7 +33,8 @@ class TheEndOfTheMainProcess(_Launch):
                 mock.patch.object(selfprotect, "_candidates", lambda unit, times: []), \
                 mock.patch.object(selfprotect.os, "readlink", exe), \
                 mock.patch.object(selfprotect.os, "listdir", tasks):
-            self.assertIsNone(selfprotect._main_pid(UNIT))
+            for s in at:
+                self.assertIsNone(selfprotect._main_pid(UNIT, now=5000.0 + s))
             return refused.get(UNIT) or {}
 
     def test_one_that_let_its_memory_go_is_not_said(self):
@@ -42,8 +43,16 @@ class TheEndOfTheMainProcess(_Launch):
     def test_nor_one_that_ended_while_looking(self):
         self.assertEqual(self.ask(_raises(FileNotFoundError()), _raises(FileNotFoundError())), {})
 
-    def test_with_other_threads_alive_it_is_said(self):
-        self.assertIn(PID, self.ask(_raises(FileNotFoundError()), lambda p: [str(PID), "1114"]))
+    def test_with_other_threads_still_leaving_it_is_not_said(self):
+        self.assertEqual(self.ask(_raises(FileNotFoundError()), lambda p: [str(PID), "1114"], at=(0.0, 2.0, 4.0)), {})
+
+    def test_with_other_threads_that_stay_it_is_said(self):
+        self.assertIn(PID, self.ask(_raises(FileNotFoundError()), lambda p: [str(PID), "1114"],
+                                    at=(0.0, 2.0, selfprotect.LEAVING_S + 0.1)))
+
+    def test_the_time_of_another_process_does_not_count(self):
+        selfprotect._left_memory[UNIT] = ((PID, 99), 0.0)
+        self.assertEqual(self.ask(_raises(FileNotFoundError()), lambda p: [str(PID), "1114"]), {})
 
     def test_one_that_runs_something_else_is_said(self):
         got = self.ask(lambda p: "/usr/bin/sleep", lambda p: [str(PID)], ("/usr/bin/sleep", ["sleep", "9"]))
