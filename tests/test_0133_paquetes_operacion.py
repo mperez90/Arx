@@ -196,6 +196,17 @@ class Dnf5Actions(_Sh):
             self.assertTrue(got.split("\n", 1)[0].endswith(hashlib.sha256(body.encode()).hexdigest()))
         self.assertIsNone(self.go(""))
 
+    def test_it_is_asked_again_when_the_transaction_ends(self):
+        """%triggerpostun corre con la versión que sale todavía en la base de rpm: el estado final, al acabar."""
+        spec = read("packaging/build-rpm.sh")
+        self.assertNotIn("%triggerpostun -- libdnf5-plugin-actions", spec)
+        for name in ("%transfiletriggerin", "%transfiletriggerpostun"):
+            body = spec.split("\n" + name + " -- ", 1)[1].split("\nexit 0", 1)[0]
+            self.assertIn("/usr/lib64/libdnf5/plugins/actions.so", body.split("\n", 1)[0])
+            self.assertIn("&& /usr/lib/arx/dnf5-actions", body)
+        self.assertEqual(self.go("5.2.6.2 5.2.17.0").count("raise_error"), 0)       # a mitad
+        self.assertEqual(self.go("5.2.17.0").count("raise_error"), 1)               # al acabar
+
     def test_a_file_changed_by_hand_stays(self):
         self.go("5.2.11.0")
         with open(self.path(self.OUT), "a", encoding="utf-8") as f:

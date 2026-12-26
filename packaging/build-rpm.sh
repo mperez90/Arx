@@ -392,7 +392,12 @@ exit 0
 /usr/lib/arx/dnf5-actions || :
 exit 0
 
-%triggerpostun -- libdnf5-plugin-actions
+# Al acabar la transacción, otra vez: hasta entonces la base de rpm tiene también la versión que sale (o el que se quita)
+%transfiletriggerin -- /usr/lib64/libdnf5/plugins/actions.so /usr/lib/libdnf5/plugins/actions.so
+[ -x /usr/lib/arx/dnf5-actions ] && /usr/lib/arx/dnf5-actions
+exit 0
+
+%transfiletriggerpostun -- /usr/lib64/libdnf5/plugins/actions.so /usr/lib/libdnf5/plugins/actions.so
 [ -x /usr/lib/arx/dnf5-actions ] && /usr/lib/arx/dnf5-actions
 exit 0
 
