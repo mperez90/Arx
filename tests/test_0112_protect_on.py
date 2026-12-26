@@ -80,6 +80,63 @@ class Replay(_Replay):
         self.assertEqual(out[-1], "  ventana: aún no (kernel, 61 s)")
 
 
+class WhatTheRestartedGuardianFinds(unittest.TestCase):
+    """El guardián que reinicia `protect on` arranca con la protección puesta: sus drop-ins ya están cuando los busca."""
+
+    def turn_on(self, reread_by_someone=False):
+        done, state = [], {"files": False, "in_force": False}
+
+        def put():
+            state["files"] = True
+            done.append("files")
+            return True
+
+        def write():
+            put()
+            state["in_force"] = True
+            done.append("reload")
+            return True
+
+        def remove():
+            state.update(files=False, in_force=False)
+            done.append("removed")
+            return True
+
+        def run(argv, **kw):
+            if argv[:2] != ["systemctl", "try-restart"]:
+                return mock.Mock(returncode=0, stdout="")
+            if reread_by_someone and state["files"] and "removed" not in done:
+                state["in_force"] = True
+            rc = 1 if state["in_force"] else 0
+            done.append((argv[2], rc, state["files"]))
+            return mock.Mock(returncode=rc, stdout="")
+        with mock.patch.object(selfprotect, "_put_dropins", put), \
+                mock.patch.object(selfprotect, "write_dropin", write), \
+                mock.patch.object(selfprotect, "remove_dropin", remove), \
+                mock.patch.object(selfprotect, "stop_refused", lambda units=None: (state["in_force"], [])), \
+                mock.patch.object(selfprotect, "_wait_gate_set", lambda *a, **k: True), \
+                mock.patch.object(selfprotect, "_wait_guard_registered", lambda *a, **k: True), \
+                mock.patch.object(selfprotect, "_protect_in_force", lambda *a, **k: None), \
+                mock.patch.object(selfprotect.runcmd, "run", run), \
+                mock.patch.object(selfprotect.config, "load_config_disk", lambda: {}, create=True), \
+                mock.patch.object(selfprotect.config, "load_config", lambda: {}), \
+                mock.patch.object(selfprotect.config, "save_config", lambda *a, **k: None), \
+                mock.patch("builtins.print"):
+            rc = selfprotect.run(mock.Mock(protect_cmd="on", minutes=5))
+        self.assertEqual(rc, 0)
+        self.assertEqual(state, {"files": True, "in_force": True})
+        return done
+
+    def test_the_files_are_there_before_it_restarts(self):
+        self.assertEqual(self.turn_on(), ["files", ("arx.service", 0, True), ("arx-gate.service", 0, True), "files",
+                                          "reload"])
+
+    def test_if_systemd_already_read_them_the_restart_still_happens(self):
+        done = self.turn_on(reread_by_someone=True)
+        self.assertEqual([d for d in done if isinstance(d, tuple)],
+                         [("arx.service", 1, True), ("arx.service", 0, False), ("arx-gate.service", 0, True)])
+
+
 class WhatIsMissingIsSaidForWhatItIs(_Replay):
     def test_the_gate_without_the_accounts_is_not_said_as_the_secrets(self):
         got = self.run_in_force([RESTARTING, {**READY, "accounts": None}])
