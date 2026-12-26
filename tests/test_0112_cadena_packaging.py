@@ -7,6 +7,7 @@ import os
 os.environ["ARX_LANG"] = "es"
 
 import hashlib  # noqa: E402
+import re  # noqa: E402
 import shutil  # noqa: E402
 import subprocess  # noqa: E402
 import sys  # noqa: E402
@@ -343,7 +344,7 @@ class PermitOnlyToGoBack(unittest.TestCase):
     def test_rpm_pre(self):
         build = read("packaging/build-rpm.sh")
         pre = build.split("\n%pre\n", 1)[1].split("MARK=/run/arx/package-upgrade-active", 1)[0] + "exit 0\n"
-        pre = (pre.replace("\\$", "$").replace("%%", "%").replace('"$VERSION"', '"1.0.0"')
+        pre = (re.sub(r"\\([\\$`])", r"\1", pre).replace("%%", "%").replace('"$VERSION"', '"1.0.0"')   # como el shell
                .replace("$RPMVER-$RELEASE", "1.0.0-1"))
         pre = self.script(pre, "pre")
         r, calls = self.run_script(pre, "2", FAKE_OLD="0.9.0-1", FAKE_ARX="hang")   # solo qué versión había
