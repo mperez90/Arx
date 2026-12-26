@@ -6097,8 +6097,8 @@ ES = {
         '  ventana        abierta hasta las {t} UTC',
     '✓ Self-protection on: systemctl stop/restart arx is refused, the guard only leaves on a shutdown, an Arx update or your word, and where the kernel allows it nobody outside Arx can kill or trace it.':
         '✓ Autoprotección encendida: systemctl stop/restart arx se niega, el guardián solo se va con un apagado, una actualización de Arx o tu palabra, y donde el núcleo lo permite nadie fuera de Arx puede matarlo ni trazarlo.',
-    '⚠ Self-protection on, but the systemd drop-in could not be written.':
-        '⚠ Autoprotección encendida, pero no se pudo escribir el drop-in de systemd.',
+    '⚠ Self-protection on, but the systemd drop-in could not be written ({e}).':
+        '⚠ Autoprotección encendida, pero no se pudo escribir el drop-in de systemd ({e}).',
     '✓ Window closed.':
         '✓ Ventana cerrada.',
     'The gate did not answer.':

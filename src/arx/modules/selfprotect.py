@@ -10219,6 +10219,8 @@ class Keeper:
         elif op == "tree_accept" and has_accounts:
             reply = self._tree_accept(req, pid)
         elif op == "secrets_state":
+            if isinstance(req.get("stays"), bool) and is_service(pid):
+                self.guard_stays = [pid, req["stays"]]     # el guardián, si arrancó con la autoprotección puesta
             return {"totp_wait": self.totp_wait, "why": self.totp_wait_why, "started": self.started,
                     "accounts": _accounts_print(self.accts),
                     "set": self.sec.path if self.sec is not None else None, "registered": self._registered()}
@@ -10419,6 +10421,8 @@ class Keeper:
                      "unlocked_until": self.unlocked_until if self.unlocked_until > time.time() else 0,
                      "last_window": self.last_window, "word": word_print(self.word),
                      "off_vouched": self.off_vouched(),
+                     "stays": {"arx-gate.service": [os.getpid(), stays_put()],
+                               "arx.service": getattr(self, "guard_stays", None)},
                      # gate-vuelve: la ventana de un gate anterior se sabe al tener su conjunto (_window_from_set)
                      "window_known": self._window_known(),
                      "unit_limits": dict(self.auth.get("unit_limits") or {}),
@@ -15731,6 +15735,12 @@ class StopPolicy:
 _POLICIES: list = []   # las de este proceso con su manejador puesto (poll_stop)
 
 
+def stays_put() -> bool:
+    """¿Arrancó este proceso con la autoprotección puesta? Lo que mira su política al decidir un SIGTERM: con ella puesta
+    otra vez tras un `arx protect off`, ya la cumple y se queda; no hay que reiniciarlo."""
+    return any(settings(p.cfg)["enabled"] for p in list(_POLICIES))
+
+
 def poll_stop() -> None:
     """R7b: lo que el manejador de SIGTERM apuntó sin hilo que decida, decidido aquí (fuera del manejador)."""
     for pol in list(_POLICIES):
@@ -15987,21 +15997,47 @@ def _retire_own(path: str) -> None:
         vitals.swallowed("selfprotect._retire_own", _err)
 
 
+_dropin_why = {"text": ""}     # por qué la última escritura de los drop-ins no quedó hecha ("" si quedó)
+
+
+def dropin_why() -> str:
+    """El motivo de que write_dropin() acabe de decir que no, para el aviso de quien lo pidió."""
+    return _dropin_why["text"] or "?"
+
+
 def _put_dropins() -> bool:
-    """Los drop-ins que tocan, escritos; systemd no los tiene en vigor hasta que relee sus unidades (write_dropin)."""
+    """Los drop-ins que tocan, escritos; systemd no los tiene en vigor hasta que relee sus unidades (write_dropin). Lo
+    que no se pudo escribir queda con su motivo (dropin_why)."""
+    path = ""
+    _dropin_why["text"] = ""
     try:
         from arx.modules import safepath
         for path, text in _dropins_wanted().items():
             safepath.unit_folder(os.path.dirname(path))
-            if safepath.replace_file(path, text.encode(), 0o644) != "ok":
-                return False
-    except OSError:
+            safepath.put(path, text.encode(), 0o644)
+    except OSError as e:
+        _dropin_why["text"] = f"{path}: {type(e).__name__}: {str(e)[:200]}"
+        vitals.counted("selfprotect._put_dropins", e)
         return False
     return True
 
 
 def write_dropin() -> bool:
     return _put_dropins() and _daemon_reload()
+
+
+def _already_protected(st: dict | None) -> set[str]:
+    """De arx.service y arx-gate.service, las que ya corren con la autoprotección desde su arranque, según el gate que
+    contesta (`st`): cada una con el proceso que lo dijo, que tiene que seguir siendo el principal de su unidad."""
+    said = st.get("stays") if isinstance(st, dict) and gate_trusted(st) else None
+    if not isinstance(said, dict):
+        return set()
+    out = set()
+    for unit in ("arx.service", "arx-gate.service"):
+        v = said.get(unit)
+        if isinstance(v, list) and len(v) == 2 and v[1] is True and v[0] and v[0] == _systemd_main(unit):
+            out.add(unit)
+    return out
 
 
 def _restart_for_on(unit: str) -> None:
@@ -16031,9 +16067,16 @@ def remove_dropin() -> bool:
 
 def _daemon_reload() -> bool:
     try:
-        return runcmd.run(["systemctl", "daemon-reload"], capture_output=True, timeout=60).returncode == 0
-    except (OSError, subprocess.TimeoutExpired):
+        r = runcmd.run(["systemctl", "daemon-reload"], capture_output=True, timeout=60)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        _dropin_why["text"] = f"systemctl daemon-reload: {type(e).__name__}: {str(e)[:200]}"
         return False
+    if r.returncode == 0:
+        return True
+    said = getattr(r, "stderr", b"") or b""
+    said = said.decode("utf-8", "replace") if isinstance(said, bytes) else str(said)
+    _dropin_why["text"] = f"systemctl daemon-reload: rc {r.returncode} {' '.join(said.split())[:200]}".rstrip()
+    return False
 
 
 _DROPIN_UNITS = {DROPIN: "arx.service", DROPIN_DNS: "arx-dnsearly.service", DROPIN_GATE: "arx-gate.service"}
@@ -18073,6 +18116,9 @@ def run(args) -> int:
         return 0
     if cmd == "on":
         was_on = settings(cfg)["enabled"]
+        # apagada y vuelta a poner sin reiniciar entre medias: el que arrancó con ella ya la cumple, y en cuanto vuelve a
+        # estar puesta niega su parada. Se pregunta antes de ponerla y a ese no se le pide nada
+        stay = _already_protected(ask_gate({"op": "status"}, timeout=3.0)) if not was_on else set()
         cfg.setdefault("protect", {})["enabled"] = True
         config.save_config(cfg)
         if not was_on:
@@ -18085,14 +18131,16 @@ def run(args) -> int:
             # escritos antes de reiniciarlo: el guardián que arranca con la protección puesta los busca en su primer
             # barrido, y sin ellos avisaba de que alguien los había quitado
             _put_dropins()
-            _restart_for_on("arx.service")
+            if "arx.service" not in stay:
+                _restart_for_on("arx.service")
             # relevo: el gate no se reinicia hasta tener registrado al guardián nuevo en su conjunto (si no, el conjunto
             # se quedaba con el gate y el guardián de antes, ya muertos, y el gate nuevo lo esperaba hasta reiniciar)
             _wait_guard_registered()
-            _restart_for_on("arx-gate.service")
+            if "arx-gate.service" not in stay:
+                _restart_for_on("arx-gate.service")
         ok = write_dropin()
         if not ok:
-            print(tr("⚠ Self-protection on, but the systemd drop-in could not be written."))
+            print(tr("⚠ Self-protection on, but the systemd drop-in could not be written ({e}).", e=dropin_why()))
             return 1
         refused, which = stop_refused()
         if refused is not True:
@@ -19224,7 +19272,7 @@ def _secrets_relay_once() -> None:
     elif now - seen["since"] >= SECRETS_CALM_S and now - seen["asked"] < SECRETS_SURE_S:
         return
     seen["asked"] = now
-    st = ask_gate({"op": "secrets_state"}, timeout=2.0) or {}
+    st = ask_gate({"op": "secrets_state", "stays": stays_put()}, timeout=2.0) or {}
     missing = st.get("totp_wait") or st.get("registered") is False
     if missing and st.get("started"):
         _try_handover(st)          # los avisos, del barrido (secrets_handover)
