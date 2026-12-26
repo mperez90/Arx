@@ -15850,6 +15850,10 @@ class GateStopPolicy(StopPolicy):
         self.undecided = False
         vouched = getattr(self.keeper, "off_vouched", None)
         if not settings(self.cfg)["enabled"] or (callable(vouched) and vouched() is True):
+            # se va siempre; pero si es por una bajada con permiso, el preinst de la versión anterior lo necesita sellado
+            p = self._permitted_transaction()
+            if p is not None:
+                self._note_left(p)
             return "off"
         down = (self.shutdown or shutting_down)()
         self.undecided = down is None
