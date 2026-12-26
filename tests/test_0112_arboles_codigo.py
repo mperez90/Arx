@@ -218,6 +218,7 @@ class TheGateWritesThem(unittest.TestCase):
         self.sec = k.sec = mock.Mock()
         self.sec.fds = {"left": 1, "tx": 2, "code": 3}
         self.sec.anchors.return_value = {}
+        k._event = mock.Mock()
         self.k, self.now, self.alive, self.code, self.walks = k, 1000.0, {}, {b"k": 8}, 0
         self.dirs = k.__dict__["_code_dirs"] = mock.Mock(blind=False)
         self.dirs.changed.return_value = self.dirs.watch.return_value = False

@@ -210,11 +210,26 @@ class PuttingAUnitThroughTheGate(_Gate):
             self.addCleanup(p.stop)
         self.start()
         self.k._tree_allow = lambda: (lambda *a: self.allowed.append(a))
-        self.k.sec = mock.Mock(add_code=lambda key, kind: self.code.append((key, kind)))
+        self.sec = mock.Mock(add_code=lambda key, kind: self.code.append((key, kind)))
+        self.sec.anchors.return_value = {}
 
     def put(self, grant=None, **over):
-        return self.ask({"op": "tree_replace", "path": str(self.dst), "tmp": str(self.new), "sha256": self.sha,
-                         "grant": grant, **over})
+        with mock.patch.object(self.k, "sec", self.sec):
+            return self.ask({"op": "tree_replace", "path": str(self.dst), "tmp": str(self.new), "sha256": self.sha,
+                             "grant": grant, **over})
+
+    def test_the_drop_ins_of_protection_with_their_text_ask_no_account(self):
+        d = self.units / "arx.service.d"
+        d.mkdir()
+        self.dst, text = d / "50-arx-protect.conf", "[Unit]\nRefuseManualStop=yes\n"
+        with mock.patch.object(selfprotect, "dropins", lambda: {str(self.dst): text}):
+            for body, who, ok in ((text, None, True), (text + "#", None, False), (text, "otro", False)):
+                self.new.write_text(body)
+                with self.subTest(body=body, who=who), \
+                        mock.patch.object(selfprotect, "_is_arx_order", lambda k, pid, w=who: w):
+                    got = self.put(sha256=hashlib.sha256(body.encode()).hexdigest())
+                    self.assertEqual(got, {"ok": True} if ok else {"ok": False, "why": "grant"})
+        self.assertEqual([a[4] for a in self.allowed], ["50-arx-protect.conf"])
 
     def test_with_a_pass_that_name_and_that_inode_once(self):
         self.assertTrue(self.login("mperez", KEY))

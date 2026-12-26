@@ -12302,7 +12302,10 @@ class Keeper:
                 or treeops._real(tmp) != tmp or not (treeops.unit_dir(os.path.dirname(tmp))
                                                      or os.path.dirname(tmp) == os.path.dirname(path)):
             return {"ok": False, "why": "path"}
-        why, g = self._tree_who(req, pid)
+        # los drop-ins de la autoprotección, con su texto exacto: endurecen (protect on con el conjunto ya puesto)
+        text = dropins().get(path)
+        hardens = text is not None and want == hashlib.sha256(text.encode()).hexdigest()
+        why, g = self._tree_who(req, pid, hardens=hardens)
         if why:
             return {"ok": False, "why": why}
         try:

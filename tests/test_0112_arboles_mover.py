@@ -285,8 +285,8 @@ class WhatTheGateWrites(unittest.TestCase):
             etc, state = os.path.join(d, "etc"), os.path.join(d, "state")
             for p in (etc, state, os.path.join(state, ".arx-tmp")):
                 os.makedirs(p)
-            with mock.patch.object(selfprotect.config, "config_dir", lambda: __import__("pathlib").Path(etc)), \
-                    mock.patch.object(selfprotect.config, "state_dir", lambda: __import__("pathlib").Path(state)):
+            with mock.patch.object(selfprotect.config, "standing_config_dir", lambda: __import__("pathlib").Path(etc)), \
+                    mock.patch.object(selfprotect.config, "standing_state_dir", lambda: __import__("pathlib").Path(state)):
                 roots = selfprotect.tree_roots()
             ino = os.stat(state).st_ino
         kinds = [k for _, _, k in roots]

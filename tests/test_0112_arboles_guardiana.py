@@ -97,6 +97,7 @@ OUTSIDE = {
     ("arx/modules/response/quarantine.py", "_keep_without_copy", "safepath.unlink", "path"): "el fichero, en su sitio",
     # con un descriptor del directorio: el temporal junto al fichero que se devuelve (fuera de Arx), y el almacén de la
     # cuarentena, que solo toca el guardián (para el núcleo, él puede)
+    ("arx/modules/dnsearly.py", "Handover.close", "os.unlink", "self.addr"): "solo donde no hay sockets abstractos (no en Linux)",
     ("arx/modules/recovery.py", "_restore_one", "os.unlink", "tmp"): "junto al fichero que se restaura, fuera de Arx",
     ("arx/modules/response/quarantine.py", "_ficlone_into", "os.unlink", "name"): "el almacén de la cuarentena: el guardián",
 }

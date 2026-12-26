@@ -283,7 +283,7 @@ class AnAuthorizationForOnce(_Task, unittest.TestCase):
         return _verdicts([mov_reg(6, 1), ldx_dw(7, 6, 0), ldx_dw(8, 6, 8),
                           *bpflsm._sec_who(OFF, MAPS["who"], (bpflsm.ROLE_RELAY,), "deny"),   # [r10-12] ≠ 0
                           *bpflsm._tree_name_key(OFF, 7, 8, self.AT + 16),
-                          *bpflsm._tree_allowed_once(MAPS, self.AT, "allow")])
+                          *bpflsm._tree_allowed_once(OFF, MAPS, self.AT, "allow")])
 
     def unlink(self, name: bytes, allow=None, pid=None):
         vm = self.kernel(pid or self.OUTSIDER, {"allow": dict(allow or {})}, now=self.NOW)
@@ -309,28 +309,28 @@ class AnAuthorizationForOnce(_Task, unittest.TestCase):
         self.assertEqual(len(asked[0]), bpflsm.SEC_MAP_SPECS["allow"][0])
 
     def test_once_and_then_no_more(self):
-        allow = {self.key("config.json"): struct.pack("<Q", self.NOW + 5 * SEC)}
+        allow = {self.key("config.json"): struct.pack("<QQ", self.NOW + 5 * SEC, 0)}
         got, vm = self.unlink(b"config.json", allow)
         self.assertEqual(got, "yes")
         self.assertEqual(vm.tables["allow"], {}, "gastada")
         self.assertEqual(self.unlink(b"config.json", vm.tables["allow"])[0], "no")
 
     def test_expired_of_another_or_of_another_name(self):
-        self.assertEqual(self.unlink(b"config.json", {self.key("config.json"): struct.pack("<Q", self.NOW - 1)})[0],
+        self.assertEqual(self.unlink(b"config.json", {self.key("config.json"): struct.pack("<QQ", self.NOW - 1, 0)})[0],
                          "no", "caducada")
         self.assertEqual(self.unlink(b"config.json", {self.key("config.json", ticks=self.TICKS + 1):
-                                                      struct.pack("<Q", self.NOW + SEC)})[0], "no", "otro proceso")
-        self.assertEqual(self.unlink(b"config.jso", {self.key("config.json"): struct.pack("<Q", self.NOW + SEC)})[0],
+                                                      struct.pack("<QQ", self.NOW + SEC, 0)})[0], "no", "otro proceso")
+        self.assertEqual(self.unlink(b"config.jso", {self.key("config.json"): struct.pack("<QQ", self.NOW + SEC, 0)})[0],
                          "no", "otro nombre")
 
     def test_the_longest_name_and_one_longer(self):
-        name = b"n" * (bpflsm.TREE_NAME_MAX - 1)
-        self.assertEqual(self.unlink(name, {self.key(name): struct.pack("<Q", self.NOW + SEC)})[0], "yes")
+        name = b"n" * (bpflsm.TREE_NAME_MAX - 2)
+        self.assertEqual(self.unlink(name, {self.key(name): struct.pack("<QQ", self.NOW + SEC, 0)})[0], "yes")
         with self.assertRaises(ValueError):
-            self.key(b"n" * bpflsm.TREE_NAME_MAX)       # nunca se autoriza uno que el programa ve cortado
+            self.key(b"n" * (bpflsm.TREE_NAME_MAX - 1))       # nunca se autoriza uno que el programa ve cortado
         longer = b"n" * (bpflsm.TREE_NAME_MAX + 5)
-        self.assertEqual(self.unlink(longer, {self.key(name): struct.pack("<Q", self.NOW + SEC)})[0], "yes",
-                         "el programa lo ve cortado: por eso el gate nunca autoriza uno así")
+        self.assertEqual(self.unlink(longer, {self.key(name): struct.pack("<QQ", self.NOW + SEC, 0)})[0], "no",
+                         "el programa lo ve cortado, y ningún autorizado llega a ese largo")
 
 
 class _Maps:
@@ -518,8 +518,7 @@ class TheMapsOfTheTreesInTheSet(_Maps, unittest.TestCase):
         self.assertEqual(got["arx_sec_roots"], (bpflsm.BPF_MAP_TYPE_ARRAY, bpflsm.BPF_F_RDONLY_PROG))
         self.assertEqual(got["arx_sec_store"],
                          (bpflsm.BPF_MAP_TYPE_LPM_TRIE, bpflsm.BPF_F_NO_PREALLOC | bpflsm.BPF_F_RDONLY_PROG))
-        for k in ("arx_sec_tx", "arx_sec_manif"):
-            self.assertEqual(got[k], (bpflsm.BPF_MAP_TYPE_HASH, bpflsm.BPF_F_RDONLY_PROG), k)
+        self.assertEqual(got["arx_sec_tx"], (bpflsm.BPF_MAP_TYPE_HASH, bpflsm.BPF_F_RDONLY_PROG))
         for k in ("arx_sec_left", "arx_sec_allow"):
             self.assertEqual(got[k], (bpflsm.BPF_MAP_TYPE_HASH, 0), f"{k}: lo escribe un programa")
         self.assertIn("left", bpflsm.SEC_ANY_FD, "ni para leer sin estar registrado")
@@ -575,6 +574,7 @@ class TheGateKeepsTheTreesInStep(unittest.TestCase):
     def setUp(self):
         k = selfprotect.Keeper.__new__(selfprotect.Keeper)
         k.unlocked_until = 0.0
+        k._event = mock.Mock()
         self.k = k
         self.sec = self.new_sec()
         k.sec = self.sec

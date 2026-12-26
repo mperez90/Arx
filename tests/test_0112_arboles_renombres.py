@@ -28,6 +28,8 @@ RENAMES = {
     ("arx/modules/actionlog.py", "append", "os.rename", "live_path()"): "apartar el de otra cadena: el guardián",
     ("arx/modules/response/actuators.py", "_write_over", "os.replace", "tmp"): "los ficheros del sistema que se "
                                                                                  "devuelven",
+    ("arx/modules/safepath.py", "_put", "os.rename", "tmp"): "su directorio lo da _temp_place (treeops.tmp_dir), y una unidad "
+                                                             "pasa antes por treeops.before_replace",
     ("arx/modules/bpflsm.py", "replace_pin", "os.replace", "tmp"): "bpffs",
     ("arx/config.py", "_recover_corrupt", "os.replace", "path"): "apartar un fichero dañado; si el núcleo lo niega, "
                                                                  "la copia apartada se escribe aparte",

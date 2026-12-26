@@ -18,7 +18,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 sys.path.insert(0, os.path.dirname(__file__))
 
 from arx import config  # noqa: E402
-from arx.modules import bpflsm, logchain  # noqa: E402
+from arx.modules import bpflsm, logchain, selfprotect  # noqa: E402
 from test_0112_arboles_conjunto import SEC  # noqa: E402
 from test_0112_arboles_mover import _Scene  # noqa: E402
 from test_0112_arboles_quitar import MAPS, OFF, _run_with_and  # noqa: E402
@@ -128,8 +128,8 @@ class TheProgramsInTheSet(unittest.TestCase):
 class OnlyTheGuardianSetsTheLogAside(unittest.TestCase):
     def test_an_order_of_root_lengthens_the_log_but_does_not_rotate_it(self):
         st = {"month": "1999-01"}
-        with mock.patch.object(config, "in_service", lambda: False), mock.patch.object(logchain.os, "geteuid",
-                                                                                         lambda: 0):
+        with mock.patch.object(config, "in_service", lambda: False), mock.patch.object(selfprotect, "SOCK", __file__), \
+                mock.patch.object(logchain.os, "geteuid", lambda: 0):     # con el gate en marcha
             self.assertFalse(logchain._may_rotate())
             self.assertFalse(logchain._rotation_due(st, logchain.ROTATE_BYTES, 0.0))
             with mock.patch.object(logchain.os, "listdir", side_effect=AssertionError("no mira")):
