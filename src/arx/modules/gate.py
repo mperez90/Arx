@@ -5602,6 +5602,32 @@ WantedBy=multi-user.target
 """
 
 
+BRING_BACK_WAIT_S = 30.0
+
+
+def bring_back() -> bool:
+    """El gate que manda está parado (`arx service uninstall` a mano se llevó también su unidad): se vuelve a arrancar para
+    que compruebe la cuenta de quien quita Arx y guarde su permiso. Solo se arranca, sin habilitarlo: el paquete lo para al
+    irse. Uno en marcha que no contesta no se toca. ¿Contesta ya, con sus cuentas?"""
+    from arx import accounts
+    load, active = accounts._gate_unit_state()
+    if active not in ("inactive", "failed", "") or not load:
+        return False
+    print(tr("ℹ Arx's gate was stopped and it is the one that checks the accounts: starting it for this…"),
+          file=sys.stderr)
+    if load == "not-found" and not install_unit():
+        return False
+    systemctl("daemon-reload")
+    if not systemctl("start", "arx-gate.service"):
+        return False
+    until = time.monotonic() + BRING_BACK_WAIT_S
+    while not accounts.gate_rules():
+        if time.monotonic() > until:
+            return False
+        time.sleep(0.5)
+    return True
+
+
 def install_unit(exec_start: str | None = None) -> bool:
     """Escribe (y sella) la unidad del gate si falta o cambió de versión. Solo root con systemd."""
     from pathlib import Path

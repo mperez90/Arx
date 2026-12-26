@@ -64,7 +64,8 @@ _WHOLE = ("/etc/sudoers.d", "/etc/cron.d", "/var/spool/cron/crontabs", "/etc/cro
           "/etc/modprobe.d", "/var/spool/cron/atjobs", "/var/spool/at", "/etc/ssh/sshd_config.d",
           "/etc/initramfs-tools/hooks", "/etc/initramfs-tools/conf.d", "/etc/dracut.conf.d",
           # W9: RHEL, Fedora, Amazon Linux
-          "/etc/yum.repos.d", "/etc/pki/rpm-gpg", "/etc/dnf/plugins", "/var/spool/cron",
+          "/etc/yum.repos.d", "/etc/pki/rpm-gpg", "/etc/dnf/plugins", "/etc/dnf/libdnf5-plugins",
+          "/etc/dnf/libdnf5-plugins/actions.d", "/var/spool/cron",
           # W12: las reglas y los plugins de auditd
           "/etc/audit/rules.d", "/etc/audit/plugins.d",
           # 0.1.2: los parámetros del núcleo en el próximo arranque

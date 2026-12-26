@@ -41,10 +41,9 @@ def response(name: str, qid=1, rcode=0, ips=()) -> bytes:
 
 class Tunnel(unittest.TestCase):
     def setUp(self):
-        dnstunnel._pairs.clear()
-        dnstunnel._pending.clear()
-        dnstunnel._asked.clear()
-        dnstunnel._resolved.clear()
+        for kept in (dnstunnel._pairs, dnstunnel._pending, dnstunnel._asked, dnstunnel._resolved):
+            kept.clear()
+            self.addCleanup(kept.clear)
         dnstunnel._state.update(told={}, listening=True)
         self.addCleanup(dnstunnel._state.update, {"listening": False})
         table = {1001: "test", 101: "systemd-resolve", 110: "postfix"}

@@ -44,6 +44,7 @@ from __future__ import annotations
 
 import atexit
 import collections
+import contextlib
 import fnmatch
 import functools
 import gc
@@ -171,12 +172,25 @@ def _open_fds() -> dict[int, str]:
     return out
 
 
+def _close_caches() -> None:
+    """Lo que Arx deja abierto a propósito mientras vive su proceso: los ficheros donde anota el gate y los trabajadores de
+    fsworker en reposo. En las pruebas cada módulo es un Arx distinto: se cierran al acabar el módulo."""
+    if (gate := sys.modules.get("arx.modules.gate")) is not None:
+        with gate._event_fds_lock:
+            while gate._event_fds:
+                with contextlib.suppress(OSError):
+                    os.close(gate._event_fds.popitem()[1][0])
+    if (fsworker := sys.modules.get("arx.modules.fsworker")) is not None:
+        fsworker._close_idle()
+
+
 def _count_fds(module: str | None) -> None:
     """Al pasar de un módulo de pruebas a otro (None: al acabar uno, ya con su tearDown): los que el anterior dejó. Lo que
     abra el setUpModule o el setUpClass del siguiente es del siguiente."""
     if module == _FDS_NOW["module"]:
         return
     if _FDS_NOW["module"] is not None:
+        _close_caches()
         gc.collect()                      # lo que solo sujeta un ciclo no se ha quedado
         gc.freeze()                       # lo que queda vivo no se vuelve a recorrer: sin esto, cada cambio de módulo
         now = _open_fds()                 # recorre todo lo cargado hasta ahí (segundos por módulo al final de la suite)
