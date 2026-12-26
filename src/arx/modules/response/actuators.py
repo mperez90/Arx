@@ -13,7 +13,7 @@ from types import MappingProxyType
 from arx import config, runcmd, statefile
 from arx.i18n import tr
 from arx.modules import procsig, vitals
-from arx.modules.response import _base, accounts_lock, blocking, confinement, freezer, intents, netmem, nft, policy, quarantine, tier1
+from arx.modules.response import _base, accounts_lock, actors, blocking, confinement, freezer, intents, netmem, nft, policy, quarantine, tier1
 from arx.textio import kernel_set, textlines
 
 
@@ -956,8 +956,7 @@ class _UserFreeze(Actuator):
     @staticmethod
     def scopes_of(uid: int) -> list[str]:
         """The sessions of that uid that exist now."""
-        from arx.modules.response.actors import _slice_path
-        return freezer._session_scopes(_slice_path(int(uid)))
+        return freezer._session_scopes(actors._slice_path(int(uid)))
 
     def _write(self, rv, on: bool) -> bool:
         done = [freezer._freeze_scope(p, rv["uid"], on) for p in self._scopes(rv) or []]   # one that ended meanwhile: no
