@@ -183,6 +183,19 @@ class Judged(_Case):
         self.assertEqual(self.h.usettled[NODE]["code"], up.CODES.index("unpackaged"))
         self.assertNotIn(NODE, self.h.unodes)
 
+    def test_the_ones_that_watch_or_patch_the_kernel(self):
+        """Netdata, de su paquete, por lo que es; y el servicio de parches en vivo, que llega en un snap, cuando se acepta."""
+        for name in ("/usr/sbin/netdata", "/usr/libexec/netdata/plugins.d/ebpf.plugin", "/usr/bin/tetragon", "/usr/bin/snap"):
+            self.assertEqual(self.code(name, flags=uc.F_FIRST), "ok", name)
+        path = "/snap/canonical-livepatch/286/canonical-livepatchd"
+        self.files[path] = up.File(False, "unpackaged", path, f"{path} sha256:{SHA}")
+        got = self.p.judge(self.node(NODE, path, flags=uc.F_FIRST))
+        self.assertEqual((got.code, got.item), ("unpackaged", f"{path} sha256:{SHA}"))      # lo que se da a arx accept
+        self.p.final.clear()
+        self.h.usettled.clear()
+        self.files[path] = up.File(True, "", path)
+        self.assertEqual(self.code(path, flags=uc.F_FIRST), "ok")
+
     def test_who_writes_the_arguments(self):
         first, scripted = uc.F_FIRST, uc.F_SCRIPTED
         for name, argv, flags, want in (

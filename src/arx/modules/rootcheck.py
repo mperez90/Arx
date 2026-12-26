@@ -421,7 +421,8 @@ def bpf_prog_info(prog_id: int) -> dict | None:
             except OSError:
                 pass
         return {"id": prog_id, "type": BPF_PROG_TYPES.get(ptype, str(ptype)), "name": name, "uid": uid,
-                "calls": calls, "wants": rawsock.odd_values(wants)}
+                "calls": calls, "wants": rawsock.odd_values(wants), "tag": bytes(info[8:16]).hex(),
+                "hook": struct.unpack_from("<I", info, 224)[0]}   # la función donde está (0 si no es de una, o el núcleo no lo dice)
     finally:
         os.close(fd)
 
@@ -1176,9 +1177,12 @@ def sweep(now: float | None = None, force: str | None = None) -> list[dict]:
         own = {p for p in _pids() if response._is_own_process(p)}
         with section("rootcheck.medium"):
             out += check_processes() + check_bpf(own_pids=own) + check_listeners() + check_born_hidden()
-        from arx.modules import nethooks
+        from arx.modules import nethooks, tracehooks
         with section("rootcheck.net_hooks"):
-            nethooks.scan(_state["bpf_told"])
+            links = nethooks.link_infos()
+            nethooks.scan(_state["bpf_told"], links)
+        with section("rootcheck.trace_hooks"):
+            tracehooks.scan(links, _state["bpf_told"])
     else:
         with section("rootcheck.bpf"):
             out += check_bpf(held=False)
@@ -1212,7 +1216,9 @@ def _pids() -> list[int]:
 
 
 def status() -> dict:
+    from arx.modules import tracehooks
     return {"runs": dict(_state["runs"]), "taint": _state["taint"], "bpf_programs": len(_state["bpf_seen"]),
+            "bpf_hooks": tracehooks.items(),
             "bpf_helpers_visible": not _state.get("bpf_blind"),
             "kernel_text": (_state.get("kcore") or {}).get("status"),
             "raw_dirs": (_state.get("files") or {}).get("dirs")}

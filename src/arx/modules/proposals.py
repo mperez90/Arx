@@ -143,7 +143,7 @@ _BEHAVIOR_SETS = ("outbound_sweepers", "ssh_out", "ssh_lateral", "ssh_tunnels", 
                   "egress_lasting", "egress_volume", "net_tunnels", "raw_sockets", "remote_access", "box_addresses", "ca_roots", "local_network", "dep_installs", "image_repos",
                   "kube_token_readers", "kube_clients", "kube_changes", "kube_posture",
                   "data_gathering",
-                  "learned_odd", "gate_habit", "unit_programs", "unit_images",
+                  "learned_odd", "gate_habit", "unit_programs", "unit_images", "bpf_hooks",
                   "web_page_modified", "web_memory_code")
 _MALWARE_PLACES = ("/tmp/", "/var/tmp/", "/dev/shm/", "/run/user/", "/run/shm/", "/run/lock/", "/var/crash/",
                    "/dev/mqueue/", "/var/lib/php/sessions/")

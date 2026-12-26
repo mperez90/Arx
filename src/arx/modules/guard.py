@@ -113,7 +113,7 @@ LEARNING_KINDS = frozenset({
     "rootkit_taint", "rootkit_hook", "rootkit_bpf", "rootkit_process", "rootkit_port",
     # 0.1.2 · cobertura-kernel: lo que es ataque sin mirar la base
     "uid_elevation", "gid_elevation", "memory_access", "agent_hijack", "disk_wipe", "data_destruction",
-    "hidden_mount", "system_binary_modified", "bpf_load", "disk_read",
+    "hidden_mount", "system_binary_modified", "bpf_load", "bpf_hook_new", "disk_read",
     # 0.1.3: el código y las bibliotecas de un servicio, frente a sus ficheros y paquetes
     "process_code_changed", "auth_library_unknown",
     # revisión 0.1.2 (04-A1/A2/A3/M8): la salud del propio guardián no depende de lo normal del servidor
@@ -1866,6 +1866,8 @@ def sweep(base: dict, enforce: bool = False, include_suid: bool = True,
     findings += _quietly(lambda: auditmute.findings(sets.get(auditmute.SET), learning), [])   # y las de otros que callan
     from arx.modules import nethooks
     findings += _quietly(lambda: nethooks.findings(sets, learning), [])   # lo que actúa antes que el cortafuegos
+    from arx.modules import tracehooks
+    findings += _quietly(lambda: tracehooks.findings(sets, learning), [])   # quién más decide dentro del núcleo
     findings += _quietly(lambda: vaccines.findings(known=sets.get("intel_allow") or ()), [])
     from arx.modules import pkgseal   # 0.1.2 · lim-confianza (L3-1, L3-4): manifiestos y llaves de los repositorios
     findings += _quietly(lambda: pkgseal.findings(known=sets.get("pkg_trust") or ()), [])

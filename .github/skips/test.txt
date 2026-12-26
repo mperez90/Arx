@@ -157,6 +157,7 @@ test_013_coldfs_root.Xfs.test_a_pending_journal_is_not_replayed  # corre en el t
 test_013_coldfs_root.Xfs.test_an_image_with_its_boot_and_its_esp  # corre en el trabajo root
 test_013_coldfs_root.Xfs.test_one_in_use_is_left_alone  # corre en el trabajo root
 test_013_coldfs_root.Xfs.test_the_folder_is_private_and_nothing_runs_from_it  # corre en el trabajo root
+test_013_decisiones_nucleo_root.OnThisKernel.test_what_decides_is_seen_with_its_function_and_its_owner  # corre en el trabajo root, en la VM Debian 13 (núcleo de Debian al día)
 test_013_destinos_root.TheRulesThatCopy.test_with_the_cgroup  # corre en el trabajo root, en la VM Debian 13 (núcleo de Debian al día)
 test_013_destinos_root.TheRulesThatCopy.test_with_the_inner_header  # corre en el trabajo root, en la VM Debian 13 (núcleo de Debian al día)
 test_013_destinos_root.TheRulesThatCopy.test_with_the_inner_header_and_the_cgroup  # corre en el trabajo root, en la VM Debian 13 (núcleo de Debian al día)

@@ -244,6 +244,9 @@ _PLANS: dict[str, tuple[int, str, bool, str]] = {
                                 "the server")),
     "bpf_load": (0, N_("log and alert (the kernel already refused it if it came from a session without "
                        "administration)"), True, N_("what the program does (its helpers) is checked at once")),
+    "bpf_hook_new": (0, N_("log and alert"), True,
+                     N_("a sensor of yours may do it: if it is yours, arx accept; unloading it by hand could stop what it "
+                        "protects")),
     "io_uring_use": (0, N_("log and alert"), True,
                      N_("a database or a program of yours may use io_uring: if it is yours, arx accept")),
     # C1: una vulnerabilidad conocida. Con el arreglo ya en tu repositorio, actualizar (con tu palabra: cambia un

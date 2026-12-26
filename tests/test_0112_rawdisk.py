@@ -551,6 +551,28 @@ class TheExecutables(unittest.TestCase):
             code = cg.KCORE if bits == 1 << cg.KCORE + cg.SERVICE else DISK
             self.assertIs(cg.lets(bits, code, session), want, (bits, session))
 
+    def test_the_maintenance_of_a_server(self):
+        """Agrandar, revisar, arrancar y repartir los discos: por su paquete, en la sesión de quien administra y en un servicio."""
+        from arx.modules import procid
+        d = os.path.realpath(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, d)
+        tools = ("resize2fs", "tune2fs", "xfs_repair", "e2fsck", "fsck", "systemd-fsck", "fsck.fat", "grub-install", "grub2-install",
+                 "grub-bios-setup", "grub-probe", "lvm", "dmeventd", "lvmpolld", "mdadm", "cryptsetup", "sfdisk", "parted")
+        for n in (*tools, "dd"):
+            with open(f"{d}/{n}", "w"):
+                pass
+        with mock.patch.object(kshield, "TOOL_DIRS", (d,)), mock.patch.object(procid, "trusted_file", lambda p: p), \
+                mock.patch.object(kshield, "verified_files", frozenset), mock.patch.object(kshield, "engine_runtimes", lambda comms=(): []), \
+                mock.patch.object(kshield, "engine_owned", lambda e: frozenset()), \
+                mock.patch.object(cg, "file_ids", lambda want: {p: os.path.basename(p) for p in want}):
+            got, kept = cg.allowed({}), cg.allowed({f"{d}/dd": kshield.X_DISK})
+        for n in tools:
+            for session in (True, False):
+                self.assertTrue(cg.lets(got.get(n, 0), DISK, session), n)
+        self.assertNotIn("dd", got)
+        # la copia de un proveedor con dd: el servicio, cuando se acepta; en una sesión, con la ventana
+        self.assertEqual([cg.lets(kept["dd"], DISK, session) for session in (True, False)], [False, True])
+
     def test_what_shows_the_contents_is_not_one_of_the_tools(self):
         self.assertTrue(set(rawdisk.SHOW) <= set(kshield.SWAP_TOOLS))
         self.assertFalse(set(rawdisk.SHOW) & set(rawdisk.TOOLS))

@@ -41,7 +41,9 @@ on:
       - src/arx/modules/readerlog.py
       - src/arx/modules/sealedcopy.py
       - src/arx/modules/smbprobe.py
+      - src/arx/modules/rootcheck.py
       - src/arx/modules/sysctlguard.py
+      - src/arx/modules/tracehooks.py
       - src/arx/modules/udpwatch.py
       - src/arx/modules/unithome.py
       - src/arx/modules/unitchain.py
@@ -52,6 +54,7 @@ on:
       - tests/test_0112_cgvista4_root.py
       - src/arx/modules/tlswire.py
       - tests/test_013_destinos_root.py
+      - tests/test_013_decisiones_nucleo_root.py
       - tests/test_013_escucha_root.py
       - src/arx/modules/bpfring.py
       - scripts/ci-root-vm.sh
@@ -88,6 +91,7 @@ jobs:
             -k 'test_0112_nucleo_uso_root.*' \
             -k 'test_013_escucha_root.*' \
             -k 'test_013_destinos_root.*' \
+            -k 'test_013_decisiones_nucleo_root.*' \
             -k 'test_0112_cgvista4_root.ContainersStartWithEverythingOn.*' \
             -k 'test_0112_cgvista4_root.OnTheRealKernel.test_a_container_with_its_cgroup_namespace_does_not_remount_the_systems' \
             -k 'test_0112_cgvista4_root.OnTheRealKernel.test_a_read_only_superblock_is_made_writable' \

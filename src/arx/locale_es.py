@@ -13454,6 +13454,17 @@ ES = {
     "something handles the network before the firewall does: {items}":
         "algo trata la red antes que el cortafuegos: {items}",
     "it was already there: Arx takes it as normal": "ya estaba: Arx lo da por normal",
+    "a BPF program decides or changes what the kernel answers: {items}":
+        "un programa BPF decide o cambia lo que contesta el núcleo: {items}",
+    "; no process has it open": "; ningún proceso lo tiene abierto",
+    "it can allow, refuse or change operations of the whole server, Arx's included. A sensor of the system or of the containers does "
+    "it by design: if it is yours, arx accept. If it is not, look at it with  bpftool prog show id {id}  and at who started the program "
+    "that loaded it":
+        "puede permitir, negar o cambiar operaciones de todo el servidor, también las de Arx. Un sensor del sistema o de los contenedores "
+        "lo hace por diseño: si es tuyo, arx accept. Si no lo es, míralo con  bpftool prog show id {id}  y mira quién arrancó el programa "
+        "que lo cargó",
+    "a sensor of yours may do it: if it is yours, arx accept; unloading it by hand could stop what it protects":
+        "puede ser un sensor tuyo: si lo es, arx accept; quitarlo a mano podría parar lo que protege",
     "what it lets through, copies or sends elsewhere is neither cut nor counted by the firewall rules, Arx's included. A container "
     "network, a load balancer or a flood filter does it by design: if it is yours, arx accept":
         "lo que deja pasar, copia o manda a otro sitio no lo cortan ni lo cuentan las reglas del cortafuegos, tampoco las de Arx. Una red "

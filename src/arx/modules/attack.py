@@ -182,6 +182,7 @@ BY_KIND: dict[str, tuple[str, ...]] = {
     "rootkit_taint": ("T1014", "T1547.006"),
     "rootkit_hook": ("T1014",),
     "rootkit_bpf": ("T1014",),
+    "bpf_hook_new": ("T1014", "T1685"),
     "rootkit_process": ("T1014", "T1564"),
     "rootkit_port": ("T1014", "T1205"),
     "suid_new": ("T1548.001",),
