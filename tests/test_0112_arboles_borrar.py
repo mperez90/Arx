@@ -13,6 +13,7 @@ os.environ["ARX_LANG"] = "es"
 import errno  # noqa: E402
 import hashlib  # noqa: E402
 import sys  # noqa: E402
+import tempfile  # noqa: E402
 import time  # noqa: E402
 import unittest  # noqa: E402
 from pathlib import Path  # noqa: E402
@@ -345,6 +346,40 @@ class TheCommandSide(_Dirs):
                 mock.patch.object(bpflsm, "trees_closed_to", lambda p, who, roles: closed and who == me and set(roles) == {
                     bpflsm.ROLE_GUARD, bpflsm.ROLE_GATE, bpflsm.ROLE_RELAY}):
             return treeops._ask_gate({}), clock[0] - 1000.0, len(asked)
+
+    def test_who_leaves_while_it_is_being_looked_at_is_not_known_again(self):
+        """Un hilo pregunta si el gate conoce a este proceso justo cuando se va: la respuesta de antes ya no vale."""
+        def known(_wait):
+            treeops.leaving()
+            return True
+        with mock.patch.object(treeops, "_known", [0]), mock.patch.object(treeops, "_left", [0]), \
+                mock.patch.object(treeops.os, "geteuid", lambda: 0, create=True), mock.patch.object(treeops.os.path, "exists", lambda p: True), \
+                mock.patch.object(selfprotect, "in_own_unit", lambda u: False), mock.patch.object(selfprotect, "known_to_gate", known):
+            self.assertFalse(treeops._direct())
+            self.assertEqual(treeops._known, [0])
+
+    def test_what_is_set_aside_does_not_wait_for_what_is_being_removed(self):
+        """RestSpool: mientras el gate contesta si el fichero se puede quitar, otro hilo sigue apartando; y lo leído no se da dos
+        veces aunque no se pudiera quitar."""
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(config, "run_dir", lambda: Path(d)):
+            sp = config.RestSpool("x.jsonl")
+            sp.add(1)
+
+            def leave(what, p):
+                self.assertTrue(sp.add(2))                    # sin el cerrojo tomado
+                return True
+            with mock.patch.object(treeops, "_ask_first", leave):
+                self.assertEqual(sp.take(), [1])
+            self.assertEqual((sp.pending(), sp.peek()), (True, [2]))
+            with mock.patch.object(treeops, "_ask_first", side_effect=treeops.Refused("x", "wait")):
+                self.assertEqual((sp.take(), sp.take(), sp.pending()), ([2], [], False))
+                sp.add(3)
+                self.assertEqual((sp.pending(), sp.peek()), (True, [3]))
+                self.assertTrue(sp.give_back([4]))
+            self.assertEqual((sp.take(), os.listdir(d)), ([4, 3], []))
+            sp.add(5)
+            self.assertTrue(sp.keep([]))
+            self.assertEqual(os.listdir(d), [])
 
     def test_a_gate_that_restarts_is_waited_for_and_asked_again(self):
         """Mientras el gate se reinicia no contesta y sus árboles siguen cerrados: lo que se intentara se negaría."""

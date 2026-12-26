@@ -4527,6 +4527,7 @@ def _no_writer(fd: int) -> bool:
 
 TREE_ALLOW_NS = 5_000_000_000   # árboles de Arx: lo que dura la autorización de una vez de borrar (tree_remove)
 FCAPS_STATE = "kcover-fcaps.json"
+WAITING_AGAIN_S = 10.0        # lo que esperaba a los árboles y no se pudo escribir (_write_waiting): cada cuánto se repite
 RUNTIMES_STATE = "kshield-runtimes.json"   # verificación de dd5b203: los runtimes aprendidos por self_clone
 KEXEC_LEFT_S = 900.0        # pasado esto, lo que dijo el gate de un kernel que quedó cargado ya no manda descargarlo
 CRASH_GONE_S = 5.0          # lo que se espera, con el kernel de volcado descargado, a que se cargue otra vez
@@ -5327,12 +5328,14 @@ class Keeper:
         if self.sec is None:
             self._establish_secrets()
         if self.sec is None:
+            self._write_waiting()          # sin conjunto (esperándolo, o con error): pasado el tope de _trees_shut se intenta igual
             return
         if str(getattr(self, "sec_state", "") or "").startswith("unpinned") and not getattr(self.sec, "pinned", True):
             self._repin()
         if getattr(self, "_adopt_unverified", False):
             self._check_adopted()
             if self.sec is None:
+                self._write_waiting()
                 return
         if getattr(self.sec, "created", None) is True:
             self._record_set()             # P1: lo que no se pudo guardar al crearlo, en cada vuelta hasta que quede
@@ -5359,9 +5362,7 @@ class Keeper:
         old = getattr(self.sec, "schema", bpflsm.SET_SCHEMA) < bpflsm.SET_SCHEMA
         if (old or unheld) and time.monotonic() >= getattr(self, "_mend_next", 0.0) and self._registered():
             self._mend_set(unheld, upgrade=old)
-        if getattr(self, "_auth_later", False) and not self._trees_shut():
-            self._auth_later = False
-            self._persist_auth(loose=getattr(self, "auth_unsaved", None) is None)   # lo que esperaba a estar registrado
+        self._write_waiting()
         # los árboles de Arx: después de set_who (con `lead` ya en este gate) y de subir un conjunto de antes (sus mapas ya están)
         self._tree_sync()
         try:   # gatesign: lo que no cabe en el conjunto (ENOSPC) no pasa en silencio; se intenta en la vuelta siguiente
@@ -5394,12 +5395,41 @@ class Keeper:
         leído) deja la marca de siempre, en /run (_write_unsaved_mark). Lo que pone al día al arrancar no: el gate siguiente
         lo rehace igual del mismo estado."""
         self._auth_dirty = self._auth_later = True
+        self._later_loose = loose and getattr(self, "_later_loose", True)
         if loose or getattr(self, "_starting", False):
             return False
         now = self._auth_digest()
         if now is None or now not in (getattr(self, "_auth_loaded", None), getattr(self, "_auth_started", None)):
             self._auth_unsaved(PermissionError(errno.EPERM, "the gate is not registered yet"))
         return False
+
+    def _write_waiting(self) -> None:
+        """Lo que esperaba a que los árboles se abrieran a este gate (_trees_shut): el estado y los demás ficheros (_put_state).
+        Si no se puede escribir, se dice como cualquier fallo (salvo si todo lo que esperaba era `loose`) y se repite cada
+        WAITING_AGAIN_S."""
+        if not (getattr(self, "_auth_later", False) or getattr(self, "_put_later", None)) or \
+                time.monotonic() < getattr(self, "_waiting_next", 0.0) or self._trees_shut():
+            return
+        self._waiting_next = time.monotonic() + WAITING_AGAIN_S
+        if getattr(self, "_auth_later", False):
+            loose, self._auth_later, self._later_loose = getattr(self, "_later_loose", False), False, True
+            if not self._persist_auth(loose=loose) and not self._auth_later:
+                self._auth_later, self._later_loose = True, loose
+        for name, make in list((getattr(self, "_put_later", None) or {}).items()):
+            try:
+                self._put_state(name, make)
+            except OSError as _err:
+                vitals.swallowed("selfprotect.Keeper._write_waiting", _err)
+
+    def _put_state(self, name: str, make) -> None:
+        """`make()`, a ese fichero del estado; con los árboles aún cerrados a este gate, en cuanto se abran (lo de entonces)."""
+        later = self.__dict__.setdefault("_put_later", {})
+        try:
+            config.write_json(config.state_dir() / name, make())
+        except config.NotYet:
+            later[name] = make
+        else:
+            later.pop(name, None)
 
     @staticmethod
     def _mark_made(sec) -> None:
@@ -8873,7 +8903,7 @@ class Keeper:
                     learned = True
         if learned:
             try:
-                config.write_json(config.state_dir() / RUNTIMES_STATE, {"runtimes": dict(shield.learned_rt)})
+                self._put_state(RUNTIMES_STATE, lambda: {"runtimes": dict(shield.learned_rt)})
             except OSError:
                 pass
             self._shield_refresh()
@@ -8999,9 +9029,8 @@ class Keeper:
 
     def _vt_resume_save(self) -> None:
         from arx.modules import vbudget
-        config.write_json(config.state_dir() / STOPPED_STATE,
-                          {"boot": vbudget._now_boot(),
-                           "items": [[p, b_, u] for (p, b_), u in sorted(self._vt_resume.items())]})
+        self._put_state(STOPPED_STATE, lambda: {"boot": vbudget._now_boot(),
+                                                "items": [[p, b_, u] for (p, b_), u in sorted(self._vt_resume.items())]})
 
     def _vt_resume_due(self, now_ns: int | None = None) -> None:
         """SIGCONT (pidfd, con su nacimiento) a lo detenido cuya ventana acabó; lo que ya no está, se olvida."""

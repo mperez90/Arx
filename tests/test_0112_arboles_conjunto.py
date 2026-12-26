@@ -25,7 +25,7 @@ from unittest import mock  # noqa: E402
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 sys.path.insert(0, os.path.dirname(__file__))
 
-from arx import obstime  # noqa: E402
+from arx import config, obstime  # noqa: E402
 from arx.modules import bpflsm, selfprotect, treeops  # noqa: E402
 from arx.modules.bpflsm import assemble, exit_, ldx_dw, mov_imm, mov_reg  # noqa: E402
 from test_0112_pinroot import VM, _step  # noqa: E402
@@ -918,7 +918,7 @@ class TheGateWaitsToBeRegistered(unittest.TestCase):
     def test_written_as_soon_as_it_is_registered(self):
         k = self.k
         k.sec = mock.Mock(pinned=True, unheld={}, schema=bpflsm.SET_SCHEMA, created=False, who=set(), path="/x")
-        k.sec_state, k.totp_inode, k.totp_wait, k._auth_later = "kernel", None, False, True
+        k.sec_state, k.totp_inode, k.totp_wait, k._auth_later, k._later_loose = "kernel", None, False, True, True
         for name in ("_sight_check", "_note_guard", "_tree_sync", "_sync_extra", "_kernel_record", "_live_guard"):
             setattr(k, name, lambda *a: None)
         k._persist_auth = mock.Mock(return_value=True)
@@ -929,6 +929,54 @@ class TheGateWaitsToBeRegistered(unittest.TestCase):
         k._persist_auth.assert_called_once_with(loose=True)
         k._sync_secrets()
         k._persist_auth.assert_called_once()
+
+    def test_what_waited_and_cannot_be_written_is_said_and_tried_again(self):
+        """Abiertos los árboles, el disco lleno: se dice, y se repite hasta que entra. Con solo lo `loose` pendiente, se repite sin
+        decirlo."""
+        for loose, said in ((False, True), (True, False)):
+            with self.subTest(loose=loose), mock.patch.object(selfprotect, "WAITING_AGAIN_S", 0.0), \
+                    mock.patch.object(selfprotect.config, "write_json", side_effect=OSError(errno.ENOSPC, "full")) as wrote:
+                k, self.shut = self.k, True
+                k._auth_unsaved.reset_mock()
+                k._auth_body, k._later_loose, k._auth_later = dict, True, False
+                self.assertFalse(k._persist_auth(loose=loose))
+                k._write_waiting()
+                wrote.assert_not_called()
+                self.shut = False
+                k._write_waiting()
+                self.assertEqual((wrote.call_count, k._auth_later, k._auth_unsaved.called), (1, True, said))
+                k._write_waiting()
+                self.assertEqual(wrote.call_count, 2)
+                k._persist_auth = mock.Mock(return_value=True)
+                k._write_waiting()
+                k._write_waiting()
+                k._persist_auth.assert_called_once_with(loose=loose)
+                del k._persist_auth
+
+    def test_without_a_set_it_is_written_when_the_time_is_over(self):
+        k = self.k
+        self.assertFalse(k._persist_auth(loose=True))
+        k._establish_secrets, k._persist_auth = lambda: None, mock.Mock(return_value=True)
+        k._sync_secrets()
+        k._persist_auth.assert_not_called()
+        k.started_mono -= bpflsm.TREE_LEFT_HOLD_NS / 1e9 + 6
+        k._sync_secrets()
+        k._persist_auth.assert_called_once_with(loose=True)
+
+    def test_other_files_of_the_state_wait_too(self):
+        k = self.k
+        with tempfile.TemporaryDirectory() as d, mock.patch.dict(os.environ, {"ARX_STATE_DIR": d, "ARX_CONFIG_DIR": d}):
+            config.write_json(config.state_dir() / "x.json", {"n": 0})
+            self.addCleanup(config.hold_writes, None)
+            config.hold_writes(k._trees_shut)
+            n = [1]
+            k._put_state("x.json", lambda: {"n": n[0]})
+            n[0] = 2
+            self.assertEqual(config.read_json(config.state_dir() / "x.json", None), {"n": 0})
+            self.shut = False
+            k._write_waiting()
+            self.assertEqual(config.read_json(config.state_dir() / "x.json", None), {"n": 2})      # lo de ahora, no lo de entonces
+            self.assertEqual(k._put_later, {})
 
     def test_what_closes_them(self):
         """trees_closed_to: con raíces, ocupado y sin este gate en `who`; lo que no se puede mirar no los cierra."""

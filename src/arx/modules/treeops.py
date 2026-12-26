@@ -167,8 +167,10 @@ def _direct() -> bool:
     if any(map(selfprotect.in_own_unit, ("arx-gate.service", "arx-gate-relay.service"))):
         return True
     if _left[0] != os.getpid() and selfprotect.known_to_gate(0.0) is True:   # None fuera del guardián, sin preguntar nada
-        _known[0] = os.getpid()
-        return True
+        with _turn:        # si se fue mientras se miraba (leaving), ya no
+            if _left[0] != os.getpid():
+                _known[0] = os.getpid()
+                return True
     return False
 
 
@@ -287,12 +289,12 @@ def before_replace(path: str, tmp: str, data: bytes) -> bool:
     return True
 
 
-def remove(path, missing_ok: bool = True) -> bool:
-    """Borra un fichero (o un enlace) de un sitio de Arx. True si se borró; False si no estaba (con `missing_ok`). Si el
-    gate no lo autoriza, Refused."""
+def remove(path, missing_ok: bool = True, do=None) -> bool:
+    """Borra (con `do`, si se da: quien lo hace con su propio cerrojo tomado solo un instante) un fichero (o un enlace) de un sitio
+    de Arx. True si se borró; False si no estaba (con `missing_ok`). Si el gate no lo autoriza, Refused."""
     p = str(path)
     try:
-        _with_leave(lambda: _ask_first("unlink", p), lambda: os.unlink(p))
+        _with_leave(lambda: _ask_first("unlink", p), do or (lambda: os.unlink(p)))
         return True
     except FileNotFoundError:
         if missing_ok:

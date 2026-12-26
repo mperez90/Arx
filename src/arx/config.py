@@ -1435,6 +1435,7 @@ class RestSpool:
         self.name = name
         self.max_bytes = max_bytes
         self._size: dict = {}           # ruta → bytes que lleva (se mira una vez por ruta)
+        self._done: dict = {}           # ruta → (inodo, bytes del principio ya leídos y aún sin borrar)
         self._lock = threading.Lock()
 
     def path(self) -> Path | None:
@@ -1474,7 +1475,8 @@ class RestSpool:
         if p is None:
             return False
         try:
-            return os.lstat(p).st_size > 0
+            st = os.lstat(p)
+            return st.st_size > self._read_already(p, st)
         except OSError:
             return False
 
@@ -1494,7 +1496,7 @@ class RestSpool:
                 if not got:
                     break
                 chunks.append(got)
-            return b"".join(chunks)
+            return b"".join(chunks)[self._read_already(p, st):]
         finally:
             os.close(fd)
 
@@ -1518,29 +1520,54 @@ class RestSpool:
 
     def keep(self, items: list) -> bool:
         """Deja en el fichero solo `items` (lo que aún no se pudo escribir), o lo borra si no queda nada."""
-        from arx.modules import treeops
         p = self.path()
         if p is None:
             return False
+        if items:
+            with self._lock:
+                self._size.pop(str(p), None)
+                return self._write(p, self._lines(items))
         with self._lock:
-            self._size.pop(str(p), None)
-            if not items:
-                with contextlib.suppress(FileNotFoundError):
-                    treeops.remove(p, missing_ok=False)
-                return True
-            return self._write(p, self._lines(items))
+            self._all_read(p)
+        self._drop(p)
+        return True
+
+    def _all_read(self, p: Path) -> None:
+        with contextlib.suppress(OSError):
+            st = os.lstat(p)
+            self._done[str(p)] = st.st_ino, st.st_size
+
+    def _read_already(self, p: Path, st: os.stat_result) -> int:
+        """Lo del principio de ese fichero que ya se dio; de otro fichero con su nombre, o de uno más corto, nada."""
+        ino, size = self._done.get(str(p), (None, 0))
+        return size if ino == st.st_ino and size <= st.st_size else 0
+
+    def _drop(self, p: Path) -> None:
+        """Borra el fichero si desde _all_read no llegó nada más. Sin el cerrojo mientras el gate contesta: quien aparta algo no
+        espera. Si no se puede, lo leído no se vuelve a dar (_done) y se borra la próxima vez."""
+        from arx.modules import treeops
+        def do() -> None:
+            with self._lock:
+                st = os.lstat(p)
+                if (st.st_ino, st.st_size) == self._done.get(str(p)):
+                    os.unlink(p)
+                    self._done.pop(str(p), None)
+                    self._size.pop(str(p), None)
+        try:
+            treeops.remove(p, do=do)
+        except OSError as err:
+            from arx.modules import vitals
+            vitals.swallowed("config.RestSpool", err)
 
     def take(self) -> list:
         """Lo apartado, en orden, y el fichero vacío. Una línea que no se lee se salta."""
-        from arx.modules import treeops
         p = self.path()
         if p is None:
             return []
         with self._lock:
-            self._size.pop(str(p), None)
             raw = self._read(p)
-            with contextlib.suppress(OSError):
-                treeops.remove(p, missing_ok=False)
+            self._all_read(p)
+        self._drop(p)
         return self._parse(raw)
 
     @staticmethod
@@ -1553,6 +1580,7 @@ class RestSpool:
             p.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
             write_file(p, data)
             self._size[str(p)] = len(data)
+            self._done.pop(str(p), None)
             return True
         except OSError:
             return False
