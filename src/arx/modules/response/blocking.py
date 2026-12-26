@@ -159,6 +159,15 @@ def _bfp(finding: dict) -> str | None:
         return None
 
 
+def reverted_kinds(blocks: list[dict], by: str = "operator") -> dict:
+    """De qué tipos era lo que deshizo una persona, uno por hallazgo, para contarlo por tipo (metrics.by_kind). Lo que
+    suelta el propio operador IA no cuenta: es él quien se corrige, no tú."""
+    if by == "ai":
+        return {}
+    each = {str(m.get("fp") or m.get("detail")): m["kind"] for b in blocks for m in [b, *(b.get("also") or [])] if m.get("kind")}
+    return {"finding_kinds": sorted(each.values())} if each else {}
+
+
 def _note_reverted(blocks: list[dict], by: str) -> None:
     """E5: lo levantado por una persona queda en la memoria de decisiones, por su huella de comportamiento. Lo que
     suelta el propio operador IA no es una decisión tuya: no se anota. De lo que reúne una contención (`also`, la de un
@@ -826,7 +835,7 @@ def unblock(query: str, now=None, by: str = "unblock", exact: bool = False) -> t
             findings_store._save_findings(st)
     b = lifted[0]
     _base.record({"kind": "block_lifted", "detail": b.get("detail"), "by": "operator",
-            "reverted": dones[0] if len(dones) == 1 else dones})
+            "reverted": dones[0] if len(dones) == 1 else dones, **reverted_kinds(lifted, by)})
     held = actors.lifted_text(lifted)
     if len(lifted) < len(hits):
         return True, tr("block lifted: {detail} ({n} action(s) could not be reverted and stay in force)",
@@ -914,7 +923,8 @@ def release_confinement(fp_prefix: str, now=None) -> tuple[bool, str]:
         _note_reverted([b], "release")
     if b.get("fp"):
         accounts_lock._mark_cleared(b["fp"], now)
-    _base.record({"kind": "confinement_lifted", "detail": b.get("detail"), "by": "operator", "reverted": done})
+    _base.record({"kind": "confinement_lifted", "detail": b.get("detail"), "by": "operator", "reverted": done,
+                  **reverted_kinds([b])})
     return True, tr("confinement lifted: {detail}", detail=b.get("detail")) + actors.lifted_text([b])
 
 

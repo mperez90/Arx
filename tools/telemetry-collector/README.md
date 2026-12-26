@@ -80,7 +80,7 @@ summary to `ARX_COLLECTOR_MAIL_TO`, with that day's raw reports attached as `.js
   installations over the 0.1/day target
 - stability: `self_down` by restart state, `self_stopped`, `self_tamper`, and self-checks
   that could not run
-- alert delivery per channel, and high alerts by kind
+- alert delivery per channel, high alerts by kind, and the kinds most often accepted or undone
 
 Preview a digest without sending it:
 
@@ -90,6 +90,19 @@ sudo env ARX_COLLECTOR_DATA=/var/lib/arx-collector \
 sudo env ARX_COLLECTOR_DATA=/var/lib/arx-collector \
      python3 /opt/arx-collector/collector.py summary --days 30
 ```
+
+## Rates per finding type
+
+Each report says, per finding type, how many findings were new, how many the owner accepted as normal
+and how many times the owner undid what Arx had done. `rates` adds them up:
+
+```bash
+sudo env ARX_COLLECTOR_DATA=/var/lib/arx-collector \
+     python3 /opt/arx-collector/collector.py rates --days 30
+```
+
+It gives no rate until 30 installations have reported, and leaves out any type seen on fewer than 30.
+A rate over a handful of servers says nothing, and could point at one of them.
 
 ## Retention
 

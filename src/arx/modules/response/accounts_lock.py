@@ -832,5 +832,5 @@ def unlock_account(user: str) -> str | None:
         pass
     _base.record({"kind": "identity_unlocked", "detail": tr("account '{user}' unlocked by human decision",
                                                       user=user),
-            "result": done})
+            "result": done, **blocking.reverted_kinds(mine)})
     return done

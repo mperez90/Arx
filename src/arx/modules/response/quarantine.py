@@ -245,7 +245,7 @@ def kept_text(q, path: str) -> str:
 def quarantine_file(path: str, source: str | None = None, remove: bool = True,
                     restorable: bool | None = None, bfp: str | None = None,
                     fd: int | None = None, no_copy: bool = False, persistence: bool = False,
-                    hash_budget: float | None = HASH_CPU_S) -> Kept | None:
+                    hash_budget: float | None = HASH_CPU_S, kind: str | None = None) -> Kept | None:
     """Mueve un fichero al vault en cuarentena (evidencia preservada). Devuelve su entrada (`Kept`).
 
     `source` es de dónde leerlo si ya no está en `path`: un dropper que se borró a sí mismo solo
@@ -259,7 +259,7 @@ def quarantine_file(path: str, source: str | None = None, remove: bool = True,
     evidencia) deja su hash; si había que retirarlo, se neutraliza en su sitio (`Kept.how`); si no, None.
     `no_copy`: el barrido de una intrusión ya copió su cupo. `persistence`: lo plantado en un sitio que lee root (cron,
     systemd, sudoers.d, profile.d): si es pequeño se copia siempre; si no cabe, se aparta con un nombre que su lector
-    ignora (tercera ronda, O-N1)."""
+    ignora (tercera ronda, O-N1). `kind`: el tipo de hallazgo por el que sale de su sitio, para contarlo si lo devuelves."""
     try:   # 0.1.3 (F2): the account action log says Arx did this, not the account whose file it was
         from arx.modules import actionlog
         if remove:   # what Arx leaves: no file there (a copy only changes nothing of it)
@@ -271,7 +271,7 @@ def quarantine_file(path: str, source: str | None = None, remove: bool = True,
         from arx.modules import safepath
         link = safepath.read_link(path)
         if link is not None:
-            return _keep_link(path, link[0], link[1], remove, restorable, bfp)
+            return _keep_link(path, link[0], link[1], remove, restorable, bfp, kind)
     own = None
     if fd is None:
         got = _open_evidence(path, source)
@@ -287,7 +287,7 @@ def quarantine_file(path: str, source: str | None = None, remove: bool = True,
         if not stat.S_ISREG(st.st_mode):
             return None
     try:
-        return _keep(fd, st, path, remove, restorable, bfp, no_copy, persistence, hash_budget)
+        return _keep(fd, st, path, remove, restorable, bfp, no_copy, persistence, hash_budget, kind)
     except OSError:
         return None
     finally:
@@ -307,11 +307,11 @@ def _manifest_put(q, entry: dict) -> None:
 
 
 def _keep_link(path: str, target: str, lst: os.stat_result, remove: bool, restorable: bool | None,
-               bfp: str | None) -> Kept:
+               bfp: str | None, kind: str | None = None) -> Kept:
     from arx.modules import safepath
     q = vault._vault_dir() / f"q-{_stamp(path)}"
     entry = {"quarantined_from": path, "link": target, "uid": lst.st_uid, "gid": lst.st_gid, "sha256": None,
-             "at": _base._iso(_base._now()), **({"bfp": bfp} if bfp else {})}
+             "at": _base._iso(_base._now()), **({"bfp": bfp} if bfp else {}), **({"kind": kind} if kind else {})}
     how = "copy"
     if remove and safepath.unlink(path, expect=(lst.st_dev, lst.st_ino)):
         how = "link"
@@ -370,12 +370,13 @@ def _make_room(need: int, quota: int, bfp: str | None = None) -> int:
 @serialized("state")
 def _keep(fd: int, st: os.stat_result, path: str, remove: bool, restorable: bool | None,
           bfp: str | None, no_copy: bool = False, persistence: bool = False,
-          hash_budget: float | None = HASH_CPU_S) -> Kept | None:
+          hash_budget: float | None = HASH_CPU_S, kind: str | None = None) -> Kept | None:
     from arx.modules import safepath, selinux
     quota, cap = vault._vault_limits()
     stamp = _stamp(path)
     meta = {"quarantined_from": path, "mode": stat.S_IMODE(st.st_mode), "uid": st.st_uid, "gid": st.st_gid,
-            "size": st.st_size, "at": _base._iso(_base._now()), **({"bfp": bfp} if bfp else {})}
+            "size": st.st_size, "at": _base._iso(_base._now()), **({"bfp": bfp} if bfp else {}),
+            **({"kind": kind} if kind else {})}
     label = selinux.label_of(fd)  # la del fichero que se leyó, para devolverlo como era
     if label:
         meta["selinux"] = label
@@ -1057,8 +1058,9 @@ def restore_quarantined(qid: str) -> str | None:
     done = tr("restored to {dest}", dest=printable(dest))
     if meta.get("bfp"):  # E5: lo devolviste tú; si el mismo fichero vuelve a aparecer, se avisa sin moverlo
         from arx.ai import decisions
-        decisions.record_reverted(meta["bfp"], "restore", detail=dest)
-    _base.record({"kind": "quarantine_restored", "detail": dest, "result": done})
+        decisions.record_reverted(meta["bfp"], "restore", detail=dest, kind=meta.get("kind"))
+    _base.record({"kind": "quarantine_restored", "detail": dest, "result": done,
+                  **({"finding_kinds": [meta["kind"]]} if meta.get("kind") else {})})
     return done
 
 
@@ -1200,13 +1202,13 @@ def _kill_and_quarantine(finding: dict) -> str:
         running = next(((p, st) for p in pids if (st := _running_exe(p, births.get(p))) is not None), None)
         q = None
         if running is None:
-            q = quarantine_file(exe)   # nada corre ya: la ruta, sin enlaces ni nada que no sea un fichero
+            q = quarantine_file(exe, kind=finding.get("kind"))   # nada corre ya: la ruta, sin enlaces ni nada que no sea un fichero
         else:
             pid, st = running
             got = safepath.open_regular(exe, expect=(st.st_dev, st.st_ino))
             if got is not None:   # la ruta sigue siendo el programa que corre: a la cuarentena
                 try:
-                    q = quarantine_file(exe, fd=got[0], remove=True)
+                    q = quarantine_file(exe, fd=got[0], remove=True, kind=finding.get("kind"))
                 finally:
                     os.close(got[0])
             else:   # ya no está, o es otra cosa: la copia es la del proceso y la ruta no se toca
