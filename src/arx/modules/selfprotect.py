@@ -2615,7 +2615,7 @@ def _leaving(unit: str, pid: int, now: float) -> bool:
         os.readlink(f"/proc/{int(pid)}/exe")
     except FileNotFoundError:
         try:
-            return os.listdir(f"/proc/{int(pid)}/task") == [str(int(pid))]
+            alone = os.listdir(f"/proc/{int(pid)}/task") == [str(int(pid))]
         except FileNotFoundError:
             return True                            # terminó mientras se miraba
         except OSError:
@@ -20482,9 +20482,13 @@ def keep_dropin(cfg_at_start: dict | None) -> list[dict]:
         extra += unit_cuts() if _in_guard_unit() else []
     except Exception as _err:  # noqa: BLE001
         vitals.swallowed("selfprotect.keep_dropin", _err)
-    if isinstance(st, dict) and st.get("off_vouched") is True and gate_trusted(st):
+    if _off_vouched(st):
         cfg_at_start = {}   # la apagó una cuenta (arx protect off) después de arrancar: nada que reponer
         _dropin_doubt.clear()
+        try:
+            _drop_left_over()
+        except Exception as _err:  # noqa: BLE001
+            vitals.swallowed("selfprotect.keep_dropin", _err)
     wait = _window_unknown(st)   # una vez por barrido: si el gate vivo calla, se le espera como mucho dos
     try:     # las unidades de Arx, como Arx las declara: sin drop-ins ajenos, habilitadas y sin máscara
         extra += keep_units(cfg_at_start, st, wait=wait)
@@ -20782,7 +20786,12 @@ def _let_go(st: dict | None) -> bool:
     """¿Dice el gate que una cuenta tiene abierta una ventana o apagó la autoprotección? Entonces los drop-ins no van."""
     if not isinstance(st, dict):
         return False
-    return followed_window(st) or (st.get("off_vouched") is True and gate_trusted(st))
+    return followed_window(st) or _off_vouched(st)
+
+
+def _off_vouched(st: dict | None) -> bool:
+    """¿Dice el gate que se ha seguido que una cuenta apagó la autoprotección (`arx protect off`)?"""
+    return isinstance(st, dict) and st.get("off_vouched") is True and gate_trusted(st)
 
 
 def _put_back(st: dict | None) -> tuple[bool | None, dict | None]:
@@ -20800,6 +20809,18 @@ def _put_back(st: dict | None) -> tuple[bool | None, dict | None]:
         remove_dropin()
         return None, after
     return ok, st
+
+
+def _drop_left_over() -> None:
+    """Con la autoprotección apagada por una cuenta, quita los drop-ins que quedaran puestos (una instalación que no pudo
+    preguntar al gate): con ellos, systemctl stop arx se negaría. Lo que el gate dijo al empezar el barrido puede ser de
+    antes de un `arx protect on`, así que se le pregunta otra vez, y también después de quitarlos."""
+    if not any(os.path.lexists(p) for p in dropins()) or not _off_vouched(ask_gate({"op": "status"})):
+        return
+    remove_dropin()
+    after = ask_gate({"op": "status"})
+    if isinstance(after, dict) and not _let_go(after):
+        write_dropin()
 
 
 def _keep_dropin(cfg_at_start: dict | None, st: dict | None = None, wait: bool | None = None) -> list[dict]:
