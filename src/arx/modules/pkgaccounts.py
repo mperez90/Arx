@@ -2,8 +2,8 @@
 
 `pkgtx` prueba QUIÉN escribió /etc/passwd, group, shadow y gshadow (la herramienta de cuentas que lanzó el script de un
 paquete firmado, dentro de su transacción). Aquí se prueba QUÉ quedó escrito, contra cómo estaban las cuentas antes de la
-transacción: solo cuentas y grupos nuevos, de sistema, sin intérprete de entrada, con la contraseña bloqueada y sin grupos
-que den poder. Si algo no cuadra, nada se da por explicado y todo avisa como siempre.
+transacción: solo cuentas y grupos nuevos, de sistema, con la contraseña bloqueada y sin grupos que den poder; y sin
+intérprete de entrada o, si el paquete se lo pone (postgresql), sin nada con que usarlo: ni llaves ni reglas de sudo o doas. Si algo no cuadra, nada se da por explicado y todo avisa como siempre.
 
 La referencia avanza en los ratos sin transacción de paquetes; guarda las marcas de `doors` (nunca una contraseña ni su
 resumen)."""
@@ -23,6 +23,7 @@ LATE_S = 15.0         # y lo que puede tardar en contar lo último después de c
 KEEP_S = 3600.0       # lo que se recuerda de una cuenta explicada (su resumen sale antes)
 MAX_MADE = 64
 _NO_LOGIN = frozenset({"/usr/sbin/nologin", "/sbin/nologin", "/usr/bin/nologin", "/bin/false", "/usr/bin/false"})
+_SHELLS = frozenset(d + s for d in ("/bin/", "/usr/bin/") for s in ("bash", "sh", "dash"))
 _state: dict = {"data": None}
 
 
@@ -108,9 +109,46 @@ def _power_groups() -> set[str]:
     return set(users.POWER_GROUPS) | set(admins.ADMIN_GROUPS) | set(admins.pam_wheel_groups())
 
 
+def shell_of(line: str) -> str:
+    """El intérprete con el que esa cuenta podría entrar; vacío si no tiene."""
+    shell = line.rpartition(":")[2].strip()
+    return "" if shell in _NO_LOGIN else shell
+
+
+def bare(name: str, line: str) -> bool:
+    """¿Sigue esa cuenta como la dejó el paquete, sin contraseña, llaves ni privilegios con que usar su intérprete?"""
+    now = snapshot()
+    return bool(now) and ":".join(now["passwd"].get(name, [])) == line and name in now["locked"] and \
+        _bare(now["passwd"][name], now["group"], _power_groups())
+
+
+def _bare(f: list[str], groups: dict[str, list[str]], power: set[str]) -> bool:
+    """Una cuenta con intérprete, sin nada con que usarlo desde fuera ni con que mandar desde dentro. Lo que no se pueda
+    saber entero, no vale."""
+    from arx.modules import users
+    try:
+        acc = {"name": f[0], "uid": int(f[2]), "home": f[5]}
+        mine = {n: g for n, g in groups.items() if g[2] == f[3] or f[0] in g[3].split(",")}
+        if acc["uid"] == 0 or set(mine) & power:
+            return False
+        sshd = users.sshd_settings()
+        if users._key_command(sshd):
+            return False   # las llaves las da un programa: no se sabe cuáles
+        for path in users.key_files(acc, sshd):
+            if os.path.islink(path) or os.path.lexists(path) and os.path.getsize(path):
+                return False
+        scope = users.sudo_scope()
+        if scope is None or scope["unknown"] or scope["everyone"]:
+            return False
+        return not users._named(acc, sorted(mine), {int(g[2]) for g in mine.values()}, scope) and \
+            not users._doas_paths(f[0], sorted(mine), "")
+    except Exception:  # noqa: BLE001 - sin poder saberlo, avisa como siempre
+        return False
+
+
 def delta(before: dict, now: dict, uid_min: int = 1000, power: set[str] | None = None) -> dict[str, str] | None:
-    """{cuenta nueva: su línea} si entre las dos fotos SOLO hay cuentas y grupos de sistema nuevos, sin entrada y sin
-    poder; None si hay cualquier otra cosa (algo quitado, algo cambiado, una cuenta con intérprete…)."""
+    """{cuenta nueva: su línea} si entre las dos fotos SOLO hay cuentas y grupos de sistema nuevos, sin nada con
+    que entrar y sin poder; None si hay cualquier otra cosa (algo quitado, algo cambiado, una cuenta con intérprete…)."""
     power = _power_groups() if power is None else power
     old, new = before["passwd"], now["passwd"]
     if any(new.get(n) != f for n, f in old.items()):
@@ -125,7 +163,9 @@ def delta(before: dict, now: dict, uid_min: int = 1000, power: set[str] | None =
         uid, gid, shell = f[2], f[3], f[6].strip()
         if not uid.isascii() or not uid.isdigit() or not 0 < int(uid) < uid_min or str(int(uid)) != uid or uid in uids:
             return None
-        if gid not in known or gid in strong or shell not in _NO_LOGIN or f[0] not in now["locked"] or f[1] != "x":
+        if gid not in known or gid in strong or f[0] not in now["locked"] or f[1] != "x":
+            return None
+        if shell not in _NO_LOGIN and not (shell in _SHELLS and _bare(f, new_g, power)):
             return None
         uids.add(uid)
     for n, f in new_g.items():

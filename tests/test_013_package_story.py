@@ -9,7 +9,7 @@ from unittest import mock
 
 os.environ["ARX_LANG"] = "es"
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
-from arx.modules import guard, intrusion, pkgaccounts, pkgstory, pkgtx, procring  # noqa: E402
+from arx.modules import guard, intrusion, pkgaccounts, pkgstory, pkgtx, procring, users  # noqa: E402
 
 PASSWD = "root:x:0:0:root:/root:/bin/bash\nmpz:x:1000:1000::/home/mpz:/bin/bash\nwww-data:x:33:33::/var/www:/usr/sbin/nologin\n"
 GROUP = "root:x:0:\nsudo:x:27:mpz\nadm:x:4:\nssl-cert:x:110:\nwww-data:x:33:\nmpz:x:1000:\n"
@@ -66,6 +66,53 @@ class Accounts(Base):
 
     def test_nothing_new(self):
         self.assertEqual(self.change(), {})
+
+    def with_shell(self):
+        home = os.path.join(self.tmp.name, "home")
+        os.makedirs(os.path.join(home, ".ssh"), exist_ok=True)
+        self.patch(users, "sshd_settings", lambda root="": None)
+        self.patch(users, "key_files", lambda acc, sshd: [os.path.join(acc["home"], ".ssh", "authorized_keys")])
+        self.scope = {"everyone": False, "unknown": False, "users": set(), "groups": set(), "uids": set(), "gids": set()}
+        self.patch(users, "sudo_scope", lambda root="": self.scope)
+        self.patch(users, "_doas_paths", lambda name, groups, root: [])
+        self.add(passwd=f"redis:x:111:112::{home}:/bin/bash\n")
+        return os.path.join(home, ".ssh", "authorized_keys")
+
+    def test_a_shell_with_nothing_to_use_it(self):
+        self.with_shell()
+        made = self.change()
+        self.assertEqual(list(made), ["redis"])
+        self.assertTrue(pkgaccounts.bare("redis", self.files["/etc/passwd"].splitlines()[-1]))
+        self.assertEqual(pkgaccounts.shell_of(self.files["/etc/passwd"].splitlines()[-1]), "/bin/bash")
+
+    def test_a_shell_with_something_to_use_it(self):
+        keys = self.with_shell()
+        line = self.files["/etc/passwd"].splitlines()[-1]
+        def key():
+            Path(keys).write_text("ssh-ed25519 AAAA x\n")
+        def link():
+            os.unlink(keys)
+            os.symlink("/dev/null", keys)
+        for name, change in (("llave", key), ("enlace", link),
+                             ("sudo por nombre", lambda: (os.unlink(keys), self.scope["users"].add("redis"))),
+                             ("sudo por grupo", lambda: (self.scope["users"].clear(), self.scope["groups"].add("redis"))),
+                             ("sudo sin entender", lambda: (self.scope["groups"].clear(), self.scope.update(unknown=True))),
+                             ("sudo ilegible", lambda: self.patch(users, "sudo_scope", lambda root="": None))):
+            with self.subTest(name):
+                change()
+                self.assertIsNone(self.change())
+                self.assertFalse(pkgaccounts.bare("redis", line))
+
+    def test_a_shell_and_a_password_or_a_power_group(self):
+        self.with_shell()
+        saved = dict(self.files)
+        for path, a, b in (("/etc/shadow", "redis:!:", "redis:$6$x:"), ("/etc/group", "sudo:x:27:mpz", "sudo:x:27:mpz,redis"),
+                           ("/etc/passwd", "redis:x:111:", "redis:x:0:"), ("/etc/passwd", ":/bin/bash\n", ":/opt/sh\n")):
+            with self.subTest(b):
+                self.files[path] = (b if path == "/etc/passwd" and a[0] == ":" else "").join(
+                    self.files[path].rsplit(a, 1)) if a[0] == ":" else self.files[path].replace(a, b)
+                self.assertIsNone(self.change())
+                self.files = dict(saved)
 
     def test_one_field_that_does_not_match(self):
         for name, over in {
@@ -312,6 +359,44 @@ class Story(World):
         self.assertEqual([f["kind"] for f in self.sweep()], ["account_new"])   # nadie la explicó: sale
 
 
+    def test_the_account_with_a_shell(self):
+        line = "redis:x:111:112::/var/lib/redis:/bin/bash"
+        self.patch(pkgaccounts, "made", lambda: {"redis": {"line": line, "at": time.time() - 45, "auids": [],
+                                                          "packages": ["redis-server"]}})
+        bare = [False]
+        self.patch(pkgaccounts, "bare", lambda name, made: bare[0])
+        new = {"kind": "account_new", "sev": "low", "detail": "a", "target": {"user": "redis", "uid": 111}}
+        self.assertEqual([f["kind"] for f in self.sweep(new)], ["account_new"])
+        bare[0] = True
+        out = self.sweep(new)
+        self.assertEqual([(f["kind"], f["sev"]) for f in out], [("package_installed", "low")])
+        self.assertIn("cuenta de sistema redis (con shell /bin/bash, pero sin contraseña ni llaves", out[0]["detail"])
+        self.assertNotIn("sin acceso", out[0]["detail"])
+
+    def test_it_grows_in_the_same_entry_without_a_second_notice(self):
+        self.patch(pkgstory, "SETTLE_S", 5)
+        a = self.sweep(self.service())[0]
+        t1 = self.windows["redis-server"][0]["t1"]
+        self.windows["redis-server"].append({"t0": t1 + 15, "t1": t1 + 17, "ver": "5:7.0.15-1", "kind": "trigproc"})
+        b = self.sweep(self.listen())[0]
+        self.assertEqual((a["fp_key"], "burst" in a), (b["fp_key"], False))
+        self.assertEqual((b["burst"]["phase"], b["burst"]["n"]), ("update", 2))
+        self.assertIn("puerto local 6379", b["detail"])
+        self.assertEqual(self.sweep(self.service(), self.listen()), [])   # nada que no se hubiera dicho
+        c = self.sweep(self.listen("tcp 6380 all"))[0]
+        self.assertEqual((c["burst"]["phase"], c["sev"]), ("escalated", "med"))
+
+    def test_another_install_is_another_entry(self):
+        a = self.sweep(self.service())[0]
+        now = time.time()
+        self.windows["mosquitto"] = [{"t0": now - 20, "t1": now - 19, "ver": "2", "kind": "install"}]
+        self.owner["/usr/lib/systemd/system/mosquitto.service"] = self.owner["/usr/bin/redis-server"] = "mosquitto"
+        self.patch(pkgstory, "RUN_GAP_S", 10)
+        self.patch(pkgstory, "SETTLE_S", 5)
+        b = self.sweep(self.service("mosquitto.service"))
+        self.assertEqual([f["kind"] for f in b], ["package_installed"])
+        self.assertNotEqual(a["fp_key"], b[0]["fp_key"])
+
     def test_installed_again_tells_once(self):
         now = time.time()
         self.windows["redis-server"].insert(0, {"t0": now - 900, "t1": now - 890, "ver": "5:7.0.15-1", "kind": "install"})
@@ -402,6 +487,121 @@ class Story(World):
         intact[0] = True
         runs.append("/usr/bin/other")
         self.assertEqual(pkgstory._unit("exim4.service", {"exim4-base"}), "no")
+
+
+class Removed(Story):
+    """Quitar un paquete: una entrada con lo que se fue con él."""
+
+    def setUp(self):
+        super().setUp()
+        from arx.modules import baseline, pkgdb
+        now = time.time()
+        self.dropped, self.there, self.gen = [], set(), 1
+        self.patch(baseline, "adopt_integrity_files", lambda new, drop=(): self.dropped.extend(drop))
+        self.patch(pkgstory, "_installed", lambda n: n in self.there)
+        self.patch(pkgdb, "generation", lambda: self.gen)
+        self.patch(pkgdb, "owners", lambda paths: {p: "redis-server:arm64" for p in paths if "redis" in p})
+        self.patch(pkgstory, "SETTLE_S", 5)
+        self.dir = os.path.join(os.path.realpath(self.tmp.name), "logrotate.d")
+        self.wants = os.path.join(os.path.realpath(self.tmp.name), "multi-user.target.wants")
+        os.makedirs(self.dir)
+        os.makedirs(self.wants)
+        self.conf, self.mine = os.path.join(self.dir, "redis-server"), os.path.join(self.dir, "propio")
+        self.link = os.path.join(self.wants, "redis-server.service")
+        Path(self.conf).write_text("x")
+        Path(self.mine).write_text("x")
+        os.symlink(self.conf, self.link)
+        self.base["integrity_files"] = {p: "h" for p in (self.conf, self.mine, self.link, "/etc/passwd")}
+        self.windows = {}
+        self.sweep()                                              # con el paquete puesto se apunta de quién es cada uno
+        self.gone = {"redis-server": [{"t0": now - 60, "t1": now - 50, "ver": "<none>", "kind": "remove"},
+                                      {"t0": now - 50, "t1": now - 49, "ver": "<none>", "kind": "purge"}]}
+
+    @staticmethod
+    def missing(path, sev="low"):
+        return {"kind": "integrity", "sev": sev, "detail": "falta", "target": {"path": path}}
+
+    def remove(self):
+        for p in (self.conf, self.link, self.mine):
+            os.unlink(p)
+        self.windows, self.gen = self.gone, 2
+
+    def test_one_incident(self):
+        self.remove()
+        out = self.sweep(self.missing(self.conf), self.missing(self.link))
+        self.assertEqual([(f["kind"], f["sev"]) for f in out], [("package_removed", "low")])
+        self.assertIn("se quitó redis-server", out[0]["detail"])
+        self.assertIn("lanzado por mpz", out[0]["detail"])
+        self.assertIn("servicio redis-server", out[0]["detail"])
+        self.assertEqual(sorted(self.dropped), sorted([self.conf, self.link]))
+        self.assertNotIn(self.conf, self.base["integrity_files"])
+        self.assertEqual(self.sweep(), [])
+
+    def test_what_was_not_of_the_package_alerts(self):
+        self.remove()
+        out = self.sweep(self.missing(self.conf), self.missing(self.mine), self.missing("/etc/passwd"))
+        self.assertEqual([(f["kind"], (f["target"].get("path"))) for f in out if f["kind"] == "integrity"],
+                         [("integrity", self.mine), ("integrity", "/etc/passwd")])
+
+    def test_what_alerts_as_always(self):
+        self.remove()
+        for name, change in (("sigue instalado", lambda: self.there.add("redis-server")),
+                             ("historia abierta", lambda: (self.there.clear(),
+                                                           self.actors.update(mpz={"contained_at": "x"}))),
+                             ("nadie lo quitó", lambda: (self.actors.clear(), self.gone.clear())),):
+            with self.subTest(name):
+                change()
+                self.assertEqual([f["kind"] for f in self.sweep(self.missing(self.conf))], ["integrity"])
+        self.assertEqual(self.dropped, [])
+
+    def test_a_file_that_is_there_or_a_serious_one(self):
+        self.remove()
+        self.assertEqual([f["kind"] for f in self.sweep(self.missing(self.conf, "high"))], ["integrity"])
+        Path(self.conf).write_text("otro")
+        self.assertEqual([f["kind"] for f in self.sweep(self.missing(self.conf))], ["integrity"])
+
+    def test_it_waits_while_it_is_open(self):
+        self.remove()
+        self.windows = {"redis-server": [{**self.gone["redis-server"][0], "t1": None}]}
+        with mock.patch.object(pkgtx, "_end", lambda w: w["t1"]):
+            self.assertEqual([f.get("postponed") for f in self.sweep(self.missing(self.conf))], [True])
+
+    def test_nothing_watched_nothing_said(self):
+        self.windows = {"libatomic1": self.gone["redis-server"]}
+        self.assertEqual(self.sweep(), [])
+
+    def test_a_protector(self):
+        self.windows = {"fail2ban": self.gone["redis-server"]}
+        out = self.sweep()
+        self.assertEqual([(f["kind"], f["sev"]) for f in out], [("package_removed", "med")])
+        self.assertIn("fail2ban protege o registra", out[0]["why"])
+
+    def test_its_ports(self):
+        pkgstory._load()["ports"]["tcp 6379 local"] = {"packages": ["redis-server"], "units": ["redis-server.service"]}
+        self.windows = self.gone
+        with mock.patch.object(guard, "_unit_files", lambda u: (self.dir, [])):
+            self.assertEqual(self.sweep(), [])                   # su unidad aún está
+        with mock.patch.object(guard, "_unit_files", lambda u: ("", [])):
+            out = self.sweep()
+        self.assertIn("puerto", out[0]["detail"])
+        self.assertEqual(pkgstory._load()["ports"], {})
+
+    def test_the_words_of_the_command(self):
+        now = time.time()
+        day = lambda t: time.strftime("%Y-%m-%d  %H:%M:%S", time.localtime(t))  # noqa: E731
+        history = os.path.join(self.tmp.name, "history.log")
+        Path(history).write_text(f"Start-Date: {day(now - 61)}\nCommandline: apt-get -y purge redis-server:arm64\n"
+                                 f"Requested-By: mpz (1000)\nPurge: redis-server:arm64 (7)\nEnd-Date: {day(now - 48)}\n")
+        self.patch(pkgstory, "APT_HISTORY", history)
+        self.windows = self.gone
+        run = pkgstory.removals(now)[0]
+        who, names = pkgstory._apt_entry(run)
+        self.assertEqual(who, ["mpz"])
+        self.assertIn("redis-server", names)
+
+
+for _n in [n for n in dir(Story) if n.startswith("test_") and n not in Removed.__dict__]:
+    setattr(Removed, _n, None)   # (solo comparte la preparación)
 
 
 class AccountTool(Base):

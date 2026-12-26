@@ -1864,8 +1864,70 @@ class InstalledSetuid(Tree):
             p = mock.patch.object(obj, name, value)
             p.start()
             self.addCleanup(p.stop)
+        self.listed = True   # lo sirve un repositorio firmado
+        p = mock.patch.object(users, "_in_lists", lambda st: self.listed)
+        p.start()
+        self.addCleanup(p.stop)
         self.run_guard("a")   # las cuentas, conocidas de antes
         self.at = NOW
+
+    def test_what_no_signed_repository_serves_is_said_at_once(self):
+        self.install()
+        self.later = 5
+        for listed in (True, None):                          # lo sirve, o no se puede decir: se espera
+            self.listed = listed
+            self.assertIsNone(users.packaged_setuid(self.bwrap, "bubblewrap"))
+        self.listed = False
+        self.assertIs(users.packaged_setuid(self.bwrap, "bubblewrap"), False)
+        self.assertTrue(any(sev == "crit" for sev, _a, _b in self.levels("b")))
+
+    def fresh(self, owners=None):
+        """Con el último recálculo hecho y sin que cambie nada de lo que mira la firma de las cuentas."""
+        from arx.modules import pkgdb, pkgstory
+        self.runs = []
+        for obj, name, value in ((pkgstory, "installs", lambda now: self.runs),
+                                 (users, "_files_put", lambda name: [self.bwrap, "/etc/passwd"]),
+                                 (pkgdb, "owners", owners or (lambda paths: {}))):
+            p = mock.patch.object(obj, name, value)
+            p.start()
+            self.addCleanup(p.stop)
+        self.addCleanup(users._asked_setuid.clear)
+        self.owned = mock.patch.object(users, "_lstat", lambda p: os.stat_result((*os.lstat(p)[:4], 0, 0, *os.lstat(p)[6:]))
+                                       if os.path.lexists(p) else None)
+        self.owned.start()
+        self.addCleanup(self.owned.stop)
+        users._acct["suid"] = []
+
+    def test_a_new_setuid_is_looked_at_in_the_next_sweep(self):
+        self.fresh()
+        x = self.write("usr/local/bin/x", "x", 0o4755)
+        self.write("usr/local/bin/y", "y", 0o755)
+        self.run_guard("a", self.at + 1)
+        calls = self.calls
+        self.run_guard("a", self.at + 5)
+        self.assertEqual(self.calls, calls)                  # sin pedirlo, nada que rehacer
+        self.suid = [(x, None)]
+        users.ask_setuid([x, None])
+        self.assertTrue(any(f["sev"] == "crit" for f in self.run_guard("a", self.at + 10)))
+        self.assertIn((x, None), users._acct["suid"])
+        calls = self.calls
+        users.ask_setuid([x])                                # ya lo conoce
+        users.ask_setuid([os.path.join(os.path.dirname(x), "y"), "/no/existe"])
+        self.run_guard("a", self.at + 15)
+        self.assertEqual(self.calls, calls)
+
+    def test_a_closed_install_is_looked_at_once(self):
+        self.fresh()
+        calls = self.calls
+        self.runs = [{"key": "1", "t0": 1, "t1": None, "packages": {"bubblewrap": "1"}}]
+        self.run_guard("a", self.at + 5)
+        self.assertEqual(self.calls, calls)                  # aún abierta
+        self.runs[0]["t1"] = 9
+        self.run_guard("a", self.at + 10)
+        self.assertEqual(self.calls, calls + 1)
+        users._acct["suid"] = []
+        self.run_guard("a", self.at + 15)
+        self.assertEqual(self.calls, calls + 1)
 
     def factory(self):
         self.calls += 1
@@ -1965,6 +2027,63 @@ class InstalledSetuid(Tree):
         self.install()
         self.suid = [(self.write("usr/local/bin/x", "x", 0o4755), None)]
         self.assertTrue(any(sev == "crit" for sev, _a, _b in self.levels("b")))
+
+
+class InLists(unittest.TestCase):
+    """Si las listas firmadas del disco sirven justo ese paquete, versión y resumen."""
+
+    ST = {"name": "bubblewrap", "arch": "arm64", "version": "0.11.0-2"}
+
+    def ask(self, records=None, debs=(), certs=(1,), releases=("r",), unsupported=(), unverified=None, seen=None):
+        from arx.modules import aptchain, pkgseal
+        key = ("bubblewrap", "arm64", "0.11.0-2")
+
+        def signed(certs, wanted, unsupported=None):
+            if unsupp and unsupported is not None:
+                unsupported["r"] = {"pkgs": [list(key)]}
+            return {key: records} if records else {}
+        unsupp = unsupported
+        users._listed.clear()
+        self.addCleanup(users._listed.clear)
+        with mock.patch.multiple(aptchain, release_files=lambda: list(releases), signed_records=signed,
+                                 local_debs=lambda *a: list(debs), load_release=lambda p, c: None,
+                                 _release_signatures=lambda p: b"s" if unverified else b"",
+                                 unverified_release=lambda p: "raw", index_files=lambda raw: [("f", "rel")],
+                                 deb_records=lambda f, want, *a: {key: [{}]} if unverified == "trae" else {}), \
+                mock.patch.multiple(pkgseal, load=lambda: {}, anchor_certs=lambda s: list(certs), _lists_sig=lambda: "l",
+                                    _sha256_of=lambda p: p,
+                                    _record_for=lambda s, n: {"seen": {"ver": seen}} if seen else None):
+            return users._in_lists(self.ST)
+
+    def test_served(self):
+        self.assertIs(self.ask([{"sha256": "aa"}]), True)
+        self.assertIs(self.ask([{"sha256": "aa"}], debs=["aa"]), True)
+        self.assertIs(self.ask(seen="0.11.0-2"), True)
+
+    def test_not_served(self):
+        self.assertIs(self.ask(), False)
+        self.assertIs(self.ask([{"sha256": "aa"}], debs=["bb"]), False)   # otro .deb con el mismo nombre y versión
+        self.assertIs(self.ask(seen="0.10"), False)
+        self.assertIs(self.ask(unverified="no lo trae"), False)
+
+    def test_cannot_say(self):
+        self.assertIsNone(self.ask(releases=()))
+        self.assertIsNone(self.ask(certs=()))
+        self.assertIsNone(self.ask(unsupported=True))
+        self.assertIsNone(self.ask(unverified="trae"))
+
+    def test_rpm(self):
+        from arx.modules import rpmtrust
+
+        class H:
+            def __init__(self, signer, at=2000000000):
+                self.signer, self.int = (lambda: signer), (lambda name: at)
+        with mock.patch.object(users, "load_known", lambda: {"sealed_at": "2026-01-01T00:00:00Z"}), \
+                mock.patch.object(rpmtrust, "imported_keys", lambda: {"deadbeef"}):
+            self.assertTrue(users._rpm_unsigned(H(None)))
+            self.assertTrue(users._rpm_unsigned(H("00000000cafecafe")))
+            self.assertFalse(users._rpm_unsigned(H("00000000deadbeef")))
+            self.assertFalse(users._rpm_unsigned(H(None, 1000)))          # ya estaba
 
 
 class VerifyNow(Tree):

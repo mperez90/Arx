@@ -50,7 +50,7 @@ KIND_ACTIONS: dict[str, tuple[str, ...]] = {
     # 0.1.3 (F1): una cuenta nueva con poder solo se avisa; puede ser la que acabas de crear
     "account_new_powerful": (), "account_new": (), "account_level_changed": (),
     # 0.1.3: un paquete firmado que instaló alguien con permiso para hacerlo
-    "package_installed": (),
+    "package_installed": (), "package_removed": (),
 }
 ALWAYS = ("none", "keep", "escalate", "release")
 

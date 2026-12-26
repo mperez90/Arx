@@ -125,7 +125,7 @@ LEARNING_KINDS = frozenset({
     "audit_rules_unfit",
     # 0.1.3 (F1, §9-5): las cuentas nuevas y los cambios de nivel se avisan también mientras Arx aprende
     "account_new_powerful", "account_new", "account_level_changed",
-    "package_installed",   # las cuentas y los puertos que trajo un paquete firmado, en un solo incidente
+    "package_removed", "package_installed",   # las cuentas y los puertos que trajo un paquete firmado, en un solo incidente
     # an account with signals that do not fit, and the work windows: they do not depend on what is normal here either
     "account_suspicious", "work_window_opened", "work_window_closed"})
 # 0.1.3 (F1, §9-5): de las cuentas, a los canales va lo de nivel 2 o más (medio); lo de nivel 0-1 queda en el resumen
@@ -1813,6 +1813,8 @@ def sweep(base: dict, enforce: bool = False, include_suid: bool = True,
     uid0 = _quietly(lambda: sensors.detect_uid0_accounts(known=sets.get("uid0_accounts") or ()), None)
     findings += uid0 or []
     from arx.modules import users   # 0.1.3 (F1, §9-5): cada cuenta nueva y cada cambio de nivel (con las rutas del servidor)
+    _quietly(lambda: users.ask_setuid([(f.get("target") or {}).get("path") for f in findings
+                                       if f.get("kind") == "suid_new"]), None)
     findings += _quietly(lambda: users.account_findings(base=base), [])
     findings += _quietly(users.suspicious_findings, [])   # 0.1.3 (F5): signals that do not fit, once per set
     from arx.modules import actionlog   # 0.1.3 (F2): what each account did, attributed and chained

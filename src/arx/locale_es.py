@@ -15896,6 +15896,24 @@ ES = {
         'se instaló {what} (repositorio firmado; {manager})',
     "system account {names} (it cannot log in)":
         'cuenta de sistema {names} (sin acceso)',
+    "system account {name} (with the shell {shell}, but with no password or keys to log in with)":
+        'cuenta de sistema {name} (con shell {shell}, pero sin contraseña ni llaves con que entrar)',
+    "{what} was removed ({manager}, started by {who})":
+        'se quitó {what} ({manager}, lanzado por {who})',
+    "{what} was removed ({manager})":
+        'se quitó {what} ({manager})',
+    "port {names}":
+        'puerto {names}',
+    "with it went {names}":
+        'con él se fue: {names}',
+    "{n} watched files":
+        '{n} ficheros vigilados',
+    "only what belonged to the package went with it; anything else that is missing has its own alert":
+        'con él se fue solo lo que era del paquete; cualquier otra cosa que falte tiene su propio aviso',
+    "{names} protects or logs this server: check that somebody here wanted to remove it":
+        '{names} protege o registra este servidor: comprueba que alguien de aquí quería quitarlo',
+    "a package was removed with the package manager: whether it was still needed is your call":
+        'se quitó un paquete con el gestor de paquetes: si aún hacía falta lo decides tú',
     "service {names}":
         'servicio {names}',
     "local port {names}":

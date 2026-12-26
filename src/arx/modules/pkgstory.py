@@ -9,9 +9,13 @@ quien escucha en el puerto es un programa del paquete dentro de una unidad del p
 avisa por separado. Las transacciones son las de `pkgtx`: aquí no se lleva otro registro de ellas.
 
 Gravedad: baja; media si deja un puerto abierto a la red o es una herramienta de acceso remoto o de red; alta si es las dos
-cosas. Nada se junta si la cuenta que lo pidió tiene una historia de ataque abierta."""
+cosas. Nada se junta si la cuenta que lo pidió tiene una historia de ataque abierta.
+
+Quitar un paquete es otro incidente, con lo que se fue con él: los ficheros vigilados que eran suyos (se apunta de quién es
+cada uno mientras está) y sus puertos."""
 from __future__ import annotations
 
+import hashlib
 import os
 import re
 import shutil
@@ -31,6 +35,10 @@ SETTLE_S = 45.0         # tras cerrar, lo que tardan en verse servicio y puerto
 HOLD_S = 300.0          # un aviso que sale una sola vez espera como mucho esto a que se decida
 MAX_RUNS, MAX_PORTS, MAX_HELD, MAX_NAMED = 32, 128, 64, 4
 KIND = "package_installed"
+KIND_GONE = "package_removed"
+_GONE = frozenset({"remove", "purge", "erase", "erased", "obsolete", "obsoleted"})   # las acciones que quitan
+PIECES = ("accounts", "services", "ports", "programs")
+SEVS = ("low", "med", "high")
 SYSV_DIR = "/run/systemd/generator.late/"   # unidades que systemd saca de un guion de /etc/init.d
 APT_HISTORY = "/var/log/apt/history.log"
 
@@ -48,6 +56,10 @@ NETWORK_TOOLS = frozenset({
     # redes privadas
     "openvpn", "wireguard", "wireguard-tools", "strongswan", "strongswan-starter", "libreswan", "openconnect", "ocserv",
     "tailscale", "zerotier-one", "netbird", "nebula", "tinc", "n2n", "softether-vpnserver"})
+# Los que protegen o registran: que falte uno se mira, aunque lo quitara el gestor de paquetes
+PROTECTORS = frozenset({
+    "auditd", "audit", "fail2ban", "apparmor", "ufw", "nftables", "firewalld", "rkhunter", "clamav", "clamav-daemon",
+    "crowdsec", "unattended-upgrades", "dnf-automatic", "rsyslog", "selinux-policy", "selinux-policy-targeted"})
 # Los programas que el propio gestor de paquetes pone en marcha
 MANAGERS = frozenset(d + t for d in ("/usr/bin/", "/bin/", "/usr/sbin/", "/sbin/") for t in (
     "apt", "apt-get", "aptitude", "dpkg", "dpkg-deb", "dpkg-split", "dpkg-trigger", "dpkg-preconfigure", "rpm", "dnf",
@@ -64,7 +76,7 @@ def _load() -> dict:
     if _state["data"] is None:
         d = config.read_json(_path(), {})
         d = d if isinstance(d, dict) else {}
-        for k, kind in (("runs", dict), ("ports", dict), ("held", list)):
+        for k, kind in (("runs", dict), ("ports", dict), ("own", dict), ("held", list)):
             if not isinstance(d.get(k), kind):
                 d[k] = kind()
         _state["data"] = d
@@ -76,32 +88,63 @@ def clear() -> None:
 
 
 # ── la instalación en curso ──────────────────────────────────────────────────
-def installs(now: float) -> list[dict]:
-    """Las instalaciones recientes: [{key, t0, t1, packages: {nombre: versión}}]; `t1` None si aún no ha cerrado."""
+def _runs(now: float, gone: bool) -> list[dict]:
+    """Las tandas recientes de acciones que ponen (o que quitan) paquetes, enteras: la clave de una no cambia mientras
+    se la mira."""
     from arx.modules import pkgtx
     acts = []
     for name, ws in pkgtx.windows().items():
         for w in ws:
-            end = pkgtx._end(w)
-            begin = w["t1"] if "pid" in w else w["t0"]   # (en rpm la ventana empieza antes de la operación, por si acaso)
-            if end is None or now - end < RUN_RECENT_S:
-                acts.append((begin, end, name, w))
+            if (w["kind"] in _GONE) == gone:   # (en rpm la ventana empieza antes de la operación, por si acaso)
+                acts.append((w["t1"] if "pid" in w else w["t0"], pkgtx._end(w), name, w))
     runs: list[dict] = []
     for begin, end, name, w in sorted(acts, key=lambda a: a[0]):
+        puts = gone or w["kind"] in pkgtx._PUTS
         last = runs[-1] if runs else None
-        if last is None or last["t1"] is not None and begin - last["t1"] > RUN_GAP_S:
-            last = {"key": str(int(begin)), "t0": begin, "t1": begin, "packages": {}}
+        # configurar o disparar algo de lo que se acaba de poner sigue siendo la misma instalación
+        gap = PORT_AFTER_S if last and not puts and name in last["packages"] else RUN_GAP_S
+        if last is None or last["t1"] is not None and begin - last["t1"] > gap:
+            last = {"key": ("r" if gone else "") + str(int(begin)), "t0": begin, "t1": begin, "packages": {}}
             runs.append(last)
         last["t1"] = None if end is None or last["t1"] is None else max(last["t1"], end)
-        if w["kind"] in pkgtx._PUTS:
-            last["packages"][name] = str(w.get("ver") or "")
-    return [r for r in runs if r["packages"]]
+        if puts:
+            ver = str(w.get("ver") or "")
+            if ver != "<none>" or name not in last["packages"]:
+                last["packages"][name] = "" if ver == "<none>" else ver
+    return [r for r in runs if r["packages"] and (r["t1"] is None or now - r["t1"] < RUN_RECENT_S)]
+
+
+def installs(now: float) -> list[dict]:
+    """Las instalaciones recientes: [{key, t0, t1, packages: {nombre: versión}}]; `t1` None si aún no ha cerrado."""
+    return _runs(now, False)
+
+
+def removals(now: float) -> list[dict]:
+    """Las retiradas recientes, igual, con los paquetes que ya no están instalados."""
+    out = []
+    for r in _runs(now, True):
+        if r["t1"] is not None:
+            r["packages"] = {n: v for n, v in r["packages"].items() if not _installed(n)}
+        if r["packages"]:
+            out.append(r)
+    return out
+
+
+def _installed(name: str) -> bool:
+    from arx.modules import pkgdb, pkgseal, rpmdb
+    if pkgdb.backend() == "rpm":
+        base = rpmdb.db()
+        return base is None or bool(base.headers_of(name))
+    return any(v["name"] == name for v in pkgseal._status_cached().values())
 
 
 def _requester(run: dict) -> tuple[list, str]:
     """(quiénes, para saber si tienen una historia abierta; nombre que se enseña). Vacío si no consta."""
     from arx.modules import intrusion, pkgaccounts, pkgdb, pkgtx
-    who = [a for m in pkgaccounts.made().values() if set(m["packages"]) & set(run["packages"]) for a in m["auids"]]
+    who = []
+    if not run["key"].startswith("r") and (made := pkgaccounts.made()):
+        runs = installs(time.time())
+        who = [a for m in made.values() if (_run_of(m, runs) or {}).get("key") == run["key"] for a in m["auids"]]
     if pkgdb.backend() == "rpm":
         who += [str(o.get("auid")) for o in pkgtx._load_ops() if run["t0"] <= o["at"] <= (run["t1"] or o["at"])]
     names = [n for w in who if (n := intrusion._name_of_uid(w) if str(w).isdigit() and w != "4294967295" else None)]
@@ -131,8 +174,10 @@ def _apt_entry(run: dict) -> tuple[list[str], set[str]]:
             names = set()
         elif k == "Requested-By" and (m := re.match(r"^(\S+) \(\d+\)", v.strip())):
             by = m.group(1)
-        elif k == "Install":   # «redis-server:arm64 (7.0), libatomic1:arm64 (14.2, automatic)»
+        elif k == "Install" and not run["key"].startswith("r"):   # «redis-server:arm64 (7.0), libatomic1:arm64 (14.2, automatic)»
             names = {m[1] for m in re.finditer(r"([^\s:,()]+)(?::\w+)? \(([^)]*)\)", v) if "automatic" not in m[2]}
+        elif k == "Commandline" and run["key"].startswith("r"):   # «apt-get purge -y exim4 redis-server:arm64»
+            names = {t.partition("=")[0].partition(":")[0] for t in v.split()}
         elif k == "End-Date" and start is not None:
             end = actionlog._local_epoch(v.replace("  ", " ").strip())
             if end is not None and start <= run["t0"] + 2 and end >= run["t0"] - 2:
@@ -391,12 +436,13 @@ def _named(run: dict, story: dict) -> list[str]:
 def _finding(run: dict, story: dict) -> dict:
     from arx.modules import pkgdb
     packages, names = run["packages"], _named(run, story)
+    manager = "dnf" if pkgdb.backend() == "rpm" else "apt"
     out = [p for p in story.get("ports", []) if _exposed(p)]
     local = [p for p in story.get("ports", []) if not _exposed(p)]
     tools = [p for p in names if p in NETWORK_TOOLS]
     sev = "high" if out and tools else "med" if out or tools else "low"
-    _who, by = _requester(run)
-    manager = "dnf" if pkgdb.backend() == "rpm" else "apt"
+    by = story.get("by") or _requester(run)[1]
+    story["by"] = by
     # se nombran los que dejaron algo; las bibliotecas que vinieron con ellos, en número
     asked = len(_apt_entry(run)[1] & set(packages))
     shown = names[:max(1, min(MAX_NAMED, max(asked, len(story.get("services", [])) + len(tools))))]
@@ -405,8 +451,11 @@ def _finding(run: dict, story: dict) -> dict:
     said = tr("{what} was installed (signed repository; {manager}, started by {who})", what=what, manager=manager,
               who=by) if by else tr("{what} was installed (signed repository; {manager})", what=what, manager=manager)
     left = []
-    if story.get("accounts"):
-        left.append(tr("system account {names} (it cannot log in)", names=_join(story["accounts"])))
+    shells = story.get("shells") or {}
+    if closed := [n for n in story.get("accounts", []) if n not in shells]:
+        left.append(tr("system account {names} (it cannot log in)", names=_join(closed)))
+    left += [tr("system account {name} (with the shell {shell}, but with no password or keys to log in with)", name=n,
+                shell=shells[n]) for n in story.get("accounts", []) if n in shells][:MAX_NAMED]
     if story.get("services"):
         left.append(tr("service {names}", names=_join([s.removesuffix(".service") for s in story["services"]])))
     if local:
@@ -435,34 +484,157 @@ def _run_of(made: dict, runs: list[dict]) -> dict | None:
                  made["at"] >= r["t0"] - 5), None)
 
 
+def _still(name: str, made: dict) -> bool:
+    """Una cuenta con intérprete entra solo mientras nada permita usarlo; las demás ya se probaron al crearse."""
+    from arx.modules import pkgaccounts
+    return not pkgaccounts.shell_of(made["line"]) or pkgaccounts.bare(name, made["line"])
+
+
+def _again(run: dict, story: dict, f: dict, now: float) -> dict | None:
+    """El incidente, si dice algo que no se había dicho. Una pieza más pone al día la misma entrada sin volver a
+    notificar; solo se notifica otra vez si sube la gravedad."""
+    parts = {f"{k}|{x}" for k in (*PIECES[:3], "files") for x in story.get(k, [])} | {f"p|{p}" for p in run["packages"]}
+    n = int(story.get("n") or 0) + 1
+    rises = n > 1 and SEVS.index(f["sev"]) > SEVS.index(story.get("sev", "low"))
+    if n > 1:
+        if parts <= set(story.get("said") or ()) and not rises:
+            return None
+        at = time.strftime("%Y-%m-%dT%H:%M:%S+00:00", time.gmtime(now))
+        f["burst"] = {"n": n, "window_s": int(max(0, now - run["t0"])), "phase": "escalated" if rises else "update",
+                      "changes": [{"at": at, "sev": f["sev"], "what": f["detail"][:200]}], "omitted": n - 1}
+    story.update(said=sorted(parts | set(story.get("said") or ())), n=n,
+                 sev=f["sev"] if n == 1 or rises else story["sev"])
+    return f
+
+
 def _tell(run: dict, runs: list[dict], now: float) -> dict | None:
     """El incidente de esta instalación, cuando ya ha dejado todo, o su puesta al día si después dejó algo más."""
     from arx.modules import pkgaccounts
     if run["t1"] is None:
         return None
     # una cuenta ya probada entra aunque su aviso propio no llegue (un grupo de cuentas se cuenta en otro sitio)
-    mine = [n for n, m in pkgaccounts.made().items() if _run_of(m, runs) is run]
+    mine = {n: m for n, m in pkgaccounts.made().items() if _run_of(m, runs) is run and _still(n, m)}
     if mine:
-        have = _load()["runs"].setdefault(run["key"], {}).setdefault("accounts", [])
+        kept = _load()["runs"].setdefault(run["key"], {})
+        have = kept.setdefault("accounts", [])
         have += [n for n in mine if n not in have]
+        if shells := {n: sh for n, m in mine.items() if (sh := pkgaccounts.shell_of(m["line"]))}:
+            kept.setdefault("shells", {}).update(shells)
     story = _load()["runs"].get(run["key"])
-    if not story:
-        return None
-    if not any(story.get(k) for k in ("accounts", "services", "ports", "programs")):
+    if not story or not any(story.get(k) for k in PIECES):
         return None
     if not any(_exposed(p) for p in story.get("ports", [])) and now - run["t1"] < SETTLE_S:
         return None
-    f = _finding(run, story)
-    if f["detail"] == story.get("told"):
+    return _again(run, story, _finding(run, story), now)
+
+
+# ── lo que se quita ──────────────────────────────────────────────────────────
+def _barred(run: dict, blocked: dict) -> bool:
+    from arx.modules import pkgaccounts
+    if run["key"] not in blocked:
+        blocked[run["key"]] = pkgaccounts.open_story(_requester(run)[0])
+    return blocked[run["key"]]
+
+
+def _note_owners(base: dict, now: float) -> None:
+    """De qué paquete es cada fichero vigilado, apuntado mientras está: cuando se quita el paquete ya no se puede
+    preguntar. Un enlace es de quien trae el fichero al que lleva. Solo cuando cambian los paquetes o lo vigilado."""
+    from arx.modules import pkgdb, pkgtx, provenance
+    d = _load()
+    paths = sorted(p for p in base.get("integrity_files") or {} if isinstance(p, str) and p.startswith("/"))
+    gen = pkgdb.generation() if paths else None
+    if gen is None or pkgtx.open_now(now):
+        return
+    sig = f"{gen}|{hashlib.sha256(chr(0).join(paths).encode('utf-8', 'surrogateescape')).hexdigest()}"
+    if d.get("own_sig") == sig:
+        return
+    real = {p: r for p in paths if os.path.lexists(p) and os.path.exists(r := os.path.realpath(p))}
+    try:
+        owners = pkgdb.owners(sorted(set(real.values())))
+    except provenance.NoAnswer:
+        return
+    own = {p: d["own"][p] for p in paths if p not in real and p in d["own"]}
+    own.update({p: pkg.partition(":")[0] for p, r in real.items() if (pkg := owners.get(r)) and pkg != "?"})
+    d.update(own=own, own_sig=sig)
+
+
+def _went(f: dict, gone, blocked: dict, base: dict) -> str | None:
+    """Un fichero vigilado que ya no está: «ok» si era de un paquete que se acaba de quitar (y deja de vigilarse);
+    «pending» mientras se quita; None si no es eso, y sigue su camino."""
+    from arx.modules import baseline, burst
+    path = str((f.get("target") or {}).get("path") or "")
+    if not gone or not path or path == "/etc/passwd" or f.get("sev") not in ("info", "low") or os.path.lexists(path):
         return None
-    n = int(story.get("n") or 0) + 1
-    if n > 1:
-        rises = ("low", "med", "high").index(f["sev"]) > ("low", "med", "high").index(story.get("sev", "low"))
-        at = time.strftime("%Y-%m-%dT%H:%M:%S+00:00", time.gmtime(now))
-        f["burst"] = {"n": n, "window_s": int(max(0, now - run["t0"])), "phase": "escalated" if rises else "update",
-                      "changes": [{"at": at, "sev": f["sev"], "what": f["detail"][:200]}], "omitted": n - 1}
-    story.update(told=f["detail"], n=n, sev=f["sev"])
-    return f
+    d = _load()
+    run = next((r for r in reversed(gone) if d["own"].get(path) in r["packages"]), None)
+    if run is None or _barred(run, blocked):
+        return None
+    if run["t1"] is None:
+        return "pending"
+    baseline.adopt_integrity_files({}, drop=[path])
+    (base.get("integrity_files") or {}).pop(path, None)
+    burst.forget(path)
+    unit = os.path.basename(path) if os.path.dirname(path).endswith((".wants", ".requires")) else ""
+    have = d["runs"].setdefault(run["key"], {}).setdefault("services" if unit else "files", [])
+    if (item := unit or path) not in have and len(have) < 200:
+        have.append(item)
+    return "ok"
+
+
+def _no_unit(unit: str) -> bool:
+    from arx.modules import guard
+    frag = guard._unit_files(unit)[0]
+    return not frag or not os.path.exists(frag) or os.path.realpath(frag) == "/dev/null"
+
+
+def _tell_gone(run: dict, now: float) -> dict | None:
+    """El incidente de una retirada, si se llevó algo de lo que Arx vigila o quitó algo que protege."""
+    if run["t1"] is None or now - run["t1"] < SETTLE_S:
+        return None
+    d = _load()
+    # sus puertos, si las unidades que escuchaban ya no existen (con el paquete aún puesto a medias, siguen contando)
+    ports = [p for p, by in d["ports"].items() if set(by.get("packages") or ()) & set(run["packages"]) and by.get("units")
+             and all(_no_unit(u) for u in by["units"])]
+    for p in ports:
+        del d["ports"][p]
+    guards = sorted(p for p in run["packages"] if p in PROTECTORS)
+    story = d["runs"].get(run["key"]) or {}
+    if not guards and not ports and not any(story.get(k) for k in ("services", "ports", "files")):
+        return None
+    story = d["runs"].setdefault(run["key"], story)
+    story["ports"] = story.get("ports", []) + [p for p in ports if p not in story.get("ports", [])]
+    return _again(run, story, _finding_gone(run, story, guards), now)
+
+
+def _finding_gone(run: dict, story: dict, guards: list[str]) -> dict:
+    from arx.modules import pkgdb
+    packages = run["packages"]
+    asked = _apt_entry(run)[1] & set(packages)
+    owners = {_load()["own"].get(p) for p in story.get("files", [])}
+    first = guards + sorted(asked - set(guards)) + sorted((owners & set(packages)) - asked - set(guards))
+    names = first + sorted(p for p in packages if p not in first)
+    n = max(1, min(MAX_NAMED, max(len(guards), len(asked))))
+    what = _join([f"{p} {re.sub('^[0-9]+:', '', packages[p])}".strip() for p in names], n)
+    manager = "dnf" if pkgdb.backend() == "rpm" else "apt" if asked or _apt_entry(run)[0] else "dpkg"
+    by = story["by"] = story.get("by") or _requester(run)[1]
+    said = tr("{what} was removed ({manager}, started by {who})", what=what, manager=manager, who=by) if by else \
+        tr("{what} was removed ({manager})", what=what, manager=manager)
+    left = []
+    if story.get("services"):
+        left.append(tr("service {names}", names=_join([s.removesuffix(".service") for s in story["services"]])))
+    if story.get("ports"):
+        left.append(tr("port {names}", names=_join([_port_text(p) for p in story["ports"]])))
+    if story.get("files"):
+        left.append(tr("{n} watched files", n=len(story["files"])) if len(story["files"]) > 1 else story["files"][0])
+    why = tr("only what belonged to the package went with it; anything else that is missing has its own alert")
+    if guards:
+        why = tr("{names} protects or logs this server: check that somebody here wanted to remove it",
+                 names=_join(guards)) + " · " + why
+    return {"sev": "med" if guards else "low", "kind": KIND_GONE,
+            "detail": (said + (": " + tr("with it went {names}", names=", ".join(left)) if left else ""))[:400], "why": why,
+            "target": {"packages": {p: packages[p] for p in names[:40]}, "services": story.get("services", []),
+                       "ports": story.get("ports", []), "files": story.get("files", [])[:40], "by": by},
+            "fp_key": f"{KIND_GONE}|{run['key']}"}
 
 
 def absorb(findings: list[dict], base: dict) -> list[dict]:
@@ -475,13 +647,14 @@ def absorb(findings: list[dict], base: dict) -> list[dict]:
     d["held"] = []
     candidates = findings + [{**h["f"], "_held": h["at"]} for h in held]
     try:
-        runs = installs(now)
+        runs, gone = installs(now), removals(now)
+        _note_owners(base, now)
         blocked: dict[str, bool] = {}
         out: list[dict] = []
         for f in sorted(candidates, key=lambda f: f.get("kind") == "auditd"):   # lo de auditd, cuando ya se sabe el resto
             since = f.pop("_held", None)
             try:
-                v = _place(f, runs, blocked, now, base)
+                v = _place(f, runs, blocked, now, base, gone)
             except Exception as _err:  # noqa: BLE001 - una pieza que no se puede juzgar avisa como siempre
                 vitals.swallowed("pkgstory.absorb", _err)
                 v = "no"
@@ -496,7 +669,10 @@ def absorb(findings: list[dict], base: dict) -> list[dict]:
         for r in runs:
             if (told := _tell(r, runs, now)) is not None:
                 out.append(told)
-        alive = {r["key"] for r in runs}
+        for r in gone:
+            if (told := _tell_gone(r, now)) is not None:
+                out.append(told)
+        alive = {r["key"] for r in runs + gone}
         for key in [k for k in d["runs"] if k not in alive][:max(0, len(d["runs"]) - MAX_RUNS)]:
             del d["runs"][key]
         return out
@@ -506,11 +682,13 @@ def absorb(findings: list[dict], base: dict) -> list[dict]:
         pkgaccounts.advance()
 
 
-def _place(f: dict, runs: list[dict], blocked: dict, now: float, base: dict) -> str:
+def _place(f: dict, runs: list[dict], blocked: dict, now: float, base: dict, gone=()) -> str:
     """«ok»: ya está en el resumen de su instalación. «pending»: se decide en otro barrido. «hold»: igual, para lo que
     sale una sola vez. «no»: sigue su camino."""
     from arx.modules import pkgaccounts
     kind = f.get("kind")
+    if kind == "integrity" and (v := _went(f, gone, blocked, base)) is not None:
+        return v
     if kind == "listen_ports" and not runs:
         return "ok" if _known_port(f) else "no"
     if f.get("postponed") or not runs or kind not in ("services", "executables", "listen_ports", "account_new",
@@ -521,9 +699,7 @@ def _place(f: dict, runs: list[dict], blocked: dict, now: float, base: dict) -> 
         return _load()["runs"].setdefault(run["key"], {})
 
     def barred(run: dict) -> bool:
-        if run["key"] not in blocked:
-            blocked[run["key"]] = pkgaccounts.open_story(_requester(run)[0])
-        return blocked[run["key"]]
+        return _barred(run, blocked)
 
     def add(run: dict, key: str, item: str) -> None:
         have = story(run).setdefault(key, [])
@@ -542,7 +718,7 @@ def _place(f: dict, runs: list[dict], blocked: dict, now: float, base: dict) -> 
         if made is None or made["line"].split(":")[2] != str(target.get("uid")):
             return "hold" if pkgaccounts.waiting() else "no"
         run = _run_of(made, runs)
-        if run is None or barred(run):
+        if run is None or barred(run) or not _still(str(target["user"]), made):
             return "no"
         add(run, "accounts", str(target["user"]))
         return "ok"
