@@ -44,6 +44,7 @@ ALLOWED = {
     ("ai/tools.py", "process_tree"): "listdir de /proc",
     ("ai/tools.py", "_cgroup_of"): "/proc/<pid>/cgroup",
     ("modules/provenance.py", "_apt_generation_now"): "listas de apt y dpkg (root)",
+    ("modules/provenance.py", "_journal_open"): "/var/lib/dpkg/updates (root)",
     ("modules/provenance.py", "available"): "/var/lib/dpkg/info (root)",
     ("modules/provenance.py", "_md5sums_files"): "/var/lib/dpkg/info (root)",
     ("modules/provenance.py", "verify_package_why"): "md5sums de dpkg (root)",

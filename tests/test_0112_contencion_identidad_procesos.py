@@ -17,7 +17,7 @@ from unittest import mock  # noqa: E402
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
-from arx.modules import gate, procid, ransomware, response  # noqa: E402
+from arx.modules import exeid, gate, procid, ransomware, response  # noqa: E402
 from _system_fake import FakeProc, plain_tmpdir  # noqa: E402
 import _fakeproc  # noqa: E402  (pids inventados: su /proc, simulado)
 
@@ -262,7 +262,9 @@ class UpdatedWithoutRestart(FakeHost):
         self.old = self.binary(self.sys_dirs[0], "sshd (deleted)")     # el inodo de antes, el que corre
 
     def test_a_process_older_than_the_update_is_still_sshd(self):
-        self.assertEqual(procid.protected(None, self.run_as(700, self.old, maps=[self.old])), "sshd")
+        # lo que diga el gestor de paquetes de esta máquina de un fichero de prueba no cuenta aquí
+        with mock.patch.object(exeid, "replaced", lambda link, path, at, ask=True: exeid.UPDATED):
+            self.assertEqual(procid.protected(None, self.run_as(700, self.old, maps=[self.old])), "sshd")
 
     def test_not_if_it_started_after_the_new_file_or_the_old_inode_is_writable(self):
         import time
@@ -275,6 +277,24 @@ class UpdatedWithoutRestart(FakeHost):
         old_lib = self.binary(self.sys_dirs[2], "libc.so.6 (deleted)")
         self.assertEqual(procid.protected(None, self.run_as(703, self.sshd, maps=[self.sshd, old_lib])), "sshd")
         self.assertTrue(lib)
+        pid, at = self.run_as(704, self.sshd, maps=[self.sshd, old_lib]), procid.started_at(703)
+        for by, ok in ((exeid.UPDATED, True), (None, True), (exeid.FOREIGN, True), (exeid.OTHER, False)):
+            with mock.patch.object(exeid, "replaced", lambda link, path, at, ask=True, by=by: by):
+                self.assertIs(procid._maps_check(pid, at, strict=True)[0], ok, by)       # la sesión de un usuario
+                self.assertTrue(procid._maps_check(pid, at, strict=False)[0], by)        # un demonio de root
+
+    def test_what_the_package_manager_says_of_it(self):
+        """Fuera de su unidad solo vale si lo cambió su paquete; en su unidad sigue protegido y se avisa."""
+        procid.MODIFIED_SEEN.clear()
+        self.addCleanup(procid.MODIFIED_SEEN.clear)
+        for i, (by, out, unit, noted) in enumerate(((exeid.UPDATED, "sshd", "sshd", False), (exeid.COPY, "sshd", "sshd", False),
+                                                    (None, "sshd", "sshd", False), (exeid.FOREIGN, None, "sshd", False),
+                                                    (exeid.OTHER, None, "sshd", True))):
+            with mock.patch.object(exeid, "replaced", lambda link, path, at, ask=True, by=by: by):
+                self.assertEqual(procid.protected(None, self.run_as(710 + i, self.old, maps=[self.old])), out, by)
+                self.in_unit.add(730 + i)
+                self.assertEqual(procid.protected(None, self.run_as(730 + i, self.old, maps=[self.old])), unit, by)
+            self.assertEqual(bool(procid.MODIFIED_SEEN), noted, by)
 
 
 class OwnUnitAndModified(FakeHost):

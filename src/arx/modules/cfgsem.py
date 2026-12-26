@@ -321,6 +321,10 @@ def apt_conf(text: str) -> Parsed:
     return Parsed(True, tuple(sorted(set(items))))
 
 
+# qué paquetes conserva `apt autoremove`: no ejecuta nada ni cambia qué se instala ni de dónde
+_KEEPS = ("apt::neverautoremove", "apt::neverautoremove::")
+
+
 def _conf_risk(item: tuple) -> str | None:
     """crit: ejecuta órdenes, se salta firmas o redirige binarios/fuentes; high: cambia cómo actúa dpkg."""
     key, value = item
@@ -967,6 +971,8 @@ def classify(group: str, before: Parsed | None, after: Parsed | None) -> Change 
             return Change("med", tr("APT repository options changed: {repos}", repos=_short(added)), added, removed)
         return Change("low", tr("APT repository removed: {repos}", repos=_short(removed)), added, removed)
     if group == "apt_conf":
+        if all(k in _KEEPS for k, _ in added + removed):
+            return None   # solo qué paquetes no sugiere quitar `apt autoremove`: postgresql lo escribe al instalarse
         risks = {i: _conf_risk(i) for i in added}
         for sev in ("crit", "high", "med"):
             hit = [i for i, r in risks.items() if r == sev]

@@ -89,6 +89,21 @@ class AfterInstalling(_Case):
     def test_nothing_there_nothing_waited(self):
         self.assertEqual(self.install(), ([], 0))
 
+    def test_a_gate_that_never_answers_holds_the_installation_only_so_long(self):
+        self.put()
+        clock, asked = [0.0], []
+
+        def ask(req, timeout=3.0):
+            asked.append(timeout)
+            clock[0] += timeout
+        with mock.patch.object(selfprotect, "ask_gate", ask), \
+                mock.patch.object(selfprotect.time, "monotonic", lambda: clock[0]), \
+                mock.patch.object(selfprotect.time, "sleep", lambda s: clock.__setitem__(0, clock[0] + s)):
+            selfprotect.dropin_after_install()
+        self.assertLessEqual(clock[0], selfprotect.SETTLE_TOTAL_S + selfprotect.SETTLE_S)
+        self.assertGreater(len(asked), 1)
+        self.assertEqual(self.did, [])
+
     def test_it_waits_for_a_gate_that_still_does_not_know(self):
         self.put()
         off = {"off_vouched": True}

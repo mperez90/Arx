@@ -465,6 +465,18 @@ def _pending_upgrade() -> str:
     return tr("the same package that was here when Arx sealed this host; its repository already serves a newer version")
 
 
+DPKG_JOURNAL = "/var/lib/dpkg/updates"
+
+
+def _journal_open() -> bool:
+    """¿Tiene dpkg cambios apuntados que aún no pasó a `status`? apt solo lee ese fichero: mientras tanto dice que no está
+    instalado lo que dpkg acaba de poner."""
+    try:
+        return any(n.isdigit() for n in os.listdir(DPKG_JOURNAL))
+    except OSError:
+        return False
+
+
 def signed_origin(pkg: str, installed_only: bool = False) -> tuple[bool, str]:
     """¿El paquete instalado vino de un repositorio firmado? (sí/no, de dónde).
 
@@ -512,13 +524,14 @@ def signed_origin(pkg: str, installed_only: bool = False) -> tuple[bool, str]:
     # (B43); lo decide la tabla de apt como siempre (lo vio el laboratorio de CI con un openssh-server sin actualizar)
 
     def look():
+        writing = _journal_open()
         out = _q(["apt-cache", "policy", pkg.partition(":")[0]], strict=True)
         if not out:
             return False, tr("apt does not know this package")
-        installed_src, any_src, inside = [], [], False
+        installed_src, any_src, inside, present = [], [], False, False
         for line in textlines(out):
             if line.startswith(" *** "):
-                inside = True
+                inside = present = True
                 continue
             if re.match(r"^ {2,6}\S", line):
                 inside = False  # otra versión de la tabla: la instalada quedó atrás
@@ -535,6 +548,8 @@ def signed_origin(pkg: str, installed_only: bool = False) -> tuple[bool, str]:
         if signed:
             return True, signed[0]
         if installed_only:
+            if not present and any(is_signed(s) for s in any_src) and (writing or _journal_open()):
+                raise NoAnswer("dpkg is still writing its database")
             if any(is_signed(s) for s in any_src) and _from_the_start(pkg):
                 return True, _pending_upgrade()
             return False, tr("the installed version is not served by a signed repository")

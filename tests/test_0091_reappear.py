@@ -11,6 +11,9 @@ momento limpio.
 
 Corre con:  python -m unittest discover -s tests
 """
+import argparse
+import contextlib
+import io
 import shutil  # noqa: E402
 import os
 
@@ -24,6 +27,7 @@ from unittest import mock
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
+from arx import cli  # noqa: E402
 from arx.modules import burst, guard, response  # noqa: E402
 
 PATH = "/etc/sudoers.d/zz-f5-lenta"
@@ -124,9 +128,7 @@ class GoneAndBack(_State):
         self.assertEqual(response.settle_state(set(), {"files"}), 0, "sin reescribir el estado en cada barrido")
 
 
-class InTheSweep(_State):
-    """El guardián: qué da por ido cada barrido."""
-
+class _Sweeps(_State):
     def _sweep(self, files=(), uid0=(), full=True, include_suid=False, uid0_broken=False, ports=None):
         def detect(**k):
             if uid0_broken:
@@ -154,6 +156,10 @@ class InTheSweep(_State):
             for p in ps:
                 p.stop()
         return [o for o in outcomes if o.get("new")]
+
+
+class InTheSweep(_Sweeps):
+    """El guardián: qué da por ido cada barrido."""
 
     def test_f5_lenta_2(self):
         self.assertEqual(len(self._sweep(files=[grant()])), 1)       # f5-lenta: aviso
@@ -215,6 +221,55 @@ class InTheSweep(_State):
         with mock.patch.object(guard.burst, "open_roots", return_value=[grant("n")["fp_key"]]):
             self._sweep(files=[])
         self.assertNotIn("gone_at", response.load_findings()[root])
+
+
+def package(ver="1.0"):
+    return {"sev": "crit", "kind": "unverified_change", "set": "pkg_trust", "item": f"unverified|foo|{ver}",
+            "detail": f"el paquete foo cambió a {ver}", "fp_key": "unverified_change|foo"}
+
+
+class WhatCanBeAccepted(_Sweeps):
+    """`arx accept` sin argumentos ofrece lo que sigue abierto; lo que ya no se ve o ya es normal, no."""
+
+    def _listed(self):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(cli.cmd_accept(argparse.Namespace(fp=None)), 0)
+        return out.getvalue()
+
+    def test_a_finding_the_sweep_no_longer_sees_is_not_offered(self):
+        fp = response.handle(grant())["fp"]
+        self.assertIn(fp, self._listed())
+        response.settle_state(set(), {"files"})
+        self.assertNotIn(fp, self._listed())
+        response.handle(grant())
+        self.assertIn(fp, self._listed(), "si vuelve, se ofrece otra vez")
+
+    def test_what_the_baseline_already_holds_is_not_offered(self):
+        one = {"sev": "high", "kind": "kernel_modules", "set": "kernel_modules", "item": "wg", "detail": "módulo wg"}
+        two = {"sev": "med", "kind": "audit_mutes", "set": "audit_mutes", "item": "a + b", "detail": "reglas a y b"}
+        fps = [response.handle(f)["fp"] for f in (one, two)]
+        with mock.patch.object(guard.baseline, "load", lambda *a, **k: {"sets": {"kernel_modules": {"wg": 1},
+                                                                                 "audit_mutes": {"a": 1}}}):
+            text = self._listed()
+        self.assertNotIn(fps[0], text)
+        self.assertIn(fps[1], text, "una de las dos sigue sin aceptar")
+
+    def test_a_package_notice_closes_with_the_sweep_that_no_longer_has_it(self):
+        from arx.modules import pkgseal
+        fp = response.fingerprint(package())
+        with mock.patch.object(pkgseal, "findings", lambda **k: [package()]):
+            self.assertEqual(len(self._sweep(full=False)), 1)
+            self.assertEqual(self._sweep(full=False), [])
+        with mock.patch.object(pkgseal, "findings", side_effect=OSError("disco")):
+            self._sweep(full=False)
+        self.assertIn(fp, self._listed(), "sin poder mirarlo no se cierra nada")
+        with mock.patch.object(pkgseal, "findings", lambda **k: []):
+            self._sweep(full=False)
+        self.assertNotIn(fp, self._listed())
+        with mock.patch.object(pkgseal, "findings", lambda **k: [package("2.0")]):
+            self.assertEqual(len(self._sweep(full=False)), 1)
+        self.assertEqual(response.load_findings()[fp]["item"], "unverified|foo|2.0", "se acepta lo de ahora")
 
 
 if __name__ == "__main__":

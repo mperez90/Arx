@@ -66,11 +66,14 @@ _UNSET = ("4294967295", "-1", "unset")
 
 # Cada acción de dpkg.log y la línea de estado que la termina (la de `upgrade` es la de la versión NUEVA: la vieja
 # también sale como «unpacked» a mitad de camino).
+SETTLE_S = 30.0            # lo que apt puede tardar en ver lo que dpkg acaba de instalar
 _TRIGGERS = ("triggers-awaited", "triggers-pending")   # su guion acabó; lo que falta son los disparadores de otro
 _ENDS = {"install": ("unpacked",), "upgrade": ("unpacked",), "configure": ("installed", *_TRIGGERS),
          "trigproc": ("installed", *_TRIGGERS), "remove": ("config-files", "not-installed"), "purge": ("not-installed",)}
 # las que dejan ficheros nuevos (dpkg.log, dnf y el plugin de auditoría de rpm)
 _PUTS = frozenset({"install", "upgrade", "reinstall", "downgrade", "installed", "update"})
+# y las que se los llevan
+_TAKES = frozenset({"remove", "purge", "erase", "erased", "obsolete", "obsoleted"})
 _BY_VERSION = ("unpacked", "installed", *_TRIGGERS)  # los demás estados terminales no repiten la versión
 
 _windows_cache: dict = {"sig": None, "windows": {}}
@@ -182,6 +185,9 @@ def _tail_lines(path: str) -> list[str]:
     return textlines(data.decode("utf-8", "replace"))
 
 
+_QUITS = frozenset({"remove", "purge"})   # las acciones de dpkg que quitan un paquete
+
+
 def _parse(lines: list[str]) -> dict[str, list[dict]]:
     """{paquete: [{t0, t1, ver, kind}]}: cada acción abre una ventana y su línea de estado final la cierra. Si dpkg se
     interrumpió, esa línea no llega nunca: la cierra el arranque del dpkg siguiente (corre uno a la vez), y `seen` dice
@@ -198,7 +204,7 @@ def _parse(lines: list[str]) -> dict[str, list[dict]]:
         if kind == "startup" and at is not None:
             for w in left:
                 if w["t1"] is None:
-                    w.update(t1=max(w["t0"], min(at, seen + DEFER_MAX_S)), cut=True)
+                    w.update(t1=max(w["t0"], min(at, seen + DEFER_MAX_S)), cut=True, seen=max(w["t0"], seen))
             left = []
         seen = seen if at is None else at
         if len(parts) < 5:
@@ -211,7 +217,8 @@ def _parse(lines: list[str]) -> dict[str, list[dict]]:
             puts = kind in ("install", "upgrade") and len(parts) >= 6
             ver = parts[5] if puts else parts[4]
             out.setdefault(name, []).append({"t0": t, "t1": None, "ver": ver, "kind": kind,
-                                             **({"old": parts[4]} if puts else {})})
+                                             **({"old": parts[4]} if puts else {}),
+                                             **({"arch": parts[3].partition(":")[2]} if kind in ("configure", *_QUITS) else {})})
             left.append(out[name][-1])
         elif kind == "status" and len(parts) >= 6:
             t = at
@@ -317,7 +324,7 @@ def _ops_windows() -> dict[str, list[dict]]:
     out: dict[str, list[dict]] = {}
     for o in _load_ops():
         out.setdefault(o["name"], []).append({"t0": o["at"] - TX_LEAD_S, "t1": o["at"], "ver": o.get("ver", ""),
-                                              "kind": o.get("op", ""), "pid": o["pid"]})
+                                              "kind": o.get("op", ""), "pid": o["pid"], "auid": o.get("auid")})
     return out
 
 
@@ -378,6 +385,18 @@ def changed_since(name: str, ts: float) -> bool | None:
             said = said or w["kind"] != "reinstall" and w.get("old", last) != w["ver"]
         last = w["ver"]
     return said
+
+
+def removed_since(program: str, ts: float) -> bool:
+    """¿Se quitó después de `ts` el paquete de ese programa, que ya no está? Al quitarse, la base ya no dice de quién era su
+    ruta: se busca por el nombre, el del programa o el que lleva en Debian y Ubuntu (python3.12, python3.12-minimal). En rpm,
+    también si cambió de versión el de su rama (python3), que se lleva el de antes."""
+    base = re.match(r"[a-z+]+\d*", program)
+    found, own = windows(), {program, program + "-minimal"}
+    ways = [(w, _TAKES) for name in own for w in found.get(name, ())]
+    if base is not None and base[0] not in own and pkgdb.backend() == "rpm":
+        ways += [(w, _PUTS - {"reinstall", "reinstalled"}) for w in found.get(base[0], ())]
+    return any(w["t1"] is not None and w["t1"] > ts and w["kind"] in kinds for w, kinds in ways)
 
 
 def _impostor(sc: dict) -> bool:
@@ -627,6 +646,7 @@ class Checker:
     def __init__(self):
         self._owner: dict[str, str | None] = {}
         self._tool: dict[str, bool] = {}
+        self._signed: dict[str, bool] = {}
         self._dpkg: bool | None = None
 
     def dpkg_ok(self) -> bool:
@@ -646,6 +666,39 @@ class Checker:
             except Exception:  # noqa: BLE001
                 self._owner[path] = None
         return self._owner[path]
+
+    def signed(self, pkg: str) -> bool:
+        """¿Viene de un repositorio firmado la versión INSTALADA de `pkg`?"""
+        if pkg not in self._signed:
+            try:
+                self._signed[pkg] = bool(provenance.signed_origin(pkg, installed_only=True)[0])
+            except Exception:  # noqa: BLE001
+                self._signed[pkg] = False
+        return self._signed[pkg]
+
+    def was_signed(self, pkg: str, window: dict) -> bool:
+        """¿Venía de un repositorio firmado un paquete que esa ventana quitó? Lo que se comprobó mientras estaba o, si no
+        dio tiempo, que un repositorio firmado sirva justo esa versión."""
+        try:
+            from arx.modules import pkgseal, users
+            said = pkgseal.was_signed(pkg, str(window.get("ver")))
+            if said is None and window.get("arch") and pkgdb.backend() != "rpm":
+                said = users._in_lists({"name": pkg, "version": window["ver"], "arch": window["arch"]})
+            return said is True
+        except Exception:  # noqa: BLE001 - sin saberlo, no se explica nada
+            return False
+
+    def settling(self, pkg: str, window: dict) -> bool:
+        """apt aún no da por firmado un paquete recién configurado, y un repositorio firmado sirve justo esa versión: se
+        pregunta otra vez en el barrido siguiente, un rato como mucho. Lo que las listas no sirven no espera."""
+        if not window.get("arch") or window["t1"] is None or not 0 <= time.time() - window["t1"] < SETTLE_S:
+            return False
+        try:
+            from arx.modules import pkgseal, users
+            return pkgdb.backend() != "rpm" and pkgseal.origin(pkg) not in ("mismatch", "local") and users._in_lists(
+                {"name": pkg, "version": window["ver"], "arch": window["arch"]}) is True
+        except Exception:  # noqa: BLE001 - sin saberlo, no se espera
+            return False
 
     def tool(self, exe: str) -> bool:
         """¿Es `exe` un binario de un paquete firmado, sin alterar? (un hijo de un script de mantenimiento)"""
@@ -709,7 +762,7 @@ def _judge(records: list[str], checker: Checker) -> tuple[str, dict | None]:
         writer = "script"
     owners: dict[str, dict] = {}
     stems = []
-    pending = alive = False
+    pending = alive = accounts = False
     for path in files:
         stem = _stem(path)
         pkg = checker.owner(stem)
@@ -717,6 +770,21 @@ def _judge(records: list[str], checker: Checker) -> tuple[str, dict | None]:
             # systemd-tmpfiles lanzado por el scriptlet de un paquete (probado) dentro de una transacción: aprovisiona
             # lo que pide su configuración (los ficheros de /root en Rocky 9), aunque no sean de ningún paquete
             owners.setdefault("systemd-tmpfiles", {"ver": "-", "t1": 0})
+            if stem not in stems:
+                stems.append(stem)
+            continue
+        if not pkg and lineage is not None and exe in ACCOUNT_TOOLS and _ACCOUNT_FILE.match(path):
+            # la herramienta de cuentas que lanzó el script del paquete: que esté dentro de su transacción se decide
+            # aquí; qué cuentas quedaron, `pkgaccounts`
+            mine, wait = _account_windows(lineage, f["at"], checker)
+            if wait:
+                pending = True
+                alive = alive or rpm_host
+            elif not mine:
+                return "unexplained", None
+            owners.update(mine)
+            accounts = True
+            stem = _ACCOUNT_FILE.match(path).group("file") or path
             if stem not in stems:
                 stems.append(stem)
             continue
@@ -749,7 +817,46 @@ def _judge(records: list[str], checker: Checker) -> tuple[str, dict | None]:
     return "explained", {"packages": names, "package": ", ".join(names), "files": stems, "writer": writer,
                          "proof": "ancestry" if lineage is not None else ("dpkg" if writer == "dpkg" else "window"),
                          "version": ", ".join(owners[n]["ver"] for n in names),
-                         "key": "|".join(f"{n}|{owners[n]['ver']}" for n in names)}
+                         "key": "|".join(f"{n}|{owners[n]['ver']}" for n in names),
+                         **({"accounts": True, "auid": sc.get("auid"),
+                             "quits": all(w.get("kind") in _QUITS for w in owners.values())} if accounts else {})}
+
+
+# Las herramientas con las que un paquete crea (o borra, al purgarlo) su cuenta de sistema, y los ficheros que escriben (con sus temporales:
+# `passwd+`, `passwd-`, `passwd.1234`, `passwd.lock`, y el nombre al azar de systemd-sysusers)
+ACCOUNT_TOOLS = frozenset(d + t for d in ("/usr/sbin/", "/usr/bin/", "/sbin/") for t in (
+    "useradd", "groupadd", "usermod", "groupmod", "chage", "chfn", "chpasswd", "gpasswd", "passwd", "systemd-sysusers",
+    "userdel", "groupdel"))
+_ACCOUNT_FILE = re.compile(r"^(?:(?P<file>/etc/(?:passwd|group|shadow|gshadow|subuid|subgid))(?:[+-]|\.lock|\.\d+)?"
+                           r"|/etc/\.pwd\.lock|/etc/\.#(?:passwd|group|shadow|gshadow)[A-Za-z0-9]{6,20})$")
+MAX_TX_PACKAGES = 60       # un scriptlet de rpm no dice de qué paquete es: se miran todos los de su transacción
+
+
+def _from_signed(name: str, w: dict, checker: Checker) -> bool:
+    return checker.was_signed(name, w) if w["kind"] in _QUITS else checker.signed(name)
+
+
+def _account_windows(lineage: dict, at: float, checker: Checker) -> tuple[dict, bool]:
+    """({paquete: ventana}, ¿sigue abierta?) de la transacción cuyo script lanzó la herramienta de cuentas. Vacío si no
+    se sabe cuál es, si se cortó, o si algún paquete no viene de un repositorio firmado."""
+    if lineage["package"]:
+        name = lineage["package"]
+        w = transaction(name, at)
+        if not w or w.get("cut"):
+            return {}, False
+        if w["t1"] is None:
+            return {}, True
+        if _from_signed(name, w, checker):
+            return {name: w}, False
+        return {}, w["kind"] not in _QUITS and checker.settling(name, w)
+    manager = lineage.get("manager")
+    mine = {name: w for name, ws in windows().items() for w in ws
+            if manager and w.get("pid") == int(manager) and w["t0"] <= at < w["t1"] + 1.0}
+    if not mine:
+        return {}, _manager_alive(manager)
+    if len(mine) > MAX_TX_PACKAGES or not all(_from_signed(n, w, checker) for n, w in mine.items()):
+        return {}, False
+    return mine, False
 
 
 TMPFILES = "/usr/bin/systemd-tmpfiles"

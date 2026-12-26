@@ -412,8 +412,8 @@ if [ "$1" = "remove" ] || [ "$1" = "purge" ]; then
       rm -f /etc/systemd/system/arx.service /etc/systemd/system/arx-firewall.service \
         /etc/systemd/system/arx-down.service /etc/systemd/system/arx-revive.service \
         /etc/systemd/system/arx-revive.timer /etc/systemd/system/arx-maintenance.slice /etc/systemd/system/arx.slice \
-        /etc/systemd/system/arx-gate.service /etc/systemd/system/arx-dnsearly.service \
-        /etc/audit/rules.d/50-arx.rules
+        /etc/systemd/system/arx-gate.service /etc/systemd/system/arx-dnsearly.service
+      arx_audit_rules_gone
       rm -f /etc/systemd/system/arx-gate.service.d/50-arx-protect.conf
       rm -f /etc/systemd/system/arx.service.d/60-arx-limits.conf /etc/systemd/system/arx-gate.service.d/60-arx-limits.conf \
         /etc/systemd/system/arx-dnsearly.service.d/60-arx-limits.conf /etc/systemd/system/arx.slice.d/60-arx-limits.conf \

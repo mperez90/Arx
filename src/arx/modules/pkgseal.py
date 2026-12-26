@@ -16,7 +16,7 @@ Lo que se dice (hallazgos persistentes, en cada barrido mientras dure):
     manifiesto editado);
   · pkg_script_changed: los guiones instalados (los que dpkg o rpm ejecutan como root en la próxima transacción) no
     son los del paquete firmado (crit), o cambiaron sin que se reinstalara el paquete (high; ver pkgscripts);
-  · manifest_tamper (crit): el manifiesto cambió sin que cambiara la versión y no es una reinstalación del .deb firmado;
+  · manifest_tamper (crit): el manifiesto cambió sin que cambiara la versión, ni lo instaló el gestor ni es el firmado;
   · repo_key_untrusted (high, L3-4): una llave nueva en los llaveros de apt que no trajo un paquete verificado; Arx no
     la usa para verificar;
   · repo_unauthenticated (high, L3-4): una fuente `trusted=yes` o apt configurado para aceptar lo que no está firmado.
@@ -306,8 +306,9 @@ def _set_aside(store: dict) -> dict:
 
 def bound(store: dict | None = None) -> str:
     """«fresh» (nunca sellado: el primer uso vale), «ok» (la raíz es la sellada) o «tampered» (reescrito o borrado:
-    nada se juzga con él y nada se vuelve a tomar al primer uso)."""
-    store = load() if store is None else store
+    nada se juzga con él y nada se vuelve a tomar al primer uso). Sin `store`, el del disco (judge)."""
+    if store is None:
+        return judge()[1]
     with _lock:
         if store and store is _mem["store"] and _vouched["sha256"] is not None and _mem.get("sha") == _vouched["sha256"]:
             return "ok"   # en el gate: los bytes que el guardián anunció al escribirlos (vouch)
@@ -333,10 +334,61 @@ def bound(store: dict | None = None) -> str:
     return value
 
 
+LOOK_AGAIN_S = 60.0             # con el mismo fichero sin atar, el registro no se relee más a menudo que esto
+_look: dict = {"key": None, "at": 0.0}
+
+
+def judge() -> tuple[dict, str]:
+    """(el sello del disco, lo que dice de él `bound`). Otro proceso (el guardián) pudo sellar mientras este juzgaba:
+    antes de decir «tampered» se vuelve a leer el fichero y, si este proceso no selló nada, también el último sello del
+    registro."""
+    from arx.modules import response
+    store = load()
+    value = bound(store)
+    if value != "tampered":
+        return store, value
+    log = str(response._incidents_path())
+    key, now = (log, store.get("root")), time.monotonic()
+    with _lock:
+        if _look["key"] != key or now - _look["at"] >= LOOK_AGAIN_S:
+            _look.update(key=key, at=now)
+            hit = _seal_mem.get(log)
+            if _vouched["sha256"] is None and not (hit and "saved" in hit):
+                _seal_mem.pop(log, None)
+    store = load()
+    return store, bound(store)
+
+
+def _unconfirmed(store: dict) -> bool:
+    """¿La raíz de este fichero, que no es la del último sello, la nombra una línea que el guardián escribió sin sellar
+    (el gate estaba parado) y que sigue a ese sello? Entonces nada dice que lo reescribiera otro: tampoco se da por
+    bueno, y se verifica todo de nuevo, pero se avisa como lo que es."""
+    from arx.modules import logchain, response
+    root = store.get("root")
+    if not isinstance(root, str) or root != root_of(store):
+        return False
+    try:
+        lines = logchain.unsealed_since(response._incidents_path(), "pkg_manifest_sealed")
+    except Exception:  # noqa: BLE001 - sin poder leer el registro no hay nada que lo explique
+        return False
+    seal = last_seal() or {}
+    at = next((i for i, o in enumerate(lines) if o.get("root") == root
+               and _seal_from(o)["anchors"] == sorted(store.get("anchors") or {})), None)
+    if at is None:
+        return False
+    want = lines[at].get("prev")
+    for o in lines[at + 1:]:          # con varias seguidas, cada una nombra la anterior hasta el último sello
+        if want == seal.get("root"):
+            break
+        if o.get("root") == want:
+            want = o.get("prev")
+    return want == seal.get("root")
+
+
 def pinned_fprs(store: dict | None = None) -> set[str]:
     """Las huellas fijadas que valen: las del fichero si está atado al registro; si no, las del último sello."""
-    store = load() if store is None else store
-    if bound(store) == "tampered":
+    store, value = judge() if store is None else (store, bound(store))
+    if value == "tampered":
         return set((last_seal() or {}).get("anchors") or [])
     return set((store.get("anchors") or {}).keys())
 
@@ -1158,8 +1210,8 @@ def update(record=None, now: float | None = None, download: bool = True, status_
     if record is None:
         from arx.modules import response
         record = response.record
-    store = dict(load())
-    state = bound(store)
+    store, state = judge()
+    store = dict(store)
     if state == "tampered":
         # C2: el sello no es el que dice el registro (reescrito o borrado). Se dice en crítico (lo recoge findings) y
         # se rehace SOLO con lo que se pueda probar contra la firma: nada vuelve a «tofu», y las llaves son las huellas
@@ -1167,7 +1219,8 @@ def update(record=None, now: float | None = None, download: bool = True, status_
         seal = last_seal() or {}
         fprs = set(seal.get("anchors") or [])
         store = {"v": 1, "sealed": True, "tampered": {"at": int(now), "root": seal.get("root"),
-                                                       "found": (load() or {}).get("root")},
+                                                       "found": store.get("root"),
+                                                       **({"unsealed": True} if _unconfirmed(store) else {})},
                  "anchors": {}, "pkgs": {}}
         disk_now = current_anchors()
         store["anchors"] = {c.fpr: {"files": disk_now.get(c.fpr, []), "how": "sealed", "since": int(now)}
@@ -1280,17 +1333,22 @@ def update(record=None, now: float | None = None, download: bool = True, status_
                     (rec.get("lvl") == "self_unsigned" and now - float(rec.get("tried") or 0) >= SELF_RECHECK_S):
                 todo.append(key)
         elif rec.get("ver") == s["version"]:
-            # el manifiesto cambió sin cambiar la versión: solo vale si es el del .deb firmado (una reinstalación)
-            rec = dict(rec)
-            rec["changed"] = {"md5": md5d, "cf": cfd, "at": int(now)}
-            pkgs[key] = rec
+            if _reinstalled(s, rec):
+                pkgs[key] = _another_build(s, rec, md5d, cfd, now, _bad_item(key, rec) in accepted)
+            else:
+                # el manifiesto cambió sin cambiar la versión: solo vale si es el del .deb firmado
+                rec = dict(rec)
+                rec["changed"] = {"md5": md5d, "cf": cfd, "at": int(now)}
+                pkgs[key] = rec
             todo.insert(0, key)
         else:
-            pkgs[key] = {"ver": s["version"], "md5": md5d, "cf": cfd, "lvl": "pending", "at": int(now),
-                         "prev": rec.get("ver"), "prev_lvl": rec.get("lvl"), "txn": True,
-                         **({"prev_files": rec["files"]} if rec.get("files") else {})}
+            pkgs[key] = _another_build(s, rec, md5d, cfd, now, _bad_item(key, rec) in accepted)
             todo.insert(0, key)
     removed = {k: pkgs.pop(k) for k in [k for k in pkgs if k not in inst]}
+    if quit_ := packages({"pkgs": removed}):   # lo que se supo de ellos: su purga puede llegar mucho después
+        left = {k: r for k, r in (store.get("left") or {}).items() if k not in quit_}
+        left.update({k: {"ver": r.get("ver"), "signed": _came_signed(r)} for k, r in quit_.items()})
+        store["left"] = dict(list(left.items())[-MAX_LEFT:])
     scr_now = _scripts_step(pkgs, inst, todo, removed, status_path) if _backend() == "dpkg" else {}
     _deb_scripts.clear()
     # 3) verificar (lo cambiado primero, luego lo sensible)
@@ -1472,6 +1530,11 @@ def update(record=None, now: float | None = None, download: bool = True, status_
             pkgs[key] = rec
         if rec.get("scr_bad") and key in scr_now and _scr_item(key, rec) in accepted:
             pkgs[key] = {**{k: v for k, v in rec.items() if k != "scr_bad"}, "scr": scr_now[key]}
+    said = store.get("tampered")
+    if isinstance(said, dict) and said.get("unsealed") and said.get("at") != int(now) and left == 0 \
+            and all(r.get("tried") for r in pkgs.values() if r.get("lvl") == "pending"):
+        # todo se volvió a mirar contra la firma: lo que no se pudo probar lo dice ya su propio aviso
+        del store["tampered"]
     store["pkgs"] = pkgs
     store["budget"] = budget
     if left == 0:   # una pasada completa: nada de una transacción quedó para luego (KEYRING_WAIT_PASSES)
@@ -1524,6 +1587,39 @@ def update(record=None, now: float | None = None, download: bool = True, status_
         pass
     return {"packages": len(packages(store)), "verified": verified, "mismatch": mismatched, "anchors": len(anchors),
             "untrusted_keys": len(untrusted), "left": left}
+
+
+def _another_build(s: dict, rec: dict, md5: str | None, cf: str | None, now: float, accepted: bool = False) -> dict:
+    """El registro de un paquete que el gestor acaba de instalar encima del que había en `rec`: por verificar.
+
+    `prev` es lo último que se supo comprobar. Si lo que había seguía por verificar, o es una versión sin firma que ya se
+    avisó y nadie aceptó (`accepted`), lo anterior es lo que `rec` tenía por anterior: dos cambios seguidos son uno."""
+    unsettled = rec.get("lvl") == "pending" or not accepted and (rec.get("bad") or {}).get("kind") == "unsigned"
+    if unsettled and rec.get("prev_lvl"):
+        before = {k: rec[k] for k in ("prev", "prev_lvl", "prev_files") if k in rec}
+    else:
+        before = {"prev": rec.get("ver"), "prev_lvl": rec.get("lvl"), **({"prev_files": rec["files"]} if rec.get("files") else {})}
+    return {"ver": s["version"], "md5": md5, "cf": cf, "lvl": "pending", "at": int(now), "txn": True, **before}
+
+
+def _reinstalled(s: dict, rec: dict) -> bool:
+    """¿La lista de sumas de ahora la escribió el gestor en una transacción de ese paquete (instalar otra vez la misma
+    versión, con otro contenido)? Se juzga entonces como una versión nueva. Lo que ya estaba verificado contra la firma
+    no pasa por aquí: su versión solo puede traer lo firmado, lo instale quien lo instale."""
+    if rec.get("lvl") in ("signed", "launchpad", "mismatch") or (rec.get("bad") or {}).get("kind") not in (None, "unverified") \
+            or (rec.get("lvl") == "pending" and rec.get("prev_lvl") in ("signed", "launchpad")):
+        return False
+    from arx.modules import aptchain, pkgdb, pkgtx
+    try:
+        if _backend() == "rpm":
+            at = pkgdb.installed_at(s["name"])
+        else:
+            _data, path = aptchain.installed_md5sums(s["name"], s["arch"])
+            at = os.stat(path).st_ctime if path else None    # el ctime no lo elige quien reescribe el fichero
+        tx = pkgtx.transaction(s["name"], at) if at else None
+    except Exception:  # noqa: BLE001 - sin poder saberlo, como un cambio que nadie explica
+        return False
+    return tx is not None and tx["t1"] is not None and tx["kind"] in pkgtx._PUTS
 
 
 def _revocations(store: dict, anchors: dict, now: float) -> None:
@@ -2061,8 +2157,8 @@ def _status_for(pkg: str) -> dict | None:
 
 def _judged(pkg: str) -> tuple[dict | None, bool]:
     """(registro del paquete, ¿el sello vale?). Un sello reescrito o borrado (C2) no juzga nada."""
-    store = load()
-    if bound(store) == "tampered":
+    store, value = judge()
+    if value == "tampered":
         return None, False
     return _record_for(store, pkg), True
 
@@ -2098,6 +2194,31 @@ def manifest_ok(pkg: str, md5sums_path: str | None = None) -> bool | None:
 
 
 FIRST_SEAL_MIN = 20   # el primer sello anota de golpe todo el sistema, con la misma hora
+
+
+MAX_LEFT = 512        # paquetes quitados de los que se recuerda de dónde venían
+
+
+def _came_signed(rec: dict) -> bool | None:
+    """¿Vino ese paquete de un repositorio firmado, sin nada en contra? None si aún no se había comprobado."""
+    if rec.get("bad") or rec.get("scr_bad") or rec.get("changed"):
+        return False
+    if rec.get("lvl") in ("signed", "launchpad"):
+        return True
+    if rec.get("lvl") in ("tofu", "local") and rec.get("first") and not rec.get("txn") and not rec.get("prev"):
+        return True   # ya estaba así al sellar este host (from_the_start)
+    return None if rec.get("lvl") == "pending" else False
+
+
+def was_signed(name: str, ver: str) -> bool | None:
+    """Lo mismo, de un paquete que se acaba de quitar (o se está quitando) en esa versión. None: no se sabe."""
+    store = load()
+    if bound(store) == "tampered":
+        return False
+    said = [r.get("signed") for k, r in (store.get("left") or {}).items()
+            if k.split(":", 1)[0] == name and r.get("ver") == ver and k not in (store.get("pkgs") or {})]
+    said += [_came_signed(r) for k, r in packages(store).items() if k.split(":", 1)[0] == name and r.get("ver") == ver]
+    return None if not said or None in said and False not in said else all(said)
 
 
 def _first_sealed(pkgs: dict) -> int | None:
@@ -2177,15 +2298,26 @@ def self_unsigned_finding(version, item: str | None = None) -> dict:
 
 def findings(known=None) -> list[dict]:
     """Lo que sigue mal según el sello (cada barrido, mientras dure). `known`: lo aceptado (sets.pkg_trust)."""
-    disk = load()
+    disk, value = judge()
     store = _aside["store"] or disk       # lo de la última pasada, aunque su sello aún no se haya podido escribir
     known = _accepted() if known is None else set(known)
     out = []
     tampered = store.get("tampered") if isinstance(store.get("tampered"), dict) else None
-    if tampered is None and bound(disk) == "tampered":
+    if tampered is None and value == "tampered":
         seal = last_seal() or {}
-        tampered = {"at": "now", "root": seal.get("root"), "found": disk.get("root")}
-    if tampered is not None:
+        tampered = {"at": "now", "root": seal.get("root"), "found": disk.get("root"), "unsealed": _unconfirmed(disk)}
+    if tampered is not None and tampered.get("unsealed"):
+        item = f"seal_unconfirmed|{tampered.get('at')}"
+        if item not in known:
+            out.append({"sev": "med", "kind": "pkg_seal_unconfirmed", "set": "pkg_trust", "item": item,
+                        "detail": tr("the package manifest seal is still to be confirmed: its line in the log was "
+                                     "written while Arx's gate was stopped, so it is not sealed. Arx is verifying "
+                                     "every package again against the signature"),
+                        "why": tr("Arx only trusts a seal that the chained log names in a sealed line; until the check "
+                                  "ends it judges nothing with this one. There is nothing to do: the notice closes by "
+                                  "itself, and a package that does not match gets its own"),
+                        "target": {"file": str(_path())}, "fp_key": "pkg_seal_unconfirmed"})
+    elif tampered is not None:
         item = f"seal_tampered|{tampered.get('at')}"
         if item not in known:
             out.append({"sev": "crit", "kind": "pkg_seal_tampered", "set": "pkg_trust", "item": item,

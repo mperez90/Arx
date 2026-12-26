@@ -128,6 +128,7 @@ LEARNING_KINDS = frozenset({
     "audit_rules_unfit",
     # 0.1.3 (F1, §9-5): las cuentas nuevas y los cambios de nivel se avisan también mientras Arx aprende
     "account_new_powerful", "account_new", "account_level_changed",
+    "package_removed", "package_installed",   # las cuentas y los puertos que trajo un paquete firmado, en un solo incidente
     # an account with signals that do not fit, and the work windows: they do not depend on what is normal here either
     "account_suspicious", "work_window_opened", "work_window_closed"})
 # 0.1.3 (F1, §9-5): de las cuentas, a los canales va lo de nivel 2 o más (medio); lo de nivel 0-1 queda en el resumen
@@ -323,11 +324,13 @@ def _account_template(path: str, meta: dict) -> bool:
 
 
 _INSTALL_DIRS = {".wants": "wantedby", ".requires": "requiredby", ".upholds": "upheldby"}
+_ALIAS_DIR = "/etc/systemd/system"
 
 
 def _install_targets(unit_file: str) -> dict[str, set[str]]:
-    """Lo que la sección [Install] de una unidad pide: {"wantedby": {...}, "requiredby": {...}, "upheldby": {...}}."""
-    out: dict[str, set[str]] = {k: set() for k in _INSTALL_DIRS.values()}
+    """Lo que la sección [Install] de una unidad pide: {"wantedby": {...}, "requiredby": {...}, "upheldby": {...},
+    "alias": {...}}."""
+    out: dict[str, set[str]] = {k: set() for k in (*_INSTALL_DIRS.values(), "alias")}
     try:
         with open(unit_file, encoding="utf-8", errors="replace", newline="\n") as f:
             text = f.read(1 << 16)
@@ -349,9 +352,10 @@ def _package_enabled(path: str, meta: dict) -> bool:
     """¿Este enlace lo creó, para su propia unidad, el paquete verificado al instalarse? (`apt install nginx`:
     deb-systemd-helper, desde su postinst, crea multi-user.target.wants/nginx.service). Solo entonces no es un
     hallazgo. Las cuatro cosas a la vez, y ante cualquier duda, no:
-    - un enlace de habilitación (`*.wants`, `*.requires`, `*.upholds`) con el nombre de la unidad a la que apunta;
+    - un enlace de habilitación (`*.wants`, `*.requires`, `*.upholds`) con el nombre de la unidad a la que apunta, o el
+      otro nombre (`Alias=`) de esa unidad, del mismo tipo, en /etc/systemd/system;
     - esa unidad es de un paquete de un repositorio firmado, intacta, con dpkg auténtico (`pkgtx.verified_owner`);
-    - su [Install] pide justo ese destino;
+    - su [Install] pide justo ese destino, o ese nombre;
     - el enlace nació dentro de la transacción de dpkg de ese paquete. Por su ctime, que `touch -h` no puede llevar
       atrás: un `systemctl enable` a mano, o un debug-shell.service activado fuera de una actualización de systemd,
       sigue siendo un aviso alto."""
@@ -363,12 +367,19 @@ def _package_enabled(path: str, meta: dict) -> bool:
             target = os.path.normpath(os.path.join(os.path.dirname(path), target))
         parent = os.path.basename(os.path.dirname(path))
         suffix = next((k for k in _INSTALL_DIRS if parent.endswith(k)), None)
-        if not suffix or os.path.basename(target) != os.path.basename(path):
+        name = os.path.basename(path)
+        alias = not suffix and os.path.dirname(path) == _ALIAS_DIR and name != os.path.basename(target) and \
+            os.path.splitext(name)[1] == os.path.splitext(target)[1]
+        if not alias and (not suffix or os.path.basename(target) != name):
             return False
         pkg = pkgtx.verified_owner(target)
         if not pkg or provenance.intact(target, pkg) is not True:
             return False
-        if parent[: -len(suffix)] not in _install_targets(target)[_INSTALL_DIRS[suffix]]:
+        if alias:
+            if name not in _install_targets(target)["alias"] or \
+                    pkgtx.verified_owner(os.path.join(os.path.dirname(target), name)):
+                return False   # (el nombre de una unidad que ya trae otro paquete no es un alias: la sustituye)
+        elif parent[: -len(suffix)] not in _install_targets(target)[_INSTALL_DIRS[suffix]]:
             return False
         return pkgtx.transaction(pkg, os.lstat(path).st_ctime) is not None
     except Exception as _err:  # noqa: BLE001 - sin respuesta de dpkg, o sin poder leer: se avisa como siempre
@@ -1436,6 +1447,7 @@ def _mac(sets: dict, snap: dict) -> list[dict]:
         baseline.adopt_items("mac", now)
         return []
     found = mac.detect(known, now)
+    _mac_checked[0] = True
     add, retire = mac.strengthened(known, now)
     if add or retire:   # A4: endurecido después del sellado: eso es la base ahora
         baseline.update_items("mac", add, retire)
@@ -1462,6 +1474,7 @@ def _tamper(sets: dict, snap: dict) -> list[dict]:
 
 
 _sysctl_checked = [False]
+_mac_checked = [False]      # lo mismo con SELinux y AppArmor
 
 
 GATE_ADMINS_EVERY_S = 3600
@@ -1839,6 +1852,8 @@ def sweep(base: dict, enforce: bool = False, include_suid: bool = True,
     uid0 = _quietly(lambda: sensors.detect_uid0_accounts(known=sets.get("uid0_accounts") or ()), None)
     findings += uid0 or []
     from arx.modules import users   # 0.1.3 (F1, §9-5): cada cuenta nueva y cada cambio de nivel (con las rutas del servidor)
+    _quietly(lambda: users.ask_setuid([(f.get("target") or {}).get("path") for f in findings
+                                       if f.get("kind") == "suid_new"]), None)
     findings += _quietly(lambda: users.account_findings(base=base), [])
     findings += _quietly(users.suspicious_findings, [])   # 0.1.3 (F5): signals that do not fit, once per set
     from arx.modules import actionlog   # 0.1.3 (F2): what each account did, attributed and chained
@@ -1870,7 +1885,8 @@ def sweep(base: dict, enforce: bool = False, include_suid: bool = True,
     findings += _quietly(lambda: tracehooks.findings(sets, learning), [])   # quién más decide dentro del núcleo
     findings += _quietly(lambda: vaccines.findings(known=sets.get("intel_allow") or ()), [])
     from arx.modules import pkgseal   # 0.1.2 · lim-confianza (L3-1, L3-4): manifiestos y llaves de los repositorios
-    findings += _quietly(lambda: pkgseal.findings(known=sets.get("pkg_trust") or ()), [])
+    sealed = _quietly(lambda: pkgseal.findings(known=sets.get("pkg_trust") or ()), None)   # None: no se pudo mirar
+    findings += sealed or []
     from arx.modules import bootcheck   # 0.1.3 (A06): lo que arranca el servidor
     findings += _quietly(lambda: bootcheck.findings(known=sets.get("boot_content") or ()), [])
     from arx.modules import trusttime   # L3-4: un reloj por detrás de una hora firmada ya vista
@@ -1908,10 +1924,18 @@ def sweep(base: dict, enforce: bool = False, include_suid: bool = True,
     if _sysctl_checked[0]:
         scopes.add("sysctl")
         _sysctl_checked[0] = False
+    if _mac_checked[0]:
+        scopes.add("mac")
+        _mac_checked[0] = False
+    if sealed is not None:
+        scopes.add("pkgs")
     present = {response.fingerprint(f) for f in findings if response.state_scope(f) in scopes}
     findings = _quietly(lambda: _drop_only_arx(findings), findings)  # B82
+    from arx.modules import pkgstory
     with sec("sweep.logins_maturation"):
         findings = _quietly(lambda: _new_logins_only(findings, base), findings)
+        # lo que instaló un paquete firmado, en un solo incidente (antes de madurar: así su resumen lo cuenta entero)
+        findings = _quietly(lambda: pkgstory.absorb(findings, base), findings)
         # M3: adopta en silencio lo verificado mientras la base madura (si falla, nada se adopta: se avisa como siempre)
         findings = _quietly(lambda: _maturation_step(findings, base), findings)
     deadline = time.monotonic() + ENRICH_SWEEP_BUDGET_S
@@ -1930,18 +1954,20 @@ def sweep(base: dict, enforce: bool = False, include_suid: bool = True,
         findings = [f for f in findings if learning_keeps(f)]
     sweepcache.end_sweep()  # las respuestas (bloquear, cerrar una sesión) preguntan de nuevo, no leen lo del barrido
     _quietly(lambda: intel.prefetch(findings), None)  # W11: la reputación de las IP, ya, en otro hilo
-    outcomes = []
+    outcomes, failed = [], set()
     with response.findings_batch():   # 04-M3: findings.json se escribe una vez por barrido, no una por hallazgo
         for f in findings:
             try:
                 with selfprofile.section("guard:response.handle (each finding)"):
                     outcomes.append(response.handle(f, enforce=acts_on(f, enforce, protect), cfg=cfg))
             except Exception as e:  # un hallazgo hostil no puede dejar el host sin guardia
+                failed.add(f.get("fp_key"))
                 outcomes.append({"new": False, "tier": 0, "sev": f.get("sev"), "detail": f.get("detail"),
                                  "status": tr("error processing the finding ({name})",
                                               name=type(e).__name__)})
     from arx.modules import workwin   # 0.1.3 (decision 7): the class of each finding in the work window of its session
     _quietly(lambda: workwin.classify_sweep(findings, outcomes), None)
+    _quietly(lambda: pkgstory.told(failed), None)
     if scopes:  # después de registrar lo de ahora: lo que se va hoy y vuelve mañana avisa otra vez
         _quietly(lambda: response.settle_state(
             present | {response.fingerprint({"fp_key": r}) for r in burst.open_roots()}, scopes), 0)

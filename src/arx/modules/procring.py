@@ -6,19 +6,19 @@ acotado, solo lo que sirve para eso:
 
   · un `exec` cuyo padre es `/usr/bin/dpkg` y que ejecuta `/var/lib/dpkg/info/<P>.{pre,post}{inst,rm}` (o
     `/var/lib/dpkg/tmp.ci/…`, con el paquete que dpkg pone en `DPKG_MAINTSCRIPT_PACKAGE`): el script de mantenimiento de P;
-  · un `exec` cuyo padre ya está en el anillo: lo que lanza ese script (y lo que lanza eso).
+  · un proceso que nace de uno del anillo, o un `exec` cuyo padre ya está en él: lo que lanza ese script (y lo que lanza
+    eso). El aviso de nacimiento trae padre e hijo, así que no hace falta que siga vivo para apuntarlo.
 
-Nada más: ni los demás hijos de dpkg ni lo que cuelgue de cualquier otro proceso del host. Lo alimenta el hilo del conector
-de procesos de `execwatch` (cada `exec` y cada salida del kernel), antes de su trabajo lento, porque lo que se lanza vive
-milisegundos.
+Nada más: ni los demás hijos de dpkg ni lo que cuelgue de cualquier otro proceso del host. Lo alimenta el lector del
+conector de `privwatch` (nacimientos, `exec` y salidas, en el orden y con el instante del kernel), que no espera detrás del
+trabajo de cada `exec`; sin ese lector, el hilo de `execwatch`, antes de su trabajo lento.
 
 `ancestry(pid, ppid, instante)` contesta, para lo que auditd vio escribir, si el padre era un proceso del anillo vivo en ese
 instante: desde su exec (con 2 s de margen de reloj hacia atrás) hasta su salida, sin margen. Notas:
   · Si el kernel tira eventos del conector (ENOBUFS en una avalancha), puede haber tirado una salida: todo lo que el anillo
     daba por vivo se da por salido en ese instante (`lost()`), y lo que escriban después sus hijos ya no se prueba. Es un
     falso positivo posible bajo carga, nunca un falso negativo.
-  · Solo se prueba lo que el vigilante leyó a tiempo: un ayudante que muere antes de que se le lea no figura, y lo que
-    cuelgue de él no se prueba. Lo habitual (el chown, el chmod, el sed del propio script) cuelga directamente del script.
+  · El script mismo se lee de /proc en su `exec`: si ya no está, no figura, y lo que cuelgue de él no se prueba.
   · El anillo vive en el proceso: tras un reinicio de Arx no hay nada de antes (lo que esperaba en `pkgtx` sí se guarda).
   · Lo que los hijos de un script de mantenimiento cambien de contenido o permisos lo juzga además la comprobación de
     integridad.
@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import os
 import re
+import struct
 import threading
 import time
 
@@ -43,9 +44,11 @@ MANAGER_EXES = ("/usr/bin/rpm", "/usr/bin/dnf5", "/usr/libexec/packagekitd", "/u
 MANAGER_SCRIPTS = ("/usr/bin/dnf", "/usr/bin/dnf-3", "/usr/bin/dnf4", "/usr/bin/yum", "/usr/bin/dnf-automatic")
 _PYTHON_EXE = re.compile(r"^/usr/(?:bin/python3(?:\.\d+)?|libexec/platform-python(?:3(?:\.\d+)?)?)$")
 TTL_S = 3600          # cuánto se recuerda un proceso; una transacción larga, o un evento que espera, caben de sobra
-MAX_ENTRIES = 2048
+MAX_ENTRIES = 8192    # cada nacimiento dentro de un script cuenta
 SLACK_S = 2.0         # solo hacia atrás desde el exec: el instante de Arx y el del kernel no son el mismo reloj
-MAX_DEPTH = 8
+MAX_DEPTH = 16        # cada subshell es un nivel
+CN_IDX_PROC = 1
+FORK, EXEC, EXIT = 0x1, 0x2, 0x80000000
 _SCRIPT = re.compile(r"^/var/lib/dpkg/(?:info/(?P<pkg>[A-Za-z0-9][A-Za-z0-9+.:_-]*)\.(?:preinst|postinst|prerm|postrm)"
                      r"|tmp\.ci/(?:preinst|postinst|prerm|postrm))$")
 
@@ -119,6 +122,19 @@ def package_manager(pid) -> bool:
     return False
 
 
+def under_manager(pid: int, ppid: int | None) -> bool:
+    """¿Es ese proceso de root el gestor de paquetes (dpkg, rpm o dnf) o desciende de uno ahora mismo? Un guion de
+    mantenimiento y lo que lanza viven mientras su gestor los espera."""
+    node, up = pid, ppid
+    for _ in range(MAX_DEPTH):
+        if (_exe(node) == DPKG and not _another(node, DPKG)) or package_manager(node):
+            return True
+        if not isinstance(up, int) or up <= 1:
+            return False
+        node, up = up, (_stat(up) or (None,))[0]
+    return False
+
+
 def _env_package(pid: int) -> str | None:
     for item in _read(f"/proc/{pid}/environ", 65536).split(b"\0"):
         if item.startswith(b"DPKG_MAINTSCRIPT_PACKAGE="):
@@ -139,8 +155,8 @@ def _forget(key: tuple) -> None:
 
 def _store(entry: dict, now: float) -> None:
     with _lock:
-        for key in [k for k, e in _ring.items() if now - e["at"] > TTL_S]:
-            _forget(key)
+        while _ring and now - next(iter(_ring.values()))["at"] > TTL_S:   # van por orden de llegada
+            _forget(next(iter(_ring)))
         key = (entry["pid"], entry["start"])
         _forget(key)
         _ring[key] = entry
@@ -162,10 +178,63 @@ def _comm(pid: int) -> str:
     return _read(f"/proc/{pid}/comm", 64).decode("utf-8", "replace").strip()
 
 
+def observe_fork(parent: int, pid: int, now: float | None = None) -> None:
+    """Un proceso nace: se guarda si su padre es del anillo y sigue vivo (los avisos llegan en orden)."""
+    try:
+        with _lock:
+            above = _alive_entry(parent)
+        if above is None:
+            if pid in _by_pid:
+                observe_exit(pid, now)   # ese número es ya de otro proceso
+            return
+        now = time.time() if now is None else now
+        observe_exit(pid, now)
+        _store({"pid": pid, "start": f"fork:{now}", "ppid": parent, "at": now, "exit": None, "kind": "desc",
+                "parent": (above["pid"], above["start"]), "pkg": above["pkg"], "script": above["script"],
+                "exe": None, "argv": []}, now)
+    except Exception:  # noqa: BLE001 - como observe_exec
+        return
+
+
+def feed(data: bytes, births_only: bool = False) -> None:
+    """Los avisos de un datagrama del conector, con el instante que les puso el kernel (CLOCK_MONOTONIC)."""
+    try:
+        shift, off = time.time() - time.monotonic(), 0
+        while off + 16 <= len(data):
+            length = struct.unpack_from("=I", data, off)[0]
+            if length < 16 or off + length > len(data):
+                return
+            body = data[off + 16:off + length]
+            off += (length + 3) & ~3
+            if len(body) < 44 or struct.unpack_from("=I", body, 0)[0] != CN_IDX_PROC:
+                continue
+            what, _cpu, ts = struct.unpack_from("=IIQ", body, 20)
+            at = ts / 1e9 + shift
+            if what == FORK and len(body) >= 52:
+                _thread, parent, tid, tgid = struct.unpack_from("=IIII", body, 36)
+                if tid == tgid:   # un hilo no es un proceso
+                    observe_fork(parent, tgid, at)
+            elif births_only:
+                continue
+            elif what == EXEC:
+                observe_exec(struct.unpack_from("=I", body, 40)[0], at)
+            elif what == EXIT:
+                tid, tgid = struct.unpack_from("=II", body, 36)
+                if tid == tgid:
+                    observe_exit(tgid, at)
+    except Exception:  # noqa: BLE001 - como observe_exec
+        return
+
+
 def observe_exec(pid: int, now: float | None = None) -> None:
     """Un `exec` del kernel: se guarda si es el script de mantenimiento de un paquete (hijo de dpkg) o si cuelga de uno."""
     try:
         now = time.time() if now is None else now
+        with _lock:
+            born = _alive_entry(pid)
+        if born and born["parent"]:   # ya figura desde que nació: ahora, qué programa corre
+            born["exe"], born["argv"] = _exe(pid), _argv(pid)[:3]
+            return
         st = _stat(pid)
         if not st:
             return
@@ -236,6 +305,15 @@ def _covering(pid: int, at: float) -> dict | None:
             if best is None or e["at"] > best["at"]:
                 best = e
     return best
+
+
+def ran(exe: str, since: float) -> bool:
+    """¿Lo ejecutó desde `since` el script de mantenimiento de un paquete, o algo que cuelga de uno?"""
+    try:
+        with _lock:
+            return any(e.get("exe") == exe and e["at"] >= since for e in _ring.values())
+    except Exception:  # noqa: BLE001
+        return False
 
 
 def ancestry(pid: int, ppid: int, at: float) -> dict | None:

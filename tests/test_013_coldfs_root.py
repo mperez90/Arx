@@ -59,6 +59,13 @@ class Disks(unittest.TestCase):
         return mounts, sh("losetup", "-n", "-O", "NAME,BACK-FILE"), glob.glob(
             os.path.join(tempfile.gettempdir(), "arx-cold-*")), os.readlink("/proc/thread-self/ns/mnt")
 
+    def left_as(self, before):
+        """Todo como estaba. El núcleo suelta el loop él solo, un momento después de desmontar."""
+        end = time.monotonic() + 20
+        while (now := self.state()) != before and time.monotonic() < end:
+            time.sleep(0.1)
+        self.assertEqual(now, before)
+
     def file(self, name, mib):
         path = os.path.join(self.tmp, name)
         with open(path, "wb") as f:
@@ -113,7 +120,7 @@ class Disks(unittest.TestCase):
         was = digest(image)
         rep = verifydisk.verify(device)
         self.assertEqual(digest(image), was)
-        self.assertEqual(self.state(), state)
+        self.left_as(state)
         self.assertEqual(rep["os"], "Prueba 1")
         self.assertEqual(rep["packages"]["changed"], [{"path": "/usr/bin/bar", "package": "foo"}])
         self.assertEqual(rep["packages"]["checked"], 2)
@@ -189,7 +196,7 @@ class Xfs(Disks):
             self.assertIn("en uso", str(e.exception))
 
     def test_the_folder_is_private_and_nothing_runs_from_it(self):
-        self.addCleanup(lambda: self.assertEqual(self.state(), self.before))
+        self.addCleanup(self.left_as, self.before)
         server = coldfs.Server(self.image())
         try:
             fs = next(fs for _src, fs in server.roots() if os.path.isdir(fs.top + "/usr"))
