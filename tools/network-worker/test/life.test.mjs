@@ -265,12 +265,27 @@ async function fleet(env, n, ip) {
   return all;
 }
 
-test("el relevo deja de recibir y su cron sigue: nadie calla, dure lo que dure", async () => {
+test("no llama nadie y el cron sigue: una hora es cosa del relevo; después, un aviso por servidor", async () => {
+  for (const n of [3, 30]) {
+    net();
+    const env = env1();
+    await tick(env, NOW - 300);
+    await fleet(env, n, (i) => `203.${i}.7.7`);
+    const now = await run(env, NOW + 300, 3300);
+    assert.equal(out.length, 0, String(n));
+    await run(env, now, 11 * 3600);
+    const said = out.map((o) => JSON.parse(o.body));
+    assert.deepEqual([said.length, new Set(out.map((o) => o.url)).size], [n, n]);
+    assert.ok(said.every((m) => m.event === "quiet"));
+  }
+});
+
+test("el relevo deja de recibir menos de una hora y su cron sigue: nadie calla", async () => {
   net();
   const env = env1();
   await tick(env, NOW - 300);
   const all = await fleet(env, 30, (i) => `203.${i}.7.7`);
-  const now = await run(env, NOW + 300, 9 * 3600);
+  const now = await run(env, NOW + 300, 3300);
   assert.equal(out.length, 0);
   assert.equal(env.DB.db.prepare("SELECT COUNT(*) AS n FROM life WHERE quiet > 0").get().n, 0);
   for (const b of all) await b.beat(env, now, { ip: "203.0.7.7" });

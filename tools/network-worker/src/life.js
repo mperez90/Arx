@@ -26,6 +26,7 @@ const MASS_MIN = 5;                      // callan a la vez más de la mitad (y 
 const MASS_AGAIN_S = 7200;
 const DEAF_MIN = 3;                      // tantos que tocaba oír, de dos redes o más, y ninguno: es el relevo el que no oye
 const DEAF_LATE_S = 300;                 // lo que puede retrasarse un contacto sin que cuente
+const DEAF_MAX_S = 3600;                 // y como mucho este rato: pasado, los que no llaman son los servidores
 const SWEEP_MAX = 8;                     // servidores por pasada: hasta 4 consultas cada uno, y 50 por invocación
 const ALERTS_DAY = 12;                   // avisos por servidor y día
 const KEEP_S = 90 * DAY;
@@ -625,9 +626,10 @@ export async function sweep(env, now) {
   const cap = Number(env.LIFE_REQS_DAY) > 0 ? Number(env.LIFE_REQS_DAY) : LIFE_REQS_DAY;
   const every = Math.max(EVERY_S, Math.ceil(((c.n ?? 0) * DAY) / cap));
   // un hueco entre pasadas, ningún contacto de los que tocaban, o media red callada de golpe: el que faltó es el relevo,
-  // y se vuelve a contar desde ahora
-  const gap = !run.last || now - run.last > GAP_S || await deaf(env, now, c.heard);
-  const all = c.late >= MASS_MIN && c.late_nets > 1 && c.late * 2 > c.live &&
+  // y se vuelve a contar desde ahora. Las dos últimas valen una hora desde el último contacto
+  const long = c.heard > 0 && now - c.heard > DEAF_MAX_S;
+  const gap = !run.last || now - run.last > GAP_S || (!long && await deaf(env, now, c.heard));
+  const all = !long && c.late >= MASS_MIN && c.late_nets > 1 && c.late * 2 > c.live &&
     (now - mass > MASS_AGAIN_S || c.heard <= mass);
   if (gap || all) {
     up = now;
