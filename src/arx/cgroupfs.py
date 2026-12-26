@@ -19,6 +19,7 @@ que reconfigura un superbloque: fspick, solo desde el guardián).
 """
 from __future__ import annotations
 
+import contextlib
 import ctypes
 import errno
 import os
@@ -611,6 +612,46 @@ class Root:
                 continue
             yield d, [n for n, isdir in entries if not isdir]
             stack += [f"{d}/{n}" for n, isdir in entries if isdir]
+
+
+class KeptFiles:
+    """Ficheros del núcleo que se leen en cada vuelta, abiertos una vez: cada lectura (pread desde el principio) la
+    contesta el núcleo con lo de ese momento, sin recorrer la ruta otra vez. Uno que ya no se puede leer (su cgroup se
+    quitó) se cierra y se abre de nuevo en el acto."""
+
+    def __init__(self):
+        self.fds: dict = {}
+        self.lock = threading.Lock()      # quien cierra uno no lo hace mientras otro hilo lo lee
+
+    def read(self, key, opener, n: int = 64) -> str:
+        with self.lock:
+            fd = self.fds.get(key)
+            if fd is not None:
+                try:
+                    return os.pread(fd, n, 0).decode("ascii", "replace")
+                except OSError:
+                    self._drop(key)
+            fd = self.fds[key] = opener()
+            try:
+                return os.pread(fd, n, 0).decode("ascii", "replace")
+            except OSError:
+                self._drop(key)
+                raise
+
+    def _drop(self, key) -> None:
+        fd = self.fds.pop(key, None)
+        if fd is not None:
+            with contextlib.suppress(OSError):
+                os.close(fd)
+
+    def drop(self, key) -> None:
+        with self.lock:
+            self._drop(key)
+
+    def close(self) -> None:
+        with self.lock:
+            for key in list(self.fds):
+                self._drop(key)
 
 
 class LimitFiles:

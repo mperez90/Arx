@@ -362,11 +362,21 @@ def why_not(pid: int, defer: bool = False, strict: bool = False) -> str | None:
     return interpreter_why(pid, defer, strict) or loaded_why(pid) or view_why(pid)
 
 
+def stat_fields(path: str) -> list[bytes]:
+    """Los campos de un /proc/<pid>/stat desde el tercero (el estado): lo de después del nombre, que puede llevar
+    cualquier cosa. Se lee de una vez (sin ficheros de Python por medio: el gate lo pregunta en cada vuelta)."""
+    fd = os.open(path, os.O_RDONLY | getattr(os, "O_CLOEXEC", 0))
+    try:
+        raw = os.read(fd, 4096)
+    finally:
+        os.close(fd)
+    return raw[raw.rindex(b")") + 1:].split()
+
+
 def image(pid: int) -> tuple[str, ...] | None:
     """Dónde puso el núcleo el código, la pila, los argumentos y el entorno de lo que corre: cambia con cada exec."""
     try:
-        with open(f"{PROC}/{int(pid)}/stat", "rb") as f:
-            rest = f.read().decode("utf-8", "replace").rsplit(")", 1)[1].split()
-        return tuple(rest[i] for i in (23, 24, 25, 42, 43, 44, 45, 46, 47, 48))
+        rest = stat_fields(f"{PROC}/{int(pid)}/stat")
+        return tuple(rest[i].decode("ascii") for i in (23, 24, 25, 42, 43, 44, 45, 46, 47, 48))
     except (OSError, ValueError, IndexError):
         return None

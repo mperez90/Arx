@@ -545,6 +545,7 @@ _libc = None
 # por otro objeto pasa por aquí: quien guarda ids por descriptor (modguard.protect_ids) sabe que debe releerlos.
 created = [0]
 _CREATES = (0, 5, 17)   # BPF_MAP_CREATE, BPF_PROG_LOAD, BPF_RAW_TRACEPOINT_OPEN
+_READS_ATTR = (1, 2, 3, 4, 21)   # BPF_MAP_{LOOKUP,UPDATE,DELETE}_ELEM, BPF_MAP_GET_NEXT_KEY, BPF_MAP_LOOKUP_AND_DELETE_ELEM
 
 
 def _sys(cmd: int, attr: bytes) -> int:
@@ -558,8 +559,9 @@ def _sys(cmd: int, attr: bytes) -> int:
     if _libc is None:
         _libc = ctypes.CDLL(None, use_errno=True)
         _libc.syscall.restype = ctypes.c_long
-    # un búfer de ctypes va tal cual: quien lo pasa lee en él lo que el núcleo escribe (BPF_PROG_QUERY)
-    buf = attr if isinstance(attr, ctypes.Array) else ctypes.create_string_buffer(attr, len(attr))
+    # un búfer de ctypes va tal cual: quien lo pasa lee en él lo que el núcleo escribe (BPF_PROG_QUERY). En las órdenes de
+    # un elemento el núcleo solo lee el attr: los bytes, sin copiarlos
+    buf = attr if cmd in _READS_ATTR or isinstance(attr, ctypes.Array) else ctypes.create_string_buffer(attr, len(attr))
     r = _libc.syscall(ctypes.c_long(nr), ctypes.c_int(cmd), buf, ctypes.c_uint(len(attr)))
     if r < 0:
         e = ctypes.get_errno()
@@ -629,19 +631,25 @@ def inode_storage_create(name: bytes) -> int:
         os.close(btf_fd)
 
 
+_ELEM_ATTR = struct.Struct("<I4xQQQ96x")   # map_fd, key, value (o next_key), flags; lo demás del attr, a cero
+
+
 def _elem(cmd: int, fd: int, key: bytes, value: bytes | None = None, flags: int = 0) -> bytes | None:
     """Una operación sobre un elemento. El núcleo exige a cero todo lo que va detrás del último campo de cada orden
     (CHECK_ATTR): en un borrado, el último es la clave. Con el puntero de valor puesto, BPF_MAP_DELETE_ELEM daba
     EINVAL y ningún borrado ocurría (rc10: el freno dejaba frenado hasta 15 min lo que Arx soltaba, y la
     autoprotección seguía protegiendo pids viejos)."""
-    kbuf = ctypes.create_string_buffer(key, len(key))
-    fields = [(0, "I", fd), (8, "Q", ctypes.addressof(kbuf))]
-    vbuf = None
-    if cmd != BPF_MAP_DELETE_ELEM:
-        vbuf = ctypes.create_string_buffer(value, len(value)) if value is not None else ctypes.create_string_buffer(64)
-        fields += [(16, "Q", ctypes.addressof(vbuf)), (24, "Q", flags)]
-    _sys(cmd, _attr(fields))
-    return vbuf.raw if vbuf is not None else None
+    n = len(key)
+    if cmd == BPF_MAP_DELETE_ELEM:
+        kbuf = ctypes.create_string_buffer(key, n)
+        _sys(cmd, _ELEM_ATTR.pack(fd, ctypes.addressof(kbuf), 0, 0))
+        return None
+    at = n + 7 & ~7                  # la clave y, alineado detrás, el valor: un solo búfer
+    size = 64 if value is None else len(value)
+    buf = ctypes.create_string_buffer(key.ljust(at, b"\0") + (value or b""), at + size)
+    where = ctypes.addressof(buf)
+    _sys(cmd, _ELEM_ATTR.pack(fd, where, where + at, flags))
+    return buf.raw[at:]
 
 
 def map_update(fd: int, key: bytes, value: bytes, flags: int = BPF_ANY) -> None:
@@ -664,9 +672,30 @@ def map_delete(fd: int, key: bytes) -> bool:
         return False
 
 
+_first: dict[int, bytes] = {}                      # descriptor → attr de «la primera clave»: solo depende de su número
+_first_key = ctypes.create_string_buffer(4096)     # donde el núcleo deja esa clave; nadie la lee
+
+
+def _empty(fd: int) -> bool:
+    """¿Dice el núcleo que el mapa no tiene ninguna clave (ENOENT al pedir la primera)? Casi siempre lo están los de lo
+    apuntado, que se miran varias veces por segundo. Con cualquier otra respuesta, False: map_items lo recorre."""
+    attr = _first.get(fd)
+    if attr is None:
+        if len(_first) >= 256:
+            _first.clear()
+        attr = _first[fd] = _ELEM_ATTR.pack(fd, 0, ctypes.addressof(_first_key), 0)
+    try:
+        _sys(BPF_MAP_GET_NEXT_KEY, attr)
+    except BpfError as e:
+        return e.errno == errno.ENOENT
+    return False
+
+
 def map_items(fd: int, key_size: int, value_size: int, limit: int = MAX_DENIED, whole: bool = False) -> dict[bytes, bytes]:
     """Lo que hay en el mapa. `whole`: entero o un error (OSError), nunca lo que dio tiempo a leer: para quien decide por lo
     que NO está."""
+    if _empty(fd):
+        return {}
     out: dict[bytes, bytes] = {}
     key = None
     for _ in range(limit + 1 if whole else limit):

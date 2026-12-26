@@ -524,8 +524,8 @@ class OfAnotherProcessTests(unittest.TestCase):
         again = []
         with mock.patch.object(fusefence, "PROC", self.tmp), \
                 mock.patch.object(fusefence, "invalidate", lambda: again.append(1)):
-            fusefence._cache["at"] = None
-            self.addCleanup(fusefence._cache.update, at=None)
+            fusefence._cache["now"] = {**fusefence._cache["now"], "at": None}
+            self.addCleanup(fusefence.invalidate)
             got = {(fd, pid): fusefence.mount_of_fd(fd, pid) for fd, pid in ((3, 7), (4, 7), (6, 7))}
             self.assertEqual(again, [])
             self.assertEqual([(m["point"], m.get("foreign_ns")) for m in got.values()],

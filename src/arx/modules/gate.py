@@ -60,7 +60,7 @@ import sys
 import threading
 import time
 
-from arx import config, fswalk, obstime, runcmd, tpmseal
+from arx import cgroupfs, config, fswalk, obstime, runcmd, tpmseal
 from arx.i18n import tr
 from arx.modules import actorkey, fanfd, fusefence, gatebreak, procid, statsig, turns, unitpath, vitals, zonewalk
 from arx.modules.fusefence import Served as _Foreign
@@ -3905,12 +3905,16 @@ GATE_LIMITS = {"memory.max": GATE_MEMORY_MAX, "memory.high": None, "memory.swap.
 _limit_files: dict = {"files": None, "why": None}
 
 
-def _own_cgroup_rel(proc: str = "/proc/self") -> str | None:
+def _own_cgroup_rel(proc: str = "/proc/self", kept: "cgroupfs.KeptFiles | None" = None) -> str | None:
     try:
-        with open(f"{proc}/cgroup", encoding="ascii", errors="replace", newline="\n") as f:
-            rel = next((line.split("::", 1)[1].strip() for line in f if line.startswith("0::")), None)
+        if kept is not None:
+            text = kept.read(f"{proc}/cgroup", lambda: os.open(f"{proc}/cgroup", os.O_RDONLY | os.O_CLOEXEC), 4096)
+        else:
+            with open(f"{proc}/cgroup", encoding="ascii", errors="replace", newline="\n") as f:
+                text = f.read()
     except OSError:
         return None
+    rel = next((line.split("::", 1)[1].strip() for line in text.split("\n") if line.startswith("0::")), None)
     return rel.strip("/") or None if rel else None
 
 
@@ -3918,7 +3922,6 @@ def open_limit_files() -> None:
     """Al arrancar el gate, una vez: la copia de escritura de los topes de su cgroup y del slice de Arx. Sin ella (sin
     open_tree o mount_setattr en el núcleo, o fuera de su unidad) esos topes no se reponen, y lo dice su estado
     (`limits`, que muestra arx doctor)."""
-    from arx import cgroupfs
     from arx.modules import selfprotect
     if _limit_files["files"] is not None:
         return
@@ -3941,16 +3944,16 @@ def open_limit_files() -> None:
 
 
 def keep_own_limits(limits: dict | None = None, oom: int = GATE_OOM_SCORE, cgroup_root: str = "/sys/fs/cgroup",
-                    proc: str = "/proc/self", files=None) -> list[str]:
+                    proc: str = "/proc/self", files=None, kept: "cgroupfs.KeptFiles | None" = None) -> list[str]:
     """Los topes del cgroup de este proceso y su puntuación para el OOM, como los declara su unidad (los del gate, si no
     se dicen otros; None: sin tope): lo que esté por debajo (un set-property, un drop-in) se vuelve a escribir. Lo que
     repuso: ["memory.high=8388608", "oom_score_adj=500"…]. Con `files` (el gate: su LimitFiles), de ahí; si no (el
     guardián), por la raíz abierta del árbol (selfprotect._cg_at, su copia de escritura si la tiene), nunca por la
-    ruta."""
+    ruta. Con `kept` (el hilo de los topes), los ficheros quedan abiertos de una vuelta a otra: mirarlos es leerlos."""
     from arx.modules import selfprotect
     limits = GATE_LIMITS if limits is None else limits
     out = []
-    rel = _own_cgroup_rel(proc)
+    rel = _own_cgroup_rel(proc, kept)
     if rel:
         def opened(name: str, flags: int) -> int:
             if files is not None:
@@ -3959,16 +3962,14 @@ def keep_own_limits(limits: dict | None = None, oom: int = GATE_OOM_SCORE, cgrou
                 return r.open(at, flags)
 
         for name, want in limits.items():
-            try:
-                fd = opened(name, os.O_RDWR)
-            except OSError:
-                continue
-            try:
-                cur = os.pread(fd, 64, 0).decode("ascii", "replace").strip()
+            once = cgroupfs.KeptFiles() if kept is None else kept
+            try:   # la clave lleva el cgroup: si este proceso cambia de cgroup, son otros ficheros
+                cur = once.read((rel, name), lambda name=name: opened(name, os.O_RDWR)).strip()
             except OSError:
                 continue
             finally:
-                os.close(fd)
+                if once is not kept:
+                    once.close()
             have = float("inf") if cur == "max" else (int(cur) if cur.isdigit() else None)
             if have is None or have >= (float("inf") if want is None else want):
                 continue
@@ -3982,8 +3983,12 @@ def keep_own_limits(limits: dict | None = None, oom: int = GATE_OOM_SCORE, cgrou
             except OSError:
                 continue
     try:
-        with open(f"{proc}/oom_score_adj", encoding="ascii", errors="replace", newline="\n") as f:
-            cur = f.read().strip()
+        if kept is not None:
+            cur = kept.read(f"{proc}/oom_score_adj",
+                            lambda: os.open(f"{proc}/oom_score_adj", os.O_RDONLY | os.O_CLOEXEC)).strip()
+        else:
+            with open(f"{proc}/oom_score_adj", encoding="ascii", errors="replace", newline="\n") as f:
+                cur = f.read().strip()
         if cur != str(oom):
             kernel_set(f"{proc}/oom_score_adj", oom)
             out.append(f"oom_score_adj={cur}")
@@ -4004,6 +4009,7 @@ class HeldSliceLimits:
         """`files`: la copia de escritura del gate (LimitFiles); `root`, un árbol de prueba (por la ruta)."""
         from arx.modules import selfprotect
         self.fds: dict = {}
+        self.own = cgroupfs.KeptFiles()       # los de su propia unidad (keep_own_limits), también abiertos
         # si este proceso está en su unidad (recorre /proc) se calcula aparte, después de reponer: nunca antes de
         # escribir
         self.in_unit: bool | None = None
@@ -4052,6 +4058,7 @@ class HeldSliceLimits:
             with contextlib.suppress(OSError):
                 os.close(fd)
         self.fds = {}
+        self.own.close()
 
 
 def _keep_limits(keeper, held: HeldSliceLimits | None = None) -> list[str]:
@@ -4073,9 +4080,10 @@ def _keep_limits(keeper, held: HeldSliceLimits | None = None) -> list[str]:
             return []
         above = selfprotect.keep_slices()
     files = _limit_files["files"]
+    kept = {"kept": held.own} if getattr(held, "own", None) is not None else {}
     # sin su copia de escritura no repone sus topes (lo dice su estado: `limits`); su OOM, sí
     restored = keep_own_limits(selfprotect.declared_limits(GATE_LIMITS, accepted.get("arx-gate.service")),
-                               files=files) if files is not None else keep_own_limits({})
+                               files=files, **kept) if files is not None else keep_own_limits({}, **kept)
     if restored or above:
         with keeper.lock:
             if restored:
@@ -4085,7 +4093,9 @@ def _keep_limits(keeper, held: HeldSliceLimits | None = None) -> list[str]:
     return restored + above
 
 
-LIMITS_EVERY_S = 0.5   # cada cuánto mira el gate sus topes y su OOM (un hilo propio: su bucle puede ir frenado)
+# cada cuánto mira el gate sus topes y su OOM (un hilo propio: su bucle puede ir frenado). Es un sondeo porque el núcleo
+# no avisa de que alguien escribió memory.high, pids.max u oom_score_adj; con los ficheros abiertos, once lecturas
+LIMITS_EVERY_S = 0.5
 
 
 def _limits_watch(keeper, stop: threading.Event) -> threading.Thread | None:

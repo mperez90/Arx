@@ -386,14 +386,16 @@ def _openat2_call():
         libc = ctypes.CDLL(None, use_errno=True)
         syscall = libc.syscall
         syscall.restype = ctypes.c_long
+        number, size, hows = ctypes.c_long(nr), ctypes.c_size_t(ctypes.sizeof(OpenHow)), {}
     except (OSError, AttributeError, ImportError) as e:
         _openat2["why"] = f"no syscall(): {e}"
         return None
 
     def call(dirfd: int, rel: bytes, flags: int, resolve: int) -> int:
-        how = OpenHow(flags, 0, resolve)
-        r = syscall(ctypes.c_long(nr), ctypes.c_int(dirfd), ctypes.c_char_p(rel), ctypes.byref(how),
-                    ctypes.c_size_t(ctypes.sizeof(how)))
+        how = hows.get((flags, resolve))
+        if how is None:   # unas pocas combinaciones, y el núcleo solo las lee: se hacen una vez
+            how = hows[(flags, resolve)] = OpenHow(flags, 0, resolve)
+        r = syscall(number, ctypes.c_int(dirfd), ctypes.c_char_p(rel), ctypes.byref(how), size)
         if r < 0:
             err = ctypes.get_errno()
             raise OSError(err, os.strerror(err))
@@ -401,6 +403,11 @@ def _openat2_call():
 
     _openat2["call"] = call
     return call
+
+
+def no_openat2(e: OSError) -> None:
+    """Aquí el núcleo no tiene openat2 (o se la niegan): no se vuelve a pedir."""
+    _openat2["call"], _openat2["why"] = None, f"openat2 failed: {os.strerror(e.errno)}"
 
 
 def _path_fd(dirfd: int, rel: str, beneath: bool):
@@ -415,7 +422,7 @@ def _path_fd(dirfd: int, rel: str, beneath: bool):
         return call(dirfd, os.fsencode(rel), O_PATH | NOFOLLOW | CLOEXEC, resolve)
     except OSError as e:
         if e.errno in (errno.ENOSYS, errno.EPERM, errno.EINVAL, errno.E2BIG):
-            _openat2["call"], _openat2["why"] = None, f"openat2 failed: {os.strerror(e.errno)}"
+            no_openat2(e)
             return _WALK
         if e.errno == errno.ELOOP and not beneath:
             return _WALK   # un enlace en medio: el recorrido decide si es de los de root que se siguen
@@ -699,7 +706,7 @@ def _reopen_checked(pfd: int, expect: tuple[int, int] | None = None,
         # programa que el núcleo negó) vive en el montaje interno de shmem, que no sale en ninguna tabla de montajes y
         # fusefence lo daría por sospechoso; su ruta es «/memfd:…», que ningún FUSE de un usuario puede tener (un punto de
         # montaje en / es de root)
-        if not _is_memfd(pfd) and _fd_fuse_risky(pfd, pid):
+        if _fd_fuse_risky(pfd, pid) and not _is_memfd(pfd):
             return None
         pst = os.fstat(pfd)
         if not stat.S_ISREG(pst.st_mode) or virtual_fd(pfd) \

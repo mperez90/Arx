@@ -67,6 +67,7 @@ class _Watcher:
         self.name = os.fsencode(os.path.basename(path))
         self.fd = -1
         self.stop_ev = threading.Event()
+        self.bell = (-1, -1)   # una tubería: stop() despierta con ella a quien espera un aviso sin plazo
         self.ident: tuple[int, int] | None = None
         self.off = 0
         self.thread: threading.Thread | None = None
@@ -84,7 +85,7 @@ class _Watcher:
                                   | IN_DONT_FOLLOW) < 0:
             os.close(fd)
             return False
-        self.fd = fd
+        self.fd, self.bell = fd, os.pipe2(os.O_CLOEXEC | os.O_NONBLOCK)
         self._sync(to_end=True)   # lo que ya estaba escrito no es nuevo
         return True
 
@@ -159,9 +160,12 @@ class _Watcher:
     def loop(self) -> None:
         poller = select.poll()
         poller.register(self.fd, select.POLLIN)
+        if self.bell[0] >= 0:
+            poller.register(self.bell[0], select.POLLIN)
         dirty_since = None
         while not self.stop_ev.is_set():
-            wait_ms = 1000 if dirty_since is None else max(10, int((COALESCE_S - (time.monotonic() - dirty_since))
+            # sin nada pendiente, hasta el próximo aviso: del registro (inotify) o de stop()
+            wait_ms = (None if self.bell[0] >= 0 else 1000) if dirty_since is None else max(10, int((COALESCE_S - (time.monotonic() - dirty_since))
                                                                     * 1000))
             try:
                 ready = poller.poll(wait_ms)
@@ -184,14 +188,17 @@ class _Watcher:
 
     def stop(self) -> None:
         self.stop_ev.set()
+        if self.bell[1] >= 0:
+            os.write(self.bell[1], b"x")
         if self.thread:
             self.thread.join(timeout=3)
-        if self.fd >= 0:
-            try:
-                os.close(self.fd)
-            except OSError:
-                pass
-            self.fd = -1
+        for fd in (self.fd, *self.bell):
+            if fd >= 0:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+        self.fd, self.bell = -1, (-1, -1)
 
 
 def start(on_event: Callable[[str], None], path: str | None = None) -> bool:

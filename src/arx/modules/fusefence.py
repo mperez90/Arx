@@ -30,6 +30,7 @@ from __future__ import annotations
 
 import errno
 import os
+import select
 import stat as _stat
 import struct
 import sys
@@ -42,7 +43,9 @@ FUSECTL = "/sys/fs/fuse/connections"
 FUSE_CONF = ("/etc/fuse.conf", "/etc/fuse3.conf")
 TTL_S = 5.0   # la tabla se relee como mucho cada esto (o al cambiar su contenido: es barata de leer)
 _lock = threading.Lock()
-_cache: dict = {"at": None, "raw": None, "mounts": (), "untrusted": (), "devs": frozenset()}
+# La tabla en vigor es un diccionario que nadie cambia: se pone otro (una lectura no la copia ni la ve a medias)
+_cache: dict = {"now": {"at": None, "raw": None, "mounts": (), "untrusted": (), "devs": frozenset(), "by_id": {},
+                        "points": frozenset()}}
 # punto de montaje → (hasta cuándo no se toca, su dispositivo): lo dejó colgado a Arx (hangguard, fsworker). Revisión L4
 # (B3): por el MONTAJE, no por el texto de la ruta: si ese montaje desaparece (o en su sitio hay otro), la marca se va
 _hung: dict[str, tuple] = {}
@@ -123,7 +126,6 @@ def _changed() -> bool:
 
 
 def _changed_locked() -> bool:
-    import select
     w = _watch
     if w["proc"] != PROC or w["poll"] is None:
         if w["fd"] is not None:
@@ -156,7 +158,7 @@ def _changed_locked() -> bool:
 def _table() -> dict:
     now = time.monotonic()
     with _lock:
-        c = dict(_cache)
+        c = _cache["now"]
     changed = sys.platform.startswith("linux") and _changed()
     if c["at"] is not None and 0 <= now - c["at"] < TTL_S and not changed:
         return c
@@ -166,21 +168,22 @@ def _table() -> dict:
     except OSError:
         raw = ""
     if raw == c["raw"] and c["at"] is not None:
+        c = {**c, "at": now}
         with _lock:
-            _cache["at"] = now
+            _cache["now"] = c
         return c
     mounts = tuple(parse(raw))
     bad = tuple(m for m in mounts if untrusted(m))
     c = {"at": now, "raw": raw, "mounts": mounts, "untrusted": bad, "devs": frozenset(m["dev"] for m in bad),
-         "by_id": {m["id"]: m for m in mounts}}
+         "by_id": {m["id"]: m for m in mounts}, "points": frozenset(m["point"] for m in mounts)}
     with _lock:
-        _cache.update(c)
+        _cache["now"] = c
     return c
 
 
 def invalidate() -> None:
     with _lock:
-        _cache["at"] = None
+        _cache["now"] = {**_cache["now"], "at": None}
 
 
 def untrusted_mounts() -> tuple:
@@ -513,6 +516,119 @@ def last_why() -> str | None:
     return getattr(_why, "v", None)
 
 
+# La vía corta. Un fichero que se abre por su ruta está casi siempre en un montaje de la tabla de Arx que es de fiar. Desde
+# un descriptor de la raíz de ese montaje, openat2 con RESOLVE_NO_XDEV resuelve toda la ruta (también sus enlaces) sin
+# salir de él: el núcleo se para con EXDEV antes de entrar en otro, así que lo que devuelve está en el montaje que ya se
+# miró y no hace falta preguntar por el de cada tramo. Lo que no se decide así (un enlace que lleva a otro montaje, un
+# enlace mágico, un punto con dos montajes encima, un núcleo sin openat2) va tramo a tramo, como siempre.
+_KEEP_BASES = frozenset(("/", "/proc", "/sys", "/sys/fs/cgroup", "/run", "/dev", "/usr", "/var", "/etc"))
+_bases: list = [(None, {})]   # (la tabla, {punto: su raíz}): se cambian a la vez
+_SLOW = object()
+
+
+class _Base:
+    """La raíz de un montaje, abierta con O_PATH. Se cierra cuando nadie la usa: un hilo que resuelve por ella no se
+    encuentra con que otro la cerró y su número es ya de otra cosa."""
+    __slots__ = ("fd", "mount")
+
+    def __init__(self, fd: int, mount: dict | None):
+        self.fd, self.mount = fd, mount
+
+    def __del__(self):
+        try:
+            os.close(self.fd)
+        except Exception:  # noqa: BLE001 - al salir el proceso ya no hay ni os
+            pass
+
+
+def _base(point: str, t: dict, depth: int = 0) -> _Base | None:
+    """La raíz del montaje que hay ahora en `point`, o None si no es la de un montaje de fiar de la tabla `t`. Solo se
+    quedan abiertas las que nadie desmonta con la máquina en marcha: un descriptor abierto impide desmontar."""
+    of, known = _bases[0]
+    if of is not t["mounts"]:
+        known = {}
+        _bases[0] = (t["mounts"], known)
+    b = known.get(point)
+    if b is None:
+        flags = os.O_PATH | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+        if point in _KEEP_BASES:
+            b = _Base(os.open(point, flags), None)
+        else:                                      # se llega por su carpeta, que está en el montaje de encima
+            head, _, name = point.rpartition("/")
+            up = _within(head or "/", flags, True, t, depth + 1) if name and depth < MAX_LINKS else _SLOW
+            if up is _SLOW:
+                return None
+            try:
+                b = _Base(os.open(name, flags, dir_fd=up[0]), None)
+            finally:
+                os.close(up[0])
+        b.mount = t["by_id"].get(mnt_id(b.fd))
+        if b.mount is None or b.mount["point"] != point:
+            return None
+        if point in _KEEP_BASES:
+            known[point] = b
+    return None if untrusted(b.mount) or _avoided(b.mount) else b
+
+
+def _within(path: str, flags: int, follow: bool, t: dict, depth: int = 0):
+    """(descriptor abierto con `flags`, su montaje) de una ruta que está entera en un montaje de fiar, o _SLOW. OSError
+    si no está o no se puede abrir."""
+    from arx.modules import safepath
+    call = safepath._openat2_call()
+    if call is None:
+        return _SLOW
+    points, at = t["points"], path
+    while at not in points:
+        if at == "/":
+            return _SLOW
+        at = at.rpartition("/")[0] or "/"
+    try:
+        b = _base(at, t, depth)
+    except OSError:
+        return _SLOW
+    if b is None:
+        return _SLOW
+    hook = getattr(_thread, "on_step", None) or _on_step
+    if hook is not None:
+        try:
+            hook(b.mount)
+        except Exception:  # noqa: BLE001 - avisar nunca impide abrir
+            pass
+    try:
+        return call(b.fd, os.fsencode(path[len(at):].lstrip("/") or "."), flags | (0 if follow else os.O_NOFOLLOW),
+                    safepath.RESOLVE_NO_XDEV | safepath.RESOLVE_NO_MAGICLINKS), b.mount
+    except OSError as e:
+        if e.errno in (errno.ENOENT, errno.ENOTDIR, errno.EACCES):
+            raise
+        if e.errno in (errno.ENOSYS, errno.E2BIG):
+            safepath.no_openat2(e)
+        return _SLOW
+
+
+def _direct(path: str, flags: int, follow: bool):
+    """`safe_open` de una ruta normal por la vía corta, o _SLOW."""
+    if PROC != "/proc" or not sys.platform.startswith("linux") or "/.." in path:
+        return _SLOW
+    path, t = os.path.normpath(path), _table()
+    if path.startswith("//"):
+        return _SLOW
+    got = _within(path, os.O_PATH | os.O_CLOEXEC, follow, t)
+    if got is _SLOW:
+        return _SLOW
+    pfd = got[0]
+    try:
+        if flags & os.O_PATH and follow:
+            fd, pfd = pfd, None
+            return fd
+        st = os.fstat(pfd)
+        if _stat.S_ISLNK(st.st_mode):
+            return _no("link")
+        return _open_checked(pfd, st, flags)
+    finally:
+        if pfd is not None:
+            os.close(pfd)
+
+
 def safe_open(path: str, flags: int = os.O_RDONLY, follow: bool = True) -> int | None:
     """Un descriptor de `path` abierto con `flags` (O_NONBLOCK y O_NOCTTY siempre), o None si no existe, si el camino
     o el destino es un FUSE que no es de fiar, o si no se puede abrir así. Nunca hace a nadie de Arx esperar a un
@@ -540,7 +656,17 @@ def safe_open(path: str, flags: int = os.O_RDONLY, follow: bool = True) -> int |
         except OSError as e:
             return _no(_errwhy(e))
         return _reopen(pfd, flags, pid)
-    top, pid, rest = _inside(path) or ("/", None, path)
+    inside = _inside(path)
+    if inside is None:
+        try:
+            fd = _direct(path, flags, follow)
+        except OSError as e:
+            return _no(_errwhy(e))
+        except ValueError:
+            return _no("bad")
+        if fd is not _SLOW:
+            return fd
+    top, pid, rest = inside or ("/", None, path)
     got = resolve(top, rest.rstrip("/"), pid=pid, follow=follow)
     return None if got is None else _reopen(got[0], flags, pid)
 
@@ -646,6 +772,17 @@ def _kernel_guarded(st) -> bool:
         return False
 
 
+def _open_checked(pfd: int, st, flags: int) -> int | None:
+    """Lo mismo que hay en `pfd` (su stat, `st`; su montaje ya está mirado), abierto con `flags`."""
+    if not flags & getattr(os, "O_PATH", 0):
+        mode = st.st_mode
+        if not (_stat.S_ISREG(mode) or (_stat.S_ISDIR(mode) and flags & os.O_DIRECTORY)):
+            return _no("type")
+        if _stat.S_ISREG(mode) and _kernel_guarded(st):
+            return _no("guarded")   # B111b: lo que el núcleo guarda para el gate no lo abre nadie más de Arx
+    return os.open(f"/proc/self/fd/{pfd}", flags)
+
+
 def _reopen(pfd: int, flags: int, pid: int | None) -> int | None:
     """De un O_PATH (cuyo montaje se mira primero) a un descriptor con `flags`. Cierra `pfd`. Para leer, solo un fichero
     regular o un directorio (abrir un dispositivo ya tiene efecto: /dev/watchdog)."""
@@ -653,14 +790,7 @@ def _reopen(pfd: int, flags: int, pid: int | None) -> int | None:
         if fd_risky(pfd, pid):
             return _no("risky")
         _step(pfd, pid)
-        if not flags & getattr(os, "O_PATH", 0):
-            st = os.fstat(pfd)
-            mode = st.st_mode
-            if not (_stat.S_ISREG(mode) or (_stat.S_ISDIR(mode) and flags & os.O_DIRECTORY)):
-                return _no("type")
-            if _stat.S_ISREG(mode) and _kernel_guarded(st):
-                return _no("guarded")   # B111b: lo que el núcleo guarda para el gate no lo abre nadie más de Arx
-        return os.open(f"/proc/self/fd/{pfd}", flags)
+        return _open_checked(pfd, None if flags & getattr(os, "O_PATH", 0) else os.fstat(pfd), flags)
     except OSError as e:
         return _no(_errwhy(e))
     finally:
@@ -768,7 +898,7 @@ def forget_hung(point: str, dev: int | None = None) -> None:
     with _lock:
         if point in _hung and _hung[point][1] == dev:
             del _hung[point]
-            _cache["at"] = None
+            _cache["now"] = {**_cache["now"], "at": None}
 
 
 def adopt_hung(items) -> None:
@@ -782,8 +912,10 @@ def adopt_hung(items) -> None:
                 point, dev, left = str(it[0]), it[1], float(it[2])
             except (TypeError, ValueError, IndexError):
                 continue
+            old = _hung.get(point)
             _hung[point] = (now + max(0.0, left), dev)
-        _cache["at"] = None
+            if old is None or old[1] != dev or old[0] <= now:   # uno que no estaba: la tabla se juzga otra vez
+                _cache["now"] = {**_cache["now"], "at": None}
 
 
 def note_hung(point: str, ttl: float = HUNG_TTL_S, dev: int | None = None) -> None:
@@ -796,7 +928,7 @@ def note_hung(point: str, ttl: float = HUNG_TTL_S, dev: int | None = None) -> No
         _hung[point] = (time.monotonic() + ttl, dev)
         while len(_hung) > 256:
             _hung.pop(next(iter(_hung)))
-        _cache["at"] = None
+        _cache["now"] = {**_cache["now"], "at": None}
 
 
 def connection_dir(m: dict) -> str | None:

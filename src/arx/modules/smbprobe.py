@@ -60,7 +60,7 @@ import time
 
 from arx import config, runcmd
 from arx.i18n import tr
-from arx.modules import fusefence
+from arx.modules import fusefence, statsig
 from arx.statelock import serialized
 
 SYMBOL = "auth_check_ntlm_password"
@@ -382,6 +382,28 @@ def mapped_libs(pid: int) -> list[tuple[str, str, int]]:
         out.append((where, path, st.st_ino))
     out.sort(key=lambda e: "auth" not in os.path.basename(e[1]))
     return out
+
+
+def _maps(pid: int) -> bytes:
+    """El mapa de memoria de ese proceso, tal cual, o vacío si no se puede leer."""
+    try:
+        with open(f"{PROC}/{pid}/maps", "rb") as f:
+            return f.read()
+    except OSError:
+        return b""
+
+
+def _has_lib(raw: bytes, ino: int | None) -> bool:
+    """¿Está ese inodo entre las bibliotecas de Samba de ese mapa? El inodo que da el núcleo es el de lo que está
+    cargado, también si se sustituyó en disco. En un sistema de ficheros que ahí da otro número, no: lo dice mapped_libs."""
+    at, want = raw.find(b" %d " % ino) if ino else -1, b" %d " % (ino or 0)
+    while at >= 0:
+        end = raw.find(b"\n", at)
+        line = raw[raw.rfind(b"\n", 0, at) + 1:end if end >= 0 else len(raw)].split(None, 5)
+        if len(line) == 6 and int(line[4]) == ino and b".so" in line[5] and b"samba" in line[5]:
+            return True
+        at = raw.find(want, at + 1)
+    return False
 
 
 def locate(pid: int | None = None) -> tuple:
@@ -941,10 +963,11 @@ def ensure(now: float | None = None) -> bool:
         why = risk(pid) if pid else None
         # T4: mientras el smbd principal tenga cargado el inodo sondeado (también el viejo, « (deleted)», hasta que se
         # reinicie tras actualizar Samba), sigue; si ya carga otro, se vuelve a poner ahora
-        if why is None and (pid is None or _live["ino"] in {e[2] for e in mapped_libs(pid)}):
+        raw = _maps(pid) if pid else b""
+        if why is None and (pid is None or _has_lib(raw, _live["ino"]) or _live["ino"] in {e[2] for e in mapped_libs(pid)}):
             if pid:
                 _fill_exes(pid)   # tras actualizar Samba, el smbd nuevo es otro inodo: también cuenta
-                _fill_mains(pid)  # y tras reiniciarlo, otro pid principal
+                _fill_mains(pid, {pid: raw})  # y tras reiniciarlo, otro pid principal
             return True
         _close()   # Samba se actualizó (los smbd nuevos cargan otro inodo) o smbd ya no es seguro de sondear
         if why:
@@ -1680,7 +1703,8 @@ def only_breakpoints(pid: int, rng: str, lo: int, size: int, off: int, odd: list
                 f_ = fil.read(page)
                 if len(m) != page or len(f_) != page:
                     return False
-                for i in range(0, page, unit):
+                for i in (i for b in range(0, page, 256) if m[b:b + 256] != f_[b:b + 256]
+                          for i in range(b, min(b + 256, page), unit)):
                     if m[i:i + unit] == f_[i:i + unit]:
                         continue
                     at = off + (addr - lo) + i
@@ -1705,7 +1729,120 @@ def _page_kb() -> int:
         return 4
 
 
-def proc_trust(pid: int, main: bool = True) -> list[tuple[str, dict]]:
+# Lo que ya se dio por bueno de un proceso: pid → (de qué dependía, hasta cuándo, el resultado). Mientras sus zonas de
+# código, los ficheros de los que salen, el sello y la base de paquetes sean los mismos, la respuesta es la misma: el
+# núcleo cambia el inodo o el ctime de lo que se toca, y nadie los puede devolver. Lo que cambia sin dejar esa señal (el
+# entorno, quién lo traza y las páginas propias de su código) se mira en cada barrido. Entero, como mucho cada
+# TRUST_FULL_S, y no todos los procesos a la vez.
+_trusted: dict[int, tuple] = {}
+TRUST_FULL_S = 300.0
+_ones: dict[int, int] = {}
+
+
+def _code_zones(raw: bytes) -> list[list[bytes]]:
+    """Las líneas ejecutables de un mapa de memoria, partidas en sus campos."""
+    out = []
+    for line in raw.split(b"\n"):
+        if b"x" in line[:60].partition(b" ")[2][:4]:
+            out.append(line.split(None, 5))
+    return out
+
+
+def _env_and_tracer(pid: int) -> tuple[list[tuple[str, dict]], bool]:
+    """(lo que no cumple de su entorno y de quién lo traza, ¿se pudo leer?)."""
+    why: list[tuple[str, dict]] = []
+    try:
+        with open(f"{PROC}/{pid}/environ", "rb") as f:
+            env = f.read(1 << 20).split(b"\0")
+    except OSError as e:
+        return [("unreadable", {"what": "environ", "error": e.strerror or type(e).__name__})], False
+    for item in env:
+        k, _, v = item.partition(b"=")
+        if k in TRUST_ENV and v.strip():
+            why.append(("env", {"var": k.decode("ascii", "replace")}))
+    tracer = _status(pid).get("TracerPid", "0")
+    if tracer != "0":
+        why.append(("traced", {"tracer": tracer}))
+    return why, True
+
+
+def _own_pages(pid: int, zones: list[list[bytes]]) -> list[list[bytes]] | None:
+    """Las zonas con páginas propias del proceso (anónimas, también las que están en swap): lo mismo que cuenta smaps,
+    preguntado solo por el código. None si no se puede leer."""
+    page, out = os.sysconf("SC_PAGE_SIZE"), []
+    try:
+        with open(f"{PROC}/{pid}/pagemap", "rb", buffering=0) as f:
+            for z in zones:
+                lo, hi = (int(x, 16) for x in z[0].split(b"-"))
+                n = (hi - lo) // page
+                raw = os.pread(f.fileno(), n * 8, lo // page * 8)
+                if len(raw) != n * 8:
+                    return None
+                one = _ones.get(n)
+                if one is None:
+                    while len(_ones) > 512:
+                        _ones.pop(next(iter(_ones)))
+                    one = _ones[n] = int.from_bytes((b"\1" + b"\0" * 7) * n, "little")
+                v = int.from_bytes(raw, "little")
+                if (v >> 63 | v >> 62) & one & ~(v >> 61):   # presente o en swap, y ni de un fichero ni compartida
+                    out.append(z)
+    except (OSError, ValueError):
+        return None
+    return out
+
+
+def _trust_key(pid: int, zones: list[list[bytes]]) -> tuple | None:
+    """De qué depende que ese proceso sea de fiar, o None si algo no se puede asegurar (entonces no se guarda nada)."""
+    from arx.modules import pkgdb
+    try:
+        files = {}
+        for z in zones:
+            name = z[5] if len(z) > 5 else b""
+            if name.startswith(b"/"):
+                st = None if name.endswith(b" (deleted)") else fusefence.safe_stat(os.fsdecode(name))
+                # en esa ruta puede haber otro fichero (se cambió, o el proceso ve otra raíz): vale el que tiene en su mapa
+                there = st is not None and st.st_ino == int(z[4])
+                files[name, b"" if there else z[0]] = statsig.sig(
+                    st if there else fusefence.proc_stat(f"{PROC}/{pid}/map_files/{z[0].decode()}"))
+        exe, seal = fusefence.stat_proc_exe(pid), None
+        if exe is None:
+            return None
+        try:
+            seal = statsig.sig(os.stat(config.state_dir() / "pkgseal.json"))
+        except FileNotFoundError:
+            pass
+        key = (_start(pid), _exe(pid), statsig.sig(exe), tuple(tuple(z) for z in zones), tuple(files.items()), seal,
+               pkgdb.generation())
+    except (OSError, ValueError):
+        return None
+    return None if None in (key[0], key[1], key[6]) or statsig.racy(key) else key
+
+
+def proc_trust(pid: int, main: bool = True, raw: bytes | None = None) -> list[tuple[str, dict]]:
+    """`_proc_trust`, sin repetir lo que no puede haber cambiado (`_trusted`). `raw`: su mapa, si se acaba de leer."""
+    now = time.monotonic()
+    zones = _code_zones(raw or _maps(pid))
+    key = _trust_key(pid, zones) if zones else None
+    hit = _trusted.get(pid)
+    if key is not None and hit and hit[0] == key and now < hit[1] and _env_and_tracer(pid) == ([], True):
+        own = _own_pages(pid, [z for z in zones if len(z) > 5 and z[5].startswith(b"/")])
+        if own is not None and all(_only_breakpoints_in(pid, z) for z in own):
+            return list(hit[2])
+    _trusted.pop(pid, None)
+    why = _proc_trust(pid, main)
+    if key is not None and not blocking(why):
+        while len(_trusted) > 256:
+            _trusted.pop(next(iter(_trusted)))
+        _trusted[pid] = (key, now + TRUST_FULL_S * (0.5 + pid % 16 / 32), tuple(why))
+    return why
+
+
+def _only_breakpoints_in(pid: int, z: list[bytes]) -> bool:
+    lo, hi = (int(x, 16) for x in z[0].split(b"-"))
+    return only_breakpoints(pid, z[0].decode(), lo, hi - lo, int(z[2], 16))
+
+
+def _proc_trust(pid: int, main: bool = True) -> list[tuple[str, dict]]:
     """¿Se puede fiar de este smbd? [(código, datos)] de lo que no cumple; vacío si cumple. Su entorno sin LD_PRELOAD,
     LD_LIBRARY_PATH ni LD_AUDIT; nadie que lo traza (TracerPid 0); su ejecutable y todo lo ejecutable que tiene
     cargado, ficheros de paquetes verificados (o de la propia Samba si no es de paquete); sin memoria ejecutable
@@ -1714,19 +1851,9 @@ def proc_trust(pid: int, main: bool = True) -> list[tuple[str, dict]]:
     sustituido en disco que ya dio «ok» por su inodo sigue valiendo («updated», no impide contar). `main`: el
     principal (o un hijo vivo, con las mismas comprobaciones)."""
     from arx.modules import exeid
-    why: list[tuple[str, dict]] = []
-    try:
-        with open(f"{PROC}/{pid}/environ", "rb") as f:
-            env = f.read(1 << 20).split(b"\0")
-    except OSError as e:
-        return [("unreadable", {"what": "environ", "error": e.strerror or type(e).__name__})]
-    for item in env:
-        k, _, v = item.partition(b"=")
-        if k in TRUST_ENV and v.strip():
-            why.append(("env", {"var": k.decode("ascii", "replace")}))
-    tracer = _status(pid).get("TracerPid", "0")
-    if tracer != "0":
-        why.append(("traced", {"tracer": tracer}))
+    why, read = _env_and_tracer(pid)
+    if not read:
+        return why
     exe = _exe(pid) or ""
     try:
         with open(f"{PROC}/{pid}/smaps", encoding="utf-8", errors="replace", newline="\n") as f:
@@ -1808,9 +1935,9 @@ def proc_trust(pid: int, main: bool = True) -> list[tuple[str, dict]]:
     return why
 
 
-def main_trust(pid: int) -> list[tuple[str, dict]]:
+def main_trust(pid: int, raw: bytes | None = None) -> list[tuple[str, dict]]:
     """El smbd principal (hallazgo de la octava revisión): proc_trust del principal."""
-    return proc_trust(pid, main=True)
+    return proc_trust(pid, main=True) if raw is None else proc_trust(pid, main=True, raw=raw)
 
 
 def blocking(why: list[tuple[str, dict]]) -> list[tuple[str, dict]]:
@@ -1818,7 +1945,7 @@ def blocking(why: list[tuple[str, dict]]) -> list[tuple[str, dict]]:
     return [(c, a) for c, a in why if c != "updated"]
 
 
-def _fill_mains(pid: int | None) -> None:
+def _fill_mains(pid: int | None, raws: dict[int, bytes] | None = None) -> None:
     """Los principales de verdad, en el mapa del núcleo: solo los que pasan main_trust (el resto, con su porqué, en
     _live["untrusted"], para el aviso, doctor y status)."""
     from arx.modules import bpflsm
@@ -1843,7 +1970,7 @@ def _fill_mains(pid: int | None) -> None:
     for cg, (lost, seen) in pending.items():
         if cg not in smbd_cgs:
             _note_filler(cg, lost - seen, now)
-    seen = {k: main_trust(k) + ([("touched", {**_live["touched"][k], "role": "main"})] if k in _live["touched"] else [])
+    seen = {k: (main_trust(k, raws[k]) if raws and k in raws else main_trust(k)) + ([("touched", {**_live["touched"][k], "role": "main"})] if k in _live["touched"] else [])
             + ([("overflow", {"n": str(pending.get(cgs.get(k), (0, 0))[0] or "?")})]
                if (k, _start(k)) in _live["overflowed"] else [])
             + ([("record", {})] if (k, _start(k)) in _live["record_suspect"] else []) for k in cand}
