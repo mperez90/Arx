@@ -289,5 +289,64 @@ class Story(World):
         self.assertEqual([f["kind"] for f in self.sweep()], ["account_new"])   # nadie la explicó: sale
 
 
+class AccountTool(Base):
+    """Qué escrituras de las cuentas atribuye `pkgtx` al script de un paquete."""
+
+    def judge(self, exe="/usr/sbin/useradd", files=("/etc/passwd", "/etc/passwd.12"), lineage=True, signed=True,
+              tool=True, **window):
+        w = {"t0": 90.0, "t1": 110.0, "ver": "1", "kind": "configure", **window}
+        checker = mock.Mock(**{"dpkg_ok.return_value": True, "tool.return_value": tool, "owner.return_value": None,
+                               "signed.return_value": signed})
+        sc = {"success": "yes", "exe": exe, "uid": "0", "euid": "0", "auid": "1000", "ses": "3", "pid": "77"}
+        with mock.patch.object(pkgtx, "facts", lambda r: {"sc": sc, "paths": [], "at": 100.0}), \
+                mock.patch.object(pkgtx, "_files", lambda f: list(files)), \
+                mock.patch.object(pkgtx.pkgdb, "backend", lambda: "dpkg"), \
+                mock.patch.object(pkgtx, "transaction", lambda n, at, **k: w if window.get("found", True) else None), \
+                mock.patch.object(pkgtx, "_lineage", lambda sc, at: {"package": "redis-server"} if lineage else None):
+            return pkgtx._judge([], checker)
+
+    def test_explained(self):
+        state, v = self.judge()
+        self.assertEqual((state, v["accounts"], v["auid"], v["packages"]), ("explained", True, "1000", ["redis-server"]))
+        self.assertEqual(v["files"], ["/etc/passwd"])
+
+    def test_the_open_transaction_waits(self):
+        self.assertNotIn(self.judge(t1=None)[0], ("explained", "unexplained"))
+
+    def test_one_thing_that_does_not_match(self):
+        for name, over in {"sin ascendencia": {"lineage": False}, "paquete sin firmar": {"signed": False},
+                           "herramienta cambiada": {"tool": False}, "otro programa": {"exe": "/usr/bin/tee"},
+                           "sin transacción": {"found": False}, "cortada": {"cut": True},
+                           "otro fichero": {"files": ("/etc/passwd", "/etc/sudoers.d/x")},
+                           "nombre parecido": {"files": ("/etc/passwd.d/x",)}}.items():
+            with self.subTest(name):
+                self.assertEqual(self.judge(**over)[0], "unexplained")
+
+
+class AliasLink(Base):
+    def check(self, name="redis.service", alias="redis.service", owner_of_name=None, sub="", inside=True):
+        lib, etc = os.path.join(self.tmp.name, "lib"), os.path.join(self.tmp.name, "etc")
+        unit, link = os.path.join(lib, "redis-server.service"), os.path.join(etc, sub, name)
+        os.makedirs(lib, exist_ok=True)
+        os.makedirs(os.path.dirname(link), exist_ok=True)
+        Path(unit).write_text(f"[Service]\nExecStart=/usr/bin/redis-server\n[Install]\nAlias={alias}\n")
+        if not os.path.lexists(link):
+            os.symlink(unit, link)
+        from arx.modules import provenance
+        w = {"t0": 0.0, "t1": None, "ver": "1", "kind": "configure"}
+        with mock.patch.object(guard, "_ALIAS_DIR", etc), mock.patch.object(provenance, "intact", lambda p, k: True), \
+                mock.patch.object(pkgtx, "verified_owner", lambda p: "redis-server" if p == unit else owner_of_name), \
+                mock.patch.object(pkgtx, "transaction", lambda n, ts: w if inside else None):
+            return guard._package_enabled(link, {"link": unit, "mode": 0o777, "uid": 0, "gid": 0})
+
+    def test_alias(self):
+        self.assertTrue(self.check())
+        self.assertFalse(self.check(alias="other.service"))
+        self.assertFalse(self.check(name="redis.socket", alias="redis.socket"))
+        self.assertFalse(self.check(owner_of_name="ssh"))
+        self.assertFalse(self.check(sub="x"))
+        self.assertFalse(self.check(inside=False))
+
+
 if __name__ == "__main__":
     unittest.main()
