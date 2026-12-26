@@ -2,7 +2,8 @@
 
 What a visitor's browser runs is in files that carry no server-side code, so nothing about them looks like a web shell. What
 tells an edit from an intrusion is who writes and what arrives with it: the site's own server process adding a script from an
-address the site never used, not a person who logged in, git, rsync, a CI runner or a panel that replaces a whole plugin.
+address the site never used, not a person who logged in, git, rsync, a CI runner or a panel that replaces a whole plugin
+(webdeploy tells those from what is on the disk, not from the name of the program).
 
 Two ways in: the write notices of webrce (who, with what program) and a walk that never ends, a part per sweep, for what came
 by renaming or while Arx was stopped. Writes are judged by package once they settle. The first lap of a root only learns: which
@@ -18,21 +19,29 @@ import threading
 import time
 
 from arx import config, fsname, fswalk
-from arx.modules import fusefence, vitals, webapps, webroots, webworkers
+from arx.modules import fusefence, statsig, vitals, webapps, webdeploy, webroots, webworkers
 
 PAGE_EXT = re.compile(r"\.(?:html?|xhtml|shtml|[cm]?js)$", re.I)
 READ_MAX = 512 * 1024
 READS = 300                  # files read per sweep, over every root
 READ_BYTES = 12 << 20
 LOOKS = 3000                 # entries looked at per sweep by the walk
+DEBT_MAX = 40 * LOOKS        # what a sweep went over that number is paid by the next ones
+CPU_S = 0.5                  # processor time per sweep for reading and looking
+WIDE = 200                   # a folder with this many files and no page is not listed again until it changes
+WIDE_MAX = 2000
+BLANK_S = 7 * 86400          # a root that is empty or cannot be listed for this long is another site
+AWAY_S = 14 * 86400          # a root nobody serves for this long is forgotten
 SETTLE_S, SETTLE_MAX_S = 45.0, 300.0
 PENDING_MAX, PENDING_EACH = 12000, 4000
 PAGES_ROOT, PAGES_MAX = 8000, 30000
 ORIGINS_MAX = 512
-BULK = 20                    # existing pages rewritten together
+BULK = webdeploy.BULK        # existing pages rewritten together
+USUAL_S = 30 * 86400         # rewriting many pages at once is usual there
 PER_SWEEP = 20
 SAVE_EVERY_S = 300.0
 TELL_EVERY_S = 3600.0
+NOTE_EVERY_S = 7 * 86400.0   # and what an update explains
 SKIP_DIRS = frozenset({"node_modules", ".git", ".svn", ".hg", "site-packages", "__pycache__", "bower_components"})
 
 _HOST = r"(?:https?:|wss?:)?\\?/\\?/([a-z0-9][a-z0-9.-]{1,252}\.[a-z0-9-]{2,63}|\d{1,3}(?:\.\d{1,3}){3})(?=[:/\\\"'`?#\s>]|$)"
@@ -44,17 +53,24 @@ _NETWORK = re.compile(r"\b(?:fetch|sendBeacon|XMLHttpRequest|WebSocket|importScr
                       r"new\s+Image)\b", re.I)
 _TAG = re.compile(r"<script\b", re.I)
 _TITLE = re.compile(r"<title[^>]{0,200}>([^<]{0,300})", re.I)
-_RUNS = re.compile(r"\beval\s*\(|\bnew\s+Function\s*\(|\bdocument\.write(?:ln)?\s*\(|\bsetTimeout\s*\(\s*atob", re.I)
-_HIDES = re.compile(r"\batob\s*\(|\bfromCharCode\b|\bunescape\s*\(|(?:\\x[0-9a-f]{2}){24}|(?:\b0x[0-9a-f]{2,6}\s*,\s*){24}", re.I)
+_DECODES = r"(?:(?:window|self|globalThis)\s*\.\s*)?(?:atob|unescape|decodeURIComponent|String\s*\.\s*fromCharCode)\s*\("
+_RUN = r"\b(?:eval|Function|execScript)\s*\(\s*"
+_ODD = re.compile(_RUN + r"(?:" + _DECODES + r"|function\s*\(\s*p\s*,\s*a\s*,\s*c\s*,\s*k|[\"'](?:\\x[0-9a-f]{2}){8})|"
+                  r"\bdocument\s*\.\s*write(?:ln)?\s*\(\s*(?:unescape|atob|String\s*\.\s*fromCharCode)\s*\(|"
+                  r"\bsetTimeout\s*\(\s*atob\s*\(", re.I)
+_DECODED = re.compile(r"([A-Za-z_$][\w$]{0,40})\s*\+?=(?!=)[^;=\n]{0,200}?(?:\batob|\bunescape|\bfromCharCode)\s*\(")
+_RUNS_VAR = re.compile(r"\b(?:eval|Function|execScript|document\s*\.\s*write(?:ln)?)\s*\(\s*([A-Za-z_$][\w$]{0,40})\s*[),]")
 _SPECIAL = re.compile(r"\.(?:example|test|invalid|local|localhost)$|(?:^|\.)w3\.org$|(?:^|\.)schema\.org$|^127\.", re.I)
 _PACKAGE = re.compile(r"^(.*?/(?:plugins|themes|modules|extensions|components|webapps)/[^/]+)/")
+_COMPILED = re.compile(r"/(?:\.next|\.nuxt|\.svelte-kit|\.output|\.cache|\.parcel-cache|\.vite|__pycache__)/")
 _FRONT = re.compile(r"^/(?:[^/]+/)?(?:index|default|home)\.(?:html?|php|jsp)$", re.I)
 
 INO, CTIME, TAGS, ODD, TITLE = range(5)
 _lock = threading.RLock()
 _pending: dict[tuple, dict] = {}
-_state: dict = {"path": None, "roots": {}, "dirty": False, "saved": 0.0, "n": 0}
+_state: dict = {"path": None, "roots": {}, "dirty": False, "saved": 0.0, "n": 0, "debt": 0, "count": 0}
 _walks: dict[str, dict] = {}
+_wide: dict[str, str] = {}      # carpetas grandes sin páginas: {ruta: su huella}
 _told: dict[str, float] = {}
 
 
@@ -67,7 +83,16 @@ def reset() -> None:
         _pending.clear()
         _walks.clear()
         _told.clear()
-        _state.update(path=None, roots={}, dirty=False, saved=0.0, n=0)
+        _wide.clear()
+        _state.update(path=None, roots={}, dirty=False, saved=0.0, n=0, debt=0, count=0)
+
+
+def _dict(d):
+    return d.items() if isinstance(d, dict) else ()
+
+
+def _new() -> dict:
+    return {"seeded": False, "since": 0, "origins": {}, "pages": {}, "moved": {}, "renewed": {}}
 
 
 def _load() -> dict:
@@ -79,8 +104,12 @@ def _load() -> dict:
             if isinstance(s, dict) and isinstance(s.get("pages"), dict) and isinstance(s.get("origins"), list):
                 its[root] = {"seeded": bool(s.get("seeded")), "since": int(s.get("since") or 0),
                              "origins": dict.fromkeys(str(o) for o in s["origins"][:ORIGINS_MAX]),
-                             "pages": {p: e for p, e in s["pages"].items() if isinstance(e, list) and len(e) == 5}}
-        _state.update(path=str(_path()), roots=its, dirty=False, saved=0.0)
+                             "pages": {p: e for p, e in s["pages"].items() if isinstance(e, list) and len(e) == 5},
+                             **{k: float(s[k]) for k in ("blank", "away", "bulk") if isinstance(s.get(k), (int, float))},
+                             "moved": {p: t for p, t in _dict(s.get("moved")) if isinstance(t, int)},
+                             "renewed": {p: v for p, v in _dict(s.get("renewed")) if isinstance(v, list) and len(v) == 2
+                                         and all(isinstance(x, int) for x in v)}}
+        _state.update(path=str(_path()), roots=its, dirty=False, saved=0.0, count=sum(len(s["pages"]) for s in its.values()))
     return _state["roots"]
 
 
@@ -90,7 +119,33 @@ def _save(now: float) -> None:
         _state.update(dirty=False, saved=now)
 
 
+def _drop(root: str) -> None:
+    s = _state["roots"].pop(root, None)
+    _walks.pop(root, None)
+    if s is not None:
+        _state["count"] -= len(s["pages"])
+        _state["dirty"] = True
+
+
+def _forget(s: dict, rels) -> None:
+    for rel in rels:
+        if s["pages"].pop(rel, None) is not None:
+            _state["count"] -= 1
+            _state["dirty"] = True
+
+
 # ── lo que dice un fichero ───────────────────────────────────────────────────
+def _odd(text: str) -> bool:
+    """¿Descifra un texto y lo ejecuta? Un bundle también crea funciones y descodifica caracteres: solo cuenta que lo uno
+    vaya a lo otro."""
+    if _ODD.search(text):
+        return True
+    ran: dict[str, list[int]] = {}
+    for m in _RUNS_VAR.finditer(text):
+        ran.setdefault(m.group(1), []).append(m.start())
+    return bool(ran) and any(0 < at - m.end() <= 4000 for m in _DECODED.finditer(text) for at in ran.get(m.group(1), ()))
+
+
 def read(data: bytes) -> dict:
     """{loads, names, tags, odd, title}: de qué direcciones de fuera carga o a cuáles envía, cuáles nombra junto a una llamada
     de red, cuántos <script> lleva, si esconde código que ejecuta y su título."""
@@ -99,7 +154,7 @@ def read(data: bytes) -> dict:
     names = {h.lower() for h in _QUOTED.findall(text)} if _NETWORK.search(text) else set()
     title = _TITLE.search(text)
     return {"loads": {h for h in loads if not _SPECIAL.search(h)}, "names": {h for h in names - loads if not _SPECIAL.search(h)},
-            "tags": len(_TAG.findall(text)), "odd": bool(_RUNS.search(text) and _HIDES.search(text)),
+            "tags": len(_TAG.findall(text)), "odd": _odd(text),
             "title": hashlib.sha256(title.group(1).strip().encode()).hexdigest()[:12] if title else ""}
 
 
@@ -116,12 +171,12 @@ def note(root: str, path: str, st: os.stat_result, who: str | None, uid: int | N
     rel = path[len(root.rstrip("/")):]
     if webroots.CACHE_DIRS.search(rel) or "/.git/" in rel or (code and webapps.BUILT.search(rel)):
         return
-    tool = False
-    if who != "session":
-        tool = webapps.deploying(webworkers._cmdline(pid))
-        if who != "web" and not tool and webapps.member(pid):
-            who = "web"
-    _add(root, rel, {"who": "tool" if tool else who, "uid": uid, "exe": exe, "code": code,
+    if who == "web":
+        if webapps.deploying(webworkers._cmdline(pid)):
+            who = "other"       # lo lanzó la web, pero no es quien atiende a los visitantes: decide lo que cambió
+    elif who != "session" and webapps.member(pid):
+        who = "web"
+    _add(root, rel, {"who": who, "uid": uid, "exe": exe, "code": code,
                      "own": uid in web_uids or st.st_uid in web_uids}, now)
 
 
@@ -161,10 +216,18 @@ def _text(rel: str) -> bool:
     return PAGE_EXT.search(rel) is not None or (webroots.SCRIPT_EXT.search(rel) is not None)
 
 
+def _full(s: dict) -> bool:
+    return len(s["pages"]) >= PAGES_ROOT or _state["count"] >= PAGES_MAX
+
+
+def _spent(budget: list) -> bool:
+    return budget[0] <= 0 or budget[1] <= 0 or time.thread_time() >= budget[2]
+
+
 def _learn(s: dict, rel: str, st: os.stat_result, got: dict | None, trusted: bool = True) -> None:
     got = got or {"loads": (), "names": (), "tags": 0, "odd": False, "title": ""}
-    if rel in s["pages"] or (len(s["pages"]) < PAGES_ROOT and
-                             sum(len(x["pages"]) for x in _state["roots"].values()) < PAGES_MAX):
+    if rel in s["pages"] or not _full(s):
+        _state["count"] += rel not in s["pages"]
         s["pages"][rel] = [st.st_ino, st.st_ctime_ns, got["tags"], int(got["odd"]), got["title"]]
         _state["dirty"] = True
     if trusted:
@@ -176,27 +239,86 @@ def _learn(s: dict, rel: str, st: os.stat_result, got: dict | None, trusted: boo
 
 
 # ── la vuelta ────────────────────────────────────────────────────────────────
+def _under(rel: str, tops: set) -> bool:
+    while rel:
+        rel = rel.rpartition("/")[0]
+        if rel in tops:
+            return True
+    return False
+
+
+def _close(root: str, s: dict, w: dict, now: float) -> None:
+    """La vuelta terminó. Lo que no se vio deja de constar, salvo lo que hay bajo una carpeta que no se pudo leer; y de una
+    raíz vacía o ilegible (un montaje que aún no está, un despliegue a medias) no se deduce nada."""
+    _walks.pop(root)
+    if w["blank"]:
+        if not 0 <= now - s.setdefault("blank", now) < BLANK_S:
+            _forget(s, list(s["pages"]))
+            s.update(_new())
+            s["blank"] = now
+        _state["dirty"] = True
+        return
+    s.pop("blank", None)
+    top = root.rstrip("/")
+    unread = {d[len(top):] for d in (*(d for d, _err in w["bad"]), *w["left"])}
+    gone = [p for p in s["pages"] if p not in w["seen"] and not (unread and _under(p, unread))]
+    _forget(s, gone)
+    _state["dirty"] |= not s["seeded"]
+    s.update(seeded=True, since=w["start"])
+
+
+def _folder(root: str, w: dict, looks: list) -> bool:
+    """La siguiente carpeta de la vuelta, con lo que cuesta listarla. False cuando no quedan."""
+    try:
+        d, subs, files = next(w["it"])
+    except StopIteration:
+        return False
+    at = d[len(root.rstrip("/")):]
+    if not at:
+        w["blank"] = not subs and not files
+    keep = []
+    for x in subs:
+        if x in SKIP_DIRS or webroots.CACHE_DIRS.search(f"{at}/{x}/"):
+            continue
+        was = _wide.get(f"{d}/{x}")
+        if was is not None:
+            looks[0] -= 1
+            try:
+                if statsig.stamp(os.lstat(f"{d}/{x}")) == was:
+                    continue
+            except OSError:
+                pass
+            _wide.pop(f"{d}/{x}", None)
+        keep.append(x)
+    code = webapps.code_in(d)
+    subs[:] = keep
+    looks[0] -= 4 + len(files) // 8
+    w["rest"] = [f"{d}/{f}" for f in files if _text(f"/{f}") or code(f)]
+    if len(files) >= WIDE and not subs and not w["rest"] and at:
+        try:
+            mark = statsig.stamp(os.lstat(d))
+        except OSError:
+            mark = None
+        if mark and len(_wide) < WIDE_MAX:
+            _wide[d] = mark
+    return True
+
+
 def _lap(root: str, s: dict, budget: list, looks: list, now: float, uids) -> None:
     """Avanza la vuelta de una raíz: la primera aprende; las demás encuentran lo que cambió sin aviso."""
     w = _walks.get(root)
     if w is None:
-        w = _walks[root] = {"it": fswalk.tree(root, webroots.DIRS_MAX), "start": time.time_ns(), "seen": set(), "rest": []}
+        if fusefence.risky(root):
+            return
+        bad: list = []
+        left: list = []
+        w = _walks[root] = {"it": fswalk.tree(root, webroots.DIRS_MAX, unreadable=bad, left=left), "bad": bad, "left": left,
+                            "start": time.time_ns(), "seen": set(), "rest": [], "blank": True}
     top = root.rstrip("/")
-    while looks[0] > 0 and budget[0] > 0 and budget[1] > 0:
+    while looks[0] > 0 and not _spent(budget):
         if not w["rest"]:
-            try:
-                d, subs, files = next(w["it"])
-            except StopIteration:
-                gone = [p for p in s["pages"] if p not in w["seen"]]
-                for p in gone:
-                    s["pages"].pop(p)
-                _state["dirty"] |= bool(gone) or not s["seeded"]
-                s.update(seeded=True, since=w["start"])
-                _walks.pop(root)
-                return
-            subs[:] = [x for x in subs if x not in SKIP_DIRS and not webroots.CACHE_DIRS.search(f"{d[len(top):]}/{x}/")]
-            looks[0] -= 4
-            w["rest"] = [f"{d}/{f}" for f in files if _text(f) or webapps.code(f"{d}/{f}")]
+            if not _folder(root, w, looks):
+                return _close(root, s, w, now)
             continue
         path = w["rest"].pop()
         rel = path[len(top):]
@@ -205,24 +327,29 @@ def _lap(root: str, s: dict, budget: list, looks: list, now: float, uids) -> Non
             st = os.lstat(path)
         except OSError:
             continue
-        w["seen"].add(rel)
-        if not stat.S_ISREG(st.st_mode):
-            continue
         old = s["pages"].get(rel)
-        if old is not None and old[INO] == st.st_ino and old[CTIME] == st.st_ctime_ns:
+        if old is not None:
+            w["seen"].add(rel)
+        if not stat.S_ISREG(st.st_mode) or (old is not None and old[INO] == st.st_ino and old[CTIME] == st.st_ctime_ns):
             continue
-        if not s["seeded"] and st.st_ctime_ns < w["start"]:
+        known = st.st_ctime_ns < (s["since"] if s["seeded"] else w["start"])
+        who = None
+        if old is None and s["seeded"] and known:      # ya estaba y no constaba: no cupo, o no se podía leer
+            if _full(s):
+                continue
+            who = webworkers.writer_of(st, path, root)
+        if (old is None or not s["seeded"]) and known and who != "web":
             got = _content(path, budget) if _text(rel) else (st, None)
             if got:
                 _learn(s, rel, *got)
+                w["seen"].add(rel)
             continue
-        if old is None and s["seeded"] and st.st_ctime_ns < s["since"]:
-            continue        # ya estaba y no cupo en la memoria
         with _lock:
             waiting = rel in (_pending.get((root, package(rel))) or {"items": ()})["items"]
         if not waiting:
-            who = webworkers.writer_of(st, path, root)
-            _add(root, rel, {"who": who, "uid": st.st_uid, "exe": None, "code": webapps.code(path), "own": st.st_uid in uids}, now)
+            who = who or webworkers.writer_of(st, path, root)
+            _add(root, rel, {"who": who, "uid": st.st_uid, "exe": None, "own": st.st_uid in uids,
+                             "code": webapps.code(path) and not webapps.BUILT.search(rel)}, now)
 
 
 # ── el juicio ────────────────────────────────────────────────────────────────
@@ -233,7 +360,7 @@ def _digest(root: str, s: dict, b: dict, budget: list) -> bool:
         with _lock:
             if not b["items"]:
                 return True
-            if budget[0] <= 0 or budget[1] <= 0:
+            if _spent(budget):
                 return False
             rel, ev = b["items"].popitem()
             _state["n"] -= 1
@@ -248,52 +375,72 @@ def _digest(root: str, s: dict, b: dict, budget: list) -> bool:
         b["done"][rel] = {**ev, "who": who, "st": st, "old": old, "said": said if _text(rel) else None}
 
 
-def _update(s: dict, pkg: str, done: dict) -> str | None:
-    """«whole» si la tanda sustituye el paquete entero o trae uno nuevo; «part» si reescribe mucho de él."""
-    before = [p for p in s["pages"] if p.startswith(pkg + "/")] if pkg else []
-    ours = [r for r, x in done.items() if x["said"] is not None]
-    kept = sum(1 for p in before if p in done)
-    if len(ours) >= 3 and pkg and (kept >= 0.8 * len(before) if before else True):
-        return "whole"
-    return "part" if sum(1 for r in ours if done[r]["old"]) >= BULK else None
-
-
 def _finding(sev: str, detail: str, why: str, root: str, rel: str, item: str, x: dict, **more) -> dict:
     from arx.modules import webrce
     return {"sev": sev, "kind": "web_page_modified", "set": "web_page_modified", "item": item, "detail": detail, "why": why,
             "target": {"path": root.rstrip("/") + rel, "root": root, "user": webrce._user_of(x["uid"]) if x["uid"] is not None
                        else None, "writer": x.get("exe"), "by": x["who"], **more},
-            "fp_key": f"web_page_modified|{root}|{item}"}
+            "fp_key": f"web_page_modified|{root}|{item}" + ("|update" if sev == "info" else "")}
 
 
-def _judge(root: str, s: dict, pkg: str, done: dict, spread: dict) -> list[dict]:
+def _hosts(x: dict) -> set:
+    return x["said"]["loads"] | x["said"]["names"] if x["said"] else set()
+
+
+def _generated(s: dict, done: dict) -> set[str]:
+    """Los ficheros nuevos que la web escribe con la huella del contenido en el nombre, junto a otros iguales: un agregado o
+    un trozo de un paquete compilado, no una página que alguien cambió."""
+    new = [r for r, x in done.items() if not x["old"] and webdeploy.built_name(r.rsplit("/", 1)[-1])]
+    if not new:
+        return set()
+    like: dict[tuple, int] = {}
+    dirs = {r.rpartition("/")[0] for r in new}
+    for r in {*s["pages"], *done}:
+        d, _s, name = r.rpartition("/")
+        if d in dirs and webdeploy.built_name(name):
+            k = (d, name.rpartition(".")[2])
+            like[k] = like.get(k, 0) + 1
+    return {r for r in new if like.get((r.rpartition("/")[0], r.rpartition(".")[2]), 0) >= 3}
+
+
+def _judge(root: str, s: dict, pkg: str, done: dict, spread: dict, disk=None, now: float = 0.0) -> list[dict]:
     from arx.i18n import tr
     out: list[dict] = []
     top = root.rstrip("/")
-    # lo que hizo una persona, una herramienta de despliegue o el administrador; y lo que el servidor web no pudo crear
+    disk = disk or webdeploy.Disk(root, s, [LOOKS], package, _text)
+    # lo que hizo una persona o el administrador, y lo que el servidor web no pudo crear, no se mira
     mine = {r: x for r, x in done.items() if x["who"] == "web" or (x["who"] in ("other", "unknown") and x["own"])}
+    app = {r for r, x in mine.items() if x["who"] == "web" and webapps.unpacked(top + r, root)}
+    mine = {r: x for r, x in mine.items() if r not in app}
     web = {r: x for r, x in mine.items() if x["who"] == "web"}
-    whole = _update(s, pkg, web)
-    app = {r for r, x in web.items() if webapps.unpacked(top + r, root)}
+    work = {r for r in mine if _COMPILED.search(r)} | _generated(s, web)      # lo que la web compila al trabajar
     new: dict[str, list] = {}
+    built: dict[str, list] = {}
     for rel, x in sorted(mine.items()):
-        said = x["said"]
-        if said is None or rel in app:
-            continue
-        for h in sorted((said["loads"] | said["names"]) - set(s["origins"])):
-            new.setdefault(h, []).append(rel)
-    held = set()
+        for h in sorted(_hosts(x) - set(s["origins"])):
+            (built if rel in work else new).setdefault(h, []).append(rel)
+    part = sum(1 for x in web.values() if x["said"] is not None and x["old"]) >= BULK
+    expected = tr("if you expected that update there is nothing to do: from now on it is part of what Arx knows of this site. "
+                  "If nobody updated anything, look at those files and at who wrote them")
+    held, told = set(), set()
     for h, rels in new.items():
         by_web = [r for r in rels if r in web]
         x = mine[(by_web or rels)[0]]
-        spread.setdefault((root, h), set()).add(pkg)
+        there = spread.setdefault((root, h), {})
+        for r in rels:
+            there.setdefault(r, bool(mine[r]["old"]))
+        if webdeploy.explained(disk, pkg, mine, rels, len(there)):
+            out.append(_finding(
+                "info", tr("an update of {path} brought {host}, an outside address that this site did not use",
+                           path=fsname.shown(top + (pkg or "/")), host=h), expected, root, rels[0], h, x, host=h,
+                count=len(rels), sample=[top + r for r in rels[:5]]))
+            continue
         loads = any(h in mine[r]["said"]["loads"] for r in rels)
         odd = any(mine[r]["said"]["odd"] and not (mine[r]["old"] or [0] * 5)[ODD] for r in rels)
-        wide = len(spread[(root, h)]) >= 3 or (len(rels) >= 3 and len(rels) * 2 >= len(done))
-        if whole == "whole" and by_web and not odd and not wide:
-            continue        # el panel cambió el plugin entero por otra versión
+        wide = len({package(r) for r, was in there.items() if was}) >= 3 or (len(rels) >= 3 and len(rels) * 2 >= len(done))
         held.add(h)
-        loose = whole == "part" or webroots.UPLOAD_DIRS.search(rels[0]) is not None
+        told.update(rels)
+        loose = part or webroots.UPLOAD_DIRS.search(rels[0]) is not None
         sev = "high" if by_web and (loads or odd) and (wide or not loose) else "med"
         where = fsname.shown(top + rels[0])
         out.append(_finding(
@@ -304,49 +451,98 @@ def _judge(root: str, s: dict, pkg: str, done: dict, spread: dict) -> list[dict]
             tr("code or data that goes to an outside address from a page runs in the browser of every visitor: that is how "
                "card numbers and passwords are taken from a site. Look at that file and at who wrote it; if the change is "
                "yours: arx accept"), root, rels[0], h, x, host=h, count=len(rels), sample=[top + r for r in rels[:5]]))
-    told = {r for h in held for r in new[h]}
-    if whole is None:
-        for rel, x in sorted(web.items()):
-            said, old = x["said"], x["old"]
-            if said is None or rel in told or rel in app:
-                continue
-            where = fsname.shown(top + rel)
-            if said["odd"] and not (old and old[ODD]):
-                out.append(_finding(
-                    "high" if old else "med", tr("the web server wrote hidden code that runs by itself in {path}", path=where),
-                    tr("the file decodes text and runs it: a page of the site has no reason to hide what it does. Compare it "
-                       "with your copy; if the change is yours: arx accept"), root, rel, top + rel, x))
-            elif old and _FRONT.match(rel) and old[TITLE] and said["title"] != old[TITLE]:
-                out.append(_finding(
-                    "med", tr("the web server replaced the front page of the site: {path}", path=where),
-                    tr("its title is another one and no deployment did it: a defaced site looks like this. Look at the page; "
-                       "if the change is yours: arx accept"), root, rel, top + rel, x))
-            elif old and said["tags"] > old[TAGS] and not webroots.SCRIPT_EXT.search(rel):
-                out.append(_finding(
-                    "med", tr("the web server added a script to an existing page: {path}", path=where),
-                    tr("a page that the server rewrites on its own, with a script it did not have, can be code put in it by "
-                       "someone else. Look at what it loads; if the change is yours: arx accept"), root, rel, top + rel, x))
-        again = [r for r, x in web.items() if x["said"] is not None and x["old"] and not x["code"] and r not in app]
-        if len(again) >= BULK and not out:
+    for h, rels in built.items():
+        if h in new:
+            continue
+        held.add(h)         # no se aprende: en una página sí sería nuevo
+        out.append(_finding(
+            "info", tr("{path}, a file that the site builds by itself, uses {host}, which the site did not use",
+                       path=fsname.shown(top + rels[0]), host=h),
+            tr("a site that compiles or joins its own files repeats in them what its pages and its settings say. Look at "
+               "where that address comes from if you do not know it; if it is yours: arx accept"),
+            root, rels[0], h, mine[rels[0]], host=h, count=len(rels), sample=[top + r for r in rels[:5]]))
+    ours = [r for r in sorted(web) if r not in told and r not in work and web[r]["said"] is not None]
+    odd = [r for r in ours if web[r]["said"]["odd"] and not (web[r]["old"] and web[r]["old"][ODD])]
+    calm = None
+    if odd:
+        calm = webdeploy.explained(disk, pkg, mine, odd, len(odd))
+        for rel in odd[:1] if calm else odd:
+            old, where = web[rel]["old"], fsname.shown(top + rel)
             out.append(_finding(
-                "med", tr("the web server rewrote {n} pages of {root} and it was not an update", n=len(again), root=root),
+                "info", tr("an update brought code that is decoded before it runs: {path}", path=where), expected, root, rel,
+                top + rel, web[rel], count=len(odd), sample=[top + r for r in odd[:5]]) if calm else _finding(
+                "high" if old else "med", tr("the web server wrote hidden code that runs by itself in {path}", path=where),
+                tr("the file decodes text and runs it: a page of the site has no reason to hide what it does. Compare it "
+                   "with your copy; if the change is yours: arx accept"), root, rel, top + rel, web[rel]))
+    changed = [r for r in ours if web[r]["old"] and r not in odd]
+    fronts = [r for r in changed if _FRONT.match(r) and web[r]["old"][TITLE] and web[r]["said"]["title"] != web[r]["old"][TITLE]]
+    tags = [r for r in changed if not part and r not in fronts and web[r]["said"]["tags"] > web[r]["old"][TAGS]
+            and not webroots.SCRIPT_EXT.search(r)]
+    for rels, front in ((fronts, True), (tags, False)):
+        if not rels or webdeploy.explained(disk, pkg, mine, rels, len(rels)):
+            continue
+        for rel in rels:
+            where = fsname.shown(top + rel)
+            out.append(_finding(
+                "med", tr("the web server replaced the front page of the site: {path}", path=where),
+                tr("its title is another one and no deployment did it: a defaced site looks like this. Look at the page; "
+                   "if the change is yours: arx accept"), root, rel, top + rel, web[rel]) if front else _finding(
+                "med", tr("the web server added a script to an existing page: {path}", path=where),
+                tr("a page that the server rewrites on its own, with a script it did not have, can be code put in it by "
+                   "someone else. Look at what it loads; if the change is yours: arx accept"), root, rel, top + rel, web[rel]))
+    again = [r for r in changed if not web[r]["code"]]
+    if len(again) >= BULK:
+        usual = 0 <= now - s.get("bulk", -USUAL_S) < USUAL_S
+        update = webdeploy.explained(disk, pkg, mine, again, 0)
+        if not update:
+            s["bulk"] = now
+            _state["dirty"] = True
+        if not update and not usual and not any(f["sev"] != "info" for f in out):
+            out.append(_finding(
+                "med", tr("the web server rewrote {n} pages of {root} and it was not an update", n=len(again),
+                          root=fsname.shown(root)),
                 tr("many pages changed at once by the server itself, without a panel update or a deployment: see what they "
                    "have in common; if the change is yours: arx accept"), root, again[0], root, web[again[0]],
                 count=len(again), sample=[top + r for r in again[:5]]))
-    code = sorted(r for r, x in web.items() if x["code"] and r not in app and r not in told)
-    if code and not out:
-        r = code[0]
+    code = sorted(r for r, x in web.items() if x["code"] and r not in told and r not in work)
+    if code and not any(f["sev"] != "info" for f in out):
+        r, calm = code[0], webdeploy.explained(disk, pkg, mine, code, 0)
+        where = fsname.shown(top + r)
         out.append(_finding(
-            "med", tr("an application rewrote its own code: {path}", path=fsname.shown(top + r)) if web[r]["old"] else
-            tr("an application wrote new code for itself: {path}", path=fsname.shown(top + r)),
+            "info", tr("an update replaced code of the application: {path}", path=where), expected, root, r, top + r, web[r],
+            count=len(code), sample=[top + x for x in code[:5]]) if calm else _finding(
+            "med", tr("an application rewrote its own code: {path}", path=where) if web[r]["old"] else
+            tr("an application wrote new code for itself: {path}", path=where),
             tr("the program that answers the visitors changed what it runs, and no person or deployment did it: it keeps "
                "running after a restart. Compare it with your copy; if it does this on its own: arx accept"),
             root, r, top + r, web[r], count=len(code), sample=[top + x for x in code[:5]]))
     for rel, x in done.items():      # lo avisado no pasa a ser lo normal por estar ahí
         got = x["said"]
+        if x["old"]:
+            s["moved"][rel] = x["st"].st_ctime_ns
         _learn(s, rel, x["st"], got) if not held or got is None else _learn(
             s, rel, x["st"], {**got, "loads": set(got["loads"]) - held, "names": set(got["names"]) - held})
+    if s["moved"]:
+        last = max(s["moved"].values()) - webdeploy.SPAN_NS
+        s["moved"] = {r: at for r, at in s["moved"].items() if at >= last}
     return out
+
+
+def _away(its: dict, roots, now: float) -> None:
+    """Las raíces que ya nadie sirve se guardan un tiempo (un servicio parado, un montaje que no está) sin mirarlas."""
+    served = set(roots)
+    for r, s in its.items():
+        if r in served:
+            if s.pop("away", None) is not None:
+                _state["dirty"] = True
+        elif "away" not in s:
+            s["away"] = now
+            _walks.pop(r, None)
+            _state["dirty"] = True
+    gone = sorted((r for r, s in its.items() if "away" in s), key=lambda r: its[r]["away"])
+    for r in gone:
+        if not 0 <= now - its[r]["away"] < AWAY_S or _state["count"] >= PAGES_MAX * 0.9:
+            _drop(r)
 
 
 def sweep(sets: dict, now: float | None = None, roots: list[str] | None = None, uids=None) -> list[dict]:
@@ -355,15 +551,14 @@ def sweep(sets: dict, now: float | None = None, roots: list[str] | None = None, 
     its = _load()
     roots = webroots.known_roots() if roots is None else roots
     uids = webroots.named_uids() | set(webworkers.site_uids()) if uids is None else uids
-    for r in [r for r in its if r not in roots and not os.path.isdir(r)]:
-        its.pop(r)
-        _walks.pop(r, None)
-        _state["dirty"] = True
-    for k in [k for k, t in _told.items() if not 0 <= now - t < TELL_EVERY_S]:
+    _away(its, roots, now)
+    for k in [k for k, (t, every) in _told.items() if not 0 <= now - t < every]:
         _told.pop(k)
-    budget, looks, out, spread = [READS, READ_BYTES], [LOOKS], [], {}
+    budget, looks = [READS, READ_BYTES, time.thread_time() + CPU_S], [LOOKS - min(_state["debt"], DEBT_MAX)]
+    out: list[dict] = []
+    spread: dict = {}
     for r in roots:
-        its.setdefault(r, {"seeded": False, "since": 0, "origins": {}, "pages": {}})
+        its.setdefault(r, _new())
     with _lock:
         ready = sorted(((b["first"], k) for k, b in _pending.items()
                         if now - b["last"] >= SETTLE_S or now - b["first"] >= SETTLE_MAX_S or now < b["first"]))
@@ -385,23 +580,31 @@ def sweep(sets: dict, now: float | None = None, roots: list[str] | None = None, 
             _pending.pop(k)
         done.append((k, b["done"]))
     accepted = set(sets.get("web_page_modified") or ())
-    for (root, pkg), items in done:
-        for h in {h for x in items.values() if x["said"] and x["who"] == "web" for h in x["said"]["loads"]}:
-            if h not in its[root]["origins"]:
-                spread.setdefault((root, h), set()).add(pkg)
+    disks = {root: webdeploy.Disk(root, its[root], looks, package, _text) for (root, _pkg), _items in done}
+    for (root, _pkg), items in done:
+        for rel, x in items.items():
+            if x["who"] == "web":
+                for h in _hosts(x) - set(its[root]["origins"]):
+                    spread.setdefault((root, h), {})[rel] = bool(x["old"])
     for (root, pkg), items in done:
         try:
-            out += _judge(root, its[root], pkg, items, spread)
+            out += _judge(root, its[root], pkg, items, spread, disks[root], now)
         except Exception as _err:  # noqa: BLE001 - una tanda que no se entiende no calla las demás
             vitals.swallowed("webpages._judge", _err)
     turn = sorted(roots, key=lambda r: (its[r]["seeded"], its[r]["since"]))
     for r in turn:
-        if looks[0] <= 0 or budget[0] <= 0 or budget[1] <= 0:
+        if looks[0] <= 0 or _spent(budget):
             break
-        _lap(r, its[r], budget, looks, now, uids)
+        try:
+            _lap(r, its[r], budget, looks, now, uids)
+        except Exception as _err:  # noqa: BLE001 - ni una web que falla deja sin mirar las siguientes
+            _walks.pop(r, None)
+            vitals.swallowed("webpages._lap", _err)
+    _state["debt"] = max(0, -looks[0])
     _save(now)
+    rank = {"high": 0, "med": 1}
     fresh = [f for f in out if f["item"] not in accepted and f["fp_key"] not in _told]
-    fresh.sort(key=lambda f: f["sev"] != "high")
+    fresh.sort(key=lambda f: rank.get(f["sev"], 2))
     for f in fresh[:PER_SWEEP]:
-        _told[f["fp_key"]] = now
+        _told[f["fp_key"]] = (now, NOTE_EVERY_S if f["sev"] == "info" else TELL_EVERY_S)
     return fresh[:PER_SWEEP]

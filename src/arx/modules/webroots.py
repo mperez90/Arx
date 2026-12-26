@@ -347,6 +347,9 @@ def _signed_save() -> None:
 
 
 # ── el estado ────────────────────────────────────────────────────────────────
+_known: dict = {"of": None, "paths": frozenset()}
+
+
 def state() -> dict:
     """Lo que se sabe de cada raíz: {raíz: {dirs, files, seeded}}. Solo para leer; se vuelve a leer del disco si cambió."""
     path = _state_path()
@@ -358,7 +361,15 @@ def state() -> dict:
 
 def known(path: str) -> bool:
     """¿Estaba ya ese script en el último barrido?"""
-    return any(path in (s.get("files") or ()) for s in state().values() if isinstance(s, dict))
+    return path in known_files()
+
+
+def known_files() -> frozenset:
+    """Todos los scripts del último barrido, de todas las raíces: se junta una vez por estado."""
+    its = state()
+    if _known["of"] is not its:
+        _known.update(of=its, paths=frozenset(p for s in its.values() if isinstance(s, dict) for p in s.get("files") or ()))
+    return _known["paths"]
 
 
 def _laps_path():

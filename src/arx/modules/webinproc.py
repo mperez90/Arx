@@ -24,6 +24,7 @@ TRACE_TTL_S = 86400.0
 STEADY_S = 3600.0            # a JVM that had not loaded a class for this long
 STUCK_S = 600.0              # and a PHP worker with the same connection for this long
 STUCK_LOOKS = 5
+SETTLED_S = 86400.0          # a file seen in /tmp for this long was not put there to be hidden
 TELL_EVERY_S = 86400.0
 ARGS_MAX = 256 << 10
 PERF_MAX = 1 << 20
@@ -134,12 +135,21 @@ def _written_by_web(path: str) -> bool:
     return (webbook.story(path) or {}).get("writer") == "web"
 
 
-def traces(app: dict, ports=()) -> list[tuple[str, str, bool]]:
-    """[(qué, detalle, ¿basta por sí solo?)] de un proceso, ahora."""
+def traces(app: dict, ports=(), there: dict | None = None, now: float = 0.0) -> list[tuple[str, str, bool]]:
+    """[(qué, detalle, ¿basta por sí solo?)] de un proceso, ahora. `there`: desde cuándo se ve en el disco lo que tiene
+    abierto de un directorio temporal (la limpieza del sistema borra ahí lo que nadie toca, también lo que está en uso)."""
     pid, out = app["pid"], []
     mapped = _mapped(pid)
     names = {p: x for p, x in mapped if p.endswith(" (deleted)")}
-    names.update({p: False for p in webapps._open_files(pid) if p.endswith(" (deleted)") and p not in names})
+    opened = webapps._open_files(pid)
+    names.update({p: False for p in opened if p.endswith(" (deleted)") and p not in names})
+    there = {} if there is None else there
+    held = {p.removesuffix(" (deleted)") for p in (*(p for p, _x in mapped), *opened) if p.startswith(_TEMP)}
+    for p in [p for p in there if p not in held]:
+        there.pop(p)
+    for p in sorted(held - set(there)):
+        if p + " (deleted)" not in names and len(there) < webapps.FDS_MAX:
+            there[p] = now
     for full, runs in sorted(names.items()):
         path = full.removesuffix(" (deleted)")
         if _NOT_FILES.match(path) or not (runs or _LOADED.search(path)):
@@ -149,6 +159,8 @@ def traces(app: dict, ports=()) -> list[tuple[str, str, bool]]:
                 out.append(("anonymous", path[1:], not _UNPACKED.search(path)))
             continue
         # fuera de lo temporal, un fichero que ya no está es casi siempre una versión anterior: solo si lo escribió la web
+        if path in there and now - there[path] >= SETTLED_S:
+            continue
         if not (path.startswith(_TEMP) or _written_by_web(path)) or not _gone(pid, path):
             continue
         out.append(("deleted", path, not _UNPACKED.search(os.path.basename(path))))
@@ -180,6 +192,7 @@ def _new_programs(app: dict, st: dict, now: float) -> None:
     if not kids:
         return
     known = noexec._execs_of(app["unit"].rsplit("/", 1)[-1])
+    st["learning"] = known is None
     for exe in kids:
         if (os.path.basename(exe) in _SHELLS) if known is None else (exe not in known):
             if exe in st["kids"] or len(st["kids"]) < KIDS_MAX:
@@ -210,6 +223,39 @@ def _sockets(pid: int) -> set[str]:
     return out
 
 
+def _waits_on(pid: int) -> str | None:
+    """El socket en el que está parado ese proceso (el primer argumento de su llamada al núcleo); None si no es uno."""
+    word = _read(f"{webapps.PROC}/{pid}/syscall", 256).split()
+    try:
+        to = _link_fd(pid, int(word[1], 16)) if len(word) > 1 else None
+    except ValueError:
+        return None
+    return to if to and to.startswith("socket:") else None
+
+
+def _link_fd(pid: int, fd: int) -> str | None:
+    return webapps._link(pid, f"fd/{fd}") if 0 <= fd < 1 << 20 else None
+
+
+def _from_listener(pid: int, sock: str, listening: set[str]) -> bool:
+    """¿Es una conexión aceptada en uno de esos sockets? Tiene su misma ruta (unix) o su mismo puerto (TCP)."""
+    want, there = sock[8:-1].encode(), {s[8:-1].encode() for s in listening}
+    for name, inode, where in (("unix", 6, 7), ("tcp", 9, 1), ("tcp6", 9, 1)):
+        mine, theirs = None, set()
+        for line in _read(f"{webapps.PROC}/{pid}/net/{name}", webapps.MAPS_MAX).split(b"\n")[1:]:
+            part = line.split()
+            if len(part) <= max(inode, where):
+                continue
+            at = part[where] if name == "unix" else part[where].rpartition(b":")[2]
+            if part[inode] == want:
+                mine = at
+            elif part[inode] in there:
+                theirs.add(at)
+        if mine is not None:
+            return mine in theirs
+    return False
+
+
 def stuck_workers(apps, now: float) -> list[dict]:
     """Los trabajadores de PHP-FPM que atienden la misma petición desde hace STUCK_S: en ninguna mirada esperaban otra, y
     tienen abierta la misma conexión (las que comparte con su maestro son las de escuchar)."""
@@ -234,11 +280,13 @@ def stuck_workers(apps, now: float) -> list[dict]:
             if looked > WORKERS_MAX:
                 break
             up, key = int(st[1]), (pid, st[19])
-            wait = _read(f"{webapps.PROC}/{pid}/wchan", 128)
-            if b"accept" in wait:
-                continue
             if up not in shared:
                 shared[up] = _sockets(up)
+            on = _waits_on(pid)
+            if on in shared[up]:
+                continue        # espera la siguiente petición
+            if on is None and re.search(rb"accept|^__skb_wait_for_more_packets$", _read(f"{webapps.PROC}/{pid}/wchan", 128)):
+                continue
             held = _sockets(pid) - shared[up]
             old = _stuck.get(key)
             same = (old["held"] & held) if old else held
@@ -249,7 +297,9 @@ def stuck_workers(apps, now: float) -> list[dict]:
             alive.add(key)
             mine = _stuck[key] = {"since": old["since"] if old else now, "looks": (old["looks"] if old else 0) + 1, "held": same}
             if mine["looks"] >= STUCK_LOOKS and now - mine["since"] >= STUCK_S:
-                out.append({"pid": pid, "start": st[19], "app": masters[up], "since": mine["since"]})
+                # el servidor web puede dejar abierta la conexión y pedir otra cosa por ella: entonces lee, no trabaja
+                out.append({"pid": pid, "start": st[19], "app": masters[up], "since": mine["since"],
+                            "reading": on is not None and _from_listener(pid, on, shared[up])})
     for k in [k for k in _stuck if k not in alive]:
         _stuck.pop(k)
     return out
@@ -288,16 +338,20 @@ def _judge(app: dict, st: dict, now: float) -> dict | None:
     seen = {k: v for k, v in st["traces"].items() if now - v["at"] < TRACE_TTL_S}
     strong = sorted(k for k, v in seen.items() if v["strong"])
     late = st.get("late") is not None and now - st["late"] < RECENT_S
-    did = ([tr("it started {exe}, which it had never run", exe=fsname.shown(kids[0]))] if kids else []) + \
+    learning = st.get("learning", False)      # sin saber qué ejecuta de normal, no se puede decir que sea nuevo
+    did = ([tr("it started {exe}", exe=fsname.shown(kids[0])) if learning else
+            tr("it started {exe}, which it had never run", exe=fsname.shown(kids[0]))] if kids else []) + \
           ([tr("it connected to an address it had never used")] if dest else [])
     names = [f"{k}:{w}" for k, w in sorted(seen)] + (["classes"] if late else [])
     if strong:
         kind, what = strong[0]
         text, item = _say(kind, what, unit), f"{unit}|{kind}|{_family(what)}"
         if did:
-            return _finding("high", text + "; " + "; ".join(did), app, item, names, children=kids[:5])
+            # un agente de monitorización se carga en caliente y habla con su servidor: eso solo no es más grave
+            enough = {k for k, _w in strong} != {"agent"} or any(os.path.basename(k) in _SHELLS for k in kids)
+            return _finding("high" if enough else "med", text + "; " + "; ".join(did), app, item, names, children=kids[:5])
         return _finding("med", text, app, item, names)
-    if len(did) == 2:
+    if len(did) == 2 and not learning:
         item = f"{unit}|behaviour|{kids[0]}"
         text = tr("{unit}: the application began to do what it never did: {what}", unit=unit, what="; ".join(did))
         if seen or late:
@@ -324,9 +378,10 @@ def _php(worker: dict, st: dict, now: float) -> dict | None:
         return _finding("high", tr("{unit}: a PHP worker has been on the same request for {m} min, and a script that the web server "
                                    "wrote and someone called then was deleted: {path}", unit=unit, m=minutes, path=fsname.shown(path)),
                         app, f"{unit}|worker|{path}", ["worker"], path=path, minutes=minutes)
-    if st["kids"]:
+    if st["kids"] and not worker.get("reading"):
         kid = sorted(st["kids"])[0]
-        return _finding("med", tr("{unit}: a PHP worker has been on the same request for {m} min and started {exe}, which the service "
+        return _finding("med", tr("{unit}: a PHP worker has been on the same request for {m} min and started {exe}", unit=unit,
+                                  m=minutes, exe=fsname.shown(kid)) if st.get("learning") else tr("{unit}: a PHP worker has been on the same request for {m} min and started {exe}, which the service "
                                   "had never run", unit=unit, m=minutes, exe=fsname.shown(kid)),
                         app, f"{unit}|worker|{kid}", ["worker"], minutes=minutes)
     return None
@@ -357,7 +412,8 @@ def sweep(sets: dict, now: float | None = None, apps=None) -> list[dict]:
             if left > 0 and (st["at"] is None or not 0 <= now - st["at"] < LOOK_EVERY_S):
                 left -= 1
                 st["at"] = now
-                from_now = {(k, w): strong for k, w, strong in traces(app, webworkers._listening["any"].get(app["pid"], ()))}
+                from_now = {(k, w): strong for k, w, strong in traces(app, webworkers._listening["any"].get(app["pid"], ()),
+                                                                 st.setdefault("there", {}), now)}
                 st["traces"] = {t: {"at": st["traces"].get(t, {}).get("at", now), "strong": s} for t, s in from_now.items()}
                 if app["runtime"] == "java":
                     _late_classes(app, st, now)

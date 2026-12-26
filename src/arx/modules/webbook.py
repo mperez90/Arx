@@ -13,6 +13,7 @@ An entry: [who, uid, program, written at, first requested at, signature?, born, 
 """
 from __future__ import annotations
 
+import collections
 import os
 import sys
 import threading
@@ -27,12 +28,16 @@ FRESH_TTL_S = 24 * 3600      # while it is recent every call counts; afterwards,
 SAVE_EVERY_S = 300.0
 CHECK_PER_SWEEP = 400        # files looked for on the disk per sweep
 GONE_KEEP_S = 30 * 86400
+QUIET_MAX = 8192
+BLANK_S = 600.0              # a root that is empty or missing says nothing about its files until this long
 
 WHO, UID, EXE, AT, FIRST, SIG, BORN, GONE = range(8)
 
 _files = webworkers.Shares(BOOK_MAX, BOOK_EACH)
+_quiet: collections.OrderedDict = collections.OrderedDict()    # {(dirección, ¿servida?): None}: ya vista, sin nada que contar
+_quiet_for: dict = {"roots": None, "there": None, "puts": 0}
 _lock = threading.RLock()
-_kept: dict = {"path": None, "dirty": False, "soon": False, "saved": 0.0, "turn": []}
+_kept: dict = {"path": None, "dirty": False, "soon": False, "saved": 0.0, "turn": [], "blank": {}}
 
 
 def _path():
@@ -42,7 +47,8 @@ def _path():
 def reset() -> None:
     with _lock:
         _files.clear()
-        _kept.update(path=None, dirty=False, soon=False, saved=0.0, turn=[])
+        _quiet.clear()
+        _kept.update(path=None, dirty=False, soon=False, saved=0.0, turn=[], blank={})
 
 
 def _num(v) -> bool:
@@ -73,6 +79,12 @@ def _put(path: str, root: str, e: list) -> None:
     if isinstance(e[EXE], str):
         e[EXE] = sys.intern(e[EXE])
     _files.put(path, (root, e), (root, e[WHO], bool(e[SIG])))
+    _quiet_for["puts"] += e[WHO] != "before"
+    at = path.find("/")
+    while _quiet and at >= 0:        # lo que se pide como cualquiera de sus finales se vuelve a mirar
+        _quiet.pop((path[at:], True), None)
+        _quiet.pop((path[at:], False), None)
+        at = path.find("/", at + 1)
     _kept["dirty"] = True
 
 
@@ -148,6 +160,37 @@ def known(path: str) -> bool:
         return path in _files._who
 
 
+def quiet(url: str, ok: bool, roots: list[str], there: frozenset) -> bool:
+    """¿Se pidió ya esa dirección, con las mismas raíces y los mismos scripts, sin nada que contar en ninguna? Vale hasta
+    que se escriba uno de esos ficheros: así una petición repetida no cuesta más cuantos más sitios haya."""
+    with _lock:
+        if _quiet_for["there"] is not there or _quiet_for["roots"] != roots:
+            _quiet.clear()
+            _quiet_for.update(roots=list(roots), there=there)
+        return (url, ok) in _quiet
+
+
+def puts() -> int:
+    return _quiet_for["puts"]
+
+
+def is_quiet(url: str, ok: bool, since: int) -> None:
+    """`since`: puts() de antes de mirarla. Si entretanto se escribió algo, no consta."""
+    with _lock:
+        if _quiet_for["puts"] != since:
+            return
+        while len(_quiet) >= QUIET_MAX:
+            _quiet.popitem(last=False)
+        _quiet[(url, ok)] = None
+
+
+def among(paths: list[str]) -> set[str]:
+    """Los que constan de esos, de una vez."""
+    with _lock:
+        _load()
+        return {p for p in paths if p in _files._who}
+
+
 def seen_before(path: str, root: str, now: float) -> None:
     """Se pide uno que ya estaba cuando Arx empezó a mirar."""
     with _lock:
@@ -188,6 +231,22 @@ def annotate(findings: list[dict]) -> list[dict]:
     return findings
 
 
+def _blank(root: str, now: float) -> bool:
+    """¿Acaba de quedarse vacía (o sin montar) esa raíz, con más de un fichero suyo aquí? Entonces no se han borrado: no
+    están ahora."""
+    try:
+        with os.scandir(root) as it:
+            empty = next(iter(it), None) is None
+    except OSError:
+        empty = True
+    if not empty:
+        _kept["blank"].pop(root, None)
+        return False
+    if sum(len(mine) for share, mine in _files._by.items() if share[0] == root) < 2:
+        return False
+    return 0 <= now - _kept["blank"].setdefault(root, now) < BLANK_S
+
+
 def check(now: float | None = None, share: int = CHECK_PER_SWEEP) -> None:
     """Unos cuantos por barrido: los que ya no están. De los que no creó el servidor web no queda nada que contar."""
     now = time.time() if now is None else now
@@ -197,6 +256,7 @@ def check(now: float | None = None, share: int = CHECK_PER_SWEEP) -> None:
             _kept["turn"] = list(_files._who)
         turn, _kept["turn"] = _kept["turn"][-share:], _kept["turn"][:-share]
         held = [(p, _files.get(p)) for p in turn]
+    blank: dict[str, bool] = {}
     for path, hit in held:
         if hit is None:
             continue
@@ -208,6 +268,11 @@ def check(now: float | None = None, share: int = CHECK_PER_SWEEP) -> None:
             gone = True
         except OSError:
             continue
+        if gone:
+            if root not in blank:
+                blank[root] = _blank(root, now)
+            if blank[root]:
+                continue
         with _lock:
             now_hit = _files.get(path)
             if now_hit is None or now_hit[1] is not e or not gone:

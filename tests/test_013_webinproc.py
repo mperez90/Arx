@@ -128,6 +128,66 @@ class InProcess(Base):
         webinproc.sweep({}, NOW + 1, [])
         self.assertEqual(webinproc._procs, {})
 
+    def test_an_agent_that_talks_to_its_server_is_not_more_than_medium(self):
+        a = self.app("java", self.line("/opt/jdk/lib/libinstrument.so"), "java\0-jar\0a.jar\0")
+        self.fresh = 1
+        self.assertEqual([f["sev"] for f in webinproc.sweep({}, NOW, [a])], ["med"])
+
+    def test_a_program_is_only_said_new_when_the_service_has_a_known_past(self):
+        maps = self.line("/opt/jdk/lib/libinstrument.so")
+        for known, words in ((None, False), ({"/usr/bin/node"}, True)):
+            webinproc.reset()
+            self.known, self.kids = known, ["/bin/sh"]
+            got = webinproc.sweep({}, NOW, [self.app("java", maps, "java\0-jar\0a.jar\0")])
+            self.assertEqual([f["sev"] for f in got], ["high"])
+            self.assertIn("/bin/sh", got[0]["detail"])
+            self.assertEqual("nunca" in got[0]["detail"], words)
+
+    def test_a_shell_and_a_new_address_say_nothing_without_a_known_past(self):
+        self.known, self.kids, self.fresh = None, ["/bin/sh"], 1
+        self.assertEqual(webinproc.sweep({}, NOW, [self.app()]), [])
+
+    def test_a_temporary_file_seen_for_a_day_can_be_cleaned(self):
+        for wait, traces in ((86400, 0), (600, 1)):
+            webinproc.reset()
+            a = self.app(maps=self.line("/tmp/cache123.bin"))
+            self.assertEqual(webinproc.sweep({}, NOW, [a]), [])
+            there = webinproc._procs[next(iter(webinproc._procs))]["there"]
+            self.app(maps=self.line("/tmp/cache123.bin (deleted)"))
+            self.assertEqual(len(webinproc.traces(a, (), there, NOW + wait)), traces)
+
+    def workers(self, call, held, tables):
+        """Un maestro que escucha en el socket 10 y un trabajador con esa llamada al núcleo y esos sockets."""
+        from arx.modules import proctable
+        for pid, socks in ((60, {6: 10}), (61, held)):
+            d = os.path.join(self.proc, str(pid))
+            os.makedirs(os.path.join(d, "fd"))
+            os.makedirs(os.path.join(d, "net"))
+            for fd, n in socks.items():
+                os.symlink(f"socket:[{n}]", os.path.join(d, "fd", str(fd)))
+            for name, text in {"syscall": call, "wchan": "", **{f"net/{k}": v for k, v in tables.items()}}.items():
+                with open(os.path.join(d, name), "w", encoding="utf-8") as f:
+                    f.write(text)
+        fields = {60: ["S", "1"] + ["0"] * 17 + ["5"], 61: ["S", "60"] + ["0"] * 17 + ["6"]}
+        app = {"runtime": "php", "exe": "php-fpm8.4", "pid": 60}
+        with mock.patch.object(proctable, "stat_fields", fields.get), mock.patch.object(proctable, "pids", lambda: [60, 61]), \
+                mock.patch.object(proctable, "exe_link", lambda pid: "/usr/sbin/php-fpm8.4"):
+            return [webinproc.stuck_workers([app], NOW + i * webinproc.STUCK_S / 4) for i in range(8)][-1]
+
+    def test_a_worker_waiting_for_a_request_is_idle_whatever_else_it_keeps_open(self):
+        self.assertEqual(self.workers("202 0x6 0x0 0x0", {6: 10, 4: 77}, {}), [])
+
+    def test_a_worker_on_a_kept_connection_is_reading(self):
+        unix = "Num RefCount\n0: 1 0 0 1 1 10 /run/php.sock\n0: 1 0 0 1 3 20 /run/php.sock\n0: 1 0 0 1 3 30 /run/redis.sock\n"
+        tcp = "sl\n0: 0100007F:2393 0:0 0A 0:0 0:0 0 33 0 10 1\n1: 0100007F:2393 0100007F:9999 01 0:0 0:0 0 33 0 20 1\n" \
+              "2: 0100007F:9999 0100007F:18EB 01 0:0 0:0 0 33 0 30 1\n"
+        for table in ({"unix": unix}, {"tcp": tcp}):
+            for fd, reading in ((4, True), (5, False)):
+                shutil.rmtree(self.proc, True)
+                webinproc.reset()
+                got = self.workers(f"63 0x{fd} 0x0 0x0", {6: 10, 4: 20, 5: 30}, table)
+                self.assertEqual([(g["pid"], g["reading"]) for g in got], [(61, reading)])
+
 
 if __name__ == "__main__":
     unittest.main()

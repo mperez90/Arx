@@ -134,6 +134,42 @@ class Apps(Base):
         self.assertTrue(webapps.deploying(b"git\0pull\0"))
         self.assertFalse(webapps.deploying(b"node\0server.js\0"))
 
+    def test_a_war_that_is_not_a_file_or_lies_about_its_size_is_not_opened(self):
+        path, war = self.write("tienda/index.jsp", "hola"), os.path.join(self.root, "tienda.war")
+        os.mkfifo(war)
+        self.assertFalse(webapps.unpacked(path, self.root))
+        os.unlink(war)
+        with zipfile.ZipFile(war, "w") as z:
+            for i in range(30):
+                z.writestr(f"{i}.txt", "x")
+            z.writestr("index.jsp", "hola")
+        with mock.patch.object(webapps, "WAR_ENTRIES", 10), mock.patch.object(zipfile, "ZipFile", side_effect=AssertionError):
+            self.assertFalse(webapps.unpacked(path, self.root))
+        webapps.reset()
+        self.assertTrue(webapps.unpacked(path, self.root))
+
+    def test_a_directory_in_a_mount_that_may_hang_is_not_looked_at(self):
+        d = os.path.dirname(self.write("app/index.html"))
+        link = os.path.join(self.tmp, "enlace")
+        os.symlink(d, link)
+        self.assertEqual(webapps.usable(link), d)
+        real, seen = webapps.fusefence.risky, []
+        with mock.patch.object(webapps.fusefence, "risky", lambda p: p.startswith(d) or real(p)), \
+                mock.patch.object(webapps.os, "scandir", seen.append):
+            self.assertIsNone(webapps.usable(d))
+            self.assertIsNone(webapps.usable(link))
+        self.assertEqual(seen, [])
+
+    def test_a_root_served_by_two_languages_keeps_both_and_is_written_once(self):
+        d = os.path.dirname(self.write("app/index.html"))
+        apps = [{"runtime": r, "roots": (d,), "unit": "a.service"} for r in ("python", "node")]
+        with mock.patch.object(webapps.config, "write_json", wraps=webapps.config.write_json) as w:
+            for i in range(5):
+                webapps.note(apps, 1_766_600_000.0 + 60 * i)
+            webapps.note(apps[:1], 1_766_600_400.0)
+            self.assertEqual(w.call_count, 1)
+        self.assertEqual(webapps.found()[d]["runtime"], "node python")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -70,6 +70,7 @@ class Book(Base):
         webbook.born(a, "www-data", NOW, True, self.root)
         webbook.asked(a, NOW + 1)
         webbook.wrote(b, self.root, "session", 0, None, NOW)
+        self.write("index.php")
         os.unlink(a)
         os.unlink(b)
         webbook.check(NOW + 60)
@@ -87,6 +88,37 @@ class Book(Base):
         webbook.wrote(p, self.root, "web", 33, "/usr/sbin/php-fpm", NOW)
         f = webbook.annotate([{"kind": "webshell_file", "target": {"path": p}}])[0]
         self.assertEqual(f["target"]["route"]["writer"], "web")
+
+    def test_a_root_that_is_empty_for_a_moment_forgets_nothing(self):
+        paths = [self.write(f"{i}.php") for i in range(3)]
+        for p in paths:
+            webbook.wrote(p, self.root, "session", 0, None, NOW)
+        away = self.root + ".otro"
+        os.rename(self.root, away)
+        webbook.check(NOW + 60)
+        os.mkdir(self.root)
+        webbook.check(NOW + 120)
+        self.assertTrue(all(webbook.known(p) for p in paths))
+        webbook.check(NOW + 60 + webbook.BLANK_S)          # sigue vacía: ya no están
+        self.assertFalse(any(webbook.known(p) for p in paths))
+
+    def test_a_repeated_request_costs_the_same_with_many_sites_and_sees_a_new_file(self):
+        from arx.modules import webrce, webroots
+        roots = [f"{self.root}/{i}" for i in range(200)]
+        there = {r: {"files": {f"{r}/a.php": [1, 1]}} for r in roots}
+        line = '192.0.2.9 - - [10/Dec/2026:10:00:00 +0000] "GET /{} HTTP/1.1" 200 5 "-" "x"'
+        webrce._hits.clear()
+        self.addCleanup(webrce._hits.clear)
+        with mock.patch.object(webroots, "state", lambda: there):
+            webrce.http_line(line.format("a.php"), NOW, roots)
+            webrce.http_line(line.format("b/c.php"), NOW, roots)
+            with mock.patch.object(webbook, "asked", side_effect=AssertionError):
+                for _i in range(3):
+                    webrce.http_line(line.format("a.php"), NOW, roots)
+            path = roots[7] + "/b/c.php"
+            webbook.born(path, "www-data", NOW, True, roots[7])
+            webrce.http_line(line.format("b/c.php"), NOW + 1, roots)
+        self.assertEqual([webrce._hits.popleft()["path"] for _i in range(len(webrce._hits))], [path])
 
 
 if __name__ == "__main__":

@@ -11,6 +11,8 @@ from __future__ import annotations
 import glob
 import os
 import re
+import stat
+import struct
 import sys
 import time
 import zipfile
@@ -84,10 +86,16 @@ def found() -> dict:
     return _kept["roots"]
 
 
+def _is(path: str, kind) -> bool:
+    """¿Hay ahí algo de ese tipo? Sin entrar en un montaje que no es de fiar, tampoco por un enlace."""
+    st = fusefence.safe_stat(path)
+    return st is not None and kind(st.st_mode)
+
+
 def roots() -> list[str]:
     """Las raíces de las aplicaciones que existen, las usadas hace menos primero."""
     its = found()
-    return [r for r in sorted(its, key=lambda r: (-its[r]["at"], r)) if os.path.isdir(r)][:ROOTS_MAX]
+    return [r for r in sorted(its, key=lambda r: (-its[r]["at"], r)) if _is(r, stat.S_ISDIR)][:ROOTS_MAX]
 
 
 def _app_of(path: str) -> tuple[str, str] | None:
@@ -101,14 +109,47 @@ def _app_of(path: str) -> tuple[str, str] | None:
     return None
 
 
+def _code_rx(runtime: str) -> tuple:
+    """Lo que ejecutan los lenguajes con los que se vio servir esa raíz."""
+    return tuple(CODE[r] for r in runtime.split() if r in CODE)
+
+
 def code(path: str) -> bool:
     """¿Es código de la aplicación que hay en su raíz (y no lo que ella misma compila o guarda al trabajar)?"""
     its = _app_of(path)
-    rx = CODE.get(its[1]) if its else None
-    return bool(rx and rx.search(path)) and not BUILT.search(path[len(its[0]):])    # dentro de ella: dónde está no cuenta
+    return bool(its) and any(rx.search(path) for rx in _code_rx(its[1])) and not BUILT.search(path[len(its[0]):])    # dentro de ella: dónde está no cuenta
+
+
+def code_in(d: str):
+    """`code` para los ficheros de una misma carpeta: la aplicación que la contiene se busca una vez."""
+    its = _app_of(d + "/x")
+    rxs = _code_rx(its[1]) if its and not BUILT.search(d[len(its[0]):] + "/") else ()
+    return lambda name: any(rx.search(name) for rx in rxs)
 
 
 _wars: dict = {}
+_END = struct.Struct("<4s4H2LH")      # el final de un zip: cuántas entradas tiene y cuánto ocupa su índice
+
+
+def _contents(war: str) -> dict:
+    """{nombre: (tamaño, CRC)} de lo que trae un .war. Uno con más entradas o más índice de la cuenta no se abre."""
+    fd = fusefence.safe_open(war, os.O_RDONLY | os.O_NONBLOCK)
+    if fd is None:
+        return {}
+    with os.fdopen(fd, "rb") as fh:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            return {}
+        fh.seek(max(0, st.st_size - 65557))
+        tail = fh.read(65557)
+        at = tail.rfind(b"PK\5\6")
+        if at < 0 or len(tail) - at < _END.size:
+            return {}
+        _sig, _disk, _start, _here, count, size, _at, _note = _END.unpack_from(tail, at)
+        if count > WAR_ENTRIES or size > MAPS_MAX:
+            return {}
+        with zipfile.ZipFile(fh) as z:
+            return {i.filename: (i.file_size, i.CRC) for i in z.infolist()}
 
 
 def unpacked(path: str, root: str) -> bool:
@@ -119,21 +160,24 @@ def unpacked(path: str, root: str) -> bool:
         return False
     war = os.path.join(root, ctx + ".war")
     try:
-        key = (war, statsig.sig(os.stat(war)))
+        st = fusefence.safe_stat(war)
+        if st is None or not stat.S_ISREG(st.st_mode):
+            return False
+        key = (war, statsig.sig(st))
         if key not in _wars:
-            with zipfile.ZipFile(war) as z:
-                its = {i.filename: (i.file_size, i.CRC) for i in z.infolist()[:WAR_ENTRIES]}
             while len(_wars) >= 8:
                 _wars.pop(next(iter(_wars)))
-            _wars[key] = its
+            _wars[key] = {}      # si no se entiende, tampoco se vuelve a leer mientras sea el mismo
+            _wars[key] = _contents(war)
         size, crc = _wars[key].get(name, (None, None))
-        if size is None or size > MAPS_MAX or os.lstat(path).st_size != size:
+        if size is None or size > MAPS_MAX:
             return False
-        fd = fusefence.safe_open(path, follow=False)
+        fd = fusefence.safe_open(path, os.O_RDONLY | os.O_NONBLOCK, follow=False)
         if fd is None:
             return False
         with os.fdopen(fd, "rb") as fh:
-            return zlib.crc32(fh.read(size + 1)) == crc
+            st = os.fstat(fd)
+            return stat.S_ISREG(st.st_mode) and st.st_size == size and zlib.crc32(fh.read(size + 1)) == crc
     except (OSError, ValueError, zipfile.BadZipFile, NotImplementedError):
         return False
 
@@ -142,21 +186,25 @@ def note(apps, now: float | None = None) -> None:
     """Apunta las raíces de los procesos que sirven ahora. Escribe solo si aparece una, sale otra o pasó un día."""
     now = time.time() if now is None else now
     its = {r: dict(e) for r, e in found().items()}
-    was = {r: e["at"] for r, e in its.items()}
+    was = {r: dict(e) for r, e in its.items()}
     each: dict[str, int] = {}
+    using: dict[str, tuple[str, set]] = {}      # una raíz la puede servir más de un lenguaje (Node delante y Python detrás)
     for app in apps:
         for r in app.get("roots") or ():
-            unit = app.get("unit") or ""
-            if r not in its:
-                each.setdefault(unit, sum(1 for e in its.values() if e.get("unit") == unit))
-                if each[unit] >= ROOTS_EACH or len(its) >= ROOTS_MAX * 2:
-                    continue
-                each[unit] += 1
-            elif now - its[r]["at"] < TOUCH_S and its[r].get("runtime") == app["runtime"]:
+            using.setdefault(r, (app.get("unit") or "", set()))[1].add(app["runtime"])
+    for r, (unit, langs) in using.items():
+        if r not in its:
+            each.setdefault(unit, sum(1 for e in its.values() if e.get("unit") == unit))
+            if each[unit] >= ROOTS_EACH or len(its) >= ROOTS_MAX * 2:
                 continue
-            its[r] = {"runtime": app["runtime"], "unit": unit, "at": round(now)}
+            each[unit] += 1
+        elif 0 <= now - its[r]["at"] < TOUCH_S:
+            langs |= set((its[r].get("runtime") or "").split())
+            if langs == set((its[r].get("runtime") or "").split()):
+                continue
+        its[r] = {"runtime": " ".join(sorted(langs)), "unit": unit, "at": round(now)}
     its = {r: e for r, e in its.items() if now - e["at"] <= KEEP_S}
-    if {r: e["at"] for r, e in its.items()} != was:
+    if its != was:
         config.write_json(_path(), its, soft=True)
     if set(its) != set(was):
         _tell()
@@ -192,16 +240,16 @@ def _inside(path: str, tops) -> bool:
 
 def _holds_apps(real: str, names: list[str]) -> bool:
     """¿Tiene aplicaciones desplegadas dentro, una por carpeta (el appBase de un Tomcat)?"""
-    return any(os.path.exists(os.path.join(real, n, x)) for n in names[:ROOTS_MAX] for x in ("WEB-INF", "index.jsp", "index.html"))
+    return any(fusefence.safe_stat(os.path.join(real, n, x)) is not None for n in names[:ROOTS_MAX] for x in ("WEB-INF", "index.jsp", "index.html"))
 
 
 def usable(path: str, apps: bool = False) -> str | None:
     """La ruta real de un directorio que puede ser la raíz de una aplicación; None si es del sistema, demasiado amplio, de un
     FUSE que no es de fiar o no tiene nada que servir."""
-    if not path.startswith("/") or "\0" in path or fusefence.risky(path):
+    if not path.startswith("/") or "\0" in path or not _is(path, stat.S_ISDIR):
         return None
     real = os.path.realpath(path)
-    if any(_inside(p, _NEVER) for p in (os.path.normpath(path), real)):
+    if fusefence.risky(real) or any(_inside(p, _NEVER) for p in (os.path.normpath(path), real)):
         return None
     try:
         with os.scandir(real) as it:
@@ -275,7 +323,7 @@ def _interpreted(pid: int, args: list[str], open_files: list[str]) -> list[str]:
     if script:
         out.append(os.path.dirname(script) or ".")
         venv = os.path.dirname(os.path.dirname(script))    # …/venv/bin/gunicorn: la aplicación está al lado
-        if os.path.basename(os.path.dirname(script)) == "bin" and os.path.isfile(os.path.join(venv, "pyvenv.cfg")):
+        if os.path.basename(os.path.dirname(script)) == "bin" and _is(os.path.join(venv, "pyvenv.cfg"), stat.S_ISREG):
             out.append(os.path.dirname(venv))
     for i, a in enumerate(args):
         value = m.group(1) if (m := _OPTION.match(a)) else None
@@ -288,7 +336,7 @@ def _interpreted(pid: int, args: list[str], open_files: list[str]) -> list[str]:
 
 def jail_roots(jail: str, cwd: str | None = None) -> list[str]:
     """Lo que se sirve dentro de un chroot: donde trabaja el proceso o, si es su raíz, lo que tenga una carpeta con páginas."""
-    if jail in ("", "/"):
+    if jail in ("", "/") or not _is(jail, stat.S_ISDIR):
         return []
     out = [os.path.join(jail, cwd.lstrip("/"))] if cwd and cwd not in ("/", jail) and not cwd.startswith("(") else []
     try:

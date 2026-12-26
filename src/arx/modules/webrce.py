@@ -160,15 +160,22 @@ def http_line(line: str, now: float | None = None, roots: list[str] | None = Non
     now = time.time() if now is None else now
     ip, method, url, status, ua = m.group(1), m.group(3), m.group(4), int(m.group(5)), m.group(6) or ""
     if webroots.SCRIPT_EXT.search(_decode(url.split("?", 1)[0])) or script_path(url):
-        for root, path in _candidates(url, roots if roots is not None else _roots()):
+        served, norm, ok, there = roots if roots is not None else _roots(), script_path(url), status < 400, webroots.known_files()
+        since = webbook.puts()
+        cands = [] if not norm or webbook.quiet(norm, ok, served, there) else _candidates(url, served)
+        written = webbook.among([p for _r, p in cands]) if cands else ()
+        for root, path in ((r, p) for r, p in cands if p in written or p in there):
             hit = webbook.asked(path, now)
             if hit:
                 _hits.append({"ip": ip, "url": url[:300], "status": status, "path": path, "root": root,
                               "written": hit[0], "user": hit[1], "risky": hit[2], "late": hit[3],
                               "at": now, "method": method, "log": log})
                 break
-            if status < 400 and not webbook.known(path) and webroots.known(path):
+            if status < 400 and path not in written:
                 webbook.seen_before(path, root, now)
+        else:
+            if cands:
+                webbook.is_quiet(norm, ok, since)
     with _lock:
         _traffic["n"] = _traffic["n"] + 1 if now - _traffic["t0"] <= 60 else 1
         if now - _traffic["t0"] > 60:

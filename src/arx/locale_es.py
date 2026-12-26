@@ -15463,6 +15463,22 @@ ES = {
         '{unit}: un trabajador de PHP lleva {m} min en la misma petición, y un script que escribió el servidor web y alguien llamó entonces ya está borrado: {path}',
     '{unit}: a PHP worker has been on the same request for {m} min and started {exe}, which the service had never run':
         '{unit}: un trabajador de PHP lleva {m} min en la misma petición y lanzó {exe}, que el servicio nunca había ejecutado',
+    'it started {exe}':
+        'lanzó {exe}',
+    '{unit}: a PHP worker has been on the same request for {m} min and started {exe}':
+        '{unit}: un trabajador de PHP lleva {m} min en la misma petición y lanzó {exe}',
+    'if you expected that update there is nothing to do: from now on it is part of what Arx knows of this site. If nobody updated anything, look at those files and at who wrote them':
+        'si esperabas esa actualización, no hay nada que hacer: desde ahora forma parte de lo que Arx conoce de este sitio. Si nadie actualizó nada, mira esos ficheros y quién los escribió',
+    'an update of {path} brought {host}, an outside address that this site did not use':
+        'una actualización de {path} trajo {host}, una dirección externa que este sitio no usaba',
+    '{path}, a file that the site builds by itself, uses {host}, which the site did not use':
+        '{path}, un fichero que el sitio genera solo, usa {host}, que el sitio no usaba',
+    'a site that compiles or joins its own files repeats in them what its pages and its settings say. Look at where that address comes from if you do not know it; if it is yours: arx accept':
+        'un sitio que compila o junta sus propios ficheros repite en ellos lo que dicen sus páginas y sus ajustes. Mira de dónde sale esa dirección si no la conoces; si es tuya: arx accept',
+    'an update brought code that is decoded before it runs: {path}':
+        'una actualización trajo código que se descodifica antes de ejecutarse: {path}',
+    'an update replaced code of the application: {path}':
+        'una actualización sustituyó código de la aplicación: {path}',
     'it started {exe}, which it had never run':
         'lanzó {exe}, que nunca había ejecutado',
     'it connected to an address it had never used':
