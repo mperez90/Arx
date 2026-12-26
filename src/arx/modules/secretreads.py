@@ -932,21 +932,26 @@ def findings(events: list[dict]) -> list[dict]:
             groups[f["fp_key"]][1].append(m)
     for f, ms in groups.values():
         files = list(dict.fromkeys(str(m["file"]) for m in ms))
-        if len(files) < 2:
+        if not files:
             continue
         m0, n, listed = ms[0], sum(int(m["n"]) for m in ms), ", ".join(files)
-        f.setdefault("target", {})["files"] = files
+        f["target"] = {**(f.get("target") or {}), "files": files}     # uno que no estaba se dice otra vez (response)
+        if len(ms) < 2:
+            continue
         if m0["form"] == "read":
             f["detail"] = tr("the kernel did not let {tool} ({path}, pid {pid}) read {file}, which only Arx's gate reads "
                              "({n} time(s))", tool=m0["tool"], path=m0["path"], pid=m0["pid"], file=listed, n=n)
             keys = next((m["why_keys"] for m in ms if not m["codes"] and m.get("why_keys")), None)
-            if keys:                               # con una llave de Arx no vale aceptarlo: solo excluirlas
+            if keys and len(files) > 1:            # con una llave de Arx no vale aceptarlo: solo excluirlas
                 f["why"] = keys
         else:
             f["detail"] = tr("the kernel stopped {comm} (pid {pid}, uid {uid}) when it tried to {what} ({n} time(s))",
                              comm=m0["comm"], pid=m0["pid"], uid=m0["uid"],
-                             what=tr("read {files}, which only Arx's gate opens",
-                                     files=", ".join(os.path.basename(x) for x in files)), n=n)
+                             what=m0["what"] if len(files) < 2 else
+                             tr("read {files}, which only Arx's gate opens",
+                                files=", ".join(os.path.basename(x) for x in files)), n=n)
+            if len(files) < 2:
+                continue
             f["why"] = tr("only Arx's gate opens the secrets of the accounts' codes and the keys Arx signs with") + \
                 f["why"][f["why"].find(". "):] if ". " in f["why"] else \
                 tr("only Arx's gate opens the secrets of the accounts' codes and the keys Arx signs with")
@@ -1080,14 +1085,15 @@ def _finding(e: dict, known: dict | None = None) -> dict | None:
                 "fp_key": f"self_secrets_read|hand|{who['path']}|{e.get('kexe')}|{e.get('uid')}|{int(at) // 86400}",
                 "_merge": {"form": "read", "tool": name, "path": who["path"], "pid": e.get("sender"), "file": what,
                            "n": n, "codes": codes}}
+    tried = (tr("read the secrets of the Arx accounts' codes") if codes else
+             tr("read Arx's signing key {name}", name=key) if signs and key else
+             tr("read one of the keys Arx signs with") if signs else
+             tr("read the key that unlocks what Arx seals in the TPM"))
     out = {"sev": "crit", "kind": "self_tamper", **take,
            "detail": tr("the kernel stopped {comm} (pid {pid}, uid {uid}) when it tried to {what} ({n} time(s))",
                         comm=e.get("comm") or "?", pid=e.get("sender"),
                         uid=e.get("uid") if e.get("uid") is not None else "?",
-                        what=tr("read the secrets of the Arx accounts' codes") if codes else
-                        tr("read Arx's signing key {name}", name=key) if signs and key else
-                        tr("read one of the keys Arx signs with") if signs else
-                        tr("read the key that unlocks what Arx seals in the TPM"), n=n),
+                        what=tried, n=n),
            "why": tr("only Arx's gate reads the secrets of the accounts' codes") if codes else
            tr("only Arx's gate opens the keys Arx signs with (heartbeats, the network, the incident log)") if signs else
            tr("only Arx reads the key of what it seals in the TPM"),
@@ -1099,7 +1105,7 @@ def _finding(e: dict, known: dict | None = None) -> dict | None:
                       f"{int(at) // 86400}"),
            "_merge": {"form": "stop", "comm": e.get("comm") or "?", "pid": e.get("sender"),
                       "uid": e.get("uid") if e.get("uid") is not None else "?",
-                      "file": what if codes or key else tr("a key of Arx"), "n": n, "codes": codes}}
+                      "file": what if codes or key else tr("a key of Arx"), "what": tried, "n": n, "codes": codes}}
     if who["id"]:
         line = exclusion(who["tool"], files)
         out["why"] += ". " + (tr("It was {path}, which is not as a signed package installed it. If it is yours, exclude "

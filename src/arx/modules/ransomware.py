@@ -956,6 +956,7 @@ FLAGGED_MAX = 4096
 SLOW_HALF_S = 3600.0
 SLOW_MIN = 200
 SLOW_DIRS_MAX = 32
+BUCKET_DIRS_MAX = DELETE_MIN  # los directorios que se apuntan, con su cuenta, en cada cubo de la ventana
 
 
 GIT_CLEARS = {"clean", "rm"}   # las órdenes de git que borran ficheros porque alguien lo pide
@@ -1078,7 +1079,9 @@ class Deletes:
     directorios, una vez por COOLDOWN_S; lo ya señalado no hace ningún trabajo (S15/O13: el cooldown, lo primero).
     Neto: lo borrado (DELETE y MOVED_FROM) menos los renombrados DENTRO de las raíces, min(MOVED_FROM, MOVED_TO).
     Tercera ronda (S15): un MOVED_TO que llega de fuera de las raíces (su MOVED_FROM se descarta antes) ya no resta:
-    renombrar desde /var/tmp a la carpeta víctima no compensa nada."""
+    renombrar desde /var/tmp a la carpeta víctima no compensa nada.
+    Quien juzga (Watch.judge_deletes) deshace la señal con `reopen` y solo la vuelve a poner (`flag`) si hubo aviso: sin él
+    se sigue contando y se juzga otra vez a los DELETE_MIN siguientes (`hold`); lo reconocido se descuenta (`forget`)."""
 
     def __init__(self, now=time.monotonic):
         self.now = now
@@ -1086,14 +1089,17 @@ class Deletes:
         self.flagged: collections.OrderedDict[str, float] = collections.OrderedDict()
         self._dirs: dict[str, set] = {}   # la unión de directorios de la ventana, mientras no cambie
         self._tot: dict[str, list] = {}   # [borrados, salidas por renombrado, llegadas] de la ventana, al día
-        # L1-6: [instante, borrados, salidas, llegadas (las tres con decaimiento), directorios] por clave
+        # L1-6: [instante, borrados, salidas, llegadas (las tres con decaimiento), {directorio: [borrados, salidas, instante]},
+        # el primer evento] por clave
         self.slow: collections.OrderedDict[str, list] = collections.OrderedDict()
+        self.wait: collections.OrderedDict[str, int] = collections.OrderedDict()   # borrados que faltan para volver a juzgar
+        self._hit: tuple | None = None    # (clave que cruzó, {clave: (señal que tenía, su cuenta lenta)}) del último cruce
 
     def _slow(self, key: str, t: float, gone: bool, moved_from: bool, dirkey: bytes) -> tuple[str, set] | None:
         """El presupuesto lento de una clave (ver SLOW_MIN): decae, suma y dice si cruzó."""
         st = self.slow.get(key)
         if st is None:
-            st = self.slow[key] = [t, 0.0, 0.0, 0.0, set()]
+            st = self.slow[key] = [t, 0.0, 0.0, 0.0, {}, t]
             while len(self.slow) > MAX_TRACKED * 3:
                 self.slow.popitem(last=False)
         else:
@@ -1105,12 +1111,17 @@ class Deletes:
             st[0] = t
             if st[1] < 1.0:
                 st[4].clear()
+                st[5] = t
         if gone:
             st[1] += 1.0
             if moved_from:
                 st[2] += 1.0
-            if len(st[4]) < SLOW_DIRS_MAX:
-                st[4].add(dirkey)
+            c = st[4].get(dirkey)
+            if c is None and len(st[4]) < SLOW_DIRS_MAX:
+                c = st[4][dirkey] = [0.0, 0.0, t]
+            if c is not None:
+                k = 0.5 ** (max(0.0, t - c[2]) / SLOW_HALF_S)
+                c[:] = [c[0] * k + 1.0, c[1] * k + (1.0 if moved_from else 0.0), t]
         else:
             st[3] += 1.0
         if gone and st[1] - min(st[2], st[3]) >= SLOW_MIN and len(st[4]) >= DELETE_DIRS:
@@ -1118,12 +1129,13 @@ class Deletes:
         return None
 
     def first_at(self, key: str) -> float | None:
-        """Cuándo (en el reloj de `now`) empezó lo que cuenta la ventana de esa clave: su primer cubo. None si nada."""
+        """Cuándo (en el reloj de `now`) empezó lo que cuenta la ventana de esa clave: su primer cubo o, sin ventana, el primer
+        evento de su cuenta lenta. None si nada."""
         q = self.by.get(key)
         if q:
             return q[0][5] if len(q[0]) > 5 else q[0][0] * DELETE_BUCKET_S
         st = self.slow.get(key)
-        return st[0] if st else None
+        return st[5] if st else None
 
     def slow_net(self, key: str) -> int:
         st = self.slow.get(key)
@@ -1142,7 +1154,7 @@ class Deletes:
             self.by.move_to_end(key)
         slot = int(t // DELETE_BUCKET_S)
         if not q or q[-1][0] != slot:
-            q.append([slot, 0, 0, 0, set(), t])   # t: el primer evento del cubo (first_at)
+            q.append([slot, 0, 0, 0, {}, t])   # {directorio: [borrados, salidas]}; t: el primer evento (first_at)
             while q and (slot - q[0][0]) * DELETE_BUCKET_S >= DELETE_WINDOW_S:
                 x = q.popleft()
                 tot = self._tot[key]
@@ -1155,6 +1167,77 @@ class Deletes:
     def net(self, key: str) -> int:
         tot = self._tot.get(key)
         return tot[0] - min(tot[1], tot[2]) if tot else 0
+
+    def flag(self, keys) -> None:
+        """Señaladas: durante COOLDOWN_S no hacen ningún trabajo."""
+        t = self.now()
+        for key in keys:
+            self.flagged[key] = t
+            self.flagged.move_to_end(key)
+            self.slow.pop(key, None)
+            self.wait.pop(key, None)
+        while len(self.flagged) > FLAGGED_MAX:
+            self.flagged.popitem(last=False)
+
+    def reopen(self, via: str) -> tuple:
+        """Deshace la señal del último cruce de esa clave, con su cuenta lenta, y dice las claves que señaló."""
+        hit, self._hit = self._hit, None
+        if hit is None or hit[0] != via:
+            return ()
+        for key, (flag, slow) in hit[1].items():
+            if flag is None:
+                self.flagged.pop(key, None)
+            else:
+                self.flagged[key] = flag
+            if slow is not None:
+                self.slow[key] = slow
+        return tuple(hit[1])
+
+    def hold(self, keys, via: str, dirkeys) -> None:
+        """Juzgado sin aviso: `via`, y las otras claves del mismo cruce que no tienen más directorios que esos, se juzgan otra vez
+        tras DELETE_MIN borrados más. Lo contado sigue contando."""
+        for key in keys:
+            dirs = {d for x in self.by.get(key, ()) for d in x[4]}
+            fast = self.net(key) >= DELETE_MIN and len(dirs) >= DELETE_DIRS
+            if not (fast or self.slow_net(key) >= SLOW_MIN) or key != via and not dirs <= dirkeys:
+                continue                           # por debajo del umbral ya no hay nada que esperar
+            self.wait[key] = DELETE_MIN
+            self.wait.move_to_end(key)
+        while len(self.wait) > MAX_TRACKED * 3:
+            self.wait.popitem(last=False)
+
+    def forget(self, keys, via: str, dirkeys) -> None:
+        """Descuenta de esas claves lo que `via` borró en esos directorios."""
+        for key in sorted(keys, key=lambda k: k == via):       # `via`, la última: las otras se descuentan según ella
+            mine = {x[0]: x[4] for x in self.by.get(via, ())}
+            for b in self.by.get(key, ()):
+                for d in dirkeys:
+                    c, m = b[4].get(d), mine.get(b[0], {}).get(d)
+                    if not c or not m:
+                        continue
+                    gone, out = min(c[0], m[0]), min(c[1], m[1])
+                    back = min(out, b[3])
+                    c[0], c[1] = c[0] - gone, c[1] - out
+                    if c[0] <= 0:
+                        del b[4][d]
+                    tot = self._tot[key]
+                    for i, x in enumerate((gone, out, back)):
+                        b[i + 1] -= x
+                        tot[i] -= x
+            self._dirs.pop(key, None)
+            st, ref = self.slow.get(key), (self.slow.get(via) or [0, 0, 0, 0, {}])[4]
+            for d in dirkeys if st else ():
+                c, m = st[4].get(d), ref.get(d)
+                if not c or not m:
+                    continue
+                now = [x * 0.5 ** (max(0.0, st[0] - c[2]) / SLOW_HALF_S) for x in c[:2]]
+                part = min(1.0, m[0] / c[0]) if c[0] else 1.0
+                gone, out = now[0] * part, now[1] * part
+                st[1], st[2], st[3] = max(0.0, st[1] - gone), max(0.0, st[2] - out), max(0.0, st[3] - out)
+                if part >= 1.0:
+                    del st[4][d]
+                else:
+                    c[:] = [now[0] - gone, now[1] - out, st[0]]
 
     def add(self, keys, mask: int, dirkey: bytes | None) -> tuple[str, set] | None:
         if dirkey is None or mask & FAN_ONDIR:
@@ -1176,13 +1259,26 @@ class Deletes:
                 if mask & FAN_MOVED_FROM:
                     b[2] += 1
                     tot[1] += 1
-                if len(b[4]) < 16 and dirkey not in b[4]:
-                    b[4].add(dirkey)
+                c = b[4].get(dirkey)
+                if c is None and len(b[4]) < BUCKET_DIRS_MAX:
+                    c = b[4][dirkey] = [0, 0]
                     self._dirs.pop(key, None)
+                if c is not None:
+                    c[0] += 1
+                    c[1] += bool(mask & FAN_MOVED_FROM)
             else:
                 b[3] += 1
                 tot[2] += 1
             slow = self._slow(key, t, gone, bool(mask & FAN_MOVED_FROM), dirkey)
+            wait = self.wait.get(key)
+            if wait is not None and gone:
+                wait -= 1
+                if wait > 0:
+                    self.wait[key] = wait
+                else:
+                    del self.wait[key]
+            if wait:
+                continue
             if hit is None and slow is not None:
                 hit = (*slow, "slow")
             if not gone or hit is not None or tot[0] - min(tot[1], tot[2]) < DELETE_MIN:
@@ -1193,12 +1289,8 @@ class Deletes:
             if len(dirs) >= DELETE_DIRS:
                 hit = (key, dirs)
         if hit:
-            for key in keys:   # lo mismo, contado por el proceso, la sesión y la cuenta: un solo aviso
-                self.flagged[key] = t
-                self.flagged.move_to_end(key)
-                self.slow.pop(key, None)
-            while len(self.flagged) > FLAGGED_MAX:
-                self.flagged.popitem(last=False)
+            self._hit = (hit[0], {key: (self.flagged.get(key), self.slow.get(key)) for key in keys})
+            self.flag(keys)   # lo mismo, contado por el proceso, la sesión y la cuenta: un solo aviso
         return hit
 
 
@@ -1222,13 +1314,6 @@ def _in_a_container(cgroup: str) -> bool:
 def shared_trees(roots) -> list[str]:
     """Lo que se comparte entre cuentas por diseño (Samba, NFS): borrar ahí lo de otro no es «datos de otra cuenta»."""
     return [p for p in samba_paths() + nfs_exports() if p.startswith("/")]
-
-
-def _group_writable(path: str) -> bool:
-    try:
-        return bool(os.lstat(path).st_mode & 0o020)
-    except OSError:
-        return False
 
 
 def _session_class(lu: int | None, pid: int | None = None, cgroup: str | None = None) -> str:
@@ -1398,7 +1483,8 @@ def _declared_stores(uid: int) -> list[str]:
     import pwd
     from arx.modules import secretreads
     out: list[str] = []
-    for conf in STORAGE_CONF:
+    conf = next((c for c in STORAGE_CONF if os.path.lexists(c)), None)   # el de /etc tapa al del paquete, como hace el motor
+    for conf in [conf] if conf else []:
         try:
             if not secretreads._only_root(conf):
                 continue
@@ -1410,9 +1496,9 @@ def _declared_stores(uid: int) -> list[str]:
         table = ""
         for line in text.split("\n"):
             if line.lstrip().startswith("["):
-                table = line.split("#", 1)[0].strip()
+                table = line.split("#", 1)[0].strip()[1:].removesuffix("]").strip().strip("\"'")
                 continue
-            m = _ROOTLESS_PATH.match(line) if table == "[storage]" else None
+            m = _ROOTLESS_PATH.match(line) if table == "storage" else None
             if not m:
                 continue
             known = {"HOME": who.pw_dir, "USER": who.pw_name, "UID": str(uid)}
@@ -1437,7 +1523,12 @@ def _by_root_links(path: str) -> str | None:
 
 
 def _engine_inner(uid: int, stores=None, docker: bool = False) -> list[str]:
-    """Las carpetas internas del almacén del motor sin root de esa cuenta: las de containers/storage en su sitio de
+    """Las carpetas internas de sus almacenes (_engine_places), todas juntas."""
+    return [d for _graph, inner in _engine_places(uid, stores, docker) for d in inner]
+
+
+def _engine_places(uid: int, stores=None, docker: bool = False) -> list[tuple[str, list[str]]]:
+    """[(almacén, sus carpetas internas)]: las carpetas internas del almacén del motor sin root de esa cuenta: las de containers/storage en su sitio de
     siempre (~/.local/share/containers/storage, con su caché) o en el que declara root (_declared_stores), si son suyas y
     el almacén tiene su forma (el layers.json de sus capas). El graphroot de su propio storage.conf lo escribe la cuenta: no
     cuenta. `stores`: los almacenes cuyo índice se vio cambiar hace poco, con su dueño (Watch._store_seen): valen para uno que
@@ -1451,12 +1542,12 @@ def _engine_inner(uid: int, stores=None, docker: bool = False) -> list[str]:
         graph = (_by_root_links(os.path.join(home, ".local", "share", "docker")) or "") if home.startswith("/") else ""
         if not graph or not _owned(graph, uid, False) or not any(os.path.isfile(os.path.join(graph, f)) for f in DOCKER_FORM):
             return []
-        return [os.path.join(graph, d) for d in DOCKER_INNER]
+        return [(graph, [os.path.join(graph, d) for d in DOCKER_INNER])]
     places = [(p, "") for p in _declared_stores(uid)]
     if home.startswith("/"):
         data = os.path.join(home, ".local", "share", "containers")
         places.append((os.path.join(data, "storage"), data))
-    out: list[str] = []
+    out: list[tuple[str, list[str]]] = []
     for graph, data in places:
         graph, data = _by_root_links(graph) or "", (_by_root_links(data) or "") if data else ""
         at, owner = (stores or {}).get(graph) or (None, None)
@@ -1465,7 +1556,7 @@ def _engine_inner(uid: int, stores=None, docker: bool = False) -> list[str]:
             continue
         if not (seen or any(os.path.isfile(os.path.join(graph, f)) for f in STORE_FORM)):
             continue
-        out += [os.path.join(graph, d) for d in STORE_INNER] + ([os.path.join(data, "cache")] if data else [])
+        out.append((graph, [os.path.join(graph, d) for d in STORE_INNER] + ([os.path.join(data, "cache")] if data else [])))
     return out
 
 
@@ -1531,6 +1622,10 @@ def _engine_exe(info: dict) -> bool:
         return False
     if not (isinstance(ident, (list, tuple)) and len(ident) == 2):
         return False
+    run = (info.get("pid"), info.get("start"), *ident) if all(isinstance(info.get(k), int)
+                                                                       for k in ("pid", "start")) else None
+    if run in _engines:              # ese mismo proceso, ya comprobado: su fichero puede haberse actualizado desde entonces
+        return True
     try:
         st = os.stat(exe)
     except OSError:
@@ -1539,10 +1634,64 @@ def _engine_exe(info: dict) -> bool:
         return False
     from arx.modules import secretreads
     try:
-        return bool(secretreads._signed(exe))   # de un paquete de un repositorio firmado, y como lo instaló
+        ok = bool(secretreads._signed(exe))   # de un paquete de un repositorio firmado, y como lo instaló
     except Exception as _err:  # noqa: BLE001 - el gestor de paquetes no contesta: no se exime
         vitals.swallowed("ransomware.engine_exe", _err)
         return False
+    if ok and run:
+        _engine_known(run)
+    return ok
+
+
+# los motores ya comprobados, mientras viva ese proceso: (pid, nacimiento, disco, inodo). Un paquete que se actualiza cambia el
+# fichero del disco y no el que corre: lo que se comprobó al arrancar sigue valiendo para él
+ENGINES_MAX = 64
+_engines: dict[tuple, None] = {}
+_engines_read: list[bool] = [False]
+
+
+def _engine_alive(run: tuple) -> bool:
+    from arx.modules import procring
+    st = fusefence.stat_proc_exe(run[0])
+    return bool(st) and [st.st_dev, st.st_ino] == list(run[2:]) and (procring._stat(run[0]) or (0, None))[1] == run[1]
+
+
+def _engine_known(run: tuple) -> None:
+    if len(_engines) >= ENGINES_MAX:   # los que ya salieron, primero
+        for old in [r for r in list(_engines) if not _engine_alive(r)] or list(_engines)[:1]:
+            _engines.pop(old, None)
+    _engines[run] = None
+
+
+def engines_keep(read) -> dict:
+    """Lo que el guardián guarda de ellos con el estado de los vigías, para el arranque siguiente de Arx en este mismo arranque del
+    equipo; la primera vez, antes, recupera lo que guardó el anterior (`read`) de los que siguen vivos."""
+    from arx.modules import actionlog
+    boot = actionlog.boot_id()
+    if not _engines_read[0]:
+        _engines_read[0] = True
+        old = (read() or {}).get("engines")
+        old = old if isinstance(old, dict) and boot != "?" and old.get("boot") == boot else {}
+        for row in (old.get("run") or [])[:ENGINES_MAX]:
+            if isinstance(row, list) and len(row) == 4 and all(isinstance(x, int) for x in row) and _engine_alive(tuple(row)):
+                _engine_known(tuple(row))
+    return {"boot": boot, "run": [list(r) for r in list(_engines)]}
+
+
+def meet_engines(limit: int = 4) -> None:
+    """Comprueba los motores recién ejecutados (procring) cuando arrancan, con su fichero aún en el disco."""
+    from arx.modules import procring
+    while procring.engines_run and limit > 0:
+        limit -= 1
+        _engine_exe(procring.engines_run.popleft())
+
+
+def engines_running() -> None:
+    """Lo mismo con los que ya corrían al empezar."""
+    from arx.modules import procring
+    for pid in [p for p in os.listdir("/proc") if p.isdigit()]:
+        if os.path.basename(procring._exe(int(pid)) or "") in CONTAINER_ENGINES:
+            _engine_exe(_proc(int(pid)))
 
 
 def _owner_of(path: str, seen: dict[str, int]) -> int | None:
@@ -1570,19 +1719,24 @@ def _owner_of(path: str, seen: dict[str, int]) -> int | None:
 
 def engine_store_dirs(info: dict, dirs: list[str], owners: dict[str, int] | None = None, stores=None) -> list[str]:
     """FP (podman sin root): de esos directorios, los del almacén de capas y contenedores del motor sin root de esa
-    cuenta, si es él quien borra (_engine_exe): las carpetas internas de su almacén de siempre (_engine_inner) y, si lo
-    tiene en otro sitio, solo los directorios cuyo dueño es uno de sus uid subordinados (los de las capas), nunca los de
-    su propio uid. Esos no cuentan en el juicio; lo demás que borre sí, y lo mismo borrado por otro programa, también.
-    `owners`: el dueño visto de cada directorio mientras se borraba, para los que ya no están; `stores`: _engine_inner."""
+    cuenta, si es él quien borra (_engine_exe): las carpetas internas de su almacén (_engine_places) y, en lo demás del
+    mismo almacén, los directorios cuyo dueño es uno de sus uid subordinados (los de las capas), nunca los de su propio
+    uid. Los volúmenes son datos: cuentan siempre, como todo lo que hay fuera del almacén, sea de quien sea. Los que se
+    devuelven no cuentan en el juicio; lo demás que borre sí, y lo mismo borrado por otro programa, también.
+    `owners`: el dueño visto de cada directorio mientras se borraba, para los que ya no están; `stores`: _engine_places."""
     if not dirs or not _engine_exe(info):
         return []
     uid = info["uid"]
-    inner = _engine_inner(uid, stores, os.path.basename(info["exe"]) in DOCKER_ENGINES)
+    places = _engine_places(uid, stores, os.path.basename(info["exe"]) in DOCKER_ENGINES)
     ranges = None
     mine = []
     for d in dirs:
-        if any(d == i or d.startswith(i + "/") for i in inner):
+        if any(d == v or d.startswith(v + "/") for v in (os.path.join(graph, "volumes") for graph, _ in places)):
+            continue
+        if any(d == i or d.startswith(i + "/") for _, inner in places for i in inner):
             mine.append(d)
+            continue
+        if not any(d.startswith(graph + "/") for graph, _ in places):
             continue
         ranges = _subuid_ranges(uid) if ranges is None else ranges
         if not ranges:
@@ -1616,6 +1770,7 @@ class Watch:
         self._inside: collections.OrderedDict = collections.OrderedDict()   # directorio → ¿en las raíces?
         self._dir_paths: collections.OrderedDict = collections.OrderedDict()
         self._system_hits: dict[int, collections.deque] = {}
+        self._dir_shared: set[bytes] = set()      # de esos, los que su grupo puede escribir
         self._dir_owners: dict[bytes, int] = {}   # el dueño de cada directorio de _dir_paths, visto al resolverlo
         self._stores: collections.OrderedDict = collections.OrderedDict()   # almacén de capas → (cuándo, de quién)
 
@@ -1780,6 +1935,7 @@ class Watch:
                 path = os.readlink(f"/proc/self/fd/{fd}")
                 st = os.fstat(fd)
                 self._dir_owners[key] = st.st_uid
+                (self._dir_shared.add if st.st_mode & 0o020 else self._dir_shared.discard)(key)
                 if not st.st_nlink:                # ya borrado, y aún abierto por alguien
                     path = path.removesuffix(" (deleted)")
             except OSError:
@@ -1789,12 +1945,16 @@ class Watch:
             break
         self._dir_paths[key] = path
         while len(self._dir_paths) > DELETE_PATHS_MAX:
-            self._dir_owners.pop(self._dir_paths.popitem(last=False)[0], None)
+            old = self._dir_paths.popitem(last=False)[0]
+            self._dir_owners.pop(old, None)
+            self._dir_shared.discard(old)
         return path or None
 
     def _owners_seen(self, dirkeys) -> dict[str, int]:
-        """Directorio → su dueño, visto mientras se borraba (al resolver su primer evento)."""
-        return {self._dir_paths[k]: self._dir_owners[k] for k in dirkeys if k in self._dir_owners and self._dir_paths.get(k)}
+        """Directorio → su dueño, visto mientras se borraba (al resolver su primer evento). De uno que se volvió a crear, el
+        último que se resolvió."""
+        keys = set(dirkeys)
+        return {p: self._dir_owners[k] for k, p in self._dir_paths.items() if p and k in keys and k in self._dir_owners}
 
     def _store_seen(self, key: bytes) -> None:
         """Un evento del índice de capas (layers.json): ese directorio es de un almacén de containers/storage. Se recuerda con
@@ -1900,6 +2060,20 @@ class Watch:
             info["_pkg"] = procring.under_manager(pid, info.get("ppid"))
         return info["_pkg"] and under_system(self.dir_path(key) or "")
 
+    def _engine_work(self, pid: int, proc, key: bytes) -> bool:
+        """¿Es el motor de contenedores sin root en las carpetas internas de su almacén? Es su trabajo: no se suma. Se mira una vez
+        por proceso y lectura (_who_is), y solo de un motor."""
+        info = self._who_is(pid, proc)
+        if "_store" not in info:
+            who = info
+            if not info.get("exe"):              # ya salió: el de su exec
+                from arx.modules import procring
+                who = {**(procring.name_of(pid) or {}), "pid": pid}
+            exe = os.path.basename(str(who.get("exe") or ""))
+            info["_store"] = tuple(d + "/" for d in _engine_inner(who["uid"], self._stores, exe in DOCKER_ENGINES)) \
+                if exe in CONTAINER_ENGINES and _engine_exe(who) else ()
+        return bool(info["_store"]) and ((self.dir_path(key) or "") + "/").startswith(info["_store"])
+
     @staticmethod
     def _packaged_git(pid: int, exe: str) -> bool:
         if os.path.basename(exe) != "git":
@@ -1930,7 +2104,8 @@ class Watch:
                 continue
             if name == STORE_INDEX:
                 self._store_seen(key)
-            if self._git_upkeep(pid, proc, key, name, packs) or self._package_work(pid, proc, key):
+            if self._git_upkeep(pid, proc, key, name, packs) or self._package_work(pid, proc, key) \
+                    or self._engine_work(pid, proc, key):
                 continue
             hit = self.deletes.add(self._keys_of(pid, proc), mask, key)
             if hit:
@@ -1941,22 +2116,29 @@ class Watch:
         NFS, directorios g+w) o en dos árboles de las raíces. Se congela solo la sesión de quien se comprobó que no
         administra; root o un servicio sin sesión solo avisan, salvo que algo más lo corrobore (un cebo tocado, un
         programa que no es de ningún paquete o corre desde /tmp o /dev/shm, ficheros del sistema machacados a la vez);
-        una sesión de administración, informativo; una desconocida, medio. El `rm -rf` de lo propio, nada."""
+        una sesión de administración, informativo; una desconocida, medio. El `rm -rf` de lo propio, nada.
+        Sin aviso no queda señalado nada (Deletes.reopen): lo que siga borrando se cuenta y se vuelve a juzgar."""
+        keys, judged, f = self.deletes.reopen(via) or (via,), set(dirkeys), None
+        try:
+            f = self._judge_deletes(pid, judged, keys, proc or _proc, admins, via, slow)
+        finally:
+            self.deletes.flag(keys) if f else self.deletes.hold(keys, via, judged)
+        return f
+
+    def _judge_deletes(self, pid: int, dirkeys: set, keys: tuple, proc, admins, via: str, slow: bool) -> dict | None:
         from arx.modules import procring, response
-        proc = proc or _proc
-        dirs = []
-        for key in list(dirkeys)[:32]:
+        at = {}
+        for key in dirkeys:
             p = self.dir_path(key)
             if p and (under(p, self.roots) or under_system(p)):
-                dirs.append(p)
+                at[key] = p
+        dirs = sorted(set(at.values()))
         if len(dirs) < DELETE_DIRS:
             return None
-        # tercera ronda (S15): escribir la mitad de lo que borra ya no evita el juicio (antes, escribir n/2 ficheros
-        # de basura lo tapaba); lo que además cifra lo juzga también la vía del cifrado, con otra huella
-        n = max(0, self.deletes.slow_net(via) if slow else self.deletes.net(via)) or (SLOW_MIN if slow else DELETE_MIN)
         info = proc(pid)
         read, seen = self._who.get(pid) or (None, {})
-        first = self.deletes.first_at(via)
+        own = self.deletes.first_at(f"p:{pid}")     # cuándo empezó él, no su sesión
+        first = self.deletes.first_at(via) if own is None else own
         if read is None or read < (self.tracker.now() - DELETE_WINDOW_S if first is None else first) - PROC_TTL_S:
             seen = {}                              # lo que se leyó de ese número antes de estos borrados: puede ser de otro
         gone = bool(seen.get("exe")) and (not info.get("exe") or info.get("start") != seen.get("start"))
@@ -1966,25 +2148,40 @@ class Watch:
             info = {k: v for k, v in seen.items() if not k.startswith("_")}
         elif not info.get("exe"):
             # ni entonces se le pudo leer: lo dice su exec, el del que tenía ese número cuando empezó a borrar
-            seen = procring.name_of(pid, at=None if first is None else time.time() - (self.deletes.now() - first))
+            seen = procring.name_of(pid, at=None if own is None else time.time() - (self.deletes.now() - own))
             if seen:
                 info = {**info, **{k: seen[k] for k in ("exe", "uid", "exe_id") if seen.get(k) is not None},
                         **{k: seen[k] for k in ("ppid", "start") if k not in info and k in seen}, "gone": True}
-        inner = engine_store_dirs(info, dirs, owners=self._owners_seen(dirkeys), stores=self._stores) if sure else []
+        was = self._owners_seen(dirkeys)
+        counted = via in (self.deletes.slow if slow else self.deletes.by)
+        inner = set(engine_store_dirs(info, dirs, owners=was, stores=self._stores)) if sure else set()
         if inner:   # el motor de contenedores sin root, de su paquete, en las carpetas internas de su almacén: no cuentan
+            self.deletes.forget(keys, via, [k for k, p in at.items() if p in inner])
             dirs = [d for d in dirs if d not in inner]
             if len(dirs) < DELETE_DIRS:
                 return None
+        # tercera ronda (S15): escribir la mitad de lo que borra ya no evita el juicio (antes, escribir n/2 ficheros
+        # de basura lo tapaba); lo que además cifra lo juzga también la vía del cifrado, con otra huella
+        n, least = max(0, self.deletes.slow_net(via) if slow else self.deletes.net(via)), SLOW_MIN if slow else DELETE_MIN
+        if inner and counted and n < least:
+            return None
+        n = n or least
         uids = set(info.get("uids") or ([info["uid"]] if isinstance(info.get("uid"), int) else []))
-        shared = shared_trees(self.roots)
-        owners = set()
+        shared, owners = None, set()
+        common = {self._dir_paths.get(k) for k in dirkeys & self._dir_shared}
         for d in dirs:
-            if any(d == s_ or d.startswith(s_.rstrip("/") + "/") for s_ in shared) or _group_writable(d):
-                continue
             try:
-                owners.add(os.lstat(d).st_uid)
+                st = os.lstat(d)
+                owner, common_d = st.st_uid, bool(st.st_mode & 0o020)
+            except FileNotFoundError:              # ya no está: el que tenía mientras se borraba
+                owner, common_d = was.get(d), d in common
             except OSError:
                 continue
+            if owner is None or owner in uids or common_d:
+                continue
+            shared = shared_trees(self.roots) if shared is None else shared
+            if not any(d == s_ or d.startswith(s_.rstrip("/") + "/") for s_ in shared):
+                owners.add(owner)
         trees = {tree_of(d, self.roots) for d in dirs if not under_system(d)}
         system = sorted({next(r for r in SYSTEM_ROOTS if d == r or d.startswith(r + "/")) for d in dirs
                          if under_system(d)})
@@ -2372,6 +2569,7 @@ class Watch:
             self._marked_at = now
             self.mark(libc)   # montajes nuevos (un disco de datos que se monta después)
         self.mark_temp(libc)
+        meet_engines()
         if now - self._canary_at >= CANARY_CHECK_S:
             self._canary_at = now
             if self._canaries_moved():
@@ -2419,6 +2617,10 @@ class Watch:
             self._marked_at = self._canary_at = time.monotonic()
             if self._canaries_moved():
                 self.mark_canaries(libc)
+            try:
+                engines_running()
+            except Exception as err:  # noqa: BLE001 - sin ellos se comprueba al juzgar
+                vitals.swallowed("ransomware.engines_running", err)
             while not _stop.is_set():
                 try:
                     self._round(libc, poll)

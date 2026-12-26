@@ -124,6 +124,33 @@ def handle(finding: dict, enforce: bool = False, authorized: bool = False,
         _decision.now, _decision.blocks, _decision.blocks_read = prev, prev_blocks, prev_read
 
 
+FILES_MAX = 64     # los que se recuerdan de cada aviso
+
+
+def _more_files(finding: dict, entry: dict, outcome: dict) -> bool:
+    """El mismo programa quiso leer otro fichero que solo lee Arx: es el mismo aviso, pero se dice otra vez y los nombra todos.
+    Con los mismos ficheros, nada. ¿Cambió lo que se recuerda?"""
+    files = (finding.get("target") or {}).get("files")
+    if finding.get("kind") not in ("self_secrets_read", "self_tamper") or not isinstance(files, list):
+        return False
+    files = [str(f)[:4096] for f in files]
+    had = [] if outcome["new"] else list(entry.get("files") or [f for f in files if f in str(entry.get("detail"))])
+    more = [f for f in files if f not in had]
+    if not more or len(had) >= FILES_MAX:
+        return False
+    entry["files"] = (had + more)[:FILES_MAX]
+    if outcome["new"]:
+        return True
+    before = [f for f in had if f not in files]
+    outcome["renotify"] = "files"
+    outcome["detail"] = entry["detail"] = (finding.get("detail") or "") + (
+        tr("  · Before, also: {files}", files=", ".join(before)) if before else "")
+    for k in ("set", "item"):              # lo que se puede aceptar no se pierde
+        if finding.get(k) and not entry.get(k):
+            entry[k] = finding[k]
+    return True
+
+
 def _handle(finding: dict, enforce: bool = False, authorized: bool = False,
             cfg: dict | None = None, now=None) -> dict:
     """Decide y registra la respuesta a un hallazgo. Devuelve el desenlace.
@@ -212,6 +239,7 @@ def _handle(finding: dict, enforce: bool = False, authorized: bool = False,
             outcome["revision"] = burst.get("n")
             if burst.get("phase") in ("escalated", "closing"):
                 outcome["renotify"] = burst["phase"]  # lo que el barrido siguiente avisa aunque no sea nuevo
+        revised = _more_files(finding, entry, outcome) or revised
 
         reason = policy.protected_reason(finding, cfg) if tier == 1 else None
         if tier == 0:

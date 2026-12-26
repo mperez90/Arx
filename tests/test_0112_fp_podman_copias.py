@@ -98,8 +98,9 @@ class RootlessEngineStore(unittest.TestCase):
             k = b"k%d" % i
             self.w._dir_paths[k] = d
             self.keys.append(k)
-        procring.clear()
-        self.addCleanup(procring.clear)
+        for clear in (procring.clear, ransomware._engines.clear):
+            clear()
+            self.addCleanup(clear)
         self.conf = os.path.join(self.root, "storage.conf")
         for name, value in (("SUBUID", os.path.join(self.root, "sin-subuid")), ("STORAGE_CONF", (self.conf,))):
             p = mock.patch.object(ransomware, name, value)                                   # los del equipo, no
@@ -115,7 +116,7 @@ class RootlessEngineStore(unittest.TestCase):
     def exe(self, name):
         return os.path.join(self.bin, name)
 
-    def judge(self, keys, info, owners_others=True):
+    def judge(self, keys, info, owners_others=True, pid=5, via="p:5", slow=False):
         ransomware._pending.clear()
         from arx.modules import provenance, secretreads
         real_lstat = os.lstat
@@ -136,7 +137,7 @@ class RootlessEngineStore(unittest.TestCase):
                 mock.patch.object(ransomware, "canary_touched", return_value=False), \
                 mock.patch.object(ransomware.os, "lstat", lstat), \
                 mock.patch("pwd.getpwuid", lambda u: SimpleNamespace(pw_dir=self.home, pw_name="ana")):
-            return self.w.judge_deletes(5, set(keys), proc=lambda p_: dict(info), via="p:5")
+            return self.w.judge_deletes(pid, set(keys), proc=lambda p_: dict(info), via=via, slow=slow)
 
     def info(self, exe, ident_of=None):
         """Lo que _proc lee de él; `ident_of`: el fichero que corre de verdad, si no es el de esa ruta."""
@@ -166,6 +167,7 @@ class RootlessEngineStore(unittest.TestCase):
         # una sola carpeta fuera: lo de cualquier programa (bajo el umbral de directorios), no un pase por ser podman
         self.assertIsNone(self.judge(self.keys, self.info("/usr/bin/podman")))
         self.signed.pop(self.exe("podman"))                                  # no es el de su paquete (o cambió)
+        ransomware._engines.clear()
         self.assertIsNotNone(self.judge(self.keys[:4], self.info("/usr/bin/podman")))
 
     def test_another_file_where_its_package_put_podman_is_not_the_engine(self):
@@ -178,19 +180,20 @@ class RootlessEngineStore(unittest.TestCase):
         self.assertIsNotNone(self.judge(self.keys[:4], {**self.info("podman"), "exe_id": None}))   # sin saberlo, igual
 
     def test_a_store_elsewhere_counts_only_what_its_subordinate_ids_own(self):
-        """Con el almacén en otro sitio (storage.conf), solo los directorios cuyo dueño es uno de sus uid subordinados (los
-        de las capas); los de su propio uid, nunca, aunque tengan la forma de un almacén."""
-        elsewhere = os.path.join(self.root, "srv", "ana-capas")
+        """En lo demás de un almacén reconocido, solo los directorios cuyo dueño es uno de sus uid subordinados (los de las
+        capas); los de su propio uid, nunca. Los mismos fuera de un almacén, tampoco, sean de quien sean."""
+        elsewhere = os.path.join(self.graph, "otra")
+        loose = [os.path.join(self.root, "srv", "ana-capas", "overlay", "l%d" % i, "diff") for i in range(3)]
         layers = [os.path.join(elsewhere, "overlay", "l%d" % i, "diff") for i in range(3)]
         mine = [os.path.join(elsewhere, "overlay", "suyo%d" % i) for i in range(3)]
-        for d in layers + mine:
+        for d in layers + mine + loose:
             os.makedirs(d)
         real = os.lstat
 
         def lstat(p):
             st = real(p)
             return SimpleNamespace(**{k: getattr(st, k) for k in ("st_mode", "st_ino", "st_dev")},
-                                   st_uid=100005 if p in layers else st.st_uid)
+                                   st_uid=100005 if p in layers + loose else st.st_uid)
         from arx.modules import secretreads
         with mock.patch.object(secretreads, "_signed", lambda p: "podman"), \
                 mock.patch.object(ransomware.os, "lstat", lstat), \
@@ -198,6 +201,7 @@ class RootlessEngineStore(unittest.TestCase):
                 mock.patch("pwd.getpwuid", side_effect=lambda u: SimpleNamespace(pw_dir=self.home, pw_name="ana") if u == self.uid
                            else (_ for _ in ()).throw(KeyError(u))):
             self.assertEqual(sorted(ransomware.engine_store_dirs(self.info("podman"), layers + mine)), sorted(layers))
+            self.assertEqual(ransomware.engine_store_dirs(self.info("podman"), loose), [])
             self.assertEqual(ransomware.engine_store_dirs(self.info("rm"), layers), [])
             with mock.patch.object(ransomware, "_subuid_ranges", lambda u: []):
                 self.assertEqual(ransomware.engine_store_dirs(self.info("podman"), layers), [])
@@ -411,8 +415,8 @@ class RootlessEngineStore(unittest.TestCase):
         self.assertEqual(list(self.w._stores), [self.graph])
 
     def test_a_layer_already_gone_is_of_who_it_was_seen_to_be(self):
-        """Fuera de un almacén reconocido: el dueño visto mientras se borraba o el de encima; sin saberlo, se juzga."""
-        base = os.path.join(self.root, "srv", "capas")
+        """En lo demás de su almacén: el dueño visto mientras se borraba o el de encima; sin saberlo, se juzga."""
+        base = os.path.join(self.graph, "otra")
         gone = [os.path.join(base, "overlay", "l%d" % i) for i in range(3)]
         os.makedirs(os.path.join(base, "overlay"))
         real = os.lstat
@@ -469,9 +473,239 @@ class RootlessEngineStore(unittest.TestCase):
         for name in ("rm", "podman"):                                          # ni otro programa ni el otro motor
             self.assertIsNotNone(self.judge(keys[:3], self.info(name)))
         self.signed.pop(self.exe("dockerd"))
+        ransomware._engines.clear()
         self.assertIsNotNone(self.judge(keys[:3], self.info("dockerd")))
         os.unlink(os.path.join(self.graph, "engine-id"))                       # sin la forma de un almacén
         self.assertIsNotNone(self.judge(keys[:3], self.info("containerd")))
+
+    # ── los volúmenes, y lo que se cuenta ─────────────────────────────────────
+
+    def folders(self, names, tag, base=None):
+        """Carpetas de la otra cuenta (o en `base`); sus claves."""
+        keys = []
+        for i, name in enumerate(names):
+            d = os.path.join(base or os.path.dirname(self.other), name)
+            os.makedirs(d, exist_ok=True)
+            k = tag + b"%d" % i
+            self.w._dir_paths[k] = d
+            keys.append(k)
+        return keys
+
+    def clocked(self):
+        clock = [5000.0]
+        self.w.deletes = ransomware.Deletes(now=lambda: clock[0])
+        return clock
+
+    def erase(self, keys, n, info, pid=5, also=("u:1001",)):
+        """`n` borrados de ese proceso repartidos entre esas carpetas; lo que dijo cada juicio (¿hubo aviso?)."""
+        said = []
+        for i in range(n):
+            hit = self.w.deletes.add((f"p:{pid}", *also), ransomware.FAN_DELETE, keys[i % len(keys)])
+            if hit:
+                said.append(self.judge(hit[1], info, pid=pid, via=hit[0], slow=len(hit) > 2))
+        return said
+
+    def test_volumes_are_data_whoever_owns_them_and_however_the_store_is_known(self):
+        """Los de sus uid subordinados (una base de datos en un contenedor) también, y los de fuera montados en él."""
+        from arx.modules import secretreads
+        away = os.path.join(self.root, "srv", "capas")
+        self.store_at(away)
+        self.graph = os.path.join(self.home, ".local", "share", "containers", "storage")
+        self.declare(f'[storage]\nrootless_storage_path = "{away}"\n')
+        seen = os.path.join(self.root, "srv", "visto")
+        lists = [[os.path.join(g, "volumes", v, "_data") for v in "abc"] for g in (self.graph, away)]
+        lists.append([os.path.join(self.root, "srv", "datos", v) for v in "abc"])
+        for d in sum(lists, []) + [seen]:
+            os.makedirs(d)
+        real = os.lstat
+
+        def lstat(p):
+            st = real(p)
+            sub = "/volumes/" in p or "/datos/" in p
+            return SimpleNamespace(st_mode=st.st_mode, st_ino=st.st_ino, st_dev=st.st_dev, st_uid=100005 if sub else self.uid)
+        with mock.patch.object(secretreads, "_signed", lambda p: "podman"), mock.patch.object(ransomware.os, "lstat", lstat), \
+                mock.patch.object(ransomware, "_subordinate", lambda o, r: 100000 <= o < 165536), \
+                mock.patch.object(ransomware, "_subuid_ranges", lambda u: [(100000, 65536)]), \
+                mock.patch("pwd.getpwuid", lambda u: SimpleNamespace(pw_dir=self.home, pw_name="ana")):
+            self.assertEqual(len({g for g, _i in ransomware._engine_places(self.uid)}), 2)
+            for dirs in lists:
+                with self.subTest(dirs=dirs[0]):
+                    self.assertEqual(ransomware.engine_store_dirs(self.info("podman"), dirs), [])
+            os.unlink(self.form)                                               # y con su índice solo visto cambiar
+            stores = {self.graph: (time.monotonic(), self.uid)}
+            self.assertEqual(ransomware.engine_store_dirs(self.info("podman"), lists[0], stores=stores), [])
+
+    def test_a_judgment_without_alert_leaves_nothing_flagged(self):
+        """Lo que se juzga sin aviso no calla lo siguiente de la misma sesión o cuenta."""
+        clock = self.clocked()
+        others = self.folders(("fotos", "facturas", "cartas"), b"x")
+        self.assertFalse(any(self.erase(self.keys[:3], 60, self.info("podman"))))
+        self.assertEqual(dict(self.w.deletes.flagged), {})
+        clock[0] += 5
+        said = self.erase(others, 60, self.info("rm"), pid=6)
+        self.assertEqual(sum(1 for f in said if f), 1)                         # uno, y desde ahí señalado
+        self.assertLessEqual({"p:6", "u:1001"}, set(self.w.deletes.flagged))
+
+    def test_the_same_process_is_judged_again_when_it_goes_on_elsewhere(self):
+        self.clocked()
+        others = self.folders(("fotos", "facturas", "cartas"), b"x")
+        self.assertFalse(any(self.erase(self.keys[:3], 60, self.info("podman"))))
+        self.assertTrue(any(self.erase(others, 60, self.info("podman"))))
+
+    def test_a_deletion_of_its_own_is_judged_again_only_after_as_many_more(self):
+        self.clocked()
+        own = self.folders(("a", "b", "c"), b"m", base=os.path.join(self.home, "docs"))
+        said = self.erase(own, ransomware.DELETE_MIN * 3, self.info("rm"), also=())
+        self.assertEqual(said, [None] * 3)
+
+    def test_many_folders_of_the_store_and_some_outside_it(self):
+        layers = self.folders([f"l{i}" for i in range(400)], b"s", base=os.path.join(self.graph, "overlay"))
+        others = self.folders(("fotos", "facturas", "cartas"), b"x")
+        f = self.judge(layers + others, self.info("podman"))
+        self.assertEqual(f["kind"], "data_destruction")
+
+    def test_the_total_told_is_of_what_was_judged(self):
+        self.clocked()
+        others = self.folders(("fotos", "facturas", "cartas"), b"x")
+        d = self.w.deletes
+        for i in range(39):
+            self.assertIsNone(d.add(("p:5",), ransomware.FAN_DELETE, others[i % 3]))
+        for i in range(200):                                                   # su almacén, sin juzgar todavía
+            d.wait["p:5"] = 1000
+            d.add(("p:5",), ransomware.FAN_DELETE, self.keys[i % 3])
+        d.wait.clear()
+        hit = d.add(("p:5",), ransomware.FAN_DELETE, others[0])
+        f = self.judge(hit[1], self.info("podman"))
+        self.assertIn("40", f["detail"])
+        self.assertNotIn("240", f["detail"])
+
+    def test_the_engine_s_own_work_is_not_added_up(self):
+        def count(keys, name, pid):
+            rows = [(ransomware.FAN_DELETE, pid, k, "x") for k in keys]
+            with mock.patch.object(ransomware, "parse_fid", lambda data: rows), \
+                    mock.patch.object(self.w, "_outside", lambda key: False), \
+                    mock.patch.object(self.w, "_keys_of", lambda p, proc: (f"p:{p}",)), \
+                    mock.patch("pwd.getpwuid", lambda u: SimpleNamespace(pw_dir=self.home, pw_name="ana")), \
+                    mock.patch.object(ransomware, "_owned", lambda *a, **k: True), \
+                    mock.patch("arx.modules.secretreads._signed", lambda p: self.signed.get(p)):
+                self.w._count_deletes(b"", lambda p: {**self.info(name), "pid": p}, None, {})
+            return self.w.deletes.net(f"p:{pid}")
+        self.assertEqual(count(self.keys[:4], "podman", 5), 0)
+        self.assertEqual(count(self.keys[:4], "rm", 6), 4)
+        self.assertEqual(count(self.keys[4:], "podman", 5), 1)                 # fuera de su almacén, sí
+
+    def test_whose_a_folder_was_when_it_is_no_longer_there(self):
+        keys = self.folders(("fotos", "facturas", "cartas"), b"x")
+        for k in keys:
+            os.rmdir(self.w._dir_paths[k])
+        self.assertIsNone(self.judge(keys, self.info("rm")))                   # no se sabe de quién era
+        self.w._dir_owners.update(dict.fromkeys(keys, self.uid + 1))
+        self.assertEqual(self.judge(keys, self.info("rm"))["kind"], "data_destruction")
+        self.w._dir_shared.update(keys)                                        # su grupo escribía ahí
+        self.assertIsNone(self.judge(keys, self.info("rm")))
+
+    def test_of_a_folder_made_again_the_last_one_seen_counts(self):
+        d = os.path.join(self.root, "uno")
+        for k, owner in ((b"n", 7), (b"a", 8), (b"z", 9)):
+            self.w._dir_paths[k], self.w._dir_owners[k] = d, owner
+        for keys in ([b"n", b"a", b"z"], [b"z", b"a", b"n"]):
+            self.assertEqual(self.w._owners_seen(keys), {d: 9})
+
+    def test_the_name_asked_for_is_of_its_own_first_deletion(self):
+        """Con la cuenta de la sesión, que empezó otro proceso antes."""
+        asked, clock = [], self.clocked()
+        for i in range(20):
+            self.w.deletes.add(("p:4", "c:s"), ransomware.FAN_DELETE, b"k%d" % (i % 3))
+        clock[0] += 12
+        for i in range(10):
+            self.w.deletes.add(("p:5", "c:s"), ransomware.FAN_DELETE, b"k%d" % (i % 3))
+        with mock.patch.object(procring, "name_of", lambda pid, at=None: asked.append(at) or None):
+            self.judge(self.keys[:4], {"pid": 5, "cgroup": ""}, via="c:s")
+        self.assertAlmostEqual(asked[0], time.time(), delta=2.0)
+
+    def test_the_slow_count_knows_its_first_deletion(self):
+        clock = self.clocked()
+        for i in range(20):
+            self.w.deletes.add(("u:1",), ransomware.FAN_DELETE, b"k%d" % (i % 5))
+            if i < 10:
+                continue
+            clock[0] += 100
+        self.w.deletes.by.clear()
+        self.assertEqual(self.w.deletes.first_at("u:1"), 5000.0)
+
+    def test_the_table_and_the_file_of_a_declaration(self):
+        with mock.patch("pwd.getpwuid", lambda u: SimpleNamespace(pw_dir="/home/ana", pw_name="ana")):
+            for table in ("[ storage ]", "  [storage] # la de siempre", '["storage"]'):
+                self.declare(f'{table}\nrootless_storage_path = "/srv/x"\n')
+                self.assertEqual(ransomware._declared_stores(1001), ["/srv/x"], table)
+            package = os.path.join(self.root, "paquete.conf")
+            with open(package, "w") as f:
+                f.write('[storage]\nrootless_storage_path = "/srv/paquete"\n')
+            with mock.patch.object(ransomware, "STORAGE_CONF", (self.conf, package)):
+                self.assertEqual(ransomware._declared_stores(1001), ["/srv/x"])   # el del equipo tapa al del paquete
+                os.unlink(self.conf)
+                self.assertEqual(ransomware._declared_stores(1001), ["/srv/paquete"])
+
+    # ── el motor ya comprobado ────────────────────────────────────────────────
+
+    def update(self, name="podman"):
+        """El paquete se actualiza: otro fichero en la misma ruta."""
+        new = self.exe(name) + ".nuevo"
+        open(new, "w").close()
+        os.replace(new, self.exe(name))
+
+    def test_an_engine_already_checked_is_the_same_after_its_package_is_updated(self):
+        running = self.info("podman")
+        self.assertIsNone(self.judge(self.keys[:4], running))
+        self.update()
+        self.assertIsNone(self.judge(self.keys[:4], running))
+        self.assertIsNotNone(self.judge(self.keys[:4], {**running, "start": 2}))   # otro proceso con ese fichero
+        self.assertIsNotNone(self.judge(self.keys[:4], {**running, "exe_id": [1, 2]}))
+
+    def test_an_engine_is_checked_when_it_starts(self):
+        running = self.info("podman")
+        st = SimpleNamespace(st_dev=running["exe_id"][0], st_ino=running["exe_id"][1])
+        with mock.patch.object(procring, "_exe", lambda pid: running["exe"]), \
+                mock.patch.object(procring.fusefence, "stat_proc_exe", lambda pid: st):
+            procring._note_name(5, 1, 1, time.time())
+        self.assertEqual(len(procring.engines_run), 1)
+        procring.engines_run[0]["uid"] = self.uid                              # aquí no hay /proc que lo diga
+        with mock.patch("arx.modules.secretreads._signed", lambda p: self.signed.get(p)):
+            ransomware.meet_engines()
+        self.assertFalse(procring.engines_run)
+        self.update()
+        self.assertIsNone(self.judge(self.keys[:4], running))
+
+    def test_the_checked_engines_outlive_a_restart_of_arx_and_not_one_of_the_machine(self):
+        from arx.modules import actionlog
+        alive = {(5, 1, 8, 9), (6, 1, 8, 9)}
+        ransomware._engines.update(dict.fromkeys([(5, 1, 8, 9), (7, 1, 8, 9)]))
+        with mock.patch.object(actionlog, "boot_id", lambda: "b1"), mock.patch.object(ransomware, "_engines_read", [True]):
+            kept = ransomware.engines_keep(dict)
+        for boot, want in (("b1", [(5, 1, 8, 9)]), ("b2", []), ("?", [])):
+            ransomware._engines.clear()
+            with mock.patch.object(actionlog, "boot_id", lambda b=boot: b), \
+                    mock.patch.object(ransomware, "_engines_read", [False]), \
+                    mock.patch.object(ransomware, "_engine_alive", lambda run: run in alive):
+                ransomware.engines_keep(lambda: {"engines": kept})
+            self.assertEqual(list(ransomware._engines), want, boot)
+
+    def test_the_checked_engines_are_a_few_and_the_gone_leave_first(self):
+        with mock.patch.object(ransomware, "_engine_alive", lambda run: run[0] == 0):
+            for pid in range(ransomware.ENGINES_MAX * 3):
+                ransomware._engine_known((pid, 1, 8, 9))
+        self.assertLessEqual(len(ransomware._engines), ransomware.ENGINES_MAX)
+        self.assertIn((0, 1, 8, 9), ransomware._engines)
+
+    def test_alive_is_the_same_process_with_the_same_file(self):
+        st = SimpleNamespace(st_dev=8, st_ino=9)
+        with mock.patch.object(ransomware.fusefence, "stat_proc_exe", lambda pid: st), \
+                mock.patch.object(procring, "_stat", lambda pid: (1, 77)):
+            self.assertTrue(ransomware._engine_alive((5, 77, 8, 9)))
+            self.assertFalse(ransomware._engine_alive((5, 78, 8, 9)))
+            self.assertFalse(ransomware._engine_alive((5, 77, 8, 10)))
+        with mock.patch.object(ransomware.fusefence, "stat_proc_exe", lambda pid: None):
+            self.assertFalse(ransomware._engine_alive((5, 77, 8, 9)))
 
 
 if __name__ == "__main__":

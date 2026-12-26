@@ -14053,6 +14053,8 @@ ES = {
         "arx scan como root, fuera de un contenedor que prohíba los espacios de nombres:  sudo arx scan <fichero>",
     "{n} YARA rules file(s), judged by the yara program, without privileges, network or other files":
         "{n} fichero(s) de reglas YARA, juzgados por el programa yara, sin privilegios, red ni más ficheros",
+    "  · Before, also: {files}":
+        "  · Antes, también: {files}",
     "read {files}, which only Arx's gate opens":
         "leer {files}, que solo abre el gate de Arx",
     "only Arx's gate opens the secrets of the accounts' codes and the keys Arx signs with":

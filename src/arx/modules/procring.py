@@ -25,6 +25,7 @@ instante: desde su exec (con 2 s de margen de reloj hacia atrás) hasta su salid
 """
 from __future__ import annotations
 
+import collections
 import os
 import re
 import threading
@@ -58,6 +59,7 @@ _by_pid: dict = {}    # pid → [claves], las más recientes al final
 NAMES_TTL_S = 600
 NAMES_MAX = 8192
 _names: dict = {}
+engines_run: collections.deque = collections.deque(maxlen=64)   # los motores de contenedores recién ejecutados (ransomware.meet_engines)
 
 
 def clear() -> None:
@@ -65,6 +67,7 @@ def clear() -> None:
         _ring.clear()
         _by_pid.clear()
         _names.clear()
+        engines_run.clear()
 
 
 # ── lo que se lee de /proc (aparte, para poder simularlo) ────────────────────
@@ -205,6 +208,8 @@ def _note_name(pid: int, ppid: int, start: int, now: float) -> None:
         rows = [r for r in _names.get(pid, []) if now - r[4] <= NAMES_TTL_S and r[0] != start][-3:]
         rows.append([start, exe, uid, ppid, now, None, ident])
         _names[pid] = rows
+        if ident:
+            engines_run.append({"pid": pid, "start": start, "exe": exe, "uid": uid, "exe_id": ident})
 
 
 def name_of(pid: int, at: float | None = None) -> dict | None:

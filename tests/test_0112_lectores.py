@@ -1236,6 +1236,29 @@ class TheKeysArxSignsWith(_Server):
         again = self.on("node.key")
         self.assertEqual(again["fp_key"], first["fp_key"])
 
+    def test_another_file_of_the_same_program_is_told_again_with_all_of_them(self):
+        """El mismo aviso, dicho otra vez con todos los nombres; con los mismos ficheros, uno solo."""
+        from arx.modules import response
+        for exe in ("/usr/bin/restic", "/usr/bin/x-de-nadie"):
+            with self.subTest(exe=exe):
+                first = response.handle(self.on("node.key", exe))
+                self.assertTrue(first["new"])
+                self.assertFalse(response.handle(self.on("node.key", exe)).get("renotify"))
+                other = self.on("witness.key", exe)
+                again = response.handle(other)
+                self.assertEqual((again["fp"], again["new"], again.get("renotify")), (first["fp"], False, "files"))
+                for name in ("node.key", "witness.key"):
+                    self.assertIn(name, again["detail"])
+                    self.assertFalse(response.handle(self.on(name, exe)).get("renotify"), name)
+
+    def test_the_tries_on_one_file_add_up(self):
+        for exe in ("/usr/bin/restic", "/usr/bin/x-de-nadie"):
+            e = {**self.ev(exe, codes=False), "target": self.ino["node.key"], "n": 2}
+            got = selfprotect.findings([dict(e) for _ in range(3)])
+            self.assertEqual(len(got), 1)
+            self.assertIn("6 ", got[0]["detail"], exe)
+            self.assertIn("node.key", got[0]["detail"])
+
     def test_a_backup_tool_is_one_alert_with_all_it_hit_and_excludes_them_all(self):
         """FP (copias): borg, restic o rsnapshot que tropiezan con los códigos y con las llaves de una vez: un aviso,
         con todos, sin «arx accept» (con una llave de Arx no vale) y la línea que excluye toda la lista del núcleo,
