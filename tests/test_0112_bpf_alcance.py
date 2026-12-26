@@ -21,7 +21,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 sys.path.insert(0, os.path.dirname(__file__))
 
 from arx.modules import (bindtrace, bpfgrant, bpflsm, doctor, execscript, kbrake, kguard, kshield, modguard,  # noqa: E402
-                         ownmark, piprun, readerlog, selfprotect, smbprobe, sysctlguard, webopen)
+                         ownmark, piprun, readerlog, sealedcopy, selfprotect, smbprobe, sysctlguard, webopen)
 from test_0112_lim_kernel import OFF  # noqa: E402
 
 
@@ -115,6 +115,7 @@ OWN = _keys(kguard.KernelCover.__init__)
 SESSION = _keys(kguard.SessionMaps.fds_dict)
 SHIELD = _keys(kshield.ShieldMaps.fds_dict)
 LINEAGE = _keys(kshield.Lineage.fds_dict)
+COPIES = _keys(sealedcopy.Answers.fds_dict)
 
 
 def _fds(names, base=3) -> dict:
@@ -123,21 +124,23 @@ def _fds(names, base=3) -> dict:
 
 def kguard_fdsets():
     """Cada combinación que KernelCover puede pasar: escudo (sí/no) × linaje (sí/no) × pending (solo con linaje) ×
-    fcaps (sí/no)."""
+    fcaps (sí/no) × los de las copias selladas (solo con escudo)."""
     import itertools
-    for shield, lineage, pending, fcaps in itertools.product((True, False), repeat=4):
-        if pending and not lineage:
+    for shield, lineage, pending, fcaps, copies in itertools.product((True, False), repeat=5):
+        if pending and not lineage or copies and not shield:
             continue
         d = _fds(OWN + tuple(k for k in SESSION if k != "fcaps"))
         if fcaps:
             d["fcaps"] = 90
         if shield:
             d.update(_fds(SHIELD, 40))
+        if copies:
+            d.update(_fds(COPIES, 70))
         if lineage:
             d.update(credexp=60, shield_state=61)
         if pending:
             d["pending"] = 62
-        yield f"escudo={shield} linaje={lineage} pending={pending} fcaps={fcaps}", d, shield, lineage
+        yield f"escudo={shield} linaje={lineage} pending={pending} fcaps={fcaps} copias={copies}", d, shield, lineage
 
 
 # lockdown_reason como los dan los núcleos con el gancho (5.11-5.13 aún sin los dos de BPF)
@@ -237,7 +240,7 @@ def sweep(check=None, extra: dict | None = None) -> tuple[list, list]:
         for bt in (None, btrfs):
             for by in (None, 7):
                 run(f"gate, por carpeta loop={loop} btrfs={bt is not None} por cuenta={by is not None}",
-                    lambda lo=loop, b_=bt, y=by: bpflsm.program({**known, "btrfs": b_}, 3, 4, 5, 6, 8, 9, 10, loop=lo, by_fd=y))
+                    lambda lo=loop, b_=bt, y=by: bpflsm.program({**known, "btrfs": b_}, 3, 4, 5, 6, 8, 10, loop=lo, by_fd=y))
     for build in (bpflsm.cgfile_program, bpflsm.mkdir_program, bpflsm.setattr_program):
         run(build.__name__, lambda b_=build: b_(off, 3, 4, 5, 6))
     for arg in (0, 1):
@@ -296,9 +299,9 @@ def sweep(check=None, extra: dict | None = None) -> tuple[list, list]:
     for bt in (None, AnyOff(extra)):
         zoff = AnyOff({**extra, "walk": AnyOff(extra), "btrfs": bt})
         for loop in (bpflsm.ZONE_LOOP_DEPTH, 0):
-            for zsub, zdeep, hb in ((None, None, None), (9, None, None), (9, 10, 11), (None, 10, None)):
-                run(f"gate zonas loop={loop} btrfs={bt is not None} zsub={zsub} zdeep={zdeep} hb={hb}",
-                    lambda o=zoff, lp=loop, s=zsub, d=zdeep, h=hb: bpflsm.program(o, 3, 4, 5, h, 8, s, d, lp))
+            for zdeep, hb in ((None, None), (10, 11), (10, None)):
+                run(f"gate zonas loop={loop} btrfs={bt is not None} zdeep={zdeep} hb={hb}",
+                    lambda o=zoff, lp=loop, d=zdeep, h=hb: bpflsm.program(o, 3, 4, 5, h, 8, d, lp))
     # el resto del freno de los árboles valiosos: los ganchos de traza, la variante sin el kfunc, los guardas
     for kind in ("mkdir", "mkwrite", "mprotect"):
         run(f"valuable {kind}", lambda k=kind: kshield.valuable_program(FO, AnyFds(), k, 0))
@@ -372,11 +375,12 @@ class EveryProgram(unittest.TestCase):
         self.assertEqual(bad, [])
 
     def test_runtime_exception_without_hash_has_no_dead_block(self):
-        """El caso que se escapó: sin dormir (o sin `hashes`) y con la excepción por inodo para quien administra."""
-        fds = next(d for _n, d, s, lin in kguard_fdsets() if s and lin)
-        for hook in kshield.SLEEPABLE:
-            for f in ({**fds, "_sleepable": False}, {k: v for k, v in fds.items() if k != "hashes"}):
-                self.assertEqual(cfg_problems(kguard.program(hook, OFF, f)), [], hook)
+        """El caso que se escapó: sin dormir (o sin `hashes`), con y sin quien compare las copias selladas."""
+        self.assertEqual(len(COPIES), 3)
+        for _n, fds, shield, _lin in kguard_fdsets():
+            for hook in kshield.SLEEPABLE if shield else ():
+                for f in ({**fds, "_sleepable": False}, {k: v for k, v in fds.items() if k != "hashes"}):
+                    self.assertEqual(cfg_problems(kguard.program(hook, OFF, f)), [], hook)
 
 
 class TheMarks(unittest.TestCase):
@@ -513,7 +517,7 @@ class NotSilent(unittest.TestCase):
                        modes={"setuid": "full", "ptrace": "nolu", "memexec": "full", "setgroups": "full"},
                        why={"setuid": "loaded without the exemption for learned file capabilities",
                             "ptrace": "loaded without the login session (only records): EACCES",
-                            "memexec": "loaded without the content check of runtimes",
+                            "memexec": "a note of its own",
                             "setgroups": "watched at commit_creds (fentry): this kernel has no task_fix_setgroups"},
                        retried={"setuid": "loaded without the exemption for learned file capabilities",
                                 "ptrace": "loaded without the login session (only records): EACCES",

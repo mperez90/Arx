@@ -193,18 +193,23 @@ if [ "$image" = ubuntu-22.04-hybrid ]; then
   vm 'test "$(stat -f -c %T /sys/fs/cgroup /sys/fs/cgroup/unified | tr "\n" " ")" = "tmpfs cgroup2fs "'
 fi
 
-# setcap, y los sistemas de ficheros que se prueban
+# setcap, los sistemas de ficheros que se prueban y un runtime de contenedores para arrancar uno de verdad (en el núcleo
+# más viejo, también con Docker); donde corre todo el trabajo root, además lo que piden sus pruebas
+case $image in
+  debian-13) pkgs="runc nftables util-linux openssh-client" ;;
+  ubuntu-22.04*) pkgs="runc docker.io busybox-static" ;;
+  debian-* | ubuntu-*) pkgs="runc" ;;
+  fedora) pkgs="runc crun" ;;
+  rocky-*) pkgs="crun" ;;
+esac
 case $image in
   debian-* | ubuntu-*)
-    vm 'sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -q libcap2-bin e2fsprogs xfsprogs btrfs-progs >/dev/null'
+    vm "sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -q libcap2-bin e2fsprogs xfsprogs btrfs-progs $pkgs >/dev/null"
     ;;
-  fedora | rocky-*)
-    vm 'sudo dnf -y -q install libcap e2fsprogs xfsprogs >/dev/null'
+  *)
+    vm "sudo dnf -y -q install libcap e2fsprogs xfsprogs $pkgs >/dev/null"
     ;;
 esac
-if [ "$image" = debian-13 ]; then
-  vm 'sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -q nftables runc util-linux openssh-client >/dev/null'
-fi
 vm 'sudo useradd -m arxlimk'
 vm 'sudo useradd -m arxcobk'
 # ARX_CI_CONTAINERS=1 (kernels.yml): lo que tenga la imagen para contenedores (docker, podman sin root, systemd-nspawn),

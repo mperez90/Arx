@@ -113,6 +113,7 @@ HELPER_PROBE_READ_KERNEL = 113
 HELPER_CURRENT_TASK_BTF = 158
 HELPER_KTIME_BOOT = 125
 HELPER_IMA_FILE_HASH = 193
+HELPER_INODE_STORAGE_GET, HELPER_SEND_SIGNAL, HELPER_RINGBUF_OUTPUT = 145, 109, 130
 BPF_F_SLEEPABLE = 1 << 4
 BPF_F_NO_PREALLOC = 1
 BPF_PROG_TYPE_RAW_TRACEPOINT = 17
@@ -135,6 +136,17 @@ PK = -512                 # la clave de un par (ejecutable, biblioteca) de suidm
 # servicio o un administrador, nunca para una sesión que no administra. El filtro no sabe aún la clase: deja la política
 # solo para C_NONADMIN y este bit en [P]; kguard, ya con la clase, deja pasar sin registro a las demás
 PX_EXEMPT = 1 << 8
+# La copia sellada que ejecuta un runtime verificado, donde el núcleo no resume ficheros (sin bpf_ima_file_hash, o sin
+# IMA) o su resumen no es el de uno de este equipo (el de dentro de un contenedor): la compara el gate antes de que corra nada de ella (sealedcopy), y lo que resulte queda en su propio inodo
+PX_ASK = 1 << 9
+COPY_OK, COPY_NO = 1, 2                   # cualquier otro valor: desde cuándo espera (ktime, ns); 0, aún no se preguntó
+COPY_WAIT_NS = 2_000_000_000              # lo que espera, como mucho, y lo que vale el último latido de quien contesta
+COPY_ASK = 24                             # lo que se le pregunta: tgid, inodo, dispositivo << 32 | padre
+# Entre una vuelta y la siguiente pasa esto dentro del programa, para que la espera sean pocas llamadas: mira el reloj de 64
+# en 64 veces (el verificador recorre cada vuelta del bucle), con un tope de vueltas
+COPY_PAUSE_NS, PAUSE_READS, PAUSE_ROUNDS = 250_000, 64, 200
+ERESTARTNOINTR = 513
+RB_FORCE_WAKEUP = 2
 PV = -480                 # (cred nueva, identidad) pendiente de un setuid: [-480, -464) (solo en setuid, sin suidmap)
 
 
@@ -205,6 +217,7 @@ def offsets(btf: b.BTF) -> dict:
            "pid_level": m("pid", "level"), "fs_root": m("fs_struct", "root"),
            "mnt_ns": m("nsproxy", "mnt_ns"), "mntns_inum": _mntns_inum(btf),
            "vfs_sb": m("vfsmount", "mnt_sb"), "sock_sk": m("socket", "sk"),
+           "file_hash": "BPF_FUNC_ima_file_hash" in enum_values(btf, "bpf_func_id"),       # 5.18+
            "lockdown": enum_values(btf, "lockdown_reason"), "map_id": m("bpf_map", "id"),
            # revisión de L1 (#16): el idmap del montaje (6.3+: mnt_idmap; 5.12-6.2: mnt_userns; antes no hay)
            "mnt_idmap": m("vfsmount", "mnt_idmap") if m("vfsmount", "mnt_idmap") is not None else
@@ -426,29 +439,28 @@ def _sealed(off: dict, inode_reg: int, no: str, tag: str) -> list:
 
 
 def _runtime_ok(off: dict, fds: dict, file_reg: int, inode_reg: int, yes: str, tag: str,
-                sleepable: bool, by_inode: str | None = None) -> list:
-    """La excepción de runc (CVE-2019-5736): sellado y, o su contenido es el de un runtime verificado (resumen del
-    propio núcleo, solo en un programa dormible con bpf_ima_file_hash), o lo ejecuta un runtime verificado (por su
-    inodo). Guarda el inodo aceptado en `anon_ok` para que el mapeo del cargador del núcleo no lo vuelva a resumir.
+                sleepable: bool, ask: str | None = None) -> list:
+    """La excepción de runc (CVE-2019-5736): sellado y con el contenido de un runtime verificado, resumido por el propio
+    núcleo (solo en un programa dormible con bpf_ima_file_hash). Guarda el inodo aceptado en `anon_ok` para que el mapeo
+    del cargador del núcleo no lo vuelva a resumir. Donde el núcleo no resume (sin el ayudante, o -EOPNOTSUPP: sin IMA)
+    o ese resumen no es el de un runtime de este equipo (el de un Docker dentro de un contenedor), a `ask` si quien lo
+    ejecuta es un runtime verificado (por su inodo): el contenido lo compara el gate con el de ese programa.
     Usa r0-r5, r8 (inodo en `inode_reg`, fichero en `file_reg`: registros que se conservan, r6-r9)."""
+    hashed = sleepable and "hashes" in fds
+    if not hashed and not ask:
+        return []
     out = [*_sealed(off, inode_reg, f"{tag}_rt_no", tag)]
-    if sleepable and "hashes" in fds:
+    if hashed:
         out += [*[b.st_dw(10, HB + i, 0) for i in range(0, 64, 8)],
                 b.mov_reg(1, file_reg), b.mov_reg(2, 10), b.add_imm(2, HB), b.mov_imm(3, 64),
-                # revisión de L1 (#13): un fallo del resumen ya no da la excepción por inodo; solo -EOPNOTSUPP (un
-                # núcleo sin IMA, donde el ayudante existe pero nunca resume) vuelve a la del inodo
-                b.call(HELPER_IMA_FILE_HASH), ("jgt_imm", 0, 0x7FFFFFFF, f"{tag}_rt_err"),
+                # revisión de L1 (#13): un resumen que falla no es una excepción
+                b.call(HELPER_IMA_FILE_HASH), ("jgt_imm", 0, 0x7FFFFFFF, f"{tag}_rt_err" if ask else f"{tag}_rt_no"),
                 b.ld_map_fd(1, fds["hashes"]), b.mov_reg(2, 10), b.add_imm(2, HB), b.call(b.HELPER_MAP_LOOKUP),
-                ("jne_imm", 0, 0, f"{tag}_rt_yes"), ("ja", f"{tag}_rt_no"),
-                f"{tag}_rt_err", ("jne_imm", 0, -95, f"{tag}_rt_no")]
-    # el runtime por su inodo (no por el contenido): a `by_inode` si se da (la excepción no vale para quien no
-    # administra: un runc suyo se puede manipular con ptrace); el contenido verificado vale para todos
-    out += [f"{tag}_rt_exe", *exempt(off, fds, X_RUNTIME, by_inode or f"{tag}_rt_yes", f"{tag}_rx"),
-            ("ja", f"{tag}_rt_no")]
-    # Sin el resumen (programa no dormible, o sin el mapa `hashes`) y con la excepción por inodo llevada a `by_inode`,
-    # nada salta a «_rt_yes»: el verificador rechaza el programa ENTERO por código inalcanzable («unreachable insn»).
-    # Ese bloque solo se emite si algo llega a él (tests/test_0112_bpf_alcance.py).
-    if (sleepable and "hashes" in fds) or not by_inode:
+                ("jne_imm", 0, 0, f"{tag}_rt_yes"), ("ja", f"{tag}_rt_who" if ask else f"{tag}_rt_no"),
+                *([f"{tag}_rt_err", ("jne_imm", 0, -95, f"{tag}_rt_no"), f"{tag}_rt_who"] if ask else [])]
+    if ask:
+        out += [*exempt(off, fds, X_RUNTIME, ask, f"{tag}_rx"), ("ja", f"{tag}_rt_no")]
+    if hashed:
         out += [f"{tag}_rt_yes"]
         if "anon_ok" in fds:
             out += [b.stx_dw(10, inode_reg, CK), b.ldx_dw(2, inode_reg, off["i_ino"]), b.stx_dw(10, 2, CV),
@@ -456,6 +468,65 @@ def _runtime_ok(off: dict, fds: dict, file_reg: int, inode_reg: int, yes: str, t
                     b.add_imm(3, CV), b.mov_imm(4, b.BPF_ANY), b.call(b.HELPER_MAP_UPDATE)]
         out += [("ja", yes)]
     return out + [f"{tag}_rt_no"]
+
+
+def _copy_ok(fds: dict, inode_reg: int, yes: str, tag: str) -> list:
+    """¿Dio ya el gate por buena esa copia sellada? Es para el mapeo del cargador. Usa r0-r4."""
+    if "copies" not in fds:
+        return []
+    return [b.ld_map_fd(1, fds["copies"]), b.mov_reg(2, inode_reg), b.mov_imm(3, 0), b.mov_imm(4, 0),
+            b.call(HELPER_INODE_STORAGE_GET), ("jeq_imm", 0, 0, f"{tag}_nocopy"),
+            b.ldx_dw(1, 0, 0), ("jeq_imm", 1, COPY_OK, yes), f"{tag}_nocopy"]
+
+
+def copy_verdict(off: dict, fds: dict) -> list:
+    """memexec, con la política ya en [P]: la copia sellada que ejecuta un runtime verificado y que el núcleo no reconoció
+    (PX_ASK). Si el gate la dio por buena, a «allow»; si no lo era, sigue la política. Si aún no lo ha dicho, se le
+    pregunta una vez y la llamada se repite: devuelve -ERESTARTNOINTR y el proceso vuelve a entrar en ella desde el
+    principio, sin que haya corrido nada de la copia. Para repetirla, el núcleo pide que haya algo pendiente al volver:
+    una parada que se retira en el acto (si no se pudiera retirar, el proceso acaba ahí: parado no se queda). Como mucho
+    COPY_WAIT_NS, y solo si quien contesta late: pasado eso, la política, y la próxima vez se pregunta de nuevo.
+    Usa r0-r5, r7, r8, CV, SCRATCH y HB; r9 (la clase) se conserva."""
+    from arx.modules import kguard as k
+    if "copies" not in fds:
+        return []
+    return [
+        b.ldx_dw(1, 10, P), b.and_imm(1, PX_ASK), ("jeq_imm", 1, 0, "cp_done"),
+        b.ldx_dw(7, 6, 8 * off["arg"]["memexec"]["bprm"]), ("jeq_imm", 7, 0, "cp_done"),
+        b.ldx_dw(7, 7, off["bprm_file"]), ("jeq_imm", 7, 0, "cp_done"),
+        b.ldx_dw(7, 7, off["f_inode"]), ("jeq_imm", 7, 0, "cp_done"),
+        b.st_dw(10, CV, 0),
+        b.ld_map_fd(1, fds["copies"]), b.mov_reg(2, 7), b.mov_reg(3, 10), b.add_imm(3, CV), b.mov_imm(4, 1),
+        b.call(HELPER_INODE_STORAGE_GET), ("jeq_imm", 0, 0, "cp_done"),      # sin memoria para apuntarlo
+        b.mov_reg(8, 0), b.ldx_dw(7, 8, 0),                                  # r8 = lo apuntado; r7 = lo que dice
+        ("jeq_imm", 7, COPY_OK, "allow"), ("jeq_imm", 7, COPY_NO, "cp_done"),
+        b.call(b.HELPER_KTIME), b.stx_dw(10, 0, CV),
+        b.st_w(10, k.SCRATCH, 0), b.ld_map_fd(1, fds["copies_beat"]), b.mov_reg(2, 10), b.add_imm(2, k.SCRATCH),
+        b.call(b.HELPER_MAP_LOOKUP), ("jeq_imm", 0, 0, "cp_done"),
+        b.ldx_dw(1, 0, 0), b.ldx_dw(2, 10, CV), ("jgt_reg", 1, 2, "cp_beats"),
+        b.insn(0x1F, 2, 1), ("jgt_imm", 2, COPY_WAIT_NS, "cp_late"),         # nadie va a contestar
+        "cp_beats",
+        ("jeq_imm", 7, 0, "cp_new"),
+        b.ldx_dw(2, 10, CV), b.insn(0x1F, 2, 7), ("jgt_imm", 2, COPY_WAIT_NS, "cp_late"), ("ja", "cp_again"),
+        "cp_new",
+        b.ldx_dw(1, 10, CV), b.stx_dw(8, 1, 0),
+        b.call(b.HELPER_PID_TGID), b.rsh_imm(0, 32), b.stx_dw(10, 0, HB),
+        b.ldx_dw(1, 10, _v("O_A")), b.stx_dw(10, 1, HB + 8), b.ldx_dw(1, 10, _v("O_B")), b.stx_dw(10, 1, HB + 16),
+        b.ld_map_fd(1, fds["copies_ring"]), b.mov_reg(2, 10), b.add_imm(2, HB), b.mov_imm(3, COPY_ASK),
+        b.mov_imm(4, RB_FORCE_WAKEUP), b.call(HELPER_RINGBUF_OUTPUT), ("jne_imm", 0, 0, "cp_late"),
+        "cp_again",
+        b.ldx_dw(7, 10, CV), b.mov_imm(8, PAUSE_ROUNDS),
+        "cp_pause",
+        *([b.call(b.HELPER_KTIME)] * PAUSE_READS), b.insn(0x1F, 0, 7), ("jgt_imm", 0, COPY_PAUSE_NS, "cp_repeat"),
+        b.add_imm(8, -1), ("jne_imm", 8, 0, "cp_pause"),
+        "cp_repeat",
+        b.mov_imm(1, SIGSTOP), b.call(HELPER_SEND_SIGNAL), ("jne_imm", 0, 0, "cp_done"),
+        b.mov_imm(1, SIGCONT), b.call(HELPER_SEND_SIGNAL), ("jne_imm", 0, 0, "cp_stuck"),
+        b.mov_imm(0, -ERESTARTNOINTR), b.exit_(),
+        "cp_stuck", b.mov_imm(1, SIGKILL), b.call(HELPER_SEND_SIGNAL), ("ja", "cp_done"),
+        "cp_late", b.st_dw(8, 0, 0),
+        "cp_done",
+    ]
 
 
 def _anon_ok(off: dict, fds: dict, inode_reg: int, yes: str, tag: str) -> list:
@@ -521,7 +592,7 @@ def _v(name: str) -> int:
 
 # ── los filtros (los llama kguard._filter: r6 = ctx; a «allow» si no interesa) ─
 def filter_memexec(off: dict, fds: dict, sleepable: bool = False) -> list:
-    arg = off["arg"]["memexec"]
+    arg, asks = off["arg"]["memexec"], "copies" in fds and "exempt" in fds
     return [
         *_zero_out(), *_kind(KIND["memexec"]), b.st_dw(10, P, 0),
         b.ldx_dw(7, 6, 8 * arg["bprm"]), ("jeq_imm", 7, 0, "allow"),
@@ -529,7 +600,8 @@ def filter_memexec(off: dict, fds: dict, sleepable: bool = False) -> list:
         b.ldx_dw(8, 7, off["f_inode"]), ("jeq_imm", 8, 0, "allow"),            # r8 = su inodo
         *_anon_check(off, 8, "allow", "mx"),
         b.ldx_dw(2, 8, off["i_ino"]), b.stx_dw(10, 2, _v("O_A")),
-        *_runtime_ok(off, fds, 7, 8, "allow", "mx", sleepable, by_inode="mx_byino"),
+        *_runtime_ok(off, fds, 7, 8, "allow", "mx", sleepable, "mx_ask" if asks else None),
+        b.mov_imm(9, 0), *([("ja", "mx_rec"), "mx_ask", b.mov_imm(9, PX_ASK), "mx_rec"] if asks else []),
         # b = el proceso padre (revisión de L1, #3): runc crea su copia sellada en el padre (`runc create`) y la
         # ejecuta en el hijo (`runc init`), que muere al fallar; el gate la reconoce por el padre, que sigue vivo
         b.call(HELPER_CURRENT_TASK_BTF), ("jeq_imm", 0, 0, "mx_np"), b.ldx_dw(2, 0, off["real_parent"]),
@@ -541,9 +613,8 @@ def filter_memexec(off: dict, fds: dict, sleepable: bool = False) -> list:
         b.ldx_dw(2, 10, _v("O_B")), b.insn(0x4F, 2, 1), b.stx_dw(10, 2, _v("O_B")),
         "mx_nd",
         *_name_to_comm2(off, 7, "mx"),
-        *_policy(fds, F_FILELESS, C_SERVICE | C_NONADMIN, "mx"), ("ja", "mx_done"),
-        "mx_byino", *_name_to_comm2(off, 7, "mxi"), *_exempted(fds, F_FILELESS, "mxi", "mx_done"),
-        "mx_done",
+        *_policy(fds, F_FILELESS, C_SERVICE | C_NONADMIN, "mx"),
+        b.ldx_dw(1, 10, P), b.insn(0x4F, 1, 9), b.stx_dw(10, 1, P),
     ]
 
 
@@ -616,14 +687,13 @@ def filter_mmapx(off: dict, fds: dict, sleepable: bool = False) -> list:
         "mm_pv",
         b.ldx_dw(2, 6, 8 * arg["flags"]), b.and_imm(2, MAP_TYPE), ("jne_imm", 2, MAP_PRIVATE, "allow"),
         *_anon_check(off, 8, "allow", "mm"),
-        *_anon_ok(off, fds, 8, "allow", "mm"),
+        *_anon_ok(off, fds, 8, "allow", "mm"), *_copy_ok(fds, 8, "allow", "mm"),
         b.ldx_dw(4, 8, off["i_sb"]), ("jeq_imm", 4, 0, "allow"),            # (r4 no sobrevive a la consulta)
         b.ldx_dw(2, 8, off["i_ino"]), b.stx_dw(10, 2, _v("O_A")),
         b.ldx_w(2, 4, off["s_dev"]), b.stx_dw(10, 2, _v("O_B")),
-        *_runtime_ok(off, fds, 7, 8, "allow", "mm", sleepable, by_inode="mm_byino"),
+        *_runtime_ok(off, fds, 7, 8, "allow", "mm", sleepable),
         *_name_to_comm2(off, 7, "mm"),
-        *_policy(fds, F_FILELESS, C_SERVICE | C_NONADMIN, "mm"), ("ja", "mm_end"),
-        "mm_byino", *_name_to_comm2(off, 7, "mmi"), *_exempted(fds, F_FILELESS, "mmi", "mm_end"),
+        *_policy(fds, F_FILELESS, C_SERVICE | C_NONADMIN, "mm"),
         "mm_end",
     ]
 
@@ -4028,10 +4098,9 @@ def _on_root_mount(pid: int, path: str, proc: str = "/proc") -> bool:
 
 
 def inner_runtime_verdicts(proc: str = "/proc", upper_root: str = "", comms: dict[str, str] | None = None) -> list[dict]:
-    """Revisión de L1 (punto 5d): Docker dentro de un contenedor (DinD) en núcleos sin bpf_ima_file_hash. Su runc
-    interior se VERIFICA en espacio de usuario: vale si es el que trae su imagen (la raíz de ese contenedor es un overlay
-    y el fichero no está en su capa escribible: nadie lo ha tocado desde que se descargó la imagen, cuyas capas van por
-    su resumen). Verificado, su clave (inodo) entra en `exempt` con X_RUNTIME: solo ESE fichero, dentro de ese
+    """Revisión de L1 (punto 5d): Docker dentro de un contenedor (DinD). Su runc interior se VERIFICA
+    en espacio de usuario: vale si es el que trae su imagen (la raíz de ese contenedor es un overlay y el fichero no está
+    en su capa escribible: nadie lo ha tocado desde que se descargó la imagen, cuyas capas van por su resumen). Verificado, su clave (inodo) entra en `exempt` con X_RUNTIME: solo ESE fichero, dentro de ese
     contenedor, puede ejecutar su copia sellada. Su resumen NO entra en `hashes` (una excepción por contenido valdría en
     todo el host, y el contenido lo elige quien hizo la imagen). Sin verificación, no se exime y se dice.
     [{path, pid, key, verified, why}]"""

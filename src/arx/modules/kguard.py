@@ -45,7 +45,7 @@ import time
 from arx import memo, runcmd
 from arx.i18n import tr
 from arx.modules import bpflsm as b
-from arx.modules import statsig
+from arx.modules import sealedcopy, statsig
 from arx.textio import textlines
 
 HOOKS = {"setuid": "bpf_lsm_task_fix_setuid", "ptrace": "bpf_lsm_ptrace_access_check", "blk": "bpf_lsm_file_open",
@@ -551,7 +551,7 @@ def program(hook: str, off: dict, fds: dict, task_btf: bool = True) -> bytes:
         # nunca para quien no administra (para él sigue la política); sin clase (< 5.11), como antes
         out += [b.ldx_dw(1, 10, _ks.P), b.and_imm(1, _ks.PX_EXEMPT), ("jeq_imm", 1, 0, "px_no"),
                 *([("jne_imm", 9, CLS_NONADMIN, "allow")] if lu is not None else [("ja", "allow")]),
-                "px_no"]
+                "px_no", *(_ks.copy_verdict(off, fds) if hook == "memexec" else [])]
     # revisión 0.1.2, S17: userns_create lo apunta todo (2100 unshare en 484 ms barrían el registro LRU antes de leerlo y
     # se llevaban lo apuntado de los demás ganchos): va a su propio mapa, por cuenta (uid) y no por proceso
     log = fds["userns"] if hook == "userns" and "userns" in fds else fds["log"]
@@ -1076,6 +1076,7 @@ class KernelCover:
             self.off = offsets(b.BTF(f.read()))
         self.fds: list[int] = []
         self.shield = None                       # 0.1.2 · lim-kernel: los mapas propios de kshield
+        self.copies: sealedcopy.Answers | None = None   # quien compara la copia sellada de un runtime si el núcleo no puede
         self.lineage = lineage                   # y los del linaje (credexp, compartidos con sus tracepoints)
         self.extra_flags = 0                     # F_STRICT_SVC / F_DEVMEM_SVC (set_shield_flags)
         self.loaded: dict[str, bool] = {}
@@ -1083,8 +1084,8 @@ class KernelCover:
         self.wants_lineage: set = set()
         self.modes: dict[str, str] = {}          # gancho → «full» o «nolu» (sin loginuid: solo apunta)
         # revisión de kshieldfix (T1): los ganchos que cargaron en un reintento porque el verificador rechazó la
-        # variante completa ({gancho: motivo}). Los caminos previstos (setgroups por fentry sin task_fix_setgroups, la
-        # excepción de runc sin resumen) no van aquí
+        # variante completa ({gancho: motivo}). Los caminos previstos (setgroups por fentry sin task_fix_setgroups, memexec
+        # y mmapx sin el resumen del núcleo) no van aquí
         self.retried: dict[str, str] = {}
         self.task_btf = self.off.get("loginuid") is not None
         self.own_maps = maps is None
@@ -1114,6 +1115,13 @@ class KernelCover:
                     self.shield = None
                     for h in want_shield:
                         self.why[h] = str(e)[:200]
+            if self.shield is not None:
+                try:
+                    self.copies = sealedcopy.Answers(self.shield)
+                    fds.update(self.copies.fds_dict())
+                except (OSError, ValueError) as e:
+                    self.why["copies"] = tr("the sealed copies of container runtimes cannot be compared: where the kernel "
+                                            "does not hash files, they are refused ({e})", e=str(e)[:160])
             if lineage is not None:
                 fds.update({k: v for k, v in lineage.fds_dict().items() if k in ("credexp", "shield_state")})
             self._prepare_pins()
@@ -1187,6 +1195,7 @@ class KernelCover:
                                        why="; ".join(f"{k}: {v[:80]}" for k, v in self.why.items()) or "?"))
             for name in VICTIMS:
                 b.map_update(self.victims_fd, name.encode()[:15].ljust(16, b"\0"), struct.pack("<I", 1))
+            self.keep_answering()
         except BaseException:
             self.close()
             raise
@@ -1259,10 +1268,11 @@ class KernelCover:
         return {h: why for h, why in (self.why or {}).items() if h not in self.loaded and h not in absent}
 
     def _load_shield(self, hook: str, fds: dict) -> None:
-        """Un programa de kshield: dormible primero donde sirve (bpf_ima_file_hash, 5.18+), y si el núcleo no lo admite
-        (sin programas dormibles, sin el ayudante, o un mapa LRU que un dormible no puede usar), sin dormir. «sleepable»
-        en `modes` dice cuál quedó."""
-        tries = ([(True, _ks.BPF_F_SLEEPABLE)] if hook in _ks.SLEEPABLE else []) + [(False, 0)]
+        """Un programa de kshield: dormible donde sirve (el núcleo tiene bpf_ima_file_hash, 5.18+) y, si no, o si no lo
+        admite (un mapa LRU que un dormible no puede usar), sin dormir: ahí la copia sellada de un runtime la compara el
+        gate (sealedcopy). `sleepable` dice cuál quedó."""
+        hashes = hook in _ks.SLEEPABLE and self.off.get("file_hash")
+        tries = ([(True, _ks.BPF_F_SLEEPABLE)] if hashes else []) + [(False, 0)]
         last = None
         for sleepable, flags in tries:
             try:
@@ -1282,9 +1292,6 @@ class KernelCover:
             self.modes[hook] = "full"
             if hook in _ks.SLEEPABLE:
                 self.sleepable = {**getattr(self, "sleepable", {}), hook: sleepable}
-                if not sleepable and len(tries) > 1:
-                    self.why[hook] = tr("loaded without the content check of runtimes (this kernel cannot hash a "
-                                        "file from BPF): runc is recognised by its program")
             return
         self.why[hook] = str(last)[:300] if last else "?"
 
@@ -1554,9 +1561,17 @@ class KernelCover:
             b.map_update(self.sgids_fd, struct.pack("<I", g), struct.pack("<Q", 1 << i))
         self.sgids = want
 
+    def keep_answering(self) -> None:
+        """El hilo que compara las copias selladas de los runtimes, en marcha (y otra vez si terminó)."""
+        copies = getattr(self, "copies", None)
+        if copies is not None and "memexec" in self.loaded:
+            copies.start()
+
     def own_fds(self) -> list[int]:
         vb = getattr(self, "valuable", None)   # revisión de L1 (punto 5c): el freno de árboles valiosos, protegido igual
-        return list(self.fds) + ([] if self.own_maps else list(self.maps.fds)) + (list(vb.fds) if vb is not None else [])
+        copies = getattr(self, "copies", None)
+        return [*self.fds, *(copies.fds if copies is not None else ()), *(() if self.own_maps else self.maps.fds),
+                *(vb.fds if vb is not None else ())]
 
     def set_policy(self, enforce_hooks) -> None:
         """Qué ganchos niegan («enforce»); el resto solo apunta. Quién administra va en los mapas de sesión."""
@@ -1623,6 +1638,8 @@ class KernelCover:
         mine = set(self.fds)
         b.close_fds(self.fds, links=[x[2] for x in getattr(self, "links", []) if x[2] in mine])
         self.fds = []
+        if getattr(self, "copies", None) is not None:
+            self.copies.close()
 
 
 # ── lo que el gate le pone al núcleo ─────────────────────────────────────────
