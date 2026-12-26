@@ -50,7 +50,11 @@ class Pause(unittest.TestCase):
         self.assertIn("actualizar nginx", self.sent[0])
         self.assertFalse(telegram.effective_enforce(True), "en la pausa, solo lo inequívoco")
         self.assertIn("mperez", pause.status_line(now + 60))
-        with mock.patch("time.time", return_value=now + 3601):
+        from arx import obstime
+        later = obstime.now()
+        # vence por el tiempo que Arx ha visto pasar (obstime), no por la pared (C2-2)
+        with mock.patch("time.time", return_value=now + 3601), \
+                mock.patch.object(obstime, "now", lambda *a, **k: (later[0], later[1] + 3601)):
             self.assertTrue(telegram.effective_enforce(True), "vencida, vuelve sola")
         self.assertEqual(self.records, ["arx_paused", "arx_resumed"])
         self.assertIsNone(pause.active(now + 3700))

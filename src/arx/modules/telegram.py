@@ -31,7 +31,7 @@ API = "https://api.telegram.org"
 POLL_S = 25
 MAX_FAILS = 5
 LOCKOUT_S = 900
-MAX_MUTE_H = 72
+MAX_MUTE_H = notify.MUTE_MAX_H
 HELP = (N_("Commands:\n/status · /findings · /pending · /report\n"
            "/mute <hours> <code>: silence non-critical alerts\n/resume: end a maintenance pause\n"
            "With your 6-digit code:\n/authorize <id> <code>\n"
@@ -695,7 +695,8 @@ def _awaiting(now: float | None = None) -> str | None:
     """El testigo de un botón que espera tu código (si aún está a tiempo)."""
     now = time.time() if now is None else now
     w = _load().get("await") or {}
-    if not isinstance(w, dict) or w.get("until", 0) < now or w.get("who") not in (None, _who_id()):
+    alive = isinstance(w, dict) and obstime.alive(w, ttl_max=AWAIT_CODE_S, now=now)   # C2-2: la pared no lo alarga
+    if not alive or w.get("who") not in (None, _who_id()):
         return None   # T1: el código lo manda quien tocó el botón, no otro del grupo
     return w.get("token")
 
@@ -704,7 +705,9 @@ def _set_awaiting(token: str | None, now: float | None = None) -> None:
     now = time.time() if now is None else now
     st = _load()
     if token:
-        st["await"] = {"token": token, "until": now + AWAIT_CODE_S, **({"who": w} if (w := _who_id()) else {})}
+        st["await"] = {"token": token, "at": now, "until": now + AWAIT_CODE_S,
+                       "plazo": obstime.stamp(AWAIT_CODE_S),
+                       **({"who": w} if (w := _who_id()) else {})}
     else:
         st.pop("await", None)
     _save(st)
@@ -870,6 +873,17 @@ def _token_mark() -> str:
     return hashlib.sha256(b"arx-bot:" + str(config.load_secrets().get("telegram_bot_token") or "").encode()).hexdigest()[:10]
 
 
+def _seen_at(wall: float) -> dict:
+    """Cuándo se vio algo: con la pared («last», para contarlo) y con el tiempo observado, que la pared no mueve."""
+    return {"last": wall, "seen": obstime.mark()}
+
+
+def _ago(m: dict, wall: float) -> float:
+    """Los segundos desde _seen_at(): los observados; sin marca de esta época, los de la pared."""
+    e = obstime.elapsed(m.get("seen"))
+    return wall - float(m.get("last") or 0) if e is None else e
+
+
 def note_poll(outcome: str, now: float | None = None, webhook: bool = False, wall: float | None = None) -> bool:
     """Cómo acabó una lectura («ok», «conflict» o «error»). True si con esta ya está claro que otro lee el bot."""
     wall = (time.time() if now is None else now) if wall is None else wall
@@ -878,14 +892,14 @@ def note_poll(outcome: str, now: float | None = None, webhook: bool = False, wal
     if r["token"] != mark:   # un token nuevo empieza de cero
         kept = _load().get("polls_cut")
         kept = kept.get("at") if isinstance(kept, dict) and kept.get("token") == mark else None
-        r.update(at=[], clean=[t for t in kept or [] if isinstance(t, (int, float))], webhook=False, started=now, ok=False,
+        r.update(at=[], clean=[m for m in kept or [] if isinstance(m, dict)], webhook=False, started=now, ok=False,
                  token=mark)
     if outcome != "conflict":
         r["ok"] = outcome == "ok"
         return False
     r["at"] = [t for t in r["at"] if now - t < CONFLICT_WINDOW_S] + [now]
     if r["ok"] and now - r["started"] > START_GRACE_S:   # la lectura anterior fue bien: no es la de Arx, a medias
-        r["clean"] = [t for t in r["clean"] if 0 <= wall - t < CONFLICT_WEEK_S][-CONFLICTS:] + [wall]
+        r["clean"] = [m for m in r["clean"] if 0 <= _ago(m, wall) < CONFLICT_WEEK_S][-CONFLICTS:] + [_seen_at(wall)]
         _save_quiet({**_load(), "polls_cut": {"token": mark, "at": r["clean"]}})
     r["webhook"] = r["webhook"] or webhook
     return webhook or len(r["at"]) >= CONFLICTS or len(r["clean"]) >= CONFLICTS
@@ -896,7 +910,7 @@ def shared_token(now: float | None = None) -> dict | None:
     st = _load().get("read_by_other")
     now = time.time() if now is None else now
     return st if isinstance(st, dict) and st.get("token") == _token_mark() \
-        and now - float(st.get("last") or 0) < SHARED_KEEP_S else None
+        and _ago(st, now) < SHARED_KEEP_S else None
 
 
 def _note_shared(webhook: bool, now: float | None = None) -> None:
@@ -904,7 +918,7 @@ def _note_shared(webhook: bool, now: float | None = None) -> None:
     old = st.get("read_by_other") if isinstance(st.get("read_by_other"), dict) else {}
     mark, now = _token_mark(), time.time() if now is None else now
     since = old.get("since") if old.get("token") == mark else now
-    st["read_by_other"] = {"token": mark, "since": since, "last": now,
+    st["read_by_other"] = {"token": mark, "since": since, **_seen_at(now),
                            "webhook": webhook or bool(old.get("webhook") and old.get("token") == mark)}
     _save(st)
 
@@ -919,7 +933,7 @@ def findings(now: float | None = None) -> list[dict]:
     """Para el barrido: otro programa lee los mensajes del bot. Un aviso por día mientras siga."""
     now = time.time() if now is None else now
     st = shared_token(now)
-    if st is None or now - float(st.get("last") or 0) > CONFLICT_DAY_S:
+    if st is None or _ago(st, now) > CONFLICT_DAY_S:
         return []
     return [{"kind": "bot_token_shared", "sev": "high",
              "detail": tr("another program is reading the messages of Arx's Telegram bot: someone else has its token")

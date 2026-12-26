@@ -45,6 +45,21 @@ class TheMarkOfThePermittedReturnSurvivesAnotherRestart(_RoundTrip):
         f = self.sweep()
         self.assertEqual([(x["sev"], x["kind"]) for x in f], [("info", "self_accounts")], f)
 
+    def test_it_lasts_what_the_gate_has_seen_pass_whatever_the_wall_clock_says(self):
+        from arx import obstime
+        self.go_down()
+        self.start()
+        ret = self.k.sealed["returned"]
+        self.assertTrue(self.k._return_alive(ret))
+        with mock.patch.object(selfprotect.time, "time", return_value=1e12):
+            self.assertTrue(self.k._return_alive(ret))
+        epoch, seen = self.k._seen_now()
+        with mock.patch.object(obstime.Own, "now", lambda _s: (epoch, seen + selfprotect.RETURNED_TTL_S + 5)):
+            self.assertFalse(self.k._return_alive(ret))
+            self.assertNotIn("returned", self.k._sealed_memory())
+        for bad in (None, {}, {"until": 1e12}, {"until": ["otra", seen + 10]}, {"until": [epoch, seen + 1e9]}):
+            self.assertFalse(self.k._return_alive(bad), bad)
+
     def test_once_seen_another_change_of_accounts_is_not_that_return(self):
         from test_0112_bajada_vuelta import _carla_from_0111
         self.go_down()

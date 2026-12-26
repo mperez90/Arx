@@ -1301,7 +1301,7 @@ def findings(now: float | None = None) -> list[dict]:
                               "protect unlock (with an account)"),
                     "fp_key": f"self_tamper|dnsearly|{refused}"})
     at = data["at"] if data and data["same_boot"] else None
-    if at is None or now - at > DOWN_S:
+    if at is None or not 0 <= now - at <= DOWN_S:   # C2-3: un latido «del futuro» no lo calla
         from arx.modules import selfprotect
         st = selfprotect.ask_gate({"op": "status"}, timeout=1.5) or {}
         if not (st.get("unlocked_until") and float(st["unlocked_until"]) > now):
