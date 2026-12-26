@@ -226,6 +226,22 @@ class Orders(Units):
         service.mended_findings()
         self.assertEqual(self.ctl, [])
 
+    def test_the_guard_writes_what_the_update_did_not_get_to_write(self):
+        new = self.without_the_new()
+        with mock.patch.object(service, "place_units", side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
+            self.update()
+        self.ctl.clear()
+        with self.full():
+            self.assertEqual(service.mended_findings(), [])
+        self.assertEqual(self.ctl, [])                           # sin nada nuevo en su sitio, systemd no lee nada
+        self.assertEqual(service.mended_findings(), [])
+        self.assertTrue(all(os.path.exists(p) for p in new))
+        self.assertIn(self.ENABLE, self.ctl)
+        self.assertEqual(service.self_check(dropin_dirs=()), [])
+        self.ctl.clear()
+        service.mended_findings()
+        self.assertEqual(self.ctl, [])
+
     def test_what_a_downgrade_took_out_comes_back_with_the_update(self):
         new = self.without_the_new(sealed=True)
         with open(os.path.join(os.path.dirname(__file__), "..", "packaging", "pkg-stop.sh"), encoding="utf-8", newline="\n") as f:
