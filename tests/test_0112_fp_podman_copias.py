@@ -558,6 +558,33 @@ class RootlessEngineStore(unittest.TestCase):
         said = self.erase(own, ransomware.DELETE_MIN * 3, self.info("rm"), also=())
         self.assertEqual(said, [None] * 3)
 
+    def test_with_several_counts_it_is_not_judged_at_every_deletion(self):
+        """El proceso, la sesión y la cuenta: cada una espera lo suyo, aunque otra se juzgue antes."""
+        self.clocked()
+        d, n, keys = self.w.deletes, 0, ("p:5", "c:s", "l:1", "u:1")
+        for i in range(4000):
+            hit = d.add(keys, ransomware.FAN_DELETE, b"q%d" % (i // 10))
+            if hit:
+                n += 1
+                d.hold(d.reopen(hit[0]) or (hit[0],), hit[0], set(hit[1]))
+        self.assertLessEqual(n, len(keys) * 4000 // ransomware.DELETE_MIN)
+
+    def test_the_slow_count_of_many_folders_of_the_store(self):
+        """Más carpetas del almacén de las que se apuntan: lo que no cupo no se le suma a las de fuera."""
+        layers = self.folders([f"z{i}" for i in range(60)], b"z", base=os.path.join(self.graph, "overlay"))
+        others = self.folders(("fotos", "facturas", "cartas"), b"x")
+        for also in ((), ("u:1001",)):
+            with self.subTest(also=also):
+                clock, d, said = self.clocked(), self.w.deletes, []
+                for keys, n in ((layers, 420), (others, 120), (others, 200)):
+                    for i in range(n):
+                        clock[0] += 2
+                        hit = d.add(("p:5", *also), ransomware.FAN_DELETE, keys[i % len(keys)])
+                        f = self.judge(hit[1], self.info("podman"), via=hit[0], slow=len(hit) > 2) if hit else None
+                        if f:
+                            said.append((n, f["detail"]))
+                self.assertEqual([n for n, _f in said], [200])                 # lo de fuera, cuando es bastante por sí solo
+
     def test_many_folders_of_the_store_and_some_outside_it(self):
         layers = self.folders([f"l{i}" for i in range(400)], b"s", base=os.path.join(self.graph, "overlay"))
         others = self.folders(("fotos", "facturas", "cartas"), b"x")

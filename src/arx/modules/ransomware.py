@@ -1093,7 +1093,7 @@ class Deletes:
         # el primer evento] por clave
         self.slow: collections.OrderedDict[str, list] = collections.OrderedDict()
         self.wait: collections.OrderedDict[str, int] = collections.OrderedDict()   # borrados que faltan para volver a juzgar
-        self._hit: tuple | None = None    # (clave que cruzó, {clave: (señal que tenía, su cuenta lenta)}) del último cruce
+        self._hit: tuple | None = None    # (clave que cruzó, {clave: (señal que tenía, su cuenta lenta, su espera)}) del último cruce
 
     def _slow(self, key: str, t: float, gone: bool, moved_from: bool, dirkey: bytes) -> tuple[str, set] | None:
         """El presupuesto lento de una clave (ver SLOW_MIN): decae, suma y dice si cruzó."""
@@ -1141,6 +1141,19 @@ class Deletes:
         st = self.slow.get(key)
         return int(st[1] - min(st[2], st[3])) if st else 0
 
+    def forget_unlisted(self, keys, own: str) -> None:
+        """Descuenta de la cuenta lenta de esas claves lo que `own`, la del proceso, sumó en directorios que ya no cupieron en su
+        lista (SLOW_DIRS_MAX): no se sabe cuáles eran, y no se le cargan a los que quedan."""
+        st = self.slow.get(own)
+        if st is None:
+            return
+        rest = [max(0.0, st[i + 1] - sum(c[i] * 0.5 ** (max(0.0, st[0] - c[2]) / SLOW_HALF_S) for c in st[4].values()))
+                for i in (0, 1)]
+        for key in {own, *keys}:
+            x = self.slow.get(key)
+            if x is not None:
+                x[1], x[2], x[3] = max(0.0, x[1] - rest[0]), max(0.0, x[2] - rest[1]), max(0.0, x[3] - rest[1])
+
     def _bucket(self, key: str, t: float) -> collections.deque:
         q = self.by.get(key)
         if q is None:
@@ -1180,17 +1193,19 @@ class Deletes:
             self.flagged.popitem(last=False)
 
     def reopen(self, via: str) -> tuple:
-        """Deshace la señal del último cruce de esa clave, con su cuenta lenta, y dice las claves que señaló."""
+        """Deshace la señal del último cruce de esa clave, con su cuenta lenta y su espera, y dice las claves que señaló."""
         hit, self._hit = self._hit, None
         if hit is None or hit[0] != via:
             return ()
-        for key, (flag, slow) in hit[1].items():
+        for key, (flag, slow, wait) in hit[1].items():
             if flag is None:
                 self.flagged.pop(key, None)
             else:
                 self.flagged[key] = flag
             if slow is not None:
                 self.slow[key] = slow
+            if wait is not None:
+                self.wait[key] = wait      # las otras claves siguen esperando lo suyo: no se juzga una por borrado
         return tuple(hit[1])
 
     def hold(self, keys, via: str, dirkeys) -> None:
@@ -1289,7 +1304,7 @@ class Deletes:
             if len(dirs) >= DELETE_DIRS:
                 hit = (key, dirs)
         if hit:
-            self._hit = (hit[0], {key: (self.flagged.get(key), self.slow.get(key)) for key in keys})
+            self._hit = (hit[0], {key: (self.flagged.get(key), self.slow.get(key), self.wait.get(key)) for key in keys})
             self.flag(keys)   # lo mismo, contado por el proceso, la sesión y la cuenta: un solo aviso
         return hit
 
@@ -1672,7 +1687,8 @@ def engines_keep(read) -> dict:
         _engines_read[0] = True
         old = (read() or {}).get("engines")
         old = old if isinstance(old, dict) and boot != "?" and old.get("boot") == boot else {}
-        for row in (old.get("run") or [])[:ENGINES_MAX]:
+        run = old.get("run")
+        for row in run[:ENGINES_MAX] if isinstance(run, list) else ():
             if isinstance(row, list) and len(row) == 4 and all(isinstance(x, int) for x in row) and _engine_alive(tuple(row)):
                 _engine_known(tuple(row))
     return {"boot": boot, "run": [list(r) for r in list(_engines)]}
@@ -2157,6 +2173,7 @@ class Watch:
         inner = set(engine_store_dirs(info, dirs, owners=was, stores=self._stores)) if sure else set()
         if inner:   # el motor de contenedores sin root, de su paquete, en las carpetas internas de su almacén: no cuentan
             self.deletes.forget(keys, via, [k for k, p in at.items() if p in inner])
+            self.deletes.forget_unlisted(keys, f"p:{pid}")
             dirs = [d for d in dirs if d not in inner]
             if len(dirs) < DELETE_DIRS:
                 return None

@@ -1251,6 +1251,17 @@ class TheKeysArxSignsWith(_Server):
                     self.assertIn(name, again["detail"])
                     self.assertFalse(response.handle(self.on(name, exe)).get("renotify"), name)
 
+    def test_an_alert_kept_without_its_list_of_files_is_not_told_again(self):
+        """La lista no estaba en lo guardado antes: los nombra el detalle, con la ruta o sin ella."""
+        from arx.modules.response import decide
+        f = {"kind": "self_secrets_read", "detail": "x", "target": {"files": ["/var/lib/arx/node.key"]}}
+        for detail, again in (("quiso leer node.key (2 veces)", False), ("leer /var/lib/arx/node.key.", False),
+                              ("leer node.key.", False), ("leer node.key.new", True), ("leer other-node.key", True)):
+            with self.subTest(detail=detail):
+                out = {"new": False}
+                self.assertEqual(decide._more_files(f, {"detail": detail}, out), again)
+                self.assertEqual(out.get("renotify"), "files" if again else None)
+
     def test_the_tries_on_one_file_add_up(self):
         for exe in ("/usr/bin/restic", "/usr/bin/x-de-nadie"):
             e = {**self.ev(exe, codes=False), "target": self.ino["node.key"], "n": 2}

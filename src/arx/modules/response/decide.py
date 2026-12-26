@@ -4,6 +4,7 @@ from __future__ import annotations
 import contextlib
 import hashlib
 import os
+import re
 import threading
 import time
 
@@ -127,6 +128,12 @@ def handle(finding: dict, enforce: bool = False, authorized: bool = False,
 FILES_MAX = 64     # los que se recuerdan de cada aviso
 
 
+def _says(detail: str, path: str) -> bool:
+    """¿Nombra ese texto ese fichero, con su ruta o solo con su nombre?"""
+    name = os.path.basename(path)
+    return path in detail or bool(name) and bool(re.search(rf"(?<![\w./-]){re.escape(name)}(?!\.?[\w/-])", detail))
+
+
 def _more_files(finding: dict, entry: dict, outcome: dict) -> bool:
     """El mismo programa quiso leer otro fichero que solo lee Arx: es el mismo aviso, pero se dice otra vez y los nombra todos.
     Con los mismos ficheros, nada. ¿Cambió lo que se recuerda?"""
@@ -134,7 +141,8 @@ def _more_files(finding: dict, entry: dict, outcome: dict) -> bool:
     if finding.get("kind") not in ("self_secrets_read", "self_tamper") or not isinstance(files, list):
         return False
     files = [str(f)[:4096] for f in files]
-    had = [] if outcome["new"] else list(entry.get("files") or [f for f in files if f in str(entry.get("detail"))])
+    # lo guardado por una versión anterior no lleva la lista: los nombra el detalle, a veces sin la ruta
+    had = [] if outcome["new"] else list(entry.get("files") or [f for f in files if _says(str(entry.get("detail")), f)])
     more = [f for f in files if f not in had]
     if not more or len(had) >= FILES_MAX:
         return False
