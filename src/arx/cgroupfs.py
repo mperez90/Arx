@@ -525,7 +525,10 @@ class Root:
         if self.openat2:
             return openat2(self.fd, rel.strip("/") or ".", os.O_RDONLY | O_DIRECTORY)
         self._no_mount_on(rel)
-        fd = os.dup(self.fd)
+        # la raíz, abierta otra vez y no duplicada: la copia separada es un O_PATH (no se lee), y un duplicado comparte
+        # la posición de lectura con otro hilo que la esté listando
+        fd = os.open(".", os.O_RDONLY | O_DIRECTORY | O_CLOEXEC, dir_fd=self.fd)
+        self._same_mount(fd, rel)
         for part in _parts(rel):
             try:
                 nxt = os.open(part, os.O_RDONLY | O_DIRECTORY | os.O_NOFOLLOW | O_CLOEXEC, dir_fd=fd)
@@ -610,7 +613,7 @@ class Root:
             except OSError:
                 continue
             yield d, [n for n, isdir in entries if not isdir]
-            stack += [f"{d}/{n}" for n, isdir in entries if isdir]
+            stack += [f"{d}/{n}" if d else n for n, isdir in entries if isdir]
 
 
 class LimitFiles:
