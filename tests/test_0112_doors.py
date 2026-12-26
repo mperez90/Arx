@@ -8,6 +8,8 @@ import os
 os.environ["ARX_LANG"] = "es"
 
 import base64
+import contextlib
+import io
 import json
 import shutil
 import struct
@@ -700,6 +702,42 @@ class WhereTheSealsComeFrom(unittest.TestCase):
                 mock.patch.object(doors, "shadow_marks", lambda: {"ana": "gate:1"}):
             self.assertTrue(baseline.accept("shadow_marks", "ana"))
         self.assertNotIn("adopted", stored["shadow_marks"]["ana"])
+
+    def seal(self, base, marks):
+        """`arx learn --seal` con esa base: la que queda guardada."""
+        from unittest import mock
+        from arx.modules import baseline, integrity, response, sensors, service
+        stored = {}
+        with contextlib.ExitStack() as st:
+            for obj, name, val in (
+                    (baseline, "load", lambda: json.loads(json.dumps(base))),
+                    (baseline, "save", lambda b: stored.update(json.loads(json.dumps(b)))),
+                    (baseline, "maturity", lambda b: {"mature": True, "pct": 100, "missing": []}),
+                    (baseline.recon, "collect_users", dict), (baseline.recon, "last_sgid", lambda: None),
+                    (baseline.recon, "file_caps", lambda: None), (baseline, "integrity_paths", list),
+                    (integrity, "existing", list), (response, "backup_critical", lambda p: 0),
+                    (response, "ensure_nft_tracking", lambda: False), (sensors, "kernel_modules", dict),
+                    (service, "start_if_pending", lambda: None),
+                    (doors, "shadow_marks", lambda: marks), (doors, "group_lines", lambda env=None: {"sudo": "s:27:ana"})):
+                st.enter_context(mock.patch.object(obj, name, val))
+            st.enter_context(contextlib.redirect_stdout(io.StringIO()))
+            self.assertEqual(baseline.run(seal=True), 0)
+        return stored
+
+    def test_sealing_the_baseline_accepts_the_accounts_there_are(self):
+        """Las que hay al sellar son de la base aceptada; el primer barrido, ya sellada, no las ve como nuevas."""
+        b = self.seal({"meta": {"samples": 3}, "sets": {}}, {"ana": "gate:1"})
+        self.assertTrue(b["meta"]["sealed"])
+        self.assertEqual(b["shadow_marks"]["ana"]["m"], "gate:1")
+        self.assertNotIn("adopted", b["shadow_marks"]["ana"])
+        self.assertNotIn("adopted", b["group_seal"]["sudo"])
+        self.assertFalse(doors.refresh_seals(b, "shadow_marks", {"ana": "gate:1"}))
+
+    def test_sealing_it_again_does_not_accept_what_changed_since(self):
+        b = self.seal({"meta": {"samples": 3}, "sets": {}}, {"ana": "gate:1"})
+        b = self.seal(b, {"ana": "gate:2", "eva": "gate:3"})
+        self.assertTrue(b["shadow_marks"]["ana"]["adopted"])
+        self.assertTrue(b["shadow_marks"]["eva"]["adopted"])
 
 
 class SecondReview(unittest.TestCase):
