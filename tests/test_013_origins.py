@@ -133,7 +133,7 @@ class NotKnown(Base):
 # they carry an account and an address, or a login in their name, and the address is not where a person logged in from:
 # who only tried, or where a program connects to
 NOT_AN_ACCESS = {"auth_bruteforce", "incident", "attack_tool", "webshell_invoked", "egress_volume", "imds_access",
-                 "c2_command", "beacon", "c2_contact"}
+                 "c2_command", "beacon", "c2_contact", "data_out"}
 
 
 def _access_like():

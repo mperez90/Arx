@@ -77,6 +77,7 @@ NAMES = {
     "T1548.001": "Abuse Elevation Control Mechanism: Setuid and Setgid",
     "T1548.003": "Abuse Elevation Control Mechanism: Sudo and Sudo Caching",
     "T1552": "Unsecured Credentials",
+    "T1553.004": "Subvert Trust Controls: Install Root Certificate",
     "T1554": "Compromise Host Software Binary",
     "T1556": "Modify Authentication Process",
     "T1556.003": "Modify Authentication Process: Pluggable Authentication Modules",
