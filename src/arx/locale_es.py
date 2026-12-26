@@ -6978,6 +6978,8 @@ ES = {
         'muestra demasiado grande',
     "⚠ {unit} did not finish restarting in {s} s: look at  systemctl status {unit}":
         "⚠ {unit} no acabó de reiniciarse en {s} s: mira  systemctl status {unit}",
+    "⚠ systemd did not restart {unit}: look at  systemctl status {unit}":
+        "⚠ systemd no reinició {unit}: mira  systemctl status {unit}",
     "⚠ {unit} has not started again in {s} s: look at  systemctl status {unit}":
         "⚠ {unit} no ha vuelto a arrancar en {s} s: mira  systemctl status {unit}",
     "⚠ Self-protection is still off: its processes could not be renewed.":
