@@ -397,6 +397,24 @@ class CgroupNames(unittest.TestCase):
         os.makedirs(f"{self.root}/{path}")
         return os.stat(f"{self.root}/{path}").st_ino
 
+    def test_the_manager_of_each_account_only_wakes(self):
+        heard, watched = [], []
+        app = "user.slice/user-1001.slice/user@1001.service/app.slice"
+        self.born(app)
+        w = cgnames._Watch.__new__(cgnames._Watch)
+        w.add = lambda rel: watched.append(rel) or True
+        cgnames._state["born"] = heard.append
+        w.arm()
+        self.assertIn(app, watched)
+        self.born(f"{app}/libpod-x.scope")
+        w.born(app, "libpod-x.scope")
+        self.assertEqual(heard[-1], f"{app}/libpod-x.scope")
+        self.assertNotIn(f"{app}/libpod-x.scope", cgnames._names.values())
+        self.born("user.slice/user-1002.slice/user@1002.service")
+        w.born("user.slice", "user-1002.slice")
+        self.assertIn("user.slice/user-1002.slice/user@1002.service", watched)
+        self.assertIn("user.slice/user-1002.slice", cgnames._names.values())
+
     def test_a_finished_one_keeps_its_name(self):
         ino = self.born("system.slice/copia.service")
         self.assertEqual(cgnames.path(ino, 100.0), "system.slice/copia.service")

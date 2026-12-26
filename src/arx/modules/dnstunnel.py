@@ -36,6 +36,7 @@ import collections
 import ipaddress
 import math
 import os
+import re
 import socket
 import struct
 import threading
@@ -49,6 +50,7 @@ RATE_QUIET = "50/second burst 100 packets"
 RATE = "100/second burst 200 packets"             # sin cgroup (antes de 5.13): común para las respuestas
 RATE_EACH = "100/second burst 200 packets"        # por cuenta (consultas) o por cgroup (respuestas)
 QUIET_SET, RL_SET, RLR_SET = "dns_quiet", "dns_rl", "dns_rlr"
+CHAIN = "dnsq"   # las consultas que manda este host
 RLQ_SET = "dns_rlq"   # verificación final (N5): el límite de cada resolutor y de cada cuenta de correo, por separado
 VOLUME_MIN = 200           # verificación final (nuevo 2): nombres únicos de aspecto aleatorio, sea cual sea su longitud
 VOLUME_HIGH = 800
@@ -87,7 +89,8 @@ EXEMPT_ZONES = ("spamhaus.org", "spamhaus.net", "spamcop.net", "sorbs.net", "bar
                 "backscatterer.org", "uceprotect.net", "spfbl.net", "wpbl.info", "abusix.zone", "surriel.com",
                 "nether.net", "kempt.net", "megarbl.net", "konstant.no", "justspam.org", "inps.de", "v4bl.org",
                 "abuse.ro", "unsubscore.com", "drmx.org", "woody.ch", "zapbl.net", "suomispam.net",
-                "realtimeblacklist.com", "dnsrbl.org", "trendmicro.com", "bitdefender.net")
+                "realtimeblacklist.com", "dnsrbl.org", "trendmicro.com", "bitdefender.net",
+                "msbl.org", "virusfree.cz")
 # zonas que no salen del sitio: el servidor que contesta es el propio clúster o la red interna
 LOCAL_ZONES = (".local", ".localdomain", ".internal", ".lan", ".home.arpa", ".svc", ".consul", ".cluster.local")
 # 0.1.2 · lim-red (revisión #9): zonas de proveedores que contesta SIEMPRE el proveedor (sin delegar subzonas a
@@ -336,13 +339,15 @@ def exempt(name: str) -> bool:
         return True
     if name.endswith((".in-addr.arpa", ".ip6.arpa")):
         return _reverse_ok(name)
+    if any(name == z or name.endswith("." + z) for z in cluster_zones()):   # lo contesta el DNS del clúster
+        return True
     return any(name == z or name.endswith("." + z) for z in EXEMPT_ZONES + PROVIDER_ZONES)
 
 
 # 0.1.2 · lim-red (revisión #9): los sufijos de búsqueda (`search`/`domain` de resolv.conf). glibc los añade a un nombre
 # que falla (ndots) y systemd-resolved a los de una etiqueta: lo que viaja es «nombre.sufijo», pero lo que pidió la
 # aplicación es «nombre». El sufijo lo pone root (o el DHCP del proveedor), no quien consulta: se quita antes de contar
-_search = {"at": 0.0, "sig": None, "list": ()}
+_search = {"at": 0.0, "sig": None, "list": (), "boxes": ()}
 RESOLV_FILES = ("/etc/resolv.conf", "/run/systemd/resolve/resolv.conf")
 
 
@@ -376,8 +381,35 @@ def search_suffixes(now: float | None = None) -> tuple:
     return _search["list"]
 
 
+# El dominio de un clúster de Kubernetes que no es `cluster.local`: lo dice la configuración de este host. `search` en un pod lo
+# añade a cada nombre de fuera (ndots:5)
+CLUSTER_FILES = ("/var/lib/kubelet/config.yaml", "/etc/kubernetes/kubelet/config.json",
+                 "/etc/kubernetes/kubelet/kubelet-config.json", "/home/kubernetes/kubelet-config.yaml",
+                 "/var/lib/kubelet/kubeadm-flags.env", "/etc/default/kubelet", "/etc/sysconfig/kubelet",
+                 "/etc/rancher/k3s/config.yaml", "/etc/rancher/rke2/config.yaml", "/etc/systemd/system/k3s.service",
+                 "/etc/systemd/system/k3s-agent.service", "/var/snap/microk8s/current/args/kubelet")
+_CLUSTER = re.compile(r"""^(?!\s*#).*?\bcluster-?domain["']?[\s:=]+["']?([a-z0-9-]+(?:\.[a-z0-9-]+)+)""", re.I | re.M)
+_clusters = {"at": float("-inf"), "list": ()}
+
+
+def cluster_zones(now: float | None = None) -> tuple:
+    from arx.modules import containers
+    now = time.monotonic() if now is None else now
+    if now - _clusters["at"] >= 60:
+        found = set()
+        for path in CLUSTER_FILES:
+            found.update(x.lower() for x in _CLUSTER.findall(containers._read(path, 65536) or ""))
+        _clusters.update(at=now, list=tuple(sorted(found)))
+    return _clusters["list"]
+
+
+def box_search(found) -> None:
+    """Los sufijos que el administrador puso a sus contenedores (`dnsowner`)."""
+    _search["boxes"] = tuple(sorted((x for x in found if x.count(".") >= 1 and len(x) <= 253), key=len, reverse=True))
+
+
 def strip_search(name: str, suffixes=None) -> str:
-    for suf in search_suffixes() if suffixes is None else suffixes:
+    for suf in (*search_suffixes(), *_search["boxes"]) if suffixes is None else suffixes:
         if name.endswith("." + suf):
             return name[:-len(suf) - 1]
     return name
@@ -432,9 +464,16 @@ def _user(uid) -> str | None:
         return None
 
 
-def note_query(uid, packet: bytes, now: float | None = None, quiet: bool = False) -> tuple | None:
-    """Una consulta del NFLOG: se cuenta por (cuenta, dominio registrable) en su ventana. `quiet`: de un resolutor o del
-    correo (se juzga solo por la forma del dominio)."""
+def note_sent(packet: bytes, now: float) -> None:
+    """Este host lo preguntó: la respuesta que llegue se adopta."""
+    with _lock:
+        note_asked(packet, now, _asked)
+
+
+def note_query(uid, packet: bytes, now: float | None = None, quiet: bool = False, sent: bool = True) -> tuple | None:
+    """Una consulta del NFLOG: se cuenta por (dueño, dominio registrable) en su ventana. El dueño es una cuenta o lo que diga
+    `dnsowner` (un contenedor, un programa sin identificar). `quiet`: de un resolutor o del correo (se juzga solo por la forma
+    del dominio). `sent`: la mandó este host."""
     q = query_of(packet)
     if not q:
         return None
@@ -442,7 +481,8 @@ def note_query(uid, packet: bytes, now: float | None = None, quiet: bool = False
     qid, name, qtype = q
     bare = strip_search(name)
     with _lock:
-        note_asked(packet, now, _asked)
+        if sent:
+            note_asked(packet, now, _asked)
         _state["queries"] += 1
         if exempt(bare):
             return q
@@ -642,6 +682,7 @@ def _long_totals(e: dict, now: float) -> tuple[int, float, float]:
 
 def _judge_long(learning: bool, known: set, now: float, told: dict) -> tuple[list[dict], list[str]]:
     from arx.i18n import tr
+    from arx.modules import dnsowner
     if now - _state.get("long_at", 0.0) < LONG_EVERY_S:
         return [], []
     _state["long_at"] = now
@@ -656,12 +697,12 @@ def _judge_long(learning: bool, known: set, now: float, told: dict) -> tuple[lis
     loud = {d for (u, d), (n, b, r), q, _s in snap if not q and b >= LONG_MED_BITS / 2}
     said: dict = {}   # uid → {dominio: bits aleatorios} ya dichos (o aceptados) por dominio: no se repiten en el total
     for (uid, domain), (names, bits, rbits), quiet, sample in snap:
-        user = _user(uid) or str(uid)
+        user, key, who = dnsowner.described(uid)
         quiet = quiet or user in RESOLVER_USERS or user in MAIL_USERS
         if quiet and domain in loud:
             continue   # lo de un cliente que el resolutor repite ya lo dice la cuenta del cliente
-        item = f"{user}|{domain}"
-        if item in known or f"*|{domain}" in known:
+        item = f"{key}|{domain}"
+        if dnsowner.accepted(uid, domain, known):
             said.setdefault(uid, {})[domain] = rbits
             continue
         measure = rbits if quiet else bits   # resolutores y correo: solo por la forma (etiquetas aleatorias)
@@ -677,17 +718,17 @@ def _judge_long(learning: bool, known: set, now: float, told: dict) -> tuple[lis
         told[f"long|{item}"] = now
         out.append({
             "sev": "high" if high else "med", "kind": "dns_tunnel", "set": SET_KEY, "item": item,
-            "detail": tr("account {user} sent about {kb} KiB of information hidden in {n} new names under {domain} "
-                         "in the last {h} h", user=user, kb=round(measure / 8192, 1), n=names, domain=domain,
+            "detail": tr("{who} sent about {kb} KiB of information hidden in {n} new names under {domain} "
+                         "in the last {h} h", who=who, kb=round(measure / 8192, 1), n=names, domain=domain,
                          h=LONG_HOURS),
             "why": tr("a slow DNS tunnel asks few names at a time, but what it carries adds up: Arx keeps a day of "
                       "memory per account and domain and counts the information in the names. Examples: {sample}. "
                       "If it is yours: arx accept", sample=", ".join(sample)),
-            "target": {"user": user, "uid": uid, "domain": domain, "long": True, "names": names,
+            "target": {**_target(user, uid), "domain": domain, "long": True, "names": names,
                        "bits": int(measure), "random_bits": int(rbits)},
             "fp_key": f"dns_tunnel|long|{item}"})
     for uid, (_names, total, nd), top in usnap:
-        user = _user(uid) or str(uid)
+        user, key, who = dnsowner.described(uid)
         if user in RESOLVER_USERS or user in MAIL_USERS:
             continue   # el resolutor suma lo de todo el host, y el correo resuelve dominios de spam: solo por dominio
         gone = {d: b for d, b in said.get(uid, {}).items() if b > 0}
@@ -697,7 +738,7 @@ def _judge_long(learning: bool, known: set, now: float, told: dict) -> tuple[lis
         high = total >= ROT_HIGH_BITS and nd >= ROT_HIGH_DOMAINS
         if not (high or (total >= ROT_MED_BITS and nd >= ROT_MED_DOMAINS)):
             continue
-        item = f"{user}|*"
+        item = f"{key}|*"
         if item in known:
             continue
         if learning and not high:
@@ -709,12 +750,12 @@ def _judge_long(learning: bool, known: set, now: float, told: dict) -> tuple[lis
         top = [d for d, _b in sorted(top.items(), key=lambda x: -x[1])][:8]
         out.append({
             "sev": "high" if high else "med", "kind": "dns_tunnel", "set": SET_KEY, "item": item,
-            "detail": tr("account {user} spread about {kb} KiB of random-looking names over {n} domains in the last "
-                         "{h} h ({domains})", user=user, kb=round(total / 8192, 1), n=nd, h=LONG_HOURS,
+            "detail": tr("{who} spread about {kb} KiB of random-looking names over {n} domains in the last "
+                         "{h} h ({domains})", who=who, kb=round(total / 8192, 1), n=nd, h=LONG_HOURS,
                          domains=", ".join(top)),
             "why": tr("a DNS tunnel that rotates its domains stays below every per-domain limit; added up per account, "
                       "the random-looking names are what it carries. If it is yours: arx accept"),
-            "target": {"user": user, "uid": uid, "rotating": True, "domains": top, "bits": int(total)},
+            "target": {**_target(user, uid), "rotating": True, "domains": top, "bits": int(total)},
             "fp_key": f"dns_tunnel|rot|{item}"})
     return out, learn
 
@@ -735,6 +776,16 @@ def _b64(e: dict) -> str:
     return base64.b64encode(bytes(bloom)).decode()
 
 
+def _owner_ok(uid) -> bool:
+    from arx.modules import dnsowner
+    return type(uid) is int or isinstance(uid, str) and dnsowner.ACTOR.fullmatch(uid) is not None
+
+
+def _target(user, uid) -> dict:
+    """De quién es, en el hallazgo: la cuenta; o, si es un contenedor o nadie lo sabe, ninguna cuenta y su nombre."""
+    return {"user": user, "uid": uid} if user is not None else {"user": None, "uid": None, "actor": uid}
+
+
 def save_long(now: float | None = None) -> bool:
     from arx import config
     now = time.time() if now is None else now
@@ -742,13 +793,13 @@ def save_long(now: float | None = None) -> bool:
         rows, urows = [], []
         for (uid, domain), e in _long.items():
             n, b, r = _long_totals(e, now)
-            if b >= LONG_SAVE_MIN_BITS and isinstance(uid, int):
+            if b >= LONG_SAVE_MIN_BITS and _owner_ok(uid):
                 rows.append((b, [uid, domain, _b64(e),
                                  {str(h): [v[0], round(v[1], 1), round(v[2], 1)] for h, v in e["h"].items()},
                                  bool(e["quiet"]), e["sample"][:3], int(e.get("gen") or 0), int(e.get("nl") or 0)]))
         for uid, e in _uidlong.items():
             n, r, nd = _long_totals(e, now)
-            if r >= LONG_SAVE_MIN_BITS and isinstance(uid, int):
+            if r >= LONG_SAVE_MIN_BITS and _owner_ok(uid):
                 urows.append((r, [uid, _b64(e), {str(h): [v[0], round(v[1], 1), v[2]] for h, v in e["h"].items()},
                                   {d: round(x, 1) for d, x in e["top"].items()}, int(e.get("gen") or 0),
                                   int(e.get("nl") or 0)]))
@@ -796,7 +847,7 @@ def load_long(now: float | None = None) -> int:
             uid, domain, bloom, hours, quiet, sample = row[:6]
             nl = row[7] if len(row) == 8 and type(row[7]) is int and 0 <= row[7] < 10 ** 7 else 0
             bloom = _bloom_of(bloom, LONG_BLOOM_BITS)
-            if type(uid) is not int or not isinstance(domain, str) or len(domain) > 253 or bloom is None:
+            if not _owner_ok(uid) or not isinstance(domain, str) or len(domain) > 253 or bloom is None:
                 continue
             h = {k: v for k, v in _hours(hours, now).items() if v[2] <= v[1]}
             if not h or (uid, domain) in _long:
@@ -811,7 +862,7 @@ def load_long(now: float | None = None) -> int:
                 continue
             uid, bloom, hours, top, _g, nl = row
             bloom = _bloom_of(bloom, UID_BLOOM_BITS)
-            if type(uid) is not int or bloom is None or uid in _uidlong or not isinstance(top, dict):
+            if not _owner_ok(uid) or bloom is None or uid in _uidlong or not isinstance(top, dict):
                 continue
             h = _hours(hours, now, third=int)
             if not h:
@@ -824,6 +875,21 @@ def load_long(now: float | None = None) -> int:
     return n
 
 
+def answered(qid: int, name: str, rcode: int) -> None:
+    """A esa consulta le contestaron: cuenta para la parte de nombres que no existen."""
+    with _lock:
+        _answered(qid, name, rcode)
+
+
+def _answered(qid: int, name: str, rcode: int) -> None:
+    q = _pending.pop((qid, name), None)
+    p = _pairs.get((q[0], q[1])) if q else None
+    if p is not None:
+        p["answered"] += 1
+        if rcode == 3:
+            p["nx"] += 1
+
+
 def note_response(packet: bytes, now: float | None = None) -> tuple | None:
     r = response_of(packet)
     if not r:
@@ -832,13 +898,7 @@ def note_response(packet: bytes, now: float | None = None) -> tuple | None:
     qid, name, rcode, ips = r
     with _lock:
         _state["responses"] += 1
-        q = _pending.pop((qid, name), None)
-        if q:
-            p = _pairs.get((q[0], q[1]))
-            if p is not None and now - p["start"] <= WINDOW_S:
-                p["answered"] += 1
-                if rcode == 3:
-                    p["nx"] += 1
+        _answered(qid, name, rcode)
         if not was_asked(packet, now, _asked):   # nadie de este host lo preguntó: no se adopta
             _state["unasked"] = _state.get("unasked", 0) + 1
             return r
@@ -1045,8 +1105,9 @@ def resolved(ip: str, now: float | None = None) -> bool | None:
 
 
 def judge(learning: bool, known=(), now: float | None = None) -> tuple[list[dict], list[str]]:
-    """(hallazgos, «cuenta|dominio» que se aprenden) de las ventanas cerradas o ya claras."""
+    """(hallazgos, «dueño|dominio» que se aprenden) de las ventanas cerradas o ya claras."""
     from arx.i18n import tr
+    from arx.modules import dnsowner
     now = time.time() if now is None else now
     known = set(known or ())
     told = _state["told"]
@@ -1063,7 +1124,7 @@ def judge(learning: bool, known=(), now: float | None = None) -> tuple[list[dict
         uniq = p["names"]
         if uniq < UNIQUE_MIN:
             continue
-        user = _user(uid) or str(uid)
+        user, key, who = dnsowner.described(uid)
         # ronda 3 (S-N5): un resolutor o el correo ya no se saltan (con `mail()` a x@<datos>.evil.com, postfix resolvía el
         # MX y los datos salían sin registro). Se juzgan solo por la forma del dominio (nombres largos y aleatorios): sus
         # TXT (SPF) y NXDOMAIN (spam con dominios falsos) son lo normal. Lo de un cliente que el resolutor repite ya lo
@@ -1071,8 +1132,8 @@ def judge(learning: bool, known=(), now: float | None = None) -> tuple[list[dict
         quiet = bool(p.get("quiet")) or user in RESOLVER_USERS or user in MAIL_USERS
         if quiet and domain in loud_domains:
             continue
-        item = f"{user}|{domain}"
-        if item in known or f"*|{domain}" in known:
+        item = f"{key}|{domain}"
+        if dnsowner.accepted(uid, domain, known):
             continue
         mean_len = p["len"] / uniq
         mean_ent = p["ent"] / uniq
@@ -1098,12 +1159,12 @@ def judge(learning: bool, known=(), now: float | None = None) -> tuple[list[dict
                                (tr("{n} different random-looking names", n=rand), volume and not encoded)) if on]
         out.append({
             "sev": "high" if loud else "med", "kind": "dns_tunnel", "set": SET_KEY, "item": item,
-            "detail": tr("account {user} asked for {n} different names under {domain} in {m} min: {why}", user=user,
+            "detail": tr("{who} asked for {n} different names under {domain} in {m} min: {why}", who=who,
                          n=uniq, domain=domain, m=WINDOW_S // 60, why="; ".join(why)),
             "why": tr("data hidden in DNS names goes out through any firewall that lets DNS out: that is a DNS tunnel "
                       "(or a domain generator). Examples: {sample}. If it is yours: arx accept",
                       sample=", ".join(p["sample"])),
-            "target": {"user": user, "uid": uid, "domain": domain, "unique": uniq, "queries": p["n"],
+            "target": {**_target(user, uid), "domain": domain, "unique": uniq, "queries": p["n"],
                        "mean_len": round(mean_len, 1), "entropy": round(mean_ent, 2),
                        "txt_share": round(p["txt"] / max(1, p["n"]), 2),
                        "nx_share": round(p["nx"] / p["answered"], 2) if p["answered"] else None},
@@ -1221,7 +1282,8 @@ def doh(learning: bool, known=(), owners=None, package_of=None, recent=None, now
 
 # ── las reglas ───────────────────────────────────────────────────────────────
 def rules_text(present: str, group: int, cgroup_key: bool = True, quiet=()) -> str:
-    """Lo que falta en la tabla (idempotente; `present` con handles). Revisión 0.1.2 (S8, O11): UDP y TCP/53; las
+    """Lo que falta en la tabla (idempotente; `present` con handles). Las consultas se miran en su propia cadena, para que
+    `dnsowner` pueda apartar antes las de un gestor de contenedores. Revisión 0.1.2 (S8, O11): UDP y TCP/53; las
     consultas con un límite POR CUENTA y sin las de los resolutores y el correo (`dns_quiet`, por uid: el stub en `lo`
     cuenta una vez, la del cliente); las respuestas con un límite por cgroup del socket que las recibe (5.13+). Si las
     reglas de antes no son estas, se quitan por su handle y se ponen enteras."""
@@ -1230,10 +1292,11 @@ def rules_text(present: str, group: int, cgroup_key: bool = True, quiet=()) -> s
     q = [t for _c, _h, t in rules if PREFIX_Q in t]
     m = [t for _c, _h, t in rules if PREFIX_M in t]
     r = [t for _c, _h, t in rules if PREFIX_R in t]
-    ok = (len(q) == 2 and all(f"@{RL_SET} " in t and f"@{QUIET_SET}" in t for t in q)
-          and len(m) == 2 and all(f"@{QUIET_SET}" in t and f"@{RLQ_SET} " in t for t in m)
+    jumps = rule_handles(present, lambda t: f"jump {CHAIN} " in t + " ")
+    ok = (len(jumps) == 2 and all(c == "output" for c, _h, _t in jumps) and len(q) == 1 and all(f"@{RL_SET} " in t and f"@{QUIET_SET}" in t for t in q)
+          and len(m) == 1 and all(f"@{QUIET_SET}" in t and f"@{RLQ_SET} " in t for t in m)
           and len(r) == 2 and all((f"@{RLR_SET} " in t) == bool(cgroup_key) and "ct direction reply" in t for t in r))
-    lines = [] if ok else [f"delete rule inet arx {c} handle {h}" for c, h, _t in rules]
+    lines = [] if ok else [f"delete rule inet arx {c} handle {h}" for c, h, _t in rules + jumps]
     if f"set {QUIET_SET} " not in present:
         lines.append(f"add set inet arx {QUIET_SET} {{ type uid; }}")
         if quiet:
@@ -1249,11 +1312,12 @@ def rules_text(present: str, group: int, cgroup_key: bool = True, quiet=()) -> s
         lim_q = f"meta skuid != @{QUIET_SET} update @{RL_SET} {{ meta skuid limit rate {RATE_EACH} }}"
         lim_r = (f"update @{RLR_SET} {{ socket cgroupv2 level 2 limit rate {RATE_EACH} }}" if cgroup_key
                  else f"limit rate {RATE}")
+        lines += [f"add chain inet arx {CHAIN}",
+                  f"add rule inet arx {CHAIN} {lim_q} log prefix \"{PREFIX_Q}\" group {group}",
+                  f"add rule inet arx {CHAIN} meta skuid @{QUIET_SET} update @{RLQ_SET} {{ meta skuid limit rate {RATE_QUIET} }} "
+                  f"log prefix \"{PREFIX_M}\" group {group}"]
         for match in ("udp dport 53", "tcp dport 53 tcp flags & psh == psh"):
-            lines.append(f"add rule inet arx output {match} {lim_q} log prefix \"{PREFIX_Q}\" group {group}")
-            lines.append(f"add rule inet arx output {match} meta skuid @{QUIET_SET} "
-                         f"update @{RLQ_SET} {{ meta skuid limit rate {RATE_QUIET} }} "
-                         f"log prefix \"{PREFIX_M}\" group {group}")
+            lines.append(f"add rule inet arx output {match} jump {CHAIN}")
         for match in ("udp sport 53", "tcp sport 53 tcp flags & psh == psh"):   # la respuesta a una consulta de aquí
             lines.append(f"add rule inet arx input ct state established ct direction reply {match} {lim_r} "
                          f"log prefix \"{PREFIX_R}\" group {group}")
@@ -1261,5 +1325,6 @@ def rules_text(present: str, group: int, cgroup_key: bool = True, quiet=()) -> s
 
 
 def status() -> dict:
+    from arx.modules import dnsowner
     return {"queries": _state["queries"], "responses": _state["responses"], "pairs": len(_pairs),
-            "resolved": len(_resolved), "long": len(_long)}
+            "resolved": len(_resolved), "long": len(_long), "owners": dnsowner.status()}
