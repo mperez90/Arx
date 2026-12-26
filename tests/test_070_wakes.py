@@ -85,6 +85,29 @@ class SessionExec(unittest.TestCase):
         self.assertEqual(got, ["gate"])
         self.assertIn('"action": "session_exec"', json.dumps({"action": "session_exec"}))
 
+    def test_the_guard_notes_the_accounts_when_it_starts_looking_and_when_they_change(self):
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, True)
+        if not sys.platform.startswith("linux"):
+            self.skipTest("inotify")
+        from arx.modules import selfprotect
+        woken, noted = [], []
+
+        def until(n):
+            for _ in range(100):
+                if len(noted) >= n:
+                    break
+                time.sleep(0.1)
+            return len(noted)
+        with mock.patch.dict(os.environ, {"ARX_STATE_DIR": d}), \
+                mock.patch.object(selfprotect, "follow_accounts", lambda: noted.append(1)):
+            self.assertTrue(gate.wake_watch_start(woken.append))
+            self.addCleanup(gate._wake_state.update, {"mode": "off"})
+            self.assertEqual(until(1), 1)
+            gate._append_events([{"at": 1, "action": "self_account_activated", "account": "luis"}])
+            self.assertEqual(until(2), 2)
+        self.assertEqual(woken, [], "un cambio de cuentas no adelanta el barrido")
+
 
 if __name__ == "__main__":
     unittest.main()

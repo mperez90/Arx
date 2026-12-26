@@ -50,8 +50,9 @@ def _path():
 
 
 def _read(path: str) -> str | None:
+    from arx.modules import fusefence
     try:
-        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_NOCTTY)
+        fd = fusefence.quiet(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_NOCTTY))
     except OSError:
         return None
     try:

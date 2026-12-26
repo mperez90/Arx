@@ -119,6 +119,8 @@ class TakingAwayACopyOfTheMount(pinroot._Kernel, unittest.TestCase):
 
 class TheFieldsInTheKernel(unittest.TestCase):
     class Btf:
+        KIND_FUNC, types = 12, [(0, 0, 0, 0)] * 6
+
         def __init__(self, missing=()):
             self.missing = missing
 

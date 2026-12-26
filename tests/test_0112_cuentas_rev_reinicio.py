@@ -10,6 +10,7 @@ import pathlib  # noqa: E402
 import shutil  # noqa: E402
 import sys  # noqa: E402
 import tempfile  # noqa: E402
+import threading  # noqa: E402
 import time  # noqa: E402
 import unittest  # noqa: E402
 from unittest import mock  # noqa: E402
@@ -586,6 +587,51 @@ class TheAccountsItStartedWith(_Restart):
         self.new_guard()
         self.restart_gate()
         self.assertEqual(self.sweep(), [])
+
+    def test_a_gate_that_leaves_waits_until_the_guard_has_noted_the_change(self):
+        guard = {"pid": 4242}
+        with mock.patch.object(selfprotect, "ask_gate", self.ask), \
+                mock.patch.object(selfprotect, "is_service", lambda pid: True), \
+                mock.patch.object(selfprotect, "known_main", lambda unit: guard["pid"]):
+            self.start()
+            self.assertTrue(self.k.wait_followed(0.0), "nada ha cambiado desde que arrancó")
+            self.sweep()
+            self.assertEqual(self.k._accounts_followed, self.ask({"op": "status"})["accounts"])
+            self.add_one()
+            self.assertFalse(self.k.wait_followed(0.0), "el guardián aún no lo sabe")
+            t = threading.Timer(0.2, selfprotect.follow_accounts)
+            t.start()
+            try:
+                self.assertTrue(self.k.wait_followed(20.0))
+            finally:
+                t.join()
+            self.by_hand(lambda d: d["accounts"].update(otra=dict(d["accounts"]["luis"])))
+            self.k.accts = accounts.snapshot(held=self.k.accts["secrets"])
+            guard["pid"] = None
+            began = time.monotonic()
+            self.assertFalse(self.k.wait_followed(20.0), "sin guardián no hay a quién esperar")
+            self.assertLess(time.monotonic() - began, 10.0)
+
+    def test_the_guard_says_it_once_for_each_change(self):
+        said = []
+
+        def ask(req, **kw):
+            if req.get("op") == "accounts_followed":
+                said.append(req["accounts"])
+            return self.ask(req)
+        with mock.patch.object(selfprotect, "ask_gate", ask), \
+                mock.patch.object(selfprotect, "is_service", lambda pid: True):
+            self.start()
+            self.sweep()
+            self.sweep()
+            self.assertEqual(len(said), 1)
+            self.add_one()
+            self.sweep()
+            self.sweep()
+            self.assertEqual(len(said), 2)
+            st = {k: v for k, v in self.ask({"op": "status"}).items() if k != "accounts_followed"}
+            selfprotect.gate_restart_findings(st)          # un gate de antes, que no lo pregunta
+        self.assertEqual(len(said), 2)
 
     def test_what_that_thread_finds_is_for_the_sweep(self):
         self.addCleanup(selfprotect._seen_early.clear)

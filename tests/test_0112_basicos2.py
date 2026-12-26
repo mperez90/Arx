@@ -3,6 +3,7 @@ the folders of Arx's drop-ins and what the test runner closes between modules.""
 import ast
 import glob
 import os
+import shutil
 import stat
 import subprocess
 import sys
@@ -14,8 +15,8 @@ os.environ["ARX_LANG"] = "es"
 ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
 sys.path.insert(0, os.path.join(ROOT, "src"))
 
-from arx.modules import (events, exeid, integrity, pkgtx, procnames, procring, provenance, ransomware,  # noqa: E402
-                         safepath)
+from arx.modules import (events, exeid, fusefence, integrity, pkgtx, procnames, procring, provenance,  # noqa: E402
+                         ransomware, safepath)
 
 
 def setUpModule():
@@ -264,13 +265,46 @@ class WhatArxReads(unittest.TestCase):
                 self.assertEqual(fsworker._do({"op": "hash", "path": f.name})[0]["size"], 10)
             self.assertTrue(seen[-1] & os.O_NOATIME)
 
+    @unittest.skipUnless(sys.platform.startswith("linux"), "O_NOATIME, on Linux")
+    def test_neither_do_the_others_that_read_what_is_not_of_arx(self):
+        import fcntl
+        from arx.modules import recovery, review, safepath, triage
+        d = os.path.realpath(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, d, True)
+        path = os.path.join(d, "informe.pdf")
+        with open(path, "wb") as f:
+            f.write(b"%PDF-1.7\n" + os.urandom(8192))
+        flags, read = [], os.read
+
+        def noted(fd, n):
+            flags.append(fcntl.fcntl(fd, fcntl.F_GETFL))
+            return read(fd, n)
+        for reader in (ransomware.destroyed, ransomware.destroyed_system, ransomware.looks_encrypted,
+                       review._is_private_key, triage._read):
+            with self.subTest(reader=reader.__name__):
+                del flags[:]
+                with mock.patch.object(os, "read", noted):
+                    reader(path)
+                self.assertTrue(flags and all(x & os.O_NOATIME for x in flags))
+        fd, _st = safepath.open_regular(path)
+        self.addCleanup(os.close, fd)
+        self.assertTrue(fcntl.fcntl(fd, fcntl.F_GETFL) & os.O_NOATIME)
+        del flags[:]
+        state = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, state, True)
+        copy = recovery._reflink_or_copy
+        with mock.patch.dict(os.environ, {"ARX_STATE_DIR": state}), \
+                mock.patch.object(recovery, "_reflink_or_copy", lambda src, dst: flags.append(
+                    fcntl.fcntl(src, fcntl.F_GETFL)) or copy(src, dst)):
+            recovery.copy_version({"root": d, "kind": "copies"}, "arx-20261224T000000", {})
+        self.assertTrue(flags and all(x & os.O_NOATIME for x in flags))
+
     def test_where_it_cannot_be_asked_it_reads_the_same(self):
-        from arx.modules import fsworker
         with tempfile.TemporaryFile() as f:
-            fsworker._no_atime(f.fileno())
+            self.assertEqual(fusefence.quiet(f.fileno()), f.fileno())
             fd = os.dup(f.fileno())
         os.close(fd)
-        fsworker._no_atime(fd)
+        self.assertEqual(fusefence.quiet(fd), fd)
 
 
 class TheRunner(unittest.TestCase):
