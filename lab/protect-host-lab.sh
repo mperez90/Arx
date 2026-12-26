@@ -25,6 +25,7 @@ $1" "${@:2}"; }
 export ARX_LAB_ACCT=labadmin; ARX_LAB_KEY="lab $(head -c 18 /dev/urandom | base64 | tr -d '/+')"; export ARX_LAB_KEY
 WORK=$(mktemp -d); rm -f /var/tmp/arxlab-lastwin "/root/lab-totp-$ARX_LAB_ACCT"
 acct() { bash lab/gatepin/acct.sh "$@"; }
+TR=/sys/kernel/tracing/instances/arxlab
 cleanup() {
     [ -e /etc/systemd/system/arx.service.d/50-arx-protect.conf ] && acct protect off >/dev/null 2>&1
     systemctl disable --now arx arx-gate >/dev/null 2>&1
@@ -34,6 +35,8 @@ cleanup() {
     ! dpkg -s arx >/dev/null 2>&1 || DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=300 purge -y -qq arx >/dev/null 2>&1
     rm -f /var/tmp/arxlab-lastwin "/root/lab-totp-$ARX_LAB_ACCT"
     nft delete table inet arx 2>/dev/null; systemctl daemon-reload
+    [ ! -d "$TR" ] || { auditctl -D -k arxlab >/dev/null 2>&1; for d in "$TR"/events/syscalls/sys_exit_*/enable; do
+        [ "$(cat "$d")" = 0 ] || echo 0 > "$d"; done; rmdir "$TR"; }
 }
 trap cleanup EXIT
 
@@ -67,7 +70,6 @@ pinned() { [ -n "$(find /sys/fs/bpf -maxdepth 1 -name 'arx-sec-[0-9]*' -print -q
 check "los secretos de los códigos están guardados en el núcleo y fijados" wait_for 60 guarded
 
 # lo que el núcleo niega a un hilo de Arx, con la operación, el fichero y la hora: si la cuenta de abajo falla, se enseña
-TR=/sys/kernel/tracing/instances/arxlab
 trace_on() {
     local c d
     mkdir "$TR" || return 1

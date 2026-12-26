@@ -410,9 +410,10 @@ jobs:
         run: sudo bash lab/host-watch.sh start /var/tmp/arxlab-watch
       - name: Lab autoprotección en el host (arx protect on y un reinicio del gate)
         timeout-minutes: 20
-        run: sudo CI=1 bash lab/protect-host-lab.sh
+        run: sudo CI=1 timeout -k 30 1080 bash lab/protect-host-lab.sh
       - name: The runner kept running
         if: always()
+        timeout-minutes: 5
         run: sudo bash lab/host-watch.sh report /var/tmp/arxlab-watch
 
   build-package:
