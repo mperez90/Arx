@@ -151,6 +151,25 @@ class Deadline(Case):
         self.assertEqual(self.answers(), [(fd, True)])
         self.assertEqual([(r["action"], r["denied"]) for r in self.rows], [("content_changed", 0)])
 
+    def test_while_the_disk_is_read_what_is_another_content_does_not_run(self):
+        """Ya se sabe que es otro y el disco va lento: al acabar el plazo, que no; y consta cuántas y de quién."""
+        path = self.program()
+
+        def slow(fd, size):
+            self.now += privgate.DEADLINE_S
+            self.c.overdue()
+        self.evict = slow
+        for good, clean, denied in (("0" * 64, False, 2), (sha(b"good"), True, 0)):
+            now = [b"other", b"good" if clean else b"other"]
+            with self.subTest(clean=clean), mock.patch.object(pc, "digest", lambda fd, **k: {"sha256": sha(now.pop(0))}):
+                fds = [self.ask(path, a, good=good) for a in (1000, 0)]
+                self.c._turn(0)
+                self.assertEqual(self.answers(), [(fd, False) for fd in fds])
+                row = self.rows.pop()
+                self.assertEqual((row["clean"], row["denied"], row["pid"], row["uid"]), (clean, denied, 4242, 1000))
+        self.assertEqual((self.c.status()["denied"], self.c.bad), (4, {}))
+        self.assertNotIn("load", self.c.status())
+
     def test_nobody_runs_late_what_did_not_match_last_time(self):
         path = self.program()
         self.ask(path, good="0" * 64)
