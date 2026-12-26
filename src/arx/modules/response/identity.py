@@ -238,7 +238,9 @@ def cut_c2(ip: str, port: int, user: str, ttl_min: int | None = C2_TTL_MIN, uid:
                                                                    user=user, ip=c, port=port), "why": why})
         return tr("the channel to {ip}:{port} is not cut: {why}", ip=c, port=port, why=why)
     if not (nft._nft_available() and nft._nft_setup()):
-        return tr("the channel to {ip}:{port} is STILL OPEN (no usable nftables)", ip=ip, port=port)
+        # lo que comparte con otra cuenta, solo lo de la suya; lo de un contenedor con su red no está en esta
+        return (None if srcs else nft.close_open(c, port, uid if scoped else None)) or \
+            tr("the channel to {ip}:{port} is STILL OPEN (no usable nftables)", ip=ip, port=port)
     srcs = [x for x in srcs if ipaddress.ip_address(x).version == addr.version]
     if scoped and srcs:
         reverts = [{"tool": "nft_c2s", "ip": str(addr), "port": port, "src": src} for src in srcs[:8]]

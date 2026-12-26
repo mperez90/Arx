@@ -1317,15 +1317,118 @@ def _complete_partial(ev: dict) -> dict:
         ev["parent_user"] = username(ev.get("parent_uid"))
     ev["argv"] = []  # lo leído antes de terminar exec sería del programa anterior: nunca se usa
     ev["parent_title"] = ""
+    ran = next((e for e in reversed(_ran(ev["pid"], ev.get("start"))) if _is_program(e, ev.get("exe"))), None)
+    if ran:
+        _from_kernel(ev, ran)
     return ev
 
 
-def handle_pid(pid: int, root: str, enforce, ts: int | None = None, wait: bool = True, late: bool = False):
+# ── 0.1.3 (A24): lo que el núcleo apuntó en el propio exec (origin) ──────────
+# Un proceso que ya no está no tiene /proc que leer: sus argumentos y su padre salen del registro de ese mismo exec.
+RING_FRESH_S = 5.0
+_judged: collections.OrderedDict = collections.OrderedDict()   # (pid, inicio) → el último exec suyo sacado del anillo
+
+
+def _ran(pid: int, start: int | None = None) -> list[dict]:
+    from arx.modules import origin
+    if not origin.watching("exec"):
+        return []
+    origin.pump()
+    return origin.execs_of(pid, start)
+
+
+def _is_program(e: dict, exe: str | None) -> bool:
+    """¿Es ese exec el del programa `exe` (la ruta que da /proc, sin enlaces)?"""
+    from arx.modules import origin
+    if not exe:
+        return False
+    path = origin.full_path(e)
+    if path == exe or os.path.realpath(path) == exe:
+        return True
+    try:
+        return os.stat(exe).st_ino == e["inode"] and os.path.basename(exe) == os.path.basename(os.path.realpath(path))
+    except OSError:
+        return False
+
+
+def _from_kernel(ev: dict, ran: dict) -> None:
+    ev["argv"] = [a[:1024] for a in ran["argv"][:ARGV_KEEP]]
+    if ran["cut"]:
+        ev["argv_cut"] = True
+    ev.setdefault("ppid", ran["ppid"])
+    if ev.get("ppid") != ran["ppid"]:       # lo adoptó otro al morir quien lo lanzó: el padre es el del exec
+        ev.update(ppid=ran["ppid"], parent_exe="")
+    parent = [e for e in _ran(ran["ppid"], ran["parent_start"]) if e["ktime"] <= ran["ktime"]]   # lo que era entonces
+    if parent:
+        from arx.modules import origin
+        ev["parent_exe"] = ev.get("parent_exe") or origin.program_of(ran["ppid"], ran["parent_start"], ran["ktime"]) or ""
+        # el título de un sshd lo escribe él después de su exec: el del exec diría otra cosa de su fase
+        if os.path.basename(parent[-1]["path"]) not in SSHD_PIECES and origin.whole(parent[-1]["ktime"], ran["ktime"]):
+            ev["parent_title"] = " ".join(parent[-1]["argv"])[:512].strip()
+    if not ev.get("parent_exe"):
+        st = _stat(ran["ppid"])
+        try:
+            exe = os.readlink(f"/proc/{ran['ppid']}/exe").removesuffix(" (deleted)")
+        except OSError:
+            exe = ""
+        ev["parent_exe"] = exe if st and st[1] == ran["parent_start"] else ""
+
+
+def _from_ring(pid: int, root: str) -> list[dict]:
+    """Los exec de un servicio de los que no quedó nada más que su registro del núcleo: ya terminó y ni /proc ni fanotify
+    llegaron. Del más reciente al más viejo, cada uno una sola vez; un proceso parcial, para la historia, nunca para
+    contenerlo."""
+    got = _ran(pid)
+    if not got or got[-1]["ago_s"] > RING_FRESH_S:
+        return []
+    start = got[-1]["start"]
+    done = _judged.get((pid, start), 0)
+    fresh = [e for e in got if e["start"] == start and e["ktime"] > done]
+    if not fresh:
+        return []
+    _judged[(pid, start)] = fresh[-1]["ktime"]
+    while len(_judged) > PENDING_MAX:
+        _judged.popitem(last=False)
+    unit = _service_of(fresh[-1]["cg2"], root)
+    if not unit:
+        return []
+    out = []
+    for e in reversed(fresh):
+        from arx.modules import origin
+        ev = {"pid": pid, "start": start, "exe": origin.program_path(e), "user": _user_name(e["uid"]), "unit": unit,
+              "uid": e["uid"], "ppid": e["ppid"], "parent_exe": "", "parent_title": "", "parent_user": "",
+              "partial": True, "gone": True}
+        _from_kernel(ev, e)
+        out.append(ev)
+    return out
+
+
+def _service_of(cg2: int, root: str) -> str | None:
+    """La unidad de un cgroup de segundo nivel con la ruta que da `describe`, o None si no es la de un servicio."""
+    from arx.modules import modguard, selfprotect
+    unit = modguard.unit_of(cg2)
+    if not unit:
+        return None
+    if "/" not in unit:
+        top = next((t for t in ("system.slice", "arx.slice")
+                    if selfprotect._cg_isdir(f"{selfprotect.CGROUP_ROOT}/{t}/{unit}")), "system.slice")
+        unit = f"{top}/{unit}"
+    if root:
+        if not unit.startswith(root + "/"):
+            return None
+        unit = unit[len(root) + 1:]
+    m = _SERVICE_RE.match(unit)
+    return m.group(1) if m else None
+
+
+def handle_pid(pid: int, root: str, enforce, ts: int | None = None, wait: bool = True, late: bool = False,
+               last: bool = False):
     """El evento de un exec confirmado por netlink, o None. `wait=False` (el lector): si el proceso ya terminó y su
     aviso de fanotify aún no está, devuelve PENDING en vez de dormir; el lector lo reintenta con `late=True` (solo el
     aviso: /proc ya no dirá nada). Dormir aquí 30 ms por cada exec breve de una sesión o un contenedor (que no son de
     un servicio: su aviso nunca llega) dejaba al lector en unos 30 exec/s y netlink desbordaba (laboratorio de
-    saturación, 0.0.9.1: el hilo pasaba el 99 % del tiempo en esa espera)."""
+    saturación, 0.0.9.1: el hilo pasaba el 99 % del tiempo en esa espera).
+    `last`: ya no se espera más su aviso; queda lo que el núcleo apuntó en el exec."""
     from arx.modules import execfanwatch
     # Fanotify fija la identidad de ESTE exec. Netlink puede llegar tras uno o varios re-execs: leer
     # primero `/proc` reetiquetaba el evento anterior con el programa final, aunque (pid,start) no cambie.
@@ -1346,9 +1449,9 @@ def handle_pid(pid: int, root: str, enforce, ts: int | None = None, wait: bool =
         # En una tormenta de exec, volver a leerlo aquí era la mitad del trabajo de este hilo (laboratorio de saturación).
         return None
     live = None if late else describe(pid, root)
-    if lag and not snapshot and live is None and (late or not wait):
+    if lag and not snapshot and live is None and (late or not wait) and not last:
         return PENDING
-    if lag and not snapshot and (not live or live.get("gone")):
+    if lag and not snapshot and not last and (not live or live.get("gone")):
         for _ in range(ASYNC_WAIT_STEPS):  # acotado: solo para lo que ya terminó
             time.sleep(ASYNC_WAIT_S)
             snapshot, later = execfanwatch.claim(pid, root, None)
@@ -1381,6 +1484,9 @@ def handle_pid(pid: int, root: str, enforce, ts: int | None = None, wait: bool =
     elif live and not later and (lag or not execfanwatch.has_pending(pid, root)):
         ev = live
         execfanwatch.discard_through(pid, live["start"], frontier)
+    if not ev and live is None and not snapshot:
+        got = _from_ring(pid, root)
+        ev, extra = (got[0], got[1:]) if got else (None, [])
     if not ev:
         return None
     _remember(ev)  # identidad fuerte: un lector efímero no hereda nunca un pid reutilizado
@@ -1424,9 +1530,11 @@ def retry_pending(pending: collections.deque, root: str, enforce, now: float | N
     for _ in range(len(pending)):
         pid, since = pending.popleft()
         try:
-            if handle_pid(pid, root, enforce, None, wait=False, late=True) is PENDING \
-                    and now - since < ASYNC_WAIT_STEPS * ASYNC_WAIT_S:
-                pending.append((pid, since))
+            if handle_pid(pid, root, enforce, None, wait=False, late=True) is PENDING:
+                if now - since < ASYNC_WAIT_STEPS * ASYNC_WAIT_S:
+                    pending.append((pid, since))
+                else:
+                    handle_pid(pid, root, enforce, None, wait=False, late=True, last=True)
         except Exception as _err:
             vitals.swallowed("execwatch.retry_pending", _err)
             continue

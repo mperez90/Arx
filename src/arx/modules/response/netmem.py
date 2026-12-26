@@ -163,6 +163,14 @@ def syn_only(finding: dict) -> bool:
     return finding.get("kind") == "port_scan" or (finding.get("kind") == "intel_ip" and bool(t.get("syn_only")))
 
 
+def source_confirmed(finding: dict) -> bool:
+    """¿Consta que esa dirección es la de quien lo hizo? Lo exige todo bloqueo pleno, sea con nftables o con ufw. Un escaneo,
+    solo si completó conexiones en bastantes puertos (`handshake`); una vacuna, si no se vio solo por sus SYN; lo demás
+    (una contraseña probada, una petición) ya necesitó una conexión."""
+    t = finding.get("target") if isinstance(finding.get("target"), dict) else {}
+    return not syn_only(finding) or (finding.get("kind") == "port_scan" and t.get("handshake") is True)
+
+
 # Quién completó conexiones ENTRANTES con este servidor (un SYN falsificado no completa ninguna), en memoria: lo anota
 # cada barrido (note_inbound_peers). Revisión S6: lo que ya hablaba con el servidor antes de unos SYN sueltos (un proxy,
 # un balanceador, un healthcheck) no se frena por ellos. Verificación S-N5/O-N3: no basta un GET, esperar diez minutos

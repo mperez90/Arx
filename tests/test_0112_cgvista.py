@@ -1325,6 +1325,7 @@ class WhoTouchesTheTreeByItsPath(unittest.TestCase):
         ("modules/doctor.py", "<module>"): CONST,
         ("modules/doctor.py", "check_host"): DOCTOR,
         ("modules/egress.py", "oldest_start"): COPY,
+        ("modules/execwatch.py", "_service_of"): COPY,
         ("modules/exfil.py", "<module>"): CONST,
         ("modules/exfil.py", "cgroup_ino"): COPY,
         ("modules/flowwatch.py", "_cgroup_path"): COPY,
