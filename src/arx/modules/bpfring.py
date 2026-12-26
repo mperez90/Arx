@@ -1,7 +1,7 @@
 """0.1.2 · el ringbuf «urgente» de un proceso de Arx: lo que tiene que saber en el acto, sin mirar nada cada poco.
 
 Un mapa BPF_MAP_TYPE_RINGBUF por proceso (urgent()): los programas del núcleo de ese proceso dejan en él registros que
-empiezan por su tipo (u32; los tipos, abajo) con `emit`, y un solo hilo los espera sin plazo (select: en reposo no
+empiezan por su tipo (u32; los tipos, abajo) con `emit`, y un solo hilo los espera sin plazo (poll: en reposo no
 despierta nunca) y los despacha por tipo a quien se registró (`on`). Si el ringbuf está lleno, el programa cuenta lo
 perdido en un mapa aparte; el hilo, al verlo cambiar, llama a quien se registró con `on_lost` (repasar todo en el acto).
 

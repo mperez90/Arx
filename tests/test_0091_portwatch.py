@@ -114,6 +114,20 @@ class ClosedListenerTests(unittest.TestCase):
                     mock.patch.object(guard.provenance, "intact", lambda p, k=None, whole=whole: whole):
                 self.assertEqual(guard._usual_program(exe, cgroup), sev == "med", (exe, cgroup, whole))
 
+    def test_a_program_that_is_not_the_file_of_its_path(self):
+        """Lo que se sabe de la ruta no se dice de un proceso que corre otro fichero."""
+        with mock.patch.object(guard.provenance, "package_of", lambda p: "python3.12"), \
+                mock.patch.object(guard.provenance, "intact", lambda p, k=None: True):
+            for cgroup in ("/user.slice/user-1000.slice/session-3.scope", "/system.slice/web.service"):
+                f = guard._closed_listeners([self._rec(cgroup=cgroup, other=True)], set())[0]
+                self.assertEqual((f["sev"], f["provenance"]["verified"]), ("high", False), cgroup)
+        with mock.patch("arx.modules.exeid.another", lambda pid, path, proc: True), \
+                mock.patch("arx.modules.containers.of_pid", lambda pid: None):
+            self.assertTrue(portwatch._process(4242)["other"])
+        with mock.patch("arx.modules.exeid.another", lambda pid, path, proc: False), \
+                mock.patch("arx.modules.containers.of_pid", lambda pid: None):
+            self.assertNotIn("other", portwatch._process(4242))
+
     def test_what_is_still_open_goes_the_usual_way(self):
         self.assertEqual(guard._closed_listeners([self._rec()], {"tcp 4444 all"}), [])
 

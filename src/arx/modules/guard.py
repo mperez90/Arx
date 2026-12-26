@@ -2171,7 +2171,7 @@ def _closed_listeners(records: list[dict], open_now: set) -> list[dict]:
         if isinstance(box, dict):
             f["container"], f["sev"] = box, "med"
             f["detail"] += " · " + tr("container {container}", container=containers.describe(box))
-        elif unit.startswith("/system.slice/") and unit.endswith(".service") and \
+        elif unit.startswith("/system.slice/") and unit.endswith(".service") and not r.get("other") and \
                 _quietly(lambda: provenance.package_of(str(r.get("exe") or "")), None):
             f["provenance"] = {"verified": True, "reason": tr("a packaged program started by its service ({unit})",
                                                               unit=unit.rsplit("/", 1)[-1])}
@@ -2182,7 +2182,7 @@ def _closed_listeners(records: list[dict], open_now: set) -> list[dict]:
         else:
             f["provenance"] = {"verified": False, "reason": tr("it closed before it could be checked")}
             exe = str(r.get("exe") or "")
-            if _usual_program(exe, unit):
+            if not r.get("other") and _usual_program(exe, unit):
                 f["sev"], f["target"]["brief"] = "med", True
                 f["fp_key"] = f"listen_ports|brief|{exe}|{f['target']['port']}|{int(time.time() // 86400)}"
         out.append(f)

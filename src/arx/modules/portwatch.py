@@ -108,10 +108,12 @@ def _process(pid: int) -> dict:
             info["cgroup"] = f.read(512).strip().rsplit("::", 1)[-1][:200]
     except OSError:
         pass
-    from arx.modules import containers
+    from arx.modules import containers, exeid
     box = containers.of_pid(int(pid))
     if box:
         info["container"] = box
+    elif exeid.another(int(pid), info["exe"], PROC_ROOT):
+        info["other"] = True    # lo que corre no es el fichero que hay en esa ruta: lo que se sepa de ella no vale
     return info
 
 
