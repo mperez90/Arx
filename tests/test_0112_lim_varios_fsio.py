@@ -413,7 +413,9 @@ class SafeOpenTests(unittest.TestCase):
         ids = {(st.st_dev, st.st_ino) for st in map(os.stat, (ok, payload))}
         self.assertTrue(fusefence.is_one_of(ok, ids))
         self.assertFalse(fusefence.is_one_of(self.tmp, ids))
-        self.assertFalse(fusefence.is_one_of(payload, ids))
+        # el montaje de mentira no sale en la tabla: tramo a tramo, como un montaje que no es de fiar
+        with mock.patch.object(fusefence, "_direct", lambda *a: fusefence._SLOW):
+            self.assertFalse(fusefence.is_one_of(payload, ids))
         for path, want in ((ok, True), (payload, False)):
             pfd = os.open(path, os.O_PATH)
             self.addCleanup(os.close, pfd)

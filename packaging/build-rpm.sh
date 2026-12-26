@@ -151,7 +151,8 @@ install -D -m 0644 $TOP/stage/dnf5-arx.actions %{buildroot}/etc/dnf/libdnf5-plug
 # versión, ahora. La quita el %post
 mkdir -p /run/arx 2>/dev/null && printf '%s\n' "$VERSION" > /run/arx/package-transaction 2>/dev/null || :
 # la versión que había, para la línea del script post (el rpm no se la pasa)
-{ mkdir -p /run/arx && /usr/bin/arx --version | sed -n 's/^Arx //p' > /run/arx/pkg-old-version; } 2>/dev/null || :
+T=""; command -v timeout >/dev/null 2>&1 && T="timeout -k 5 20"
+{ mkdir -p /run/arx && \$T /usr/bin/arx --version | sed -n 's/^Arx //p' > /run/arx/pkg-old-version; } 2>/dev/null || :
 # \$1 = 1 instalación, ≥ 2 actualización. Antes de sustituir el archive (zipimport lo reabre en cada import perezoso,
 # B63): el gate se para y el guardián se para con una parada planeada y una marca para volver a arrancarlo, como el
 # preinst del .deb. También en una instalación (\$1 = 1) que sustituye a un Arx instalado a mano que ya corre.
@@ -161,7 +162,6 @@ mkdir -p /run/arx 2>/dev/null && printf '%s\n' "$VERSION" > /run/arx/package-tra
 # O-N1: el permiso solo cuenta para bajar de versión: a una mayor que la instalada no se pregunta (con cuentas, un Arx
 # colgado impediría instalar la que lo arregla). Si no se sabe la instalada, se pregunta. La sonda (--help) que no
 # contesta cuenta como la consulta.
-T=""; command -v timeout >/dev/null 2>&1 && T="timeout -k 5 20"
 governed() { grep -qs '"accounts_since"' /etc/arx/config.json || grep -qs '"accounts": *{ *"' /etc/arx/accounts.json; }
 @ARX_RECOVERY_CHECK@
 if [ "\$1" -ge 2 ]; then

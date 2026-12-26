@@ -1216,12 +1216,12 @@ OP_KEYS = {
 NO_CONFIG_OPS = frozenset({
     "account-", "ai-pending", "authorize", "authorize---accept-lockout", "authorize-upgrade-", "blocks",
     "close-the-7-day-learning-window-of-the-",
-    "config", "fleet-enroll", "learn-as-normal", "learn-on-a-sealed-baseline", "license-", "log-anchor",
+    "config", "fleet-enroll", "learn---auto", "learn-as-normal", "learn-on-a-sealed-baseline", "license-", "log-anchor",
     "network-sync", "pause", "proposals-revert", "protect-adopt-accounts", "protect-limits-", "protect-modules-lock",
     "protect-modules-unlock", "protect-reseal", "protect-revert", "protect-tree-accept-", "protect-trust",
     "protect-unlock", "protect-lock", "recover", "remote", "remote-add", "restore", "service-install",
-    "service-uninstall", "sigma-rm-", "telemetry-", "unblock", "undo", "unlock", "vaccines-remove", "vulns-apply",
-    "vulns-undo",
+    "service-refresh-maintenance", "service-uninstall", "sigma-rm-", "telemetry-", "unblock", "undo", "unlock",
+    "vaccines-remove", "vulns-apply", "vulns-undo",
     "witness-pause", "witness-test", "yara-",
     # 0.1.3: contener, revertir, lo vencido del registro y las ventanas de trabajo: cada una hace lo suyo, nada de config
     "users-contain-", "users-revert-", "users-expired-", "window-open-", "window-accept-", "window-confirm-",

@@ -449,8 +449,9 @@ class ReadingPrograms(Isolated):
         for i in range(5):
             os.link(p, Path(self.dir) / f"l{i}")
         reads = []
-        real = os.read
-        with mock.patch("os.read", side_effect=lambda fd, n: reads.append(n) or real(fd, n)):
+        real, ino = os.read, p.stat().st_ino         # only what is read of the program: a look at /proc does not count
+        with mock.patch("os.read", side_effect=lambda fd, n: (os.fstat(fd).st_ino == ino and reads.append(n))
+                        or real(fd, n)):
             shas = {actionlog._sha_of(str(Path(self.dir) / f"l{i}"))[0] for i in range(5)}
         self.assertEqual(len(shas), 1)
         self.assertEqual(len(reads), 2)              # one file read (and its end), not five

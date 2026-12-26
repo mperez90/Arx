@@ -24,7 +24,7 @@ APPROVED = {
     "config:_whole_temp": "de aquí salen write_json, write_file, create_once y writing",
     "config:writing": "el temporal de _whole_temp, por trozos",
     "config:append_line": "una línea entera o ninguna",
-    "modules/safepath:put": "el escritor donde el directorio puede ser de otro",
+    "modules/safepath:_put": "el escritor donde el directorio puede ser de otro",
     "modules/safepath:create": "como put, para lo que solo se crea: O_EXCL, y se borra si queda a medias",
     "textio:kernel_set": "un fichero del núcleo: una sola escritura, sin crearlo",
     # cerrojos
