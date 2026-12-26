@@ -8250,6 +8250,9 @@ ES = {
         "que avaló",
     "{file} is again exactly what self-protection last vouched for":
         "{file} vuelve a ser justo lo último que avaló la autoprotección",
+    "Arx's gate stopped answering before taking the change to mode {target}: nothing was changed. Fix it and ask again:  {cmd}":
+        "El gate de Arx dejó de contestar antes de tomar el cambio al modo {target}: no se cambió nada. Arréglalo y "
+        "vuelve a pedirlo:  {cmd}",
     "Arx's gate did not take the change to mode {target}: nothing changed. Try again":
         "el gate de Arx no tomó el cambio al modo {target}: no cambió nada. Prueba otra vez",
     "it was in UTF-16": "estaba en UTF-16",
