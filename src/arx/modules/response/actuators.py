@@ -1157,12 +1157,12 @@ def _contained_pids(fp: str) -> set:
 
 
 def _held(pid: int, start: int, exe: str) -> bool:
-    """¿Lo tiene parado alguna contención en vigor? Por su número (si ella dice otro nacimiento u otro programa, es otro proceso
+    """¿Lo tiene parado alguna contención en vigor, o lo está parando ahora otro hilo? Por su número (si ella dice otro nacimiento u otro programa, es otro proceso
     con ese número: parado no se cambia de programa) o porque está en un cgroup que esa contención congeló."""
     def program(path) -> str:
         return str(path or "").removesuffix(" (deleted)")   # su fichero se sustituyó: sigue siendo él
     cg = None
-    for b in blocking._load_blocks():
+    for b in blocking._load_blocks() + intents.under_way():
         rv = b.get("revert") if isinstance(b.get("revert"), dict) else {}
         exes = rv.get("stopped_exes") if isinstance(rv.get("stopped_exes"), dict) else {}
         stopped = rv.get("stopped") or []
@@ -1179,9 +1179,9 @@ def _held(pid: int, start: int, exe: str) -> bool:
 
 
 def _scope_in_force(path: str) -> bool:
-    """¿Es de alguna contención en vigor ese scope?"""
+    """¿Es de alguna contención en vigor, o que se está haciendo ahora, ese scope?"""
     return any(path == sc.get("path") or path in (rv.get("frozen_cgroups") or [])
-               for b in blocking._load_blocks() if isinstance(rv := b.get("revert"), dict)
+               for b in blocking._load_blocks() + intents.under_way() if isinstance(rv := b.get("revert"), dict)
                for sc in [*(rv.get("scopes") or []), {}] if isinstance(sc, dict))
 
 
@@ -1210,7 +1210,7 @@ def let_go(finding: dict) -> bool:
     from arx.modules import privwatch
     t, alive = _on_the_spot(finding)
     free = {pid: got for pid, got in alive.items() if not _held(pid, *got)}
-    if isinstance(t.get("pid"), int) and isinstance(t.get("start"), int):
+    if isinstance(t.get("pid"), int) and isinstance(t.get("start"), int) and (t["pid"] in free or t["pid"] not in alive):
         privwatch.forgive(t["pid"], t["start"])
     scope = t.get("scope") if isinstance(t.get("scope"), dict) else None
     if scope and (not confinement._CGROUP_PATH_RE.match(str(scope.get("path", ""))) or _scope_in_force(scope["path"])):
