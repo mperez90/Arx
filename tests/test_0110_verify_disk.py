@@ -87,9 +87,9 @@ class VerifyDisk(unittest.TestCase):
     def test_manifest_of_a_mount_that_was_not_read(self):
         disk = verifydisk.Disk(self.img)
         try:
-            disk.server.unread.append({"at": "/boot/efi", "type": "vfat", "why": "in use"})
             got = verifydisk.compare_manifest(disk, {"files": {"/boot/efi/EFI/a.efi": "00" * 32,
-                                                               "/boot/efi2": "00" * 32}})
+                                                               "/boot/efi2": "00" * 32}},
+                                              [{"at": "/boot/efi", "type": "vfat", "why": "in use"}])
         finally:
             disk.close()
         self.assertEqual((got["unread"], got["missing"]), (["/boot/efi/EFI/a.efi"], ["/boot/efi2"]))

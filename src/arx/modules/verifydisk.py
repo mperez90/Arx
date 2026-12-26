@@ -610,13 +610,14 @@ class _LiveRaw:
         return sorted(p for p, ino in self.disk.walk(top, MAX_MANIFEST) if stat.S_ISREG(ino["mode"]))
 
 
-def compare_manifest(disk: Disk, manifest: dict) -> dict:
+def compare_manifest(disk: Disk, manifest: dict, apart: list[dict] | tuple = ()) -> dict:
+    """`apart`: los montajes que no se han podido leer. Lo que está en ellos ni está ni falta: no se ha mirado."""
     changed, missing, unread = [], [], []
-    apart = tuple(f"{u['at'].rstrip('/')}/" for u in disk.server.unread)     # montajes que no se han podido leer
+    tops_apart = tuple(f"{u['at'].rstrip('/')}/" for u in apart)
     for path, want in sorted((manifest.get("files") or {}).items()):
         got = disk.hash(path)
-        if apart and path.startswith(apart):
-            unread.append(path)                     # ni está ni falta: no se ha mirado
+        if path.startswith(tops_apart):
+            unread.append(path)
         elif got is None:
             missing.append(path)
         elif got != want:
@@ -650,7 +651,7 @@ def verify(path: str, manifest: dict | None = None) -> dict:
                "mounted": disk.server.kernel_read, "unread": disk.server.unread,
                "other_filesystems": disk.server.left()}
         if manifest:
-            rep["manifest"] = compare_manifest(disk, manifest)
+            rep["manifest"] = compare_manifest(disk, manifest, disk.server.unread)
         return rep
     finally:
         disk.close()
