@@ -155,6 +155,17 @@ class KernelText(unittest.TestCase):
         self.assertIn("_stext", rootcheck.kallsyms(("_stext", "not_in_this_kernel"), str(self.d)))
         self.assertIn("_stext", rootcheck.kallsyms(("not_in_this_kernel",), str(self.d)))
 
+    def test_a_name_this_kernel_does_not_have_leaves_the_others_to_ask(self):
+        self.assertEqual(rootcheck.kallsyms(("not_in_this_kernel",), str(self.d)), {})
+        self.assertIn("_stext", rootcheck.kallsyms(("_stext",), str(self.d)))
+
+    def test_without_addresses_it_is_read_once(self):
+        text = (self.d / "kallsyms").read_text()
+        (self.d / "kallsyms").write_text("0000000000000000 T _stext\n0000000000000000 T _etext\n")
+        self.assertEqual(rootcheck.kallsyms(("_stext",), str(self.d)), {})
+        (self.d / "kallsyms").write_text(text)
+        self.assertEqual(rootcheck.kallsyms(("_etext",), str(self.d)), {})
+
 
 if __name__ == "__main__":
     unittest.main()

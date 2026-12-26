@@ -203,17 +203,22 @@ def _timekeeper(btf: b.BTF) -> dict | None:
 
 def _dates_clock(base: int, at: int, tk: dict | None, slot: int) -> list:
     """En `base`+`at`, el reloj con que el núcleo fecha los ficheros, en monotónico; 0 si no consta o justo lo estaba
-    moviendo (su cuenta cambia, o es impar). Usa r0-r5 y DATES_SLOT bytes de la pila desde `slot`."""
+    moviendo (su cuenta cambia, o es impar). Usa r0-r5 y DATES_SLOT bytes de la pila desde `slot`.
+
+    La cuenta se lee antes que lo demás y otra vez después de todo ello, también en un procesador que reordena lecturas
+    (arm64): la dirección de cada lectura depende de lo leído antes (`after`, que suma cero), y eso no se reordena."""
     if tk is None:
         return [b.st_dw(base, at, 0)]
 
-    def get(dst: int, size: int, addr: int) -> list:
-        return [b.ld_imm64(3, addr), b.mov_reg(1, 10), b.add_imm(1, slot + dst), b.mov_imm(2, size), b.call(HELPER_PROBE_READ_KERNEL)]
+    def get(dst: int, size: int, addr: int, after: tuple = (0,)) -> list:
+        return [b.ld_imm64(3, addr), *[i for at in after for i in (b.ldx_dw(1, 10, slot + at), b.insn(0xAF, 1, 1), b.add_reg(3, 1))],
+                b.mov_reg(1, 10), b.add_imm(1, slot + dst), b.mov_imm(2, size), b.call(HELPER_PROBE_READ_KERNEL)]
 
     nsec = [*get(16, 4, tk["nsec"])] if "nsec" in tk else [*get(16, 8, tk["shifted"]), *get(8, 4, tk["shift"])]
     return [
         *[b.st_dw(10, slot + i, 0) for i in range(0, DATES_SLOT, 8)], b.st_dw(base, at, 0),
-        *get(0, 4, tk["seq"]), *get(24, 8, tk["sec"]), *get(32, 16, tk["to_mono"]), *nsec, *get(4, 4, tk["seq"]),
+        *get(0, 4, tk["seq"], ()), *get(24, 8, tk["sec"]), *get(32, 16, tk["to_mono"]), *nsec,
+        *get(4, 4, tk["seq"], (8, 16, 24, 32, 40)),
         b.ldx_w(1, 10, slot), b.ldx_w(2, 10, slot + 4), ("jne_reg", 1, 2, "undated"), ("jset_imm", 1, 1, "undated"),
         b.ldx_dw(3, 10, slot + 24), b.ldx_dw(1, 10, slot + 32), b.add_reg(3, 1), ("jeq_imm", 3, 0, "undated"),
         b.insn(0x27, 3, 0, 0, 10**9), b.ldx_dw(1, 10, slot + 40), b.add_reg(3, 1),
