@@ -54,8 +54,8 @@ BOX_EVERY_S = 300             # cada cuánto se mira qué escucha en ellos
 KEEP_EVERY_S = 300
 NOTHING = (frozenset(), False, frozenset())
 # Los puertos de los que se sabe para qué se escucha sin contestar: recoger registros o medidas, o callar ante quien no tiene la clave.
-COLLECTS = {**dict.fromkeys((514, 5140, 5514), N_("receiving system logs")), **dict.fromkeys((2055, 2056, 4739, 6343, 9995, 9996), N_("receiving traffic statistics")),
-            **dict.fromkeys((8125, 8126, 25826, 2003, 8089), N_("receiving metrics")), **dict.fromkeys((5044, 12201, 24224), N_("receiving application logs")),
+COLLECTS = {**dict.fromkeys((514, 1514, 5140, 5514), N_("receiving system logs")), **dict.fromkeys((2055, 2056, 4739, 6343, 9995, 9996), N_("receiving traffic statistics")),
+            **dict.fromkeys((8125, 8126, 9125, 25826, 2003, 8089, 8092), N_("receiving metrics")), **dict.fromkeys((5044, 6831, 6832, 12201, 24224), N_("receiving application logs")),
             **dict.fromkeys((162, 1162), N_("receiving notices from network devices")), 69: N_("handing out boot files, which are answered from another port"),
             **dict.fromkeys((500, 1194, 4500, 51820), N_("a VPN, which does not answer whoever has no key"))}
 _lock = threading.Lock()
@@ -419,7 +419,8 @@ def mute_scan(run, cgroup_key: bool = True, now: float | None = None) -> None:
     have = _mute["have"]
     if have != want and (have is None or want == NOTHING or want[0] - have[0] or want[1] != have[1] or want[2] - have[2] or
                          any(s["done"] and (_keys(s) & have[2] if s["ips"] else s["port"] in have[0]) for s in socks.values())):
-        ok = run(mute_text(want[0], want[1], cgroup_key, want[2]))
+        ok = run(mute_text(want[0], want[1], cgroup_key, want[2])) or \
+            cgroup_key and run(mute_text(want[0], want[1], False, want[2]))     # sin `socket cgroupv2`: el resto se cuenta igual
         _mute.update(have=want if ok else None, counts={}, kept=None)
         if not ok:
             return

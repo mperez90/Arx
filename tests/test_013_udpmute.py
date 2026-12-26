@@ -156,6 +156,19 @@ class Silent(Case):
         self.day()
         self.assertEqual((self.said(), udpwatch._mute["have"]), ([], None))
 
+    def test_without_the_cgroup_of_the_socket(self):
+        nft = self.run_nft
+
+        def older(text):
+            self.works = "cgroupv2" not in text
+            return nft(text)
+        self.run_nft = older
+        self.turn(10)
+        self.assertIn("add rule", self.loads[-1])
+        self.sets[udpwatch.MUTE_IN] = [port(6000, 9)]
+        self.day()
+        self.assertEqual(self.said(), ["unit:s10.service udp 6000 unanswered"])
+
     def test_the_program_of_a_package_or_what_was_there(self):
         self.turn(10)
         self.sets[udpwatch.MUTE_IN] = [port(6000, 9)]
