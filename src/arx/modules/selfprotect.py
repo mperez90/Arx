@@ -15884,7 +15884,7 @@ def write_dropin() -> bool:
     try:
         from arx.modules import safepath
         for path, text in _dropins_wanted().items():
-            os.makedirs(os.path.dirname(path), mode=0o755, exist_ok=True)
+            safepath.unit_folder(os.path.dirname(path))
             if safepath.replace_file(path, text.encode(), 0o644) != "ok":
                 return False
     except OSError:
@@ -17386,7 +17386,7 @@ def limits_cmd(args) -> int:
         try:
             if props:
                 from arx.modules import safepath
-                os.makedirs(os.path.dirname(path), mode=0o755, exist_ok=True)
+                safepath.unit_folder(os.path.dirname(path))
                 if safepath.replace_file(path, limits_text(props).encode(), 0o644) != "ok":
                     raise OSError(path)
             else:

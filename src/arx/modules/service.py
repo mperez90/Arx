@@ -1310,7 +1310,7 @@ def write_proxy_dropin(url: str | None) -> bool:
                 return True
             os.unlink(PROXY_DROPIN)
         else:
-            os.makedirs(os.path.dirname(PROXY_DROPIN), mode=0o755, exist_ok=True)
+            safepath.unit_folder(os.path.dirname(PROXY_DROPIN))
             if safepath.replace_file(PROXY_DROPIN, text.encode(), 0o644) != "ok":
                 return False
     except OSError:

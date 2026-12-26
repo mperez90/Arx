@@ -75,5 +75,22 @@ class TheManagersNames(unittest.TestCase):
         self.assertEqual(found, self.OWN)
 
 
+class TheDropinFolders(unittest.TestCase):
+    def test_same_mode_whoever_asks(self):
+        with tempfile.TemporaryDirectory() as d:
+            new, old = os.path.join(d, "arx.service.d"), os.path.join(d, "arx-gate.service.d")
+            os.mkdir(old, 0o700)
+            umask = os.umask(0o077)
+            try:
+                for p in (new, old):
+                    safepath.unit_folder(p)
+            finally:
+                os.umask(umask)
+            self.assertEqual([stat.S_IMODE(os.stat(p).st_mode) for p in (new, old)], [0o755, 0o755])
+            os.symlink(new, os.path.join(d, "x.d"))
+            with self.assertRaises(OSError):
+                safepath.unit_folder(os.path.join(d, "x.d"))
+
+
 if __name__ == "__main__":
     unittest.main()
