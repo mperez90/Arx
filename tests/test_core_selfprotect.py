@@ -865,7 +865,7 @@ class HostileHostDataTests(unittest.TestCase):
              mock.patch.object(self.g, "_detectors_010", lambda base, snap, sets: []), \
              mock.patch.object(self.r, "handle", handle):
             findings, outcomes = self.g.sweep({}, cfg={})
-        self.assertEqual(len(outcomes), 2)
+        self.assertEqual(len(outcomes), 2, findings)
         self.assertIn("error al procesar", outcomes[0]["status"])  # high primero
         self.assertIn("observado", outcomes[1]["status"])
 

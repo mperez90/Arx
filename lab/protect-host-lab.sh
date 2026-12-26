@@ -23,14 +23,14 @@ apy() { python3 -c "import sys; sys.path.insert(0, '/usr/lib/arx/arx.pyz')
 $1" "${@:2}"; }
 
 export ARX_LAB_ACCT=labadmin; ARX_LAB_KEY="lab $(head -c 18 /dev/urandom | base64 | tr -d '/+')"; export ARX_LAB_KEY
-WORK=$(mktemp -d); rm -f /var/tmp/arxlab-lastwin
-acct() { bash lab/gate-restart/acct.sh "$@"; }
+WORK=$(mktemp -d); rm -f /var/tmp/arxlab-lastwin "/root/lab-totp-$ARX_LAB_ACCT"
+acct() { bash lab/gatepin/acct.sh "$@"; }
 cleanup() {
     [ -e /etc/systemd/system/arx.service.d/50-arx-protect.conf ] && acct protect off >/dev/null 2>&1
     systemctl disable --now arx arx-gate >/dev/null 2>&1
     DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=300 purge -y -qq arx >/dev/null 2>&1
     rm -rf /etc/arx /var/lib/arx /run/arx "$WORK"
-    rm -f /var/tmp/arxlab-lastwin
+    rm -f /var/tmp/arxlab-lastwin "/root/lab-totp-$ARX_LAB_ACCT"
     nft delete table inet arx 2>/dev/null; systemctl daemon-reload
 }
 trap cleanup EXIT
@@ -51,7 +51,7 @@ check "arx setup desatendido" bash -c "arx setup --answers '$WORK/answers.json' 
 rm -f "$WORK/answers.json"
 { arx recon; arx learn; arx learn; arx learn --seal; arx canaries plant; } >/dev/null 2>&1
 check "arx service install --enforce" bash -c "arx service install --enforce >'$WORK/svc' 2>&1"
-check "arx gate on" bash -c "bash lab/gate-restart/acct.sh gate on >'$WORK/gate' 2>&1"
+check "arx gate on" bash -c "bash lab/gatepin/acct.sh gate on >'$WORK/gate' 2>&1"
 answers() { apy "from arx.modules import selfprotect as s
 sys.exit(0 if s.ask_gate({'op': 'status'}) else 1)"; }
 check "el gate contesta" wait_for 30 answers
@@ -65,8 +65,15 @@ pinned() { [ -n "$(find /sys/fs/bpf -maxdepth 1 -name 'arx-sec-[0-9]*' -print -q
 check "los secretos de los códigos están guardados en el núcleo y fijados" wait_for 60 guarded
 
 step "un reinicio del gate"
-T0=$(date +%s); G0=$(systemctl show -p MainPID --value arx-gate)
+G0=$(systemctl show -p MainPID --value arx-gate)
+systemctl restart arx-gate 2>/dev/null
+# testigo: abajo, con la cuenta, el gate sí cambia de proceso
+check "con la autoprotección puesta, systemctl restart arx-gate se niega" \
+    test "$(systemctl show -p MainPID --value arx-gate)" = "$G0"
+acct protect off >"$WORK/off" 2>&1 && pass "arx protect off con la cuenta" || { fail "arx protect off con la cuenta"; tail -n 5 "$WORK/off"; }
+T0=$(date +%s)
 systemctl restart arx-gate
+check "y puesta otra vez" bash -c "arx protect on >'$WORK/protect' 2>&1"
 renewed() { local p; p=$(systemctl show -p MainPID --value arx-gate); [ "$p" != 0 ] && [ "$p" != "$G0" ]; }
 check "el gate es otro proceso" wait_for 30 renewed
 check "siguen guardados y fijados" wait_for 60 guarded
@@ -90,7 +97,8 @@ for line in (config.state_dir() / 'gate_events.jsonl').read_text(errors='replace
     if e.get('action') == 'self_denied' and float(e.get('at') or 0) >= t0:
         got.append(e)
 for e in got:
-    if (e.get('sender') == killer) == (want == 'witness'):
+    # systemd (pid 1) reaplica los topes de las unidades en cada daemon-reload y se le niega: no es Arx
+    if e.get('sender') == killer if want == 'witness' else e.get('sender') not in (killer, 1):
         print({k: e.get(k) for k in ('sender', 'comm', 'exe', 'sig', 'n', 'file')})" "$KILLER" "$T0" "$1"
 }
 seen() { denials witness | grep -q .; }
@@ -120,7 +128,7 @@ import datetime, json, sys
 t0, new, bad = float(sys.argv[1]), 0, []
 for line in open("/var/lib/arx/incidents.jsonl", encoding="utf-8", errors="replace"):
     e = json.loads(line)
-    at = datetime.datetime.fromisoformat(str(e["ts"]).replace("Z", "+00:00"))
+    at = datetime.datetime.fromisoformat(str(e["at"]).replace("Z", "+00:00"))
     if (at if at.tzinfo else at.replace(tzinfo=datetime.timezone.utc)).timestamp() < t0:
         continue
     new += 1
@@ -130,11 +138,15 @@ print(f"      {new} líneas nuevas, {len(bad)} sin sellar", *bad[:5], sep="\n   
 sys.exit(0 if new and not bad else 1)
 P
 }
+check "el guardián aprende de al menos un servicio de los que corren" wait_for 180 python3 lab/systemd/learning.py services
+# testigo: lo que aprende sale de ese mismo árbol, y arx doctor contestó con sus comprobaciones
+check "ni arx doctor ni el registro dicen que no se puede leer el árbol de cgroups" python3 lab/systemd/learning.py tree
 check "las líneas nuevas del registro quedan selladas" sealed
 arx log verify > "$WORK/verify" 2>&1; RC=$?
 if [ "$RC" = 0 ]; then pass "arx log verify"; else fail "arx log verify (código $RC)"; tail -n 8 "$WORK/verify"; fi
 
 step "resultado"
-check "se quita con la cuenta" bash -c "bash lab/gate-restart/acct.sh protect off >/dev/null 2>&1"
+check "se quita con la cuenta" bash -c "bash lab/gatepin/acct.sh protect off >'$WORK/off' 2>&1" || true
+[ -e /etc/systemd/system/arx.service.d/50-arx-protect.conf ] && tail -n 5 "$WORK/off"
 echo "$PASS pasan · $FAIL fallan"
 [ "$FAIL" = 0 ]
