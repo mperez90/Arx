@@ -894,7 +894,8 @@ class TheProtocolOfADescriptor(unittest.TestCase):
         a, b = socket.socketpair()
         self.addCleanup(a.close)
         self.addCleanup(b.close)
-        before = len(os.listdir("/proc/self/fd"))
+        self.assertTrue(peerid._sockprotoname(os.getpid(), a.fileno()).startswith(b"UNIX"))
+        before = len(os.listdir("/proc/self/fd"))     # la primera deja abierto el vigía de la tabla de montajes
         self.assertTrue(peerid._sockprotoname(os.getpid(), a.fileno()).startswith(b"UNIX"))
         with tempfile.TemporaryFile() as f:
             self.assertIsNone(peerid._sockprotoname(os.getpid(), f.fileno()))
