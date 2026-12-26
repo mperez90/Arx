@@ -21,8 +21,8 @@ from unittest import mock  # noqa: E402
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
-from arx import cgroupfs, config  # noqa: E402
-from arx.modules import auditwake, fusefence, kguard, pkgdb, selfprotect, sensors, smbprobe  # noqa: E402
+from arx import cgroupfs, config, textio  # noqa: E402
+from arx.modules import auditwake, fusefence, kguard, pkgdb, safepath, selfprotect, sensors, smbprobe  # noqa: E402
 import _settled  # noqa: E402
 
 PID = 4242
@@ -353,6 +353,32 @@ class Mounts(unittest.TestCase):
                 b = fusefence._table()
             self.assertEqual((len(a["mounts"]), len(b["mounts"])), (1, 2))
             self.assertEqual(b["points"], {"/", "/mnt"})
+
+
+class MountNumber(unittest.TestCase):
+    """textio.mnt_id: el número del montaje de un descriptor, de una lectura y siempre preguntado otra vez."""
+
+    def test_the_number_and_what_cannot_be_read(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = f"{d}/3"
+            for text, want in (("pos:\t0\nflags:\t02\nmnt_id:\t31\nino:\t7\n" + "x mnt_id:\t9\n" * 900, 31),
+                               ("pos:\t0\nmnt_id:\t32\n", 32),
+                               ("pos:\t0\nflags:\t02\n", None), ("mnt_id:\n", None), ("mnt_id:\tx\n", None)):
+                with open(path, "w", newline="\n") as f:
+                    f.write(text)
+                self.assertEqual(textio.mnt_id(path), want)
+            self.assertIsNone(textio.mnt_id(f"{d}/4"))
+
+    @unittest.skipUnless(os.path.isdir("/proc/self/fdinfo"), "Linux")
+    def test_the_three_readers_say_what_the_kernel_says(self):
+        for path in ("/", "/proc", "/sys"):
+            fd = os.open(path, os.O_RDONLY)
+            try:
+                with open(f"/proc/self/fdinfo/{fd}") as f:
+                    want = next(int(line.split()[1]) for line in f if line.startswith("mnt_id:"))
+                self.assertEqual([config.mnt_id(fd), safepath._mnt_id(fd), fusefence.mnt_id(fd)], [want] * 3)
+            finally:
+                os.close(fd)
 
 
 if __name__ == "__main__":

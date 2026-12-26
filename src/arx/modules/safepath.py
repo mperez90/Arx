@@ -33,6 +33,7 @@ import re
 import stat
 import struct
 import sys
+from arx import textio
 
 MAX_LINKS = 40
 _DIR = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
@@ -435,14 +436,7 @@ _shm_mnt: list = []
 
 
 def _mnt_id(fd: int) -> int | None:
-    try:
-        with open(f"/proc/self/fdinfo/{fd}", encoding="ascii", errors="replace", newline="\n") as f:
-            for line in f:
-                if line.startswith("mnt_id:"):
-                    return int(line.split()[1])
-    except (OSError, ValueError, IndexError):
-        return None
-    return None
+    return textio.mnt_id(f"/proc/self/fdinfo/{fd}")
 
 
 def _is_memfd(fd: int) -> bool:

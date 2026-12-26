@@ -36,6 +36,7 @@ import struct
 import sys
 import threading
 import time
+from arx import textio
 from arx.textio import kernel_set, textlines
 
 PROC = "/proc"
@@ -269,11 +270,7 @@ def mount_by_id(mnt_id) -> dict | None:
 
 def mnt_id(fd: int, proc: str | None = None) -> int | None:
     """El número del montaje de un descriptor (/proc/self/fdinfo); None fuera de Linux."""
-    try:
-        with open(f"{proc or PROC}/self/fdinfo/{fd}", encoding="ascii", errors="replace", newline="\n") as f:
-            return next((int(line.split()[1]) for line in f if line.startswith("mnt_id:")), None)
-    except (OSError, ValueError, IndexError):
-        return None
+    return textio.mnt_id(f"{proc or PROC}/self/fdinfo/{fd}")
 
 
 def mount_of_fd(fd: int, pid: int | None = None) -> dict | None:

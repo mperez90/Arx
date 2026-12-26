@@ -29,6 +29,7 @@ import time
 from pathlib import Path
 
 from arx.i18n import tr
+from arx import textio
 from arx.textio import textlines
 
 try:
@@ -732,14 +733,7 @@ def _within(p: str, roots) -> bool:
 
 def mnt_id(fd: int) -> int | None:
     """El identificador del montaje de un descriptor (/proc/self/fdinfo). None si no se puede saber."""
-    try:
-        with open(f"/proc/self/fdinfo/{fd}", encoding="ascii", errors="replace", newline="\n") as f:
-            for line in f:
-                if line.startswith("mnt_id:"):
-                    return int(line.split()[1])
-    except (OSError, ValueError, IndexError):
-        return None
-    return None
+    return textio.mnt_id(f"/proc/self/fdinfo/{fd}")
 
 
 def _fd_in_place(fd: int, path: str) -> bool:
