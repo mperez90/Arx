@@ -1,5 +1,6 @@
 """0.1.3 · the per-line keys of the log (fsseal) when they live with the gate: it seals, it notes the confirmation, it is
 relieved half way, and its keys are replaced with the epoch's one."""
+import errno
 import json
 import os
 import sys
@@ -12,11 +13,13 @@ sys.path.insert(0, os.path.dirname(__file__))
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
 import test_0112_gatesign as base  # noqa: E402
+import test_013_registro_cadena as cadena  # noqa: E402
 from arx import config, consensus  # noqa: E402
 from arx.modules import gatesign, logchain, witness  # noqa: E402
 from arx.modules import witness_server as ws  # noqa: E402
 
 F = logchain.FIELD
+Cut = cadena.Cut
 
 
 class TheGateHoldsTheLineKeys(base._Signed):
@@ -174,6 +177,132 @@ class ItsKeysAreReplacedWithTheEpochOne(base._Signed):
         self.path.write_bytes(raw.replace(b'"n": 4', b'"n": 5'))
         with mock.patch.object(gatesign, "_HELD", [False]):
             self.assertFalse(logchain.verify(self.path, anchor_key=logchain.parse_anchor(logchain.format_anchor(new)))["ok"])
+
+    def cut(self, where):
+        """The machine stops at `where`, and the gate that comes after only has the files."""
+        real = {n: getattr(logchain, n) for n in ("_write_all", "_write_key", "_rekey")}
+        wrote = []
+
+        def stop(at):
+            if where == at:
+                raise Cut
+
+        def write(fd, data):
+            stop("before the line")
+            real["_write_all"](fd, data)
+            wrote.append(data)
+            stop("after the line" if len(wrote) == 1 else "with the next line")
+
+        def rekey(k):
+            stop("after its state")
+            out = real["_rekey"](k)
+            stop("after the change")
+            return out
+
+        def key(*a, **k):
+            if where == "between the two":
+                raise OSError(errno.EIO, "x")        # in the gate: it answers that it could not
+            return real["_write_key"](*a, **k)
+        with mock.patch.multiple(logchain, _write_all=write, _rekey=rekey, _write_key=key):
+            with self.assertRaises((Cut, gatesign.Unavailable)):
+                logchain.append(self.path, {"kind": "incident", "sev": "low", "n": 3})
+        self.k.signer.close()
+        self.k.signer = gatesign.Signer(self.k)
+        logchain._gate_changed()
+
+    WHERE = ("before the line", "after the line", "after its state", "between the two", "after the change",
+             "with the next line")
+
+    def goes_on(self, minute):
+        t = time.time()
+        for i in range(2):
+            if minute:
+                with mock.patch.object(logchain.time, "time", lambda i=i: t + i):
+                    logchain.append(self.path, None)
+        for i in range(4, 7):
+            logchain.append(self.path, {"kind": "incident", "sev": "low", "n": i})
+        rows = [json.loads(x) for x in self.path.read_bytes().splitlines()]
+        kinds = [r["kind"] for r in rows]
+        self.assertNotIn("log_tamper", kinds)
+        self.assertEqual([r["n"] for r in rows if r["kind"] == "incident" and r["n"] != 3], [0, 1, 2, 4, 5, 6])
+        self.assertEqual(kinds.count("log_rekey"), 1)
+        self.assertIs(logchain._gate_state(fresh=True)["rekey"], False)
+        self.assertNotEqual(logchain._tree_read()[0].tid, self.old["fs"]["tid"])
+        with mock.patch.object(gatesign, "_HELD", [False]):
+            for a in (self.old, logchain.anchor(), None):
+                rep = logchain.verify(self.path, anchor_key=logchain.parse_anchor(logchain.format_anchor(a)) if a else None)
+                self.assertTrue(rep["ok"], rep["problems"])
+        return kinds
+
+    def again(self):
+        self.doCleanups()
+        self.setUp()
+
+    def test_a_cut_at_any_point_of_the_change(self):
+        for where in self.WHERE:
+            for minute in (False, True):
+                with self.subTest(where=where, minute=minute):
+                    self.again()
+                    self.cut(where)
+                    self.goes_on(minute)
+
+    def test_the_check_of_every_minute_makes_the_change(self):
+        logchain.append(self.path, None)
+        rows = [json.loads(x)["kind"] for x in self.path.read_bytes().splitlines()]
+        self.assertEqual(rows, ["incident"] * 3 + ["log_rekey"])
+        self.assertEqual(self.goes_on(True).count("log_rekey"), 1)
+
+    def test_the_line_and_its_state_are_on_disk_before_the_change(self):
+        seen, real = [], logchain._rekey
+
+        def rekey(k):
+            last = json.loads(self.path.read_bytes().splitlines()[-1])
+            seen.append((last["kind"], last[F]["seq"], json.loads(logchain._state_path().read_bytes())["seq"]))
+            return real(k)
+        with mock.patch.object(logchain, "_rekey", rekey):
+            logchain.append(self.path, {"kind": "incident", "sev": "low", "n": 3})
+        self.assertEqual(seen, [("log_rekey", 3, 3)])
+
+    def test_the_gate_does_not_answer_after_the_line(self):
+        """The entry is not written and whoever sends it knows; the change is completed later and said once."""
+        real = gatesign.ask
+
+        def ask(op, *a, **k):
+            if op == "lc_rekey":
+                raise gatesign.Unavailable("quiet")
+            return real(op, *a, **k)
+        with mock.patch.object(gatesign, "ask", ask):
+            for _ in range(3):
+                with self.assertRaises(gatesign.Unavailable):
+                    logchain.append(self.path, {"kind": "incident", "sev": "low", "n": 3})
+        self.goes_on(False)
+
+    def test_a_gate_of_the_earlier_version(self):
+        """It has no per-line keys and does not know this order: the line first and the change after it, all the same."""
+        op, state = logchain.gate_op, logchain.gate_state
+
+        def earlier_op(name, c):
+            return op(name, {k: v for k, v in c.items() if k != "id"} if name == "lc_seal" else c)
+        with mock.patch.object(gatesign, "_HELD", [False]), cadena.earlier():
+            for p in (self.path, logchain._state_path(), logchain._tree_path(), logchain._key_path()):
+                p.unlink()
+            logchain._sign_path().unlink()
+            for i in range(3):
+                logchain.append(self.path, {"kind": "incident", "sev": "low", "n": i})
+            self.old = logchain.anchor()
+        logchain._gate_changed()
+        with mock.patch.object(logchain, "gate_op", earlier_op), \
+                mock.patch.object(logchain, "gate_state", lambda: {k: v for k, v in state().items() if k != "fs"}):
+            self.cut("after its state")
+            for i in (4, 5):
+                logchain.append(self.path, {"kind": "incident", "sev": "low", "n": i})
+        rows = [json.loads(x) for x in self.path.read_bytes().splitlines()]
+        self.assertEqual([r.get("n", r["kind"]) for r in rows], [0, 1, 2, "log_rekey", 4, 5])
+        self.assertFalse(any("fs" in r[F] for r in rows))
+        with mock.patch.object(gatesign, "_HELD", [False]):
+            for a in (self.old, logchain.anchor()):
+                rep = logchain.verify(self.path, anchor_key=logchain.parse_anchor(logchain.format_anchor(a)))
+                self.assertTrue(rep["ok"], rep["problems"])
 
     def test_the_witness_checks_each_line_before_and_after(self):
         """Tiene el árbol de antes; el nuevo llega en el mismo latido que la línea que lo empieza, y vale desde ella."""

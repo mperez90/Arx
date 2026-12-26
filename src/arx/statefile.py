@@ -239,6 +239,7 @@ _ENTRIES = (
     StateFile("localnet.json", "localnet"),
     StateFile("logchain-certs.jsonl", "logchain", shape="jsonl"),
     StateFile("logchain-keysteps.json", "logchain"),
+    StateFile("logchain-pieces.json", "logchain"),
     StateFile("logchain.json", "logchain"),
     StateFile("logchain.key", "logchain", shape="bin", kernel_guarded=True),
     StateFile("logchain.sign", "logchain", shape="bin", kernel_guarded=True),

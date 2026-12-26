@@ -560,6 +560,8 @@ def _send(target: dict, sec: bytes, state: str, why: str | None, timeout: float)
             values["fs1"] = "fs1" in _caps(resp)   # 0.1.3: y si comprueba los sellos por línea
             if isinstance(ack.get("fs"), str):
                 values["wfs"] = ack["fs"][:16]
+            elif values["fs1"] and ack.get("id"):
+                values["wfs"] = None     # las conoce y no tiene ninguna (perdió su estado): otra vez
             if isinstance(ack.get("rekey_ep"), int):
                 values["wrekey"] = ack["rekey_ep"]
             if resp.get("_peer"):
@@ -977,7 +979,7 @@ def pair(url: str, pin: str, code: str, name: str | None = None, wkey: str | Non
     knows_kd2 = "kd2" in _caps(resp)
     _update_target(url, offset=size, seq=a.get("seq"), id=a.get("id"), ino=ino, last_error=None,
                    skel_next=min(len(certs), SKELETON_PAGE), skel_total=len(certs), kd2=knows_kd2,
-                   rekey="rekey" in _caps(resp), wrekey=a.get("ep"))
+                   rekey="rekey" in _caps(resp), wrekey=a.get("ep"), wfs=None)
     response.record({"kind": "witness_paired", "sev": "info",
                      "detail": tr("an external witness now watches this server: {url}", url=url)})
     out = {"ok": True, "agent": agent_id(pub), "witness": resp.get("witness")}

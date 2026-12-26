@@ -1,6 +1,8 @@
 """The per-line seal and the sealed retention rule on the log itself: its files, its cuts, the witness (logchain)."""
+import base64
 import copy
 import errno
+import hashlib
 import json
 import os
 import shutil
@@ -17,7 +19,7 @@ os.environ["ARX_LANG"] = "es"
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
 from arx import config, obstime  # noqa: E402
-from arx.modules import fsseal, logchain, response, witness  # noqa: E402
+from arx.modules import fsseal, gatesign, logchain, response, witness  # noqa: E402
 from arx.modules import witness_server as ws  # noqa: E402
 
 DAY = 86400.0
@@ -53,6 +55,7 @@ class Base(unittest.TestCase):
         logchain._queue.clear()
         self.addCleanup(logchain._queue.clear)
         logchain._rot_backoff.update(fails=0, until=0.0)
+        logchain._pieces_look[0] = True
         config._unwritable.update(errno=None, path=None, since=None, last=None, fails=0, recovered=None)
         config._unwritable_paths.clear()
         self.addCleanup(config.forget_failures)
@@ -240,16 +243,159 @@ class TestCuts(Base):
             self.add(1)
             self.assertEqual(order, [])
             self.add(1, time.time() + 2 * 3600)
+        self.assertGreater(order.index("key"), 0)
         self.assertEqual(order[order.index("key") - 1], "s")
         self.check(self.a)
 
+    def piece(self, n, more=()):
+        """The write stops after n(data) bytes. The bytes that did reach the log."""
+        got = []
+
+        def write(fd, data):
+            got.append(data[:n(data)])
+            os.write(fd, got[0])
+            raise Cut
+        with mock.patch.object(logchain, "_write_all", write), self.assertRaises(Cut):
+            logchain.append(self.log, {"kind": "incident", "detail": "a"}, more=list(more))
+        return got[0]
+
+    def said(self):
+        return [(r["lines"], r.get("pieces")) for r in self.every() if r["kind"] == "log_seal_gap"]
+
+    @staticmethod
+    def named(raw):
+        return [{"bytes": len(raw), "sha256": hashlib.sha256(raw).hexdigest()}]
+
     def test_with_a_piece_of_the_line(self):
-        self.cut((logchain, "_write_all"), side_effect=lambda fd, data: (os.write(fd, data[:40]), self._raise()))
-        with open(self.log, "ab"):
-            pass
+        for n in (1, 40):
+            with self.subTest(n):
+                raw = self.piece(lambda d, n=n: n)
+                self.add(2)
+                self.assertNotIn("log_tamper", self.kinds())
+                self.assertEqual(self.said()[-1], (1, self.named(raw)))
+                kept = logchain._pieces()[-1]
+                self.assertEqual((base64.b64decode(kept["data"]), kept["told"]), (raw, True))
+                self.check(self.a)
+        self.assertEqual(len(self.said()), 2)
+
+    def test_the_check_of_every_minute_sets_the_piece_aside_too(self):
+        raw = self.piece(lambda d: 40)
+        for i in range(3):
+            logchain.tick(time.time() + 60 * i)
+        self.assertEqual(self.said(), [(1, self.named(raw))])
+        self.check(self.a)
+
+    def test_with_the_whole_line_but_its_last_byte(self):
+        raw = self.piece(lambda d: len(d) - 1)
+        self.add(1)
+        self.assertNotIn("log_tamper", self.kinds())
+        self.assertEqual(self.said(), [(1, self.named(raw))])
+        self.check(self.a)
+
+    def test_with_some_whole_lines_and_a_piece_of_the_next(self):
+        more = [{"kind": "incident", "detail": x * 200} for x in "bcde"]
+        raw = self.piece(lambda d: d.index(b"\n", d.index(b"\n") + 1) + 60, more)
+        self.add(1)
+        self.assertEqual([r["detail"][:1] for r in self.rows() if r["kind"] == "incident"], ["x"] * 3 + ["a", "b", "x"])
+        self.assertEqual(self.said(), [(3, self.named(raw[raw.rindex(b"\n") + 1:]))])
+        self.assertNotIn("log_tamper", self.kinds())
+        self.check(self.a)
+
+    def test_a_piece_that_no_sealed_line_explains(self):
+        with open(self.log, "ab") as f:
+            f.write(b'{"kind": "inc')
+        self.add(1)
+        self.assertIn("log_tamper", self.kinds())
+        self.assertEqual((self.said(), logchain._pieces()), ([], []))
+
+    def test_something_else_after_the_piece(self):
+        self.piece(lambda d: 40)
+        with open(self.log, "ab") as f:
+            f.write(b"\nabc\n")
+        self.add(1)
+        self.assertIn("log_tamper", self.kinds())
+        self.assertEqual(logchain._pieces(), [])
+
+    def test_a_cut_after_setting_the_piece_aside(self):
+        """Out of the log and nothing said yet: the next one says it, once, also from another process."""
+        for where in ("ftruncate", "_write_all"):
+            with self.subTest(where):
+                raw, real = self.piece(lambda d: 40), os.ftruncate
+                if where == "ftruncate":
+                    def cut(fd, n):
+                        real(fd, n)
+                        raise Cut
+                    self.cut((logchain.os, "ftruncate"), side_effect=cut)
+                else:
+                    self.cut((logchain, "_write_all"), side_effect=Cut)
+                logchain._pieces_look[0] = True
+                n = len(self.said())
+                self.add(2)
+                self.assertEqual([x[1] for x in self.said()[n:]], [self.named(raw)])
+                self.assertNotIn("log_tamper", self.kinds())
+                self.check(self.a)
+
+    def test_no_room_to_keep_the_piece(self):
+        """Without it on disk the log is not touched, and nothing is called what it is not."""
+        self.piece(lambda d: 40)
+        was, real = self.log.read_bytes(), config.write_json
+
+        def full(p, *a, **k):
+            if p.name == logchain.PIECES:
+                raise OSError(errno.ENOSPC, "x")
+            return real(p, *a, **k)
+        with mock.patch.object(config, "write_json", full), self.assertRaises(OSError):
+            self.add(1)
+        self.assertEqual(self.log.read_bytes(), was)
+        config.forget_failures()
+        self.add(1)
+        self.assertEqual(len(self.said()), 1)
+        self.assertNotIn("log_tamper", self.kinds())
+        self.check(self.a)
+
+    def test_an_unsealed_line_does_not_join_the_piece(self):
+        for can in (True, False):
+            with self.subTest(can):
+                raw = self.piece(lambda d: 40)
+                deny = {} if can else {"side_effect": PermissionError(errno.EPERM, "x")}
+                with mock.patch.object(logchain, "_set_aside", **({"wraps": logchain._set_aside} | deny)):
+                    logchain.append_unsealed(self.log, {"kind": "incident", "detail": "alone"}, "x")
+                self.assertEqual([r["detail"] for r in self.rows()].count("alone"), 1 if can else 2)
+                n = len(self.said())
+                self.add(1)
+                if can:
+                    self.assertEqual([x[1] for x in self.said()[n:]], [self.named(raw)])
+                    self.assertNotIn("log_tamper", self.kinds())
+                    self.check(self.a)
+                else:
+                    self.assertIn("log_tamper", self.kinds())       # no se pudo apartar: como cualquier trozo ajeno
+
+    def test_an_unsealed_line_after_a_piece_that_was_not_sealed(self):
+        with open(self.log, "ab") as f:
+            f.write(b'{"kind": "inc')
+        logchain.append_unsealed(self.log, {"kind": "incident", "detail": "alone"}, "x")
         self.add(2)
-        self.assertEqual(self.kinds().count("log_seal_gap"), 0 if "log_tamper" in self.kinds() else 1)
-        self.assertTrue(logchain.verify(self.log)["mac_ok"])
+        said = [r["found"].get("pieces") for r in self.rows() if r["kind"] == "log_tamper"]
+        self.assertEqual(said, [self.named(b'{"kind": "inc')])
+        self.assertEqual([r["detail"] for r in self.rows()].count("alone"), 1)
+
+    def test_what_is_kept_of_the_pieces(self):
+        with mock.patch.object(logchain, "PIECE_MAX", 20):
+            for _ in range(logchain.PIECES_MAX + 2):
+                self.piece(lambda d: 40)
+                self.add(1)
+        got = logchain._pieces()
+        self.assertEqual(len(got), logchain.PIECES_MAX)
+        self.assertEqual([len(base64.b64decode(p["data"])) if "data" in p else 0 for p in got],
+                         [0] * (len(got) - logchain.PIECES_WHOLE) + [20] * logchain.PIECES_WHOLE)
+        self.assertEqual({p["bytes"] for p in got}, {40})
+        t = time.time()
+        logchain._pieces_clean(t + 89 * DAY)
+        self.assertEqual(len(logchain._pieces()), len(got))
+        with mock.patch.object(obstime, "elapsed_for", lambda m, wall, *a: wall):
+            logchain._pieces_clean(t + 91 * DAY)
+        self.assertFalse(os.path.lexists(logchain._pieces_path()))
+        self.check(self.a)
 
     @staticmethod
     def _raise():
@@ -318,6 +464,21 @@ class TestCuts(Base):
         self.add(1)
         self.assertEqual([r["found"]["missing"] for r in self.rows() if r["kind"] == "log_tamper"], [1])
 
+    def test_the_check_of_every_minute_says_the_cut_and_goes_on(self):
+        for dt in (15, 3700):
+            with self.subTest(dt):
+                self.cut((logchain, "_write_all"), side_effect=Cut)
+                n, t = len(self.said()), time.time()
+                for i in range(4):
+                    logchain.tick(t + dt + 60 * i)
+                self.assertEqual(len(self.said()), n + 1)
+                size = self.log.stat().st_size
+                logchain.tick(t + dt + 300)
+                self.assertEqual(self.log.stat().st_size, size)
+                self.add(1, t + dt + 310)
+                self.assertNotIn("log_tamper", self.kinds())
+                self.check(self.a)
+
     def test_the_check_of_every_minute_writes_nothing(self):
         self.add(1)
         logchain.tick()
@@ -385,6 +546,45 @@ class TestTheQueue(Base):
             logchain.flush_queued(self.log)
         self.assertEqual(self.order(), [f"{i:03d}" for i in range(5)])
         self.assertEqual(logchain.queued()["waiting"], 0)
+
+
+class TestWhenTheKeyStepWaits(Base):
+    """The lines are in the log and what goes after them cannot be done now: they are not reported as unwritten."""
+
+    def rotate(self, now, *what):
+        due = [True]
+        with mock.patch.object(logchain, "_rotation_due", lambda *a: bool(due and due.pop())), \
+                mock.patch.object(*what, side_effect=gatesign.Unavailable("quiet")) as m:
+            logchain.append(self.log, {"kind": "incident", "sev": "high", "detail": "one"}, now)
+        self.assertTrue(m.called)
+
+    def test_the_step_after_a_rotation(self):
+        self.add(3)
+        a = logchain.format_anchor(logchain.anchor())
+        t = time.time() + 3700
+        with mock.patch.object(logchain, "_trim_rotated", wraps=logchain._trim_rotated) as trim:
+            self.rotate(t, logchain, "_promote_sign")
+        self.assertTrue(trim.called)                       # la retención de esa vuelta no se salta
+        self.assertIsNotNone(logchain._read_sign()[2])     # anunciada y sin promover
+        self.add(1, t + 1)
+        self.assertIsNone(logchain._read_sign()[2])
+        self.assertEqual([r["detail"] for r in self.every() if r["kind"] == "incident"].count("one"), 1)
+        self.assertEqual([r["kind"] for r in self.rows()].count("log_epoch"), 1)
+        self.check(a)
+
+    def test_the_retention_after_a_rotation(self):
+        self.add(3)
+        a, t = logchain.format_anchor(logchain.anchor()), time.time() + 3700
+        self.rotate(t, logchain, "_trim_rotated")
+        self.add(1, t + 1)
+        self.assertEqual([r["detail"] for r in self.every() if r["kind"] == "incident"].count("one"), 1)
+        self.check(a)
+
+    def test_a_fault_is_still_a_fault(self):
+        self.add(1)
+        with mock.patch.object(logchain, "_rotation_due", lambda *a: True), \
+                mock.patch.object(logchain, "_trim_rotated", side_effect=ValueError("x")), self.assertRaises(ValueError):
+            self.add(1, time.time() + 3700)
 
 
 class TestRetention(Base):
@@ -505,6 +705,27 @@ class TestRetention(Base):
     def _cut():
         raise OSError(errno.EIO, "x")
 
+    def test_the_line_of_a_cut_that_an_earlier_version_dropped(self):
+        """It compacts without knowing log_seal_gap: the keys that are missing follow no line, and it is no alarm."""
+        cfg = config.load_config_disk()
+        config.save_config({**cfg, "log_keep_files": 1, "log_keep_compact_mb": 50})
+        t, real = time.time() - 300 * DAY, logchain.keeps
+        self.add(3, t)
+        with mock.patch.object(logchain, "_write_all", side_effect=Cut), self.assertRaises(Cut):
+            self.add(1, t)
+        self.add(3, t + 5)
+        self.assertIn("log_seal_gap", self.kinds())
+        with mock.patch.object(logchain, "keeps", lambda o: not (isinstance(o, dict) and o.get("kind") in
+                                                                 (fsseal.GAP, fsseal.BOUND)) and real(o)):
+            for i in range(1, 4):
+                due = [True]
+                with mock.patch.object(logchain, "_rotation_due", lambda st, size, now: bool(size and due and due.pop())):
+                    self.add(1, t + i * 40 * DAY)
+        self.add(1)
+        self.assertNotIn("log_seal_gap", self.kinds())
+        rep = logchain.verify(self.log, history=True)
+        self.assertTrue(rep["ok"], rep["problems"])
+
     def test_a_removal_the_rule_does_not_allow_is_seen(self):
         self.rule(log_keep_files=9)
         self.turn(days=1, n=2)
@@ -583,6 +804,21 @@ class TestWitness(Base):
             self.beats(2)
         n = len(self.alerts)
         self.beats(4)
+        self.assertEqual(self.chain()["fs"]["tid"], self.tree().tid)
+        self.assertEqual(len(self.alerts), n, self.alerts)
+        self.assertTrue(self.w.verify_copy(self.aid)["ok"])
+
+    def test_a_witness_that_lost_it_is_sent_it_again(self):
+        """Its state came back from an older copy."""
+        self.add(1)
+        self.pair()
+        self.beats(3)
+        self.assertEqual(len(self.given), 1)
+        for k in ("fs", "fs_last", "judge", "fs_later"):
+            self.chain().pop(k, None)
+        n = len(self.alerts)
+        self.beats(4)
+        self.assertEqual(len(self.given), 2)
         self.assertEqual(self.chain()["fs"]["tid"], self.tree().tid)
         self.assertEqual(len(self.alerts), n, self.alerts)
         self.assertTrue(self.w.verify_copy(self.aid)["ok"])

@@ -3857,7 +3857,9 @@ antes de 0.1.2).
 con una llave de un solo uso: Arx pasa a la llave siguiente, en disco, antes de escribir la línea. `arx log anchor`
 imprime también un ancla más larga con la que `arx log verify --anchor` comprueba cada línea por separado, y un testigo
 emparejado recibe lo que necesita para hacer lo mismo. Si una escritura se corta (un corte de luz, el disco lleno), la
-línea siguiente dice cuántas líneas selladas no llegaron al fichero (`log_seal_gap`, informativo) y el registro sigue.
+línea siguiente dice cuántas líneas selladas no llegaron al fichero (`log_seal_gap`, informativo) y el registro sigue. Si
+una quedó a medias, ese trozo pasa a `logchain-pieces.json`, en el directorio de estado (90 días, hasta 64 KiB de cada uno
+de los cuatro últimos), y la línea lleva su número de bytes y su SHA-256.
 Las líneas que escribió un Arx anterior, antes de actualizar o tras volver atrás, siguen valiendo; la primera nueva las
 ata (`log_seal_bound`).
 

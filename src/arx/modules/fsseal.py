@@ -476,7 +476,8 @@ class Judge:
             lost = max(lost, b["lost"]) if isinstance(b, dict) and type(b.get("lost")) is int else lost
         elif self.open is not None and kind != TAMPER:
             bad = bad or tr("{n} line(s) without a per-line seal are not bound to the chain", n=self.n_open)
-        if self.off is not None and not (off == self.off or self.off < off <= self.off + lost):
+        # con líneas de menos entre medias (compactadas), también falta la que decía lo que no llegó al fichero
+        if self.off is not None and off != self.off and not self.off < off <= (off if self.loose else self.off + lost):
             bad = bad or tr("the per-line keys do not follow (from {a} to {b})", a=self.off, b=off)
         if lost and kind != TAMPER:
             if lost > MAX_LOST:
@@ -490,7 +491,8 @@ class Judge:
         want = (self.last[0] + 1, self.last[1]) if self.last is not None else None
         if not whole or b["to"] != seq - 1 or not 0 <= b["lost"] <= MAX_LOST or \
                 (not self.loose and want is not None and ((b["from"], b["prev"]) != want or b["n"] != self.n_open)) or \
-                (self.off is not None and b["leaf"] != b["from"] + 1 + self.off + b["lost"]):
+                (self.off is not None and not 0 <= b["leaf"] - (b["from"] + 1 + self.off + b["lost"]) <=
+                 (b["leaf"] if self.loose else 0)):
             return tr("the lines bound without a per-line seal are not the ones there are")
         self.notes.append({"seq": seq, "bound": b["n"], "from": b["from"], "to": b["to"]})
         if self._mine() and not self.dead and b["leaf"] >= self.front.n:

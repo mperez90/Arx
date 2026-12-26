@@ -10004,6 +10004,10 @@ ES = {
         'faltan las últimas {n} línea(s) del registro de incidentes: Arx había sellado y escrito hasta la línea {b}, y el registro y su estado acaban en la línea {a}',
     '{n} line(s) were sealed and did not reach the incident log (the write was cut: a power failure, a stop or a full disk); the log goes on with the next key':
         '{n} línea(s) se sellaron y no llegaron al registro de incidentes (la escritura se cortó: un corte de luz, una parada o el disco lleno); el registro sigue con la llave siguiente',
+    '{n} line(s) were sealed and did not reach the incident log whole (the write was cut: a power failure, a stop or a full disk); the piece that was left is kept in {file} and the log goes on with the next key':
+        '{n} línea(s) se sellaron y no llegaron enteras al registro de incidentes (la escritura se cortó: un corte de luz, una parada o el disco lleno); el trozo que quedó se guarda en {file} y el registro sigue con la llave siguiente',
+    'the incident log ended in the middle of a line Arx had not sealed; the piece is kept in {file}':
+        'el registro de incidentes acababa a media línea, y no era una que Arx hubiera sellado; el trozo se guarda en {file}',
     'the incident log has lines without a per-line seal that do not follow the last one Arx sealed':
         'el registro de incidentes tiene líneas sin sello propio que no siguen a la última que selló Arx',
     '{n} line(s) of the incident log were written by an earlier version of Arx, without a per-line seal: this line binds them to the chain':

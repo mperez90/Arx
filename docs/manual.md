@@ -3807,7 +3807,9 @@ compacted files pass `log_keep_compact_mb` (256) is the oldest removed, as above
 key used once: Arx moves on to the next key, on disk, before it writes the line. `arx log anchor` also prints a longer
 anchor with which `arx log verify --anchor` checks each line on its own, and a paired witness receives what it needs to
 do the same. If a write is cut (a power failure, a full disk), the next line says how many sealed lines never reached the
-file (`log_seal_gap`, informational) and the log goes on. Lines written by an earlier Arx, before the upgrade or after
+file (`log_seal_gap`, informational) and the log goes on. If one was left half written, that piece moves to
+`logchain-pieces.json`, in the state directory (90 days, up to 64 KiB of each of the last four), and the line carries its
+size in bytes and its SHA-256. Lines written by an earlier Arx, before the upgrade or after
 going back, stay valid; the first new one binds them (`log_seal_bound`).
 
 **The retention rule is sealed too** (since 0.1.3). The log says which rule it follows (`log_keep_rule`: files, MiB and
