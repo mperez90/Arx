@@ -8612,6 +8612,16 @@ ES = {
         'puede que alguien lo parara, o que dejara de contestar. Arreglo:  {cmd}  (mientras, lo que afloja se niega)',
     "arx: {d}. Arx's gate is not answering, and it is the one that holds the permits: fix it ({cmd}) and ask for the permit again":
         'arx: {d}. El gate de Arx no contesta, y es él quien guarda los permisos: arréglalo ({cmd}) y vuelve a pedir el permiso',
+    "arx: {d}. Arx's gate answers, but it has not taken this server's accounts, and without them nobody gives a permit: "
+    "start it again (sudo systemctl restart arx-gate) and ask for the permit again":
+        "arx: {d}. El gate de Arx contesta, pero no ha tomado las cuentas de este servidor, y sin ellas nadie da un "
+        "permiso: vuelve a arrancarlo (sudo systemctl restart arx-gate) y pide otra vez el permiso",
+    "arx: {d}. Arx's gate answers, but it has no accounts and this server had them, and without them nobody gives a "
+    "permit. Get them back with  sudo arx setup  (it asks for the 12 words of the superadmin, or says how to start over) "
+    "and ask for the permit again":
+        "arx: {d}. El gate de Arx contesta, pero no tiene cuentas y este servidor las tuvo, y sin ellas nadie da un "
+        "permiso. Recupéralas con  sudo arx setup  (pide las 12 palabras del superadmin, o dice cómo empezar de nuevo) y "
+        "pide otra vez el permiso",
     "Arx's gate is not answering: the maintenance pause it has not seen is ignored until it is back ({cmd})":
         'El gate de Arx no contesta: la pausa de mantenimiento que no ha visto se ignora hasta que vuelva ({cmd})',
     "Arx's gate killed {n} process(es) that were not Arx inside the cgroup of {unit} (pids {pids})":
@@ -10229,6 +10239,10 @@ ES = {
     # 0.1.2 · lim-confianza · revisión
     "the package manifest seal is not the one in the chained log (rewritten or deleted): Arx judges nothing with it and verifies every package again against the signature":
         "el sello de los manifiestos de paquete no es el del registro encadenado (reescrito o borrado): Arx no juzga nada con él y vuelve a verificar cada paquete contra la firma",
+    "the package manifest seal is still to be confirmed: its line in the log was written while Arx's gate was stopped, so it is not sealed. Arx is verifying every package again against the signature":
+        "el sello de los manifiestos de paquete está por confirmar: su línea del registro se escribió con el gate de Arx parado y no quedó sellada. Arx vuelve a verificar cada paquete contra la firma",
+    "Arx only trusts a seal that the chained log names in a sealed line; until the check ends it judges nothing with this one. There is nothing to do: the notice closes by itself, and a package that does not match gets its own":
+        "Arx solo se fía de un sello que nombre una línea sellada del registro encadenado; hasta que acabe la comprobación no juzga nada con este. No hay que hacer nada: el aviso se cierra solo, y un paquete que no case tendrá el suyo",
     "only root can rewrite Arx's state, and only Arx writes it":
         "solo root puede reescribir el estado de Arx, y solo lo escribe Arx",
     "{n} packages have waited more than {h} h to be verified against the distribution's signature: {pkgs}":
@@ -11480,8 +11494,8 @@ ES = {
         "alguien intentó parar el vigía de DNS de Arx sin una cuenta de Arx ({n} vez/veces): sigue escuchando",
     "stopping what Arx watches is what an intruder does first; to stop it on purpose: arx protect unlock (with an account)":
         "parar lo que vigila Arx es lo primero que hace un intruso; para pararlo a propósito: arx protect unlock (con una cuenta)",
-    "DNS watch: new Arx code installed; restarting while the guard watches DNS":
-        "vigía de DNS: hay código nuevo de Arx instalado; se reinicia mientras el guardián mira el DNS",
+    "DNS watch: new Arx or Python code installed; restarting while the guard watches DNS":
+        "vigía de DNS: hay código nuevo de Arx o de Python instalado; se reinicia mientras el guardián mira el DNS",
     "Arx's DNS watch ({unit}) has not written anything for {age}":
         "el vigía de DNS de Arx ({unit}) no ha escrito nada en {age}",
     "it is what lets Arx judge a connection opened at boot with the DNS answers of that moment":
@@ -13257,6 +13271,14 @@ ES = {
     "--accept-lockout":
         "Para bloquearla igualmente (si nadie más puede entrar, solo se entrará por la consola de tu proveedor):  "
         "sudo arx authorize {pid} --accept-lockout",
+    "{unit} (process {pid}) still runs the Python from before its package was updated: Arx renews it by itself":
+        "{unit} (proceso {pid}) sigue con el Python de antes de actualizarse su paquete: Arx lo renueva solo",
+    "until then Arx's gate gives that process nothing. Nothing to do: it takes a moment if the guard is watching DNS, and 16 minutes at most":
+        "hasta entonces el gate de Arx no le da nada a ese proceso. No hay que hacer nada: es un momento si el guardián mira el DNS, y 16 minutos como mucho",
+    "Arx's gate has not been able to check process {pid} of {unit} for {n} minutes: the package manager does not say whose its Python is":
+        "el gate de Arx lleva {n} minutos sin poder comprobar el proceso {pid} de {unit}: el gestor de paquetes no dice de quién es su Python",
+    "until it answers, the gate gives that process nothing. It is usually an update that stopped halfway: look at whether dpkg, apt, dnf or rpm is still running, and finish it":
+        "hasta que conteste, el gate no le da nada a ese proceso. Suele ser una actualización que se quedó a medias: mira si dpkg, apt, dnf o rpm sigue en marcha, y acábala",
     "Arx's gate does not take process {pid} as {unit}: {why}":
         "el gate de Arx no toma el proceso {pid} como {unit}: {why}",
     "a process of Arx runs Arx's own program with the system's Python and nothing else, started by a unit whose settings do not change what it runs. If you changed the unit, keep only limits, priorities, order, restarts, isolation or a proxy; if it was not you, look at:  systemctl cat {unit}":

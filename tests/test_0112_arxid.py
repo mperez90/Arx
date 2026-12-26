@@ -132,7 +132,12 @@ class WhoIsArx(Machine):
             for why, may in ((None, True), (arxprog.PENDING, True), (arxprog.GONE, False), (arxprog.REPLACED, replaced),
                              ("traced by 7", False), ("environment: PYTHONPATH", False)):
                 self.runs[300] = why
-                self.assertEqual(selfprotect.maybe_arx(300), may, (named, why))       # lo que dice el núcleo, conteste o no systemd
+                with mock.patch.object(arxprog, "replaced_why", lambda pid, defer=False: None):
+                    self.assertEqual(selfprotect.maybe_arx(300), may, (named, why))   # lo que dice el núcleo, conteste o no systemd
+            for by, may in ((arxprog.PENDING, replaced), ("interpreter: not by its package", False)):
+                self.runs[300] = arxprog.REPLACED
+                with mock.patch.object(arxprog, "replaced_why", lambda pid, defer=False, by=by: by):
+                    self.assertEqual(selfprotect.maybe_arx(300), may, (named, by))
         self.runs.clear()
         self.looks.discard(300)
         self.assertFalse(selfprotect.maybe_arx(300))     # ni lleva la orden de la unidad

@@ -341,6 +341,35 @@ class AptChain(unittest.TestCase):
         item = next(f["item"] for f in pkgseal.findings(known=()) if f["kind"] == "pkg_replaced_unsigned")
         self.assertEqual(pkgseal.findings(known={item}), [])   # arx accept lo calla
 
+    def test_two_changes_in_a_row_are_judged_as_one(self):
+        """Lo anterior es lo último que se comprobó, no lo que había a medias."""
+        def put(ver, text):
+            deb = make_deb("openssh-server", ver, "amd64", {**SSHD, "usr/sbin/sshd": text})
+            self.r.install(deb, "openssh-server", ver, "amd64")
+        said = lambda known=(): [f["item"] for f in pkgseal.findings(known=known) if f["kind"] == "pkg_replaced_unsigned"]  # noqa: E731
+        self.r.update()
+        signed = pkgseal.load()["pkgs"]
+        key = next(k for k in signed if k.startswith("openssh-server"))
+        put("1:9.8-local", b"uno\n")
+        self.r.update()
+        one = said()
+        self.assertEqual(len(one), 1)
+        rec = pkgseal.load()["pkgs"][key]
+        now = {"version": "1:9.9-local"}
+        for state, accepted, want in (({**rec, "lvl": "pending", "bad": None}, False, "signed"), (rec, False, "signed"), (rec, True, rec["lvl"])):
+            got = pkgseal._another_build(now, state, "m", "c", 5.0, accepted)
+            self.assertEqual((got["prev_lvl"], got["prev"]), (want, signed[key]["ver"] if want == "signed" else rec["ver"]))
+            self.assertEqual((got["lvl"], got["ver"], got["txn"]), ("pending", "1:9.9-local", True))
+        put("1:9.9-local", b"dos\n")
+        self.r.update()
+        two = said()
+        self.assertEqual(len(two), 1)                         # sigue abierto, con lo que hay ahora
+        self.assertNotEqual(one, two)
+        with mock.patch.object(pkgseal, "_accepted", return_value=set(two)):
+            put("1:9.10-local", b"tres\n")                    # quien lo aceptó hace su propia versión siguiente
+            self.r.update()
+        self.assertEqual(said(two), [])
+
     def _with_pending_upgrade(self):
         """dpkg estaba al sellar en una versión que el índice de hoy ya no lista (sirve la siguiente)."""
         new = make_deb("dpkg", "1.22-2", "amd64", {"usr/bin/dpkg": b"dpkg 2\n"})

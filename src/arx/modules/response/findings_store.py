@@ -49,6 +49,21 @@ def load_findings() -> dict:
     return _merge_pending(FINDINGS_FILE.read()) if _pending_seen else FINDINGS_FILE.read()
 
 
+def acceptable_findings() -> dict:
+    """Lo que `arx accept` puede ofrecer: lo que sigue abierto. Fuera queda lo que el barrido ya no ve (`gone_at`) y lo que
+    la base ya tiene como normal (aceptado por otra vía): aceptarlo no cambiaría nada."""
+    from arx.modules import baseline
+    sets = (baseline.load() or {}).get("sets")
+    sets = sets if isinstance(sets, dict) else {}
+
+    def known(e: dict) -> bool:
+        have = sets.get(e["set"])
+        item = str(e.get("item") or "")
+        return bool(have and item) and (item in have or all(x in have for x in item.split(" + ") if x))
+    return {fp: e for fp, e in load_findings().items()
+            if isinstance(e, dict) and isinstance(e.get("set"), str) and e["set"] and not e.get("gone_at") and not known(e)}
+
+
 # rc12: findings.json se releía y analizaba entero por cada hallazgo de cada barrido (en el señuelo, 283 entradas y
 # 111 KB tras 5 días, ~57 más al día). Lo leído se guarda con la firma del fichero (statsig, con ctime y la regla
 # «racy»): mientras nadie lo cambie se devuelve una copia del diccionario de fuera; las entradas se comparten y quien
@@ -293,7 +308,8 @@ atexit.register(flush_seen, timeout=EXIT_LOCK_S)
 # (puertos, procesos, ejecutables) va y viene por naturaleza: queda fuera, como antes.
 def state_scope(f: dict) -> str | None:
     """Qué barrido ve este hallazgo de estado: "files" (integridad, en el completo), "suid" (cuando se miran los SUID),
-    "uid0" (cuentas) o "ports" (puertos en escucha, en cada barrido); None si no es de estado. Vale para un hallazgo y para su entrada guardada (mismos kind e item)."""
+    "uid0" (cuentas), "ports" (puertos en escucha), "sysctl", "mac" o "pkgs" (el sello de paquetes), en cada barrido; None
+    si no es de estado. Vale para un hallazgo y para su entrada guardada (mismos kind e item)."""
     kind = f.get("kind")
     if kind == "integrity" and f.get("item") == "suid_set":
         return "suid"

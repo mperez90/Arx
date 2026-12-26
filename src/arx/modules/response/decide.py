@@ -179,6 +179,7 @@ def _handle(finding: dict, enforce: bool = False, authorized: bool = False,
         if back:
             outcome["reappeared"] = entry.pop("gone_at")
             entry.pop("gone_o", None)
+            entry.update({k: finding[k] for k in ("detail", "item") if finding.get(k)})   # lo que vuelve es lo de ahora
         elif again:
             outcome["reappeared"] = entry.get("last_seen")
         entry = entry or {"first_seen": _base._iso(now), "seen": 0, "kind": finding.get("kind"),

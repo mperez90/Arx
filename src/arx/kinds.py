@@ -374,7 +374,12 @@ _BRAKE.update({"container_escape": "proc", "webshell_invoked": "svc"})
 # hallazgo de estado que deja de verse se cierra, y si vuelve, vuelve a avisar: el mismo puerto reabierto otro día
 # (piloto E) o un sysctl debilitado otra vez tras restaurarlo (ATT&CK A5).
 _SCOPE = {"uid0_account": "uid0", "listen_ports": "ports", "sysctl_weakened": "sysctl", "suid_new": "suid",
-          "sgid_new": "suid", "file_caps_new": "suid", "integrity": "files"}
+          "sgid_new": "suid", "file_caps_new": "suid", "integrity": "files", "mac_weakened": "mac",
+          # lo que dice el sello de paquetes sale en cada barrido mientras dure (pkgseal.findings)
+          **dict.fromkeys(("manifest_mismatch", "manifest_tamper", "pkg_distro_changed", "pkg_distro_mixed",
+                           "pkg_distro_unknown", "pkg_index_unsupported", "pkg_key_revoked", "pkg_replaced_unsigned",
+                           "pkg_seal_tampered", "pkg_seal_unconfirmed", "pkg_unverified", "repo_key_untrusted",
+                           "repo_unauthenticated", "self_unsigned_build", "unverified_change"), "pkgs")}
 
 # marcas por tipo (response las usa con sus nombres de siempre; el porqué de cada una está allí)
 _TAGS = {
@@ -419,7 +424,7 @@ _NO_PLAN = (
     "kernel_code_denied", "kernel_code_load", "kernel_shield_degraded", "kubelet_stale", "landlock_healed", "landlock_stale",
     "landlock_suspect", "local_auth_failure", "log_chain_restart", "log_compacted", "log_epoch",
     "log_gate_late", "log_queue_overflow", "log_rekey", "log_rotated", "log_unsealed_bound", "maintainers_tampered", "manifest_mismatch", "manifest_tamper",
-    "modules_signed", "own_memory", "pkg_distro_changed", "pkg_distro_mixed", "pkg_distro_unknown", "pkg_index_unsupported", "pkg_key_revoked", "pkg_manifest_sealed", "pkg_replaced_unsigned", "pkg_seal_tampered", "pkg_unverified",
+    "modules_signed", "own_memory", "pkg_distro_changed", "pkg_distro_mixed", "pkg_distro_unknown", "pkg_index_unsupported", "pkg_key_revoked", "pkg_manifest_sealed", "pkg_replaced_unsigned", "pkg_seal_tampered", "pkg_seal_unconfirmed", "pkg_unverified",
     "privileged_files", "python_module_new", "recovery", "remote_breakglass", "repo_key_untrusted", "repo_unauthenticated",
     "root_unexplained", "self_accounts", "self_authorized", "self_check_unavailable", "self_permit",
     "self_secrets_read", "self_state_unsaved", "self_unsigned_build", "self_writes_untaken", "sensitive_denied",
