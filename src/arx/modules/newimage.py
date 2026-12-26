@@ -188,7 +188,7 @@ def on_disk() -> set[str]:
     """Los repositorios de las imágenes que hay en el disco (Docker y Podman)."""
     out = {repo + ("" if any(ids.values()) else LOCAL) for t in _tables() for repo, ids in t.items() if repo and ids}
     for store in containers.PODMAN_CONTAINERS_JSON:
-        images = os.path.join(os.path.dirname(os.path.dirname(store)), "overlay-images", "images.json")
+        images = os.path.join(os.path.dirname(store).removesuffix("-containers") + "-images", "images.json")
         for i in containers._json_file(images) or []:
             for n in (i.get("names") or ()) if isinstance(i, dict) else ():
                 out.add(containers.repository(n))

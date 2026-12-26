@@ -15889,4 +15889,8 @@ ES = {
         'ciérralo en la configuración del kubelet; si algo lo necesita así, acéptalo',
     'turn the audit log on, or accept that these changes are not followed here':
         'activa el registro de auditoría, o acepta que aquí no se siguen estos cambios',
+    'the file changed after the container was created, and an image does not change: it was put there afterwards':
+        'el fichero cambió después de crearse el contenedor, y una imagen no cambia: lo pusieron ahí después',
+    'it is not the program that this image ran under that name the first time: its content is different':
+        'no es el programa que esta imagen ejecutó con ese nombre la primera vez: su contenido es otro',
 }

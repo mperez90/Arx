@@ -158,6 +158,7 @@ _ENTRIES = (
     StateFile("beacon-obs.json", "beacon", lock="beacon"),
     StateFile("block-decisions.json", "response", run_overlay=True, lock="block_decisions"),
     StateFile("blocks-permanent.json", "response"),
+    StateFile("box-programs.json", "boxident"),
     StateFile("canaries.json", "canaries", run_overlay=True),
     StateFile("canary-ops.json", "canaryops"),
     StateFile("canary.keys", "canaryecho", shape="bin"),

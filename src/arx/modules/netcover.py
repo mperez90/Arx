@@ -1005,8 +1005,8 @@ def sweep(base: dict, sets: dict | None = None, now: float | None = None) -> lis
 
 
 def status() -> dict:
-    from arx.modules import beacon, dnstunnel, imds, kubenode
+    from arx.modules import beacon, boxident, dnstunnel, imds, kubenode
     return {**{k: v for k, v in _state.items() if k != "wake"}, "imds_stats": imds.status(),
             "dns_stats": dnstunnel.status(), "beacon_stats": beacon.status(),
-            "kube_stats": kubenode.status(),
+            "kube_stats": kubenode.status(), "box_stats": boxident.status(),
             "flow_stats": _quiet(lambda: __import__("arx.modules.flowwatch", fromlist=["status"]).status(), {})}

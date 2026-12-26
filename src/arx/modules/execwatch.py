@@ -136,7 +136,7 @@ _ctr_budget = {"t": 0.0, "n": 0}
 
 def container_exec(pid: int, proc_root: str = "/proc", now: float | None = None) -> dict | None:
     """El exec `pid` si es drift dentro de un contenedor de aplicación (y lo anota para el barrido), o None."""
-    from arx.modules import containers
+    from arx.modules import boxident, containers
     now = time.monotonic() if now is None else now
     if now - _ctr_budget["t"] >= 1.0:
         _ctr_budget.update(t=now, n=0)
@@ -162,10 +162,12 @@ def container_exec(pid: int, proc_root: str = "/proc", now: float | None = None)
         return None
     kubenode.note_exec(pid, exe)   # 0.1.3: en un nodo de Kubernetes, quién era ese pid
     upper, image = containers.layers(pid, box)
-    volume = None
-    if not containers.drifted(exe, upper):
+    volume, how, drift = None, None, containers.drifted(exe, upper)
+    if not drift:
         volume = containers.volume_of(pid, box, exe)  # desde un volumen o montaje escribible
-        if not volume:
+        if not volume and drift is None and not containers.entering(pid) and boxident.by_date(pid, box, exe):
+            how = "date"   # 0.1.3 (B57): sin capa que mirar, por la fecha; el resumen, en el barrido
+        if not volume and not how:
             return None
     st = _stat(pid)
     parent = st[0] if st else None
@@ -174,7 +176,7 @@ def container_exec(pid: int, proc_root: str = "/proc", now: float | None = None)
     admin = (parent is not None and nspid != "1"
              and containers.identify(_read(f"{proc_root}/{parent}/cgroup")) is None)
     ev = {"pid": pid, "start": st[1] if st else None, "exe": exe, "box": box, "image": image, "upper": upper,
-          "admin": admin, "seen": time.time(), "volume": volume}
+          "admin": admin, "seen": time.time(), "volume": volume, "how": how}
     _ctr_events.append(ev)
     return ev
 

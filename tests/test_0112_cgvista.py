@@ -1301,6 +1301,7 @@ class WhoTouchesTheTreeByItsPath(unittest.TestCase):
 
     MENTIONS = {
         ("modules/beacon.py", "kube_root"): COPY,
+        ("modules/boxident.py", "_first"): COPY,
         ("modules/bpflsm.py", "<module>"): CONST,
         ("modules/bpflsm.py", "cgroup_id"): COPY,
         ("modules/cgnames.py", "<module>"): CONST,
