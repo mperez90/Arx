@@ -481,6 +481,9 @@ class TheStateFile(Base):
         """El de siempre, el de un servidor donde no se pueden retener aperturas y el que tiene lo demás apagado."""
         made = []
 
+        class Enough(BaseException):   # no una interrupción: esa es de quien pasa las pruebas
+            pass
+
         class K:
             extra_fds = taken_by = None
 
@@ -500,13 +503,13 @@ class TheStateFile(Base):
 
             def sync(self, *a, **k):
                 if len(made) > 1:
-                    raise KeyboardInterrupt      # sin nada que mirar, basta con el arranque
+                    raise Enough      # sin nada que mirar, basta con el arranque
         off = {"gate": {"mode": "off", "files": False}, "self_protection": {"enabled": False}}
         for more in ([], [mock.patch.object(gate.Gate, "open", side_effect=OSError(1, "no"))],
                      [mock.patch.object(config, "config_after_places", lambda **k: off), mock.patch.object(gate, "effective_mode", lambda *a: "off")]):
             r = test_0112_tmpleak._serve(lambda g: g.stop.set(), status=lambda g: None, writes=lambda *a, **k: None, patches=[
                 mock.patch.object(selfprotect, "Keeper", K), mock.patch.object(gatesign, "Signer"), *more])
-            self.assertIsInstance(r["err"], KeyboardInterrupt if len(made) > 1 else type(None))
+            self.assertIsInstance(r["err"], Enough if len(made) > 1 else type(None))
         self.assertEqual([k.opens()["mode"] for k in made], ["off", "unavailable", "off"])
         self.assertIsInstance(made[0].opens.__self__, gate.Gate)
 
