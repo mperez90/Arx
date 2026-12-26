@@ -30,7 +30,7 @@ import re
 import threading
 import time
 
-from arx.modules import procnames
+from arx.modules import fusefence, procnames
 
 DPKG = "/usr/bin/dpkg"
 RPM = "/usr/bin/rpm"
@@ -182,6 +182,10 @@ def _comm(pid: int) -> str:
     return _read(f"/proc/{pid}/comm", 64).decode("utf-8", "replace").strip()
 
 
+# los motores de contenedores sin root (ransomware.engine_store_dirs): de estos se anota también qué fichero corre
+CONTAINER_ENGINES = ("podman", "buildah", "dockerd", "containerd")
+
+
 def _note_name(pid: int, ppid: int, start: int, now: float) -> None:
     """El nombre de lo que se acaba de ejecutar (FP, podman sin root): name_of."""
     exe = _exe(pid)
@@ -191,11 +195,8 @@ def _note_name(pid: int, ppid: int, start: int, now: float) -> None:
         uid = os.stat(f"/proc/{pid}").st_uid
     except OSError:
         uid = None
-    try:   # el fichero que corre, por su inodo
-        st = os.stat(f"/proc/{pid}/exe")
-        ident = [st.st_dev, st.st_ino]
-    except OSError:
-        ident = None
+    st = fusefence.stat_proc_exe(pid) if os.path.basename(exe) in CONTAINER_ENGINES else None
+    ident = [st.st_dev, st.st_ino] if st else None        # el fichero que corre, por su inodo
     with _lock:
         if len(_names) >= NAMES_MAX:
             for old in [p for p, rows in _names.items() if rows and now - rows[-1][4] > NAMES_TTL_S][:NAMES_MAX // 4] \

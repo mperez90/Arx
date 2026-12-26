@@ -30,7 +30,8 @@ class ShortLivedNames(unittest.TestCase):
     def exec_(self, pid, exe, start, uid=1001, ppid=1, now=None):
         with mock.patch.object(procring, "_stat", lambda p: (ppid, start)), \
                 mock.patch.object(procring, "_exe", lambda p: exe if p == pid else "/usr/bin/bash"), \
-                mock.patch.object(procring.os, "stat", lambda p: SimpleNamespace(st_uid=uid, st_dev=1, st_ino=pid)):
+                mock.patch.object(procring.fusefence, "stat_proc_exe", lambda p: SimpleNamespace(st_dev=1, st_ino=p)), \
+                mock.patch.object(procring.os, "stat", lambda p: SimpleNamespace(st_uid=uid)):
             procring.observe_exec(pid, now=now)
 
     def test_a_process_that_already_exited_is_named_by_its_exec(self):

@@ -35,7 +35,8 @@ import threading
 import time
 
 from arx.i18n import tr
-from arx.modules import collect, fanfd, statsig, vitals
+from arx.modules import collect, fanfd, fusefence, statsig, vitals
+from arx.modules.procring import CONTAINER_ENGINES
 from arx.textio import textlines
 from arx.statelock import serialized
 
@@ -417,11 +418,9 @@ def _proc(pid: int) -> dict:
         out["exe"] = os.readlink(f"/proc/{pid}/exe").removesuffix(" (deleted)")
     except OSError:
         pass
-    try:   # el fichero que corre, por su inodo (la ruta puede ser la de otro espacio de montajes)
-        st = os.stat(f"/proc/{pid}/exe")
+    st = fusefence.stat_proc_exe(pid)   # el fichero que corre, por su inodo (la ruta puede ser la de otro espacio de montajes)
+    if st:
         out["exe_id"] = [st.st_dev, st.st_ino]
-    except OSError:
-        pass
     raw = _read(f"/proc/{pid}/stat", 4096)
     try:
         fields = raw.rsplit(")", 1)[1].split()
@@ -1378,7 +1377,6 @@ def finding_of(info: dict, paths: list[str], judged: dict, frozen: bool | None =
 
 # FP (podman sin root): el almacén de capas del motor de contenedores sin root, por quién lo borra y por lo que es
 DOCKER_ENGINES = ("dockerd", "containerd")        # Docker sin root (dockerd-rootless): los dos corren con el uid de la cuenta
-CONTAINER_ENGINES = ("podman", "buildah", *DOCKER_ENGINES)
 # las carpetas internas de containers/storage (no los volúmenes: son datos de la persona) y la marca de que lo es
 STORE_INNER = ("overlay", "overlay-layers", "overlay-images", "overlay-containers", "vfs", "vfs-layers", "vfs-images",
                "vfs-containers", "libpod")
