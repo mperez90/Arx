@@ -4371,12 +4371,19 @@ def drop_gate_pins(path: str, names=GATE_PINS) -> None:
             pass
 
 
+def make_vacant(occ_fd: int) -> None:
+    """Deja vacante el conjunto de ese mapa `occupied`. OSError si sigue ocupado (map_delete solo dice que no)"""
+    if not map_delete(occ_fd, struct.pack("<I", 0)) and map_items(occ_fd, 4, 4, 1):
+        raise OSError(errno.EPERM, "the set stays occupied: the kernel did not let its record be removed")
+
+
 def discard_set(path: str) -> None:
     """Quita un conjunto fijado (los ficheros y el directorio). Solo lo deja el núcleo si está vacante o si quien lo
     pide es el gate registrado en él; si no, BpfError/OSError (EPERM). Antes, su programa de sysctl deja el cgroup."""
     from arx.modules import sysctlguard
     sysctlguard.release_pinned(os.path.join(path, SEC_SYSCTL))
-    for n in os.listdir(path):
+    # `occupied`, el último: quien pare a medias deja uno que todavía dice que está vacante, y el gate siguiente acaba
+    for n in sorted(os.listdir(path), key=lambda n: n == "occupied"):
         os.unlink(os.path.join(path, n))
     os.rmdir(path)
 
@@ -5483,11 +5490,13 @@ class SecretGuard:
         self.set_who(self.who - {me})
         try:
             left = map_items(self.fds["who"], 16, 4, MAX_WHO)
-        except OSError:
+        except OSError as e:
+            from arx.modules import vitals
+            vitals.counted("bpflsm.SecretGuard.vacate", e)
             left = self.who
         if left:
             return False
-        map_delete(self.fds["occupied"], struct.pack("<I", 0))
+        make_vacant(self.fds["occupied"])
         return True
 
     def attempts(self) -> list[dict]:
@@ -5508,6 +5517,10 @@ class SecretGuard:
         """Quita el conjunto (la protección se va): solo con una salida que lo permite (tu cuenta, la protección
         apagada, quitar Arx con permiso). El núcleo solo lo deja al gate registrado."""
         if self.path:
+            # vacante antes de quitar nada: parado a medias (el tope de una parada), lo que quede lo quita el gate
+            # siguiente, en vez de esperar a que alguien se lo pase
+            if (occ := (getattr(self, "fds", None) or {}).get("occupied")) is not None:
+                make_vacant(occ)
             discard_set(self.path)
             self.path = None
         self.close()

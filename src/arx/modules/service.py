@@ -1109,7 +1109,7 @@ def refresh_maintenance() -> int:
     from arx.modules import selfprotect
     cfg = config.load_config() or {}
     if selfprotect.settings(cfg)["enabled"] and not selfprotect.write_dropin():   # B4: con el texto de esta versión (por rename)
-        print(tr("⚠ Self-protection on, but the systemd drop-in could not be written."))
+        print(tr("⚠ Self-protection on, but the systemd drop-in could not be written ({e}).", e=selfprotect.dropin_why()))
         whole = False
     # el proxy de Arx, como lo dice su configuración (network.proxy): su drop-in, o ninguno
     if not write_proxy_dropin((cfg.get("network") or {}).get("proxy") or None):

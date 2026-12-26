@@ -307,7 +307,8 @@ esac
 exec "$REAL_PY" "$@"
 """
     HELP = "usage: arx authorize-upgrade [-h] [--to TO] [--remove] [--check {upgrade,remove,stop}]\n"
-    PATHS = ("/run/", "/etc/", "/var/lib/", "/sys/fs/cgroup/")
+    SLEEP = '#!/bin/sh\necho "sleep $*" >> "$FAKE/calls"\n'
+    PATHS = ("/run/", "/etc/", "/var/lib/", "/sys/fs/cgroup/", "/sys/fs/bpf/")
 
     def setUp(self):
         self.d = tempfile.mkdtemp()
@@ -326,7 +327,7 @@ exec "$REAL_PY" "$@"
             with open(p, "w") as f:
                 f.write("[Unit]\nRefuseManualStop=yes\n")
         for name, text in (("systemctl", self.SYSTEMCTL), ("arx", self.ARX), ("dpkg", self.DPKG),
-                           ("python3", self.PYTHON), ("systemd-run", self.SYSTEMD_RUN)):
+                           ("python3", self.PYTHON), ("systemd-run", self.SYSTEMD_RUN), ("sleep", self.SLEEP)):
             with open(os.path.join(self.bin, name), "w") as f:
                 f.write(text)
             os.chmod(os.path.join(self.bin, name), 0o755)
@@ -343,6 +344,14 @@ exec "$REAL_PY" "$@"
         os.makedirs(d, exist_ok=True)
         with open(os.path.join(d, "cgroup.procs"), "w") as f:
             f.write("4242\n")
+
+    def pinned_set(self):
+        os.makedirs(os.path.join(self.d, "sys/fs/bpf/arx-sec-1"))
+
+    def between_stops(self, calls):
+        """What was done after the guardian was out and before the gate was asked to stop."""
+        return [c for c in calls[calls.index("conflict-stop arx.service"):calls.index("conflict-stop arx-gate.service")]
+                if c.startswith("sleep")]
 
     def governed(self):
         with open(os.path.join(self.d, "etc/arx/config.json"), "w") as f:
@@ -406,6 +415,22 @@ def rpm_scriptlet(name, end):
 class TheDebUpgrade(_Scripts):
     def preinst(self):
         return self.run_script(deb_script("preinst"), "upgrade", "0.1.2")
+
+    def test_with_a_pinned_set_the_gate_has_two_rounds_before_its_stop(self):
+        self.pinned_set()
+        r, calls = self.preinst()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.between_stops(calls), ["sleep 5"])
+
+    def test_without_a_pinned_set_or_with_the_gate_out_there_is_no_wait(self):
+        r, calls = self.preinst()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.between_stops(calls), [])
+        self.pinned_set()
+        self.put("arx.service.state", "active")
+        self.put("arx-gate.service.state", "inactive")
+        r, calls = self.preinst()
+        self.assertNotIn("sleep 5", calls)
 
     def test_what_arx_will_refuse_is_not_asked_and_nothing_changes(self):
         self.put("verdict.rc", "3")
@@ -680,6 +705,22 @@ class TheDebRemoval(_Scripts):
 class TheRpmUpgrade(_Scripts):
     def pre(self):
         return self.run_script(rpm_scriptlet("pre", "post"), "2")
+
+    def test_with_a_pinned_set_the_gate_has_two_rounds_before_its_stop(self):
+        self.pinned_set()
+        r, calls = self.pre()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.between_stops(calls), ["sleep 5"])
+
+    def test_without_a_pinned_set_or_with_the_gate_out_there_is_no_wait(self):
+        r, calls = self.pre()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.between_stops(calls), [])
+        self.pinned_set()
+        self.put("arx.service.state", "active")
+        self.put("arx-gate.service.state", "inactive")
+        r, calls = self.pre()
+        self.assertNotIn("sleep 5", calls)
 
     def test_the_version_before_is_kept_even_without_run_arx(self):
         if os.path.isdir(os.path.join(self.d, "run", "arx")):

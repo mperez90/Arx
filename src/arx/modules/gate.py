@@ -4990,7 +4990,7 @@ def _run_service(cfg: dict | None = None) -> int:
         tpmseal.set_budget(LOOP_TPM_BUDGET_S, everywhere=True)   # N1: también los hilos que atienden peticiones
         ready_tick()
         last_mark = last_ping = last_files = last_self = time.monotonic()
-        cfg_sig = _cfg_sig()
+        cfg_sig, behind = _cfg_sig(), False
         sec = selfprofile.section   # rc12: `arx profile --gate` mide cada tramo (nada fuera de un perfilado)
         while not _take_stop_signal(g):
             with sec("gate.check_runs"):      # antes de la vuelta: al parar, tras ella lo primero es soltar los permisos
@@ -5037,6 +5037,7 @@ def _run_service(cfg: dict | None = None) -> int:
                     g.brake_poll()                    # rc9: soltar lo reanudado, renovar lo frenado
                 with sec("gate.2s.keeper_sync"):
                     keeper.sync()
+                    behind = behind or keeper.cfg_behind()   # `arx protect off|on`: sin esperar al repaso
                 if g.pin_due():                       # gatepin: un conjunto recién adoptado (relevo) o lo de antes
                     with sec("gate.2s.bpf_pin"):
                         g._bpf_pin()
@@ -5058,14 +5059,15 @@ def _run_service(cfg: dict | None = None) -> int:
                     if _beats(keeper):
                         _sd_notify("WATCHDOG=1")   # congelado, systemd lo reinicia
                         keeper.alive()             # y el núcleo lo deja (un gate colgado, systemd puede con él)
-            if time.monotonic() - last_mark > REMARK_EVERY_S:
+            if time.monotonic() - last_mark > REMARK_EVERY_S or behind:
                 last_mark = time.monotonic()
                 if g.bpf is not None:
                     with sec("gate.15s.bpf_sync"):
                         g.bpf_sync()       # servicios nuevos o parados: el mapa del núcleo al día
                 sig_now = _cfg_sig()
                 due = time.monotonic() - last_files > REMARK_FILES_S
-                refresh, keeper.cfg_refresh = getattr(keeper, "cfg_refresh", False), False
+                refresh, keeper.cfg_refresh = getattr(keeper, "cfg_refresh", False) or behind, False
+                behind = False
                 if sig_now == cfg_sig and not due and not refresh:
                     continue           # nada cambió: ni se lee la configuración ni se repasa nada
                 cfg_sig = sig_now
@@ -5129,8 +5131,11 @@ def _run_service(cfg: dict | None = None) -> int:
         with clock.part("pins"):
             g.bpf_exit_pins(reason)
         if keeper is not None:
-            with clock.part("secrets"), contextlib.suppress(Exception):
-                keeper.leave_secrets()
+            with clock.part("secrets"):
+                try:
+                    keeper.leave_secrets()
+                except Exception as _err:  # noqa: BLE001 - lo demás se suelta igual; el motivo, en el registro
+                    selfprotect.set_trouble(tr("leave it"), _err)
         _decided_to_leave(g)
         # el backend y el freno, a la vez que lo del Keeper: soltar cada enlace del núcleo espera un periodo de gracia, y
         # en serie se sumaban (close_together)
@@ -5236,13 +5241,14 @@ def _leave_secrets_before_exit(g) -> None:
     if keeper is None or getattr(keeper, "sec", None) is None:
         _decided_to_leave(g)             # sin conjunto que dejar (o ya dejado)
         return
+    from arx.modules import selfprotect
     budget = max(0.0, _stop_deadline(g) - time.monotonic()) + LEAVE_GRACE_S
 
     def leave():
         try:
             keeper.leave_secrets()
         except Exception as _err:  # noqa: BLE001 - el vigía sale igual
-            vitals.swallowed("gate._leave_secrets_before_exit.leave", _err)
+            selfprotect.set_trouble(tr("leave it"), _err)
     t = threading.Thread(target=leave, name="arx-gate-leave", daemon=True)
     t.start()
     t.join(budget)

@@ -180,11 +180,16 @@ def _may_write(key: str, digest: str) -> bool:
     RETRY_UNSAID_S, y el doble cada vez que el gate sigue sin tomarla, hasta RETRY_UNSAID_MAX_S (revisión S2); si dura,
     lo dice un hallazgo propio (accounts.untaken_findings)."""
     if _announce_intent(key, digest) == "wait":
-        _unsaid[1] += 1
-        _unsaid[0] = time.monotonic() + min(RETRY_UNSAID_MAX_S, RETRY_UNSAID_S * 2 ** min(_unsaid[1] - 1, 16))
+        _put_off(_unsaid[1])
         return False
     _unsaid[1] = 0
     return True
+
+
+def _put_off(turns: int) -> None:
+    """La pasada, otra vez en RETRY_UNSAID_S, y el doble por cada una de las `turns` seguidas que ya se aplazaron."""
+    _unsaid[1] = turns + 1
+    _unsaid[0] = time.monotonic() + min(RETRY_UNSAID_MAX_S, RETRY_UNSAID_S * 2 ** min(turns, 16))
 
 
 def _announce(key: str, sha256: str | None = None) -> None:
@@ -259,6 +264,24 @@ def _remember_seal(entry: dict, saved: bool = False) -> None:
     with _lock:
         _seal_mem[str(response._incidents_path())] = {**_seal_from(entry), "saved": saved}
         _bind.update(key=None)
+
+
+def _say_seal(entry: dict) -> bool:
+    """El sello, al registro. False si la línea no quedó sellada (el gate no sella ahora, o el disco reposa): el fichero
+    no se escribe, porque al arrancar solo cuenta lo sellado, y un fichero con una raíz que ninguna línea sellada nombra
+    parece reescrito. Vale el sello de antes, y la pasada vuelve. Si la línea espera en la cola y se sella después,
+    nombra también la raíz que tiene el fichero (`prev`)."""
+    from arx.modules import response
+    log = str(response._incidents_path())
+    before = last_seal()
+    _remember_seal(entry)
+    info = response.record(entry)
+    if not isinstance(info, dict) or "seq" in info:
+        return True
+    with _lock:
+        _seal_mem[log] = before
+        _bind.update(key=None)
+    return False
 
 
 def bound(store: dict | None = None) -> str:
@@ -1446,10 +1469,10 @@ def update(record=None, now: float | None = None, download: bool = True, status_
         # C2: primero el registro (con la raíz nueva, la de antes y las huellas fijadas), después el fichero: un corte
         # entre los dos deja un fichero con la raíz anterior, que el registro también nombra
         store["sealed_at"] = int(now)
+        turns = _unsaid[1]
         if not _may_write("pkgseal", hashlib.sha256(config.serialized(store)).hexdigest()):
             # el gate no tomó la huella: ni registro ni fichero (el registro nombraría una raíz que el disco no tiene)
             return {"pkgs": len(packages(store)), "unsaid": True}
-        from arx.modules import response
         entry = {"kind": "pkg_manifest_sealed", "sev": "info", "root": store["root"], "prev": old_root,
                  "anchors": sorted(anchors), "distro": sealed_distro, "revoked": sealed_revoked,
                  "revoked_subs": sealed_subs,
@@ -1459,8 +1482,9 @@ def update(record=None, now: float | None = None, download: bool = True, status_
                  "detail": tr("package manifests sealed: {n} packages, {s} verified against the distribution's "
                               "signature", n=len(packages(store)), s=sum(1 for r in pkgs.values() if r.get("lvl") == "signed"))
                  + ("; " + "; ".join(events) if events else "")}
-        _remember_seal(entry)
-        response.record(entry)
+        if not _say_seal(entry):
+            _put_off(turns)
+            return {"pkgs": len(packages(store)), "unsaid": True}
         _save(store, said=True)
         _remember_seal(entry, saved=True)
         if keep_first is not None:
