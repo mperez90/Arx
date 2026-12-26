@@ -72,6 +72,7 @@ NO_TECHNIQUE: dict[str, str] = {k: why for why, names in (
         "self_refused self_unlock_refused self_unlock_stale self_unlocked valuable_tree_released valuable_window_used "
         "work_window_closed work_window_opened"),
     (_CHANGE, "account_habit actions_flood bpf_load canary_echo canary_echo_hijack canary_tampered clock_behind dns_new "
+        "risk_book_clock "
         "dns_window_flushed egress_hosts egress_profile executables fuse_user_mount gate_avalanche gate_denied "
         "gate_pending gate_unknown gate_would_deny gauge io_uring_use kernel_code_denied kernel_code_load "
         "listen_ports maintainers_tampered manifest_mismatch manifest_tamper pkg_replaced_unsigned "

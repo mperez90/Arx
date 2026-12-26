@@ -102,9 +102,10 @@ def _who(ev: dict) -> tuple[str, str]:
     return f"unit:{unit}", unit
 
 
-def take(events: list[dict], habits: dict, skip, now: float | None = None) -> list[dict]:
+def take(events: list[dict], habits: dict, skip, now: float | None = None, learning=None) -> list[dict]:
     """The programs services started since the last sweep. `habits`: service → question → [first, last], kept with the
-    profiles. `skip(unit)`: services that look after the system. Returns the visits seen: `{subject, unit, asked, at}`."""
+    profiles. `skip(unit)`: services that look after the system. `learning(path)`: Arx is still learning what that
+    service does, so its first questions are habits and not a visit. Returns the visits: `{subject, unit, asked, at}`."""
     from arx.modules import born, execwatch
     now = time.time() if now is None else now
     out = []
@@ -138,7 +139,8 @@ def take(events: list[dict], habits: dict, skip, now: float | None = None) -> li
         while len(_recent) > RECENT_MAX:
             _recent.pop(next(iter(_recent)))
         if len(recent) >= NEED and len({_about(n) for n in recent}) >= NEED_ABOUT:
-            out.append({"subject": subject, "unit": unit, "asked": sorted(recent), "at": now})
+            if learning is None or not learning(str(ev.get("unit") or "")):
+                out.append({"subject": subject, "unit": unit, "asked": sorted(recent), "at": now})
             _recent.pop(key, None)
     _prune(habits, now)
     return out
@@ -159,13 +161,13 @@ def _prune(habits: dict, now: float) -> None:
         habits.pop(k, None)
 
 
-def note(events: list[dict], st: dict, skip, now: float | None = None) -> list[dict]:
+def note(events: list[dict], st: dict, skip, now: float | None = None, learning=None) -> list[dict]:
     """From the sweep of the profiles: each visit, one step in the book and one line in the log. No finding."""
     from arx.modules import response, riskbook
     habits = st.get("asks")
     if not isinstance(habits, dict):
         habits = st["asks"] = {}
-    visits = take(events, habits, skip, now)
+    visits = take(events, habits, skip, now, learning)
     if not visits:
         return []
     steps = []

@@ -3727,6 +3727,7 @@ def read_auth_log(now: float | None = None) -> list[dict]:
         lines = journal  # el fichero sigue vigilándose solo para detectar que lo vacían
         if authaudit.running():
             authaudit.stop()
+        lines = authaudit.untold(lines)
     else:  # sin journald: lo que el núcleo atribuye a sshd en su auditoría (B63) y, si por ahí no llega, el fichero
         heard = authaudit.take()
         if heard is None and path is None:
@@ -3939,7 +3940,8 @@ def _ssh_guessed(user: str, ip: str, w: dict) -> dict:
     return {"sev": "crit", "kind": "credential_guessed",
             "detail": tr("{user} logged into {service} from {ip} right after {n} failed attempts from there",
                          user=user, service="SSH", ip=ip, n=w.get("fails", 0)),
-            "why": tr("a password that was guessed: whoever tried it is now inside with that account"),
+            "why": tr("a password that was guessed: whoever tried it is now inside with that account. "
+                      "Change that password and close its sessions"),
             "target": {"ip": ip, "user": user, "service": "ssh", "fails": w.get("fails", 0),
                        **({"internal": True} if internal else {})},
             "fp_key": f"credential_guessed|ssh|{user}|{ip}"}

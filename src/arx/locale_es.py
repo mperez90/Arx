@@ -5293,8 +5293,8 @@ ES = {
         'esta cuenta nunca había entrado en este servicio desde esa red',
     '{user} logged into {service} from {ip} right after {n} failed attempts from there':
         '{user} entró en {service} desde {ip} justo después de {n} intentos fallidos desde allí',
-    'a password that was guessed: whoever tried it is now inside with that account':
-        'una contraseña adivinada: quien la probaba ya está dentro con esa cuenta',
+    'a password that was guessed: whoever tried it is now inside with that account. Change that password and close its sessions':
+        'una contraseña adivinada: quien la probaba ya está dentro con esa cuenta. Cambia esa contraseña y cierra sus sesiones',
     'block the source IP in the firewall (temporary, auto-expires) and tell you':
         'bloquear la IP de origen en el cortafuegos (temporal, caduca sola) y avisarte',
     'the password worked after a burst of failures: change it; the block buys time':
@@ -16349,6 +16349,20 @@ ES = {
         'registro de 90 días: {who}, un paso de {what} ({step})',
     '90-day record: {who}, steps that no longer count: {n}':
         'registro de 90 días: {who}, pasos que ya no cuentan: {n}',
+    '90-day record: a finding that a person accepted will not count as a step':
+        'registro de 90 días: un hallazgo que una persona aceptó no contará como paso',
+    'the date moved {n} days at once: the 90-day record keeps all its steps until the new date has held for a day':
+        'la fecha se movió {n} días de golpe: el registro de 90 días conserva todos sus pasos hasta que la fecha nueva se '
+        'mantenga un día',
+    'a clock that jumps, or a server that was off, must not make the earlier steps expire: if the server was running, look '
+    'at who changed the date':
+        'un reloj que salta, o un servidor que estuvo apagado, no debe hacer caducar los pasos anteriores: si el servidor '
+        'estaba encendido, mira quién cambió la fecha',
+    'log, and nothing is forgotten until the date has held for a day':
+        'se registra, y no se olvida nada hasta que la fecha se mantenga un día',
+    'a date that jumps must not make the earlier steps expire: if the server was running, look at who changed it':
+        'una fecha que salta no debe hacer caducar los pasos anteriores: si el servidor estaba encendido, mira quién la '
+        'cambió',
     'the 90-day record of steps is gone':
         'el registro de pasos de 90 días ha desaparecido',
     'the 90-day record of steps does not carry the seal of Arx':
@@ -16439,4 +16453,14 @@ ES = {
         'pone {line}; se deshace con:  arx proposals revert {pid}',
     'log and alert: somebody normally logs in to that service from that address, so it is not blocked':
         'registrar y avisar: alguien entra normalmente en ese servicio desde esa dirección, así que no se bloquea',
+    'the same login page was sent many times in a row, and its answer does not say whether those logins failed. It may be somebody trying passwords or a program that signs in often, so the address is not blocked: check that no account got in':
+        'la misma página de acceso se envió muchas veces seguidas, y su respuesta no dice si esos accesos fallaron. Puede ser alguien probando contraseñas o un programa que entra a menudo, así que la dirección no se bloquea: comprueba que no entró ninguna cuenta',
+    'the answer of that page changed after many equal ones: a password may have been guessed. Check who signed in from there and, if it was nobody of yours, change that password and close its sessions':
+        'la respuesta de esa página cambió tras muchas iguales: puede que se haya adivinado una contraseña. Comprueba quién entró desde ahí y, si no era nadie tuyo, cambia esa contraseña y cierra sus sesiones',
+    'log and alert: the answer of that page does not say whether those logins failed, so the address is not blocked':
+        'registrar y avisar: la respuesta de esa página no dice si esos accesos fallaron, así que la dirección no se bloquea',
+    'many wrong passwords from an address nobody is known to log in from yet: Arx is still learning who uses this server, so it is not blocked. If it is a program of yours, give it the new password':
+        'muchas contraseñas malas desde una dirección de la que aún no se sabe si entra alguien: Arx todavía está aprendiendo quién usa este servidor, así que no se bloquea. Si es un programa tuyo, dale la contraseña nueva',
+    'log and alert: Arx is still learning who logs in here, so the address is not blocked':
+        'registrar y avisar: Arx todavía está aprendiendo quién entra aquí, así que la dirección no se bloquea',
 }

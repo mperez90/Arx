@@ -293,7 +293,8 @@ def _guessed(svc: str, ip: str, n: int) -> dict:
     return {"sev": "crit", "kind": "credential_guessed",
             "detail": tr("{ip} is working inside {service} right after {n} failed logins from there", ip=ip,
                          service=authlogs.label(svc), n=n),
-            "why": tr("a password that was guessed: whoever tried it is now inside with that account"),
+            "why": tr("a password that was guessed: whoever tried it is now inside with that account. "
+                      "Change that password and close its sessions"),
             "target": {"ip": ip, "user": "?", "service": svc, "origin": authsvc.origin_net(ip), "fails": n,
                        "kernel": True},
             "fp_key": f"credential_guessed|{svc}|?|{ip}"}

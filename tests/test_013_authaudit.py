@@ -243,6 +243,44 @@ class TestReadAuthLog(Base):
             sensors.read_auth_log()
         self.assertFalse(authaudit.running())
 
+    def back(self, *lines):
+        """Lo que dice el barrido con journald otra vez, que repite lo escrito mientras no contestaba."""
+        with mock.patch.object(sensors, "_journal_sshd_lines", lambda: list(lines)):
+            return sensors.read_auth_log()
+
+    def test_what_was_counted_is_not_counted_again(self):
+        half = sensors.AUTH_THRESHOLD - 1
+        for i in range(half):
+            self.peer[PID + i] = (IP, PORT + i)
+            self.kind[PID + i] = "ssh"
+            authaudit.note(A, rec("PAM:authentication", f"user{i}", "failed", pid=PID + i))
+        self.assertEqual([f for f in sensors.read_auth_log() if f["kind"] == "auth_bruteforce"], [])
+        said = [f"Failed password for user{i} from {IP} port {PORT + i} ssh2" for i in range(half)]
+        self.assertEqual([f for f in self.back(*said) if f["kind"] == "auth_bruteforce"], [])
+        self.assertEqual(self.back(), [])
+        more = self.back(f"Failed password for other from {IP} port {PORT + 90} ssh2")   # uno nuevo sí cuenta
+        self.assertEqual([f["target"]["fails"] for f in more if f["kind"] == "auth_bruteforce"], [sensors.AUTH_THRESHOLD])
+
+    def test_what_nobody_counted_counts(self):
+        authaudit.note(A, rec("PAM:authentication", "deploy", "failed"))
+        sensors.read_auth_log()
+        said = [f"Failed password for user{i} from {IP} port {PORT + 1 + i} ssh2" for i in range(sensors.AUTH_THRESHOLD - 1)]
+        got = [f for f in self.back(*said) if f["kind"] == "auth_bruteforce"]
+        self.assertEqual([f["target"]["fails"] for f in got], [sensors.AUTH_THRESHOLD])
+
+    def test_untold(self):
+        self.peer[PID + 1] = None
+        self.kind[PID + 1] = "ssh"
+        self.lines((A, rec("PAM:authentication", "deploy", "failed")), (A, rec("PAM:authentication", "x", "failed", pid=PID + 1)),
+                   (S, rec("PAM:session_open", "deploy", "success")))
+        fail, other = f"Failed password for deploy from {IP} port {PORT} ssh2", f"Failed password for x from {IP} port 9 ssh2"
+        key = f"Accepted publickey for deploy from {IP} port {PORT} ssh2: ED25519 {self.FP}"
+        self.assertEqual(authaudit.untold(["Server listening", fail, key, other], 10.0), ["Server listening", key])
+        self.assertEqual(authaudit.untold([fail, key], 11.0), [fail, key])
+        self.lines((A, rec("PAM:authentication", "deploy", "failed")))
+        self.assertEqual(authaudit.untold([], 20.0), [])
+        self.assertEqual(authaudit.untold([fail], 21.0 + authaudit.BACK_S), [fail])
+
 
 if __name__ == "__main__":
     unittest.main()

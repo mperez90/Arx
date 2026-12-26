@@ -2511,7 +2511,8 @@ def _exec_events(subjects: dict, now: datetime, cfg: dict, st: dict | None = Non
         pass
     try:   # B75: a service that suddenly asks about the machine: one step in its history, no finding
         from arx.modules import svcrecon
-        svcrecon.note(drained, st if st is not None else {}, _OBSERVE_ONLY.match)
+        svcrecon.note(drained, st if st is not None else {}, _OBSERVE_ONLY.match, learning=lambda path:
+                      (x := subjects.get(path)) is not None and _exec_phase(x, now, cfg) == "learn")
     except Exception as _err:  # noqa: BLE001
         vitals.swallowed("profile._exec_events", _err)
     for ev in drained:

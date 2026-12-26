@@ -911,10 +911,20 @@ def _book_step(user: str, actor: dict | None, sig: tuple[str, int], f: dict, fp:
         elif not user or user == "root" and sig[0] != ACCESS and not any(p.get("ses") for p in chain):
             return []
     net = riskbook.net_of(origin) if origin else None
+    refs = [riskbook.digest(origin), net] if net else []
+    ses = None   # the login session: a change made in that of an access that was new is judged with it
+    if sig[0] == ACCESS and user:
+        ip = str(origin or "") or str(t.get("user") or "").partition("@")[2]
+        ses = (sensors.login_session(user, ip) or {}).get("ses") if ip else None
+    elif f.get("kind") == "integrity":
+        ses = next((w.get("ses") for w in reversed(f.get("by") or [])
+                    if isinstance(w, dict) and _name_of_uid(w.get("auid")) == user), None)
+    if (ref := riskbook.session_ref(ses)) is not None:
+        refs.append(ref)
     # what a decoy says is evidence of that account only with the session that read it (_canary_linked)
     sev = min(sig[1], 2) if sig[0] == CANARY and not net else sig[1]
     return [{"subject": subject, "at": at, "cls": sig[0], "kind": str(f.get("kind")), "sev": sev, "fp": fp,
-             **({"refs": [riskbook.digest(origin), net]} if net else {})}]
+             **({"refs": refs} if refs else {})}]
 
 
 # ── la contención ────────────────────────────────────────────────────────────

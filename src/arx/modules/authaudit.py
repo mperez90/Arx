@@ -53,13 +53,19 @@ _methods: dict[tuple, tuple] = {}  # (cuenta, ip) → (método, cuándo): cómo 
 _file: list[tuple] = []            # accesos del fichero que la auditoría aún no ha confirmado
 _heard: dict[tuple, tuple] = {}    # (cuenta, ip, puerto) → (acceso, cuándo): los que sí contó la auditoría
 _sources: dict[str, dict] = {}     # ip → sus intentos por clase
+_told: dict[tuple, list] = {}      # (clase, ip, puerto) → [cuántas, acceso]: lo ya contado que journald puede repetir
+_back: dict = {"at": None}         # desde cuándo vuelve a contestar journald
+TOLD_MAX = 20000
+BACK_S = 300.0                     # lo atrasado de journald llega en las primeras lecturas
+_LINE_RE = re.compile(r"^(Accepted|Failed|Invalid user) .* from ([0-9a-fA-F.:]{2,45}) port (\d{1,5})(?: ssh2(?:: .*)?)?\s*$")
 
 
 def reset() -> None:
     stop()
     _state.update(armed=False, queue=[], lost=0, heard=None, wake=None, status_at=None, enabled=False)
     _tcp.update(at=None, inodes={})
-    for d in (_peers, _methods, _sources, _file, _heard):
+    _back["at"] = None
+    for d in (_peers, _methods, _sources, _file, _heard, _told):
         d.clear()
 
 
@@ -313,9 +319,51 @@ def take() -> dict | None:
         if ev["kind"] == "ssh":
             if (line := _ssh_line(ev)) is not None:
                 out["ssh"].append(line)
+                _tell(*line, ev)
         elif (line := _local(ev)) is not None:
             out["local"].append(line)
     return out if _state["heard"] is not None else None
+
+
+def _tell(line: str, access: dict | None, ev: dict) -> None:
+    _back["at"] = None
+    what = "Accepted" if access else "Invalid user" if line.startswith("Invalid") else "Failed"
+    key = (what, ev["ip"], ev["port"] if ev["port"] < NO_PORT else None)
+    n, _a = _told.pop(key, (0, None))
+    _told[key] = [n + 1, access]
+    while len(_told) > TOLD_MAX:
+        _told.pop(next(iter(_told)))
+
+
+def untold(lines: list[str], now: float | None = None) -> list[str]:
+    """Las líneas de journald sin las que la auditoría ya contó mientras journald no contestaba: al volver, lo lee todo
+    desde donde se quedó. Cada una se descuenta una vez. Un acceso con llave del que aún no se sabía la huella pasa: la
+    trae esta línea."""
+    if not _told:
+        return lines
+    now = time.monotonic() if now is None else now
+    if _back["at"] is None:
+        _back["at"] = now
+    elif now - _back["at"] > BACK_S:
+        _told.clear()
+        return lines
+    out = []
+    for line in lines:
+        m = _LINE_RE.match(line)
+        key = (m.group(1), m.group(2).removeprefix("::ffff:"), int(m.group(3))) if m else None
+        if key not in _told and m:
+            key = (*key[:2], None)     # la auditoría no vio el puerto de esa conexión
+        if key not in _told:
+            out.append(line)
+            continue
+        entry = _told[key]
+        entry[0] -= 1
+        if entry[0] <= 0:
+            del _told[key]
+        a = entry[1]
+        if a and a["method"] == "publickey" and not a.get("fingerprint"):
+            out.append(line)
+    return out
 
 
 def with_file(got: list[tuple], accepted: list[dict], now: float | None = None) -> list[dict]:

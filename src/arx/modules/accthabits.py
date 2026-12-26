@@ -37,6 +37,7 @@ NEED = 2                # different kinds of them
 VARIED_DAYS = 3         # an account that had first times of a kind on this many days, before this week, varies in it
 VARIED_BACK = 60
 NEWS_MAX = 400
+OPEN_MAX = 128          # files of the log held open while they are read; the older ones, one at a time
 LOAD_S = 0.2            # reading the log after a start, per sweep
 WAIT_MAX = 5000
 DEST_AGAIN_S = 30 * 86400   # a machine the account already went to is written again after this long
@@ -188,22 +189,40 @@ def _replay(now: float):
     from arx.modules import logchain
     from arx.modules import actionlog
     live = actionlog.live_path()
+    # opened now, read later: by then a file may have another name, or be gone
+    tail = _opened(live)
+    closed = [p for p in actionlog.files() if p != live]
+    held = [f for p in closed[-OPEN_MAX:] if (f := _opened(p)) is not None]
     try:
-        tail = open(live, "rb")   # noqa: SIM115 - it is read later: by then this file may have another name
-    except OSError:
-        tail = None
-    try:
-        left = os.fstat(tail.fileno()).st_size if tail else 0
-        for path in [p for p in actionlog.files() if p != live]:
+        left, me = 0, None
+        if tail:
+            info = os.fstat(tail.fileno())
+            left, me = info.st_size, (info.st_dev, info.st_ino)
+        for path in closed[:-OPEN_MAX]:
             yield from actionlog._lines(path)
+        for f in held:
+            info = os.fstat(f.fileno())
+            if (info.st_dev, info.st_ino) == me:
+                continue   # the live file, closed between one line and the other
+            for raw in f:
+                yield logchain.parse(raw.rstrip(b"\n"))
+            f.close()
         for raw in tail or ():
             left -= len(raw)
             if left < 0:
                 break
             yield logchain.parse(raw.rstrip(b"\n"))
     finally:
-        if tail:
-            tail.close()
+        for f in (tail, *held):
+            if f:
+                f.close()
+
+
+def _opened(path):
+    try:
+        return open(path, "rb")   # noqa: SIM115 - the one who asks closes it
+    except OSError:
+        return None
 
 
 def _load(now: float, budget: float = LOAD_S) -> bool:
@@ -322,22 +341,25 @@ def findings(cfg: dict | None = None, enforce: bool = False, now: float | None =
     if how == "book":
         return []
     now = time.time() if now is None else now
-    waiting = actionlog.load_state().get("unusual")
+    st = actionlog.load_state()
+    waiting = st.get("unusual")
     holds = how == "hold" and enforce and not cfg.get("observe_only") and _answerable(cfg)
-    out = []
+    out, moved = [], False
     for name, e in list(waiting.items()) if isinstance(waiting, dict) else ():
         fact = f"{FACT}~{e.get('fp')}"
         if not _FACT_RE.fullmatch(fact) or e.get("over"):
             continue
         if _accepted(name, fact):
-            e["over"] = True
+            e["over"] = moved = True
         elif not e.get("said"):
-            e["said"] = now
+            e["said"], moved = now, True
             out.append(_question(name, fact, str(e.get("what") or ""), holds))
         elif holds and now - float(e["said"]) >= HOLD_S:
-            e["over"] = True
+            e["over"] = moved = True
             if (f := _hold(name, fact, cfg, now)) is not None:
                 out.append(f)
+    if moved:   # written now: a restart does not ask again, nor starts the wait again
+        actionlog._save_state(st)
     return out
 
 

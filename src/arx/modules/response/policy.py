@@ -103,6 +103,15 @@ def classify(finding: dict, tx_wait_over: bool = False) -> dict:
         return {"tier": 0, "action": tr("log and alert: the refusals came from a Samba process that serves several "
                                         "addresses, so it is not known which one sent them; nothing is blocked"),
                 "reversible": True, "why": tr("blocking one of them could leave out someone who did nothing")}
+    if kind in ("auth_bruteforce", "credential_guessed") and (finding.get("target") or {}).get("client") == "unsure":
+        # el formulario de una web que contesta lo mismo a quien entra y a quien no: puede ser un programa de la casa
+        return {"tier": 0, "action": tr("log and alert: the answer of that page does not say whether those logins "
+                                        "failed, so the address is not blocked"),
+                "reversible": True, "why": tr("blocking it now would leave its legitimate users out")}
+    if kind == "auth_bruteforce" and (finding.get("target") or {}).get("client") == "learning":
+        return {"tier": 0, "action": tr("log and alert: Arx is still learning who logs in here, so the address is not "
+                                        "blocked"),
+                "reversible": True, "why": tr("blocking it now would leave its legitimate users out")}
     if kind == "auth_bruteforce" and (finding.get("target") or {}).get("client") \
             and (finding.get("target") or {}).get("service") != "smb":
         # 0.1.3 · B51: correo, bases de datos o VPN desde donde alguien de la casa ya entraba bien (la contraseña

@@ -165,6 +165,10 @@ class Barrido(unittest.TestCase):
         self.assertEqual(self.sweep(1000, {"rd": {"10.0.0.8": (90000, 900)}}), [])
         self.assertEqual(self.sweep(1000, {}), [])   # quien abre el puerto y cuelga no recibe ningún rechazo
 
+    def test_la_aplicacion_de_dentro_que_falla_y_entra(self):
+        self.sweep(1000, {"rd": {"10.0.0.8": (4000, 30)}})
+        self.assertEqual(self.sweep(1030, {"rd": {"10.0.0.8": (4000, 30)}}, worked=("10.0.0.8",)), [])
+
     def test_trabajar_dentro_tras_los_fallos(self):
         self.sweep(1000, {"rd": {IP: (4000, 30)}})
         out = self.sweep(1030, {"rd": {IP: (4000, 30)}}, worked=(IP,))

@@ -454,6 +454,9 @@ _PLANS: dict[str, tuple[int, str, bool, str]] = {
     "risk_book_tamper": (0, N_("made again from the incident log, and alert"), True,
                          N_("whoever comes back little by little gains if the earlier steps are forgotten: look at who was "
                             "root when it changed")),
+    "risk_book_clock": (0, N_("log, and nothing is forgotten until the date has held for a day"), True,
+                        N_("a date that jumps must not make the earlier steps expire: if the server was running, look at "
+                           "who changed it")),
     "slow_story": (0, N_("log and alert"), True,
                    N_("separate steps over days need a person: look at what the service runs, or say it is legitimate")),
     # 0.1.3 (F2 review): an account went past its daily quota in the action log (a flood pushes nobody out)

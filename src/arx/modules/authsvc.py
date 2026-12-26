@@ -948,7 +948,8 @@ def _success(service: str, ip: str, user: str, origins: dict, win: dict, now: fl
         return {"sev": "crit", "kind": "credential_guessed",
                 "detail": tr("{user} logged into {service} from {ip} right after {n} failed attempts from there",
                              user=user, service=service.upper(), ip=ip, n=failed),
-                "why": tr("a password that was guessed: whoever tried it is now inside with that account"),
+                "why": tr("a password that was guessed: whoever tried it is now inside with that account. "
+                          "Change that password and close its sessions"),
                 "target": {"ip": ip, "user": user, "service": service, "origin": net, "fails": failed},
                 "fp_key": f"credential_guessed|{service}|{user}|{ip}"}, changed
     if net in seen or item in known:

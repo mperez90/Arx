@@ -85,7 +85,27 @@ class Story(Book):
     def test_a_step_is_over_after_90_days(self):
         self.put(step("user:bob", 0, "access"), step("user:bob", 30, "exec"), step("user:bob", 60, "privesc", 3))
         self.assertIsNotNone(self.story("bob", 89))
+        riskbook.findings(self.at(80))
         self.assertIsNone(self.story("bob", 91))
+
+    def test_accounts_and_sudo_rules_are_the_work_of_an_administrator(self):
+        away, back = [f"s{riskbook.digest('b|7')}"], [f"s{riskbook.digest('b|9')}"]
+        self.put(step("user:alice", 0, "access", 3, refs=away), step("user:alice", 10, "privesc", 4, refs=back),
+                 step("user:alice", 20, "privesc", 3), step("user:alice", 30, "persist", 4))
+        self.assertIsNone(self.story("alice", 30, level=4))
+        self.put(step("user:alice", 40, "exec", 3))   # and its class still counts in a story with a serious step
+        self.assertEqual(self.story("alice", 40, level=4)["classes"], ["access", "exec", "persist", "privesc"])
+        self.put(step("user:bob", 0, "access", 3), step("user:bob", 10, "privesc", 4), step("user:bob", 20, "persist"))
+        self.assertIsNotNone(self.story("bob", 20))   # who does not administer has no such work
+
+    def test_unless_it_was_done_in_the_session_of_a_new_access(self):
+        ref = [f"s{riskbook.digest('b|7')}"]
+        self.put(step("user:alice", 0, "access", 3, refs=ref), step("user:alice", 2, "privesc", 4, refs=ref))
+        self.assertIsNotNone(self.story("alice", 2, level=4))
+        riskbook.forget_subject("user:alice", now=self.at(3))
+        self.put(step("user:alice", 4, "access", 3, 1), step("user:alice", 4.02, "privesc", 4, 1, refs=ref),
+                 step("user:alice", 8, "persist", 4, 1))   # the session of the access is not known: right after it
+        self.assertIsNotNone(self.story("alice", 8, level=4))
 
     def test_a_service(self):
         self.put(step("unit:web.service", 0, "exec", 3), step("unit:web.service", 10, "discovery"))
@@ -197,6 +217,71 @@ class Size(Book):
         self.assertEqual(riskbook._mem["book"]["subjects"], {})
 
 
+    def test_what_did_not_fit_is_not_a_new_step_at_every_sweep(self):
+        self.put(*(step("user:bob", i, "exec", 3) for i in range(1, 6)))
+        said = []
+        with mock.patch.object(response, "record", said.append):
+            old = step("user:bob", 2, "exec", 2, 9)
+            for sweep in range(3):
+                riskbook.add([old], self.at(5) + timedelta(minutes=11 * sweep))
+            self.assertEqual(len(said), 1)
+            riskbook.add([{**old, "sev": 4}], self.at(5.1))   # but it is, when it comes back more serious
+            self.assertEqual(len(said), 2)
+        self.assertEqual(max(s["s"] for s in riskbook._mem["book"]["subjects"]["user:bob"]), 4)
+
+
+class Date(Book):
+    """A date that jumps does not make the book forget."""
+    def setUp(self):
+        super().setUp()
+        self.seen = 0.0
+        for name, fn in (("mark", lambda offset=0.0: {"e": "x", "o": self.seen + offset}),
+                         ("elapsed", lambda m: self.seen - m["o"] if m else None)):
+            p = mock.patch.object(riskbook.obstime, name, fn)
+            p.start()
+            self.addCleanup(p.stop)
+        self.put(step("user:bob", 0, "access"), step("user:bob", 5, "exec", 3))
+        riskbook.forget("ab12ab12", now=self.at(5))
+
+    def kinds(self, day):
+        return [f["kind"] for f in riskbook.findings(self.at(day))]
+
+    def test_there_and_back(self):
+        self.put(step("user:zoe", 200, "exec"))
+        self.assertEqual(self.kinds(200), ["risk_book_clock"])
+        self.assertEqual(self.kinds(200.1), [])   # once
+        riskbook.reset()
+        self.assertEqual(self.kinds(6), [])
+        book = riskbook._mem["book"]
+        self.assertEqual((sorted(book["subjects"]), list(book["forgot"])), (["user:bob", "user:zoe"], ["ab12ab12"]))
+        self.assertEqual(book["subjects"]["user:zoe"][0]["l"], int(self.at(6).timestamp()))   # not a step of the future
+
+    def test_a_date_that_holds_is_the_date(self):
+        self.assertEqual(self.kinds(200), ["risk_book_clock"])
+        self.seen = 3600.0
+        self.assertEqual(self.kinds(200.1), [])
+        self.assertIn("user:bob", riskbook._mem["book"]["subjects"])
+        riskbook.reset()
+        self.seen = 86400.0
+        self.assertEqual(self.kinds(201), [])
+        riskbook.add([step("user:zoe", 201, "exec")], self.at(201))
+        self.assertEqual(list(riskbook._mem["book"]["subjects"]), ["user:zoe"])
+
+    def test_a_server_that_runs_moves_on_day_by_day(self):
+        for day in range(6, 100):
+            self.assertEqual(self.kinds(day), [])
+        riskbook.add([step("user:zoe", 99, "exec")], self.at(99))
+        self.assertEqual(list(riskbook._mem["book"]["subjects"]), ["user:zoe"])
+
+    def test_made_again_with_the_date_ahead(self):
+        now = datetime.now(timezone.utc)
+        riskbook.add([{**step("user:bob", 1, "exec", 3), "at": (now - timedelta(days=9)).isoformat()}], now)
+        os.unlink(os.path.join(self.d, "riskbook.json"))
+        riskbook.reset()
+        self.assertEqual([f["kind"] for f in riskbook.findings(now + timedelta(days=200))], ["risk_book_tamper"])
+        self.assertIn("user:bob", riskbook._mem["book"]["subjects"])
+
+
 class Seal(Book):
     def fill(self):
         self.put(step("user:bob", 0, "access"), step("user:bob", 30, "exec"), step("user:bob", 60, "privesc", 3))
@@ -248,6 +333,49 @@ class Seal(Book):
         riskbook.findings(now)
         self.assertEqual([x["c"] for x in riskbook._mem["book"]["subjects"]["user:bob"]], ["exec"])
 
+    def test_no_room_for_the_book_is_not_a_change_of_it(self):
+        now = datetime.now(timezone.utc)
+        steps = [{**step("user:bob", 9 - i, c, 3), "at": (now - timedelta(days=9 - i)).isoformat()}
+                 for i, c in enumerate(("access", "exec", "privesc"))]
+        riskbook.add(steps[:1], now)
+        with mock.patch("arx.config.write_json", lambda *a, **k: False):
+            riskbook.add(steps[1:2], now)
+        self.assertEqual(self.logged(), 1)
+        self.assertEqual(riskbook.findings(now), [])   # room again: the book first, and then its line
+        self.assertEqual(self.logged(), 2)
+        with mock.patch("arx.config.write_json", lambda *a, **k: False):
+            riskbook.add(steps[2:], now)
+        riskbook.reset()
+        self.assertEqual(riskbook.findings(now), [])
+
+    def test_what_waits_for_room_is_not_lost_when_the_book_is_read_again(self):
+        now = datetime.now(timezone.utc)
+        riskbook.add([{**step("user:bob", 0, "access"), "at": now.isoformat()}], now)
+        with mock.patch("arx.config.write_json", lambda *a, **k: False):
+            riskbook.add([{**step("user:bob", 0, "exec"), "at": now.isoformat()}], now)
+        os.unlink(self.path())
+        self.assertEqual([f["kind"] for f in riskbook.findings(now)], ["risk_book_tamper"])
+        self.assertEqual({s["c"] for s in riskbook._mem["book"]["subjects"]["user:bob"]}, {"access", "exec"})
+        self.assertEqual(self.logged(), 2)
+        riskbook.reset()
+        self.assertEqual(riskbook.findings(now), [])
+
+    def logged(self):
+        with open(response._incidents_path()) as f:
+            return sum(json.loads(x)["kind"] == "risk_step" for x in f)
+
+    def test_what_a_person_accepted_before_it_was_a_step(self):
+        now = datetime.now(timezone.utc)
+        s = {**step("user:bob", 1, "privesc", 3), "at": now.isoformat()}
+        for _ in range(2):
+            riskbook.forget(s["fp"], now=now)
+        self.assertEqual(riskbook._mem["book"]["seq"], 1)
+        os.unlink(self.path())
+        riskbook.reset()
+        riskbook.findings(now)
+        riskbook.add([s], now)
+        self.assertEqual(riskbook._mem["book"]["subjects"], {})
+
     def test_the_other_process_only_reads_it(self):
         self.fill()
         with open(self.path(), "a") as f:
@@ -274,6 +402,19 @@ class FromTheChain(ib.Base):
                                   "target": {"user": "test@192.0.2.8"}, "fp_key": "a"})
         s, = subjects["user:test"]
         self.assertEqual((s["c"], s["k"], s["s"]), ("access", "login_users", 3))
+
+    def test_the_session_of_an_access_and_of_a_change(self):
+        from arx.modules import sensors
+        access = {"kind": "login_users", "sev": "high", "detail": "x", "target": {"user": "test@192.0.2.8"}, "fp_key": "a"}
+        change = {"kind": "integrity", "sev": "crit", "detail": "x", "fp_key": "b",
+                  "target": {"file": "sudoers_d", "path": "/etc/sudoers.d/x"}, "by": [{"auid": "1000", "uid": "0", "ses": "7"}]}
+        with mock.patch.object(sensors, "login_session", lambda u, ip: {"auid": "1000", "ses": "7"}), \
+                mock.patch.object(intrusion, "_name_of_uid", lambda u: "test" if str(u) == "1000" else "root"):
+            _d, subjects = self.note(access, change)
+        refs = [set(s["r"]) & {riskbook.session_ref("7")} for s in subjects["user:test"]]
+        self.assertEqual(refs, [{riskbook.session_ref("7")}] * 2)
+        for none in (None, "", "?", "4294967295", "-1"):
+            self.assertIsNone(riskbook.session_ref(none))
 
     def test_a_program_of_a_service(self):
         f = {"kind": "fileless_exec", "sev": "high", "detail": "x", "target": {"pid": 5150, "pids": [5150]}, "fp_key": "b"}

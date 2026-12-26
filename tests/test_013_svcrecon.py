@@ -166,6 +166,25 @@ class InTheBook(ib.Base):
         self.assertEqual([(s["c"], s["k"], s["s"]) for s in d["subjects"]["unit:web.service"]],
                          [("discovery", "service_recon", 1)])
 
+    def steps(self, subject, now, st):
+        """Los pasos que deja en el libro la misma visita con ese perfil del servicio."""
+        svcrecon.reset()
+        riskbook.reset()
+        with mock.patch.object(execwatch, "drain", return_value=visit()), \
+                mock.patch.object(execwatch, "_parent_is_manager", return_value=False), \
+                mock.patch.object(response, "record"):
+            profile._exec_events({WEB: subject} if subject else {}, now, {}, st)
+        return riskbook._peek(now.timestamp())["subjects"].get("unit:web.service") or []
+
+    def test_a_service_that_is_being_learned_has_no_visit(self):
+        now = datetime.now(timezone.utc)
+        until = {"unit": "web.service", "status": "watching", "execs": [f"/usr/bin/{a[0]}" for a in VISIT]}
+        st = {}
+        self.assertEqual(self.steps({"unit": "web.service", "status": "observing"}, now, st), [])
+        self.assertEqual(len(st["asks"]["web.service"]), len(VISIT))   # y sus preguntas ya son costumbre
+        self.assertEqual(self.steps({**until, "exec_until": (now + timedelta(days=1)).isoformat()}, now, {}), [])
+        self.assertEqual(len(self.steps({**until, "exec_until": (now - timedelta(days=1)).isoformat()}, now, {})), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

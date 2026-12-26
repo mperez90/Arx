@@ -289,11 +289,11 @@ FORM_LIMIT_XMLRPC = 60     # WordPress: también lo usan programas de verdad, va
 FORM_SAME = 0.9            # parte de las respuestas iguales a la del fallo
 FORM_SIZE_SLACK = 64       # bytes que cambia la misma página (el nombre escrito, un testigo)
 FORMS_MAX = 4096
-_FORM_WORDS = r"(?:log-?in|sign-?in|log-?on|do_?login|user_?login|wp-login\.php|xmlrpc\.php|acceso|acceder|entrar|" \
-              r"iniciar-?sesion|anmelden|connexion|accedi|inloggen)"
+_FORM_WORDS = r"(?:log[-_]?in|sign[-_]?in|log[-_]?on|do_?login|user_?login|wp-login\.php|xmlrpc\.php|acceso|acceder|" \
+              r"entrar|iniciar[-_]?sesion|anmelden|connexion|accedi|inloggen)"
 _FORM_STRONG_RE = re.compile(r"(?:^|[/_.-])" + _FORM_WORDS + r"(?:$|[/_.-])", re.I)
 _FORM_WEAK_RE = re.compile(r"(?:^|[/_.-])(?:auth|authenticate|sessions?|users?|account)(?:$|[/_.-])", re.I)
-_FORM_NOT_RE = re.compile(r"(?:^|[/_.-])(?:log-?out|sign-?out|refresh|renew|token|verify|check|ping|status|heartbeat|"
+_FORM_NOT_RE = re.compile(r"(?:^|[/_.-])(?:log[-_]?out|sign[-_]?out|refresh|renew|token|verify|check|ping|status|heartbeat|"
                           r"keep-?alive)(?:$|[/_.-])", re.I)
 _FORM_TAIL_RE = re.compile(r'^(\S{1,2048})[^"]{0,6200} HTTP/[0-9.]{1,3}" (\d{3}) (\d{1,12}|-)')
 _REFUSED = {400, 401, 403, 422}
@@ -371,45 +371,89 @@ def _form_got_in(e: dict, status: int) -> bool:
     return fail == 200 and status in (302, 303)
 
 
-def _form_fired(e: dict, ip: str, path: str) -> bool:
+def _says_failed(path: str) -> bool:
+    """WordPress (wp-login.php): vuelve a enseñar el formulario (200) si la contraseña es mala y redirige (302) si es
+    buena. Es el único de los que contestan siempre 200 o una redirección en el que la respuesta lo dice."""
+    return path.lower().endswith("wp-login.php")
+
+
+def _form_fired(e: dict, ip: str, path: str) -> str:
+    """«sure»: la web contestó que ninguno entró. «unsure»: la misma respuesta muchas veces, que no dice si se entró.
+    Vacío: nada que contar."""
     if e["fired"] or e["n"] < FORM_LIMIT or not e["kinds"]:
-        return False
+        return ""
     if path.lower().endswith("xmlrpc.php") and e["n"] < FORM_LIMIT_XMLRPC:
-        return False
+        return ""
     status, _size, same = max(e["kinds"], key=lambda k: k[2])
     if same < FORM_SAME * e["n"]:
-        return False
+        return ""
     if status in _REFUSED:
-        return True
-    if not e["strong"] or status not in (200, 302, 303):
-        return False
+        # en una ruta que no es claramente de acceso (/api/users, /account), 403 y 422 son también las de un formulario
+        # mal relleno o un permiso que falta: ahí solo cuenta la que dice que no se entró
+        return "sure" if e["strong"] or status == 401 else ""
+    if status == 200 and _says_failed(path):
+        return "sure"
+    if not e["strong"] or status not in (200, 302, 303) or _says_failed(path):
+        return ""
     # con 200 o una redirección, la respuesta no dice si se entró: una oficina entera que entra por la mañana desde una
     # dirección pide además la portada, los estilos, las páginas; quien prueba contraseñas solo manda el formulario
-    return _others.get(ip, 0) - e["others0"] < e["n"] // 2
+    return "unsure" if _others.get(ip, 0) - e["others0"] < e["n"] // 2 else ""
+
+
+def _failed_elsewhere(now: float) -> set[str]:
+    """Las direcciones de las que consta, por otro servicio, que prueban contraseñas: ya se dijo de ellas, o fallaron
+    con muchas cuentas distintas. Solo las que el núcleo vio hablar con este servidor."""
+    st = config.read_json(_state_path(), {}) or {}
+    origins = st.get("origins") if isinstance(st.get("origins"), dict) else {}
+    out = set()
+    for key, w in (st.get("win") or {}).items():
+        if not isinstance(w, dict) or now - w.get("start", 0) > WINDOW_S or not w.get("seen") or w.get("tainted") \
+                or w.get("named"):
+            continue
+        service, ip = key.split("|", 1)
+        if w.get("fired") == "brute" or len(w.get("users") or {}) >= SLOW_USERS and \
+                not _known_net(service, ip, authsvc.origin_net(ip), origins):
+            out.add(ip)
+    # PostgreSQL y Samba no: sus líneas las puede escribir el cliente, y ahí no consta si el núcleo lo vio
+    return out.union(*(authsvc.fired_ips(s, now) for s in authsvc.THRESHOLD if s not in ("pg", "smb")))
 
 
 def forms_sweep(now: float, own: set[str]) -> list[dict]:
-    out = []
+    out: list[dict] = []
+    elsewhere: set[str] | None = None
     for (ip, path), e in list(_forms.items()):
-        if now - e["start"] > WINDOW_S and not e.get("in"):
+        if now - e["start"] > WINDOW_S and e.get("in") is not True:
             _forms.pop((ip, path), None)
-            continue
-        if _form_fired(e, ip, path):
-            e["fired"] = True
+    said = {k: _form_fired(e, *k) for k, e in _forms.items()}
+    certain = {k[0] for k, e in _forms.items() if "sure" in (said[k], e["fired"])}
+    for (ip, path), e in list(_forms.items()):
+        new = said[ip, path]
+        if new or e["fired"] == "unsure":   # lo que no se sabía puede saberse después, por otra señal del mismo origen
+            if (new or e["fired"]) == "unsure" and not authsvc._internal(ip, own):
+                elsewhere = _failed_elsewhere(now) if elsewhere is None else elsewhere
+                if ip in elsewhere or ip in certain:
+                    new = "sure"
+        if new:
+            e["fired"] = new
             if authsvc._internal(ip, own):
                 continue
             out.append(_form_finding(ip, path, e))
-        elif e.get("in") is True:
+        if e.get("in") is True:
             e["in"] = "told"
             if authsvc._internal(ip, own):
                 continue
+            sure = e["fired"] == "sure"
             out.append({
-                "sev": "crit", "kind": "credential_guessed",
+                "sev": "crit" if sure else "high", "kind": "credential_guessed",
                 "detail": tr("after {n} failed attempts at the form {path}, {ip} got the answer of a successful login",
                              n=e["n"] - 1, path=path[:120], ip=ip),
-                "why": tr("a password that was guessed: whoever tried it is now inside with that account"),
+                "why": tr("a password that was guessed: whoever tried it is now inside with that account. "
+                          "Change that password and close its sessions") if sure else
+                tr("the answer of that page changed after many equal ones: a password may have been guessed. Check who "
+                   "signed in from there and, if it was nobody of yours, change that password and close its sessions"),
                 "target": {"ip": ip, "user": "?", "service": "form", "path": path[:200], "fails": e["n"] - 1,
-                           "origin": authsvc.origin_net(ip), **_web_brakes(ip, e)},
+                           "origin": authsvc.origin_net(ip), **({} if sure else {"client": "unsure"}),
+                           **_web_brakes(ip, e)},
                 "fp_key": f"credential_guessed|form|{path[:120]}|{ip}"})
     return out
 
@@ -423,14 +467,19 @@ def _web_brakes(ip: str, e: dict) -> dict:
 
 
 def _form_finding(ip: str, path: str, e: dict) -> dict:
+    sure = e["fired"] == "sure"
     return {
-        "sev": "high", "kind": "auth_bruteforce",
+        "sev": "high" if sure else "med", "kind": "auth_bruteforce",
         "detail": tr("{n} attempts at the login form {path} from {ip} in a few minutes, all answered the same way",
                      n=e["n"], path=path[:120], ip=ip),
         "why": tr("passwords are being tried against a form of your website: nobody signs in to the same page so many "
-                  "times in a row. Turn on a second factor there and check that no account got in"),
-        "target": {"ip": ip, "user": "?", "service": "form", "path": path[:200], "fails": e["n"], **_web_brakes(ip, e)},
-        "fp_key": f"auth_bruteforce|form|{ip}"}
+                  "times in a row. Turn on a second factor there and check that no account got in") if sure else
+        tr("the same login page was sent many times in a row, and its answer does not say whether those logins failed. "
+           "It may be somebody trying passwords or a program that signs in often, so the address is not blocked: "
+           "check that no account got in"),
+        "target": {"ip": ip, "user": "?", "service": "form", "path": path[:200], "fails": e["n"],
+                   **({} if sure else {"client": "unsure"}), **_web_brakes(ip, e)},
+        "fp_key": f"auth_bruteforce|form{'' if sure else '-client'}|{ip}"}
 
 
 # --- el barrido ---
@@ -504,7 +553,8 @@ def _slow(book: dict, key: str, n: int, user: str, now: float) -> dict | None:
     return d if d["fails"] >= SLOW_LIMIT and len(d["users"]) >= SLOW_USERS and not d.get("fired") else None
 
 
-def finding(service: str, ip: str, w: dict, verdict: str) -> dict:
+def finding(service: str, ip: str, w: dict, verdict: str, cold: bool = False) -> dict:
+    """`cold`: es de los que se bloquearían, pero Arx aún no sabe quién entra aquí normalmente."""
     from arx.modules import sensors
     users = w.get("users") or {}
     top = max(users, key=users.get) if users else ""
@@ -514,13 +564,15 @@ def finding(service: str, ip: str, w: dict, verdict: str) -> dict:
                     service=name, ip=ip, user=sensors.user_label(top))
     else:
         detail = tr("{fails} failed logins to {service} from {ip}", fails=w["fails"], service=name, ip=ip)
-    why = tr("many wrong passwords from a network where somebody normally logs in: a program with an old password, or a "
-             "computer there that is trying them. It is not blocked, so nobody in that place is left out: find which "
-             "computer it is") if verdict == "client" else \
+    why = tr("many wrong passwords from an address nobody is known to log in from yet: Arx is still learning who uses "
+             "this server, so it is not blocked. If it is a program of yours, give it the new password") if cold else \
+        tr("many wrong passwords from a network where somebody normally logs in: a program with an old password, or a "
+           "computer there that is trying them. It is not blocked, so nobody in that place is left out: find which "
+           "computer it is") if verdict == "client" else \
         tr("brute force against {service}: nobody legitimate fails this often from one place", service=name)
     return {"sev": "med" if verdict == "client" else "high", "kind": "auth_bruteforce", "detail": detail, "why": why,
             "target": {"ip": ip, "user": top or "?", "service": service, "fails": w["fails"],
-                       **({"client": True} if verdict == "client" else {}),
+                       **({"client": "learning" if cold else True} if verdict == "client" else {}),
                        **({} if w.get("seen") else {"unverified": True})},
             "fp_key": f"auth_bruteforce|{service}{'-client' if verdict == 'client' else ''}|{ip}"}
 
@@ -539,7 +591,7 @@ def _named(service: str, host: str, w: dict) -> dict:
 
 @serialized("authlogs", soft=True)
 def scan(now: float | None = None, services: dict | None = None, journal: dict | None = None,
-         on_journal: bool | None = None, own: set[str] | None = None) -> list[dict]:
+         on_journal: bool | None = None, own: set[str] | None = None, learning: bool | None = None) -> list[dict]:
     """Un barrido: lo del journal, lo nuevo de los ficheros, y lo que la web fue contando de sus formularios."""
     from arx.modules import recon, sensors
     now = obstime.steady() if now is None else now
@@ -595,7 +647,8 @@ def scan(now: float | None = None, services: dict | None = None, journal: dict |
                         "sev": "crit", "kind": "credential_guessed",
                         "detail": tr("{user} logged into {service} from {ip} right after {n} failed attempts from there",
                                      user=user, service=label(service), ip=ip, n=w["fails"]),
-                        "why": tr("a password that was guessed: whoever tried it is now inside with that account"),
+                        "why": tr("a password that was guessed: whoever tried it is now inside with that account. "
+                                  "Change that password and close its sessions"),
                         "target": {"ip": ip, "user": user, "service": service, "origin": net, "fails": w["fails"],
                                    **({} if w.get("seen") or seen(service, ip, port) else {"unverified": True})},
                         "fp_key": f"credential_guessed|{service}|{user}|{ip}"})
@@ -631,13 +684,19 @@ def scan(now: float | None = None, services: dict | None = None, journal: dict |
                     continue
                 d["fired" if w.get("seen") else "told"], verdict = True, "brute"
                 w = {**d, **{k: w[k] for k in ("seen", "tainted") if k in w}}
+            cold = False
+            if verdict == "brute" and not w.get("named") and len(w.get("users") or {}) < CLIENT_USERS:
+                # recién instalado no se sabe todavía quién entra bien desde dónde: el correo de una oficina con la
+                # contraseña cambiada es igual que un ataque a una cuenta. Contra muchas cuentas ya no se parece
+                learning = authsvc._base_state()[0] if learning is None else learning
+                verdict, cold = ("client", True) if learning else (verdict, False)
             if verdict is None or w.get("fired") in (verdict, "brute") or (w.get("fired") and not w.get("seen")):
                 continue
             if w.get("named"):
                 w["fired"] = "brute"
                 out.append(_named(service, ip, w))
                 continue
-            f = finding(service, ip, w, verdict)
+            f = finding(service, ip, w, verdict, cold)
             if w.get("tainted"):
                 f["target"]["unverified"] = True
             # sin confirmar todavía: se avisa, y si el núcleo la ve más tarde en la ventana se dice otra vez

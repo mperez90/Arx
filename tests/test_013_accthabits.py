@@ -1,6 +1,7 @@
 """0.1.3 · lo habitual de cada cuenta, del registro de acciones: qué es una primera vez, cuándo se apunta y qué trabajo
 normal no se apunta nunca (Ansible, copias nocturnas, quien administra a diario)."""
 import datetime
+import json
 import os
 import sys
 import tempfile
@@ -164,6 +165,27 @@ class After(Base):
                     break
         self.assertEqual(len(got), 1)
 
+    def test_the_files_of_the_log_are_those_of_when_it_began(self):
+        days = [sudo("/usr/bin/apt update", TODAY - n * DAY) for n in (3, 2, 1)]
+        paths = [Path(os.environ["ARX_STATE_DIR"]) / n for n in ("a.jsonl", "b.jsonl", "live.jsonl")]
+        paths[0].parent.mkdir(parents=True, exist_ok=True)
+        for p, a in zip(paths, days):
+            p.write_text(json.dumps(a) + "\n")
+        with mock.patch.object(actionlog, "files", return_value=paths), \
+                mock.patch.object(actionlog, "live_path", return_value=paths[2]):
+            for size in (accthabits.OPEN_MAX, 1):
+                with mock.patch.object(accthabits, "OPEN_MAX", size):
+                    self.assertEqual([a["when"]["t"] for a in accthabits._replay(TODAY)], [a["when"]["t"] for a in days])
+            gen = accthabits._replay(TODAY)
+            got = [next(gen)]
+            os.rename(paths[2], paths[2].with_name("c.jsonl"))   # se cierra el día a mitad
+            os.unlink(paths[1])
+            paths[2].write_text(json.dumps(sudo("/usr/bin/id", TODAY)) + "\n")
+            self.assertEqual([a["when"]["t"] for a in [*got, *gen]], [a["when"]["t"] for a in days])
+            # el fichero vivo cambió de nombre entre abrirlo y pedir la lista: se lee una vez
+            os.link(paths[2], paths[1])
+            self.assertEqual(len(list(accthabits._replay(TODAY))), 2)
+
     def test_the_real_log(self):
         actionlog.append([sudo("/usr/bin/apt update", TODAY - n * DAY) for n in range(40, 0, -1)], TODAY)
         self.assertEqual(self.see([], TODAY), [])
@@ -268,6 +290,20 @@ class Asks(Base):
         offers = [o["action"] for o in actions.offers(f, {})]
         self.assertIn("legit", offers)
         self.assertIn("contain", offers)
+
+    def test_a_restart_does_not_ask_again(self):
+        self.visit()
+        actionlog._save_state(self.st)
+
+        def ask(now):
+            actionlog._st_cache.update(sig=None, st=None)   # otro proceso: lo que hay es lo escrito
+            with mock.patch.object(accthabits, "_answerable", return_value=True):
+                return accthabits.findings(self.cfg, True, now)
+        self.assertEqual(len(ask(TODAY)), 1)
+        self.assertEqual(ask(TODAY + 60), [])
+        with mock.patch.object(actionlog, "_save_state") as save:
+            self.assertEqual(ask(TODAY + 120), [])
+        save.assert_not_called()   # sin nada nuevo no se escribe
 
     def test_without_answer_the_sessions_wait_frozen(self):
         self.visit()

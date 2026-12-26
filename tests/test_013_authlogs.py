@@ -104,9 +104,10 @@ class Base(unittest.TestCase):
         self.addCleanup(p.stop)
         authlogs.form_reset()
 
-    def scan(self, now, services=None, **journal):
+    def scan(self, now, services=None, learning=False, **journal):
         spec = {k: {**v, "files": (), "syslog": ()} for k, v in authlogs.SERVICES.items()}
-        return authlogs.scan(now=now, services=services or spec, journal=journal, on_journal=True, own=set())
+        return authlogs.scan(now=now, services=services or spec, journal=journal, on_journal=True, own=set(),
+                             learning=learning)
 
 
 class Barrido(Base):
@@ -148,6 +149,24 @@ class Barrido(Base):
         self.scan(1000, mail=[DOVE_FAIL.format(n=1, u="ana", ip=IP)] * 12)
         out = self.scan(1030, mail=[DOVE_OK.format(u="ana", ip=IP)])
         self.assertEqual([(f["sev"], f["kind"], f["target"]["user"]) for f in out], [("crit", "credential_guessed", "ana")])
+
+    def test_recien_instalado(self):
+        """Aún no se sabe quién entra aquí: con una cuenta se dice; contra muchas cuentas se corta igual."""
+        one = [DOVE_FAIL.format(n=1, u="ana", ip=IP)] * 25
+        self.assertEqual([(f["sev"], f["target"]["client"], response.classify(f)["tier"])
+                          for f in self.scan(1000, learning=True, mail=one + [DOVE_FAIL.format(n=1, u="luis", ip=IP)])],
+                         [("med", "learning", 0)])
+        self.assertEqual(self.scan(1030, learning=True, mail=one), [])
+        many = [DOVE_FAIL.format(n=1, u=f"u{i % 6}", ip=IP2) for i in range(12)]
+        self.assertEqual([response.classify(f)["tier"] for f in self.scan(1060, learning=True, mail=many)], [1])
+        # ya se sabe, y sigue probando: ahora sí
+        self.assertEqual([(f["sev"], response.classify(f)["tier"]) for f in self.scan(1090, mail=one)], [("high", 1)])
+
+    def test_recien_instalado_lo_dice_la_base(self):
+        from arx.modules import authsvc
+        with mock.patch.object(authsvc, "_base_state", lambda: (True, None)):
+            out = self.scan(1000, learning=None, vpn=[VPN.format(ip=IP)] * 25)
+        self.assertEqual([response.classify(f)["tier"] for f in out], [0])
 
     def test_mysql_con_nombres(self):
         out = self.scan(1000, mysql=[MARIA.format(u="root", ip="host.example.org")] * 20)
@@ -222,7 +241,7 @@ class Formularios(Base):
 
     def test_la_misma_respuesta_muchas_veces(self):
         for path, status in (("/wp-login.php", 200), ("/api/auth/login?next=1", 401), ("/users/sign_in", 422),
-                             ("/es/iniciar-sesion/", 302)):
+                             ("/login", 403), ("/api/users", 401), ("/blog/wp-login.php", 200)):
             authlogs.form_reset()
             self.post(25, path, status)
             out = authlogs.forms_sweep(1030, set())
@@ -230,11 +249,57 @@ class Formularios(Base):
                              [("auth_bruteforce", 25, 1)], path)
             self.assertEqual(authlogs.forms_sweep(1060, set()), [])
 
+    def test_la_respuesta_no_dice_si_se_entro(self):
+        """Un 200 o una redirección en una página cualquiera: puede ser un programa que entra a menudo. Se dice, sin
+        cortar, y se dice otra vez si consta por otro lado que desde ahí se prueban contraseñas."""
+        for path, status, n in (("/login", 200, 25), ("/es/iniciar-sesion/", 302, 25), ("/login", 303, 25),
+                                ("/xmlrpc.php", 200, 70)):
+            authlogs.form_reset()
+            self.post(n, path, status)
+            out = authlogs.forms_sweep(1030, set())
+            self.assertEqual([(f["sev"], f["target"]["client"], response.classify(f)["tier"]) for f in out],
+                             [("med", "unsure", 0)], path)
+            self.assertEqual(authlogs.forms_sweep(1060, set()), [])
+            self.post(25, "/api/auth", 401, 30, now=1070)
+            out = authlogs.forms_sweep(1090, set())
+            self.assertEqual({f["target"]["path"] for f in out if response.classify(f)["tier"] == 1},
+                             {path.rstrip("/"), "/api/auth"})
+
+    def test_lo_que_consta_en_otro_servicio(self):
+        self.post(25, "/login", 200)
+        self.assertEqual([response.classify(f)["tier"] for f in authlogs.forms_sweep(1030, set())], [0])
+        self.scan(1040, mail=[DOVE_FAIL.format(n=1, u=f"u{i}", ip=IP) for i in range(6)])
+        self.assertEqual([response.classify(f)["tier"] for f in authlogs.forms_sweep(1060, set())], [1])
+        # la oficina que además se equivoca con el correo de una cuenta sigue sin cortarse
+        self.post(25, "/login", 200, ip=OFFICE)
+        out = self.scan(1070, mail=[DOVE_FAIL.format(n=1, u="ana", ip=OFFICE)] * 6) + authlogs.forms_sweep(1090, set())
+        self.assertEqual([response.classify(f)["tier"] for f in out], [0])
+
+    def test_wordpress_que_deja_entrar(self):
+        self.post(60, status=302, size=0)   # una prueba automática del sitio, que entra bien cada vez
+        self.assertEqual(authlogs.forms_sweep(1030, set()), [])
+
+    def test_una_ruta_que_no_es_claramente_de_acceso(self):
+        self.post(60, "/api/users", 422, 90)            # un alta que no pasa la validación
+        self.post(1, "/api/users", 201, 40, now=1010)   # y al final sí
+        self.post(60, "/account", 403, 90, IP2)         # un permiso que falta
+        self.post(60, "/api/users", 400, 90, V6)
+        self.assertEqual(authlogs.forms_sweep(1030, set()), [])
+
+    def test_la_respuesta_cambia_en_una_pagina_cualquiera(self):
+        self.post(25, "/login", 200)
+        authlogs.forms_sweep(1030, set())
+        self.post(1, "/login", 302, 0, now=1040)
+        self.assertEqual([(f["sev"], f["kind"], response.classify(f)["tier"]) for f in authlogs.forms_sweep(1060, set())],
+                         [("high", "credential_guessed", 0)])
+
     def test_la_respuesta_cambia(self):
         self.post(25)
         authlogs.forms_sweep(1030, set())
         self.post(1, status=302, size=0, now=1040)
-        self.assertEqual([f["kind"] for f in authlogs.forms_sweep(1060, set())], ["credential_guessed"])
+        out = authlogs.forms_sweep(1060, set())
+        self.assertEqual([(f["sev"], f["kind"]) for f in out], [("crit", "credential_guessed")])
+        self.assertIn("Cambia esa contraseña", out[0]["why"])   # qué hacer, no solo qué pasó
 
     def test_lo_que_no_es_probar_contrasenas(self):
         # una oficina que entra por la mañana: además del formulario piden páginas
