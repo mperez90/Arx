@@ -44,6 +44,7 @@ FIRST_DELAY_S = 86400   # el primer informe, tras un día de guardia: antes no h
 RETRY_S = 6 * 3600      # un envío fallido se reintenta, como mucho, cada 6 h
 TIMEOUT_S = 10
 MAX_DEPTH = 4
+KINDS_MAX = 100  # tipos de hallazgo por informe
 HEALTH_KINDS = ("self_down", "self_stopped", "self_tamper", "self_check_unavailable")
 _KEY = re.compile(r"[a-z0-9_]{1,40}")
 _TEXT = re.compile(r"[A-Za-z0-9._+:-]{0,40}")
@@ -178,6 +179,19 @@ def _noise(days: int) -> dict:
     return {k: m.get(k) for k in keep}
 
 
+def _kinds(days: int, now: float | None = None) -> dict:
+    """Lo que ve, acepta y deshace cada servidor, por tipo: con lo de muchos se sabe qué tipo se equivoca más. Los
+    KINDS_MAX que más dieron que hacer: el informe cabe siempre en lo que admite el recolector."""
+    from datetime import datetime, timezone
+
+    from arx.modules import metrics
+
+    when = None if now is None else datetime.fromtimestamp(now, timezone.utc)
+    m = metrics.by_kind(days, when)
+    most = sorted(m, key=lambda k: (-(m[k]["accepted"] + m[k]["reverted"]), -m[k]["seen"], k))[:KINDS_MAX]
+    return {k: m[k] for k in sorted(most)}
+
+
 def _health(days: int, now: float | None = None) -> dict:
     from arx.modules import metrics
 
@@ -226,6 +240,7 @@ def build(cfg: dict | None = None, now: float | None = None) -> dict:
     report = {"schema": SCHEMA, "install_id": (cfg.get("telemetry") or {}).get("install_id"),
               "period_days": days, **_section(_platform),
               "setup": _section(_setup, cfg), "watch": _section(_watch), "noise": _section(_noise, days),
+              "kinds": _section(_kinds, days, now),
               "health": _section(_health, days, now), "counts": _section(_counts)}
     clean = sanitize(report)
     # La versión, aparte y con su propio patrón: «0.0.9.1» es también una IPv4 válida y el filtro de direcciones la

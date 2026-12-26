@@ -813,7 +813,8 @@ def release_member(ref: str) -> tuple[bool, str] | None:
         blocking._note_reverted([{k: v for k, v in m.items() if k != "who"}], "undo")
     if failed and not done:
         return False, tr("the revert of that block is not valid: it stays in force")
-    _base.record({"kind": "block_lifted", "detail": m.get("detail"), "by": "operator", "reverted": done})
+    _base.record({"kind": "block_lifted", "detail": m.get("detail"), "by": "operator", "reverted": done,
+                  **blocking.reverted_kinds([m])})
     msg = tr("released: {detail}", detail=m.get("detail")) if done else \
         tr("noted: {detail}. Its processes are also part of something else, and stay contained", detail=m.get("detail"))
     if whole:

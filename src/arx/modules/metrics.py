@@ -148,6 +148,31 @@ def compute(days: int = 7, now: datetime | None = None) -> dict:
     }
 
 
+def by_kind(days: int = 7, now: datetime | None = None) -> dict[str, dict[str, int]]:
+    """Por tipo de hallazgo: cuántos se vieron nuevos, cuántos aceptó una persona como normales y cuántas veces deshizo
+    lo que Arx había hecho por uno. Solo tipos del catálogo (kinds.py) y cifras; lo que caduca solo o corrige el propio
+    operador IA no cuenta."""
+    from arx import kinds
+    since = (now or datetime.now(timezone.utc)) - timedelta(days=days)
+    out: dict[str, dict[str, int]] = {}
+    for e in _events(since):
+        t = _when(e)
+        if t is None or t < since:
+            continue
+        if e.get("kind") == "incident" and e.get("new"):
+            what, of = "seen", [e.get("finding_kind")]
+        elif e.get("kind") == "accepted" and e.get("by") != "ai":
+            what, of = "accepted", [e.get("finding_kind")]
+        elif isinstance(e.get("finding_kinds"), list):
+            what, of = "reverted", e["finding_kinds"]
+        else:
+            continue
+        for k in of:
+            if isinstance(k, str) and k in kinds.FINDING_KINDS:
+                out.setdefault(k, {"seen": 0, "accepted": 0, "reverted": 0})[what] += 1
+    return dict(sorted(out.items()))
+
+
 def ai_metrics(days: int = 7) -> dict:
     """E8: lo que costó y acertó el operador IA (solo números: se puede compartir)."""
     from arx.ai import corpus, usage
@@ -161,6 +186,7 @@ def ai_metrics(days: int = 7) -> dict:
 def run(days: int = 7, as_json: bool = False) -> int:
     m = compute(days)
     m["ai_operator"] = ai_metrics(days)
+    m["by_kind"] = by_kind(days)
     if as_json:
         print(json.dumps(m, ensure_ascii=False, indent=1))
         return 0

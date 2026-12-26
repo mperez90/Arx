@@ -321,6 +321,16 @@ class Normal(Host):
             self.assertIsNone(born.tag_of(90))
 
 
+class LoQueSeDice(unittest.TestCase):
+    def test_something_that_starts_by_itself(self):
+        """Un paquete no tiene por qué dejar nada que arranque solo; con un destino nuevo, más grave."""
+        ev = {"tool": "npm", "cred": {}, "start": {"/home/ana/.config/systemd/user/x.service": 10.0}, "dest": {}, "net": {},
+              "pid": 12, "script": True}
+        for dest, sev in (({}, "med"), ({"files.example.net": 11.0}, "high")):
+            out, _learn = depinstall.judge({"cwd": "/srv/tienda", "end": None}, "x 1.0.1", {**ev, "dest": dest}, set(), 12.0)
+            self.assertEqual([(f["kind"], f["sev"]) for f in out], [("dep_install_persist", sev)])
+
+
 class Sitios(unittest.TestCase):
     def test_lo_que_arranca_solo(self):
         for d, n in (("/etc/cron.d", "x"), ("/root", ".bashrc"), ("/home/ana/.ssh", "authorized_keys"),

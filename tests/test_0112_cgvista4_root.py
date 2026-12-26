@@ -114,6 +114,7 @@ class _Loaded(unittest.TestCase):
 
     def setUp(self):
         self.sg.attempts()                             # lo de antes, fuera
+        self.first_look = False
         self.addCleanup(self.back)
 
     def settled(self, s: float = 5.0) -> list[str]:
@@ -123,7 +124,20 @@ class _Loaded(unittest.TestCase):
             time.sleep(0.05)
         return options()
 
+    def forget_base(self):
+        """El guardián, como si no hubiera mirado nunca: sin base ni fichero. Con `_cgopts_lock` cogido."""
+        base = os.path.join(self.rundir.name, selfprotect.CG2_BASE)
+        if os.path.exists(base):
+            os.unlink(base)
+        selfprotect._cg2_note("otro arranque")          # lo apuntado es de otro: aquí no tiene por qué haber fichero
+        selfprotect._cgopts.update(opts=None, told=None, at=None, start=None, file=None)
+
     def back(self):
+        if self.first_look:                            # la base que apuntó esa prueba no es la de las demás
+            with selfprotect._cgopts_lock:
+                self.forget_base()
+                cgroupfs.restore_options(self.start)
+            selfprotect.cg_options_findings(force=True)
         if options() != self.start:
             say("opciones distintas al acabar:", ",".join(options()), "· se reponen")
             cgroupfs.restore_options(self.start)
@@ -206,13 +220,10 @@ class OnTheRealKernel(_Loaded):
     def before_arx(self, *opts) -> subprocess.CompletedProcess:
         """Un remontaje con esas opciones antes de que Arx mire por primera vez: el guardián, sin base ni fichero."""
         flags = mount_flags()
-        base = os.path.join(self.rundir.name, selfprotect.CG2_BASE)
         self.said.clear()
+        self.first_look = True
         with selfprotect._cgopts_lock:                 # el repaso del guardián espera a que hayan cambiado
-            if os.path.exists(base):
-                os.unlink(base)
-            selfprotect._cg2_note("otro arranque")      # lo apuntado es de otro: aquí no tiene por qué haber fichero
-            selfprotect._cgopts.update(opts=None, told=None, at=None, start=None, file=None)
+            self.forget_base()
             self.sg.unlock(time.monotonic_ns() + 10_000_000_000)
             try:
                 r = run("mount", "-o", ",".join(["remount", *opts, *flags.split(",")[1:]]), "none", CG)
@@ -240,13 +251,22 @@ class OnTheRealKernel(_Loaded):
         self.assertEqual([f["fp_key"] for f in self.said], ["self_tamper|cgoptions_start"])
 
     def test_a_read_only_superblock_is_made_writable(self):
+        def put_back():                                # pase lo que pase, las demás pruebas encuentran el árbol de escritura
+            cgroupfs.restore_options(self.start)
+            cgroupfs.make_writable(CG)
+        self.addCleanup(put_back)
+        selfprotect._cgmounts.clear()                  # otro arranque: nada mirado todavía
+        self.addCleanup(selfprotect._cgmounts.clear)
         r = self.before_arx("ro", *self.start)
         if r.returncode != 0:
             self.skipTest("alguien tiene un fichero de cgroup2 abierto para escribir: el núcleo no lo deja (EBUSY)")
-        for f in selfprotect.cg_options_findings(force=True):
+        # mount(8) pone de solo lectura el superbloque y también el montaje: el barrido repone los dos, en este orden
+        self.assertEqual(mount_flags().split(",")[0], "ro")
+        for f in selfprotect.cg_mount_findings() + selfprotect.cg_options_findings(force=True):
             self.said.append(f)
         self.assertEqual(self.settled(), self.start)
         say("dicho:", [f["detail"] for f in self.said])
+        self.assertEqual(mount_flags().split(",")[0], "rw")
         group = os.path.join(CG, f"arx-prueba-{os.getpid()}")
         os.mkdir(group)
         os.rmdir(group)

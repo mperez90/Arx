@@ -72,7 +72,7 @@ class Detect(Fs):
         self.assertEqual(mac.detect(known), [])
         self.mode[0] = "permissive"
         out = mac.detect(known)
-        self.assertEqual([(f["sev"], f["item"]) for f in out], [("crit", "selinux:permissive")])
+        self.assertEqual([(f["kind"], f["sev"], f["item"]) for f in out], [("mac_weakened", "crit", "selinux:permissive")])
         self.assertEqual(out[0]["set"], "mac")  # aceptarlo lo añade a la base
 
     def test_the_boot_configuration_is_high(self):
