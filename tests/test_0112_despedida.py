@@ -101,6 +101,32 @@ class TheGuardianSaysItAsItLeaves(unittest.TestCase):
             self.assertIn(said, sent[0])
             self.assertNotIn("?", recs[0]["detail"])
 
+    def _left(self, left, status=None):
+        from arx.modules import selfprotect
+        recs, sent = [], []
+        with mock.patch.object(service, "PLANNED_STOP", os.path.join(self.d, "planned")), \
+                mock.patch.object(service, "_final_beat"), mock.patch.object(service, "_restart_job", lambda: False), \
+                mock.patch.object(service.runcmd, "run", lambda *a, **k: mock.Mock(stdout="running\n")), \
+                mock.patch.object(service, "_notify_and_record", lambda kind, text, send: sent.append(kind)), \
+                mock.patch.object(selfprotect, "ask_gate", lambda msg, *a, **k: status), \
+                mock.patch.object(selfprotect, "gate_trusted", lambda st, *a, **k: bool(st and st.get("ours"))), \
+                mock.patch("arx.modules.response.record", recs.append), \
+                mock.patch("arx.modules.witness.pause_info", lambda: None):
+            service.goodbye(left) if left else service.stopped(env={"SERVICE_RESULT": "success"})
+        self.assertEqual(sent, ["self_stopped"])   # se avisa siempre
+        return recs[0]["sev"]
+
+    def test_a_stop_an_account_allowed_is_not_critical(self):
+        self.assertEqual(self._left("unlocked"), "med")
+        self.assertEqual(self._left("off", {"off_vouched": True, "ours": True}), "med")
+
+    def test_any_other_stop_stays_critical(self):
+        self.assertEqual(self._left(None), "crit")
+        for st in (None, {}, {"ours": True}, {"off_vouched": True}, {"off_vouched": False, "ours": True}):
+            with self.subTest(st):
+                self.assertEqual(self._left("off", st), "crit")
+        self.assertEqual(self._left("other"), "crit")
+
     def test_the_next_start_reports_a_stop_that_was_not_said(self):
         with open(service.UNSAID, "w", encoding="ascii") as f:
             f.write("signal killed KILL\n")
