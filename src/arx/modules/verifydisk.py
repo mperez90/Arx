@@ -417,7 +417,7 @@ def boot(disk: Disk, manifest: dict | None = None) -> dict:
         for item in img["items"]:
             if item["id"] in known:
                 continue
-            row = {"image": path, "file": item["p"], "what": item["v"], "package": item.get("pkg"),
+            row = {"id": item["id"], "image": path, "file": item["p"], "what": item["v"], "package": item.get("pkg"),
                    "sha256": item["sha"], "text": bootcheck.says(item)}
             if item["v"] in ("alien", "tampered"):
                 out["changed"].append(row)
@@ -611,10 +611,13 @@ class _LiveRaw:
 
 
 def compare_manifest(disk: Disk, manifest: dict) -> dict:
-    changed, missing = [], []
+    changed, missing, unread = [], [], []
+    apart = tuple(f"{u['at'].rstrip('/')}/" for u in disk.server.unread)     # montajes que no se han podido leer
     for path, want in sorted((manifest.get("files") or {}).items()):
         got = disk.hash(path)
-        if got is None:
+        if apart and path.startswith(apart):
+            unread.append(path)                     # ni está ni falta: no se ha mirado
+        elif got is None:
             missing.append(path)
         elif got != want:
             changed.append(path)
@@ -630,7 +633,7 @@ def compare_manifest(disk: Disk, manifest: dict) -> dict:
     if "boot" in manifest:
         new += [p for p, w in bootscan.boot_set(DiskTree(disk)).items()
                 if w["t"] != "grubdir" and p not in manifest["files"]]
-    return {"changed": changed, "missing": missing, "new": sorted(new)[:500],
+    return {"changed": changed, "missing": missing, "new": sorted(new)[:500], "unread": unread,
             "made": manifest.get("at"), "host": manifest.get("host")}
 
 
@@ -658,7 +661,15 @@ def findings_count(rep: dict) -> int:
     m = rep.get("manifest") or {}
     return (len(rep["packages"]["changed"]) + bool(p["preload"]) + len(p["modules"]) + len(p["suid"]) + len(p["pam"])
             + len(rep["boot"]["changed"])
-            + len(m.get("changed", [])) + len(m.get("missing", [])))
+            + len(m.get("changed", [])) + len(m.get("missing", [])) + bool(m.get("unread")))
+
+
+def _by_image(rows: list[dict]) -> list[str]:
+    """Una línea por cosa, con todas las imágenes que la llevan (cada núcleo instalado tiene su initrd)."""
+    same: dict[str, list[dict]] = {}
+    for x in rows:
+        same.setdefault(x["id"], []).append(x)
+    return [f"{', '.join(printable(x['image']) for x in xs)} → {printable(xs[0]['text'])}" for xs in same.values()]
 
 
 def print_report(rep: dict) -> None:
@@ -674,14 +685,14 @@ def print_report(rep: dict) -> None:
     b = rep["boot"]
     print(tr("  what starts it   {n} images checked, {f} files inside · {c} not from their packages", n=b["images"],
              f=b["files"], c=len(b["changed"])))
-    for x in b["changed"][:40]:
-        print(f"    ✗ {printable(x['image'])} → {printable(x['text'])}")
+    for x in _by_image(b["changed"])[:40]:
+        print(f"    ✗ {x}")
     for u in b["unread"]:
         print(tr("    {at} cannot be read inside: {why}", at=printable(u["image"]), why=printable(u["why"])))
     if b["own"]:
         print(tr("  put in it by this server and by no package (check each one is yours):"))
-        for x in b["own"][:40]:
-            print(f"      {printable(x['image'])} → {printable(x['text'])}")
+        for x in _by_image(b["own"])[:40]:
+            print(f"      {x}")
     if p["preload"]:
         print(tr("  ✗ /etc/ld.so.preload loads: {v}", v=p["preload"]))
     for title, key in ((tr("kernel modules no package installed"), "modules"),
@@ -707,6 +718,8 @@ def print_report(rep: dict) -> None:
             print(f"      ✗ {printable(x)}")
         for x in m["new"][:20]:
             print(f"      + {printable(x)}")
+        if m["unread"]:
+            print(tr("      {n} of its files could not be compared (see below what was not checked)", n=len(m["unread"])))
     if rep["other_filesystems"]:
         print(tr("  other file systems on this disk (not checked): at bytes {v}",
                  v=", ".join(str(o) for o in rep["other_filesystems"])))

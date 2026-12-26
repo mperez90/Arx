@@ -3605,6 +3605,8 @@ ES = {
         '  manifiesto de {h} ({t}): {c} cambiados, {x} faltan, {n} nuevos',
     '  other file systems on this disk (not checked): at bytes {v}':
         '  otros sistemas de ficheros en este disco (sin comprobar): en los bytes {v}',
+    '      {n} of its files could not be compared (see below what was not checked)':
+        '      {n} de sus ficheros no se han podido comparar (abajo, lo que no se ha comprobado)',
     '  {at} was not checked: {why}': '  {at} no se ha comprobado: {why}',
     "  read through this system's kernel (mounted read-only, now unmounted): {v}. Run this from a rescue system you "
     "trust, not from the server itself.":
