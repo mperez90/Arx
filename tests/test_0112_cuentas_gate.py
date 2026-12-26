@@ -11,6 +11,7 @@ import os
 
 os.environ["ARX_LANG"] = "es"
 
+import argparse  # noqa: E402
 import contextlib  # noqa: E402
 import sys  # noqa: E402
 import time  # noqa: E402
@@ -530,6 +531,98 @@ class TheGateRestarted(_Gate):
         self.assertEqual(self.login("mperez", KEY, "accounts", "account passwd"), "mperez")
         self.assertTrue(accounts.passwd("mperez", "una clave nueva y bien larga")[0])
         self.assertEqual(self.sweep(), [])
+
+
+class TurningItOff(_Gate):
+    """`arx protect off` vale aunque la sesión que lo pidió acabe en seguida (`ssh servidor arx protect off`)."""
+
+    class SG:
+        def __init__(self):
+            self.closed = False
+
+        def close(self):
+            self.closed = True
+
+        def __getattr__(self, name):
+            return lambda *a, **k: None if name != "attempts" else []
+
+    def setUp(self):
+        super().setUp()
+        selfprotect._gate_seen.update(started=None, accounts=None, tainted=False, down=False)
+        self.addCleanup(selfprotect._gate_seen.update, started=None, accounts=None, tainted=False, down=False)
+        selfprotect._seen_window["at"] = 0.0
+        self.start()
+        self.sg = self.SG()
+        self.cfg = config.load_config()                       # con la que arrancó el guardián: puesta
+        self.wrote = []
+        for p in (mock.patch.object(selfprotect, "arx_procs", lambda root=None: {}),
+                  mock.patch.object(selfprotect, "arx_cgfiles", lambda root=None: []),
+                  mock.patch.object(selfprotect, "remove_dropin", lambda: None),
+                  mock.patch.object(selfprotect, "_dropins_wanted", lambda: {os.path.join(self.tmp, "no-esta"): ""}),
+                  mock.patch.object(selfprotect, "write_dropin", lambda: self.wrote.append(1) or True)):
+            p.start()
+            self.addCleanup(p.stop)
+
+    def off(self):
+        def ask(prompt):
+            low = prompt.lower()
+            return "mperez" if "cuenta" in low else self.code("mperez")
+        with contextlib.redirect_stdout(self.out), mock.patch.object(config, "read_word", lambda p: KEY), \
+                mock.patch.object(accounts, "_input", ask):
+            return selfprotect.run(argparse.Namespace(protect_cmd="off"))
+
+    def session_ends(self):
+        now = time.time()
+        self.k._window_session_ended({"account": "mperez", "until": self.k.unlocked_until}, now)
+        self.assertLessEqual(self.k.unlocked_until, time.time())
+
+    def sync(self, cfg):
+        """Un repaso del gate con sus programas puestos."""
+        self.k.sg = self.sg
+        self.k.sync(cfg)
+
+    def refused(self):
+        return [e for e in self.k.events if e["action"] == "self_config_off_refused"]
+
+    def test_it_stays_off_when_the_session_that_asked_ends_at_once(self):
+        self.assertEqual(self.off(), 0, self.out.getvalue())
+        self.session_ends()
+        self.sync(self.k.in_force_here(config.load_config_disk()))
+        self.assertTrue(self.sg.closed)
+        self.assertEqual(self.refused(), [])
+        self.assertEqual(selfprotect.GateStopPolicy(self.k, self.cfg).decide(), "off")
+
+    def test_the_guard_puts_nothing_back_and_says_nothing(self):
+        selfprotect.keep_dropin(self.cfg)                     # el primer barrido: qué cuentas tiene el gate
+        self.assertEqual(self.off(), 0, self.out.getvalue())
+        self.session_ends()
+        self.wrote.clear()
+        self.assertEqual(selfprotect.keep_dropin(self.cfg), [])
+        self.assertEqual(self.wrote, [])
+
+    def test_a_window_that_ends_with_its_session_explains_the_missing_dropin(self):
+        selfprotect.keep_dropin(self.cfg)
+        self.wrote.clear()
+        creds = self.login("mperez", KEY, "maintain", "protect unlock", creds=True)
+        self.assertTrue(self.ask({"op": "unlock", **creds.gate})["ok"])
+        self.session_ends()
+        self.assertEqual(selfprotect.keep_dropin(self.cfg), [])
+        self.assertEqual(self.wrote, [1], "sin ventana, el drop-in vuelve; sin aviso")
+
+    def test_the_file_alone_does_not_turn_it_off(self):
+        with accounts.unannounced():
+            config.save_config({**config.load_config_disk(), "protect": {"enabled": False}})
+        self.assertFalse(self.k.off_vouched())
+        self.assertNotEqual(self.ask({"op": "status"})["off_vouched"], True)
+        self.sync({"protect": {"enabled": False}})
+        self.assertFalse(self.sg.closed)
+        self.assertEqual(len(self.refused()), 1)
+
+    def test_what_the_gate_does_not_take_is_not_said_to_be_off(self):
+        with mock.patch.object(self.k, "_wrote", lambda req, pid: {"ok": False, "why": "grant"}):
+            self.assertEqual(self.off(), 1)
+        self.assertNotIn("✓", self.out.getvalue().splitlines()[-1])
+        self.assertTrue((config.load_config_disk().get("protect") or {}).get("enabled"))
 
 
 @_fakeproc.isolated
