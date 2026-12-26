@@ -326,6 +326,58 @@ class TheCommandSide(_Dirs):
             with mock.patch.object(selfprotect, "ask_gate", lambda req, r=r: r):
                 self.assertIsNone(treeops._ask_gate({}))
 
+    def _while_it_restarts(self, answers, unit="active", closed=True):
+        """_ask_gate con el gate reiniciándose: (lo que devuelve, segundos esperados, preguntas hechas). El reloj, suyo."""
+        clock, asked = [1000.0], []
+
+        def ask(req):
+            asked.append(clock[0])
+            return answers(len(asked))
+
+        def sleep(s):
+            clock[0] += s
+        me = (os.getpid(), 77)
+        with mock.patch.object(selfprotect, "ask_gate", ask), mock.patch.object(treeops.time, "sleep", sleep), \
+                mock.patch.object(treeops.time, "monotonic", lambda: clock[0]), \
+                mock.patch.object(selfprotect, "_stat", lambda pid: (1, 77)), \
+                mock.patch.object(selfprotect, "_systemd_show", lambda u, props: {"ActiveState": unit}), \
+                mock.patch.object(bpflsm, "secret_sets", lambda *a: ["/s"]), \
+                mock.patch.object(bpflsm, "trees_closed_to", lambda p, who, roles: closed and who == me and set(roles) == {
+                    bpflsm.ROLE_GUARD, bpflsm.ROLE_GATE, bpflsm.ROLE_RELAY}):
+            return treeops._ask_gate({}), clock[0] - 1000.0, len(asked)
+
+    def test_a_gate_that_restarts_is_waited_for_and_asked_again(self):
+        """Mientras el gate se reinicia no contesta y sus árboles siguen cerrados: lo que se intentara se negaría."""
+        with mock.patch.object(treeops, "_no_back", [None]):
+            # calla, luego contesta sin tener aún su conjunto, luego mira quién pregunta, y vale
+            r = self._while_it_restarts(lambda n: None if n < 60 else {"ok": False, "why": "set"} if n < 70 else
+                                        {"ok": False, "why": "wait"} if n < 75 else {"ok": True})
+            self.assertEqual((r[0], r[2]), (None, 75))
+            self.assertGreater(r[1], treeops.WAIT_S)
+            self.assertEqual(self._while_it_restarts(lambda n: None if n < 9 else {"ok": False, "why": "grant"})[0], "grant")
+
+    def test_it_is_not_waited_for_when_nobody_is_coming_or_nothing_is_closed(self):
+        for kw in ({"unit": "inactive"}, {"unit": "failed"}, {"unit": ""}, {"closed": False}):
+            with self.subTest(**kw), mock.patch.object(treeops, "_no_back", [None]):
+                self.assertEqual(self._while_it_restarts(lambda n: None, **kw), (None, 0.0, 1))
+
+    def test_that_wait_is_bounded_and_not_repeated_for_each_file(self):
+        with mock.patch.object(treeops, "_no_back", [None]):
+            why, waited, _n = self._while_it_restarts(lambda n: None)
+            self.assertIsNone(why)                       # se intenta: si se niega, el error lo ve quien llamó
+            self.assertLessEqual(abs(waited - treeops.BACK_S), 0.5)
+            self.assertEqual(self._while_it_restarts(lambda n: None)[1:], (0.0, 1))
+        self.assertLess(treeops.BACK_S, 60)
+
+    def test_without_its_socket_it_is_direct_only_if_there_is_no_set(self):
+        mock.patch.stopall()
+        for sets, want in (([], True), (["/s"], False)):
+            with mock.patch.object(treeops.os, "geteuid", lambda: 0), mock.patch.object(treeops, "_known", [0]), \
+                    mock.patch.object(selfprotect, "SOCK", str(self.d / "no")), \
+                    mock.patch.object(bpflsm, "secret_sets", lambda *a, sets=sets: sets), \
+                    mock.patch.object(selfprotect, "in_own_unit", lambda u: False):
+                self.assertIs(treeops._direct(), want)
+
     def test_outside_the_places_of_arx_nothing_is_asked(self):
         other = self.d / "otro"
         other.write_text("x")

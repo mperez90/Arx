@@ -30,6 +30,8 @@ UNIT_DIRS = ("/etc/systemd/system", "/run/systemd/system", "/etc/systemd/system.
              "/run/systemd/system.control")
 UNIT_PREFIXES = ("arx.", "arx-")     # los mismos que el programa del núcleo (bpflsm.TREE_UNIT_PREFIXES)
 WAIT_S = 15.0        # el gate aún comprueba a quien pregunta: lo que espera la orden, como mucho
+BACK_S = 45.0        # con el gate reiniciándose y los árboles cerrados a este proceso: lo que se le espera, como mucho
+BACK_AGAIN_S = 120.0  # y si no volvió, lo que tarda este proceso en volver a esperarlo
 TMP_NAME = ".arx-tmp"
 # clase (a): lo que no tiene copia sellada (el almacén del gate, el registro y las llaves): en el estado, por el
 # principio del nombre. Nadie lo quita, lo reemplaza ni lo vacía por una orden; solo el gate y el guardián. El registro
@@ -133,21 +135,43 @@ class Refused(PermissionError):
         self.why = why
 
 
+_no_back: list = [None]    # cuándo se dejó de esperar al gate en este proceso (monotonic)
 _known = [0]      # el proceso (su pid) al que el gate ya dio por el guardián: el núcleo le deja sin pedir nada
 
 
 def _direct() -> bool:
     """¿Lo hace este proceso sin pedírselo a nadie? El gate y su relevo (no se preguntan a sí mismos), quien no es root,
     donde no hay gate y el guardián que el gate ya tiene en sus mapas."""
-    from arx.modules import selfprotect
-    if not hasattr(os, "geteuid") or os.geteuid() != 0 or not os.path.exists(selfprotect.SOCK) or _known[0] == os.getpid():
+    from arx.modules import bpflsm, selfprotect
+    if not hasattr(os, "geteuid") or os.geteuid() != 0 or _known[0] == os.getpid():
         return True
+    if not os.path.exists(selfprotect.SOCK) and not bpflsm.secret_sets():
+        return True      # no hay gate; con un conjunto fijado, puede estar volviendo (_awaited)
     if any(map(selfprotect.in_own_unit, ("arx-gate.service", "arx-gate-relay.service"))):
         return True
     if selfprotect.known_to_gate(0.0) is True:   # None fuera del guardián, sin preguntar nada
         _known[0] = os.getpid()
         return True
     return False
+
+
+def _awaited() -> bool:
+    """El gate no contesta: ¿hay que esperarlo? Solo si algún conjunto fijado cierra los árboles a este proceso (lo que
+    intentara ahora se le negaría) y systemd tiene su unidad en marcha, parándose o arrancando. Parado del todo (arx gate
+    off, quitar o cambiar el paquete) no se espera a nadie."""
+    from arx.modules import bpflsm, selfprotect
+    if _no_back[0] is not None and time.monotonic() - _no_back[0] < BACK_AGAIN_S:
+        return False
+    try:
+        st = selfprotect._stat(os.getpid())
+        me = (os.getpid(), st[1]) if st else None
+        roles = (bpflsm.ROLE_GUARD, bpflsm.ROLE_GATE, bpflsm.ROLE_RELAY)
+        if me is None or not any(bpflsm.trees_closed_to(p, me, roles) for p in bpflsm.secret_sets()):
+            return False
+        return selfprotect._systemd_show("arx-gate.service", ("ActiveState",)).get("ActiveState") in (
+            "active", "activating", "reloading", "deactivating")
+    except OSError:
+        return False
 
 
 def may_tidy() -> bool:
@@ -168,14 +192,24 @@ def may_tidy() -> bool:
 
 
 def _ask_gate(req: dict) -> str | None:
-    """La autorización del gate para `req`: None si la hay o si no hace falta (nadie lo guarda); si no, por qué no."""
+    """La autorización del gate para `req`: None si la hay o si no hace falta (nadie lo guarda); si no, por qué no. Un gate
+    que no contesta y se está reiniciando con los árboles cerrados (_awaited) se espera hasta BACK_S y se le vuelve a
+    pedir; si no vuelve, se intenta y el error lo ve quien llamó."""
     from arx import accounts
     from arx.modules import selfprotect
     req = {**req, "grant": (accounts._GATE or {}).get("grant")}
-    until = time.monotonic() + WAIT_S
+    start = time.monotonic()
+    until, back = start + WAIT_S, start + BACK_S
     while True:
         r = selfprotect.ask_gate(req)
         why = None if not isinstance(r, dict) or r.get("ok") else str(r.get("why"))
+        # el que arranca contesta antes de tener su conjunto («set»); el de antes sigue cerrando los árboles
+        if (not isinstance(r, dict) or (why or "").startswith("set")) and _awaited():
+            if time.monotonic() < back:
+                time.sleep(0.5)
+                until = time.monotonic() + WAIT_S
+                continue
+            _no_back[0] = time.monotonic()
         if why != "wait" or time.monotonic() >= until:
             return why if why in ("grant", "path", "wait") else None   # «set», «op»: nada lo guarda en el núcleo
         time.sleep(0.5)

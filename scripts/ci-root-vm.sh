@@ -9,7 +9,7 @@
 # las cuentas de prueba creadas y la lista de saltos .github/skips/root.txt.
 #
 # Uso: scripts/ci-root-vm.sh <imagen> <directorio de trabajo> [argumentos de run_tests.py, p. ej. -k …]
-# Imágenes: debian-13, debian-sid (Debian 13 con el núcleo de sid), debian-12, ubuntu-26.04, ubuntu-22.04,
+# Imágenes: debian-13, debian-sid (Debian 13 con el núcleo de sid), debian-12, ubuntu-26.04, ubuntu-24.04, ubuntu-22.04,
 # ubuntu-22.04-hybrid (la misma, con el árbol de cgroups híbrido: cgroup2 en /sys/fs/cgroup/unified), fedora, rocky-10
 set -euo pipefail
 
@@ -33,6 +33,11 @@ case $image in
     IMG=ubuntu-22.04-server-cloudimg-amd64.img
     URLS=("https://cloud-images.ubuntu.com/releases/jammy/release-20261213/$IMG")
     SUM=sha256:3b788f8261b332ecda073aae2d3eed458b54a824479c045a4902bc4861932143
+    ;;
+  ubuntu-24.04)
+    IMG=ubuntu-24.04-server-cloudimg-amd64.img
+    URLS=("https://cloud-images.ubuntu.com/releases/noble/release-20261213/$IMG")
+    SUM=sha256:ce8aacfc51dca2628edf87901336f21d0443bb9961d8523e727f33d76c2c77e2
     ;;
   ubuntu-26.04)
     IMG=ubuntu-26.04-server-cloudimg-amd64.img

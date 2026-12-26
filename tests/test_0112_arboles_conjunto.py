@@ -233,15 +233,18 @@ class WhenTheGateIsDown(_Task, unittest.TestCase):
 
 
 class WhoAlwaysPasses(_Task, unittest.TestCase):
-    """_tree_trusted: el gate, el guardián o el relevo registrados; la ventana de una cuenta abierta; o la transacción
+    """_tree_rule con el gate vivo: el gate, el guardián o el relevo registrados; la ventana de una cuenta abierta; o la transacción
     verificada del paquete: current o uno de sus antecesores (por real_parent, hasta TREE_TX_DEPTH) en `tx`."""
     NOW = 10_000 * SEC
 
     def trusted(self, pid, who=(), window=None, tx=(), chain=()):
-        tables = {"who": self.who(*who), "left": self.left(window=window) if window is not None else {},
+        lead = bpflsm.who_key(99, bpflsm.ROLE_GATE, self.TICKS)        # un gate vivo
+        tables = {"who": {**self.who(*who), lead: struct.pack("<I", 1)}, "gone": {},
+                  "lead": {struct.pack("<I", bpflsm.LEAD_GATE): lead},
+                  "left": self.left(window=window) if window is not None else {},
                   "tx": {bpflsm.who_key(tgid, 0, ticks): struct.pack("<I", 1) for tgid, ticks in tx}}
         vm = self.kernel(pid, tables, now=self.NOW, chain=chain)
-        got = vm.run(_verdicts(bpflsm._tree_trusted(OFF, MAPS, "allow")), 0x1000)
+        got = vm.run(_verdicts(bpflsm._tree_rule(OFF, MAPS, "deny", "allow")), 0x1000)
         return {"exit 7": "no", "allow": "yes"}.get(got, got)
 
     def test_the_registered(self):
@@ -271,6 +274,47 @@ class WhoAlwaysPasses(_Task, unittest.TestCase):
 
     def test_it_ends_at_init(self):
         self.assertEqual(self.trusted(self.OUTSIDER, chain=[]), "no", "su padre es él mismo")
+
+
+class TheRegisteredPassInAnyOrder(_Task, unittest.TestCase):
+    """_tree_rule: quién está registrado se mira antes que si vive el gate. En un relevo (el gate de antes se fue y el
+    que llega aún no está en `lead`), el guardián y el gate registrados trabajan; los demás siguen fuera."""
+    NOW = 10_000 * SEC
+
+    def rule(self, pid, who=(), lead=None, dead=True, start=None, **left):
+        gate = bpflsm.who_key(self.GATE, bpflsm.ROLE_GATE, self.TICKS)
+        tables = {"who": self.who(*who), "tx": {}, "left": self.left(**{"at": self.NOW - 10 * SEC, **left}),
+                  "lead": {struct.pack("<I", bpflsm.LEAD_GATE): lead or gate},
+                  "gone": {gate: struct.pack("<Q", 1)} if dead else {}}
+        if start is not None:                        # el mismo tgid, de otro arranque
+            tables["who"] = {bpflsm.who_key(t, r, start): struct.pack("<I", 1) for t, r in who}
+        vm = self.kernel(pid, tables, now=self.NOW)
+        return {"exit 7": "rule"}.get(got := vm.run(_verdicts(bpflsm._tree_rule(OFF, MAPS, "deny", "allow")), 0x1000), got)
+
+    def test_the_guardian_holds_the_set_without_a_gate(self):
+        guard = [(self.OUTSIDER, bpflsm.ROLE_GUARD)]
+        self.assertEqual(self.rule(self.OUTSIDER, who=guard), "allow")
+        self.assertEqual(self.rule(self.OUTSIDER, who=guard, start=self.TICKS + 1), "deny", "otro proceso con su pid")
+
+    def test_the_gate_that_arrives_before_it_leads(self):
+        self.assertEqual(self.rule(self.OUTSIDER, who=[(self.OUTSIDER, bpflsm.ROLE_GATE)]), "allow")
+
+    def test_the_trees_stay_closed_to_the_others(self):
+        guard = [(self.RELAY, bpflsm.ROLE_GUARD)]
+        self.assertEqual(self.rule(self.OUTSIDER, who=guard), "deny")
+        self.assertEqual(self.rule(self.OUTSIDER, who=guard, window=self.NOW + SEC), "deny", "ni con una ventana de antes")
+
+    def test_every_tree_program_looks_at_who_before_the_gate(self):
+        """Los de los árboles, todos en ese orden: darle la vuelta en uno niega al guardián mientras no hay gate."""
+        from arx.modules import bpflsm_hist as h
+        off, m, seen = h.DIGEST_OFF, h.DIGEST_MAPS, 0
+        who = b"".join(i for i in bpflsm._sec_who(off, m["who"], (), "allow") if isinstance(i, bytes))
+        lead = bpflsm.st_w(10, -44, bpflsm.LEAD_GATE) + bpflsm.ld_map_fd(1, m["lead"])
+        for hook, _link, build, _n in bpflsm.SEC_PROGRAMS:
+            if hook.startswith("tree_") and hook != "tree_free":
+                code, seen = build(off, m), seen + 1
+                self.assertLess(code.index(who), code.index(lead), hook)
+        self.assertEqual(seen, 8)
 
 
 class AnAuthorizationForOnce(_Task, unittest.TestCase):
@@ -524,7 +568,8 @@ class TheMapsOfTheTreesInTheSet(_Maps, unittest.TestCase):
         self.assertIn("left", bpflsm.SEC_ANY_FD, "ni para leer sin estar registrado")
         self.assertLessEqual(set(bpflsm.TREE_MAPS), set(bpflsm.SEC_OPTIONAL))
         self.assertEqual(bpflsm.SEC_NEW_MAPS[bpflsm.TREE_SCHEMA], bpflsm.TREE_MAPS, "los trae su esquema al subir")
-        self.assertEqual(bpflsm.TREE_SCHEMA, bpflsm.SET_SCHEMA)
+        self.assertLess(bpflsm.TREE_SCHEMA, bpflsm.TREE_WHO_SCHEMA)
+        self.assertLessEqual(bpflsm.TREE_WHO_SCHEMA, bpflsm.SET_SCHEMA)
 
     def test_names_for_the_kernel(self):
         for name in bpflsm.TREE_MAPS:
@@ -676,6 +721,139 @@ class APermittedExitOpensTheTrees(unittest.TestCase):
         self.assertEqual(self.leave("crash"), [])
 
 
+class RegisteredBeforeItHooks(unittest.TestCase):
+    """Quien hace el conjunto se registra en él (who y lead) antes de cargar y enganchar un solo programa: al revés, lo
+    primero que se le niega es lo suyo."""
+
+    def test_who_and_lead_go_first(self):
+        order, fds = [], {}
+
+        def made(key):
+            fds[key] = 500 + len(fds)
+            return fds[key]
+        off = {k: 1 for k in (*bpflsm.SEC_HOOKS,)}
+        me = bpflsm.who_key(1, bpflsm.ROLE_GATE, 2)
+        programs = [(h, l, lambda off, m: b"", k) for h, l, _b, k in bpflsm.SEC_PROGRAMS]
+        with mock.patch.object(bpflsm, "sec_map_create", made), \
+                mock.patch.object(bpflsm, "map_info", lambda fd: {"id": fd}), \
+                mock.patch.object(bpflsm, "sec_offsets", lambda btf: off), \
+                mock.patch.object(bpflsm, "BTF", lambda raw: None), \
+                mock.patch("builtins.open", mock.mock_open(read_data=b"")), \
+                mock.patch.object(bpflsm, "seed_tries", lambda fd: None), \
+                mock.patch.object(bpflsm, "SEC_PROGRAMS", programs), \
+                mock.patch.object(bpflsm, "map_update", lambda fd, k, v, *a: order.append((fd, k, v))), \
+                mock.patch.object(bpflsm, "prog_load", lambda *a: order.append("load") or (7, "")), \
+                mock.patch.object(bpflsm, "attach", lambda pfd: order.append("attach") or 8):
+            bpflsm.SecretGuard.create((1, 2), pin=False)
+        first = order.index("load")
+        self.assertLess(first, order.index("attach"))
+        self.assertIn((fds["who"], me, struct.pack("<I", 1)), order[:first])
+        self.assertIn((fds["lead"], struct.pack("<I", bpflsm.LEAD_GATE), me), order[:first])
+
+
+class WhoIsRegisteredStays(unittest.TestCase):
+    """_sync_secrets: si systemd no dice ahora cuál es el guardián, el que ya consta sigue mientras sea el mismo proceso."""
+    GATE, GUARD = (1, bpflsm.ROLE_GATE, 2), (55, bpflsm.ROLE_GUARD, 66)
+
+    def sync(self, live, alive):
+        k = selfprotect.Keeper.__new__(selfprotect.Keeper)
+        k.sec = mock.Mock(pinned=True, unheld={}, schema=bpflsm.SET_SCHEMA, created=False, who={self.GATE, self.GUARD})
+        k.sec_state, k.totp_inode, k.totp_wait = "kernel", None, False
+        for name in ("_sight_check", "_note_guard", "_tree_sync", "_sync_extra", "_kernel_record"):
+            setattr(k, name, lambda *a: None)
+        k._me, k._live_guard = lambda: (1, 2), lambda: live
+        with mock.patch.object(selfprotect, "_stat", lambda pid: alive.get(pid)):
+            k._sync_secrets()
+        return k.sec.set_who.call_args[0][0]
+
+    def test_it_stays_while_it_is_the_same(self):
+        self.assertEqual(self.sync(None, {55: (1, 66)}), {self.GATE, self.GUARD})
+        self.assertEqual(self.sync(None, {55: (1, 67)}), {self.GATE}, "otro proceso con su pid")
+        self.assertEqual(self.sync(None, {}), {self.GATE})
+        other = (77, bpflsm.ROLE_GUARD, 88)
+        self.assertEqual(self.sync(other, {55: (1, 66), 77: (1, 88)}), {self.GATE, other}, "systemd dice cuál es")
+
+
+class TheGateWaitsToBeRegistered(unittest.TestCase):
+    """Un gate recién arrancado, con el conjunto del anterior aún sin pasárselo: lo que solo escribe él espera (en memoria,
+    dicho si es de lo que no se puede perder) y se escribe en cuanto está registrado. Con tope."""
+
+    def setUp(self):
+        k = selfprotect.Keeper.__new__(selfprotect.Keeper)
+        k.started_mono = selfprotect.time.monotonic()
+        k.sec, k._me = None, lambda: (1, 2)
+        k._auth_digest, k._auth_loaded = lambda: "x", "x"
+        k._auth_unsaved = mock.Mock()
+        self.k, self.shut = k, True
+        for obj, name, new in ((selfprotect, "_secret_sets_quiet", lambda: ["/sys/fs/bpf/arx-sec-1"]),
+                               (bpflsm, "trees_closed_to", lambda p, me: self.shut and me == (1, 2))):
+            p = mock.patch.object(obj, name, new)
+            p.start()
+            self.addCleanup(p.stop)
+
+    def test_it_is_not_even_tried(self):
+        with mock.patch.object(selfprotect.config, "write_json") as wrote:
+            self.assertFalse(self.k._persist_auth())
+            self.assertFalse(self.k._persist_auth(loose=True))
+        wrote.assert_not_called()
+        self.assertTrue(self.k._auth_dirty and self.k._auth_later)
+        self.k._auth_unsaved.assert_not_called()             # lo mismo que leyó: nada que perder
+
+    def test_what_cannot_be_lost_leaves_its_mark(self):
+        self.k._auth_digest = lambda: "y"
+        self.assertFalse(self.k._persist_auth(loose=True))
+        self.k._auth_unsaved.assert_not_called()
+        self.assertFalse(self.k._persist_auth(now=True))
+        self.assertEqual(self.k._auth_unsaved.call_args[0][0].errno, errno.EPERM)
+
+    def test_only_for_as_long_as_the_trees_can_be_closed(self):
+        self.assertTrue(self.k._trees_shut())
+        self.k.started_mono -= bpflsm.TREE_LEFT_HOLD_NS / 1e9 + 6
+        self.assertFalse(self.k._trees_shut())
+
+    def test_its_own_set_while_it_is_tried_without_it(self):
+        """hand_set lo quita de `who` para probar el conjunto: también espera."""
+        self.k.sec = mock.Mock(path="/sys/fs/bpf/arx-sec-1")
+        self.assertTrue(self.k._trees_shut())
+
+    def test_written_as_soon_as_it_is_registered(self):
+        k = self.k
+        k.sec = mock.Mock(pinned=True, unheld={}, schema=bpflsm.SET_SCHEMA, created=False, who=set(), path="/x")
+        k.sec_state, k.totp_inode, k.totp_wait, k._auth_later = "kernel", None, False, True
+        for name in ("_sight_check", "_note_guard", "_tree_sync", "_sync_extra", "_kernel_record", "_live_guard"):
+            setattr(k, name, lambda *a: None)
+        k._persist_auth = mock.Mock(return_value=True)
+        k._sync_secrets()
+        k._persist_auth.assert_not_called()                  # sigue cerrado: otro conjunto aún no lo tiene
+        self.shut = False
+        k._sync_secrets()
+        k._persist_auth.assert_called_once_with(loose=True)
+        k._sync_secrets()
+        k._persist_auth.assert_called_once()
+
+    def test_what_closes_them(self):
+        """trees_closed_to: con raíces, ocupado y sin este gate en `who`; lo que no se puede mirar no los cierra."""
+        mock.patch.stopall()
+        me = bpflsm.who_key(1, bpflsm.ROLE_GATE, 2)
+        zero = struct.pack("<I", 0)
+        base = {"roots": {zero: b"\1" + b"\0" * 15}, "occupied": {zero: struct.pack("<I", 9)}, "who": {}}
+        for tables, want in ((base, True), ({**base, "who": {me: zero}}, False), ({**base, "occupied": {}}, False),
+                             ({**base, "roots": {zero: b"\0" * 256}}, False), ({}, False)):
+            def get(path, flags=0, tables=tables):
+                self.assertEqual(flags, bpflsm.BPF_F_RDONLY)
+                name = os.path.basename(path)
+                self.assertNotIn(name, bpflsm.SEC_ANY_FD, "ni para leer")
+                if name not in tables:
+                    raise bpflsm.BpfError(errno.ENOENT, "ENOENT")
+                return name
+            with mock.patch.object(bpflsm, "obj_get", get), mock.patch.object(bpflsm.os, "close"), \
+                    mock.patch.object(bpflsm, "map_items", lambda fd, *a, tables=tables: tables[fd]):
+                self.assertEqual(bpflsm.trees_closed_to("/s", (1, 2)), want, tables)
+                if tables.get("who"):      # el que consta con otro papel, solo si se pregunta por ese papel
+                    self.assertTrue(bpflsm.trees_closed_to("/s", (1, 2), (bpflsm.ROLE_GUARD,)))
+                    self.assertFalse(bpflsm.trees_closed_to("/s", (1, 2), (bpflsm.ROLE_GUARD, bpflsm.ROLE_GATE)))
+
+
 class ASetThatWillNeverHaveRoom(unittest.TestCase):
     """_regenerate: un conjunto heredado en cuyo «ids» no cabe lo de esta versión, ni va a caber, pasa a uno nuevo con
     todo (ficheros, retenido, episodios, anclas, los ids del backend, lo de los árboles y el guardián), anotado antes de guardar
@@ -697,6 +875,7 @@ class ASetThatWillNeverHaveRoom(unittest.TestCase):
         new.who = {(1, bpflsm.ROLE_GATE, 2)}
         new.generation.return_value = 0
         new.set_files.side_effect = lambda *a, **kw: self.order.append("new.set_files")
+        new.set_who.side_effect = lambda who: self.order.append("new.set_who")
         new.carry_trees.side_effect = lambda o: self.order.append("new.carry_trees")
         self.new = new
         k = selfprotect.Keeper.__new__(selfprotect.Keeper)
@@ -715,6 +894,10 @@ class ASetThatWillNeverHaveRoom(unittest.TestCase):
         k.auth = {"set": {"name": "arx-sec-1"}}
         k._persist_auth = lambda now=False: True
         self.k = k
+        self.alive = {self.GUARD[0]: self.GUARD[2]}           # pid → comienzo
+        p = mock.patch.object(selfprotect, "_stat", lambda pid: (1, self.alive[pid]) if pid in self.alive else None)
+        p.start()
+        self.addCleanup(p.stop)
 
     def regen(self):
         with mock.patch.object(bpflsm, "pin_root_ok", lambda root=None: True), \
@@ -738,6 +921,18 @@ class ASetThatWillNeverHaveRoom(unittest.TestCase):
         got = selfprotect.findings([dict(self.k.events[0], at=1.0)])
         self.assertEqual(got[0]["sev"], "info")
         self.assertIn("arx-sec-1", got[0]["detail"])
+
+    def test_the_guardian_is_in_before_the_trees_close(self):
+        self.assertTrue(self.regen()[0])
+        self.assertLess(self.order.index("new.set_who"), self.order.index("new.carry_trees"))
+
+    def test_only_the_same_process_is_carried(self):
+        """El que constaba y ya no es ese proceso (se fue, o su pid es de otro) no pasa al conjunto nuevo."""
+        for alive in ({}, {self.GUARD[0]: self.GUARD[2] + 1}):
+            self.alive, self.k.sec = alive, self.old
+            self.new.set_who.reset_mock()
+            self.assertTrue(self.regen()[0])
+            self.new.set_who.assert_not_called()
 
     def test_not_while_something_can_still_be_let_go(self):
         self.old.ids_prunable.return_value = 2

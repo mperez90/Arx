@@ -428,7 +428,8 @@ class TheSchemaMovesWithTheSetPrograms(unittest.TestCase):
     (upgrade_programs compara por orden). Si los programas o los mapas del conjunto cambian sin subir SET_SCHEMA, un
     conjunto de antes se daría por actualizado y se quedaría con lo de antes: esta huella lo para. Al cambiarlos: el
     esquema de la release + 1, los programas de antes en bpflsm_hist y la huella nueva aquí."""
-    PRINTS = {8: "784b629e65204f4d"}   # 6 sysctlguard; 7 pinroot; 8 los árboles de Arx (sus mapas y sus programas)
+    # 6 sysctlguard; 7 pinroot; 8 los árboles de Arx (sus mapas y sus programas); 9 sus programas, los registrados antes
+    PRINTS = {8: "784b629e65204f4d", 9: "06ac0e289f1784a6"}
     OFF = {"group_leader": 1, "start": 2, "f_inode": 3, "i_ino": 4, "i_sb": 5, "s_dev": 6, "d_inode": 7, "mnt_sb": 8,
            "map_id": 9, "i_generation": 10, "tgid": 11, "pid": 12, "s_magic": 13, "d_name": 14, "qstr_name": 15,
            "p_dentry": 16, "d_parent": 17, "p_type": 18, "p_len": 19, "p_insns": 20, "p_aux": 21, "a_id": 22, "a_dst": 23,

@@ -10,9 +10,10 @@ from __future__ import annotations
 from arx.modules.bpflsm import (  # noqa: F401
     BPF_ANY, EPERM, FMODE_WRITE_BIT, HELPER_COMM, HELPER_MAP_LOOKUP, HELPER_MAP_UPDATE, HELPER_PID_TGID, HELPER_UID_GID,
     IDS_ANY_FD, MAPW_MARK, NSEC_PER_TICK, PIN_MARK, PTRACE_MARK, PTRACE_MODE_ATTACH, RELAY_OK_SIGNALS, ROLE_GATE,
-    ROLE_GUARD, ROLE_RELAY, SECRET_MARK, _sec_pinned, _sec_target_relay, _sec_vacant, _sec_who, add_imm, and_imm,
-    assemble, atomic_add_dw, call, div_imm, exit_, ld_map_fd, ldx_dw, ldx_w, mov_imm, mov_reg, rsh_imm, st_dw, st_w,
-    stx_dw, stx_w)
+    ROLE_GUARD, ROLE_RELAY, SECRET_MARK, _sec_pinned, _sec_target_relay, _sec_vacant, _sec_who, _tree_gate_down,
+    _tree_granted, add_imm, and_imm, assemble, atomic_add_dw, call, div_imm, exit_, ld_map_fd, ldx_dw, ldx_w, mov_imm,
+    mov_reg, rsh_imm, st_dw, st_w, stx_dw, stx_w, tree_code_program, tree_rename_program, tree_trunc_program,
+    tree_unlink_program)
 from arx.modules.bpflsm import _sec_tail as _sec_tail_4  # la cola del esquema 4 (la de ahora)
 
 
@@ -626,6 +627,47 @@ def _v_ptrace_7340bf5a(off: dict, m: dict) -> bytes:
         *_sec_tail_4(m["tries"]),
     ])
 
+def _tree_rule_8(off: dict, m: dict, deny: str, allow: str) -> list:
+    """Los árboles de Arx hasta el esquema 8: si vive el gate se miraba antes que quién está registrado."""
+    return [*_tree_gate_down(m, deny, allow), *_sec_who(off, m["who"], (ROLE_GATE, ROLE_GUARD, ROLE_RELAY), allow),
+            *_tree_granted(off, m, allow)]
+
+
+def _v_tree_unlink_55369835(off: dict, m: dict) -> bytes:
+    """Del esquema 8 (l_tree_unlink, l_tree_rmdir)."""
+    return tree_unlink_program(off, m, rule=_tree_rule_8)
+
+
+def _v_tree_rename_895f9ad5(off: dict, m: dict) -> bytes:
+    """Del esquema 8 (l_tree_rename)."""
+    return tree_rename_program(off, m, rule=_tree_rule_8)
+
+
+def _v_tree_ptrunc_ea983fe2(off: dict, m: dict) -> bytes:
+    """Del esquema 8 (l_tree_ptrunc)."""
+    return tree_trunc_program(off, m, rule=_tree_rule_8)
+
+
+def _v_tree_ftrunc_42915276(off: dict, m: dict) -> bytes:
+    """Del esquema 8 (l_tree_ftrunc)."""
+    return tree_trunc_program(off, m, file=True, rule=_tree_rule_8)
+
+
+def _v_tree_link_640cf1e5(off: dict, m: dict) -> bytes:
+    """Del esquema 8 (l_tree_link)."""
+    return tree_trunc_program(off, m, link=True, rule=_tree_rule_8)
+
+
+def _v_tree_open_69d08f6f(off: dict, m: dict) -> bytes:
+    """Del esquema 8 (l_tree_open)."""
+    return tree_code_program(off, m, rule=_tree_rule_8)
+
+
+def _v_tree_setattr_2ec722bf(off: dict, m: dict) -> bytes:
+    """Del esquema 8 (l_tree_setattr)."""
+    return tree_code_program(off, m, setattr=True, rule=_tree_rule_8)
+
+
 OLD_BUILDS = {
     "l_free": (_v_free_2c8f2019, _v_free_238f02b5,),
     "l_ptrace": (_v_ptrace_a2d824ca, _v_ptrace_7340bf5a,),
@@ -638,10 +680,21 @@ OLD_BUILDS = {
     "l_rename": (_v_pin_1054d671, _v_pin_40243182, _v_pin_c7b24251, _v_rename_082b6510,),
     "l_umount": (_v_umount_af1a6ffb, _v_umount_1d745d7d, _v_umount_a7892f18,),
     "l_unlink": (_v_pin_40243182, _v_pin_c7b24251, _v_pin_1054d671,),
+    "l_tree_unlink": (_v_tree_unlink_55369835,),
+    "l_tree_rmdir": (_v_tree_unlink_55369835,),
+    "l_tree_rename": (_v_tree_rename_895f9ad5,),
+    "l_tree_ptrunc": (_v_tree_ptrunc_ea983fe2,),
+    "l_tree_ftrunc": (_v_tree_ftrunc_42915276,),
+    "l_tree_link": (_v_tree_link_640cf1e5,),
+    "l_tree_open": (_v_tree_open_69d08f6f,),
+    "l_tree_setattr": (_v_tree_setattr_2ec722bf,),
 }
 # resumen (sha1, 8) del código de cada uno con DIGEST_OFF/DIGEST_MAPS: lo comprueban las pruebas
-DIGEST_OFF = {'group_leader': 1, 'start': 2, 'f_inode': 3, 'i_ino': 4, 'i_sb': 5, 's_dev': 6, 'd_inode': 7, 'mnt_sb': 8, 'map_id': 9, 'i_generation': 10, 'tgid': 11, 'pid': 12}
-DIGEST_MAPS = {'who': 3, 'files': 4, 'pins': 5, 'ids': 6, 'occupied': 7, 'tries': 8, 'episode': 9, 'gone': 10}
+DIGEST_OFF = {'group_leader': 1, 'start': 2, 'f_inode': 3, 'i_ino': 4, 'i_sb': 5, 's_dev': 6, 'd_inode': 7, 'mnt_sb': 8, 'map_id': 9, 'i_generation': 10, 'tgid': 11, 'pid': 12,
+              'd_name': 21, 'qstr_name': 22, 'p_dentry': 23, 'd_parent': 24, 'real_parent': 26, 'f_path': 27,
+              'f_mode': 28, 'ia_valid': 29, 'setattr_dentry': 1}
+DIGEST_MAPS = {'who': 3, 'files': 4, 'pins': 5, 'ids': 6, 'occupied': 7, 'tries': 8, 'episode': 9, 'gone': 10,
+               'lead': 11, 'left': 12, 'roots': 13, 'store': 14, 'tx': 15, 'allow': 16, 'code': 17}
 DIGESTS = {
     "_v_free_2c8f2019": "2c8f2019",
     "_v_free_238f02b5": "238f02b5",
@@ -666,4 +719,11 @@ DIGESTS = {
     "_v_open_0f8ed0e5": "0f8ed0e5",
     "_v_kill_b5114a90": "b5114a90",
     "_v_ptrace_7340bf5a": "7340bf5a",
+    "_v_tree_unlink_55369835": "55369835",
+    "_v_tree_rename_895f9ad5": "895f9ad5",
+    "_v_tree_ptrunc_ea983fe2": "ea983fe2",
+    "_v_tree_ftrunc_42915276": "42915276",
+    "_v_tree_link_640cf1e5": "640cf1e5",
+    "_v_tree_open_69d08f6f": "69d08f6f",
+    "_v_tree_setattr_2ec722bf": "2ec722bf",
 }
