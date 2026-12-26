@@ -524,9 +524,10 @@ def _unit_pids(unit: str) -> list[int]:
     from arx.modules import response
     path = None
     try:
-        for line in open(f"/proc/{_show(unit, ('MainPID',)).get('MainPID', '0')}/cgroup", encoding="utf-8", newline="\n"):
-            if line.startswith("0::"):
-                path = line.strip()[3:]
+        with open(f"/proc/{_show(unit, ('MainPID',)).get('MainPID', '0')}/cgroup", encoding="utf-8", newline="\n") as f:
+            for line in f:
+                if line.startswith("0::"):
+                    path = line.strip()[3:]
     except (OSError, ValueError):
         return []
     from arx.modules import selfprotect

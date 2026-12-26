@@ -116,9 +116,10 @@ def package_facts(pkg: str) -> dict | None:
 def os_release() -> dict:
     out = {}
     try:
-        for line in open("/etc/os-release", encoding="utf-8", newline="\n"):
-            k, _, v = line.strip().partition("=")
-            out[k] = v.strip('"')
+        with open("/etc/os-release", encoding="utf-8", newline="\n") as f:
+            for line in f:
+                k, _, v = line.strip().partition("=")
+                out[k] = v.strip('"')
     except OSError:
         pass
     return out
@@ -254,7 +255,8 @@ def _conffiles(pkg: str) -> set[str]:
     out = set()
     for name in (pkg, pkg.partition(":")[0]):
         try:
-            out |= {line.strip() for line in open(f"{INFO_DIR}/{name}.conffiles", encoding="utf-8", newline="\n")}
+            with open(f"{INFO_DIR}/{name}.conffiles", encoding="utf-8", newline="\n") as f:
+                out |= {line.strip() for line in f}
         except OSError:
             continue
     return out
@@ -487,7 +489,8 @@ def check_install_scripts(f: dict) -> dict:
             if rep.get("verdict") in ("malicious", "suspicious"):
                 found.append(f"{kind}: {', '.join(h['rule'] for h in rep.get('hits', [])[:2])}")
             try:
-                text = open(path, encoding="utf-8", errors="replace", newline="\n").read(512 * 1024)
+                with open(path, encoding="utf-8", errors="replace", newline="\n") as f:
+                    text = f.read(512 * 1024)
             except OSError:
                 continue
             found += [f"{kind}: {tr(why)}" for rx, why in _SCRIPT_RULES if rx.search(text)]
@@ -525,11 +528,12 @@ def _installed_at(pkg: str, version: str) -> datetime | None | bool:
         return rpmtrust.installed_at(pkg) or False
     last = None
     try:
-        for line in open("/var/log/dpkg.log", encoding="utf-8", errors="replace", newline="\n"):
-            parts = line.split()
-            if len(parts) >= 6 and parts[2] in ("install", "upgrade") and \
-                    parts[3].partition(":")[0] == pkg.partition(":")[0] and parts[-1] == version:
-                last = f"{parts[0]} {parts[1]}"
+        with open("/var/log/dpkg.log", encoding="utf-8", errors="replace", newline="\n") as f:
+            for line in f:
+                parts = line.split()
+                if len(parts) >= 6 and parts[2] in ("install", "upgrade") and \
+                        parts[3].partition(":")[0] == pkg.partition(":")[0] and parts[-1] == version:
+                    last = f"{parts[0]} {parts[1]}"
     except OSError:
         return False
     try:
@@ -766,7 +770,8 @@ def _tool(f: dict, name: str, args: dict) -> str:
     if name == "install_script" and args.get("kind") in ("preinst", "postinst", "prerm", "postrm", "config"):
         for n in (f["package"], f["package"].partition(":")[0]):
             try:
-                return open(f"{INFO_DIR}/{n}.{args['kind']}", encoding="utf-8", errors="replace", newline="\n").read(8000)
+                with open(f"{INFO_DIR}/{n}.{args['kind']}", encoding="utf-8", errors="replace", newline="\n") as fh:
+                    return fh.read(8000)
             except OSError:
                 continue
         return "(none)"
@@ -788,7 +793,8 @@ def _tool(f: dict, name: str, args: dict) -> str:
         texts = []
         for u in units:
             try:
-                texts.append(f"--- {u}\n" + open(u, encoding="utf-8", errors="replace", newline="\n").read(4000))
+                with open(u, encoding="utf-8", errors="replace", newline="\n") as fh:
+                    texts.append(f"--- {u}\n" + fh.read(4000))
             except OSError:
                 continue
         return "\n".join(texts) or "(none)"
