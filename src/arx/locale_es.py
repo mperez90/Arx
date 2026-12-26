@@ -15594,4 +15594,44 @@ ES = {
         'el gestor de paquetes los ejecuta como root la próxima vez que actualice, quite o configure ese paquete. Antes de eso, recupera los originales con  apt-get download  y  dpkg-deb -e  (o  dnf reinstall ); si los editaste tú:  sudo arx accept',
     'rpm scriptlets and triggers':
         'guiones y disparadores de rpm',
+    '{name}, valid until {until}':
+        '{name}, válida hasta {until}',
+    'this server now trusts the self-signed certificate {ca}, in {path} (SHA-256 {fp}…)':
+        'este servidor acepta ahora el certificado autofirmado {ca}, en {path} (SHA-256 {fp}…)',
+    'it is not an authority: it only vouches for its own names ({names})':
+        'no es una autoridad: solo vale para sus propios nombres ({names})',
+    'this server now trusts a new certificate authority: {ca}, in {path} (SHA-256 {fp}…)':
+        'este servidor confía ahora en una autoridad de certificación nueva: {ca}, en {path} (SHA-256 {fp}…)',
+    'whoever holds the key of a trusted authority can sign a certificate for any name, and programs here (package managers, git, payment clients) will accept it without a warning':
+        'quien tenga la llave de una autoridad de confianza puede firmar un certificado para cualquier nombre, y los programas de aquí (gestores de paquetes, git, clientes de pago) lo aceptarán sin avisar',
+    'added by {account} in a work window':
+        'la añadió {account} en una ventana de trabajo',
+    'the package {pkg} brought it, and it does not come from a signed repository, or it was written while it was being installed':
+        'la trajo el paquete {pkg}, que no viene de un repositorio firmado, o se escribió mientras se instalaba',
+    'no package brought it and no work window covers it':
+        'no la trajo ningún paquete ni la cubre ninguna ventana de trabajo',
+    ' (written by {exe})':
+        ' (lo escribió {exe})',
+    'it has already expired':
+        'ya ha caducado',
+    "a Java trust store that was not there before, {path}, accepts {n} authorities this server's own list does not have: {names}":
+        'un almacén de confianza de Java que antes no estaba, {path}, acepta {n} autoridades que no están en la lista del servidor: {names}',
+    'only the programs that run with that Java use it; what it already brought is taken as its normal list, and what is added later is reported one by one':
+        'solo lo usan los programas que corren con ese Java; lo que ya traía se toma como su lista normal, y lo que se añada después se avisa uno a uno',
+    'the Java trust store {path} changed and Arx can no longer read which authorities it accepts':
+        'el almacén de confianza de Java {path} cambió y Arx ya no puede leer qué autoridades acepta',
+    'its password is not the usual one or its format is not known; list it with  keytool -list -cacerts  and compare':
+        'su contraseña no es la habitual o su formato no se conoce; lístalo con  keytool -list -cacerts  y compáralo',
+    'this server no longer trusts {n} certificate authority(ies) it used to: {names}':
+        'este servidor ya no confía en {n} autoridad(es) de certificación en las que confiaba: {names}',
+    'no package update did it; programs that relied on them will reject those certificates':
+        'no lo hizo ninguna actualización de paquetes; los programas que contaban con ellas rechazarán esos certificados',
+    '{n} certificate authority(ies) that no package brought were already trusted here and count as normal: {names}':
+        'ya había aquí {n} autoridad(es) de certificación de confianza que no trajo ningún paquete, y cuentan como normales: {names}',
+    "an organisation's own authority is usual; one that nobody recognises is worth removing":
+        'una autoridad propia de la organización es habitual; una que nadie reconoce conviene quitarla',
+    'if nobody here added it, delete its file and rebuild the list (update-ca-certificates --fresh, or update-ca-trust; keytool -delete for Java), and look at who wrote it; if it is yours, accept it':
+        'si nadie de aquí la añadió, borra su fichero y rehaz la lista (update-ca-certificates --fresh, o update-ca-trust; keytool -delete en Java), y mira quién la escribió; si es vuestra, acéptala',
+    'if nobody removed it on purpose, install the ca-certificates package again':
+        'si nadie la quitó a propósito, reinstala el paquete ca-certificates',
 }

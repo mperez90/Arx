@@ -323,6 +323,12 @@ _PLANS: dict[str, tuple[int, str, bool, str]] = {
     # 0.1.3: un servicio o un contenedor con un socket de paquete o crudo que no tenía
     "raw_socket": (0, N_("log and alert"), True,
                    N_("few services need one: check what opened it and whether it came with an update")),
+    # 0.1.3: las autoridades de certificación que acepta el servidor
+    "ca_root_new": (0, N_("log and alert"), True,
+                    N_("if nobody here added it, delete its file and rebuild the list (update-ca-certificates --fresh, or "
+                       "update-ca-trust; keytool -delete for Java), and look at who wrote it; if it is yours, accept it")),
+    "ca_root_gone": (0, N_("log"), True,
+                     N_("if nobody removed it on purpose, install the ca-certificates package again")),
     # 0.1.3: dos contenedores con la misma dirección de red, o uno con demasiadas
     "box_address": (0, N_("log and alert"), True,
                     N_("a container has one address of its own: check which of them was started or changed last")),

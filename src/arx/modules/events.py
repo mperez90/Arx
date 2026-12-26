@@ -64,7 +64,10 @@ _WHOLE = ("/etc/sudoers.d", "/etc/cron.d", "/var/spool/cron/crontabs", "/etc/cro
           # W12: las reglas y los plugins de auditd
           "/etc/audit/rules.d", "/etc/audit/plugins.d",
           # 0.1.2: los parámetros del núcleo en el próximo arranque
-          "/etc/sysctl.d", "/run/sysctl.d", "/usr/local/lib/sysctl.d", "/usr/lib/sysctl.d")
+          "/etc/sysctl.d", "/run/sysctl.d", "/usr/local/lib/sysctl.d", "/usr/lib/sysctl.d",
+          # 0.1.3: las autoridades de certificación que se añaden a mano
+          "/usr/local/share/ca-certificates", "/etc/pki/ca-trust/source/anchors",
+          "/etc/ca-certificates/trust-source/anchors", "/etc/ssl/certs")
 
 
 def _libc():
