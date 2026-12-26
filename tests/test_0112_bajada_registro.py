@@ -180,5 +180,52 @@ class ABrokenLogIsRepairedWithoutLosingProof(_Log):
         self.assertFalse(self.public()["ok"])
 
 
+class ALineThatIsGoneFromTheLogIsStillInTheCopy(_Log):
+    """Lo que se certifica tras faltar una línea es lo que Arx escribió: la copia de un testigo, que la tiene, verifica
+    entera; el registro del servidor, no."""
+
+    def copy_and_log(self, sev, older=False):
+        self.before()
+        if older:
+            self.older(self.downgrade_lines())
+        logchain.append(self.p, {"kind": "x", "sev": sev, "detail": "the one that goes"}, T + 3800)
+        copy = self.lines()
+        self.write(copy[:-1])
+        for i, at in enumerate((3900, 8000, 12000, 16000)):
+            logchain.append(self.p, {"kind": "x", "sev": "info", "detail": f"after {i}"}, T + at)
+        at = copy[-1]["logchain"]["seq"]
+        now = self.lines()
+        copy += [x for x in now if x["logchain"]["seq"] > at]
+        self.assertGreaterEqual(sum(x.get("kind") == "log_epoch" for x in now), 3)
+        return copy, now
+
+    def verified(self, ls):
+        v = logchain.Verifier({})
+        for n, x in enumerate(ls, 1):
+            v.feed(json.dumps(x, sort_keys=True, separators=(",", ":")).encode(), n)
+        v.finish()
+        return v.report()
+
+    def test_the_copy_verifies_and_the_log_does_not(self):
+        copy, now = self.copy_and_log("crit")
+        rep = self.verified(copy)
+        self.assertEqual(rep["problems"], [])
+        self.assertGreaterEqual(rep["public"]["certs_ok"], 1)
+        self.assertTrue(rep["tampers"], "y está anotado que faltó")
+        self.assertGreaterEqual(len(self.verified(now)["problems"]), 2, "falta, y era de las que se conservan")
+
+    def test_one_that_is_not_kept_is_only_a_gap(self):
+        copy, now = self.copy_and_log("info")
+        self.assertEqual(self.verified(copy)["problems"], [])
+        self.assertTrue(self.verified(now)["problems"])
+
+    def test_after_an_older_version_it_is_what_the_log_has(self):
+        """Lo guardado no tiene las líneas de la versión anterior: no se firma nunca."""
+        _copy, _now = self.copy_and_log("crit", older=True)
+        bad = [p for p in self.public()["problems"] if p.get("repairable")]
+        self.assertEqual(bad, [])
+        self.assertNotIn("keep_part", logchain._load_state())
+
+
 if __name__ == "__main__":
     unittest.main()
