@@ -934,10 +934,19 @@ _REGISTRIES = USUAL[:USUAL.index("github.com")]
 
 
 # {nube: (sus registros de paquetes, y además lo que se le pregunta para entrar en ellos)}
+# CodeArtifact manda a buscar cada paquete a un cubo de S3 suyo, uno por región (la tabla de su guía, «Create the Amazon S3 gateway
+# endpoint»). El par entero: un cubo con ese nombre y otra cuenta es de cualquiera
+_AWS_ASSETS = {
+    "us-east-1": "193858265520", "us-east-2": "250872398865", "us-west-2": "787052242323", "eu-west-1": "438097961670",
+    "eu-west-2": "247805302724", "eu-west-3": "762466490029", "eu-north-1": "611884512288", "eu-south-1": "484130244270",
+    "eu-central-1": "769407342218", "ap-northeast-1": "660291247815", "ap-southeast-1": "421485864821",
+    "ap-southeast-2": "860415559748", "ap-south-1": "681137435769",
+}
 _CLOUDS = {
     "gcp": (re.compile(r"(^|\.)pkg\.dev$"), re.compile(r"(^|\.)pkg\.dev$|^(?:oauth2|sts|iamcredentials|artifactregistry)\.googleapis\.com$")),
     "aws": (re.compile(r"\.d\.codeartifact\.[a-z0-9-]+\.amazonaws\.com$"),
-            re.compile(r"\.d\.codeartifact\.[a-z0-9-]+\.amazonaws\.com$|^(?:(?:codeartifact|sts|sso|oidc|portal\.sso)\.[a-z0-9-]+|sts)\.amazonaws\.com$")),
+            re.compile(r"\.d\.codeartifact\.[a-z0-9-]+\.amazonaws\.com$|^(?:(?:codeartifact|sts|sso|oidc|portal\.sso)\.[a-z0-9-]+|sts)\.amazonaws\.com$|^(?:"
+                       + "|".join(rf"assets-{n}-{r}\.s3\.{r}" for r, n in _AWS_ASSETS.items()) + r")\.amazonaws\.com$")),
 }
 
 

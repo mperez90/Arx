@@ -249,6 +249,19 @@ class Jobs(Host):
             self.unit(RUNNER, 40)
             self.assertEqual(collect.whose(place, who), "other")      # atiende a otros: los datos son de ellos
 
+    def test_a_part_of_a_service_that_ended(self):
+        unit = "/system.slice/app.service"
+        who = {"uid": os.getuid(), "login": None, "path": unit + "/task"}
+        self.unit(unit, 40)
+        self.held, self.listening = {40: {"77"}}, {"77"}
+        self.assertTrue(collect._serves(who))                         # el resto sigue atendiendo
+        self.held = {}
+        self.unit(unit, 40)
+        self.assertFalse(collect._serves(who))
+        self.assertFalse(collect._serves({**who, "path": "/system.slice/gone.service"}))
+        self.unit(unit)
+        self.assertTrue(collect._serves(who))                         # sin saber qué procesos tiene
+
     def test_home_of_an_account(self):
         import pwd
         for home, want in (("/home/ci", os.path.realpath("/home/ci")), ("/var/www", None), ("/home", None), ("/", None)):

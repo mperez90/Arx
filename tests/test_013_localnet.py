@@ -112,6 +112,21 @@ class LaPasarela(Red):
         self.look()
         self.assertEqual(localnet._book()["gw"], {})
 
+    def test_the_lease_of_an_interface_that_comes_back(self):
+        for away, want in ((3600, [("dhcp_changed", "med")]), (25 * 3600, [])):
+            localnet._state["book"], self.known = None, {"dhcp|eth0|10.0.0.1": {}}
+            links, near = dict(self.links), self.near
+            with mock.patch.object(localnet, "leases", lambda names: self.given):
+                self.given = [self.lease("10.0.0.1")]
+                self.look()
+                self.given, self.links = [], {3: self.link("ens18")}
+                self.look()
+                self.look(step=away)
+                self.assertEqual("eth0" in localnet._book()["dhcp"], bool(want))
+                self.given, self.links, self.near = [self.lease("10.0.0.9", gw="10.0.0.9")], links, near
+                self.assertEqual(self.look(), want)
+                self.assertEqual(localnet._book()["away"], {})
+
     def test_two_that_were_there_while_learning_may_alternate(self):
         learning = {"meta": {}}
         for m in (A, B, A, B):

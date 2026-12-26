@@ -199,13 +199,18 @@ def _serves(who: dict) -> bool:
     had = _serving.get(unit)
     if had and now - had[0] < SERVES_S:
         return had[1]
+    text, there = "", False
     try:
-        text = "".join(selfprotect._cg_text(selfprotect.CGROUP_ROOT + p + "/cgroup.procs", 1 << 16) for p in {unit, who["path"].rstrip("/")})
+        for p in {unit, who["path"].rstrip("/")}:
+            try:
+                text += selfprotect._cg_text(selfprotect.CGROUP_ROOT + p + "/cgroup.procs", 1 << 16)
+                there = True
+            except FileNotFoundError:   # terminó esa parte; la otra puede seguir atendiendo
+                continue
         held = set().union(*((recon._socket_inodes(int(pid)) or set()) for pid in set(text.split())))
-        answer = not text.strip() or bool(held & sensors._listen_inodes()) or any(
-            str(i) in held for i, name in ctrescape._unix_listening().items() if not os.path.basename(name).startswith("dotnet-diagnostic-"))
-    except FileNotFoundError:   # ya terminó (una tarea de un temporizador): nadie escucha
-        answer = False
+        # sin ninguna de las dos ya terminó (una tarea de un temporizador): nadie escucha
+        answer = there and (not text.strip() or bool(held & sensors._listen_inodes()) or any(
+            str(i) in held for i, name in ctrescape._unix_listening().items() if not os.path.basename(name).startswith("dotnet-diagnostic-")))
     except Exception:  # noqa: BLE001 - sin saberlo, como si sirviera a otros
         answer = True
     if len(_serving) >= 64:

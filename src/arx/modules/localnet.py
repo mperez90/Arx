@@ -39,6 +39,7 @@ TURNS_S = 24 * 3600
 SHORT_S = 600                 # un relevo de verdad dura más: el que se deshace antes es corto
 BACK_S = 3600                 # los relevos cortos de la otra cuentan juntos si caben en este rato
 HOLD_S = 24 * 3600            # lo que se sigue diciendo después del último turno
+AWAY_S = 86400                  # lo que se guarda el arriendo de una interfaz que ya no está
 AFTER_S = 600                 # la pasarela de antes contestó este rato después del arriendo nuevo: sigue ahí
 FILE_MAX = 1 << 20
 LEASES_MAX = 64
@@ -248,11 +249,12 @@ def leases(names: dict[int, str]) -> list[dict]:
 
 # ── el juicio ────────────────────────────────────────────────────────────────
 def _book() -> dict:
-    """{pasarela: {"new": {mac: cuándo}, "turns": [cuándo], "pushed": [cuándo], "bad": {mac: cuándo}}, "dhcp": {interfaz: arriendo}, …} entre arranques."""
+    """{pasarela: {"new": {mac: cuándo}, "turns": [cuándo], "pushed": [cuándo], "bad": {mac: cuándo}}, "dhcp": {interfaz: arriendo},
+    "away": {interfaz: desde cuándo falta}, …} entre arranques."""
     if _state["book"] is None:
         got = config.read_json(config.state_dir() / FILE, {})
         _state["book"] = got if isinstance(got, dict) else {}
-    for k in ("gw", "dhcp", "said"):
+    for k in ("gw", "dhcp", "said", "away"):
         if not isinstance(_state["book"].get(k), dict):
             _state["book"][k] = {}
     return _state["book"]
@@ -480,8 +482,13 @@ def sweep(base: dict, sets: dict) -> list[dict]:
         baseline.update_items(SET, add=sorted(add - known), remove=sorted(drop))
     if ls:                                           # de una interfaz que ya no está no queda nada que comparar
         there = set(names.values())
+        # su arriendo espera un día: la que se cae y vuelve se compara con el que tenía
+        book["away"] = {i: book["away"].get(i, now) for i in book["dhcp"] if i not in there}
+        waiting = {i for i, since in book["away"].items() if now - since < AWAY_S}
+        book["away"] = {i: book["away"][i] for i in waiting}
         for part in ("gw", "dhcp", "said"):
-            for k in [k for k in book[part] if (k if part == "dhcp" else k.split("|")[1]) not in there]:
+            stay = there if part == "gw" else there | waiting
+            for k in [k for k in book[part] if (k if part == "dhcp" else k.split("|")[1]) not in stay]:
                 book[part].pop(k)
     if repr(book) != before:
         config.write_json(config.state_dir() / FILE, book, soft=True)

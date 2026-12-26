@@ -143,6 +143,22 @@ class LoSuyo(Host):
                     depinstall.connected(10, d, time.time())
                 self.assertEqual(self.kinds(), [("dep_install_secrets", "high")])
 
+    def test_where_the_registry_of_a_cloud_keeps_its_files(self):
+        cred, registry = self.CLOUDS[1]
+        for bucket, want in (("assets-438097961670-eu-west-1.s3.eu-west-1.amazonaws.com", [("dep_install_dest", "low")]),
+                             ("assets-123456789012-eu-west-1.s3.eu-west-1.amazonaws.com", [("dep_install_secrets", "high")]),
+                             ("assets-438097961670-us-east-1.s3.us-east-1.amazonaws.com", [("dep_install_secrets", "high")]),
+                             ("assets-438097961670-eu-west-1.s3.us-east-1.amazonaws.com", [("dep_install_secrets", "high")]),
+                             ("x.assets-438097961670-eu-west-1.s3.eu-west-1.amazonaws.com", [("dep_install_secrets", "high")])):
+            self.clean()
+            self.known.clear()
+            self.pip()
+            depinstall.opened(10, cred)
+            for d in (registry, bucket):
+                depinstall.connected(10, d, time.time())
+            self.assertEqual(sorted(set(self.kinds())), want, bucket)
+            self.end(10)
+
     def test_a_package_does_not_need_it(self):
         self.pip()
         self.run_(11, 10, ["/usr/bin/python3", "setup.py"], cwd="/tmp/pip-install-ab1_/lxml_" + "0a" * 16)
