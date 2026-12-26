@@ -2605,6 +2605,23 @@ def _gone(pid: int) -> bool:
     return False
 
 
+def _memory_gone(pid: int) -> bool:
+    """¿Soltó ya ese proceso su memoria, entero? Está terminando: no tiene programa ni orden que mirar, y no se puede decir
+    ni que sea de Arx ni que no. Con más hilos el proceso sigue (solo terminó el primero), y ese se mira como siempre."""
+    try:
+        os.readlink(f"/proc/{int(pid)}/exe")
+    except FileNotFoundError:
+        try:
+            return os.listdir(f"/proc/{int(pid)}/task") == [str(int(pid))]
+        except FileNotFoundError:
+            return True                            # terminó mientras se miraba
+        except OSError:
+            return False
+    except OSError:
+        return False
+    return False
+
+
 def _finishing(unit: str, pid: int) -> bool:
     """¿Es el proceso principal que ya se aceptó de esa unidad (el mismo: pid y comienzo), que está terminando? Ya no
     tiene programa (su memoria se soltó), así que no se reconoce como Arx, y systemd lo nombra hasta que lo recoge."""
@@ -2699,7 +2716,7 @@ def _main_pid(unit: str, now: float | None = None) -> int | None:
         refused = _refused.setdefault(unit, {})
         carries = _stat(claimed) is not None and _looks_like_arx(claimed, unit)
         forged = carries and claimed not in refused                              # parece Arx, pero es de antes
-        if not carries and _stat(claimed) is not None and _age(claimed) >= NEWBORN_S:
+        if not carries and _stat(claimed) is not None and _age(claimed) >= NEWBORN_S and not _memory_gone(claimed):
             refused[claimed] = "command: " + " ".join((_exe_argv(claimed) or ("", ["?"]))[1][:8])[:200]
         refresh_soon()
     if forged and not _finishing(unit, claimed):
