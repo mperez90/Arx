@@ -11743,6 +11743,83 @@ ES = {
         "sshd -t no respondió en {s} s: el bloque de {a} se ha quitado; vuelve a ejecutar arx remote init",
     "userdel did not answer in {s} s: {a} is still there; remove it with  sudo userdel {a}":
         "userdel no respondió en {s} s: {a} sigue ahí; quítala con  sudo userdel {a}",
+    # 0.1.3 (A20): lo que ya corría como root (rootpast) y el registro del núcleo de lo que se ejecuta (imaplan)
+    "service {unit}":
+        "servicio {unit}",
+    "started by {parent}":
+        "lo lanzó {parent}",
+    "{name}: {why} (running since {since}, {where}, pid {pid})":
+        "{name}: {why} (en marcha desde {since}, {where}, pid {pid})",
+    "Arx takes what already runs for normal, except this. If you know them (your provider's agent, a panel, your own program), accept them once and for all: arx accept. If you do not recognise one, look at its file and at what starts it before accepting: until then it is not part of what is normal here":
+        "Arx da por normal lo que ya corre, menos esto. Si los conoces (el agente de tu proveedor, un panel, un programa tuyo), acéptalos de una vez: arx accept. Si no reconoces alguno, mira su fichero y lo que lo arranca antes de aceptar: hasta entonces no forma parte de lo normal aquí",
+    "  before Arx     ⚠ {n} program(s) already running as root that nothing explains and nobody has accepted (arx accept {id}):":
+        "  antes de Arx   ⚠ {n} programa(s) que ya corrían como root, que nada explica y que nadie ha aceptado (arx accept {id}):",
+    "\n▸ What was already running as root":
+        "\n▸ Lo que ya corría como root",
+    "{n} program(s) were already running as root when Arx arrived, and nothing explains them: {list}":
+        "{n} programa(s) ya corrían como root cuando llegó Arx, y nada los explica: {list}",
+    "⚠ Not sealed as normal: {n} program(s) that were already running as root and nobody has accepted ({names}). See them:  arx learn --status  ·  accept them all:  arx accept {id}":
+        "⚠ No se sellan como normales: {n} programa(s) que ya corrían como root y que nadie ha aceptado ({names}). Verlos:  arx learn --status  ·  aceptarlos todos:  arx accept {id}",
+    "   ✓ {n} program(s) looked at: every one is explained":
+        "   ✓ {n} programa(s) mirados: todos tienen explicación",
+    "   … and {n} more: arx learn --status":
+        "   … y {n} más: arx learn --status",
+    "   If you know them, accept them all at once:  arx accept {id}\n   If you do not recognise one, look at its file and at what starts it. Until someone accepts them, Arx does not take them for normal.":
+        "   Si los conoces, acéptalos todos de una vez:  arx accept {id}\n   Si no reconoces alguno, mira su fichero y lo que lo arranca. Mientras nadie los acepte, Arx no los da por normales.",
+    "   · {n} could not be checked (the package manager keeps no digest of them, or their code is not visible)":
+        "   · {n} no se han podido comprobar (el gestor de paquetes no guarda su resumen, o su código no se ve)",
+    "nothing explains it":
+        "nada lo explica",
+    " (and {n} more: arx learn --status)":
+        " (y {n} más: arx learn --status)",
+    "   · This kernel can keep a record of every program that starts, from boot, and today it does not:  arx proposals":
+        "   · Este núcleo puede apuntar cada programa que arranca, desde el inicio, y hoy no lo hace:  arx proposals",
+    "no package brought it":
+        "ningún paquete lo trajo",
+    "no package brought it, and its file was replaced after it started":
+        "ningún paquete lo trajo, y su fichero se cambió después de arrancar",
+    "no package brought it, and it runs from a directory anyone can write to":
+        "ningún paquete lo trajo, y corre desde un directorio en el que cualquiera puede escribir",
+    "it runs from memory, with no file on disk":
+        "corre desde la memoria, sin fichero en el disco",
+    "the kernel measures every program that starts, and this one is not in its record":
+        "el núcleo mide cada programa que arranca, y este no está en su registro",
+    "what it runs is given on its command line, not in a file that can be checked":
+        "lo que ejecuta va en su línea de órdenes, no en un fichero que se pueda comprobar",
+    "it became root from an account without sudo or su":
+        "pasó a root desde una cuenta, sin sudo ni su",
+    "it is not the file its package installed ({pkg})":
+        "no es el fichero que instaló su paquete ({pkg})",
+    "it is not the file its package installed":
+        "no es el fichero que instaló su paquete",
+    "this boot did not take it: the kernel did not accept {path}":
+        "este arranque no la tomó: el núcleo no aceptó {path}",
+    "done: {path} is written and takes effect after the next reboot. Undo with:  arx proposals revert {pid}":
+        "hecho: {path} está escrito y entra en vigor en el próximo reinicio. Deshacer con:  arx proposals revert {pid}",
+    "undone: {path} is removed; the running kernel keeps the record until the next reboot":
+        "deshecho: {path} está quitado; el núcleo en marcha sigue apuntando hasta el próximo reinicio",
+    "this is a container; the host decides how the kernel boots":
+        "esto es un contenedor; el anfitrión decide cómo arranca el núcleo",
+    "this kernel has no IMA":
+        "este núcleo no tiene IMA",
+    "the kernel already keeps that record":
+        "el núcleo ya lleva ese registro",
+    "{path} already exists and is not Arx's":
+        "{path} ya existe y no es de Arx",
+    "the systemd of this server does not load an IMA policy":
+        "el systemd de este servidor no carga una política de IMA",
+    "could not undo {pid}: {path} is no longer the one Arx wrote. Review it and remove it by hand":
+        "no se pudo deshacer {pid}: {path} ya no es el que escribió Arx. Revísalo y quítalo a mano",
+    "a record, kept by the kernel, of every program that runs from boot (IMA)":
+        "un registro, que lleva el núcleo, de cada programa que se ejecuta desde el arranque (IMA)",
+    "the kernel keeps the digest of every program that starts, in a list that can only grow. With it, Arx can tell whether what is running is what was started, also for what ran before Arx did":
+        "el núcleo guarda el resumen de cada programa que arranca, en una lista a la que solo se puede añadir. Con ella, Arx puede decir si lo que corre es lo que se arrancó, también lo que corría antes que él",
+    "what changes: Arx writes {path}; it takes effect after a reboot. Nothing is blocked: it only records":
+        "qué cambia: Arx escribe {path}; entra en vigor al reiniciar. No bloquea nada: solo apunta",
+    "what it costs: the first time a program starts it is read once more (0.16 ms measured for 66 KiB, 19 ms for 8 MiB); after that, nothing measurable. The record takes about 70 KiB after boot":
+        "qué cuesta: la primera vez que arranca un programa se lee una vez más (medido: 0,16 ms con 66 KiB, 19 ms con 8 MiB); después, nada medible. El registro ocupa unos 70 KiB tras arrancar",
+    "   ⚠ What was already running could not be looked at ({e}); the guard does it when it starts":
+        "   ⚠ No se pudo mirar lo que ya corría ({e}); lo hace el guardián al arrancar",
     # decisión 0.1.2: el lockdown del núcleo como propuesta al operador (bootlock)
     "active since this boot":
         "en marcha desde este arranque",

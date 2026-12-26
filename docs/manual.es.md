@@ -1081,6 +1081,15 @@ alguien que ya estaba dentro antes de instalar Arx) no se sella como normal por 
 `arx learn --status` lista esos accesos anteriores. Si son tuyos (un Ansible semanal, una copia que
 entra por SSH), incluye los últimos 30 días con `sudo arx learn --include-history`.
 
+**Lo que ya corría como root (0.1.3).** Al instalar Arx, y una vez al actualizar desde una versión anterior, se mira
+cada programa que corre como root y qué lo lanzó. Lo que es la copia exacta de su paquete, o de un snap firmado, no te pide
+nada. El resto va en una sola lista corta, con qué es, desde cuándo corre y qué servicio lo lanza: un programa que ningún
+paquete trajo (el agente de tu proveedor, un panel, un binario tuyo), uno que no es el fichero que instaló su paquete, uno
+cuyo fichero se borró, uno que solo está en memoria. Si los conoces, acéptalos de una vez con el número que da el aviso
+(`sudo arx accept <id>`); `sudo arx learn --status` enseña la lista entera. Mientras nadie los acepte no se sellan como
+normales, y `arx learn --seal` lo dice. Es una pasada, no una comprobación en cada barrido. Con el registro del propio
+núcleo de lo que se ejecutó desde el arranque (`boot:ima-measure`, sección 11.5), la lista también se contrasta con él.
+
 **Integridad de arranque.** La primera instantánea toma la huella de los ficheros críticos
 (`authorized_keys`, `sudoers`, `passwd`, cron, unidades de systemd, `ld.so.preload`, los binarios
 SUID). Si cambian mientras Arx aprende, te lo dice, para no aprender a un intruso como normal.
@@ -3487,6 +3496,17 @@ cómo deshacerla:
 El cambio que hace en la línea de arranque no es un aviso de integridad, una sola vez: el cambio exacto de cada fichero
 al aplicarla o deshacerla, y el `/proc/cmdline` nuevo en el arranque siguiente. Cualquier otro cambio en esas mismas
 líneas, o el mismo más adelante, sí.
+
+**Un registro de lo que se ejecuta desde el arranque (0.1.3).** El núcleo puede guardar la huella de cada programa que
+arranca, en una lista que solo crece (IMA). Cuando puede y no lo hace, Arx ofrece `boot:ima-measure`:
+
+- **Qué cambia:** Arx escribe `/etc/ima/ima-policy`, que systemd entrega al núcleo al arrancar. Entra en vigor en el
+  próximo reinicio. No bloquea nada: solo apunta programas, bibliotecas, módulos y firmware, no los ficheros que lee root.
+- **Qué aporta:** Arx puede decir si lo que corre como root es lo que se lanzó, también en lo que corría antes que él.
+- **Qué cuesta:** la primera vez que arranca un programa se lee una vez más: 0,16 ms uno de 66 KiB y 19 ms uno de 8 MiB, medido en Ubuntu 24.04 en una máquina virtual de dos núcleos. Desde la segunda vez no se midió diferencia. El registro tenía unas 530 entradas y 67 KiB tras arrancar, y solo crece con programas, bibliotecas y módulos no vistos antes, no con los ficheros que lee root.
+- **Cómo se deshace:** `sudo arx proposals revert boot:ima-measure` y reiniciar.
+
+No se ofrece si el servidor ya mide o tiene una política propia, ni si systemd no la puede cargar.
 
 **Módulos que se cargan a demanda (0.1.2).** Abrir un socket de una familia poco usada o pedir un algoritmo hace que el
 núcleo cargue el módulo que lo atiende, lo pida quien lo pida. Cuando el núcleo EN MARCHA tiene un fallo conocido que se

@@ -258,6 +258,7 @@ _ENTRIES = (
     StateFile("obstime.json", "obstime"),
     StateFile("own-artifacts.json", "integrity"),
     StateFile("own-identity-writes.json", "response", run_overlay=True),
+    StateFile("past.json", "rootpast"),   # 0.1.3 (A20): what already ran as root, and what somebody accepted
     StateFile("pause.json", "pause"),
     StateFile("pending_tier2.json", "response", locked=True, run_overlay=True),
     StateFile("pkgdebs", "aptchain", shape="dir"),

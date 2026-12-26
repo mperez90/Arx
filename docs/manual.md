@@ -1057,6 +1057,16 @@ already inside before Arx was installed) is not sealed as normal on its own. `ar
 lists those earlier accesses. If they are yours (an Ansible run once a week, a backup that connects by
 SSH), include the last 30 days with `sudo arx learn --include-history`.
 
+**What was already running as root (0.1.3).** When you install Arx, and once when you update from an earlier version, it
+looks at every program running as root and at what started it. What is the exact copy of its package, or of a signed
+snap, needs nothing from you. The rest goes in one short list, with what it is, since when it runs and which service
+starts it: a program no package brought (your provider's agent, a panel, your own binary), one that is not the file its
+package installed, one whose file was deleted, one that runs only from memory. If you know them, accept them all at once
+with the number the alert gives (`sudo arx accept <id>`); `sudo arx learn --status` shows the whole list. Until someone
+accepts them, they are not sealed as normal, and `arx learn --seal` says so. It is one pass, not a check in each sweep.
+With the kernel's own record of what ran since boot (`boot:ima-measure`, section 11.5), the list is also compared with
+it.
+
 **Boot integrity.** The first snapshot fingerprints the critical files (`authorized_keys`, `sudoers`,
 `passwd`, cron, systemd units, `ld.so.preload`, the SUID binaries). If they change while Arx is
 learning, it tells you, so it does not learn an intruder as normal.
@@ -3446,6 +3456,17 @@ working and how to undo it:
 The change to the boot line it makes is not an integrity alert, once: the exact change of each file when you apply or
 undo it, and the new `/proc/cmdline` on the next boot. Any other change to the same lines, or the same change later,
 is.
+
+**A record of what runs from boot (0.1.3).** The kernel can keep the digest of every program that starts, in a list that
+can only grow (IMA). When it can and does not, Arx offers `boot:ima-measure`:
+
+- **What changes:** Arx writes `/etc/ima/ima-policy`, which systemd gives to the kernel at boot. It takes effect after the
+  next reboot. Nothing is blocked: it only records programs, libraries, modules and firmware, not the files root reads.
+- **What it gives:** Arx can tell whether what runs as root is what was started, also for what ran before Arx did.
+- **What it costs:** the first time a program starts it is read once more: 0.16 ms for a 66 KiB one and 19 ms for an 8 MiB one, measured on Ubuntu 24.04 in a two-core virtual machine. From the second start on there was no measurable difference. The record held about 530 entries and 67 KiB after boot, and it only grows with programs, libraries and modules not seen before, not with the files root reads.
+- **How to undo it:** `sudo arx proposals revert boot:ima-measure`, then reboot.
+
+It is not offered if the server already measures or has a policy of its own, or if systemd cannot load it.
 
 **Modules loaded on demand (0.1.2).** Opening a socket of a rare family or asking for an algorithm makes the kernel load
 the module that serves it, whoever asks. When the RUNNING kernel has a known flaw that is reached through one of those

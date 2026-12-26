@@ -671,7 +671,12 @@ def _run() -> int:
         print(tr("\nThe first vulnerability check runs with the guard within the hour; or now:  arx vulns update"))
     # 0.1.3 (F1): la primera revisión completa, en llano, al terminar (el informe lleva dentro el triaje del minuto cero:
     # lo que encuentre nunca se aprende como normal)
-    from arx.modules import report
+    from arx.modules import report, rootpast
+    try:   # 0.1.3 (A20): lo que ya corría como root, dicho antes de empezar a aprender
+        rootpast.at_setup()
+    except Exception as e:  # noqa: BLE001 - la repite el guardián al arrancar
+        print(tr("   ⚠ What was already running could not be looked at ({e}); the guard does it when it starts",
+                 e=type(e).__name__))
     if start_now:
         from arx.modules import service
         report.after_setup()
