@@ -11,6 +11,7 @@ import os
 os.environ["ARX_LANG"] = "es"
 
 import contextlib  # noqa: E402
+import ctypes  # noqa: E402
 import errno  # noqa: E402
 import gc  # noqa: E402
 import select  # noqa: E402
@@ -296,6 +297,23 @@ class ItIsNoLongerASocket(unittest.TestCase):
 LINGER_HZ = 100 if sys.platform == "darwin" else 1      # en macOS SO_LINGER cuenta en centésimas
 
 
+def _table_refused() -> str | None:
+    """Por qué no puede un hilo de este proceso tener su propia tabla de descriptores (el filtro de un contenedor)."""
+    if not sys.platform.startswith("linux"):
+        return None
+    said = []
+
+    def ask():
+        if peerid._libc[0].unshare(peerid.CLONE_FILES) != 0:
+            said.append(errno.errorcode.get(ctypes.get_errno(), "?"))
+    peerid._syscall()
+    t = threading.Thread(target=ask)
+    t.start()
+    t.join()
+    return said[0] if said else None
+
+
+@unittest.skipIf(_table_refused(), "aquí un hilo no puede tener su propia tabla de descriptores (unshare)")
 class TheThreadThatTakes(unittest.TestCase):
     """Con descriptores de verdad: los de este mismo proceso."""
     WHO = (500, "1")

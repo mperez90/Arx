@@ -286,6 +286,10 @@ class InTheKeeper(unittest.TestCase):
         self.k.sg, self.k.runs, self.k.lock, self.k.events = None, ftguard.Runs(), contextlib.nullcontext(), []
         self.k.sec = self.k.mg = self.k.kc = None
         self.ok = True
+        # con los pids del núcleo, corra donde corra la suite; en un contenedor, la prueba que lo dice
+        p = mock.patch.object(kshield, "nested_pidns", lambda *a: False)
+        p.start()
+        self.addCleanup(p.stop)
 
     def said(self, fn):
         with contextlib.redirect_stdout(io.StringIO()) as out, mock.patch.object(ftguard, "switch_on", lambda *a: None):
