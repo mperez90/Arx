@@ -58,7 +58,7 @@ def _compacting_variant(cls):
     attrs = {}
     for name in dir(cls):
         if name in ONLY_BY_DELETION:
-            attrs[name] = unittest.skip("solo con borrado: " + ONLY_BY_DELETION[name])(getattr(cls, name))
+            attrs[name] = None      # sin esa prueba: su sitio es la clase de partida, donde corre
     return type(cls.__name__ + "Compactando", (cls,), {**attrs, "__module__": __name__,
                                                         "__qualname__": cls.__name__ + "Compactando"})
 
