@@ -29,7 +29,7 @@ import threading
 import time
 
 from arx import runcmd
-from arx.modules import born, cnsilence, kexec, piprun, privwatch, procring, procsig, statsig, vitals, weblog
+from arx.modules import born, cnsilence, kexec, piprun, privwatch, procring, procsig, ransomware, statsig, vitals, weblog
 from arx.textio import textlines
 
 NETLINK_CONNECTOR = 11
@@ -237,10 +237,12 @@ def _observe(what: int, pid: int) -> None:
         if what == PROC_EVENT_EXEC:
             procring.observe_exec(pid)
             kexec.observe_exec(pid)   # 0.1.2 (H7, H8): `touch -d`, `systemctl stop` en ráfaga (un readlink por exec)
+            ransomware.observe_exec(pid)   # qué git borró en un almacén, aunque ya haya acabado
             weblog.observe_exec(pid)  # rev-caza-012d (W1): quién abre un registro web y sale en ms (una recarga)
         elif what == PROC_EVENT_EXIT:
             procring.observe_exit(pid)
             weblog.observe_exit(pid)
+            ransomware.observe_exit(pid)
     except Exception as _err:
         vitals.swallowed("execwatch._observe", _err)
         pass

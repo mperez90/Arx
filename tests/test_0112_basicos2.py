@@ -165,6 +165,71 @@ class GitKeepsItsStore(unittest.TestCase):
             self.assertEqual(n, 1, name)
 
 
+class AGitThatIsGone(GitKeepsItsStore):
+    """`git prune` ends before its deletions are read: what counts is what was seen of it when it started."""
+    NAMES = [b"ab" * 19]
+
+    def setUp(self):
+        super().setUp()
+        self.proc = os.path.join(os.path.dirname(os.path.dirname(self.git)), "proc")
+        self.bin = os.path.join(os.path.dirname(self.proc), "bin", "git")
+        os.makedirs(os.path.join(self.proc, "9"))
+        os.makedirs(os.path.dirname(self.bin))
+        for name in ("git", "rm"):
+            open(os.path.join(os.path.dirname(self.bin), name), "w").close()
+        ransomware._git_runs.clear()
+        self.addCleanup(ransomware._git_runs.clear)
+
+    def starts(self, *argv, exe=None):
+        link = os.path.join(self.proc, "9", "exe")
+        if os.path.lexists(link):
+            os.unlink(link)
+        os.symlink(exe or self.bin, link)
+        with open(os.path.join(self.proc, "9", "cmdline"), "w", encoding="utf-8", newline="\n") as f:
+            f.write("\0".join(argv) + "\0")
+        ransomware.observe_exec(9, self.proc)
+
+    def gone(self, dirs=None, owner=lambda p: "git"):
+        with mock.patch.object(provenance, "package_of", owner):
+            return self.deleted(dirs or self.dirs, exe="", names=self.NAMES)
+
+    def test_prune(self):
+        self.starts("git", "prune", "--expire", "now")
+        self.assertEqual(self.gone(), 0)
+        ransomware.observe_exit(9)
+        self.assertEqual(self.gone(), 0)
+        self.assertEqual(self.gone(self.out), 1, "fuera de objects/")
+        self.assertEqual(self.gone(self.fake), 1, "sin repositorio al lado")
+
+    def test_what_still_counts(self):
+        def no_answer(path):
+            raise provenance.NoAnswer("dpkg")
+        self.assertEqual(self.gone(), 1, "nadie lo vio arrancar")
+        self.starts("rm", "-rf", exe=os.path.join(os.path.dirname(self.bin), "rm"))
+        self.assertEqual(self.gone(), 1, "otro programa")
+        self.starts("git", "clean", "-fdx")
+        self.assertEqual(self.gone(), 1, "lo que alguien le pide borrar")
+        self.starts("git", "prune")
+        self.assertEqual(self.gone(owner=lambda p: None), 1, "un git sin paquete")
+        self.starts("git", "prune")
+        self.assertEqual(self.gone(owner=no_answer), 1, "sin respuesta del gestor")
+        self.starts("rm", "-rf", exe=os.path.join(os.path.dirname(self.bin), "rm"))
+        self.assertEqual(self.gone(), 1, "el mismo pid, ya otra cosa")
+        self.starts("git", "prune")
+        ransomware.observe_exit(9)
+        ransomware._git_runs[9]["ended"] -= ransomware.PROC_TTL_S + 1
+        self.assertEqual(self.gone(), 1, "acabó hace rato")
+
+    def test_it_is_bounded(self):
+        for pid in range(ransomware.GIT_RUNS_MAX + 40):
+            os.makedirs(os.path.join(self.proc, str(pid)), exist_ok=True)
+            os.symlink(self.bin, os.path.join(self.proc, str(pid), "exe"))
+            with open(os.path.join(self.proc, str(pid), "cmdline"), "w", encoding="utf-8", newline="\n") as f:
+                f.write("git\0prune\0")
+            ransomware.observe_exec(pid, self.proc)
+        self.assertEqual(len(ransomware._git_runs), ransomware.GIT_RUNS_MAX)
+
+
 class TheRunner(unittest.TestCase):
     def test_what_arx_keeps_open_is_closed_with_its_module(self):
         code = ("import importlib.util, os, sys, tempfile\n"
