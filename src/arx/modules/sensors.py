@@ -3598,6 +3598,15 @@ def _cursor_dir():
     return config.state_dir()
 
 
+def _note_login(name: str, verified: bool) -> None:
+    """0.1.3: the accounts remember when each one logged in for the last time (an old one that comes back)."""
+    try:
+        from arx.modules import users
+        users.note_login(name, verified)
+    except Exception as _err:  # noqa: BLE001 — what the accounts remember never stops the sensor
+        vitals.swallowed("sensors._note_login", _err)
+
+
 def read_auth_log(now: float | None = None) -> list[dict]:
     """Ráfagas de fallos de autenticación (sshd) y truncado del log de autenticación.
 
@@ -3641,6 +3650,7 @@ def read_auth_log(now: float | None = None) -> list[dict]:
             elif vouched(line):
                 access["vouched"] = True   # 0.1.2 (S3): del sshd de root en su unidad, según el journal
             events.append(login_finding(f"{ok.group(1)}@{ok.group(2)}", access=access))
+            _note_login(ok.group(1), verified)
             # B105: la dirección queda como «conocida» para el detector lento si la base SELLADA conoce ese
             # cuenta@origen, o si entró con LLAVE (una llave no se adivina; una oficina nueva entra con llave desde el
             # primer día). Una contraseña aceptada desde un origen que la base no conoce no basta: el atacante que entra

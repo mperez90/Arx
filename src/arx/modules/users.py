@@ -3080,12 +3080,12 @@ def signals(a: dict, acc: dict, ctx: dict) -> list[dict]:
                                              origin=i["origin"], day=_day(i["t"])), origin=i["origin"]))
             break
     times = [i["t"] for i in items]
-    if len(times) >= 2 and now - times[-1] < ACTIVE_AGAIN_S:
-        gaps = [(b - a2, b) for a2, b in zip(times, times[1:])]
-        gap, when = max(gaps)
-        if gap > DORMANT_S and now - when < ACTIVE_AGAIN_S:
-            out.append(_sig("dormant", tr("it was inactive for {d} days and became active again on {day}",
-                                          d=int(gap // 86400), day=_day(when)), since=int(when)))
+    # what the guard saw when it came back (_remember_logins) first: the same words and evidence wherever it is asked
+    back = _back_of(entry, now) or (_came_back(times, now) if len(times) >= 2 and now - times[-1] < ACTIVE_AGAIN_S
+                                    else None)
+    if back:
+        out.append(_sig("dormant", tr("it was inactive for {d} days and became active again on {day}",
+                                      d=back["days"], day=_day(back["at"])), since=back["at"]))
     pw = a["access"]["password"]
     empty_ok = pw != "empty" or str((ctx["sshd"] or {}).get("permitemptypasswords") or "no") == "yes"
     if a["level"] >= 3 and pw in ("set", "empty", "directory") and empty_ok and not a["access"]["expired"] \
@@ -3159,6 +3159,72 @@ def _known_path():
 def load_known() -> dict:
     d = config.read_json(_known_path(), {}) or {}
     return d if isinstance(d, dict) else {}
+
+
+def _came_back(times: list[float], now: float) -> dict | None:
+    """The longest silence between two logins of an account, when it is a long one (DORMANT_S) that ended lately."""
+    if len(times) < 2:
+        return None
+    gap, at = max((b - a, b) for a, b in zip(times, times[1:]))
+    return {"at": int(at), "days": int(gap // 86400)} if gap > DORMANT_S and now - at < ACTIVE_AGAIN_S else None
+
+
+def _back_of(entry: dict, now: float) -> dict | None:
+    b = entry.get("back")
+    ok = isinstance(b, dict) and type(b.get("at")) is int and type(b.get("days")) is int
+    return b if ok and now - b["at"] < ACTIVE_AGAIN_S else None
+
+
+def note_login(name: str, verified: bool = True, now: float | None = None) -> None:
+    """The sensor saw an accepted login of this account. If Arx had not seen one for DORMANT_S (since its last login or,
+    if it never logged in, since Arx knows the account), the next look at the accounts checks it against the history of
+    the server (_remember_logins). Cheap, for every login: a table in memory, on disk with each recalculation."""
+    now = time.time() if now is None else now
+    if _acct["logins"] is None:
+        acc = load_known().get("accounts")
+        _acct["logins"] = {n: float(e.get("last_login") or _parse(e.get("first_seen")) or now)
+                           for n, e in (acc if isinstance(acc, dict) else {}).items() if isinstance(e, dict)}
+    prev = _acct["logins"].get(name)
+    if prev is None:
+        return   # an account Arx does not know yet: it has its own alert
+    _acct["logins"][name] = max(prev, now)
+    if now - prev > DORMANT_S:
+        _acct["back"] = {name: (prev, now, verified), **_acct["back"]}
+
+
+def _remember_logins(k: dict, now: float) -> dict:
+    """Keeps in `k` (users-known.json) the last login of each account, and which ones came back after a long silence.
+    The history of the server (journal and wtmp) is read only for those, at most once every HISTORY_EVERY_S: a login Arx
+    did not see (it was stopped) shortens the silence, and one that only a file any program can write tells about
+    counts when the history has it too."""
+    back = {}
+    if _acct["back"] and (_acct["hist_at"] is None or not 0 <= now - _acct["hist_at"] < HISTORY_EVERY_S):
+        waiting, _acct["back"], _acct["hist_at"] = _acct["back"], {}, now
+        hist = merge_logins(journal_logins(), wtmp_logins())
+        for name, (prev, t, verified) in waiting.items():
+            times = [prev, *(i["t"] for i in hist.get(name) or [] if i["t"] > prev)]
+            back[name] = _came_back([*times, t] if verified and len(times) == 1 else times, now)
+    if _acct["logins"] is None:
+        return k
+    with config.locked(KNOWN_LOCK):
+        k = load_known()
+        acc = k.get("accounts") if isinstance(k.get("accounts"), dict) else {}
+        changed = False
+        for name, e in acc.items():
+            if not isinstance(e, dict):
+                continue
+            t = _acct["logins"].setdefault(name, now)
+            new = {"last_login": int(t)} if t > float(e.get("last_login") or _parse(e.get("first_seen")) or now) else {}
+            if back.get(name):
+                new["back"] = back[name]
+            if any(e.get(f) != v for f, v in new.items()):
+                e.update(new)
+                changed = True
+        for gone in [n for n in _acct["logins"] if n not in acc]:
+            del _acct["logins"][gone]
+        if changed:
+            config.write_json(_known_path(), k)
+    return k
 
 
 def note_seen(accounts: list[dict], now: float | None = None, window=None) -> dict:
@@ -3253,11 +3319,12 @@ def _signature(root: str = "") -> tuple:
 
 FULL_EVERY_S = 3600.0   # el recálculo completo de respaldo (también lo que ninguna firma ve: un servicio arrancado a mano)
 WATCH_GAP_S = 120.0     # dos recálculos seguidos por lo vigilado: un respiro entre ellos
+HISTORY_EVERY_S = 600.0   # reading the history of logins of the server (journalctl and last): a breather between two
 NEW_SEV = {4: "crit", 3: "high", 2: "med", 1: "info", 0: "info"}   # §9-5: lo de nivel 0-1 queda en el resumen
 # lo que también decide qué corre root (y no está en el índice): las carpetas que habilitan servicios y el cron de root
 WATCH_EXTRA = ("/etc/systemd/system", "/var/spool/cron/crontabs", "/var/spool/cron")
 _ACCT0 = {"sig": None, "watch": None, "paths": (), "full_at": None, "cost_s": None, "suid": None, "suid_scan": None,
-          "sudo_out": None, "why": None, "scan_seen": None}
+          "sudo_out": None, "why": None, "scan_seen": None, "logins": None, "back": {}, "hist_at": None}
 _acct: dict = dict(_ACCT0)
 
 
@@ -3318,6 +3385,8 @@ def _recalc_why(now: float, sig) -> str | None:
         return "start"
     if sig != _acct["sig"]:
         return "accounts"
+    if _acct["back"] and (_acct["hist_at"] is None or not 0 <= now - _acct["hist_at"] < HISTORY_EVERY_S):
+        return "login"    # an account that had not logged in for a long time did (note_login)
     from arx.modules import recon
     c = recon._suid_cache
     if c and c[0] != _acct["scan_seen"] and _acct["suid"] is not None and list(c[1][1]) != _acct["suid_scan"]:
@@ -3349,12 +3418,12 @@ def account_findings(ctx_factory=None, now: float | None = None, base: dict | No
     t0 = time.monotonic()
     if ctx_factory is None:
         extra: dict = {} if base is None else {"base": base}
-        if why in ("paths", "setuid") and _acct["sudo_out"] is not None:
+        if why in ("paths", "setuid", "login") and _acct["sudo_out"] is not None:
             extra["sudo_out"] = dict(_acct["sudo_out"])   # sudoers y grupos no cambiaron: sudo -l diría lo mismo
         ctx = context(now=now, logins={}, suid=_suid_now(why), **extra)
     else:
         ctx = ctx_factory()
-    ctx["known"] = note_seen(ctx["accounts"], now)
+    ctx["known"] = _remember_logins(note_seen(ctx["accounts"], now), now)
     accounts = inventory(ctx, note=False)
     keys = _watch_keys(ctx)
     watch = _watch_sig(keys)
@@ -3391,6 +3460,7 @@ def account_findings(ctx_factory=None, now: float | None = None, base: dict | No
 
 
 SAID_ELSEWHERE = frozenset({"new_account"})   # its own alert says it (account_new, account_new_powerful)
+PASSING = frozenset({"dormant", "new_origin"})   # what happened lately: they show for some days and go by themselves
 
 
 # these are always about something in particular: without its evidence, what they say
@@ -3423,7 +3493,9 @@ def _signals_to_say(a: dict, e: dict) -> list[str] | None:
     facts = sorted({signal_fact(s) for s in a["signals"] if s["code"] not in SAID_ELSEWHERE}
                    - set(e.get("signals_ok") or []))
     said, e["signals_said"] = e.get("signals_said"), facts
-    return facts if facts and facts != said else None
+    # one that only shows for some days and is over changes nothing in the rest
+    left = [f for f in said if f in facts or f.partition("~")[0] not in PASSING] if isinstance(said, list) else said
+    return facts if facts and facts != left else None
 
 
 def suspicious_findings() -> list[dict]:
