@@ -972,12 +972,12 @@ def cmd_users(args: argparse.Namespace) -> int:
         from arx.modules import contain
         return contain.cli(args.account, do_apply=args.apply, items=args.items, yes=args.yes,
                            accept_lockout=args.accept_lockout, undo=args.undo, as_json=getattr(args, "json", False),
-                           authorize=lambda perm, action: _account_ok(perm, action))
+                           authorize=_account_ok)
     if ua == "revert":   # 0.1.3 (F4): undo what an account did, item by item, after seeing the list
         from arx.modules import revert
         return revert.cli(args.account, do_apply=args.apply, items=args.items, yes=args.yes, undo=args.undo,
                           since=args.since, as_json=getattr(args, "json", False),
-                          authorize=lambda perm, action: _account_ok(perm, action),
+                          authorize=_account_ok,
                           accept_others=args.accept_others, accept_system=args.accept_system,
                           accept_lockout=args.accept_lockout)
     if ua in ("actions", "retention", "expired"):   # 0.1.3 (F2): what each account did, and its retention
@@ -989,7 +989,7 @@ def cmd_users(args: argparse.Namespace) -> int:
         if ua == "retention":
             return actionlog.retention_cli(args.days)
         return actionlog.expired_cli(args.choice, to=args.to, output=args.output,
-                                     authorize=lambda perm, action: _account_ok(perm, action))
+                                     authorize=_account_ok)
     return users.run_cli(as_json=getattr(args, "json", False), show_all=args.all)
 
 

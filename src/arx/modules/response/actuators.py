@@ -956,8 +956,8 @@ class _UserFreeze(Actuator):
     @staticmethod
     def scopes_of(uid: int) -> list[str]:
         """The sessions of that uid that exist now."""
-        from arx.modules.response import actors
-        return freezer._session_scopes(actors._slice_path(int(uid)))
+        from arx.modules.response.actors import _slice_path
+        return freezer._session_scopes(_slice_path(int(uid)))
 
     def _write(self, rv, on: bool) -> bool:
         done = [freezer._freeze_scope(p, rv["uid"], on) for p in self._scopes(rv) or []]   # one that ended meanwhile: no

@@ -256,7 +256,8 @@ class AListWithAHandMadeItem(_Told):
 # ── la guardiana: cada acción de pase del código está en la tabla ─────────────────────────────────────────────────
 AUTH = {"authorize": 1, "authorize_creds": 1, "official_save": 1}
 # acciones que se arman en tiempo de ejecución, con lo fijo que tienen (como una f-string)
-DYNAMIC = {"modules/selfprotect.py:limits_cmd": "protect limits"}
+DYNAMIC = {"modules/selfprotect.py:limits_cmd": "protect limits",
+           "modules/workwin.py:run": "window open "}     # grant_action: «window open <huella de lo pedido>»
 
 
 def _slug(a: str) -> str:

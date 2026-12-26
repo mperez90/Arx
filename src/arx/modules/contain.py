@@ -1335,7 +1335,7 @@ def cli(name: str, do_apply: bool = False, items: str | None = None, yes: bool =
                 return 1
         except EOFError:
             return 1
-    who = authorize("decide", f"users contain {name} " + ",".join(i["id"] for i in todo)) if authorize else "root"
+    who = authorize("decide", f"users contain {name} {','.join(i['id'] for i in todo)}") if authorize else "root"
     if not who:
         return 1
     bind(who if isinstance(who, str) else None)
