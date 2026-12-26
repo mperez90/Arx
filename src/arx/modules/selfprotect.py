@@ -1290,6 +1290,18 @@ def dest_covered(op: str, entry: str) -> bool:
     return False
 
 
+def _channel_keeps(g: dict | None, key: str, old: dict | None, new: dict | None) -> bool:
+    """0.1.3: the one setting a channel may change with the code of its account («Keep it longer», for the action log):
+    only that key, only upwards, with the live pass of «configure» this gate gave for exactly that value."""
+    from arx import accounts
+    from arx.modules import actionlog
+    if key != actionlog.RETENTION_KEY or not g or g.get("relayed") or g.get("perm") != "configure":
+        return False
+    was, now = (_flat(d).get(key, actionlog.RETENTION_DAYS) for d in (old, new))
+    return type(was) is int and type(now) is int and was < now <= actionlog.RETENTION_MAX \
+        and g.get("op") == accounts._slug(actionlog.keep_action(now))
+
+
 def config_suspicious(old: dict | None, new: dict | None) -> list[str]:
     """Las claves de config.json que cambiaron de una forma que pide cuenta (vacío: todo endurece o es contabilidad)."""
     try:
@@ -11702,7 +11714,8 @@ class Keeper:
         if service and key == "config":
             # K4: el guardián no gobierna la configuración: de lo que anuncia solo se adopta lo que no pide cuenta (lo que
             # endurece y la contabilidad); un cambio a mano que viaje con su escritura sigue sin adoptarse
-            held = config_suspicious(self.files.get("config"), cur)
+            held = [k for k in config_suspicious(self.files.get("config"), cur)
+                    if not _channel_keeps(g, k, self.files.get("config"), cur)]
             ok = not held
         elif service and key == "remote":
             ok = cur == self.files.get("remote") or _remote_hardens(self.files.get("remote"), cur)
@@ -12944,7 +12957,9 @@ class Keeper:
              "ses": ident[1], "since": now, "until": until, "b_since": nb, "b_until": nb + spec["seconds"],
              "reason": spec["reason"], "scope": spec["scope"], "origin": spec.get("origin"), "closed_by": None,
              "confirmed": None, **_session_anchor(pid, ident[1])}   # it ends with its session, as Arx's windows do
-        works = [x for x in self.windows if x.get("kind") == "work"][-(WORK_WINDOWS_KEPT - 1):]
+        works = [x for x in self.windows if x.get("kind") == "work"]
+        for old in [x for x in works if not _window_record_live(x, now)][:max(0, len(works) - WORK_WINDOWS_KEPT + 1)]:
+            works.remove(old)   # what makes room is what already closed, never an open one
         self.windows = [x for x in self.windows if x.get("kind") != "work"][-WINDOWS_KEPT:] + works + [w]
         self._event("work_window_opened", account=g["account"], id=w["id"], until=until, reason=spec["reason"])
         return {"ok": True, "id": w["id"], "until": until}
@@ -12974,9 +12989,13 @@ class Keeper:
         return {"ok": bool(done), "closed": done, **({} if done else {"why": "none"})}
 
     def _work_confirm(self, req: dict, pid) -> dict:
-        """The security officer says the window is that person's (its signals were a false alarm): with «decide»."""
+        """The security officer says the window is that person's (its signals were a false alarm): with a full pass of
+        «decide» given for confirming exactly that window."""
+        from arx import accounts
+        from arx.modules import workwin
         g = self._grant(req.get("grant"), pid)
-        if not g or g["perm"] != "decide":
+        if not g or not g["full"] or g["perm"] != "decide" or \
+                g["op"] != accounts._slug(workwin.confirm_action(req.get("id"))):
             return {"ok": False, "why": "grant"}
         for w in self.windows:
             if w.get("kind") == "work" and w.get("id") == str(req.get("id") or ""):

@@ -121,7 +121,9 @@ LEARNING_KINDS = frozenset({
     # rev auditreglas: una regla de rules.d que no carga deja sin auditd al arrancar, sea cual sea lo normal aquí
     "audit_rules_unfit",
     # 0.1.3 (F1, §9-5): las cuentas nuevas y los cambios de nivel se avisan también mientras Arx aprende
-    "account_new_powerful", "account_new", "account_level_changed"})
+    "account_new_powerful", "account_new", "account_level_changed",
+    # an account with signals that do not fit, and the work windows: they do not depend on what is normal here either
+    "account_suspicious", "work_window_opened", "work_window_closed"})
 # 0.1.3 (F1, §9-5): de las cuentas, a los canales va lo de nivel 2 o más (medio); lo de nivel 0-1 queda en el resumen
 ACCOUNT_PUSH_KINDS = frozenset({"account_new_powerful", "account_new", "account_level_changed", "work_window_opened",
                                 "work_window_closed"})
@@ -1868,6 +1870,7 @@ def _new_logins_only(findings: list[dict], base: dict) -> list[dict]:
     mismo acceso visto por `who` y por auth.log en el mismo barrido cuenta una vez.
 
     Un acceso de origen nuevo se juzga por CÓMO entró (M4): ver `_rate_login`."""
+    from arx.ai import privacy
     known = (base.get("sets") or {}).get("login_users")
     seen, out, stored, identities = set(), [], None, {}
     for f in findings:
@@ -1875,6 +1878,7 @@ def _new_logins_only(findings: list[dict], base: dict) -> list[dict]:
             if known is None or f.get("item") in known or f.get("item") in seen:
                 continue  # sin ese conjunto en la base (base antigua): no inundar de "nuevos"
             seen.add(f.get("item"))
+            privacy.note_login(f.get("item"))   # 0.1.3: where a person logs in from is never said outside in clear
             if stored is None:
                 stored = response.load_findings()
             f = _rate_login(f, [g for g in findings if g.get("kind") == "login_users" and g.get("item") == f["item"]],
@@ -2285,7 +2289,8 @@ def build_dossier(new: list[tuple[dict, dict]], base: dict) -> dict:
     }
 
 
-def _request_for_model(new: list[tuple[dict, dict]], base: dict, request: str, fence: str | None = None) -> str:
+def _request_for_model(new: list[tuple[dict, dict]], base: dict, request: str, fence: str | None = None,
+                       anon=None) -> str:
     """El expediente (datos NO fiables, con el bloque sin poder cerrarse desde dentro) y la petición. El redactor de
     secretos va SIEMPRE antes de mandar nada al LLM."""
     # 02-H8: las líneas de órdenes y los detalles (texto que escribe cualquiera) sin contraseñas ni blobs de llave; lo
@@ -2298,6 +2303,8 @@ def _request_for_model(new: list[tuple[dict, dict]], base: dict, request: str, f
         dossier[k] = redact.scrub_free(dossier.get(k))
     data = json.dumps(dossier, ensure_ascii=False, indent=1)
     data = data.encode("utf-8", "backslashreplace").decode("utf-8")  # rutas no UTF-8
+    if anon is not None:   # 0.1.3: with `ai.anonymize`, as the operator does (whoever asks restores the answer)
+        data = anon.text(data)
     # que nadie cierre el bloque desde dentro: se escapa DESPUÉS del filtro de secretos (tercera ronda, S-N1)
     # y con el sufijo aleatorio de esta petición, que citan las instrucciones del sistema (0.1.2, ia, verificación final)
     return redact.untrusted("telemetry", data, fence) + f"\n\n{request}"
@@ -2309,6 +2316,11 @@ def _text_budget_role(new: list[tuple[dict, dict]]) -> str | None:
     return None if any(f.get("sev") in ("crit", "high") for f, _o in new) else "triage"
 
 
+def _anonymizer(cfg: dict):
+    from arx.ai import privacy
+    return privacy.Anonymizer(privacy.anonymizes(cfg))
+
+
 def _assess_with_engine(new: list[tuple[dict, dict]], base: dict, cfg: dict) -> str | None:
     who = _batch_actors(new)
     if not _actors_budget_left(cfg, who):
@@ -2318,10 +2330,11 @@ def _assess_with_engine(new: list[tuple[dict, dict]], base: dict, cfg: dict) -> 
         if not eng.providers_in_order():
             return None
         fence = redact.nonce()
-        content = _request_for_model(new, base, ANALYSIS_REQUEST, fence)
+        anon = _anonymizer(cfg)
+        content = _request_for_model(new, base, ANALYSIS_REQUEST, fence, anon)
         _spend_budget(who)
         ans, _ = eng.ask([{"role": "user", "content": content}], system=redact.fenced(SYSTEM_PROMPT, fence))
-        return ans
+        return anon.restore(ans)
     except engine.ProviderError:
         return None
 
@@ -2344,14 +2357,15 @@ def _verdicts_with_engine(new: list[tuple[dict, dict]], base: dict, cfg: dict) -
         return []
     try:
         fence = redact.nonce()
-        content = _request_for_model(new, base, VERDICT_REQUEST.format(ids=", ".join(ids)), fence)
+        anon = _anonymizer(cfg)
+        content = _request_for_model(new, base, VERDICT_REQUEST.format(ids=", ".join(ids)), fence, anon)
         _spend_budget()
         obj, prov, how = eng.ask_json([{"role": "user", "content": content}], system=redact.fenced(SYSTEM_PROMPT, fence),
                                       schema=VERDICT_SCHEMA, name="verdicts")
     except engine.ProviderError:
         _count_verdicts(None, len(ids), 0, None)
         return []
-    verdicts = checked_verdicts(obj, set(ids))
+    verdicts = checked_verdicts(anon.restore(obj), set(ids))
     _count_verdicts(prov, len(ids), len(verdicts), how)
     return verdicts
 

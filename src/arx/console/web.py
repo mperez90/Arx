@@ -480,7 +480,8 @@ class _Handler(http.server.BaseHTTPRequestHandler):
             if not _AID_RE.fullmatch(aid) or action not in ACTIONS or not relay.valid_ref(action, ref) or \
                     (code and not re.fullmatch(r"[0-9]{6}", code)):
                 return self._json(400, {"error": "bad action"})
-            ok, out = c.w.queue_action(aid, action, ref, code, person=s.get("person"))
+            ok, out = c.w.queue_action(aid, action, ref, code, person=s.get("person"),
+                                       not_mine=action == "contain" and body.get("not_mine") is True)
             return self._json(200 if ok else 409, {"ok": ok, "queued": out} if ok else {"ok": False, "error": out})
         return self._json(404, {"error": "not found"})
 

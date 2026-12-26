@@ -73,6 +73,7 @@ ANCHOR_EVERY_S = 900
 ROTATE_BYTES = 16 << 20
 RETENTION_DAYS = 90
 RETENTION_MIN, RETENTION_MAX = 7, 3650
+RETENTION_KEY = "actions.retention_days"
 MAX_MB = 256
 MAX_MB_MIN, MAX_MB_MAX = 16, 65536
 REMIND_EVERY_S = 8 * 86400
@@ -3184,6 +3185,21 @@ def _status_json(now: float | None = None) -> dict:
     s = status(now=now)
     return {"days": s["days"], "bytes": s["bytes"], "max_bytes": s["max_bytes"], "oldest": iso(s["oldest"]),
             "next_due": iso(s["next_due"]), "expired": [k["name"] for k in s["expired"]], "files": s["files"]}
+
+
+def keep_action(days: int) -> str:
+    """The action an account authorizes to keep the log that many days (the same as with `arx config set`)."""
+    return f"config set {RETENTION_KEY} {int(days)}"
+
+
+def keep_longer(days: int, by: str) -> tuple[bool, str]:
+    """«Keep it longer», from a channel, with the code of its account already checked for this and nothing else: only
+    upwards (an old button never shortens what was set after it)."""
+    from arx.modules import config_cli
+    now = settings()["retention_days"]
+    if days <= now:
+        return False, tr("The account action log is kept {n} days already: nothing was changed.", n=now)
+    return config_cli.change(RETENTION_KEY, str(days), by=by, word_ok=lambda: True)
 
 
 def retention_cli(days: int | None = None, change=None) -> int:

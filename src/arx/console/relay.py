@@ -70,6 +70,12 @@ def _txt(v, n: int = 200) -> str:
     return printable(scrub(str(v if v is not None else "")))[:n]
 
 
+def _said(v, n: int = 200, cfg: dict | None = None) -> str:
+    """A text for the console (not a reference to act on): with ai.anonymize, no origin of a person in clear."""
+    from arx.ai import privacy
+    return _txt(privacy.for_channel(v, cfg), n)
+
+
 def _sensors() -> dict:
     out: dict = {}
     for name, fn in (("netnew", lambda: __import__("arx.modules.netnew", fromlist=["x"]).status().get("mode")),
@@ -114,8 +120,8 @@ def _users() -> list[dict]:
         from arx.modules import users
         accts = [a for a in users.inventory(users.context(), note=False) if a["level"] >= 1 or a["signals"]]
         return [{"name": _txt(a["name"], 32), "level": int(a["level"]), "level_name": _txt(a["level_name"], 20),
-                 "phrase": _txt(a["phrase"], 160), "because": _txt(a["because"], 200),
-                 "signals": [_txt(s.get("text"), 200) for s in a["signals"][:3]]} for a in accts[:USERS_MAX]]
+                 "phrase": _txt(a["phrase"], 160), "because": _said(a["because"], 200),
+                 "signals": [_said(s.get("text"), 200) for s in a["signals"][:3]]} for a in accts[:USERS_MAX]]
     return _users_cache.get("users", look, [])   # without the inventory, the rest of the summary
 
 
@@ -133,7 +139,7 @@ def _windows() -> list[dict]:
         n = {c: sum(1 for i in items if i.get("cls") == c and not i.get("accepted")) for c in "ABC"}
         out.append({"id": _txt(w.get("id"), 8), "account": _txt(w.get("account"), 32),
                     "since": int(float(w.get("since") or 0)), "until": int(float(w.get("until") or 0)),
-                    "reason": _txt(w.get("reason"), 200), "closed_by": _txt(w.get("closed_by"), 40),
+                    "reason": _said(w.get("reason"), 200), "closed_by": _txt(w.get("closed_by"), 40),
                     "signals": [_txt(x, 30) for x in ((rec.get(str(w.get("id"))) or {}).get("signals") or [])][:3],
                     "proposed": n["C"], "dangerous": n["B"], "attack": n["A"]})
     return out
@@ -146,17 +152,17 @@ def summary(url: str, cfg: dict | None = None) -> dict:
     try:
         from arx.modules import response
         s["pending"] = [{"id": _txt(p.get("id"), 16), "kind": _txt(p.get("kind"), 40), "sev": _txt(p.get("sev"), 8),
-                         "detail": _txt(p.get("detail")), "action": _txt(p.get("remediation"), 160),
+                         "detail": _said(p.get("detail"), cfg=cfg), "action": _said(p.get("remediation"), 160, cfg),
                          "at": _txt(p.get("created") or p.get("at"), 32)}
                         for p in response.list_pending()[:MAX_ITEMS]]
         # la referencia ENTERA (un id de cuarentena lleva el nombre del fichero); sin id, su IP o su cuenta
         s["undoable"] = [{"id": _txt(u.get("id") or u.get("ip") or u.get("user"), 200), "kind": _txt(u.get("kind"), 20),
-                          "detail": _txt(u.get("detail")), "until": _txt(u.get("until"), 32),
+                          "detail": _said(u.get("detail"), cfg=cfg), "until": _txt(u.get("until"), 32),
                           "since": _txt(u.get("since"), 32)}
                          for u in response.undoable()[:MAX_ITEMS]]
         # lo que una intrusión dejó bloqueado sin plazo y espera a que alguien decida (rc7)
         s["decisions"] = [{"group": _txt(e.get("group"), 100), "n": int(e.get("n") or 0),
-                           "detail": _txt("; ".join(e.get("details") or [])), "since": _txt(e.get("since"), 32)}
+                           "detail": _said("; ".join(e.get("details") or []), cfg=cfg), "since": _txt(e.get("since"), 32)}
                           for e in response.pending_decisions()[:MAX_ITEMS]]
         s["brake"] = bool(response.breaker_tripped())
     except Exception:  # noqa: BLE001
@@ -173,7 +179,7 @@ def summary(url: str, cfg: dict | None = None) -> dict:
     try:   # 0.1.2 (01-M2): lo que espera una confirmación (lo pedido por otro canal se confirma desde aquí)
         from arx.modules import confirm
         s["loosen"] = "confirm" if confirm.needed(cfg) else "code"
-        s["confirm"] = [{"id": _txt(e.get("id"), 12), "what": _txt(e.get("what")), "via": _txt(e.get("via"), 20),
+        s["confirm"] = [{"id": _txt(e.get("id"), 12), "what": _said(e.get("what"), cfg=cfg), "via": _txt(e.get("via"), 20),
                          "until": int(float(e.get("until") or 0))} for e in confirm.pending()[:MAX_ITEMS]]
     except Exception:  # noqa: BLE001
         pass
@@ -248,7 +254,7 @@ def _by() -> str:
     return f"console:{name}" if name else "console"
 
 
-def _do(action: str, ref: str) -> tuple[bool, str]:
+def _do(action: str, ref: str, not_mine: bool = False) -> tuple[bool, str]:
     from arx.modules import response
     if action == "undo":
         return response.undo(ref)
@@ -281,12 +287,11 @@ def _do(action: str, ref: str) -> tuple[bool, str]:
         return response.lift_blocks(ref, _by())
     if action == "contain":   # 0.1.3 (F5): the default items of the plan, as from the chat
         from arx.modules import contain
-        return True, contain.telegram(ref, "console", _by(), config.load_config())
+        return contain.chat(ref, "console", _by(), config.load_config(), not_mine=not_mine)
     if action == "work_close":   # closing it only hardens
-        from arx.modules import selfprotect
-        r = selfprotect.ask_gate({"op": "work_close", "id": ref, "by": _by()}) or {}
-        return bool(r.get("ok")), (tr("✓ Work window {id} closed. Its summary goes to whoever looks after security.",
-                                      id=ref) if r.get("ok") else tr("That work window was already closed."))
+        from arx import accounts
+        from arx.modules import workwin
+        return workwin.chat_close(ref, accounts.channel_account(_CHAN.get()), _by(), lambda perm: _check_code(None, perm))
     return False, tr("Unknown action.")
 
 
@@ -309,6 +314,7 @@ def handle(url: str, actions, cfg: dict | None = None) -> list[dict]:
     """Ejecuta las acciones que devolvió la consola de `url`. Devuelve los resultados (también quedan guardados
     para el latido siguiente). Revisión 0.1.2: una acción que falla por lo que sea (el disco lleno al apuntar el uso
     de un código, una petición que no se puede guardar) se rechaza y se sigue con las demás: nunca tumba el latido."""
+    from arx.ai import privacy
     if not isinstance(actions, list) or not actions:
         return []
     results, done = [], []
@@ -324,7 +330,8 @@ def handle(url: str, actions, cfg: dict | None = None) -> list[dict]:
         person = str(a.get("person") or "")
         tok = _CHAN.set(f"console:{person}" if _PERSON_RE.fullmatch(person) else "console")
         try:
-            results.append({"id": aid, **_one(url, a, on, cfg)})
+            r = _one(url, a, on, cfg)
+            results.append({"id": aid, **r, "msg": privacy.for_channel(r.get("msg"), cfg)})
         except Exception as e:  # noqa: BLE001 - lo que no se pudo hacer, no se hizo: se dice y se sigue
             results.append({"id": aid, "ok": False, "msg": tr("not done ({name})", name=type(e).__name__)})
         finally:
@@ -368,15 +375,12 @@ def _one(url: str, a: dict, on: bool, cfg: dict | None) -> dict:
         why = _check_code(code, "decide") if _CODE_RE.fullmatch(code) else tr("This needs your 6-digit code.")
         if why:
             return _refused(action, ref, why)
-        ok, msg = _do(action, ref)
+        ok, msg = _do(action, ref, a.get("not_mine") is True)
         _tell(url, action, ref, ok)
         return {"ok": bool(ok), "msg": _txt(msg, 800)}
     if action == "work_close":
-        why = _check_code(None, "window")
-        if why:
-            return _refused(action, ref, why)
         ok, msg = _do(action, ref)
-        return {"ok": bool(ok), "msg": _txt(msg, 400)}
+        return {"ok": True, "msg": _txt(msg, 400)} if ok else _refused(action, ref, _txt(msg, 400))
     if action in NEEDS_CODE and confirm.needed(cfg):
         # 0.1.2 (01-M2 y 01-M4): lo que afloja, pedido desde la consola, es una petición que se confirma por otro
         # camino. Por la consola ya no viaja ningún código: ni se pide ni se mira el que llegue

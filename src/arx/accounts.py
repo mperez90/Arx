@@ -658,7 +658,7 @@ def _activate_if_pending(name: str) -> None:
 
 
 def check_code(name: str, code: str, now: float | None = None, channel: str = LOCAL,
-               perm: str | None = None, seen=None) -> str | None:
+               perm: str | None = None, seen=None, action: str = "") -> str | None:
     """None si el código de esa cuenta vale (y lo gasta); si no, por qué. Los fallos cuentan por (cuenta, canal): un
     canal en espera no afecta a los demás, y un código rechazado por la espera no se gasta. `seen`: _clocks."""
     now, seen = _clocks(now, seen)
@@ -667,7 +667,7 @@ def check_code(name: str, code: str, now: float | None = None, channel: str = LO
     if state == "silent":
         return gate_silent_text()
     if state == "rules":   # 01-H2 y 01-L3: un solo verificador y un solo contador; el código vale una vez en total
-        r = _gate_code(name, code, perm or "activate", channel)   # un código solo, en la terminal: activar
+        r = _gate_code(name, code, perm or "activate", channel, action)   # un código solo, en la terminal: activar
         if not r or not r.get("ok"):
             return tr("wrong or already used code") if r and r.get("why") == "denied" else _gate_why(name, channel, r)
         _activate_if_pending(name)
@@ -1279,10 +1279,12 @@ def unbind_channel(channel: str) -> tuple[bool, str]:
     return True, tr("{c} no longer acts as the account {name}.", c=channel, name=name)
 
 
-def channel_check(channel: str, perm: str, code: str | None = None, now: float | None = None) -> tuple[str | None, str | None]:
+def channel_check(channel: str, perm: str, code: str | None = None, now: float | None = None,
+                  action: str = "") -> tuple[str | None, str | None]:
     """(None, cuenta) si la cuenta del canal tiene el permiso (y, si se da `code`, el código es suyo y nuevo);
     (por qué no, cuenta) si no. El permiso se mira ANTES que el código: un código no se gasta en lo que no se puede.
-    Un canal sin cuenta ligada (con cuentas en el servidor) lee y endurece sin código, y nada más."""
+    Un canal sin cuenta ligada (con cuentas en el servidor) lee y endurece sin código, y nada más. `action`: para qué
+    se da el código, si el gate tiene que saberlo."""
     name = channel_account(channel)
     if name is None:
         if not load()["accounts"]:
@@ -1294,7 +1296,7 @@ def channel_check(channel: str, perm: str, code: str | None = None, now: float |
     if perm not in perms_of(a):
         return tr("the account {a} has no «{p}» permission", a=name, p=perm), name
     if code is not None:
-        why = check_code(name, code, now, channel=channel, perm=perm)
+        why = check_code(name, code, now, channel=channel, perm=perm, **({"action": action} if action else {}))
         if why:
             return why, name
     return None, name

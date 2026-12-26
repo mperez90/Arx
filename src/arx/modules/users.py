@@ -2922,7 +2922,7 @@ def signals(a: dict, acc: dict, ctx: dict) -> list[dict]:
     others = [n for n in ctx["uids"].get(acc["uid"], []) if n != name]
     if others:
         out.append(_sig("uid_shared", tr("its uid {uid} is also used by {others}", uid=acc["uid"],
-                                         others=", ".join(others[:5]))))
+                                         others=", ".join(others[:5])), others=", ".join(sorted(others))))
     if a["access"]["password"] == "empty":
         out.append(_sig("empty_password", tr("its password is empty: anyone can log in as it")))
     if acc.get("long_line"):   # una cuenta escondida en una línea enorme (un GECOS de megas): glibc la acepta
@@ -2955,7 +2955,8 @@ def signals(a: dict, acc: dict, ctx: dict) -> list[dict]:
         st = _lstat(ctx["root"] + f)
         if st is not None and now - st.st_mtime < RECENT_KEYS_S:
             out.append(_sig("keys_recent", tr("its SSH keys changed {d} day(s) ago ({file})",
-                                              d=int((now - st.st_mtime) // 86400), file=f), file=f))
+                                              d=int((now - st.st_mtime) // 86400), file=f), file=f,
+                            changed=int(st.st_mtime)))
     sealed_files = (base.get("integrity_files") or {}) if (base.get("meta") or {}).get("sealed") else {}
     if sealed_files:
         from arx.modules import integrity
@@ -2988,7 +2989,7 @@ def signals(a: dict, acc: dict, ctx: dict) -> list[dict]:
         gap, when = max(gaps)
         if gap > DORMANT_S and now - when < ACTIVE_AGAIN_S:
             out.append(_sig("dormant", tr("it was inactive for {d} days and became active again on {day}",
-                                          d=int(gap // 86400), day=_day(when))))
+                                          d=int(gap // 86400), day=_day(when)), since=int(when)))
     pw = a["access"]["password"]
     empty_ok = pw != "empty" or str((ctx["sshd"] or {}).get("permitemptypasswords") or "no") == "yes"
     if a["level"] >= 3 and pw in ("set", "empty", "directory") and empty_ok and not a["access"]["expired"] \
@@ -3288,12 +3289,34 @@ def account_findings(ctx_factory=None, now: float | None = None, base: dict | No
 SAID_ELSEWHERE = frozenset({"new_account"})   # its own alert says it (account_new, account_new_powerful)
 
 
+# these are always about something in particular: without its evidence, what they say
+ABOUT = frozenset({"new_origin", "key_after_seal", "group_new", "dormant", "related"})
+FACT_RE = re.compile(r"[a-z0-9_]{1,40}(?:~[0-9a-f]{10})?")
+SHOWN_MAX = 4   # the signals an alert shows: «it is legitimate» takes those and no other
+
+
+def signal_fact(s: dict) -> str:
+    """What a signal says, to compare and to accept: its code and a digest of what it is about (the network of an
+    origin, the fingerprint of a key, a group, a file and when it changed). Accepting one says nothing of another."""
+    from arx.modules import authsvc
+    code, ev = str(s.get("code") or ""), dict(s.get("evidence") or {})
+    if ev.get("origin"):
+        ev["origin"] = str(authsvc.origin_net(ev["origin"]) or ev["origin"])
+    if not ev and code in ABOUT:
+        ev = {"text": s.get("text")}
+    if not ev:
+        return code
+    body = json.dumps(ev, sort_keys=True, ensure_ascii=False, default=str)
+    return f"{code}~{hashlib.sha256(body.encode('utf-8', 'surrogatepass')).hexdigest()[:10]}"
+
+
 def _signals_to_say(a: dict, e: dict) -> list[str] | None:
-    """The signals of the account to say now: those a person did not take as legitimate, when they are not the set
-    said last time (and `e` remembers the set)."""
-    codes = sorted({s["code"] for s in a["signals"]} - set(e.get("signals_ok") or []) - SAID_ELSEWHERE)
-    said, e["signals_said"] = e.get("signals_said"), codes
-    return codes if codes and codes != said else None
+    """The signals of the account to say now, as facts (signal_fact): those a person did not take as legitimate, when
+    they are not the set said last time (and `e` remembers the set)."""
+    facts = sorted({signal_fact(s) for s in a["signals"] if s["code"] not in SAID_ELSEWHERE}
+                   - set(e.get("signals_ok") or []))
+    said, e["signals_said"] = e.get("signals_said"), facts
+    return facts if facts and facts != said else None
 
 
 def suspicious_findings() -> list[dict]:
@@ -3315,23 +3338,29 @@ def suspicious_findings() -> list[dict]:
     return out
 
 
-def _suspicious_finding(a: dict, codes: list[str]) -> dict:
-    """An account with signals that do not fit: «contain the account» or «it is legitimate» (with the code)."""
-    texts = [s["text"] for s in a["signals"] if s["code"] in codes][:4]
+def _suspicious_finding(a: dict, facts: list[str]) -> dict:
+    """An account with signals that do not fit: «contain the account» or «it is legitimate» (with the code), which is
+    about the signals shown here."""
+    shown = {f: s["text"] for s in reversed(a["signals"]) if (f := signal_fact(s)) in facts}
+    codes = [f for f in facts if f in shown][:SHOWN_MAX]
+    texts = [shown[f] for f in codes]
+    if len(facts) > len(codes):
+        texts.append(tr("and {n} more (arx users explain {user})", n=len(facts) - len(codes), user=a["name"]))
     return {"sev": "high", "kind": "account_suspicious",
             "detail": tr("account {user} ({level}) has what does not fit: {list}", user=a["name"],
                          level=level_name(a["level"]), list="; ".join(texts)),
             "why": tr("signals like these are how a stolen or planted account shows: contain it, or say it is "
                       "legitimate"),
             "target": {"user": a["name"], "uid": a["uid"], "level": a["level"], "signals": codes},
-            "fp_key": f"account_suspicious|{a['name']}|{a['uid']}|{','.join(codes)}"}
+            "fp_key": f"account_suspicious|{a['name']}|{a['uid']}|{','.join(facts)}"}
 
 
 def accept_signals(name: str, codes: list[str], by: str) -> tuple[bool, str]:
-    """A person (with decide and their code) says those signals of the account are legitimate: they are not said
-    again, the account is still watched, and the incident log keeps who said it."""
+    """A person (with decide and their code) says those signals of the account are legitimate (`codes`, as
+    signal_fact gives them: that network, that key, that group): they are not said again, another one of the same kind
+    is, the account is still watched, and the incident log keeps who said it."""
     from arx.modules import response
-    codes = sorted({str(c) for c in codes if re.fullmatch(r"[a-z0-9_]{1,40}", str(c))})
+    codes = sorted({str(c) for c in codes if FACT_RE.fullmatch(str(c))})
     if not _NAME_RE.match(name or "") or not codes:
         return False, tr("Nothing to accept.")
     with config.locked(KNOWN_LOCK):
@@ -3341,11 +3370,11 @@ def accept_signals(name: str, codes: list[str], by: str) -> tuple[bool, str]:
             return False, tr("There is no account {name} on this server. See them all with:  /users", name=name)
         e["signals_ok"] = sorted(set(e.get("signals_ok") or []) | set(codes))
         config.write_json(_known_path(), k)
+    what = ", ".join(dict.fromkeys(c.partition("~")[0] for c in codes))
     response.record({"kind": "account_signals_accepted", "sev": "med", "account": name, "signals": codes, "by": by,
-                     "detail": tr("{by} said the signals {list} of {name} are legitimate", by=by, list=", ".join(codes),
-                                  name=name)})
-    return True, tr("✓ The signals {list} of {name} are taken as legitimate: they are not said again (Arx keeps "
-                    "watching the account).", list=", ".join(codes), name=name)
+                     "detail": tr("{by} said the signals {list} of {name} are legitimate", by=by, list=what, name=name)})
+    return True, tr("✓ The signals {list} of {name} are taken as legitimate: these are not said again, and any other "
+                    "is (Arx keeps watching the account).", list=what, name=name)
 
 
 def _new_account_finding(a: dict, win: dict, first_seen: str = "") -> dict:
@@ -3712,11 +3741,16 @@ def _explain_ai(a: dict, ctx: dict, cfg: dict | None = None, eng=None) -> dict |
     d = dossier(a, ctx)
     anon = privacy.Anonymizer(bool(((cfg.get("ai") or {}).get("anonymize"))))
     lg = a.get("logins") or {}
-    try:   # 0.1.3 (F5): the person's own origins, as net-N with their country if the reputation cache has it
+    # 0.1.3 (F5): the person's own origins, as net-N with their country if the reputation cache has it: every login of
+    # the records (the timeline takes from all of them, not from the summary) and what their keys are limited to
+    own = [*(lg.get("origins") or []), lg.get("last_origin"),
+           *(i.get("origin") for i in (ctx.get("logins") or {}).get(a["name"]) or []),
+           *(x.strip() for k in (a.get("access") or {}).get("keys") or [] for x in str(k.get("from") or "").split(","))]
+    try:
         from arx.modules import intel
-        anon.personal([*(lg.get("origins") or []), lg.get("last_origin")], intel.cached)
+        anon.personal(own, intel.cached)
     except Exception:  # noqa: BLE001 - without the cache, net-N alone
-        anon.personal([*(lg.get("origins") or []), lg.get("last_origin")])
+        anon.personal(own)
     fence = redact.nonce()
     data = redact.untrusted("telemetry", anon.text(ds.render(d)), fence)
     system = redact.fenced(EXPLAIN_SYSTEM.format(lang="Spanish" if lang() == "es" else "English"), fence)

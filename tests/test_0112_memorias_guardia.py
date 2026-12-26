@@ -108,6 +108,7 @@ REVIEWED = {
     "modules.smbwatch:_seen": STATE,
     "modules.snapshot:_index_cache": KEYED,
     "modules.trust:_memo": KEYED,
+    "ai.privacy:_seen": "los accesos que el guardián vio entrar, tal cual: un dato, no una respuesta; acotada",
     "modules.tablestate:_seen": "lo que había en la tabla, por su generación, y solo hasta cuándo vale",
     "modules.users:_claims_memo": KEYED,
     "modules.users:_signed_memo": "lo juzgado al momento, con su porqué: solo dura un inventario (se vacía al empezar)",

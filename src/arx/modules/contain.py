@@ -1379,7 +1379,11 @@ def _chat_lines(items: list[dict], marks: bool = True) -> list[str]:
 
 
 def telegram(name: str, code: str | None, by: str, cfg: dict | None = None, not_mine: bool = False) -> str:
-    """`/contain <account>`: the plan; with the code (checked by the caller), the default items applied. Who asks is
+    return chat(name, code, by, cfg, not_mine)[1]
+
+
+def chat(name: str, code: str | None, by: str, cfg: dict | None = None, not_mine: bool = False) -> tuple[bool, str]:
+    """(done, what to say). `/contain <account>`: the plan; with the code (checked by the caller), the default items applied. Who asks is
     the Arx account bound to the chat, as the server knows it: its own accounts are said and never by default; if Arx
     knows none, it asks (`notmine` says that one is not)."""
     account = by.partition(":")[2] if by.startswith(("telegram:", "console:")) else (
@@ -1387,28 +1391,35 @@ def telegram(name: str, code: str | None, by: str, cfg: dict | None = None, not_
     me = chat_requester(account)
     pl = plan(name, cfg, me=me)
     if pl.get("refusal"):
-        return preview_text(pl)
-    ask = "" if me["bound"] or not_mine else "\n" + tr(
+        return False, preview_text(pl)
+    ask = "" if me["bound"] or not_mine else "\n" + (tr(
         "Arx does not know which accounts of this server are yours (none bound to your Arx account). If {name} is not "
-        "yours, add  notmine  at the end:  /contain {name} <code> notmine", name=name)
+        "yours, tick «it is not mine» and send it again.", name=name) if by.partition(":")[0] == "console" else tr(
+        "Arx does not know which accounts of this server are yours (none bound to your Arx account). If {name} is not "
+        "yours, add  notmine  at the end:  /contain {name} <code> notmine", name=name))
     if code is None:
         head = tr("▸ Arx: containing {name} would do this (nothing has been changed):", name=printable(name))
-        return "\n".join([head] + _chat_lines(pl["items"]) + ["", tr(
+        return True, "\n".join([head] + _chat_lines(pl["items"]) + ["", tr(
             "[x] is applied with  /contain {name} <code>  (the code of your authenticator). The details, choosing items "
             "and what could lock you out, only on the server:  arx users contain {name}", name=name)]) + ask
     if (cfg or {}).get("observe_only"):
-        return tr("Arx is in its test mode (observe_only): it applies nothing.")
+        return False, tr("Arx is in its test mode (observe_only): it applies nothing.")
     if ask:
-        return tr("Nothing was changed.") + ask
-    todo, _problems = chosen(pl, None)
+        return False, tr("Nothing was changed.") + ask
+    todo, problems = chosen(pl, None)
+    if not todo:
+        return False, "\n".join([tr("Nothing was changed."), tr("There is nothing of {name} to contain from here; the "
+                                 "details, on the server:  arx users contain {name}", name=name), *problems])
     rep = apply(pl, todo, by, cfg)
     ok = [x for x in rep["done"] if x["ok"]]
     bad = [x for x in rep["done"] if not x["ok"]]
     kinds = {i["id"]: i for i in todo}
-    lines = [tr("Account {name} contained:", name=name)]
+    lines = [tr("Account {name} contained:", name=name) if ok else
+             tr("Account {name} was NOT contained: nothing of the plan could be done.", name=name)]
     lines += ["✓ " + x for x in _chat_lines([kinds[d["id"]] for d in ok if d["id"] in kinds], marks=False)]
     lines += ["⚠ " + x for x in _chat_lines([kinds[d["id"]] for d in bad if d["id"] in kinds], marks=False)]
     if any(d["id"] == "sudo" for d in bad):
         lines.append("⚠ " + tr("sudo still lets it run something: the lock keeps it from using it"))
-    lines.append(tr("The details and how to undo it, on the server:  arx users contain {name} --undo", name=name))
-    return "\n".join(lines)
+    lines.append(tr("The details and how to undo it, on the server:  arx users contain {name} --undo", name=name) if ok
+                 else tr("The details, on the server:  arx users contain {name}", name=name))
+    return bool(ok), "\n".join(lines)

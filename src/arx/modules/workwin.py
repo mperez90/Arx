@@ -123,6 +123,11 @@ def grant_action(spec: dict) -> str:
     return f"window open {hashlib.sha256(body.encode()).hexdigest()[:12]}"
 
 
+def confirm_action(wid) -> str:
+    """The action of confirming that window and no other."""
+    return f"window confirm {printable(str(wid or ''))[:16]}"
+
+
 ERRORS = {
     "reason": N_("say why, in 8 to 200 characters:  --reason \"…\""),
     "duration": N_("the time is from 5 minutes to 8 hours (for example  --for 2h)"),
@@ -175,10 +180,16 @@ def _ask(req: dict):
     return selfprotect.ask_gate(req, limit=1 << 18)
 
 
-def windows() -> list[dict]:
-    """The work windows the gate knows (open and closed), as the guardian gets them."""
+def windows() -> list[dict] | None:
+    """The work windows the gate knows (open and closed), as the guardian gets them; None if it does not answer."""
     r = _ask({"op": "windows"}) or {}
-    return [w for w in r.get("windows") or [] if isinstance(w, dict) and w.get("kind") == "work"]
+    if not isinstance(r.get("windows"), list):
+        return None
+    return [w for w in r["windows"] if isinstance(w, dict) and w.get("kind") == "work"]
+
+
+def _live(w: dict, now: float) -> bool:
+    return not w.get("closed_by") and float(w.get("until") or 0) > now
 
 
 def run(args) -> int:
@@ -216,7 +227,7 @@ def run(args) -> int:
     if cmd == "accept":
         return _accept(args.id, args.numbers, args.witness)
     if cmd == "confirm":
-        creds = accounts.authorize_creds("decide", f"window confirm {printable(args.id)[:16]}")
+        creds = accounts.authorize_creds("decide", confirm_action(args.id))
         if creds is None:
             return 1
         r = _ask({"op": "work_confirm", "id": args.id, **(creds.gate or {})}) or {}
@@ -254,10 +265,13 @@ def run(args) -> int:
 
 
 # ── what whoever looks after security is told: the opening, and the summary when it closes ─────────────────────────
-SUMMARY_KEEP_S = 86400   # a window closed longer ago than this is not summed up again
+SUMMARY_KEEP_S = 86400   # a summary goes on in the sweeps this long after it was first said (it is alerted once)
+SILENT_S = 600           # past its time by this much and with a gate that does not answer, a window is taken as closed
+RESTARTED = "arx:restart"
 KEEP_S = 30 * 86400      # how long the record of a window is kept (review and accept)
 ITEMS_MAX = 500
-_summaries: dict[str, str] = {}
+_summaries: dict[str, dict] = {}   # the summaries that could not be written down (a full disk): not worked out again
+_met: set[str] = set()             # the windows this process saw first: one of before belongs to another guardian
 STATE = "work-windows.json"
 LOCK = "work-windows"
 
@@ -307,7 +321,8 @@ def _update(fn) -> None:
         d = d if isinstance(d, dict) else {}
         fn(d)
         now = time.time()
-        for wid in [k for k, v in d.items() if not isinstance(v, dict) or now - float(v.get("until") or 0) > KEEP_S]:
+        for wid in [k for k, v in d.items() if not isinstance(v, dict) or now - float(v.get("until") or 0)
+                    > (KEEP_S if v.get("summed_at") else 2 * KEEP_S)]:   # what was not summed up yet, a while more
             d.pop(wid, None)
         config.write_json(_state_path(), d)
 
@@ -458,6 +473,27 @@ def _in_scope(f: dict, scope: dict, acts: list[dict]) -> bool:
     return False
 
 
+# where a unit goes before the one its package brought
+UNIT_DIRS_FIRST = ("/etc/systemd/system.control", "/run/systemd/system.control", "/run/systemd/transient",
+                   "/etc/systemd/system", "/run/systemd/system", "/usr/local/lib/systemd/system")
+
+
+def _unit_of_package(unit: str) -> bool:
+    """Is the unit that runs the one a package brought? A file of the same name that goes before it is not."""
+    from arx.modules import contain, pkgdb
+    name = re.sub(r"@[^/]*\.(?=[a-z]+$)", "@.", unit)   # an instance: the file is its template's
+    for n in {unit, name}:
+        for d in UNIT_DIRS_FIRST:
+            p = f"{d}/{n}"
+            if os.path.lexists(p):
+                try:
+                    if not pkgdb.owner(os.path.realpath(p)):
+                        return False
+                except Exception:  # noqa: BLE001 - not known: it is not taken as a package's
+                    return False
+    return contain._packaged_unit(name) is True
+
+
 def classify(f: dict, w: dict, acts: list[dict]) -> str:
     """A, B, C or D for a finding raised while the window was open (see the classes above). In doubt, upwards."""
     from arx import kinds
@@ -480,7 +516,7 @@ def classify(f: dict, w: dict, acts: list[dict]) -> str:
         work = bool(unit) and not any(a.get("what") == "service_create" and (a.get("object") or {}).get("unit") == unit
                                       for a in acts)
         work = work and any(a.get("what") in ("service_change", "service_cmd") for a in acts
-                            if (a.get("object") or {}).get("unit") == unit)
+                            if (a.get("object") or {}).get("unit") == unit) and _unit_of_package(unit)
     elif kind in ("executables", "unexpected_exec", "processes"):
         work = prov.get("verified") is True or (t.get("uid") not in (None, 0, "0"))
     elif kind == "account_level_changed":
@@ -497,24 +533,50 @@ def classify(f: dict, w: dict, acts: list[dict]) -> str:
     return "C" if _in_scope(f, w.get("scope") or {}, acts) else "D"
 
 
-def _open_windows(now: float) -> list[dict]:
-    return [w for w in windows() if w.get("id") and float(w.get("until") or 0) > now - 600]
+def _meet(ws: list[dict]) -> dict:
+    """The records of the windows, with one made for each window seen for the first time: its signals, worked out from
+    what came before it."""
+    rec = load_state()
+    new = {}
+    for w in ws:
+        wid = str(w["id"])
+        if isinstance(rec.get(wid), dict):
+            continue
+        hist = [{"t": v.get("since"), "net": v.get("net")} for v in rec.values()
+                if isinstance(v, dict) and v.get("account") == w.get("account")]
+        origin = _session_origin(w.get("ses"))
+        new[wid] = {**_record(w), "net": _net(origin) if origin else None,
+                    "signals": signals(w, hist, _logins(_unix_user(w.get("loginuid"))), origin)}
+        _met.add(wid)
+    if new:
+        def put(d):
+            for wid, r in new.items():
+                d.setdefault(wid, r)
+        try:
+            _update(put)
+        except OSError:   # a full disk: what follows does not depend on it (nothing is kept out of the alerts then)
+            pass
+    return {**rec, **new}
 
 
 def classify_sweep(findings: list[dict], outcomes: list[dict], now: float | None = None) -> None:
     """For the guardian, after each finding was handled as always: its class in the window of the session that did it.
     C is kept out of the separate alerts (it goes into the summary) unless the window has signals nobody confirmed; B
-    is said at once to security whatever the threshold. Nothing is accepted and no detection is turned off."""
+    is said at once to security whatever the threshold. Nothing is accepted and no detection is turned off. Only while
+    the window is open: what comes after it closed is as always. And nothing is kept out that was not written down for
+    the summary first."""
     now = time.time() if now is None else now
-    ws = _open_windows(now)
+    ws = [w for w in windows() or [] if w.get("id") and _live(w, now)]
     if not ws:
         return
     from arx.modules import response
     acts_of = {}
     for w in ws:
         acts_of[w["id"]] = _session_actions(w, until=max(float(w.get("until") or 0), now))
-    rec = load_state()
+    rec = _meet(ws)
     got: dict[str, dict] = {}
+    quiet: list[tuple[dict, str]] = []
+    full: set[str] = set()
     for f, o in zip(findings, outcomes):
         if str(f.get("kind") or "").startswith("work_window_"):
             continue
@@ -522,13 +584,20 @@ def classify_sweep(findings: list[dict], outcomes: list[dict], now: float | None
             cls = classify(f, w, acts_of[w["id"]])
             if cls == "D":
                 continue
-            signed = bool((rec.get(w["id"]) or {}).get("signals")) and not w.get("confirmed")
+            r = rec.get(w["id"]) or {}
+            # with signals nobody confirmed, or with its summary already said, nothing waits for the summary
+            aloud = bool(r.get("signals")) and not w.get("confirmed") or bool(r.get("summed_at"))
             fp = o.get("fp") or response.fingerprint(f)
-            got.setdefault(w["id"], {})[fp] = {"cls": cls, "kind": f.get("kind"), "sev": f.get("sev"),
-                                               "detail": str(f.get("detail") or "")[:300], "at": now,
-                                               "set": bool(f.get("set"))}
-            if cls == "C" and not signed:
-                o["windowed"] = w["id"]
+            had, mine = (rec.get(w["id"]) or {}).get("items") or {}, got.setdefault(w["id"], {})
+            fits = fp in had or fp in mine or len(had.keys() | mine.keys()) < ITEMS_MAX
+            if fits:
+                mine[fp] = {**(had.get(fp) or {}), "cls": cls, "kind": f.get("kind"), "sev": f.get("sev"),
+                            "detail": str(f.get("detail") or "")[:300],
+                            "at": (had.get(fp) or {}).get("at") or now, "set": bool(f.get("set"))}
+            else:   # the list of the window is full: said like any other
+                full.add(w["id"])
+            if cls == "C" and not aloud and fits:
+                quiet.append((o, w["id"]))
             elif cls in ("B", "C"):
                 f["window_class"] = cls
             f["detail"] = str(f.get("detail") or "") + " · " + tr("in the work window {id} of {account}", id=w["id"],
@@ -540,9 +609,11 @@ def classify_sweep(findings: list[dict], outcomes: list[dict], now: float | None
                 w = next(x for x in ws if x["id"] == wid)
                 r = d.setdefault(wid, _record(w))
                 r["items"] = {**(r.get("items") or {}), **items}
-                if len(r["items"]) > ITEMS_MAX:
-                    r["items"] = dict(list(r["items"].items())[-ITEMS_MAX:])
+                if wid in full:
+                    r["full"] = True
         _update(put)
+    for o, wid in quiet:   # written down: from here on it is the summary that says it
+        o["windowed"] = wid
 
 
 def _record(w: dict) -> dict:
@@ -584,7 +655,8 @@ def _alerts_between(since: float, until: float) -> list[str]:
 
 HOW = {None: N_("it expired"), "session": N_("closed from its session"), "another": N_("another one was opened"),
        "contained": N_("the account was contained"), "session_ended": N_("its session ended"),
-       "codes_revoked": N_("the codes of its Arx account were taken back")}
+       "codes_revoked": N_("the codes of its Arx account were taken back"),
+       RESTARTED: N_("Arx or the server restarted, and a window does not outlive that")}
 
 
 def summary(w: dict, rec: dict | None = None) -> str:
@@ -622,57 +694,89 @@ def summary(w: dict, rec: dict | None = None) -> str:
         ours = sum(1 for fp in alerts if fp in items)
         lines.append(tr("High or critical alerts while it was open: {mine} of that session, {other} not", mine=ours,
                         other=len(alerts) - ours))
+    if rec.get("full"):
+        lines.append(tr("There was more than the {n} its list keeps: the rest was said as any other alert", n=ITEMS_MAX))
     if items:
         lines.append(tr("To review and accept, on the server:  sudo arx window review {id}", id=w.get("id")))
     lines.append(tr("The detail, on the server:  arx users actions {user}", user=printable(user)))
     return "\n".join(lines)
 
 
+def _outlived(w: dict, now: float) -> dict:
+    """A window opened under a guardian of before: a restart closes it (asked to the gate, which closes it for the
+    guardian and nobody else)."""
+    r = _ask({"op": "work_close", "id": w["id"], "by": RESTARTED}) or {}
+    return {**w, "until": min(float(w.get("until") or now), now), "closed_by": RESTARTED} if r.get("ok") else w
+
+
+def _lost(wid: str, r: dict, now: float, silent: bool) -> dict:
+    """The window of a record the gate no longer has (it restarted, or the server did), closed: at its time or now,
+    and never after the server started again (the numbers of its session are given to others then)."""
+    from arx.modules import opwrites
+    since, until = float(r.get("since") or 0), min(float(r.get("until") or now), now)
+    boot = now - opwrites.boot_now()
+    if since < boot < until:
+        until = boot
+    return {**{k: r.get(k) for k in ("account", "loginuid", "ses", "since", "reason", "scope")}, "id": wid,
+            "until": until, "closed_by": None if silent else RESTARTED}
+
+
 def findings(now: float | None = None) -> list[dict]:
     """For the guardian's sweep: each work window when it opens (said at once, with «contain the account» and «close
-    the window», higher with signals of a stolen account) and, once it has closed, its summary. The same window gives
-    the same fingerprint every sweep: it is said once."""
+    the window», higher with signals of a stolen account) and, once it has closed, its summary: also of the one a
+    restart of the gate, of the guardian or of the server ended. The same window gives the same fingerprint every
+    sweep: it is said once."""
     now = time.time() if now is None else now
     out = []
-    rec = load_state()
-    new = {}
-    for w in windows():
-        wid = str(w.get("id") or "")
-        if not wid:
+    known = windows()
+    ws = [w for w in known or [] if w.get("id")]
+    rec = _meet(ws)
+    ended = []
+    for w in ws:
+        wid = str(w["id"])
+        if _live(w, now) and wid not in _met:
+            w = _outlived(w, now)
+        if not _live(w, now):
+            ended.append(w)
             continue
+        r = rec[wid]
         user = _unix_user(w.get("loginuid"))
-        until = float(w.get("until") or 0)
-        r = rec.get(wid)
-        if r is None:   # the first time the guardian sees it: its signals, from what came before
-            hist = [{"t": v.get("since"), "net": v.get("net")} for v in rec.values()
-                    if isinstance(v, dict) and v.get("account") == w.get("account")]
-            origin = _session_origin(w.get("ses"))
-            r = new[wid] = {**_record(w), "net": _net(origin) if origin else None,
-                            "signals": signals(w, hist, _logins(user), origin)}
-        target = {"user": user, "account": w.get("account"), "window": wid, "loginuid": w.get("loginuid"),
-                  "ses": w.get("ses")}
-        if until > now:
-            sig = [tr(SIGNAL_TEXT[x]) for x in r.get("signals") or [] if x in SIGNAL_TEXT]
-            out.append({"kind": "work_window_opened", "sev": "high" if sig and not w.get("confirmed") else "med",
-                        "detail": tr("{account} ({user}) opened a work window until {until} UTC for: {reason} · scope: "
-                                     "{scope}", account=printable(str(w.get("account") or "?")),
-                                     user=printable(str(user or w.get("loginuid"))), until=_clock(until),
-                                     reason=printable(str(w.get("reason") or "")),
-                                     scope=_scope_text(w.get("scope") or {}))
-                        + ("" if not sig else " · ⚠ " + ", ".join(sig)),
-                        "target": target, "fp_key": f"work_window_opened|{wid}"})
-        elif now - until < SUMMARY_KEEP_S:
-            text = _summaries.get(wid)
-            if text is None:
-                text = _summaries[wid] = summary(w, r)
-            out.append({"kind": "work_window_closed", "sev": "med", "detail": text, "target": target,
-                        "fp_key": f"work_window_closed|{wid}"})
-    if new:
+        sig = [tr(SIGNAL_TEXT[x]) for x in r.get("signals") or [] if x in SIGNAL_TEXT]
+        out.append({"kind": "work_window_opened", "sev": "high" if sig and not w.get("confirmed") else "med",
+                    "detail": tr("{account} ({user}) opened a work window until {until} UTC for: {reason} · scope: "
+                                 "{scope}", account=printable(str(w.get("account") or "?")),
+                                 user=printable(str(user or w.get("loginuid"))), until=_clock(float(w["until"])),
+                                 reason=printable(str(w.get("reason") or "")), scope=_scope_text(w.get("scope") or {}))
+                    + ("" if not sig else " · ⚠ " + ", ".join(sig)),
+                    "target": _target(wid, w), "fp_key": f"work_window_opened|{wid}"})
+    have = {str(w["id"]) for w in ws}
+    ended += [_lost(wid, r, now, known is None) for wid, r in rec.items()
+              if isinstance(r, dict) and wid not in have and not r.get("summed_at")
+              and (known is not None or now - float(r.get("until") or 0) > SILENT_S)]
+    done = {}
+    for w in ended:
+        wid = str(w["id"])
+        if not rec[wid].get("summed_at") and wid not in _summaries:
+            done[wid] = {"summed_at": now, "summary": summary(w, rec[wid]), "until": float(w.get("until") or now)}
+    if done:
         def put(d):
-            for wid, r in new.items():
-                d.setdefault(wid, r)
-        _update(put)
+            for wid, x in done.items():
+                d.setdefault(wid, rec[wid]).update(x)
+        try:
+            _update(put)
+        except OSError:
+            _summaries.update(done)   # said all the same, from memory
+    for wid, r in rec.items():
+        r = {**r, **(done.get(wid) or _summaries.get(wid) or {})} if isinstance(r, dict) else {}
+        if r.get("summed_at") and 0 <= now - float(r["summed_at"]) < SUMMARY_KEEP_S:
+            out.append({"kind": "work_window_closed", "sev": "med", "detail": str(r.get("summary") or ""),
+                        "target": _target(wid, r), "fp_key": f"work_window_closed|{wid}"})
     return out
+
+
+def _target(wid: str, w: dict) -> dict:
+    return {"user": _unix_user(w.get("loginuid")), "account": w.get("account"), "window": wid,
+            "loginuid": w.get("loginuid"), "ses": w.get("ses")}
 
 
 # ── O7 · review and accept, on the server ────────────────────────────────────
@@ -680,9 +784,17 @@ def review_list(wid: str) -> tuple[list[tuple[str, dict]], str]:
     """The proposed (C) and the dangerous (B) of a window, numbered as shown, and the witness of that exact list."""
     r = load_state().get(wid) or {}
     items = sorted(((fp, i) for fp, i in (r.get("items") or {}).items() if i.get("cls") in ("B", "C")
-                    and not i.get("accepted")), key=lambda x: (x[1].get("cls") != "C", float(x[1].get("at") or 0)))
+                    and not i.get("accepted")), key=_review_order)
+    return items, _witness(items)
+
+
+def _review_order(x: tuple[str, dict]):
+    return x[1].get("cls") != "C", float(x[1].get("at") or 0)
+
+
+def _witness(items: list[tuple[str, dict]]) -> str:
     body = json.dumps([[fp, i.get("cls")] for fp, i in items], separators=(",", ":"))
-    return items, hashlib.sha256(body.encode()).hexdigest()[:12]
+    return hashlib.sha256(body.encode()).hexdigest()[:12]
 
 
 def _review(wid: str) -> int:
@@ -781,28 +893,67 @@ def chat_mine(account: str | None, now: float | None = None) -> str:
     return "\n".join(lines)
 
 
-def chat_review(wid: str) -> str:
-    """«See the list»: what a window proposes and what was said at once, by kind and numbered as on the server, with
-    the witness of that exact list (accepting all of it is a request, confirmed from somewhere else)."""
+CHAT_REVIEW_MAX = 30   # what a message of the chat shows of a window at a time
+
+
+def _chat_pages(wid: str) -> dict[int, list[tuple[str, dict]]]:
+    """What a window has to review, in the pages a chat shows, without what was accepted already. The pages do not move
+    when something of another one is accepted; an empty one is not there."""
+    r = load_state().get(wid) or {}
+    every = sorted(((fp, i) for fp, i in (r.get("items") or {}).items() if i.get("cls") in ("B", "C")), key=_review_order)
+    pages = {n // CHAT_REVIEW_MAX + 1: every[n:n + CHAT_REVIEW_MAX] for n in range(0, len(every), CHAT_REVIEW_MAX)}
+    left = {n: [x for x in p if not x[1].get("accepted")] for n, p in pages.items()}
+    return {n: p for n, p in left.items() if p}
+
+
+def _page_of(ref: str) -> tuple[str, int, dict[int, list[tuple[str, dict]]]]:
+    """«<window>» or «<window>:<page>» → the window, the page to show (that one, or the next with something) and all."""
+    wid, _, n = str(ref).partition(":")
+    pages = _chat_pages(wid)
+    n = int(n) if n.isdigit() else 1
+    return wid, next((p for p in sorted(pages) if p >= n), min(pages, default=0)), pages
+
+
+def chat_review(ref: str) -> str:
+    """«See the list»: what a window proposes and what was said at once, by kind and numbered as on the server, a page
+    at a time and saying how much is left out of it (accepting what a page proposes is a request, confirmed from
+    somewhere else)."""
     from arx.redact import for_chat
-    items, witness = review_list(wid)
-    if not items:
+    wid, page, pages = _page_of(ref)
+    if not pages:
         return tr("Nothing left to review in the window {id}.", id=for_chat(wid))
-    lines = [tr("▸ Window {id}: {n} to review (witness {w})", id=for_chat(wid), n=len(items), w=witness)]
-    for n, (_fp, i) in enumerate(items[:30], 1):
+    number = {fp: n for n, (fp, _i) in enumerate(review_list(wid)[0], 1)}
+    shown, total = pages[page], len(number)
+    lines = [tr("▸ Window {id}: {n} to review (witness {w})", id=for_chat(wid), n=total, w=_witness(shown))]
+    for fp, i in shown:
         mark = tr("proposed") if i.get("cls") == "C" else tr("dangerous: only one by one")
-        lines.append(f"  {n}. [{mark}] " + for_chat(str(i.get("kind") or "?")) + f" ({i.get('sev') or '?'})")
+        lines.append(f"  {number[fp]}. [{mark}] " + for_chat(str(i.get("kind") or "?")) + f" ({i.get('sev') or '?'})")
+    if len(shown) < total:
+        lines.append(tr("  Shown: {n} of {total}. Accepting from here takes only what this message proposes.",
+                        n=len(shown), total=total))
     lines.append(tr("The detail and one by one, on the server:  sudo arx window review {id}", id=for_chat(wid)))
     return "\n".join(lines)
 
 
+def chat_review_offers(ref: str) -> list[dict]:
+    """The buttons under a page of the list, once it has been shown: accept what it proposes, and the next page."""
+    wid, page, pages = _page_of(ref)
+    out = []
+    if any(i.get("cls") == "C" for _fp, i in pages.get(page) or []):
+        out.append({"action": "window_accept", "ref": f"{wid}:{_witness(pages[page])}"})
+    following = [n for n in pages if n > page]
+    if following:
+        out.append({"action": "window_list", "ref": f"{wid}:{min(following)}", "text": tr("📋 See the next ones")})
+    return out
+
+
 def accept_all(wid: str, witness: str, by: str) -> tuple[bool, str]:
-    """All that is proposed (C) in the exact list someone saw, accepted the way it always is, by `by`."""
+    """All that is proposed (C) in the exact page of the list someone saw, accepted the way it always is, by `by`."""
     from arx.modules import response
-    items, now_witness = review_list(wid)
-    if witness != now_witness:
+    seen = next((p for p in _chat_pages(wid).values() if _witness(p) == witness), None)
+    if seen is None:
         return False, tr("The list changed since it was seen: nothing was accepted. Look at it again.")
-    chosen = [(fp, i) for fp, i in items if i.get("cls") == "C"]
+    chosen = [(fp, i) for fp, i in seen if i.get("cls") == "C"]
     done = [fp for fp, _i in chosen if response.accept(fp, by=by)]
     if done:
         def put(d):
@@ -811,3 +962,39 @@ def accept_all(wid: str, witness: str, by: str) -> tuple[bool, str]:
         _update(put)
     return bool(done), tr("Accepted {n} of {m} proposed in the window {id}; the rest follows its own path.",
                           n=len(done), m=len(chosen), id=wid)
+
+
+def chat_close(wid: str, account: str | None, by: str, may) -> tuple[bool, str]:
+    """Closing a window from a channel, in the name of the Arx account of whoever asks: its own, with «window»; the one
+    of another, with «decide». `may(perm)`: None, or why not."""
+    if may("decide"):
+        if (no := may("window")):
+            return False, no
+        r = _ask({"op": "work_list"}) or {}
+        owner = next((w.get("account") for w in r.get("windows") or [] if w.get("id") == wid), None)
+        if owner is None:
+            return False, tr("That work window was already closed.")
+        if not account or owner != account:
+            return False, tr("That work window is not yours: whoever looks after security closes it with  /window close "
+                             "<id>")
+    if (_ask({"op": "work_close", "id": wid, "by": by}) or {}).get("ok"):
+        return True, tr("✓ Work window {id} closed. Its summary goes to whoever looks after security.", id=wid)
+    return False, tr("That work window was already closed.")
+
+
+def may_of(by: str):
+    """`may` for chat_close, from who presses a button («telegram:<account>», «console:<account>»)."""
+    from arx import accounts
+
+    def may(perm: str) -> str | None:
+        if not accounts.exist():
+            return None
+        name = account_of(by)
+        if perm in accounts.perms_of(accounts.load()["accounts"].get(name or "")):
+            return None
+        return tr("the account {a} has no «{p}» permission", a=name or "—", p=perm)
+    return may
+
+
+def account_of(by: str) -> str | None:
+    return str(by).partition(":")[2] or None

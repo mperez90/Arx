@@ -15243,8 +15243,6 @@ ES = {
         'la cuenta {user} ({level}) tiene lo que no encaja: {list}',
     'signals like these are how a stolen or planted account shows: contain it, or say it is legitimate':
         'señales así son como se nota una cuenta robada o plantada: contenla, o di que es legítima',
-    '✓ The signals {list} of {name} are taken as legitimate: they are not said again (Arx keeps watching the account).':
-        '✓ Las señales {list} de {name} se toman como legítimas: no se vuelven a decir (Arx sigue vigilando la cuenta).',
     'Nothing to accept.':
         'Nada que aceptar.',
     '{by} said the signals {list} of {name} are legitimate':
@@ -15279,4 +15277,28 @@ ES = {
         'cerrada',
     'the package manager does not answer, it may be a unit of a package: only if you name it':
         'el gestor de paquetes no contesta, puede ser una unidad de un paquete: solo si la nombras',
+    'Arx or the server restarted, and a window does not outlive that':
+        'Arx o el servidor se reinició, y una ventana no pasa de ahí',
+    'There was more than the {n} its list keeps: the rest was said as any other alert':
+        'Hubo más de los {n} que guarda su lista: lo demás se avisó como cualquier otro aviso',
+    '  Shown: {n} of {total}. Accepting from here takes only what this message proposes.':
+        '  Se enseñan {n} de {total}. Aceptar desde aquí toma solo lo que propone este mensaje.',
+    '📋 See the next ones':
+        '📋 Ver los siguientes',
+    'and {n} more (arx users explain {user})':
+        'y {n} más (arx users explain {user})',
+    '✓ The signals {list} of {name} are taken as legitimate: these are not said again, and any other is (Arx keeps watching the account).':
+        '✓ Las señales {list} de {name} se dan por legítimas: estas no se repiten, y cualquier otra sí se avisa (Arx sigue vigilando la cuenta).',
+    'The account action log is kept {n} days already: nothing was changed.':
+        'El registro de acciones de cuentas ya se guarda {n} días: no se cambió nada.',
+    'Whoever asked for it first may no longer decide: nothing was reverted. Ask for it again.':
+        'Quien lo pidió primero ya no puede decidir: no se revirtió nada. Pídelo otra vez.',
+    'Arx does not know which accounts of this server are yours (none bound to your Arx account). If {name} is not yours, tick «it is not mine» and send it again.':
+        'Arx no sabe qué cuentas de este servidor son tuyas (ninguna ligada a tu cuenta de Arx). Si {name} no es tuya, marca «no es mía» y envíalo otra vez.',
+    'There is nothing of {name} to contain from here; the details, on the server:  arx users contain {name}':
+        'No hay nada de {name} que contener desde aquí; el detalle, en el servidor:  arx users contain {name}',
+    'Account {name} was NOT contained: nothing of the plan could be done.':
+        'NO se contuvo la cuenta {name}: no se pudo hacer nada del plan.',
+    'The details, on the server:  arx users contain {name}':
+        'El detalle, en el servidor:  arx users contain {name}',
 }

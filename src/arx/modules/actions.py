@@ -156,16 +156,29 @@ def offers(finding: dict, outcome: dict) -> list[dict]:
         out.append({"action": "user_card", "ref": user, **ctx})
     if user and finding.get("kind") == "account_suspicious" and t.get("signals"):   # it loosens: a request, with code
         out.insert(1, {"action": "legit", "ref": f"{user}:{','.join(t['signals'])}", **ctx})
-    if finding.get("kind") == "work_window_closed" and t.get("window"):   # what it proposes: see it, then accept
+    if finding.get("kind") == "work_window_closed" and t.get("window"):   # see it; accepting comes under what is shown
         from arx.modules import workwin
-        items, witness = workwin.review_list(str(t["window"]))
-        if items:
+        if workwin.review_list(str(t["window"]))[0]:
             out.append({"action": "window_list", "ref": str(t["window"]), **ctx})
-        if any(i.get("cls") == "C" for _fp, i in items):
-            out.append({"action": "window_accept", "ref": f"{t['window']}:{witness}", **ctx})
     if fp and finding.get("sev") in ("high", "crit"):
         out.append({"action": "keep", "ref": fp, "bfp": finding.get("bfp"), **ctx})
     return out
+
+
+def after(entry: dict) -> list[dict]:
+    """The buttons under the answer of a button, about what it has just shown."""
+    if entry.get("action") != "window_list":
+        return []
+    from arx.modules import workwin
+    ctx = {k: entry.get(k) for k in ("fp", "sev", "kind", "detail")}
+    return [{**ctx, **o} for o in workwin.chat_review_offers(str(entry.get("ref") or ""))]
+
+
+def grant_action(entry: dict) -> str:
+    """What the code of that button is given for, when the gate has to know it (a setting); «» for the rest."""
+    from arx.modules import actionlog
+    ref = str(entry.get("ref") or "")
+    return actionlog.keep_action(int(ref)) if entry.get("action") == "keep_longer" and ref.isdigit() else ""
 
 
 def issue(offer: dict, now: float | None = None) -> str:
@@ -213,6 +226,8 @@ def perm_for(entry: dict) -> str:
     0.1.2: confirmar una petición de otro canal pide el permiso de esa petición (pausar es «maintain»)."""
     if entry.get("action") in READ_ONLY:
         return "read"
+    if entry.get("action") == "work_close":   # whose window it is decides (workwin.chat_close, when it is done)
+        return "read"
     if entry.get("action") == "keep_longer":   # a setting: configure, with the code
         return "configure"
     if entry.get("action") == "confirm":
@@ -238,7 +253,7 @@ def describe(entry: dict) -> str:
             "contain": tr("contain the account {user}", user=entry.get("ref")),
             "work_close": tr("close the work window {ref}", ref=entry.get("ref")),
             "user_card": tr("see the card of {user}", user=entry.get("ref")),
-            "window_list": tr("see what the window {ref} proposes", ref=entry.get("ref")),
+            "window_list": tr("see what the window {ref} proposes", ref=str(entry.get("ref") or "").partition(":")[0]),
             "window_accept": tr("accept all that the window {ref} proposes, in the list that was seen",
                                 ref=str(entry.get("ref") or "").partition(":")[0]),
             "legit": tr("take the signals of {user} as legitimate", user=str(entry.get("ref") or "").partition(":")[0]),
@@ -328,7 +343,7 @@ def execute(token: str, by: str, code_ok: bool = False, now: float | None = None
         return confirm.run(ref, via=str(by).split(":", 1)[0], by=by, now=now)
     if action == "contain":   # 0.1.3: the code was checked by whoever called (needs_code); the default items applied
         from arx.modules import contain
-        return True, contain.telegram(ref, "button", by, config.load_config())
+        return contain.chat(ref, "button", by, config.load_config())
     if action == "user_card":
         from arx.modules import users
         return True, users.chat_user(ref)
@@ -336,10 +351,10 @@ def execute(token: str, by: str, code_ok: bool = False, now: float | None = None
         from arx.modules import workwin
         return True, workwin.chat_review(ref)
     if action == "keep_longer":   # 0.1.3 (F5): it keeps more, nothing goes; through the configuration, as always
-        from arx.modules import actionlog, config_cli
+        from arx.modules import actionlog
         if not ref.isdigit() or not actionlog.RETENTION_MIN <= int(ref) <= actionlog.RETENTION_MAX:
             return False, tr("Unknown action.")
-        return config_cli.change("actions.retention_days", ref, by=by)
+        return actionlog.keep_longer(int(ref), by)
     if action == "expired_how":   # taking days out of the log needs a pass of an Arx account, on the server
         return True, tr("On the server, with your Arx account:  sudo arx users expired export  (to a file)  ·  sudo arx "
                         "users expired mail --to <address>  ·  or keep them longer:  sudo arx users retention --days N")
@@ -352,11 +367,8 @@ def execute(token: str, by: str, code_ok: bool = False, now: float | None = None
         wid, _, witness = ref.partition(":")
         return workwin.accept_all(wid, witness, by)
     if action == "work_close":   # 0.1.3: the gate closes it for the guardian (it only hardens)
-        from arx.modules import selfprotect
-        r = selfprotect.ask_gate({"op": "work_close", "id": ref, "by": by}) or {}
-        if r.get("ok"):
-            return True, tr("✓ Work window {id} closed. Its summary goes to whoever looks after security.", id=ref)
-        return False, tr("That work window was already closed.")
+        from arx.modules import workwin
+        return workwin.chat_close(ref, workwin.account_of(by), by, workwin.may_of(by))
     if action == "remote_cancel":   # cancelar endurece: sin código
         from arx.modules import remote
         return remote.cancel(ref, by)

@@ -28,7 +28,7 @@ TEXTY = {"str", "printable", "printable_lines", "md_escape", "scrub", "scrub_fre
          "split"}
 # los nombres de listas que esas salidas acotan (cuántos elementos, no cuánto texto)
 LISTS = {"argv", "dests", "out", "rows", "hits", "past", "ev", "only", "worst", "events", "integrity_pending",
-         "signals", "trusted"}
+         "signals", "trusted", "changed"}
 
 
 def _fname(call: ast.Call) -> str:

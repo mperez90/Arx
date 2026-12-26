@@ -312,9 +312,12 @@ def _api(cfg: dict, method: str, payload: dict, post=_post, timeout: int = 15) -
     return post(f"{base}/bot{token}/{method}", payload, timeout=timeout)
 
 
-def _reply(cfg: dict, chat_id, text: str, post=_post) -> None:
+def _reply(cfg: dict, chat_id, text: str, post=_post, keyboard: dict | None = None) -> None:
+    from arx.ai import privacy
+    text = privacy.for_channel(text, cfg)   # 0.1.3: with ai.anonymize, no origin of a person leaves in clear
     _api(cfg, "sendMessage", {"chat_id": chat_id, "text": redact.cut(text, 3900),
-                              "disable_web_page_preview": True}, post)
+                              "disable_web_page_preview": True,
+                              **({"reply_markup": keyboard} if keyboard else {})}, post)
 
 
 # ── códigos ──────────────────────────────────────────────────────────────────
@@ -347,13 +350,13 @@ def _may(perm: str) -> str | None:
     return (tr("Not allowed: {why}.", why=why)) if why else None
 
 
-def _check_code(code: str, now: float | None = None, perm: str = "decide") -> str | None:
+def _check_code(code: str, now: float | None = None, perm: str = "decide", action: str = "") -> str | None:
     """None si el código vale; si no, por qué. Un código usado no sirve dos veces. Con cuentas (rc14), el código es
     el de la cuenta ligada al chat y esa cuenta necesita `perm`. El código va con la hora; las esperas, con el tiempo
     observado (arx.throttle)."""
     from arx import accounts
     if accounts.exist():
-        why, _name = accounts.channel_check(_chan(), perm, code, now)
+        why, _name = accounts.channel_check(_chan(), perm, code, now, **({"action": action} if action else {}))
         return (tr("Nothing was done: {why}.", why=why)) if why else None
     seen = obstime.reading() if now is None else now
     now = time.time() if now is None else now
@@ -531,16 +534,15 @@ def _m7_day() -> str:
 def _accounts_day(new: dict, changed: list) -> str:
     """Las cuentas del día en una línea: las nuevas y los cambios de nivel (con su nivel), hasta 6 de cada."""
     from arx.modules import users
-    from arx.redact import printable
 
     def lv(n):
         return users.level_name(n) if isinstance(n, int) and n in users.LEVELS else "?"
     parts = []
     if new:
-        names = [f"{printable(u)[:32]} ({lv(n)})" for u, n in list(new.items())[:6]]
+        names = [f"{redact.cut(u, 32, show=True)} ({lv(n)})" for u, n in list(new.items())[:6]]
         parts.append(tr("new: {names}", names=", ".join(names) + (" …" if len(new) > 6 else "")))
     if changed:
-        moves = [f"{printable(u)[:32]} ({lv(a)} → {lv(b)})" for u, a, b in changed[:6]]
+        moves = [f"{redact.cut(u, 32, show=True)} ({lv(a)} → {lv(b)})" for u, a, b in changed[:6]]
         parts.append(tr("level changes: {moves}", moves=", ".join(moves) + (" …" if len(changed) > 6 else "")))
     return tr("Accounts: {parts} (arx users)", parts=" · ".join(parts))
 
@@ -629,7 +631,7 @@ def handle_text(text: str, cfg: dict, now: float | None = None) -> str:
         return _informe()
     if cmd == "/revert":   # 0.1.3 (F5): the marked of the plan, confirmed by its fingerprint and the code
         from arx.modules import revert
-        if args[:1] and args[0] in ("approve", "aprobar"):
+        if args and args[0] in ("approve", "aprobar"):
             if len(args) != 3:
                 return tr("Usage: /revert approve <id> <code>")
             problem = _check_code(args[2], now, "decide")
@@ -673,16 +675,13 @@ def handle_text(text: str, cfg: dict, now: float | None = None) -> str:
         return tr("✓ Work window {id} closed. Its summary goes to whoever looks after security.", id=args[1]) \
             if r.get("ok") else tr("That work window was already closed.")
     if cmd == "/window":   # the work windows; closing one only hardens
-        from arx.modules import selfprotect, workwin
+        from arx import accounts
+        from arx.modules import workwin
         if not args:
             return workwin.chat_windows()
         if args[0] not in ("close", "cerrar") or len(args) != 2:
             return tr("Usage: /window [close <id>]")
-        if (no := _may("window")):
-            return no
-        r = selfprotect.ask_gate({"op": "work_close", "id": args[1], "by": _by()}) or {}
-        return tr("✓ Work window {id} closed. Its summary goes to whoever looks after security.", id=args[1]) \
-            if r.get("ok") else tr("That work window was already closed.")
+        return workwin.chat_close(args[1], accounts.channel_account(_chan()), _by(), _may)[1]
     if cmd == "/actions":   # 0.1.3 (F2): what an account did, by kind; the detail stays on the server
         from arx.modules import actionlog
         return actionlog.chat_text(args[0] if args else None)
@@ -819,7 +818,8 @@ def _set_awaiting(token: str | None, now: float | None = None) -> None:
 def _confirm_with_code(token: str, code: str, now: float | None = None) -> str:
     from arx.modules import actions
     entry = actions.peek(token, now)
-    problem = _check_code(code, now, actions.perm_for(entry) if entry else "decide")
+    what = actions.grant_action(entry) if entry else ""
+    problem = _check_code(code, now, actions.perm_for(entry) if entry else "decide", **({"action": what} if what else {}))
     if problem:
         return problem
     _set_awaiting(None, now)
@@ -863,7 +863,7 @@ def _on_button_as(cfg: dict, cq: dict, msg: dict, chat, post, now: float | None)
         pass
     data = str(cq.get("data") or "")
     token = data[2:] if data.startswith("a:") else ""
-    entry = actions.peek(token, now)
+    entry, under = actions.peek(token, now), None
     if entry is None:
         answer = tr("That button expired or was already used. Nothing was done.")
     elif (no := _may(actions.perm_for(entry))):
@@ -874,6 +874,7 @@ def _on_button_as(cfg: dict, cq: dict, msg: dict, chat, post, now: float | None)
     else:
         try:
             _ok, answer = actions.execute(token, by=_by(), now=now)
+            under = notify.keyboard(actions.after(entry), cfg) if _ok else None
         except Exception as e:  # noqa: BLE001 - un botón roto no para el canal
             answer = tr("Could not handle it ({name}).", name=type(e).__name__)
     if entry is not None and msg.get("message_id") is not None and not actions.needs_code(entry):
@@ -882,7 +883,7 @@ def _on_button_as(cfg: dict, cq: dict, msg: dict, chat, post, now: float | None)
                                                  "reply_markup": {"inline_keyboard": []}}, post)
         except Exception:  # noqa: BLE001
             pass
-    _reply(cfg, chat, answer, post)
+    _reply(cfg, chat, answer, post, under)
     return 1
 
 

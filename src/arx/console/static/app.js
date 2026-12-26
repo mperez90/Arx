@@ -58,6 +58,7 @@ const TX = {
   more: ["Older", "Anteriores"], minSev: ["Minimum severity", "Gravedad mínima"], kind: ["Kind", "Tipo"],
   why: ["Why", "Por qué"], action: ["Response", "Respuesta"], sensors: ["Sensors", "Sensores"],
   person: ["{p}", "{p}"], users: ["Accounts", "Usuarios"], windows: ["Work windows", "Ventanas"], contain: ["Contain", "Contener"],
+  notMine: ["It is not mine (it is not an account I use on that server)", "No es mía (no es una cuenta que yo use en ese servidor)"],
   work_close: ["Close", "Cerrar"], signals: ["Signals", "Señales"], until: ["Until", "Hasta"],
   reason: ["Reason", "Motivo"], proposed: ["Proposed", "Propuesto"], dangerous: ["Said at once", "Avisado al momento"],
   open: ["open", "abierta"], codeContain: ["Your 6-digit code (containing an account always asks for it)",
@@ -423,18 +424,22 @@ function askAction(h, action, ref) {
   const code = needsCode ? el("input", { type: "text", inputmode: "numeric", maxlength: 6, autocomplete: "one-time-code",
                                          placeholder: action === "confirm" ? t("codeConsole") :
                                            action === "contain" ? t("codeContain") : t("code") }) : null;
+  // contener: el servidor no contiene la cuenta de quien lo pide; si no sabe cuáles son las suyas, se dice aquí
+  const notMine = action === "contain" ? el("input", { type: "checkbox" }) : null;
   const err = el("div", { class: "error" });
   const close = () => d.classList.add("hidden");
   const send = async () => {
     const r = ref !== null ? ref : refInput.value.trim();
     const c = code ? code.value.trim() : "";
     if (needsCode && !/^\d{6}$/.test(c)) { err.textContent = t("badCode"); return; }
-    const out = await api("POST", "/api/action", { id: h.id, action, ref: r, code: c }).catch(() => null);
+    const out = await api("POST", "/api/action", { id: h.id, action, ref: r, code: c,
+      ...(notMine && notMine.checked ? { not_mine: true } : {}) }).catch(() => null);
     if (out && out.status === 200) { err.className = "ok"; err.textContent = t("queued"); setTimeout(close, 2500); }
     else err.textContent = (out && out.data.error) || "error";
   };
   d.append(el("div", { class: "card" }, el("h2", {}, t(action) + (ref ? " · " + ref : "")),
-    el("p", { class: "muted" }, h.host), asks ? el("p", { class: "muted" }, t("willAsk")) : null, refInput, code, err,
+    el("p", { class: "muted" }, h.host), asks ? el("p", { class: "muted" }, t("willAsk")) : null, refInput, code,
+    notMine ? el("label", { class: "muted" }, notMine, " " + t("notMine")) : null, err,
     el("div", { class: "row" }, el("button", { class: "btn", on: { click: close } }, t("cancel")),
       el("button", { class: "btn primary", on: { click: send } }, t("send")))));
   d.classList.remove("hidden");

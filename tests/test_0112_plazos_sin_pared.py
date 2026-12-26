@@ -43,13 +43,13 @@ REVIEWED = {
     ("modules/telegram.py", 'now - float(v.get("at") or 0) < ASKED_KEEP_S]'):
         "presentation: who wrote in the group in the last days, for arx status; nothing is decided with it",
     ("modules/workwin.py", 'or [] if float(w.get("until") or 0) > now]'): GATE_UNTIL,
-    ("modules/workwin.py", "if until > now:"): GATE_UNTIL,
     ("modules/selfprotect.py", "and _window_wall_until(w, now_l) > now_l - 86400]}"): GATE_UNTIL,
     ("modules/report.py", "if now - at <= days * 86400:"):
         "how far back the report looks in the incident log; one with a time ahead of the clock is not left out",
-    ("modules/workwin.py", "elif now - until < SUMMARY_KEEP_S:"): GATE_UNTIL,
     ("modules/workwin.py", 'if float(w.get("until") or 0) > now and not w.get("closed_by")'): GATE_UNTIL,
-    ("modules/workwin.py", 'now - float(v.get("until") or 0) > KEEP_S'):
+    ("modules/workwin.py", 'now - float(r.get("until") or 0) > SILENT_S'):
+        "when the summary is said if the gate does not answer; what comes after it is alerted as always",
+    ("modules/workwin.py", 'if not isinstance(v, dict) or now - float(v.get("until") or 0)'):
         "housekeeping: the record of a window already over is forgotten; nothing is decided with it",
     ("modules/vitals.py", 'now - d["ok_since"] < DETECTOR_OK_S'):
         "strict on purpose: with the wall moved back a detector stays unproven longer, never proven sooner",

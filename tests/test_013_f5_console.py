@@ -64,7 +64,7 @@ class TheActions(unittest.TestCase):
                 mock.patch.object(relay, "_by", return_value="console:sec"), \
                 mock.patch.object(relay, "_tell"), mock.patch.object(relay, "_refused",
                                                                       side_effect=lambda a, r, w: {"ok": False, "msg": w}), \
-                mock.patch.object(contain, "telegram", return_value="Cuenta bob contenida") as ct:
+                mock.patch.object(contain, "chat", return_value=(True, "Cuenta bob contenida")) as ct:
             no = self._one("contain", "bob")
             self.assertFalse(no["ok"])
             ct.assert_not_called()
@@ -73,13 +73,13 @@ class TheActions(unittest.TestCase):
         self.assertEqual(chk.call_args[0], ("123456", "decide"))
         self.assertEqual(ct.call_args[0][:3], ("bob", "console", "console:sec"))
 
-    def test_closing_a_window_hardens_with_the_window_permission(self):
+    def test_closing_a_window_needs_no_code_and_decide_for_the_one_of_another(self):
         with mock.patch.object(relay, "_check_code", return_value=None) as chk, \
                 mock.patch.object(relay, "_by", return_value="console:sec"), \
                 mock.patch.object(selfprotect, "ask_gate", return_value={"ok": True}) as g:
             r = self._one("work_close", "ab12cd34")
         self.assertTrue(r["ok"])
-        self.assertEqual(chk.call_args[0], (None, "window"))
+        self.assertEqual(chk.call_args[0], (None, "decide"))
         self.assertEqual(g.call_args[0][0], {"op": "work_close", "id": "ab12cd34", "by": "console:sec"})
 
     def test_the_chat_plan_knows_who_asks_from_the_console(self):

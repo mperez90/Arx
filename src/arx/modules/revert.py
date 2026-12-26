@@ -1196,6 +1196,9 @@ def cli(name: str, do_apply: bool = False, items: str | None = None, yes: bool =
         if not second or second == who:
             print(tr("⚠ This needs a second Arx account to approve it (revert.double_approval): nothing was changed."))
             return 1
+        if not _still_decides(str(who)):
+            print("⚠ " + tr("Whoever asked for it first may no longer decide: nothing was reverted. Ask for it again."))
+            return 1
     rep = apply(pl, todo, who if isinstance(who, str) else "root")
     for d in rep["done"]:
         print(("  ✓ " if d["ok"] else "  ⚠ ") + f"{d['id']}: {printable(str(d.get('done') or ''))}")
@@ -1301,6 +1304,14 @@ def chat_apply(name: str, fp: str, by: str, cfg: dict | None = None, now: float 
     return all(d["ok"] for d in rep["done"]), "\n".join(lines)
 
 
+def _still_decides(name: str) -> bool:
+    """Does the account that gave the first approval still have «decide», now that it is going to be done?"""
+    from arx import accounts
+    if not accounts.exist():
+        return True
+    return "decide" in accounts.perms_of(accounts.load()["accounts"].get(name))
+
+
 def chat_approve(aid: str, by: str, cfg: dict | None = None) -> tuple[bool, str]:
     """The second approval: another person (never the one who asked), and the plan still the one that was shown."""
     cfg = config.load_config() if cfg is None else cfg
@@ -1320,6 +1331,8 @@ def chat_approve(aid: str, by: str, cfg: dict | None = None) -> tuple[bool, str]
     if not todo or fingerprint(pl, todo) != e["fp"]:
         return False, tr("The plan changed since it was shown: nothing was reverted. This is it now:") + "\n" + \
             chat_plan(e["name"], cfg=cfg, pl=pl)
+    if not _still_decides(str(e.get("by") or "").partition(":")[2]):
+        return False, tr("Whoever asked for it first may no longer decide: nothing was reverted. Ask for it again.")
     from arx.redact import for_chat
     rep = apply(pl, todo, f"{e['by']}+{by}")
     lines = [for_chat(tr("Reverted of {name} (approved by two people):", name=e["name"]))]

@@ -103,7 +103,7 @@ class TheCommands(unittest.TestCase):
         with mock.patch.object(selfprotect, "ask_gate", return_value={"ok": True}) as g:
             with mock.patch.object(telegram, "_may", side_effect=lambda perm: None):
                 ok = telegram.handle_text("/ventana cerrar ab12cd34", {}, 1_800_000_000.0)
-            with mock.patch.object(telegram, "_may", side_effect=lambda perm: "No." if perm == "window" else None):
+            with mock.patch.object(telegram, "_may", side_effect=lambda perm: "No." if perm != "read" else None):
                 no = telegram.handle_text("/ventana cerrar ab12cd34", {}, 1_800_000_000.0)
         self.assertIn("ab12cd34 cerrada", ok)
         self.assertEqual(no, "No.")
@@ -140,13 +140,15 @@ class TheButtons(unittest.TestCase):
         self._fill()
         offers = self._offers("work_window_closed", sev="med", window="ab12cd34", user="ana")
         self.assertIn("window_list", offers)
-        self.assertIn("window_accept", offers)
+        self.assertNotIn("window_accept", offers)                              # it comes under the list, once seen
+        under = [o["action"] for o in actions.after({"action": "window_list", "ref": "ab12cd34"})]
+        self.assertEqual(under, ["window_accept"])
         self.assertEqual(actions.perm_for({"action": "window_list"}), "read")
         self.assertIn("window_accept", actions.LOOSEN)                        # confirmed from somewhere else
         workwin._update(lambda d: d["ab12cd34"]["items"].pop("fpC"))           # only what is dangerous: one by one
         offers = self._offers("work_window_closed", sev="med", window="ab12cd34", user="ana")
         self.assertIn("window_list", offers)
-        self.assertNotIn("window_accept", offers)
+        self.assertEqual(actions.after({"action": "window_list", "ref": "ab12cd34"}), [])
         self._fill()
         self.assertTrue(actions.needs_code({"action": "window_accept"}))
         t = workwin.chat_review("ab12cd34")

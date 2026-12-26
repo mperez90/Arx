@@ -87,9 +87,24 @@ class TheClasses(Isolated):
 
     def test_a_unit_it_changed_is_work_and_one_it_made_is_not(self):
         f = {"kind": "services", "item": "cups.service"}
-        self.assertEqual(self.cls(f, [_act("service_cmd", unit="cups.service")]), "C")
-        self.assertEqual(self.cls(f, [_act("service_create", unit="cups.service"),
-                                      _act("service_cmd", unit="cups.service")]), "B")
+        with mock.patch.object(workwin, "_unit_of_package", return_value=True):
+            self.assertEqual(self.cls(f, [_act("service_cmd", unit="cups.service")]), "C")
+            self.assertEqual(self.cls(f, [_act("service_create", unit="cups.service"),
+                                          _act("service_cmd", unit="cups.service")]), "B")
+        with mock.patch.object(workwin, "_unit_of_package", return_value=False):    # made before, started now
+            self.assertEqual(self.cls(f, [_act("service_cmd", unit="cups.service")]), "B")
+
+    def test_the_unit_of_a_package_is_the_one_that_runs(self):
+        from arx.modules import contain, pkgdb
+        d = tempfile.mkdtemp(dir=self.d)
+        with mock.patch.object(workwin, "UNIT_DIRS_FIRST", (d,)), \
+                mock.patch.object(contain, "_packaged_unit", side_effect=lambda u: u in ("cups.service", "x@.service")), \
+                mock.patch.object(pkgdb, "owner", return_value=None):
+            self.assertTrue(workwin._unit_of_package("cups.service"))
+            self.assertTrue(workwin._unit_of_package("x@tty1.service"))
+            self.assertFalse(workwin._unit_of_package("own.service"))
+            open(os.path.join(d, "cups.service"), "w", encoding="utf-8").close()   # one of the same name, before it
+            self.assertFalse(workwin._unit_of_package("cups.service"))
 
     def test_whose_by_the_process_or_by_what_it_did(self):
         f = {"kind": "unexpected_exec", "target": {"pid": 4242, "uid": 1001}}
@@ -105,8 +120,9 @@ class TheClasses(Isolated):
         f = {"kind": "services", "item": "cups.service"}
         acts = [_act("service_cmd", unit="cups.service"), _act("service_cmd", unit="nginx.service")]
         scope = {"units": ["cups*"], "paths": [], "packages": []}
-        self.assertEqual(self.cls(f, acts, scope=scope), "C")
-        self.assertEqual(self.cls({"kind": "services", "item": "nginx.service"}, acts, scope=scope), "D")
+        with mock.patch.object(workwin, "_unit_of_package", return_value=True):
+            self.assertEqual(self.cls(f, acts, scope=scope), "C")
+            self.assertEqual(self.cls({"kind": "services", "item": "nginx.service"}, acts, scope=scope), "D")
 
 
 class TheSweep(Isolated):

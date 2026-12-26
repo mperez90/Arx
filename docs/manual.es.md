@@ -981,7 +981,9 @@ el registro de incidentes con quién lo ordenó. Desde Telegram, `/contener depl
 `/contener deploy <código>` aplica lo marcado por defecto, con el código de la cuenta de Arx asociada al chat; los
 detalles, elegir elementos y lo que podría dejarte fuera, solo en el servidor. Un aviso sobre una cuenta que puede
 hacerse con el servidor (sube de nivel, una cuenta nueva con poder, una ventana de trabajo que se abre) lleva el botón
-**Contener la cuenta**, que pide el mismo código. `/acciones deploy` dice lo que hizo en los últimos 7 días, por tipo.
+**Contener la cuenta**, que pide el mismo código. La consola web también contiene con ese código; si Arx no sabe qué
+cuentas del servidor son tuyas, marca ahí que esta no lo es (en Telegram, `ajena` al final). La respuesta dice si se hizo
+o por qué no. `/acciones deploy` dice lo que hizo en los últimos 7 días, por tipo.
 
 Las cuentas del servidor que son tuyas nunca se contienen por defecto desde el chat. Arx las aprende de la sesión desde
 la que creas o das de alta tu cuenta de Arx (`arx account init` y `enroll`) y de cada una desde la que autorizas algo;
@@ -1015,7 +1017,7 @@ gestor de paquetes; una pertenencia a un grupo o una cuenta vuelven a como estab
 que escucha en un puerto que abrió se para (antes se guarda su programa); un contenedor que arrancó se para,
 conservando la imagen. Antes de tocar nada, Arx guarda una copia de cómo está ahora. Cada paso entra en `arx undo`, y
 `--undo` lo vuelve a poner todo. Con `revert.double_approval`, quitar un paquete o volver a crear una cuenta necesita
-una segunda cuenta de Arx.
+una segunda cuenta de Arx, y la primera tiene que seguir teniendo `decide` en el momento de hacerlo.
 
 ### 5.2 `arx recon`: el mapa del servidor
 
@@ -1568,7 +1570,8 @@ se sigue reutilizando un veredicto ya dado. Cuando se gasta el 30 % de lo bajo y
 lo dice: lo grave y lo crítico siguen yendo al modelo. Quien provoca alertas para gastar tu clave se topa con estos límites; el aviso de
 gasto inusual lo dice. Usa también una clave solo para Arx con límite de gasto en tu proveedor. Opcional: `ai.models.triage`
 y `ai.models.decision` (un modelo barato para clasificar y uno fuerte para decidir) y `ai.anonymize` (las cuentas, el
-nombre del servidor y las IP internas salen como fichas). Con `ai.deliberation: true`, lo alto y lo crítico pasa
+nombre del servidor, las IP internas y las direcciones desde las que entran las personas salen como fichas; estas últimas
+tampoco van en los avisos de los canales ni en la consola web). Con `ai.deliberation: true`, lo alto y lo crítico pasa
 también por un segundo modelo (de otro proveedor si configuraste otro; `ai.models.second` elige su modelo), con el
 mismo expediente: si no coinciden en el veredicto o en la acción, solo sigue lo que se puede deshacer y lo demás se te
 pregunta.
@@ -1681,7 +1684,7 @@ Las claves:
 | `actions.max_mb` | 16–65536 | 256 | tope de tamaño del registro de acciones por cuenta, en MiB: Arx avisa al 80 %; pasado, se van primero las líneas de poco valor y luego lo que llegó a su plazo; nunca por debajo de lo que ocupa |
 | `actions.retention_days` | 7–3650 | 90 | días que guarda el registro de acciones por cuenta; Arx lo recuerda cada 8 días y pregunta antes de borrar (5.1.4) |
 | `accounts.require_key` | true / false | false (true en una instalación nueva) | lo crítico pide a todas las cuentas la firma de una llave; una cuenta sin llave no hace nada crítico hasta que da de alta una (7.12) |
-| `ai.anonymize` | true / false | false | los nombres de cuenta, el del servidor y las IP internas van al modelo como marcadores |
+| `ai.anonymize` | true / false | false | los nombres de cuenta, el del servidor, las IP internas y las direcciones desde las que entran las personas van al modelo como marcadores; esas direcciones tampoco salen en los canales ni en la consola web |
 | `ai.critical_reserve` | 0–0.9 | 0.2 | parte de cada tope diario que solo pueden usar los incidentes críticos |
 | `ai.daily_calls` | 10–1000000 | 400 | el mismo tope duro en consultas al modelo al día |
 | `ai.daily_tokens` | 10000–1000000000000 | 2000000 | el mismo tope duro en tokens al día (todos los modelos, también los que no tienen precio) |
@@ -2039,7 +2042,9 @@ sudo arx window confirm ab12cd34           # es esa persona (decide)
 La ventana es de la sesión que la abrió: su identidad de login y su sesión de auditoría, del núcleo. Otra sesión de la
 misma cuenta, una tarea programada u otro servicio no están dentro. Un motivo, de 5 minutos a 8 horas, y un alcance
 opcional de unidades, rutas y paquetes; Arx, sus cuentas y las puertas del servidor (sudoers, PAM, sshd, llaves,
-passwd) nunca entran en un alcance. Se cierra al vencer, a mano, al abrir otra y al contener la cuenta.
+passwd) nunca entran en un alcance. Se cierra al vencer, a mano, al abrir otra, al contener la cuenta y cuando Arx o el
+servidor se reinician (para seguir, se abre otra). Se cierre como se cierre, su resumen se envía, y lo que la sesión hace
+después se avisa como siempre.
 
 Arx sigue vigilando como siempre, y nada de lo hecho en una ventana se acepta solo:
 
@@ -2047,16 +2052,18 @@ Arx sigue vigilando como siempre, y nada de lo hecho en una ventana se acepta so
 |---|---|---|
 | A · ataque | todo lo que Arx llama ataque, y todo tipo que no esté en esta tabla | lo de siempre, contener incluido |
 | B · peligroso | un servicio que escucha fuera, persistencia nueva, un programa sin paquete que corre como root, set-uid o capacidades, sudoers, PAM, sshd o llaves, una cuenta de nivel Alto o Crítico, el cortafuegos, MAC o sysctl debilitados, un módulo del núcleo nuevo | se avisa al momento a quien lleva la seguridad; el trabajo sigue; queda abierto |
-| C · trabajo | lo demás que hizo la sesión (dentro de su alcance, si lo tiene) | sin aviso suelto: un resumen al cerrar la ventana, como propuesta |
+| C · trabajo | lo demás que hizo la sesión (dentro de su alcance, si lo tiene); una unidad que arranca, solo si la trajo un paquete | sin aviso suelto: un resumen al cerrar la ventana, como propuesta |
 | D · no es suyo | lo que hizo otra sesión, lo que no se puede atribuir y lo que queda fuera de su alcance | lo de siempre |
 
 A quien lleva la seguridad se le avisa al abrir una ventana (quién, para qué, hasta cuándo, el tamaño de su alcance),
-con dos botones en Telegram: **Contener la cuenta** (con el código de quien lo pulsa) y **Cerrar la ventana**. Un
+con dos botones en Telegram: **Contener la cuenta** (con el código de quien lo pulsa) y **Cerrar la ventana** (la propia,
+o la de otra persona con `decide`). Un
 origen nunca visto para esa persona, una hora de la semana sin nada suyo en 30 días o un sitio del que no vino ninguna
 de sus ventanas suben ese aviso; mientras nadie confirme que es esa persona (`arx window confirm`), lo que propone la
 ventana también se avisa uno a uno. Al cerrar, el resumen dice cómo se cerró, lo que hizo su sesión por tipo (nunca
 rutas, llaves ni direcciones), lo que propone, lo que se avisó al momento y qué avisos altos de ese rato fueron de esa
-sesión y cuáles no. Lo que no se acepta sigue abierto.
+sesión y cuáles no. Lo que no se acepta sigue abierto. En Telegram, **Ver la lista** enseña hasta 30 cada vez y dice
+cuántos hay; el botón para aceptar va debajo de cada parte y toma solo lo que esa parte propone.
 
 ### 7.13 `arx pause`: una pausa de mantenimiento con final
 
@@ -4779,7 +4786,7 @@ nuevo. No son para uso manual.
 | `/explicar <cuenta>` | `/explain` | en llano, con una recomendación (con tu IA: `arx users explain`) |
 | `/revertir <cuenta> [<huella> <código>]` | `/revert` | lo que haría revertir lo que hizo; con la huella que enseñó y el código, hace lo marcado (se vuelve a calcular entonces: si cambió, se enseña otra vez). Con revert.double_approval, una segunda persona lo aprueba con `/revertir aprobar <id> <código>` (sección 5.1.6) |
 | `/operador [cerrar <id>]` | `/operator [close <id>]` | tus propias ventanas de trabajo; una ventana se abre desde su sesión en el servidor (sección 7.12) |
-| `/ventana [cerrar <id>]` | `/window [close <id>]` | las ventanas de trabajo abiertas; cerrar una solo endurece (sección 7.12) |
+| `/ventana [cerrar <id>]` | `/window [close <id>]` | las ventanas de trabajo abiertas; cerrar una solo endurece: la tuya, o cualquiera con `decide` (sección 7.12) |
 | `/ayuda` | `/help` | la lista |
 
 **Códigos de salida.** 0 cuando el comando hizo lo que se le pidió; 1 cuando no pudo, o la respuesta es

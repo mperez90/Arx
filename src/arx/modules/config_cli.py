@@ -23,6 +23,7 @@ Los secretos (tokens, claves) nunca pasan por aquí.
 from __future__ import annotations
 
 import argparse
+import copy
 import ipaddress
 import json
 
@@ -423,7 +424,8 @@ def change(key: str, raw: str | None, by: str = "cli", word_ok=None) -> tuple[bo
                              least=-(-used // (1 << 20)))
     if not _hardens(spec, new) and not (word_ok or (lambda: _word_ok(cfg, key, new)))():
         return False, tr("nothing was changed")
-    cfg = config.load_config_disk()   # tras la palabra: otro pudo cambiarla mientras tanto
+    before = config.load_config_disk()   # tras la palabra: otro pudo cambiarla mientras tanto
+    cfg = copy.deepcopy(before)
     if raw is None:
         _unset(cfg, key)
     else:
@@ -434,7 +436,13 @@ def change(key: str, raw: str | None, by: str = "cli", word_ok=None) -> tuple[bo
         config.save_config(cfg)
     except config.LockTimeout as e:
         return False, str(e)
-    if (accounts.last_announced("config") or {}).get("why") == "stale":
+    said = accounts.last_announced("config")
+    if said is not None and not said.get("ok") and said.get("why") != "stale" and not _only_others_held(said, before, cfg):
+        # the gate did not take this change: it goes back as it was, and it is said (never a ✓ of what is not in force)
+        with accounts.unannounced():
+            config.save_config(before)
+        return False, tr("Arx's gate did not take the change ({why}): nothing was changed", why=said.get("why") or "?")
+    if (said or {}).get("why") == "stale":
         # Y1: el gate no lo tomó porque el disco ya no lo tiene (otro lo volvió a cambiar justo después)
         return False, tr("config.json changed again right after it was written and {key} is no longer there: nothing "
                          "was changed. Run it again", key=key)

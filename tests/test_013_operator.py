@@ -199,8 +199,8 @@ class TheGateKeepsTheWindows(unittest.TestCase):
         self._open()
         wid = self.k.windows[-1]["id"]
         self.assertFalse(self.k._work_confirm({"id": wid, "grant": _grant(self.k, perm="window")}, 100)["ok"])
-        self.assertTrue(self.k._work_confirm({"id": wid, "grant": _grant(self.k, account="sec", perm="decide")},
-                                             100)["ok"])
+        self.assertTrue(self.k._work_confirm({"id": wid, "grant": _grant(
+            self.k, account="sec", perm="decide", op=accounts._slug(workwin.confirm_action(wid)))}, 100)["ok"])
         self.assertEqual(self.k.windows[-1]["confirmed"], "sec")
 
 
@@ -238,13 +238,18 @@ class TheAlertCarriesContain(unittest.TestCase):
         with mock.patch.object(actions, "peek", return_value=dict(entry)), \
                 mock.patch.object(actions, "_take", return_value=dict(entry)), \
                 mock.patch("arx.modules.response.record"), \
-                mock.patch.object(contain, "telegram", return_value="Cuenta bob contenida") as t:
+                mock.patch.object(contain, "chat", return_value=(True, "Cuenta bob contenida")) as t:
             self.assertFalse(actions.execute("tok", "telegram:sec")[0])          # without the code, nothing
             t.assert_not_called()
             ok, msg = actions.execute("tok", "telegram:sec", code_ok=True)
         self.assertTrue(ok)
         self.assertEqual(msg, "Cuenta bob contenida")
         self.assertEqual(t.call_args[0][:3], ("bob", "button", "telegram:sec"))
+        with mock.patch.object(actions, "peek", return_value=dict(entry)), \
+                mock.patch.object(actions, "_take", return_value=dict(entry)), \
+                mock.patch("arx.modules.response.record"), \
+                mock.patch.object(contain, "chat", return_value=(False, "No se cambió nada.")):
+            self.assertEqual(actions.execute("tok", "telegram:sec", code_ok=True), (False, "No se cambió nada."))
 
 
 class TheCloseButton(unittest.TestCase):
@@ -252,7 +257,7 @@ class TheCloseButton(unittest.TestCase):
         from arx.modules import actions
         entry = {"action": "work_close", "ref": "ab12cd34"}
         self.assertFalse(actions.needs_code(entry))
-        self.assertEqual(actions.perm_for(entry), "operate")
+        self.assertEqual(actions.perm_for(entry), "read")   # whose window it is decides, when it is done
         with mock.patch.object(actions, "peek", return_value=dict(entry)), \
                 mock.patch.object(actions, "_take", return_value=dict(entry)), \
                 mock.patch("arx.modules.response.record"), \

@@ -960,7 +960,9 @@ incident log with who ordered it. From Telegram, `/contain deploy` shows what ki
 `/contain deploy <code>` applies the default items, with the code of the Arx account bound to the chat; the details,
 choosing items and what could lock you out are only on the server. An alert about an account that can take the server
 (its level went up, a new powerful account, a work window opened) carries the button **Contain the account**, which
-asks for the same code. `/actions deploy` says what it did in the last 7 days, by kind.
+asks for the same code. The web console contains with that code too; if Arx does not know which accounts of the server
+are yours, tick there that this one is not (in Telegram, `notmine` at the end). The answer says whether it was done or why
+not. `/actions deploy` says what it did in the last 7 days, by kind.
 
 The accounts of the server that are yours are never contained by default from the chat. Arx learns them from the
 session you create or enroll your Arx account from (`arx account init` and `enroll`) and from each one you authorize
@@ -993,7 +995,8 @@ its file goes to the vault; a package is removed, installed again or put back to
 a group membership or an account goes back to how it was, and an account it created is locked; what listens on a port
 it opened is stopped (its program is kept first); a container it started is stopped, keeping its image. Before touching
 anything, Arx keeps a copy of how it is now. Each step goes to `arx undo`, and `--undo` puts all of it back. With
-`revert.double_approval`, removing a package or creating an account again needs a second Arx account.
+`revert.double_approval`, removing a package or creating an account again needs a second Arx account, and the first one
+must still have `decide` when it is done.
 
 ### 5.2 `arx recon`: map the server
 
@@ -1554,7 +1557,8 @@ still reused. When the 30% for low and medium is spent, a low-severity entry say
 still go to the model. Someone provoking alerts to spend your key meets these limits; the unusual-spend notice says so.
 Use a key dedicated to Arx with a spending limit at your provider as well. Optional:
 `ai.models.triage` and `ai.models.decision` (a cheap model to classify, a strong one to decide) and `ai.anonymize`
-(account names, host name and internal IPs go out as tokens). With `ai.deliberation: true`, high and critical
+(account names, host name, internal IPs and the addresses people log in from go out as tokens; the latter are not in the
+alerts of the channels or in the web console either). With `ai.deliberation: true`, high and critical
 incidents also go to a second model (another provider if you configured one; `ai.models.second` picks its model), with
 the same dossier: if they disagree on the verdict or the action, only what can be undone goes ahead and the rest is
 asked to you.
@@ -1664,7 +1668,7 @@ The keys:
 | `actions.max_mb` | 16–65536 | 256 | size cap of the account action log, in MiB: Arx tells you at 80 %; past it, the low-value lines go first, then what reached its retention; never below what the log takes |
 | `actions.retention_days` | 7–3650 | 90 | days the account action log keeps; Arx reminds you every 8 days and asks before deleting (5.1.4) |
 | `accounts.require_key` | true / false | false (true in a new install) | what is critical asks every account for a key's signature; an account without a key does nothing critical until it enrolls one (7.12) |
-| `ai.anonymize` | true / false | false | account names, host name and internal IPs go to the model as tokens |
+| `ai.anonymize` | true / false | false | account names, host name, internal IPs and the addresses people log in from go to the model as tokens; those addresses are not shown in the channels or the web console either |
 | `ai.critical_reserve` | 0–0.9 | 0.2 | share of each daily cap that only critical incidents can use |
 | `ai.daily_calls` | 10–1000000 | 400 | the same hard cap in queries to the model a day |
 | `ai.daily_tokens` | 10000–1000000000000 | 2000000 | the same hard cap in tokens a day (every model, also those without a price) |
@@ -2021,8 +2025,9 @@ sudo arx window confirm ab12cd34           # it is that person (decide)
 The window belongs to the session that opened it: its login identity and its audit session, from the kernel. Another
 session of the same account, a scheduled task or another service are not in it. A reason, 5 minutes to 8 hours, and an
 optional scope of units, paths and packages; Arx, its accounts and the doors into the server (sudoers, PAM, sshd, keys,
-passwd) are never in a scope. It closes when it expires, by hand, when another one is opened and when the account is
-contained.
+passwd) are never in a scope. It closes when it expires, by hand, when another one is opened, when the account is
+contained and when Arx or the server restarts (open another one to go on). However it closed, its summary is sent, and
+what the session does afterwards is alerted as always.
 
 Arx keeps watching as always, and nothing done in a window is accepted by itself:
 
@@ -2030,16 +2035,18 @@ Arx keeps watching as always, and nothing done in a window is accepted by itself
 |---|---|---|
 | A · attack | everything Arx calls an attack, and every kind not in this table | as always, containing included |
 | B · dangerous | a service listening outside, new persistence, a program with no package running as root, set-uid or capabilities, sudoers, PAM, sshd or keys, an account of level High or Critical, the firewall, MAC or sysctl weakened, a new kernel module | said at once to whoever looks after security; the work goes on; it stays open |
-| C · work | the rest that the session did (inside its scope, if it has one) | no separate alert: one summary when the window closes, as a proposal |
+| C · work | the rest that the session did (inside its scope, if it has one); a unit it starts, only if a package brought it | no separate alert: one summary when the window closes, as a proposal |
 | D · not its own | what another session did, what cannot be placed, and what is outside its scope | as always |
 
 Whoever looks after security is told when a window opens (who, why, until when, the size of its scope), with two
-buttons in Telegram: **Contain the account** (with the code of whoever presses it) and **Close the window**. An origin
+buttons in Telegram: **Contain the account** (with the code of whoever presses it) and **Close the window** (one's own,
+or that of another person with `decide`). An origin
 never seen for that person, an hour of the week with nothing of theirs in 30 days, or a place none of their windows came
 from raise that alert; until someone confirms it is that person (`arx window confirm`), what the window proposes is said
 one by one too. When it closes, the summary says how it closed, what its session did by kind (never paths, keys or
 addresses), what it proposes, what was said at once, and which high alerts of that time were that session's and which
-were not. What is not accepted stays open.
+were not. What is not accepted stays open. In Telegram, **See the list** shows up to 30 at a time and says how many there
+are; the button to accept comes under each part and takes only what that part proposes.
 
 ### 7.13 `arx pause`: a maintenance pause with an end
 
@@ -4706,7 +4713,7 @@ manual use.
 | `/explain <account>` | `/explicar` | in plain words, with a recommendation (with your AI: `arx users explain`) |
 | `/revert <account> [<fingerprint> <code>]` | `/revertir` | what reverting what it did would do; with the fingerprint it showed and the code, do the marked (worked out again then: if it changed, it is shown again). With revert.double_approval, a second person approves it with `/revert approve <id> <code>` (section 5.1.6) |
 | `/operator [close <id>]` | `/operador [cerrar <id>]` | your own work windows; a window is opened from its session on the server (section 7.12) |
-| `/window [close <id>]` | `/ventana [cerrar <id>]` | the work windows open now; closing one only hardens (section 7.12) |
+| `/window [close <id>]` | `/ventana [cerrar <id>]` | the work windows open now; closing one only hardens: your own, or any with `decide` (section 7.12) |
 | `/help` | `/ayuda` | the list |
 
 **Exit codes.** 0 when the command did what was asked; 1 when it could not, or the answer is
