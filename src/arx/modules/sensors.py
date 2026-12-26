@@ -1207,7 +1207,7 @@ def _audit_read(path: str, now: float) -> float | None | bool:
         try:
             pkgtx.note_rpm_ops(lines)  # W9: las transacciones de rpm (dnf4, dnf5, rpm), por su plugin de auditoría
         except Exception as _err:  # noqa: BLE001 - una línea rara no para la lectura del resto
-            vitals.swallowed("sensors._audit_poll", _err)
+            vitals.swallowed("sensors._audit_read", _err)
             pass
     for text in lines:
         if text.startswith("type=SYSCALL") and ' key="arx_' in text:
