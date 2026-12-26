@@ -149,11 +149,12 @@ class Managers(Base):
 
     def test_its_rule_goes_first_and_is_said_once(self):
         common, per = dnsowner.relay_plan(rules(), {self.DOCKER: 7}, 9)
-        self.assertEqual(common, 'add chain inet arx dnsqf\nadd rule inet arx dnsqf limit rate 100/second burst 200 packets '
-                                 'log prefix "arxdnsf:" group 9\n')
+        self.assertEqual(common, 'add chain inet arx dnsqf\nflush chain inet arx dnsqf\nadd rule inet arx dnsqf limit rate 100/second burst 200 packets '
+                                 'log prefix "arxdnsf:" group 9 return\nadd rule inet arx dnsqf counter name dns_over\n')
         self.assertEqual(per, {self.DOCKER: 'insert rule inet arx dnsq socket cgroupv2 level 2 "system.slice/docker.service" '
                                             'goto dnsqf comment "arxdnsf 7"\n'})
-        extra = '\tchain dnsqf {\n\t\tlimit rate 100/second log prefix "arxdnsf:" group 9 # handle 3\n\t}\n'
+        extra = '\tchain dnsqf {\n\t\tlimit rate 100/second log prefix "arxdnsf:" group 9 return # handle 3\n' \
+                '\t\tcounter name "dns_over" # handle 5\n\t}\n'
         have = rules('socket cgroupv2 level 2 "system.slice/docker.service" goto dnsqf comment "arxdnsf 7" # handle 4', extra=extra)
         self.assertEqual(dnsowner.relay_plan(have, {self.DOCKER: 7}, 9), ("", {self.DOCKER: ""}))
         common, per = dnsowner.relay_plan(have, {self.DOCKER: 8}, 9)
@@ -775,6 +776,53 @@ class Look(unittest.TestCase):
         self.assertEqual(s["shared"], {0, os.stat(root).st_uid})
         self.assertLessEqual(s["shared"], s["also"])
         self.assertEqual(list(s["boxes"].values()), [WEB])
+
+
+class OverTheLimit(unittest.TestCase):
+    """Lo que pasa de su límite no se mira, pero se cuenta y llega al estado."""
+    def setUp(self):
+        dnsowner.reset()
+        self.addCleanup(dnsowner.reset)
+
+    def count(self, **got):
+        with mock.patch("arx.modules.nftnl.counters", lambda: {n: (0, v) for n, v in got.items()}):
+            dnsowner._count()
+        return dnsowner.status()["over"]
+
+    def test_containers_and_this_host_in_one_count(self):
+        self.assertEqual(self.count(dns_over=1701), 1701)
+        self.assertEqual(self.count(dns_over=1701, dnsbox_seen=50, dnsbox_kept=30), 1721)
+        self.assertEqual(self.count(dns_over=1801, dnsbox_seen=60, dnsbox_kept=30), 1831)
+
+    def test_a_table_made_again_adds_to_what_was_counted(self):
+        self.count(dns_over=100, dnsbox_seen=50, dnsbox_kept=30)
+        self.assertEqual(self.count(dns_over=7, dnsbox_seen=4, dnsbox_kept=4), 127)
+        self.assertEqual(self.count(dns_over=9, dnsbox_seen=5, dnsbox_kept=4), 130)
+
+    def test_a_table_that_is_not_there_forgets_nothing(self):
+        self.count(dns_over=100)
+        self.assertEqual(self.count(), 100)
+        self.assertEqual(self.count(dns_over=5), 105)
+        with mock.patch("arx.modules.nftnl.counters", lambda: None):
+            dnsowner._count()
+        self.assertEqual(dnsowner.status()["over"], 105)
+
+    def test_it_reaches_the_gate_without_containers(self):
+        asked = []
+
+        def ask(req):
+            asked.append(req)
+            return {"ok": True, "events": [], "last": 0, "clients": True, "can_box": True, "boxes": 0}
+        dnsowner.settle(NOW, ask)
+        asked.clear()
+        dnsowner._state.update(sent=None, told=[], pulled=float("-inf"))
+        dnsowner.settle(NOW, ask)
+        self.assertEqual(asked, [])                              # nada que decir: no se pregunta
+        self.count(dns_over=12)
+        dnsowner.settle(NOW, ask)
+        dnsowner._state["pulled"] = float("-inf")
+        dnsowner.settle(NOW, ask)
+        self.assertEqual([(r["boxes"], r["over"]) for r in asked], [([], 12)])   # una vez por mirada
 
 
 class Status(unittest.TestCase):

@@ -4774,7 +4774,7 @@ class Keeper:
         self.bt_why: str | None = None
         self.da = None                          # 0.1.3: quién pide cada nombre a un resolutor local (dnsasked)
         self.da_why: str | None = None
-        self.da_over = 0                        # consultas de contenedores que pasaron del límite del guardián
+        self.da_over = 0                        # consultas al DNS que pasaron del límite del guardián
         self.kc = None                          # 0.1.2 · cobertura-kernel: setuid, memoria, discos, agentes (kguard)
         self.privileged: dict = {}              # ruta → (firma, sha256) de lo que da poderes, del guardián (privcontent)
         self.zfs_devices: list[str] | None = None   # gatefix3: los discos de ZFS, del guardián (el gate no lanza zpool)

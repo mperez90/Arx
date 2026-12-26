@@ -12358,8 +12358,8 @@ ES = {
         'no se ven los contenedores con DNS propio: {why}',
     '{n} container(s) watched from inside':
         '{n} contenedor(es) mirados desde dentro',
-    '{n} container queries over the limit were counted but not examined':
-        '{n} consultas de contenedores por encima del límite, contadas pero sin examinar',
+    '{n} DNS queries over the limit were counted but not examined':
+        '{n} consultas al DNS por encima del límite, contadas pero sin examinar',
     "this kernel's BTF lacks what Arx reads from a message":
         'al BTF de este kernel le falta lo que Arx lee de un mensaje',
     "the containers of the network {name}": "los contenedores de la red {name}",

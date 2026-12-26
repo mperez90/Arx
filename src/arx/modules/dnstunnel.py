@@ -51,6 +51,7 @@ RATE = "100/second burst 200 packets"             # sin cgroup (antes de 5.13): 
 RATE_EACH = "100/second burst 200 packets"        # por cuenta (consultas) o por cgroup (respuestas)
 QUIET_SET, RL_SET, RLR_SET = "dns_quiet", "dns_rl", "dns_rlr"
 CHAIN = "dnsq"   # las consultas que manda este host
+OVER = "dns_over"   # el contador de las que pasan de su límite: no se miran, y `dnsowner` las dice
 RLQ_SET = "dns_rlq"   # verificación final (N5): el límite de cada resolutor y de cada cuenta de correo, por separado
 VOLUME_MIN = 200           # verificación final (nuevo 2): nombres únicos de aspecto aleatorio, sea cual sea su longitud
 VOLUME_HIGH = 800
@@ -1285,16 +1286,19 @@ def rules_text(present: str, group: int, cgroup_key: bool = True, quiet=()) -> s
     """Lo que falta en la tabla (idempotente; `present` con handles). Las consultas se miran en su propia cadena, para que
     `dnsowner` pueda apartar antes las de un gestor de contenedores. Revisión 0.1.2 (S8, O11): UDP y TCP/53; las
     consultas con un límite POR CUENTA y sin las de los resolutores y el correo (`dns_quiet`, por uid: el stub en `lo`
-    cuenta una vez, la del cliente); las respuestas con un límite por cgroup del socket que las recibe (5.13+). Si las
-    reglas de antes no son estas, se quitan por su handle y se ponen enteras."""
+    cuenta una vez, la del cliente), y las que pasan de él, contadas en `dns_over`; las respuestas con un límite por
+    cgroup del socket que las recibe (5.13+). Si las reglas de antes no son estas, se quitan por su handle y se ponen enteras."""
     from arx.modules.netcover import rule_handles
     rules = rule_handles(present, lambda t: any(f'"{x}"' in t for x in (PREFIX_Q, PREFIX_R, PREFIX_M)))
     q = [t for _c, _h, t in rules if PREFIX_Q in t]
     m = [t for _c, _h, t in rules if PREFIX_M in t]
     r = [t for _c, _h, t in rules if PREFIX_R in t]
+    o = [(c, h, t) for c, h, t in rule_handles(present, lambda t: f'counter name "{OVER}"' in t) if c == CHAIN]
+    rules += o
     jumps = rule_handles(present, lambda t: f"jump {CHAIN} " in t + " ")
     ok = (len(jumps) == 2 and all(c == "output" for c, _h, _t in jumps) and len(q) == 1 and all(f"@{RL_SET} " in t and f"@{QUIET_SET}" in t for t in q)
           and len(m) == 1 and all(f"@{QUIET_SET}" in t and f"@{RLQ_SET} " in t for t in m)
+          and len(o) == 1 and all(t.split(" # handle ")[0].endswith(" return") for t in q + m)
           and len(r) == 2 and all((f"@{RLR_SET} " in t) == bool(cgroup_key) and "ct direction reply" in t for t in r))
     lines = [] if ok else [f"delete rule inet arx {c} handle {h}" for c, h, _t in rules + jumps]
     if f"set {QUIET_SET} " not in present:
@@ -1308,14 +1312,17 @@ def rules_text(present: str, group: int, cgroup_key: bool = True, quiet=()) -> s
     if cgroup_key and f"set {RLR_SET} " not in present:
         lines.append(f"add set inet arx {RLR_SET} {{ typeof socket cgroupv2 level 2; flags dynamic, timeout; "
                      f"timeout 1m; size 4096; }}")
+    if f"counter {OVER} " not in present:
+        lines.append(f"add counter inet arx {OVER}")
     if not ok:
         lim_q = f"meta skuid != @{QUIET_SET} update @{RL_SET} {{ meta skuid limit rate {RATE_EACH} }}"
         lim_r = (f"update @{RLR_SET} {{ socket cgroupv2 level 2 limit rate {RATE_EACH} }}" if cgroup_key
                  else f"limit rate {RATE}")
         lines += [f"add chain inet arx {CHAIN}",
-                  f"add rule inet arx {CHAIN} {lim_q} log prefix \"{PREFIX_Q}\" group {group}",
+                  f"add rule inet arx {CHAIN} {lim_q} log prefix \"{PREFIX_Q}\" group {group} return",
                   f"add rule inet arx {CHAIN} meta skuid @{QUIET_SET} update @{RLQ_SET} {{ meta skuid limit rate {RATE_QUIET} }} "
-                  f"log prefix \"{PREFIX_M}\" group {group}"]
+                  f"log prefix \"{PREFIX_M}\" group {group} return",
+                  f"add rule inet arx {CHAIN} counter name {OVER}"]
         for match in ("udp dport 53", "tcp dport 53 tcp flags & psh == psh"):
             lines.append(f"add rule inet arx output {match} jump {CHAIN}")
         for match in ("udp sport 53", "tcp sport 53 tcp flags & psh == psh"):   # la respuesta a una consulta de aquí

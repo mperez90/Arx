@@ -101,7 +101,8 @@ def _fresh() -> dict:
             "marks": {}, "marks_from": None, "marks_at": float("-inf"), "relay_due": True,
             "shared": frozenset(),                 # cuentas con las que salen los contenedores que usan la red del host
             "twice": collections.OrderedDict(),    # (dueño, id, nombre) → (por dónde se vio, cuándo)
-            "owned": 0, "unowned": 0, "box_queries": 0, "seen": 0, "kept": 0}
+            "owned": 0, "unowned": 0, "box_queries": 0,
+            "counts": {}, "over": 0}               # los contadores leídos, y lo que contaron antes de empezar de cero
 
 
 _state = _fresh()
@@ -350,7 +351,7 @@ def settle(now: float | None = None, ask=None) -> None:
     wait = _state["wait"]
     mono, boxes = time.monotonic(), sorted(_state["boxes"])
     since = mono - _state["pulled"]
-    stale = _state["sent"] != boxes and (boxes or _state["told"] != [])    # sin contenedores, el gate ya lo sabe
+    stale = _state["sent"] != boxes and (boxes or _state["told"] != [] or _over())    # sin nada que decir, el gate ya lo sabe
     if since >= PULL_EVERY_S and (stale or wait and now - wait[0]["at"] >= HOLD_S) or \
             boxes and since >= PULL_BOXES_S:
         _pull(ask or _ask_gate, mono, now)
@@ -404,7 +405,7 @@ def _pull(ask, mono: float, now: float) -> None:
         req = {"op": "dns_asked", "since": _state["since"]}
         if _state["sent"] != boxes:
             req["boxes"] = boxes
-            req["over"] = max(0, _state["seen"] - _state["kept"])
+            req["over"] = _over()
         got = ask(req)
         if not isinstance(got, dict) or not got.get("ok"):
             why = got.get("why") if isinstance(got, dict) else None
@@ -739,11 +740,30 @@ def _search_of(boxes) -> set[str]:
     return out
 
 
+def _unseen(counts: dict[str, int]) -> int:
+    return max(0, counts.get(SEEN, 0) - counts.get(KEPT, 0)) + counts.get(dnstunnel.OVER, 0)
+
+
+def _over() -> int:
+    """Las consultas que pasaron de su límite sin mirarse: las de los contenedores y las que manda este host."""
+    return _state["over"] + _unseen(_state["counts"])
+
+
 def _count() -> None:
     from arx.modules import nftnl
     got = nftnl.counters()
-    if isinstance(got, dict) and SEEN in got and KEPT in got:
-        _state.update(seen=got[SEEN][1], kept=got[KEPT][1])
+    if not isinstance(got, dict):
+        return
+    old, new = _state["counts"], {}
+    for group in ((SEEN, KEPT), (dnstunnel.OVER,)):
+        had = {n: old[n] for n in group if n in old}
+        now = {n: got[n][1] for n in group if n in got}
+        if len(now) < len(group):
+            now = had                              # sin su regla no hay nada que leer: vale lo que contó
+        elif any(now[n] < c for n, c in had.items()):
+            _state["over"] += _unseen(had)         # la tabla se volvió a poner: su cuenta empieza de cero
+        new.update(now)
+    _state["counts"] = new
 
 
 # ── las reglas ───────────────────────────────────────────────────────────────
@@ -797,7 +817,7 @@ def _pid_in(path: str, comm: str) -> int | None:
 def relay_plan(present: str, paths: dict[str, int], group: int) -> tuple[str, dict[str, str]]:
     """(lo común, {servicio: su orden, vacía si ya está}). La regla va delante de las de `dnstunnel` y no vuelve a ellas: lo que
     pasa de su límite tampoco se le cuenta a root. nft la guarda con el id del cgroup: si el servicio vuelve a arrancar, se rehace."""
-    from arx.modules.dnstunnel import CHAIN, RATE_EACH
+    from arx.modules.dnstunnel import CHAIN, OVER, RATE_EACH
     from arx.modules.exfil import level_of
     from arx.modules.netcover import rule_handles
     if f"chain {CHAIN} " not in present:
@@ -809,9 +829,10 @@ def relay_plan(present: str, paths: dict[str, int], group: int) -> tuple[str, di
             have.add(ino)
         else:
             lines.append(f"delete rule inet arx {c} handle {h}")
-    if f'log prefix "{PREFIX_RELAY}"' not in present:
-        lines += [f"add chain inet arx {CHAIN}f",
-                  f"add rule inet arx {CHAIN}f limit rate {RATE_EACH} log prefix \"{PREFIX_RELAY}\" group {group}"]
+    if not any(c == f"{CHAIN}f" for c, _h, _t in rule_handles(present, lambda t: f'counter name "{OVER}"' in t)):
+        lines += [f"add chain inet arx {CHAIN}f", f"flush chain inet arx {CHAIN}f",
+                  f"add rule inet arx {CHAIN}f limit rate {RATE_EACH} log prefix \"{PREFIX_RELAY}\" group {group} return",
+                  f"add rule inet arx {CHAIN}f counter name {OVER}"]
     per = {p: "" if ino in have else f'insert rule inet arx {CHAIN} socket cgroupv2 level {level_of(p)} "{p}" goto {CHAIN}f '
                                      f'comment "arxdnsf {ino}"\n' for p, ino in paths.items()}
     return "\n".join(lines) + ("\n" if lines else ""), per
@@ -870,5 +891,5 @@ def accepted(owner, domain: str, known) -> bool:
 def status() -> dict:
     s = _state
     return {"waiting": len(s["wait"]), "asked": len(s["asked"]), "owned": s["owned"], "unowned": s["unowned"],
-            "box_queries": s["box_queries"], "over": max(0, s["seen"] - s["kept"]), "inside": len(s["boxes"]),
+            "box_queries": s["box_queries"], "over": _over(), "inside": len(s["boxes"]),
             "left_out": s["left_out"], "clients": s["clients_ok"], "boxes": s["boxes_ok"], "why": s["gate_why"], "lost": s["lost"]}

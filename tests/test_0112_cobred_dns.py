@@ -278,7 +278,7 @@ class Tunnel(unittest.TestCase):
     def test_rules(self):
         text = dnstunnel.rules_text("", 9, quiet=[101, 110])
         q = ('meta skuid != @dns_quiet update @dns_rl { meta skuid limit rate 100/second burst 200 packets } '
-             'log prefix "arxdnsq:" group 9')
+             'log prefix "arxdnsq:" group 9 return')
         self.assertIn(f"add rule inet arx dnsq {q}\n", text)
         self.assertIn("output udp dport 53 jump dnsq\n", text)
         self.assertIn("output tcp dport 53 tcp flags & psh == psh jump dnsq\n", text)
@@ -291,10 +291,11 @@ class Tunnel(unittest.TestCase):
         self.assertIn("input ct state established ct direction reply udp sport 53 limit rate 100/second",
                       dnstunnel.rules_text("", 9, cgroup_key=False))
         self.assertNotIn("cgroupv2", dnstunnel.rules_text("", 9, cgroup_key=False))
-        present = ("set dns_quiet {\nset dns_rl {\nset dns_rlr {\nset dns_rlq {\ntable inet arx {\n\tchain output {\n"
+        present = ("counter dns_over {\nset dns_quiet {\nset dns_rl {\nset dns_rlr {\nset dns_rlq {\ntable inet arx {\n\tchain output {\n"
                    '\t\tudp dport 53 jump dnsq # handle 5\n\t\ttcp dport 53 jump dnsq # handle 6\n\t}\n\tchain dnsq {\n'
                    f'\t\t{q} # handle 9\n'
-                   '\t\tmeta skuid @dns_quiet update @dns_rlq { x } log prefix "arxdnsm:" # handle 10\n'
+                   '\t\tmeta skuid @dns_quiet update @dns_rlq { x } log prefix "arxdnsm:" return # handle 10\n'
+                   '\t\tcounter name "dns_over" # handle 11\n'
                    '\t}\n\tchain input {\n'
                    '\t\tct state established ct direction reply udp sport 53 update @dns_rlr { x } '
                    'log prefix "arxdnsr:" # handle 7\n'
@@ -306,6 +307,12 @@ class Tunnel(unittest.TestCase):
         again = dnstunnel.rules_text(before, 9)
         self.assertIn("delete rule inet arx input handle 7", again)
         self.assertIn("delete rule inet arx input handle 8", again)
+
+        # y las que no contaban lo que pasa de su límite, enteras
+        again = dnstunnel.rules_text(present.replace('\t\tcounter name "dns_over" # handle 11\n', ""), 9)
+        self.assertEqual([h for h in (5, 6, 7, 8, 9, 10) if f"handle {h}\n" not in again], [])
+        self.assertTrue(again.index('"arxdnsm:" group 9 return\n') < again.index("add rule inet arx dnsq counter name dns_over\n"))
+        self.assertNotIn("add counter", again)
 
     def test_the_rules_of_before_are_replaced_by_their_handle(self):
         old = ("table inet arx {\n\tchain output {\n\t\tudp dport 53 limit rate 100/second burst 200 packets "

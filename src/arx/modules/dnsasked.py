@@ -487,5 +487,5 @@ def told(st: dict | None, why: str | None) -> str:
     elif st.get("boxes"):
         parts.append(tr("{n} container(s) watched from inside", n=st["boxes"]))
     if st.get("over"):
-        parts.append(tr("{n} container queries over the limit were counted but not examined", n=st["over"]))
+        parts.append(tr("{n} DNS queries over the limit were counted but not examined", n=st["over"]))
     return "; ".join(parts)
