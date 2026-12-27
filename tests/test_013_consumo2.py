@@ -18,7 +18,8 @@ from unittest import mock  # noqa: E402
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
 from arx import cgroupfs, config  # noqa: E402
-from arx.modules import actionlog, events, pkgstory, pkgtx, statsig, sweepwatch, users, vitals  # noqa: E402
+from arx.modules import actionlog, events, gatecalm, kdumpid, modguard, peerid, pkgstory, pkgtx  # noqa: E402
+from arx.modules import selfprotect, statsig, sweepwatch, tpmusers, users, vitals  # noqa: E402
 from arx.modules.response import blocking  # noqa: E402
 
 LINUX = sys.platform.startswith("linux") and events._libc() is not None and bool(config.mount_table())
@@ -580,6 +581,196 @@ class TheDeadlinesFollowTheClock(Tmp):
         with mock.patch.object(blocking, "_reanchor_strikes", side_effect=OSError), self.assertRaises(OSError):
             self.turn()
         self.assertEqual(self.turn(), ["findings", "strikes"])
+
+
+class TheCalmOfTheGate(Tmp):
+    """La vuelta entera del gate, solo si cambió algo de lo que mira, o pasados CALM_S."""
+
+    def setUp(self):
+        super().setUp()
+        self.now = 1000.0
+        self.patch(gatecalm, "time", mock.Mock(monotonic=lambda: self.now, time=lambda: self.now))
+        self.look = {"arx.service": ("/g", 0, [10]), "arx-gate.service": ("/k", 0, [20]), "arx-dnsearly.service": None}
+        self.mains = {"arx.service": 10, "arx-gate.service": 20}
+        self.births = {10: 5, 20: 6, 11: 7}
+        self.procs = {10: 1, 20: 2}
+        self.files, self.gen, self.unlike, self.crash = ("a",), 7, [], (False, False)
+        self.exes, self.kdump, self.stale, self.resting, self.user = {}, False, False, False, 40
+        sp = selfprotect
+        self.patch(sp, "unit_view", lambda: mock.Mock(look=self.look.get))
+        self.patch(sp, "_systemd_main", lambda u: self.mains.get(u))
+        self.known = dict(self.mains)
+        self.patch(sp, "_main_pid", lambda u: self.known.get(u))
+        self.patch(sp, "_stat", lambda pid: (1, self.births[pid]))
+        self.patch(sp, "unit_cache_stale", lambda: self.stale)
+        for name in ("_forged", "_ambiguous", "_refused"):
+            self.patch(sp, name, {})
+        self.patch(sweepwatch, "files", lambda *a: self.files)
+        self.patch(sweepwatch, "mounts", self.mounts)
+        self.patch(config, "disk_resting", lambda: self.resting)
+        self.patch(modguard, "crash_kernel", lambda: self.crash)
+        self.patch(modguard, "user_slice_id", lambda: self.user)
+        self.patch(kdumpid, "present", lambda: self.kdump)
+        self.patch(peerid, "unlike", lambda: self.unlike)
+        self.patch(tpmusers, "exe_stats", lambda: self.exes)
+        self.fds = [3, 4]
+        self.k = mock.Mock(spec=["cfg", "sg", "sec", "mg", "rl", "why", "mg_why", "rl_why", "sec_state", "totp_wait",
+                                 "accts_unknown", "watch", "unlocked_until", "mod_unlocked_until", "_arx_fds"])
+        k = self.k
+        k.cfg, k.why, k.mg_why, k.rl_why, k.sec_state = {}, None, None, None, "kernel"
+        k.sg, k.sec, k.mg, k.rl = mock.Mock(tpm_guarded=True), mock.Mock(created=False, unheld={}), object(), object()
+        k.totp_wait = k.accts_unknown = None
+        k.watch, k.unlocked_until, k.mod_unlocked_until = {"config": {"since": None}}, 0.0, 0.0
+        k._arx_fds = lambda: list(self.fds)
+        self.patch(sp, "_window_left", lambda keeper, kind: 0.0)
+        self.calm = gatecalm.Calm()
+
+    def mounts(self):
+        if isinstance(self.gen, Exception):
+            raise self.gen
+        return self.gen
+
+    def turn(self, done=True):
+        got = self.calm.start(self.k, self.procs)
+        if not got and done:
+            self.calm.done()
+        self.now += 2
+        return got
+
+    def settle(self):
+        self.turn()
+        self.assertTrue(self.turn())
+
+    def test_the_same_until_the_time_comes(self):
+        self.assertFalse(self.turn())
+        got = [self.turn() for _ in range(int(gatecalm.CALM_S / 2))]
+        self.assertEqual(got, [True] * (len(got) - 1) + [False])
+
+    def test_each_signal_is_seen_in_that_turn(self):
+        def birth():
+            self.births[10] = 99
+
+        def born():
+            self.procs[11] = 1
+            self.look["arx.service"] = ("/g", 0, [10, 11])
+
+        def cfg():
+            self.k.cfg = {}
+
+        def crash():
+            self.crash = (True, True)
+
+        def put(name, value):
+            return lambda: setattr(self, name, value)
+        for name, change in {
+                "birth": birth, "born": born, "cfg": cfg, "crash": crash, "kdump": put("kdump", True),
+                "mounts": put("gen", 8), "files": put("files", ("b",)), "fds": put("fds", [3, 5]),
+                "user": put("user", 41), "unlike": put("unlike", [(9, 9)]), "tpm": put("exes", {"/x": (1, 2, 3)}),
+                "cgroup": lambda: self.look.update({"arx.service": ("/otro", 0, [10, 11])}),
+                "checked": lambda: self.known.update({"arx.service": 11}),
+                "main": lambda: self.mains.update({"arx-gate.service": 10}),
+                "watch": lambda: self.look.update({"arx-dnsearly.service": ("/d", 0, [20])}),
+                "asked": lambda: self.calm.note("unlock")}.items():
+            with self.subTest(name=name):
+                self.settle()
+                change()
+                self.assertFalse(self.turn())
+                self.assertTrue(self.turn())
+
+    def test_no_calm_while_something_is_pending(self):
+        k = self.k
+
+        def attr(where, name, value):
+            old = getattr(where, name, None)
+            return lambda: setattr(where, name, value), lambda: setattr(where, name, old)
+
+        def entry(where, name, value):
+            return lambda: where.update({name: value}), lambda: where.pop(name)
+        cases = [attr(k, name, None) for name in ("sg", "sec", "mg", "rl")]
+        cases += [attr(k, name, "x") for name in ("why", "mg_why", "rl_why", "sec_state", "totp_wait", "accts_unknown")]
+        cases += [attr(k, name, True) for name in (
+            "_auth_recheck", "_adopt_unverified", "_kernel_due", "_exiting", "_auth_later", "_put_later", "_guard_hold",
+            "auth_unsaved", "_unsure", "kexec_open", "crash_down")]
+        cases += [attr(k, "unlocked_until", 1e9), attr(k, "mod_unlocked_until", 1e9), attr(k.sec, "created", True),
+                  attr(k.sec, "unheld", {1: 1}), attr(self, "stale", True), attr(self, "resting", True),
+                  attr(self, "gen", OSError("x")), attr(self, "files", (statsig._Racy(),))]
+        cases += [entry(k.watch, "mode", {"since": 3.0}), entry(selfprotect._forged, "u", 1),
+                  entry(selfprotect._ambiguous, "u", [1]), entry(selfprotect._refused, "u", {1: "x"})]
+        old = self.look["arx.service"]
+        cases += [(lambda got=got: self.look.update({"arx.service": got}), lambda: self.look.update({"arx.service": old}))
+                  for got in (("/g", 1, [10]), ("/g", 0, None), ("/g", 0, [10, 66]), None)]
+        for n, (on, off) in enumerate(cases):
+            with self.subTest(n=n):
+                self.settle()
+                on()
+                self.assertEqual([self.turn() for _ in range(3)], [False] * 3)
+                off()
+                self.turn()
+
+    def test_a_window_open_is_no_calm(self):
+        for kind in ("unlock", "mod_unlock"):
+            self.settle()
+            with mock.patch.object(selfprotect, "_window_left", lambda k, what, kind=kind: 5.0 if what == kind else 0.0):
+                self.assertFalse(self.turn())
+            self.turn()
+
+    def test_a_turn_that_did_not_finish_is_not_the_last(self):
+        self.settle()
+        self.gen = 8
+        self.assertFalse(self.turn(done=False))
+        self.gen = 7
+        self.assertFalse(self.turn(done=False))
+        self.assertFalse(self.turn())
+        self.assertTrue(self.turn())
+
+    def test_what_is_asked_during_the_turn_is_looked_at_in_the_next(self):
+        self.assertFalse(self.calm.start(self.k, self.procs))
+        self.calm.note("unlock")
+        self.calm.done()
+        self.assertFalse(self.turn())
+        self.settle()
+        for op in gatecalm.ONLY_ASKS:
+            self.calm.note(op)
+        self.assertTrue(self.turn())
+
+    def test_what_the_gate_does_in_each_turn(self):
+        whole = {"_identity_events", "_sweep_foreign", "_sync_modules", "watch_files", "watch_auth_file", "_sync_totp",
+                 "_sync_cgfiles", "_sync_arx_files", "_sync_tpm", "_sync_secrets", "_sync_readers"}
+        always = {"_arx_procs", "_audit_units", "_guardian_hold", "_dest_watch", "_sync_binds", "_sync_dns",
+                  "_sync_lineage", "_recheck_auth", "_close_ended_windows", "_package_tx_check"}
+        only_calm = {"_crash_kernel_gone", "_sight_check", "_write_waiting", "_tree_sync"}
+        for calm in (False, True):
+            with self.subTest(calm=calm):
+                k = mock.MagicMock()
+                k.cfg, k.shutdown_power, k.unlocked_until = {"protect": {"enabled": True}}, None, 0.0
+                k._calm.return_value.start.return_value = calm
+                k.sg.tpm_guarded = True
+                selfprotect.Keeper.sync(k)
+                did = {c[0] for c in k.method_calls}
+                self.assertEqual(did & (whole | only_calm), only_calm if calm else whole)
+                self.assertEqual(did & always, always)
+                self.assertEqual(k._calm.return_value.done.called, not calm)
+                self.assertEqual(k.sg.protect.called, not calm)
+                self.assertTrue(k.sg.allow_systemd.called)
+
+    def test_every_request_is_noted_before_and_after(self):
+        k, seen = mock.MagicMock(), []
+        k._calm.return_value.note.side_effect = seen.append
+        k._answer.side_effect = lambda *a: seen.append("answer") or 1 / 0
+        c = mock.Mock()
+        c.recv.return_value = b'{"op": "unlock"}\n'
+        with self.assertRaises(ZeroDivisionError):
+            selfprotect.Keeper._handle_request(k, c, 1)
+        self.assertEqual(seen, ["unlock", "answer", "unlock"])
+        for op in ([], {}, None, 3):         # lo que no es una petición no la rompe, y cuenta
+            before = self.calm.asked
+            self.calm.note(op)
+            self.assertEqual(self.calm.asked, before + 1)
+
+    def test_the_clock_back_is_a_whole_turn(self):
+        self.settle()
+        self.now -= 100
+        self.assertFalse(self.turn())
 
 
 class TheKubelet(Tmp):

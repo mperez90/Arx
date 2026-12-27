@@ -7268,6 +7268,14 @@ class Keeper:
             self.events.append({"at": time.time(), "action": "self_cgroup_view", "missing": missing,
                                 "verified": bool(v.get("verified")), "why": v.get("why")})
 
+    def _calm(self):
+        """Cuándo la vuelta no tiene nada que repetir (gatecalm)."""
+        got = self.__dict__.get("_calm_state")
+        if got is None:
+            from arx.modules import gatecalm
+            got = self.__dict__["_calm_state"] = gatecalm.Calm()
+        return got
+
     def _arx_procs(self) -> dict[int, int]:
         """arx_procs. Los descendientes se recorren (cada hilo de cada proceso, en /proc) solo si ha nacido alguien en el
         sistema desde la vez anterior, o si el proceso principal de una unidad es otro."""
@@ -8341,17 +8349,23 @@ class Keeper:
                 vitals.swallowed("selfprotect.Keeper.sync", _err)
         with section("keeper.arx_procs"):
             procs = self._arx_procs()   # una vez por repaso: la usan el guardián de módulos y la autoprotección
+        with section("keeper.calm"):
+            calm = self._calm().start(self, procs)     # nada de lo que mira esta vuelta cambió: gatecalm
         with section("keeper.identity"):
             try:
-                self._identity_events(procs)
-                self._sweep_foreign(procs)
+                if not calm:
+                    self._identity_events(procs)
+                    self._sweep_foreign(procs)
                 if settings(self.cfg)["enabled"]:
                     self._audit_units()
             except Exception as _err:  # noqa: BLE001 - mirar la identidad nunca tumba al gate
                 vitals.swallowed("selfprotect.Keeper.sync", _err)
                 pass
         with section("keeper.modules"):
-            self._sync_modules(self._sync_identity())
+            if not calm:
+                self._sync_modules(self._sync_identity())
+            elif self.mg is not None:
+                self._crash_kernel_gone()     # lo que se carga para kexec no avisa: en cada vuelta
             self._guardian_hold(None)
         with section("keeper.dest"):
             try:
@@ -8366,9 +8380,10 @@ class Keeper:
             self._sync_lineage()
         with section("keeper.watch"), self.state_lock:
             try:
-                self.watch_files()
-                self.watch_auth_file()
-                self._sync_totp()
+                if not calm:
+                    self.watch_files()
+                    self.watch_auth_file()
+                    self._sync_totp()
             except Exception as _err:  # noqa: BLE001 - vigilar ficheros nunca tumba al gate
                 vitals.swallowed("selfprotect.Keeper.sync", _err)
                 pass
@@ -8422,27 +8437,36 @@ class Keeper:
                 self._sg_failed(e)
                 return
         try:
-            with section("keeper.procs"):
-                self.sg.protect(procs)
-            with section("keeper.cgfiles"):
-                self._sync_cgfiles(procs)
-                self._sync_arx_files()
-                if getattr(self.sg, "tpm_guarded", False):
-                    self._sync_tpm(procs)   # revisión de L3 (R6, T1): el TPM, para Arx y sus usuarios legítimos
+            if not calm:
+                with section("keeper.procs"):
+                    self.sg.protect(procs)
+                with section("keeper.cgfiles"):
+                    self._sync_cgfiles(procs)
+                    self._sync_arx_files()
+                    if getattr(self.sg, "tpm_guarded", False):
+                        self._sync_tpm(procs)   # revisión de L3 (R6, T1): el TPM, para Arx y sus usuarios legítimos
             with section("keeper.allow_systemd"):
                 self.sg.allow_systemd(self.shutdown_power or self._guard_stale())
         except OSError as e:
             self.why, self.why_code = f"{type(e).__name__}: {str(e)[:200]}", "error"
         with section("keeper.secrets"), self.state_lock:
             try:
-                self._sync_secrets()
+                if calm:
+                    self._sight_check()
+                    self._write_waiting()
+                    self._tree_sync()      # sus plazos y las carpetas de su código, en cada vuelta
+                else:
+                    self._sync_secrets()
             except Exception as e:  # noqa: BLE001 - el conjunto nunca tumba al gate
                 self.sec_state = f"error: {type(e).__name__}: {str(e)[:120]}"
             try:
-                self._sync_readers()
+                if not calm:
+                    self._sync_readers()
             except Exception as e:  # noqa: BLE001 - quién lo abre tampoco: se dice (kernel_reads) y lo negado sigue negado
                 self.rl_why = f"{type(e).__name__}: {str(e)[:200]}"
                 vitals.swallowed("keeper.readers", e)
+        if not calm:
+            self._calm().done()
         if getattr(self, "signer", None) is not None:
             try:   # 0.1.2 (gatesign, G3): una llave que desapareció con el gate en marcha, repuesta desde la memoria
                 self.signer.tick()
@@ -10861,8 +10885,10 @@ class Keeper:
                 c.sendall((json.dumps({"ok": False, "why": why}) + "\n").encode())
                 return
         try:
+            self._calm().note(req.get("op"))     # antes y después: la vuelta que coincida con ella no es la última
             self._answer(c, req, pid)
         finally:
+            self._calm().note(req.get("op"))
             if slot:
                 self.bodies.release()
 
@@ -12166,10 +12192,15 @@ class Keeper:
         if not self.accts.get("accounts") and "at" not in (self.auth.get("loose") or {}):
             return
         path = config.state_dir() / accounts.GATE_STATE
-        try:
-            now = hashlib.sha256(path.read_bytes()).hexdigest()
-        except OSError:
-            now = None
+        seen, sig = self.__dict__.get("_auth_seen"), statsig.settling_at(path)
+        if seen is not None and seen[0] == sig and not statsig.racy(sig):
+            now = seen[1]
+        else:
+            try:
+                now = hashlib.sha256(path.read_bytes()).hexdigest()
+            except OSError:
+                now = None
+            self._auth_seen = (sig, now)
         if now != getattr(self, "_auth_sig", None):
             self._event("self_state_tampered", file="gate-auth.json", what=["gate-auth.json"], by=None)
             if not self._persist_auth():
