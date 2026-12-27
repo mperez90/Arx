@@ -31,6 +31,7 @@ import hmac
 import http.client
 import json
 import os
+import re
 import socket
 import ssl
 import threading
@@ -175,6 +176,22 @@ def rekey_ready(cfg: dict | None = None) -> bool:
         return True
     st = _load().get("targets") or {}
     return all((st.get(t["url"]) or {}).get("rekey") is True for t in targets)
+
+
+def fs_anchor(url: str, head: dict) -> dict | None:
+    """0.1.3 (fsseal): con qué comprueba ese testigo los sellos por línea, por el canal fijado, si los conoce («fs1») y
+    aún no dijo que tiene los de este árbol. None si no toca."""
+    tst = _target_state(url)
+    if not head.get("fs_tree") or tst.get("fs1") is not True or tst.get("wfs") == head["fs_tree"]:
+        return None
+    anc = logchain.anchor()
+    fs = anc.get("fs")
+    return {**fs, "id": anc["id"]} if fs and anc.get("id") == head.get("id") else None
+
+
+def _plain_anchor(anc: dict) -> dict:
+    """El ancla sin las llaves por línea: van aparte (fs_anchor), cuando el testigo dice que las conoce."""
+    return {k: v for k, v in anc.items() if k != "fs"}
 
 
 def _caps(resp: dict) -> set:
@@ -354,8 +371,12 @@ def _sealed(beat: dict, sec: bytes | None) -> dict:
     source = beat.get("source") or _SOURCE[0]
     beat = {**beat, "agent": agent_id(pub), "source": source, "hseq": _next_hseq(source)}
     if sec is None:
-        from arx.modules import gatesign
+        from arx.modules import gatesign, life
+        life.handover()
         return {"agent": beat["agent"], "sealed": gatesign.seal_beat(beat)}
+    if isinstance(beat.get("life_ask"), dict):
+        from arx.modules import life
+        beat = life.dress({**beat, "ask": beat["life_ask"]}, beat["life_ask"].get("leaving"))
     return {"agent": beat["agent"], "sealed": consensus.seal(beat, sec)}
 
 
@@ -449,6 +470,35 @@ def _cursor(url: str, path) -> dict:
     return logcursor.revalidate(_target_state(url), path)
 
 
+def _life_ask(tst: dict, state: str) -> dict | None:
+    """0.1.3 (A04): lo que se le pide a la llave de vida para este testigo, que dio su nombre y su reto en el latido
+    anterior. Solo desde el guardián: la CLI es otro proceso y no se da por vivo en su nombre."""
+    from arx.modules import life
+    got = tst.get("life")
+    if not isinstance(got, dict) or not life.in_guard() or not re.fullmatch(r"[0-9a-f]{32}", str(got.get("to") or "")):
+        return None
+    left = life.LEAVING[0] if state == "stopped" else None
+    return {"to": got["to"], "nonce": str(got.get("nonce") or ""), "ack": got.get("last") or 0,
+            "since": got["n"] if type(got.get("n")) is int else -1, **({"leaving": left} if left else {})}
+
+
+def _life_heard(resp: dict, target: dict) -> dict | None:
+    """El reto que da el testigo, y lo que vio de este servidor mientras no estaba: al registro."""
+    from arx.modules import life
+    got = resp.get("life")
+    if not isinstance(got, dict) or not life.in_guard():
+        return None
+    saw = [e for e in got["saw"] if isinstance(e, dict)][:32] if isinstance(got.get("saw"), list) else []
+    if saw and life.LEAVING[0] is None:
+        try:
+            life.tell(saw, tr("your witness {name}", name=str(target.get("name") or target["url"])[:60]))
+        except Exception as err:  # noqa: BLE001 - se vuelve a decir en el latido siguiente
+            from arx.modules import vitals
+            vitals.swallowed("witness._life_heard", err)
+            return None
+    return {k: got.get(k) for k in ("to", "nonce", "n", "last")}
+
+
 def _send(target: dict, sec: bytes, state: str, why: str | None, timeout: float) -> dict:
     """Un latido (con sus lotes) a un testigo. Devuelve lo que pasó, también para `arx witness status`."""
     url, pin = target["url"], target["pin"]
@@ -464,7 +514,7 @@ def _send(target: dict, sec: bytes, state: str, why: str | None, timeout: float)
             console = {"console": relay.summary(url), "console_results": relay.take_results(url)}
         except Exception:  # noqa: BLE001 - la consola nunca tumba el latido del testigo
             console = None
-    max_bytes, fits, batches = MAX_BATCH_BYTES, 0, 0
+    max_bytes, fits, batches, again = MAX_BATCH_BYTES, 0, 0, False
     while batches < MAX_BATCHES:
         with config.locked("logchain"):   # lote y cabeza a la vez: una línea escrita entre medias no parece un salto
             cur = _cursor(url, path)
@@ -478,17 +528,21 @@ def _send(target: dict, sec: bytes, state: str, why: str | None, timeout: float)
         if _target_state(url).get("gap_ok"):
             extra["gap_ok"] = True   # lo que el testigo pidió ya no está aquí (recortado antes de salir): que lo anote
         if head.get("id") and head.get("id") != cur.get("id") and cur.get("id"):
-            extra["anchor"] = logchain.anchor()   # la cadena empezó de nuevo aquí: el testigo lo avisa y sigue
+            extra["anchor"] = _plain_anchor(logchain.anchor())   # la cadena empezó de nuevo aquí: el testigo lo avisa y sigue
         elif (ra := rekey_anchor(url, head)) is not None:
             extra["anchor"] = ra
         elif extra.get("gap_ok") and lines:
             rs = _resync(path, lines, _target_state(url).get("wkep"))
             if rs:
                 extra["resync"] = rs   # N1: con qué cabeza y pasos sigue la llave tras el hueco
+        if (fs := fs_anchor(url, head)) is not None:
+            extra["fs"] = fs
         tst = _target_state(url)
         if batches == 0 and _SOURCE[0] == "service" and int(tst.get("skel_next") or 0) < int(tst.get("skel_total") or 0):
             nxt = int(tst.get("skel_next") or 0)   # revisión C1: la siguiente página del esqueleto de certificados
             extra["skel"] = {"from": nxt, "certs": logchain.cert_skeleton()[nxt:nxt + SKELETON_PAGE]}
+        if batches == 0 and (ask := _life_ask(tst, state)):
+            extra["life_ask"] = ask
         beat = build(state, why, lines, {**extra, "chain": head, **(console or {})})
         if lines and _body_size(beat) > SEND_MAX_BODY and fits < 2 * MAX_BATCHES:
             # R-N2: no cabe. Se vuelve a leer solo lo que cabe (unidades enteras: una línea sellada con lo sin sellar
@@ -530,6 +584,11 @@ def _send(target: dict, sec: bytes, state: str, why: str | None, timeout: float)
                 relay.handle(url, resp.get("actions"))
             except Exception:  # noqa: BLE001
                 pass
+        if (known := _life_heard(resp, target)) is not None:
+            _update_target(url, life=known)
+            if resp.get("error") == "old beat" and not again:
+                again, batches = True, 0      # su cuenta va por delante (una instantánea restaurada): con el reto nuevo
+                continue
         if resp.get("ok"):
             ack = resp.get("ack") or {}
             values = {"last_ok": now, "last_try": now, "last_error": None, "notes": resp.get("notes") or []}
@@ -539,6 +598,11 @@ def _send(target: dict, sec: bytes, state: str, why: str | None, timeout: float)
                 values["skel_next"] = resp["skel_next"]
             values["kd2"] = "kd2" in _caps(resp)   # T3: lo que sabe derivar este testigo
             values["rekey"] = "rekey" in _caps(resp)   # gatesign: y si sigue una llave sustituida
+            values["fs1"] = "fs1" in _caps(resp)   # 0.1.3: y si comprueba los sellos por línea
+            if isinstance(ack.get("fs"), str):
+                values["wfs"] = ack["fs"][:16]
+            elif values["fs1"] and ack.get("id"):
+                values["wfs"] = None     # las conoce y no tiene ninguna (perdió su estado): otra vez
             if isinstance(ack.get("rekey_ep"), int):
                 values["wrekey"] = ack["rekey_ep"]
             if resp.get("_peer"):
@@ -593,7 +657,7 @@ def rekey_anchor(url: str, head: dict) -> dict | None:
         return None
     anc = logchain.anchor()
     if anc.get("id") == head.get("id") and type(anc.get("ep")) is int and anc["ep"] >= head["rekey_ep"]:
-        return {**anc, "rekey": True}
+        return {**_plain_anchor(anc), "rekey": True}
     return None
 
 
@@ -899,6 +963,7 @@ def pair(url: str, pin: str, code: str, name: str | None = None, wkey: str | Non
         sec = secret()
         pub = public_hex(sec)
         anchor = logchain.anchor()
+    anchor = _plain_anchor(anchor)
     body = {"code": str(code).strip(), "pub": pub, "host": socket.gethostname()[:128], "version": __version__,
             "anchor": anchor, "interval": settings()["interval_s"], "boot_id": _boot_id()}
     # 0.1.2 · lim-confianza (L3-2): la pública con la que empezó el sello público y los certificados de época: con
@@ -955,7 +1020,7 @@ def pair(url: str, pin: str, code: str, name: str | None = None, wkey: str | Non
     knows_kd2 = "kd2" in _caps(resp)
     _update_target(url, offset=size, seq=a.get("seq"), id=a.get("id"), ino=ino, last_error=None,
                    skel_next=min(len(certs), SKELETON_PAGE), skel_total=len(certs), kd2=knows_kd2,
-                   rekey="rekey" in _caps(resp), wrekey=a.get("ep"))
+                   rekey="rekey" in _caps(resp), wrekey=a.get("ep"), wfs=None)
     response.record({"kind": "witness_paired", "sev": "info",
                      "detail": tr("an external witness now watches this server: {url}", url=url)})
     out = {"ok": True, "agent": agent_id(pub), "witness": resp.get("witness")}

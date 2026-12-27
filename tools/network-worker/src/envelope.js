@@ -80,7 +80,7 @@ export async function readBody(request, max) {
   return out;
 }
 
-async function verify(pub, sig, msg) {
+export async function verify(pub, sig, msg) {
   try {
     const key = await crypto.subtle.importKey("raw", pub, { name: "Ed25519" }, false, ["verify"]);
     return await crypto.subtle.verify({ name: "Ed25519" }, key, sig, msg);

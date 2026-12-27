@@ -10014,6 +10014,64 @@ ES = {
         'la retención del registro de incidentes borró {removed} aunque tenía menos de {d} días: alguien puede estar llenando el registro para empujar fuera las pruebas',
     'the incident log retention removed the oldest set-aside file(s): {removed}':
         'la retención del registro de incidentes borró el/los apartado(s) más viejo(s): {removed}',
+    'the per-line seal does not match (the line is not the one Arx wrote)':
+        'el sello de la línea no coincide (la línea no es la que escribió Arx)',
+    'the per-line seal is not readable':
+        'el sello de la línea no se puede leer',
+    'the lines bound without a per-line seal are not the ones there are':
+        'las líneas sin sello propio que se ataron no son las que hay',
+    'the retention of the log does not say why it removed a file':
+        'la retención del registro no dice por qué borró un fichero',
+    'the retention of the log used a rule that is not the sealed one':
+        'la retención del registro usó una regla que no es la sellada',
+    'part of the per-line seal is missing':
+        'falta parte del sello de la línea',
+    'the per-line keys were replaced without the line that says so':
+        'las llaves por línea se cambiaron sin la línea que lo dice',
+    'the per-line keys do not follow (from {a} to {b})':
+        'las llaves por línea no son seguidas (de {a} a {b})',
+    'the binding of the lines without a per-line seal does not match':
+        'el sello que ata las líneas sin sello propio no coincide',
+    'the retention of the log removed {name}, which its rule keeps':
+        'la retención del registro borró {name}, que su regla guarda',
+    '{n} line(s) without a per-line seal are not bound to the chain':
+        '{n} línea(s) sin sello propio no están atadas a la cadena',
+    '{n} sealed line(s) are missing':
+        'faltan {n} línea(s) selladas',
+    'the retention rule of the log is not readable':
+        'la regla de retención del registro no se puede leer',
+    'the incident log keeps {files} set-aside file(s) whole, {mb} MiB of compacted ones, {days} day(s) (0 = no age limit)':
+        'el registro de incidentes guarda {files} apartado(s) enteros, {mb} MiB de compactados, {days} día(s) (0 = sin límite de edad)',
+    'the incident log now keeps less: {files} set-aside file(s) whole, {mb} MiB of compacted ones, {days} day(s) (0 = no age limit). What is less than {d} days old stays under the rule before. If you did not change it, check who edited the Arx configuration':
+        'el registro de incidentes guarda ahora menos: {files} apartado(s) enteros, {mb} MiB de compactados, {days} día(s) (0 = sin límite de edad). Lo que tiene menos de {d} días sigue con la regla de antes. Si no lo cambiaste tú, mira quién editó la configuración de Arx',
+    'the file with the per-line keys of the incident log disappeared or was changed':
+        'el fichero con las llaves por línea del registro de incidentes desapareció o se cambió',
+    'the last {n} line(s) of the incident log are missing: Arx had sealed and written up to line {b}, and the log and its state end at line {a}':
+        'faltan las últimas {n} línea(s) del registro de incidentes: Arx había sellado y escrito hasta la línea {b}, y el registro y su estado acaban en la línea {a}',
+    '{n} line(s) were sealed and did not reach the incident log (the write was cut: a power failure, a stop or a full disk); the log goes on with the next key':
+        '{n} línea(s) se sellaron y no llegaron al registro de incidentes (la escritura se cortó: un corte de luz, una parada o el disco lleno); el registro sigue con la llave siguiente',
+    '{n} line(s) were sealed and did not reach the incident log whole (the write was cut: a power failure, a stop or a full disk); the piece that was left is kept in {file} and the log goes on with the next key':
+        '{n} línea(s) se sellaron y no llegaron enteras al registro de incidentes (la escritura se cortó: un corte de luz, una parada o el disco lleno); el trozo que quedó se guarda en {file} y el registro sigue con la llave siguiente',
+    'the incident log ended in the middle of a line Arx had not sealed; the piece is kept in {file}':
+        'el registro de incidentes acababa a media línea, y no era una que Arx hubiera sellado; el trozo se guarda en {file}',
+    'the incident log has lines without a per-line seal that do not follow the last one Arx sealed':
+        'el registro de incidentes tiene líneas sin sello propio que no siguen a la última que selló Arx',
+    '{n} line(s) of the incident log were written by an earlier version of Arx, without a per-line seal: this line binds them to the chain':
+        '{n} línea(s) del registro de incidentes las escribió una versión anterior de Arx, sin sello propio: esta línea las ata a la cadena',
+    'the last {n} line(s) Arx sealed and wrote are not in the log':
+        'las últimas {n} línea(s) que Arx selló y escribió no están en el registro',
+    '  lines with their own seal: from {seq} on · checked with the anchor {ok}':
+        '  líneas con sello propio: desde la {seq} · comprobadas con el ancla {ok}',
+    '  ⓘ line {seq} says that {n} line(s) before it were sealed and never written (a write that was cut)':
+        '  ⓘ la línea {seq} dice que {n} línea(s) anteriores se sellaron y no se escribieron (una escritura cortada)',
+    'days a set-aside incident log file is kept; 0 removes none because of its age':
+        'días que se guarda un fichero apartado del registro de incidentes; 0 no borra ninguno por su edad',
+    'log retention rule':
+        'regla de retención del registro',
+    'log seal':
+        'sello del registro',
+    'The same anchor with the key of every line (long: for a password manager). It also checks each line on its own:':
+        'La misma ancla con la llave de cada línea (larga: para un gestor de contraseñas). Comprueba además cada línea por separado:',
     'the anchor is older than the oldest log file kept: the seals are checked with the local key only':
         'el ancla es anterior al fichero más viejo que se guarda: los sellos se comprueban solo con la llave local',
     "the oldest log file kept continues {name}, which Arx's retention never removed: something else deleted it":
@@ -12898,6 +12956,8 @@ ES = {
         " (con protect.tpm_strict)",
     '⚠ incident log: a line that is only written sealed waits for the next time ({e})':
         '⚠ registro de incidentes: una línea que solo se escribe sellada espera a la próxima vez ({e})',
+    "the incident log ends in the middle of a line, and Arx's guardian puts it in order within a minute: repeat the command then":
+        "el registro de incidentes acaba a mitad de una línea, y el guardián de Arx lo ordena antes de un minuto: repite entonces la orden",
     '⚠ incident log: the gate is not sealing it now; new lines wait (at most {s} s, then unsealed)':
         '⚠ registro de incidentes: el gate no lo sella ahora; las líneas nuevas esperan (como mucho {s} s, después sin sellar)',
     'the gate did not seal the incident log for {s} s: {w} line(s) waited and {u} were written unsealed (the next sealed line binds them)':
@@ -16840,6 +16900,201 @@ ES = {
     "everything it has run; {order}":
         "con la autoprotección puesta, un servicio solo lee la memoria del núcleo o carga código en él si Arx "
         "conoce todo lo que ha ejecutado; {order}",
+    # 0.1.3 (llave de vida)
+    'relay          {v}':
+        'relevo         {v}',
+    'what happened while Arx was not running is not in its log: review the logins, the commands and the files of that time (arx findings, arx log verify)':
+        'lo que pasó mientras Arx no corría no está en su registro: repasa los accesos, las órdenes y los ficheros de ese rato (arx findings, arx log verify)',
+    'Arx cannot tell a snapshot you restored from files someone replaced: if it was not you, reinstall from a copy you trust and change the keys':
+        'Arx no distingue una instantánea que restauraste de unos ficheros que alguien sustituyó: si no fuiste tú, reinstala desde una copia de confianza y cambia las claves',
+    'the copy has the keys of this server: reinstall Arx on it if it is yours; if it is not, change every key and password this disk holds':
+        'la copia tiene las llaves de este servidor: si es tuya, reinstala Arx en ella; si no, cambia todas las claves y contraseñas que guarda este disco',
+    'the network was down and the same Arx kept running: nothing to do':
+        'no había red y el mismo Arx siguió en marcha: no hay que hacer nada',
+    'this server is followed from outside, and you are told if it goes silent':
+        'este servidor se sigue desde fuera, y se te avisa si calla',
+    'nobody outside notices if this server goes silent':
+        'nadie de fuera se entera si este servidor calla',
+    'sudo arx config set log.public_anchor true  (or pair a witness: arx witness add)':
+        'sudo arx config set log.public_anchor true  (o empareja un testigo: arx witness add)',
+    'the network relay has not heard this server since {a} ({e})':
+        'el relevo de la red no oye a este servidor desde {a} ({e})',
+    'the network relay has not heard this server yet ({e})':
+        'el relevo de la red todavía no ha oído a este servidor ({e})',
+    'check that this server can reach the internet over https; Arx retries by itself':
+        'comprueba que este servidor sale a internet por https; Arx lo reintenta solo',
+    'Arx stopped for {why} and could not save it on the disk ({e}, {a}; {n} so far): outside it looks like a stop without '
+    'notice':
+        'Arx paró por {why} y no pudo guardarlo en el disco ({e}, {a}; {n} hasta ahora): desde fuera parece una parada sin '
+        'anunciar',
+    'check the disk where Arx keeps its state:  df -h /var/lib/arx':
+        'mira el disco donde Arx guarda su estado:  df -h /var/lib/arx',
+    'the Arx before this one ended without saying why (this one started {a})':
+        'el Arx anterior acabó sin decir por qué (este arrancó el {a})',
+    'if it was not a power cut or a stop you know about, look at it:  journalctl -u arx -u arx-gate':
+        'si no fue un corte de luz ni una parada que conozcas, míralo:  journalctl -u arx -u arx-gate',
+    '⚠ life: why Arx stops could not be saved on the disk ({e}): the one that comes next will not be able to say it':
+        '⚠ vida: por qué se para Arx no se pudo guardar en el disco ({e}): el que venga después no podrá decirlo',
+    'the network relay follows this server, but it has no way to tell you if it goes silent':
+        'el relevo de la red sigue a este servidor, pero no tiene por dónde avisarte si calla',
+    'sudo arx witness alerts <https URL> | telegram':
+        'sudo arx witness alerts <URL https> | telegram',
+    'your witness follows this server; the network relay is off':
+        'tu testigo sigue a este servidor; el relevo de la red está apagado',
+    'the Arx network relay':
+        'el relevo de la red de Arx',
+    "   If this server is stopped or cut off, it cannot tell you itself. The Arx network relay hears it every few minutes\n   (only hashes and a pseudonymous key: no address, name or content) and tells you if it goes silent.\n   If you say where, that address and this server's name are kept there too, encrypted, to write you the message.":
+        '   Si paran este servidor o lo dejan sin red, él no puede avisarte. El relevo de la red de Arx lo oye cada pocos minutos\n   (solo resúmenes y una llave seudónima: ni dirección, ni nombre, ni contenido) y te avisa si calla.\n   Si dices por dónde, esa dirección y el nombre de este servidor se guardan también allí, cifrados, para escribirte el mensaje.',
+    '\nTo be told if this server goes silent, with Arx running:  sudo arx witness alerts {way}':
+        '\nPara que te avisen si este servidor calla, con Arx en marcha:  sudo arx witness alerts {way}',
+    '   ⚠ It must be an https URL. Set it later with:  sudo arx witness alerts':
+        '   ⚠ Tiene que ser una URL https. Ponla luego con:  sudo arx witness alerts',
+    '\n▸ Who tells you if this server goes silent':
+        '\n▸ Quién te avisa si este servidor calla',
+    '   ⚠ It could not be set now ({e}).':
+        '   ⚠ No se ha podido poner ahora ({e}).',
+    '   Where should it tell you? (an https URL: webhook, ntfy, healthchecks; or telegram; empty = later)':
+        '   ¿Por dónde te avisa? (una URL https: webhook, ntfy, healthchecks; o telegram; vacío = luego)',
+    '   Where should it tell you? (an https URL: webhook, ntfy, healthchecks; empty = later)':
+        '   ¿Por dónde te avisa? (una URL https: webhook, ntfy, healthchecks; vacío = luego)',
+    'your witness {name}':
+        'tu testigo {name}',
+    'off (log.public_anchor)':
+        'apagado (log.public_anchor)',
+    'not heard from outside yet':
+        'todavía no se le ha oído desde fuera',
+    'last beat {ago} · tells you if this server goes silent':
+        'último latido {ago} · te avisa si este servidor calla',
+    'last beat {ago} · no channel to tell you (arx witness alerts)':
+        'último latido {ago} · sin canal para avisarte (arx witness alerts)',
+    '\n▸ Seen from outside by the Arx network relay':
+        '\n▸ Visto desde fuera por el relevo de la red de Arx',
+    '  last beat      {ago} ({at}) · one every {m} min':
+        '  último latido  {ago} ({at}) · uno cada {m} min',
+    'where the Arx network relay tells you that this server went silent: an https URL (webhook, ntfy, healthchecks), telegram, test or off':
+        'por dónde te avisa el relevo de la red de Arx de que este servidor calla: una URL https (webhook, ntfy, healthchecks), telegram, test u off',
+    'what the URL is (without it, Arx tells by its address)':
+        'qué es la URL (sin esto, Arx lo sabe por su dirección)',
+    'what the Arx network relay saw of this server from outside, or of another one with its link':
+        'lo que el relevo de la red de Arx vio de este servidor desde fuera, o de otro con su enlace',
+    '  if this server goes silent, the relay tells you:  {v}':
+        '  si este servidor calla, el relevo te avisa:  {v}',
+    'Say an https URL, telegram, test or off.':
+        'Di una URL https, telegram, test u off.',
+    '  waiting for the relay to hear this server for the first time…':
+        '  esperando a que el relevo oiga a este servidor por primera vez…',
+    '  Open this link and press Start (it works once, for {m} minutes):':
+        '  Abre este enlace y pulsa «Iniciar» (vale una vez, durante {m} minutos):',
+    '  The bot answers you there; check it afterwards with:  arx witness alerts test':
+        '  El bot te contesta allí; compruébalo después con:  arx witness alerts test',
+    '  from another machine:  arx witness life {link}':
+        '  desde otra máquina:  arx witness life {link}',
+    'the relay is off here (sudo arx config set log.public_anchor true)':
+        'el relevo está apagado aquí (sudo arx config set log.public_anchor true)',
+    'this relay does not send alerts':
+        'este relevo no manda avisos',
+    'this relay has no Telegram bot: give it an https URL (ntfy, healthchecks, a webhook)':
+        'este relevo no tiene bot de Telegram: dale una URL https (ntfy, healthchecks, un webhook)',
+    'the relay has not heard this server yet: start Arx (sudo arx service install) and repeat it in a minute':
+        'el relevo todavía no ha oído a este servidor: arranca Arx (sudo arx service install) y repítelo en un minuto',
+    'there is no channel yet: arx witness alerts <https URL> | telegram':
+        'todavía no hay canal: arx witness alerts <URL https> | telegram',
+    'that address did not take the test message: nothing was changed':
+        'esa dirección no aceptó el mensaje de prueba: no se ha cambiado nada',
+    'that address is not valid: it must be a public https URL':
+        'esa dirección no vale: tiene que ser una URL https pública',
+    'the relay does not know that server, or the link is not its own':
+        'el relevo no conoce ese servidor, o el enlace no es el suyo',
+    'this server has no link yet (Arx sends its first beat within a minute of starting)':
+        'este servidor todavía no tiene enlace (Arx manda su primer latido en el primer minuto)',
+    'too many changes today: repeat it tomorrow':
+        'demasiados cambios hoy: repítelo mañana',
+    'an https URL (webhook, ntfy, healthchecks)':
+        'una URL https (webhook, ntfy, healthchecks)',
+    '  it can use:  {v}':
+        '  puede usar:  {v}',
+    '✓ The relay will not alert you about this server any more.':
+        '✓ El relevo ya no te avisará de este servidor.',
+    'silent since {a}':
+        'callado desde {a}',
+    '  announced      {why}':
+        '  anunciado      {why}',
+    '✓ Test message sent. If this server goes silent, the relay tells you there.':
+        '✓ Mensaje de prueba enviado. Si este servidor calla, el relevo te avisa por ahí.',
+    'yes, there is a channel':
+        'sí, hay un canal',
+    'no channel (arx witness alerts)':
+        'sin canal (arx witness alerts)',
+    'no, it has no channel yet':
+        'no, todavía no tiene canal',
+    'the relay does not answer now':
+        'el relevo no contesta ahora',
+    'the channel did not take the message: set it again (arx witness alerts <https URL>)':
+        'el canal no aceptó el mensaje: ponlo otra vez (arx witness alerts <URL https>)',
+    'its beats no longer carry the key that only exists in the memory of its Arx: another version is running there, or something else is beating for it':
+        'sus latidos ya no llevan la llave que solo existe en la memoria de su Arx: allí corre otra versión, o es otro el que late por él',
+    'Other servers of yours on the same network do answer.':
+        'Otros servidores tuyos de la misma red sí contestan.',
+    'seen for the first time ({b})':
+        'visto por primera vez ({b})',
+    'a new Arx took over after {why}, as announced ({b})':
+        'un Arx nuevo tomó el relevo tras {why}, como se anunció ({b})',
+    'the server started again without a shutdown (a power cut, or a hard reset): last seen {a}, back {b}':
+        'el servidor arrancó otra vez sin haberse apagado (un corte de luz o un reinicio forzado): visto por última vez {a}, de vuelta {b}',
+    'the kernel ended Arx for lack of memory: last seen {a}, back {b}':
+        'el núcleo cerró Arx por falta de memoria: visto por última vez {a}, de vuelta {b}',
+    'Arx was stopped without announcing it, with the server still on: last seen {a}, back {b}':
+        'pararon Arx sin anunciarlo, con el servidor encendido: visto por última vez {a}, de vuelta {b}',
+    'the state of this server went back to an earlier point ({b}): a snapshot or a backup was restored, or its files were replaced':
+        'el estado de este servidor volvió a un punto anterior ({b}): se restauró una instantánea o una copia, o sustituyeron sus ficheros',
+    'two copies of this server are running at once with the same keys ({b})':
+        'hay dos copias de este servidor en marcha a la vez con las mismas llaves ({b})',
+    'the incident log started again from zero ({b})':
+        'el registro de incidentes empezó otra vez de cero ({b})',
+    'the network was cut from {a} to {b}; the same Arx kept running':
+        'se cortó la red de {a} a {b}; el mismo Arx siguió en marcha',
+    'the same Arx came back with another key on its disk ({b})':
+        'el mismo Arx volvió con otra llave en su disco ({b})',
+    'silent since {a}, while other servers of yours on the same network answer':
+        'callado desde {a}, mientras otros servidores tuyos de la misma red contestan',
+    'a reboot':
+        'un reinicio',
+    'a shutdown':
+        'un apagado',
+    'an update of Arx':
+        'una actualización de Arx',
+    'a restart to free memory':
+        'un reinicio para liberar memoria',
+    'a restart of Arx':
+        'un reinicio de Arx',
+    'its calls to the relay being turned off':
+        'apagar sus llamadas al relevo',
+    'the window an account opened':
+        'la ventana que abrió una cuenta',
+    'self-protection turned off':
+        'apagar la autoprotección',
+    'Arx being removed':
+        'desinstalar Arx',
+    'a stop of Arx':
+        'una parada de Arx',
+    'if you did not expect it, look at the console of the machine or of your provider':
+        'si no te lo esperabas, mira la consola de la máquina o la de tu proveedor',
+    'look at what used up the memory of the server':
+        'mira qué gastó la memoria del servidor',
+    'if it was not you, someone with administrator rights did it: review what happened in that time (arx findings)':
+        'si no fuiste tú, lo hizo alguien con permisos de administrador: repasa qué pasó en ese rato (arx findings)',
+    'if you restored a snapshot or a backup, this is it; if you did not, treat the server as compromised':
+        'si restauraste una instantánea o una copia, es eso; si no, trata el servidor como comprometido',
+    'if you cloned the machine, reinstall Arx on the copy; if you did not, someone has a copy of its disk: change its keys and passwords':
+        'si clonaste la máquina, reinstala Arx en la copia; si no, alguien tiene una copia de su disco: cambia sus claves y contraseñas',
+    'if you did not reinstall Arx, review the server':
+        'si no reinstalaste Arx, revisa el servidor',
+    'if you did not reinstall Arx, treat the server as compromised':
+        'si no reinstalaste Arx, trata el servidor como comprometido',
+    'it is off, without network or stopped: go and look at it':
+        'está apagado, sin red o parado: ve a mirarlo',
+    '{who} saw from outside: {what}':
+        '{who} lo vio desde fuera: {what}',
     # ── quién abrió el puerto, quién cambió el fichero y qué ejecutó lo muy breve ──
     "a program that is not known":
         "un programa que no consta",

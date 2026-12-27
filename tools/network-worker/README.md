@@ -42,6 +42,11 @@ Bodies are limited to 16 KB (2 MiB for `/samples`).
 | `POST /network/v1/anchor` | `arx-anchor-v1` | 0.1.2 (L3-2): the external anchor of each Arx's incident log. `kind: "genesis"` stores the public key the log's public seal starts with (`pk`, with `chain`, `seq`, `head`) the first time and never another one for that chain (`409 conflict`); at most 10 new chains per node, 40 per prefix and `MAX_ANCHORS_DAY` (5000) a day. `kind: "checkpoint"` stores `(seq, head)`: only from the node that registered the chain (`403`), only forwards (`409 stale`), at most one per 10 minutes (`429`). The Worker's arrival time is what counts. |
 | `GET /network/v1/anchor/<chain>` | – | That chain's genesis (`node`, `pk0`, `seq0`, `head0`, `rx_at`) and its last 500 checkpoints, or 404. No credentials (only hashes and a pseudonymous key). |
 | `GET /network/v1/anchor/node/<key>` | – | The chains a node registered (a log that started over shows up as a second chain). |
+| `POST /network/v1/life` | `arx-life-v1` | 0.1.3: a server's contact (see [Life key](#life-key-013)). Answers the next question (`nonce`), how far apart to call (`every`), the events seen since the last one it read, and whether it has an alert channel. |
+| `GET /network/v1/life` | – | What this relay offers: `every`, `alerts`, `telegram`. |
+| `POST /network/v1/life/view` | – | What was seen of one server, for whoever holds the read key that server gave (`arx witness life`). |
+| `POST /network/v1/alerts` | `arx-alerts-v1` | The owner's alert channel: `op` is `url`, `telegram`, `test`, `off` or `status`. Only for a server that has a contact. |
+| `POST /network/v1/tg` | – | The Telegram bot's webhook: only with the header secret `TG_WEBHOOK_SECRET`. |
 | `POST /network/v1/revocations` | `arx-revocations-v1` | 0.1.2 (L3-3): only for `MASTER_PUBKEY` (checked before the signature): the master key's whole signed revocation list (`revocations`, sealed by the master itself), stored as `network-revocations.json` if its `serial` is higher (an older one → `409 stale`; `issued` in the future → 400). The second path of revocations, independent of the NAS. |
 | `GET /vaccines/<name>` | – | One of those files (indexes and pages), byte for byte as published (`Cache-Control: public, max-age=60`), or 404. Receivers verify the signature inside (a page through the sha256 its signed index carries); the Worker does not interpret it. |
 | `GET /network/v1/stats` | – | Public counts, no identities: `online_3h`, `online_24h`, `nodes`, `reports_24h` (cached 60 s). |
@@ -84,6 +89,36 @@ their previous `COUNT(*)` queries while the database lacks migration `0005_canar
 after 7 days, expired canaries (day granularity), expired counters and picked-up tickets after 7 days. Sealing costs
 ~2-3 ms of CPU per echo.
 
+## Life key (0.1.3)
+
+Each Arx gate makes an Ed25519 key at start that only exists in its memory, and vouches for it with its disk key. Every
+contact carries a mark signed by that key: the process number, a counter, the boot, the head of the incident log, the
+version of its state, and the answer to the last `nonce`. Announced stops (`bye`) travel with the next process. `judge()`
+in `src/life.js` compares the mark with what it remembers and says what happened; it is the same function as
+`arx.modules.life.judge`, and both are tested with `tests/fixtures/life-vectors.json` (made by `tests/life_vectors.py`).
+
+Every 5 minutes a cron looks for servers past their time (`sweep`): medium 15 minutes after the contact that did not
+come, high 2 hours after it if others of the same owner, on the same network prefix, answer. The relay remembers when it
+ran itself (`life_run`): time it was not running never counts as a server's silence. Neither does time in which it heard
+nobody: when three or more servers of two or more prefixes were due and none called, or most of them go quiet in the
+same pass, the time of all of them starts again, for up to one hour in all: after that they are told. One message per event, another on recovery, at most 12 a day per server;
+one that did not go out is tried again, the least tried first, and a silence that is over is dropped. The deadline a
+server announces is kept as time left, so its clock does not matter. A server that turns its calls off (`optout`) or is
+removed (`remove`) is told once and no longer waited for.
+
+The owner's channel is a URL (`webhook`, `ntfy`, `healthchecks`; https only, checked before each use and never
+followed through a redirect) or a chat with the service's Telegram bot, joined with a link that works once. It is
+stored with AES-GCM under `ALERT_KEY`, tested before it is kept, and a change is told through the previous one. A
+`healthchecks` URL gets a ping with every contact, and `/fail` with a silence or an alert.
+
+**What it costs** (Workers Free: 100,000 requests, 100,000 D1 rows written and 5 million read a day). The relay asks for
+`every = max(900, ceil(servers * 86400 / LIFE_REQS_DAY))` seconds, so contacts stay within `LIFE_REQS_DAY` (60,000) with
+any number of servers. With 1000 servers: one contact every 24 min, 60,000 requests; with the heartbeats (8,000), the
+panels (24,000) and the cron (288), about 92,000 requests a day. Each contact writes one row (about 60,000 a day; the
+index does not change). A cron pass reads the table once (288,000 rows a day) and uses fewer than 50 queries. With 5000
+servers: one contact every 2 hours, the same 60,000 requests and rows written, 1.5 million rows read; their heartbeats and
+panels already need the paid plan.
+
 ## Quotas
 
 Keys cost nothing to make, so per-key limits alone do not stop a flood. On top of them, by caller prefix (see below):
@@ -93,7 +128,7 @@ Keys cost nothing to make, so per-key limits alone do not stop a flood. On top o
 - per prefix and day: 20 new nodes, 40 reports, 30 samples, 100 votes (0.1.2; migration `0002_votes_prefix.sql`
   adds the column and its index);
 - for the whole network and day (`vars`): `MAX_NEW_NODES_DAY` (500), `MAX_REPORTS_DAY` (2000), `MAX_SAMPLES_DAY`
-  (300). A missing or invalid value means the default, never "no limit".
+  (300); for the life key, 200 new servers per prefix and `MAX_NEW_LIVES_DAY` (5000). A missing or invalid value means the default, never "no limit".
 
 A full limit answers `429 {"error": "quota", "scope": "node" | "juror" | "prefix" | "global" | "case"}`. Each limit is checked
 in the same statement as the write, and every count has its index. A node that already exists keeps sending
@@ -104,6 +139,8 @@ heartbeats when new nodes are full.
 - The prefix is pseudonymous: HMAC-SHA256, with a secret only the Worker has (`PREFIX_KEY`), of the /16 (IPv4) or
   /32 (IPv6). A plain or salted hash would not do: a /16 is small enough to enumerate.
 - Observability and logs are off. No headers, IP addresses or `request.cf` data are logged anywhere.
+- A life contact stores a pseudonymous key, the prefix above, hashes and counters. The alert channel, and the name the
+  owner gives the server in it, are encrypted.
 - A daily cron deletes samples after 72 h, reports and votes after 30 days, nodes without a heartbeat for 90 days, anchor checkpoints after 400 days (never a chain's genesis), and pages whose signed `at` is older than 7 days (the authority republishes every page it still references every few hours; indexes are never purged).
 - With `NET = "lab"` (staging only), the `X-Arx-Lab-Attrs: asn,country,ip` header replaces `request.cf`, so lab VMs
   from one provider can simulate a diverse network. In production the header is ignored.
@@ -115,9 +152,15 @@ cd tools/network-worker
 wrangler d1 create arx-network                   # put the id in wrangler.toml (database_id)
 wrangler d1 migrations apply arx-network --remote
 wrangler secret put PREFIX_KEY                   # a long random value; never in wrangler.toml or D1
+wrangler secret put ALERT_KEY                    # 0.1.3: a long random value (32 characters or more), for the alert channels
 # set NAS_PUBKEY in wrangler.toml to the NAS's network public key, then:
 wrangler deploy
 ```
+
+Without `ALERT_KEY` the relay follows the servers and does not offer alerts. The Telegram bot is optional: set
+`TG_BOT_NAME` in `wrangler.toml`, `wrangler secret put TG_BOT_TOKEN` and `wrangler secret put TG_WEBHOOK_SECRET` (letters
+and digits), and register the webhook once with Telegram's `setWebhook`: `url` = `https://<relay>/network/v1/tg`,
+`secret_token` = the same secret, `allowed_updates` = `["message"]`. Until the three are set, that option is not offered.
 
 Staging (`workers.dev`, `NET = "lab"`, its own D1, no routes): the same with `--env staging` and the
 `arx-network-staging` database.
@@ -135,6 +178,10 @@ wrangler deploy --env staging                    # then check staging (a heartbe
 wrangler d1 migrations apply arx-network --remote
 wrangler deploy
 ```
+
+From 0.1.2 to 0.1.3 the migration is `0006_life.sql`, with the `ALERT_KEY` secret and the second cron
+(`*/5 * * * *`). Deploy the relay before publishing the version: a server that finds no `/network/v1/life` asks again
+only every 6 hours, and until then nobody follows it. Everything else works the same meanwhile.
 
 For the canary echoes (0.1.2) the migration is `0005_canaries.sql` (`0003` and `0004` are the anchors and genesis
 ones), plus the new routes, `CANARY_ZONES`, `CANARY_POW_BITS`, `CANARY_TICKET_JWK` and `CANARY_ISOLATION` (see

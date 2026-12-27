@@ -1620,6 +1620,47 @@ def check_log_anchor(c: dict) -> dict:
                   tr("note it yourself meanwhile:  arx log anchor --public"))
 
 
+def check_life(c: dict) -> dict:
+    """0.1.3: el latido de vida llega al relevo, y hay por dónde avisar a la persona si este servidor calla."""
+    from arx.modules import extanchor, life, witness
+    st = extanchor.status()
+    own = bool(witness.status()["targets"])
+    if not st["enabled"]:
+        if own:
+            return _life_unsaid() or _check("life", OK, tr("your witness follows this server; the network relay is off"))
+        return _check("life", WARN, tr("nobody outside notices if this server goes silent"),
+                      tr("sudo arx config set log.public_anchor true  (or pair a witness: arx witness add)"))
+    got = st["life"]
+    at = got.get("at")
+    if not at or time.time() - at > 3 * life.QUIET_S:
+        why = got.get("error") or tr("no answer yet")
+        return _check("life", WARN, tr("the network relay has not heard this server since {a} ({e})", a=life.clock(at), e=why)
+                      if at else tr("the network relay has not heard this server yet ({e})", e=why),
+                      tr("check that this server can reach the internet over https; Arx retries by itself"))
+    if not got.get("alerts") and not own:
+        return _check("life", WARN, tr("the network relay follows this server, but it has no way to tell you if it goes "
+                                       "silent"), tr("sudo arx witness alerts <https URL> | telegram"))
+    return _life_unsaid() or \
+        _check("life", OK, tr("this server is followed from outside, and you are told if it goes silent"))
+
+
+def _life_unsaid() -> dict | None:
+    """El Arx de antes acabó sin dejar en el disco por qué: quien sigue a este servidor lo verá como una parada sin
+    anunciar."""
+    from arx.modules import life
+    got = life.unsaid()
+    if got is None:
+        return None
+    if got["e"]:
+        return _check("life", WARN, tr("Arx stopped for {why} and could not save it on the disk ({e}, {a}; {n} so far): "
+                                       "outside it looks like a stop without notice", why=life.why_words(got["why"] or "stop"),
+                                       e=got["e"], a=life.clock(got["at"]), n=got["count"]),
+                      tr("check the disk where Arx keeps its state:  df -h /var/lib/arx"))
+    return _check("life", WARN, tr("the Arx before this one ended without saying why (this one started {a})",
+                                   a=life.clock(got["at"])),
+                  tr("if it was not a power cut or a stop you know about, look at it:  journalctl -u arx -u arx-gate"))
+
+
 def check_blocks(c: dict) -> dict:
     """0.1.2 (contención-identidad, revisión O9): con ufw (sin nftables), un bloqueo «sin plazo» (el origen de una
     intrusión que espera tu decisión) es una regla de ufw sin caducidad: si Arx deja de funcionar, se queda para
@@ -1792,6 +1833,7 @@ CHECKS = (("version", check_version), ("service", check_service), ("gate_pin", c
           ("witness", check_witness), ("export", check_export), ("hardening", check_hardening),
           ("telemetry", check_telemetry), ("mac", check_mac), ("host", check_host), ("repo_keys", check_repo_keys),
           ("blocks", check_blocks), ("fuse", check_fuse), ("packages", check_packages), ("log_anchor", check_log_anchor),
+           ("life", check_life),
            ("tpm", check_tpm), ("switches", check_kernel_switches), ("process_guard", check_process_guard),
            ("kshield", check_kshield),
            ("privileged", check_privileged), ("valuable", check_valuable), ("own_sockets", check_own_sockets),

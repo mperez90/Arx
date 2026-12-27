@@ -8,6 +8,7 @@ import { prefixHash } from "./prefix.js";
 import { canaryHit, canaryLabel, dnsEcho, exportEchoes, myTickets, postTickets, purgeCanaries,
   register as canaryRegister, zonesOf } from "./canary.js";
 import { dayOf, takeAll } from "./counters.js";
+import { alerts, life, purgeLife, sweep, telegramHook, view, offers } from "./life.js";
 
 const MAX_BODY = 16 * 1024;
 // Una muestra de 1 MiB + 16 va en base64 dentro de un payload que va otra vez en base64: ≈ 1,79 MiB con 25 envolturas
@@ -25,9 +26,9 @@ const VERDICTS = ["confirm", "insufficient", "veto", "recuse"];
 const ATTEST_B64 = /^[A-Za-z0-9+/]{4,11996}={0,2}$/;
 // Topes por prefijo y día (una red no da de alta un enjambre de llaves ni llena D1) y globales por día (vars)
 // 0.1.2 (02-H12, OWASP API4): también los votos, por prefijo y día; un voto exige además un latido previo del jurado
-const PER_PREFIX_DAY = { nodes: 20, reports: 40, samples: 30, votes: 100 };
-const GLOBAL_DAY = { MAX_NEW_NODES_DAY: 500, MAX_REPORTS_DAY: 2000, MAX_SAMPLES_DAY: 300, MAX_ANCHORS_DAY: 5000,
-  MAX_ANCHORS_DAY_EST: 5000, MAX_ANCHORS_DAY_FIRST: 5000 };
+const PER_PREFIX_DAY = { nodes: 20, reports: 40, samples: 30, votes: 100, lives: 200 };
+const GLOBAL_DAY = { MAX_NEW_NODES_DAY: 500, MAX_NEW_LIVES_DAY: 5000, MAX_REPORTS_DAY: 2000, MAX_SAMPLES_DAY: 300,
+  MAX_ANCHORS_DAY: 5000, MAX_ANCHORS_DAY_EST: 5000, MAX_ANCHORS_DAY_FIRST: 5000 };
 const TABLES = {
   nodes: "node, x25519, env, last_at, rx_at, asn, country, prefix_h, born_at, born_prefix, seq",
   reports: "case_id, node, payload, sig, rx_at, asn, country, prefix_h, seq",
@@ -654,6 +655,7 @@ export async function purge(env, now) {
     // sin la migración 0003 todavía: nada que purgar
   }
   await purgeCanaries(env, now, PAGE_TTL_S); // 0.1.2 · canarios: en su lote (sin la migración 0003, no rompe esta)
+  await purgeLife(env, now);
 }
 
 // ── rutas ────────────────────────────────────────────────────────────────────
@@ -666,8 +668,14 @@ const ROUTES = {
   "/network/v1/export": { ctx: "arx-req-v1", fn: exportRows, req: true, nas: true },
   "/network/v1/publish": { ctx: "arx-publish-v1", fn: publish, max: MAX_PUBLISH_BODY, nas: true },
   "/network/v1/anchor": { ctx: "arx-anchor-v1", fn: anchor },
+  "/network/v1/life": { ctx: "arx-life-v1", fn: life },        // 0.1.3 · llave de vida
+  "/network/v1/alerts": { ctx: "arx-alerts-v1", fn: alerts },
   "/network/v1/revocations": { ctx: "arx-revocations-v1", fn: revocations, master: true },
 };
+// Altas de la llave de vida por día, por prefijo y en total: una red entera se actualiza el mismo día
+const lifeCaps = (env) => (a, now) => [
+  { scope: "prefix", key: `life:p:${a.prefix_h || "-"}:${dayOf(now)}`, cap: PER_PREFIX_DAY.lives },
+  { scope: "global", key: `life:g:${dayOf(now)}`, cap: globalCap(env, "MAX_NEW_LIVES_DAY") }];
 const VACCINES = /^\/vaccines\/([a-z0-9-]+\.json)$/;
 
 // 0.1.2 · canarios, CONDICIÓN DE DESPLIEGUE (verificación de la revisión, W2): en el plan gratuito de Workers, la cuota
@@ -719,6 +727,7 @@ export async function handle(request, env, _ctx, now = Math.floor(Date.now() / 1
     }
     if (path === "/reports" || path.startsWith("/reports/")) return json(410, { error: "gone: update Arx" });
     if (path === "/network/v1/stats" && request.method === "GET") return await stats(env, now);
+    if (path === "/network/v1/life" && request.method === "GET") return json(200, await offers(env));
     if (request.method === "GET") {
       const an = ANCHOR_GET.exec(path);
       if (an) return await anchorGet(env, an[1]);
@@ -737,6 +746,11 @@ export async function handle(request, env, _ctx, now = Math.floor(Date.now() / 1
       if (ip && /^[0-9a-fA-F.:]{2,45}$/.test(ip)) headers.set("x-arx-you", ip);
       return new Response(res.body, { status: 200, headers });
     }
+    if (path === "/network/v1/tg" && request.method === "POST") return await telegramHook(request, env, now, _ctx, json);
+    if (path === "/network/v1/life/view" && request.method === "POST") {
+      if (!(await allowed(env, (await attrs(request, env)).prefix_h))) throw new HttpError(429, { error: "rate" });
+      return await view(request, env, now, json, bad);
+    }
     const route = ROUTES[path];
     if (!route || request.method !== "POST") return json(404, { error: "not found" });
     // antes de leer el cuerpo y verificar firmas: quien abusa no gasta CPU de Ed25519
@@ -748,18 +762,24 @@ export async function handle(request, env, _ctx, now = Math.floor(Date.now() / 1
       : route.master ? (HEX64.test(env.MASTER_PUBKEY || "") ? env.MASTER_PUBKEY : "-") : null;
     const e = await openEnvelope(body, env, route.ctx, now, route.signer || "node", only);
     if (route.req && e.obj.path !== path) throw bad("path"); // una petición firmada para /case no vale en /export
-    return await route.fn({ env, now, e, a });
+    return await route.fn({ env, now, e, a, cx: _ctx, json, bad, caps: lifeCaps(env) });
   } catch (err) {
     if (err instanceof HttpError) return json(err.status, err.body);
     return json(500, { error: "internal" });
   }
 }
 
+export const LIFE_CRON = "*/5 * * * *";
+
 export default {
   fetch(request, env, ctx) {
     return handle(request, env, ctx);
   },
   async scheduled(controller, env) {
+    if (controller.cron === LIFE_CRON) {   // cada 5 minutos: quién calla (0.1.3)
+      if (canaryRole(env) !== "own-account") await sweep(env, Math.floor(controller.scheduledTime / 1000));
+      return;
+    }
     await purge(env, Math.floor(controller.scheduledTime / 1000));
   },
 };

@@ -15,6 +15,7 @@ import io
 import json
 import sys
 import tempfile
+import time
 import unittest
 from contextlib import redirect_stdout
 from datetime import datetime, timedelta, timezone
@@ -32,7 +33,7 @@ IDS = ["version", "service", "gate_pin", "gate_secrets",
        "witness", "export", "hardening", "telemetry", "mac", "host", "repo_keys",
        "blocks",   # 0.1.2 (contención-identidad, revisión O9): los bloqueos de ufw que sobrevivirían a Arx
        "fuse",     # 0.1.2 · límites (L4-7): user_allow_other deja a un usuario montar un FUSE que root lee
-       "packages", "log_anchor",   # 0.1.2 · lim-confianza (L3-1, L3-2): manifiestos y ancla externa del registro
+       "packages", "log_anchor", "life",   # 0.1.2 · lim-confianza (L3-1, L3-2): manifiestos y ancla externa del registro
        "tpm",                      # revisión de L3 (R6): el estado del gate sellado al TPM y la atadura de arranque
        "switches",                 # 0.1.2: los interruptores del núcleo que usan los programas de Arx
        "process_guard",            # 0.1.2: lo que el núcleo guarda de los procesos de Arx
@@ -69,7 +70,7 @@ class Host(unittest.TestCase):
     def setUp(self):
         self.d = _isolate(self)
         from arx import config, i18n
-        from arx.modules import (baseline, canaries, dnsearly, doctor, fusefence, guard, hardening, mac, response,
+        from arx.modules import (baseline, canaries, dnsearly, doctor, extanchor, fusefence, guard, hardening, mac, response,
                                  selinux, sensors, service)
         self.doc, self.config, self.guard, self.service = doctor, config, guard, service
         self.selinux_mode, self.aa = ["disabled"], [None]  # ni el SELinux ni el AppArmor del host que corre las pruebas
@@ -138,6 +139,8 @@ class Host(unittest.TestCase):
                                                      "name": "casa"}]}})
         (self.state / "witness_state.json").write_text(json.dumps(
             {"targets": {"https://w.example:8445": {"last_ok": NOW.timestamp() - 30}}}))
+        # 0.1.3: el relevo lo oye y tiene por dónde avisar (el reloj de esto es el real)
+        extanchor._save({**extanchor.load(), "life": {"at": time.time() - 60, "alerts": True}})
         config.save_secrets({"openai": "sk-test-0123456789abcdef"})
         (self.state / "notify_status.json").write_text(json.dumps(
             {"webhook": {"at": (NOW - timedelta(hours=3)).isoformat(timespec="seconds"), "ok": True}}))

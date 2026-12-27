@@ -320,7 +320,7 @@ class WitnessRemoved(WitnessBase):
         for i in range(60):
             self.add(f"cosa {i:03d}", base + 60 * i)
             witness.beat_once()
-            for r in self.rows():   # lo que la retención selló, antes de que una retención posterior se lo lleve
+            for r in self.all_rows():   # lo que la retención selló, antes de que una retención posterior se lo lleve
                 if r.get("kind") == "log_tamper":
                     self.tampers[r[logchain.FIELD]["seq"]] = r
             rot = logchain.rotated_files(self.log)

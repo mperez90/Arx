@@ -3831,6 +3831,10 @@ def run(once: bool = False, interval: int = 30, chat: bool = False, enforce: boo
     if not once and response._is_linux_root():  # W8: latido a los testigos, la llave del registro avanza, flota y
         from arx.modules import witness           # watchdog de systemd, en su hilo (el servicio: root en Linux)
         witness.keep_notify_private()             # ningún hijo hereda el socket de notificación del servicio
+        import atexit
+        from arx.modules import life              # 0.1.3 (A04): el que se da por vivo ante el testigo es este proceso
+        life.guard_here()
+        atexit.register(life.ended)
         witness.start(cfg)
         ws = witness.settings(cfg)
         print(tr("  external witness: {v}", v=tr("{n} witness(es), a signed beat every {s} s",
@@ -3945,8 +3949,8 @@ def run(once: bool = False, interval: int = 30, chat: bool = False, enforce: boo
                 if _quietly(secretbloom.due, False):
                     _spawn(secretbloom.update_safely, "arx-secretbloom")
                 from arx.modules import extanchor   # L3-2: la pública del sello del registro, fuera desde el minuto 1
-                if _quietly(lambda: extanchor.due(cfg_now), False):
-                    _spawn(extanchor.publish_safely, "arx-extanchor")
+                if _quietly(lambda: extanchor.work_due(cfg_now), False):   # y el latido de vida, cada 15 min
+                    _spawn(extanchor.work_safely, "arx-extanchor")
             if not once and _quietly(lambda: _canary_echo_due(cfg_now), False):   # 0.1.2 · canarios: el eco externo
                 from arx.modules import canaryecho
                 _spawn(canaryecho.sync_safely, "arx-canary-echo", cfg_now)

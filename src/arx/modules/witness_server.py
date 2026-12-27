@@ -26,6 +26,7 @@ import base64
 import contextlib
 import hashlib
 import http.server
+import ipaddress
 import json
 import os
 import re
@@ -40,7 +41,7 @@ from pathlib import Path
 
 from arx import config, consensus, runcmd
 from arx.i18n import tr
-from arx.modules import isolate, logchain, outscan, vitals
+from arx.modules import isolate, life, logchain, outscan, vitals
 from arx.redact import printable
 from arx.textio import textread
 
@@ -53,9 +54,12 @@ DEFAULT_PORT = 8445
 # Tercera revisión de L3 (T3): lo que este testigo sabe hacer y el servidor necesita saber. «kd2»: verificar la llave
 # del registro con la derivación v2 (0.1.2, sin la cabeza); un servidor no pasa a ella hasta que TODOS sus testigos la
 # anuncian (uno ≤ 0.1.1.1 no la anuncia y daría por falsificada cada línea)
-CAPS = ("kd2", "rekey")   # 0.1.2 (gatesign): «rekey», seguir una llave del registro sustituida (log_rekey)
+CAPS = ("kd2", "rekey", "fs1")   # 0.1.2 (gatesign): «rekey», seguir una llave del registro sustituida (log_rekey);
+# 0.1.3: «fs1», comprobar los sellos por línea (fsseal) con lo que llega en `fs`
 SILENT_FACTOR = 3
-MIN_SILENT_S = 150
+MIN_SILENT_S = life.QUIET_S            # 0.1.3 (A31): las mismas reglas que el relevo (life.py)
+SILENT_HIGH_S = life.QUIET_HIGH_S      # y sube si otros servidores de la misma red siguen contestando
+LIFE_LOST_S = 900                      # sin la marca de vida que traía, aunque lata
 RESTART_GRACE_S = 180
 UPGRADE_GRACE_S = 600           # una actualización del paquete: parar, sustituir, volver a arrancar
 REBOOT_GRACE_S = 1200
@@ -124,6 +128,16 @@ def _hex(v, n: int) -> bool:
 
 def _iso(t: float) -> str:
     return datetime.fromtimestamp(t, timezone.utc).isoformat(timespec="seconds")
+
+
+def _net_of(ip) -> str | None:
+    """La red de una dirección, en grueso (/16, o /32 en IPv6): dos servidores del mismo sitio."""
+    try:
+        a = ipaddress.ip_address(str(ip).split("%", 1)[0])
+    except ValueError:
+        return None
+    a = getattr(a, "ipv4_mapped", None) or a
+    return str(ipaddress.ip_network(f"{a}/{16 if a.version == 4 else 32}", strict=False))
 
 
 def _mins(s: float) -> str:
@@ -210,6 +224,8 @@ class Witness:
         self.quiet = quiet
         self.agents = self._load()
         self._fails: dict[str, list[float]] = {}
+        self.up = 0.0                  # desde cuándo escucha: lo que calló con el testigo parado no cuenta
+        self._crits = 0                # avisos críticos dichos (para no contar dos veces el mismo suceso)
         self._screen_at = 0.0          # la última petición con sesión en la pantalla (soon_hint)
         c = config.read_json(self.base / "console.json", {})
         self.console = c if isinstance(c, dict) and c.get("enabled") else None
@@ -234,6 +250,7 @@ class Witness:
             return False
         if key:
             sent[key] = now
+        self._crits += sev == "crit"
         host = printable(a.get("host") or a.get("id", "?")[:12])
         line = tr("🔭 Witness · {host}: {msg}", host=host, msg=text)
         rec = {"at": _iso(now), "agent": a.get("id"), "host": a.get("host"), "sev": sev, "key": key, "text": text}
@@ -340,6 +357,10 @@ class Witness:
             chain["pk0"] = public["pk0"]
         with self.lock:
             old = self.agents.get(aid)
+            for b in self.agents.values():        # la misma cadena, con otra llave en el disco (life: «otherkey»)
+                if chain and b["id"] != aid and (b.get("chain") or {}).get("id") == chain["id"] \
+                        and b.get("status") not in ("removed", "uninstalled"):
+                    self.alert(b, "crit", "otherkey", life.words({"t": "otherkey", "at": now}))
             a = {"id": aid, "pub": pub, "host": host[:128], "paired": _iso(now), "interval": interval,
                  "version": str(body.get("version") or "")[:40], "chain": chain, "hseq": 0, "last_rx": now,
                  "last": {"boot_id": body.get("boot_id")}, "status": "ok", "alerted": {}, "copy_lines": 0}
@@ -522,12 +543,17 @@ class Witness:
             # cada fuente su cuenta: el servicio, la CLI (arx witness test|pause) y el último latido de la parada
             source = p.get("source") if p.get("source") in ("service", "cli", "stop") else "service"
             key = "hseq" if source == "service" else f"hseq_{source}"
-            hseq = p.get("hseq")
-            if not isinstance(hseq, int) or hseq <= int(a.get(key) or 0):
-                self.alert(a, "med", "replay", tr("a repeated or old beat arrived (replayed?)"))
-                self._save()
-                return 409, {"ok": False, "error": "old beat"}
             now = self.now()
+            how, seen = self._life(a, p, now) if source != "cli" else ("", [])
+            hseq = p.get("hseq")
+            if not isinstance(hseq, int) or hseq <= int(a.get(key) or 0) and how != "ok":
+                # con el reto vigente contestado, el latido es de ahora aunque su cuenta venga de una copia anterior
+                if how == "again":
+                    self._life_say(a, seen, True, False)
+                else:
+                    self.alert(a, "med", "replay", tr("a repeated or old beat arrived (replayed?)"))
+                self._save()
+                return 409, {"ok": False, "error": "old beat", **({"life": self._life_out(a, p)} if how else {})}
             a[key] = hseq
             was_silent = a.get("status") == "silent"
             gone_for = now - float(a.get("last_rx") or now)
@@ -540,8 +566,12 @@ class Witness:
                 self._save()
                 out["notes"] = notes
                 return status, out
-            notes = self._transitions(a, p, now, was_silent, gone_for)
+            a["net"] = _net_of(ip) or a.get("net")
+            crits, planned = self._crits, (a.get("expect") or {}).get("why") != "unplanned"
+            notes = self._transitions(a, p, now, was_silent, gone_for, how == "ok")
             status, out = self._entries(a, p, now)
+            self._life_say(a, seen, planned, self._crits > crits)
+            out["life"] = self._life_out(a, p)
             if p.get("skel") is not None:
                 out.update(self._skeleton_page(a, p.get("skel")) or {})
             self._gate_transition(a, p)
@@ -570,6 +600,47 @@ class Witness:
             self._save()
             out["notes"] = notes
             return status, out
+
+    # la llave de vida (0.1.3 · A04, A31): lo que juzga es de life.py, igual que en el relevo
+    def _life(self, a: dict, p: dict, now: float) -> tuple[str, list[dict]]:
+        """(«ok», «again», «late» o, sin marca, «»; lo que se ve con ella). La primera vez el testigo solo da su nombre y su
+        reto; un Arx anterior a la 0.1.3 no la trae nunca y se juzga como hasta ahora."""
+        box = a.setdefault("life", {"to": secrets.token_hex(16)})
+        rec = box.get("rec")
+        m = life.open_mark(p.get("life"), p.get("lsig"), box["to"])
+        how, evs = "", []
+        if m is not None:
+            rec, evs, how = life.judge(rec, m, int(now), secrets.token_hex(16))
+            life.note(rec, evs)
+            box["rec"] = rec
+        if how == "ok" or not rec:
+            box.pop("miss", None)
+        elif p.get("state") != "stopped" and now - box.setdefault("miss", now) > LIFE_LOST_S:
+            if (rec.get("bye") or rec.get("away") or {}).get("why") in ("package", "remove"):
+                box.pop("rec", None)              # otra versión de Arx, anunciada: empieza de nuevo
+                box.pop("miss", None)
+            else:
+                self.alert(a, "med", "no_life", tr("its beats no longer carry the key that only exists in the memory of "
+                                                   "its Arx: another version is running there, or something else is "
+                                                   "beating for it"), throttle=86400)
+        return how, evs
+
+    def _life_say(self, a: dict, evs: list[dict], planned: bool, told: bool) -> None:
+        """Lo visto, en los avisos. Lo que este testigo ya dijo por otro camino (la parada sin plan, el registro que
+        retrocede o que empieza de nuevo) queda anotado sin otro aviso."""
+        for e in evs:
+            sev = e["sev"]
+            if e["t"] == "relog" or (e["t"] == "killed" and not planned) or (e["t"] == "back" and told):
+                sev = "info"
+            self.alert(a, sev, None, life.said(e))
+
+    @staticmethod
+    def _life_out(a: dict, p: dict) -> dict:
+        box = a["life"]
+        rec, ask = box.get("rec") or {}, p.get("life_ask") if isinstance(p.get("life_ask"), dict) else {}
+        ack = ask.get("ack") if type(ask.get("ack")) is int else 0
+        return {"to": box["to"], "nonce": rec.get("nonce") or "", "n": rec.get("n", -1), "last": int(rec.get("evn") or 0),
+                "saw": [e for e in rec.get("ev") or [] if e["i"] > ack and e["t"] != "first"]}
 
     # consola (W10)
     def _console_in(self, a: dict, p: dict, now: float) -> None:
@@ -690,7 +761,9 @@ class Witness:
                 self.alert(a, "high", None, tr("its gate was restarted and found a sealed record different from the one "
                                                "it had: it may have been changed while the gate was stopped"))
 
-    def _transitions(self, a: dict, p: dict, now: float, was_silent: bool, gone_for: float) -> list[str]:
+    def _transitions(self, a: dict, p: dict, now: float, was_silent: bool, gone_for: float,
+                     lived: bool = False) -> list[str]:
+        """`lived`: el latido trae una marca de vida que vale; por qué es otro proceso lo dice ella (_life_say)."""
         last = a.get("last") or {}
         state, why = p.get("state"), str(p.get("why") or "")
         expect = a.get("expect") or {}
@@ -701,14 +774,15 @@ class Witness:
         if was_silent:
             self.alert(a, "med", None, tr("back after {m} without beats", m=_mins(gone_for)))
             a["alerted"].pop("silent", None)
+        a.pop("quiet", None)
         if p.get("boot_id") and last.get("boot_id") and p["boot_id"] != last["boot_id"]:
             if expect.get("why") == "shutdown":
                 self.event(a, tr("the host rebooted and Arx is back"))
-            else:
+            elif not lived:
                 self.alert(a, "med", None, tr("the host rebooted without notice (a crash, power loss or a "
                                               "forced reboot)"))
         elif (p.get("pid"), p.get("started")) != (last.get("pid"), last.get("started")) and last.get("pid") \
-                and state in ("starting", "running") and last.get("state") != "stopped" \
+                and not lived and state in ("starting", "running") and last.get("state") != "stopped" \
                 and expect.get("why") not in ("restart", "pause"):
             self.alert(a, "med", None, tr("Arx restarted without reporting a stop (killed?)"))
         if state == "stopped" and last.get("state") == "stopped" \
@@ -843,14 +917,20 @@ class Witness:
                 self.event(a, tr("its incident log key was replaced from epoch {ep} on (by its gate)", ep=anc["ep"]))
         if not chain.get("id"):
             return 200, {"ok": True, "ack": {}}
+        self._line_keys(chain, p.get("fs"))
         keys = {}
         if _hex(chain.get("key"), 64):
             keys[int(chain.get("key_ep", chain.get("ep") or 0) or 0)] = bytes.fromhex(chain["key"])
         for e, k in (chain.get("next_keys") or {}).items():
             if str(e).isdigit() and _hex(k, 64):
                 keys.setdefault(int(e), bytes.fromhex(k))
+        fs = chain.get("fs") or {}
         v = logchain.Verifier(keys, keys_for=chain["id"], chain_id=chain["id"], seq=chain.get("seq"),
-                              head=chain.get("head"))
+                              head=chain.get("head"), fs=logchain.anchor_front(fs), fs_state=chain.get("judge"),
+                              keep_state=chain.get("keeper"))
+        for t, front in (chain.get("fs_later") or {}).items():
+            if (got := logchain.anchor_front({"tid": t, "front": front})) is not None:
+                v.judge.later[t] = got[1]
         v.ep = chain.get("ep")
         # revisión C1/C4: los certificados que llegan, con la pública que toca, y la cadena `keep` de lo recibido
         v.pk = chain.get("pk") if _hex(chain.get("pk"), 64) else None
@@ -889,6 +969,11 @@ class Witness:
                 chain["pk"] = v.pk
             if v.keep is not None:
                 chain["keep"] = v.keep
+            chain["judge"], chain["keeper"] = v.judge.state(), v.keeper.state()
+            if v.judge.front is not None:   # la frontera avanza aquí también: lo ya comprobado no se puede rehacer con ella
+                chain["fs"] = {"tid": v.judge.want_tid, "front": v.judge.front.dumps()}
+            if chain.get("fs_later"):
+                chain["fs_later"] = {t: f.dumps() for t, f in v.judge.later.items()}
             for g in accepted:   # revisión C4: una compactación que dice qué conservó, contra la copia de aquí
                 if '"log_compacted"' in g:
                     self._check_compacted(a, g)
@@ -926,9 +1011,34 @@ class Witness:
         reks = [r.get("ep") for r in chain.get("rekeys") or [] if isinstance(r, dict) and isinstance(r.get("ep"), int)]
         if reks:
             ack["rekey_ep"] = max(reks)   # gatesign: la última llave sustituida que tiene este testigo
+        if chain.get("fs_last"):
+            ack["fs"] = chain["fs_last"]   # fsseal: el último árbol del que tiene la frontera
         if gap is not None:
             return 409, {"ok": False, "want_from": gap, "ack": ack}
         return 200, {"ok": True, "ack": ack}
+
+    @staticmethod
+    def _line_keys(chain: dict, fs) -> None:
+        """0.1.3 (fsseal): la frontera de los sellos por línea, que llega en el latido firmado. La de un árbol que ya
+        se tiene no se cambia; la de otro espera a la línea que lo empieza (Judge.later), que solo vale tras una llave
+        nueva del registro. `mark`, la línea que lo empezó: si el testigo ya la tiene, el árbol es el de ahora."""
+        if not isinstance(fs, dict) or fs.get("id") != chain["id"] or type(fs.get("mark")) is not int or \
+                fs["mark"] < 0 or logchain.anchor_front(fs) is None:
+            return
+        tid, later = fs["tid"], chain.setdefault("fs_later", {})
+        if tid in later or tid == (chain.get("fs") or {}).get("tid"):
+            return
+        judge = chain.get("judge") or {}
+        begun = fs["mark"] <= int(chain["seq"] if chain.get("seq") is not None else -1)
+        if begun and judge.get("tid") in (None, tid):
+            chain["fs"] = {"tid": tid, "front": fs["front"]}
+            chain["judge"] = {**judge, "tid": tid, "began": False}
+        elif len(later) < 4:
+            later[tid] = fs["front"]
+        else:
+            return
+        chain["fs_last"] = tid
+        chain.setdefault("fs_from", []).append({"tid": tid, "front": fs["front"], "seq": chain.get("seq")})
 
     @staticmethod
     def _resync(a: dict, v, chain: dict, p: dict, lines: list) -> tuple[int, int] | None:
@@ -954,6 +1064,8 @@ class Witness:
                 steps.append(st)
         v.key_steps = steps
         v.seq, v.head = rs["seq"], rs["head"]
+        v.judge.skip()
+        v.keeper.skip()
         return have + 1, rs["seq"]
 
     def _check_compacted(self, a: dict, text: str) -> None:
@@ -1077,25 +1189,42 @@ class Witness:
                 if a.get("status") in ("removed", "uninstalled"):
                     continue
                 interval = int(a.get("interval") or 60)
-                deadline = float(a.get("last_rx") or now) + max(SILENT_FACTOR * interval, MIN_SILENT_S)
+                heard = max(float(a.get("last_rx") or now), self.up)
                 exp = a.get("expect") or {}
-                if exp.get("until"):
-                    deadline = max(deadline, float(exp["until"]))
-                if now <= deadline:
+                until = float(exp.get("until") or 0)
+                if now <= max(heard + max(SILENT_FACTOR * interval, MIN_SILENT_S), until):
+                    continue
+                rec = (a.get("life") or {}).get("rec") or {}
+                if a.get("status") == "stopped" and ((rec.get("bye") or rec.get("away") or {}).get("why") == "poweroff"):
+                    continue                          # su gate firmó un apagado: no se le espera
+                others = now - max(heard, until) >= SILENT_HIGH_S and self._neighbours(a, now)
+                level = 2 if others else 1
+                if level <= int(a.get("quiet") or 0):
                     continue
                 since = _iso(float(a.get("last_rx") or now))[:16].replace("T", " ")
                 why = {"restart": tr("it was restarting and did not come back"),
                        "shutdown": tr("the host was rebooting and did not come back"),
                        "pause": tr("the declared pause ended and it did not come back")}.get(exp.get("why"), "")
-                if self.alert(a, "crit", "silent", tr("SILENT since {since} UTC ({m} without beats){why}: Arx stopped, "
-                                                      "frozen, cut off from the network, or the host is down.",
-                                                      since=since, m=_mins(now - float(a.get("last_rx") or now)),
-                                                      why=(": " + why) if why else "")):
+                text = tr("SILENT since {since} UTC ({m} without beats){why}: Arx stopped, frozen, cut off from the "
+                          "network, or the host is down.", since=since, m=_mins(now - float(a.get("last_rx") or now)),
+                          why=(": " + why) if why else "")
+                if others:
+                    text += " " + tr("Other servers of yours on the same network do answer.")
+                if self.alert(a, "high" if others else "med", None if a.get("quiet") else "silent", text):
                     n += 1
+                    a["quiet"] = level
+                    if rec:
+                        rec["quiet"] = level
                 a["status"] = "silent"
             if n:
                 self._save()
         return n
+
+    def _neighbours(self, a: dict, now: float) -> bool:
+        """¿Contesta otro servidor de esta misma red?"""
+        return bool(a.get("net")) and any(
+            b is not a and b.get("net") == a["net"] and b.get("status") == "ok"
+            and now - float(b.get("last_rx") or 0) < MIN_SILENT_S for b in self.agents.values())
 
     def check_shutdowns(self, probe_fn=None) -> int:
         """Un «shutdown» sin el arranque siguiente: a los 10 min, si el servidor contesta todavía (alguno de los puertos
@@ -1274,6 +1403,11 @@ class Witness:
                 keys.setdefault(r["ep"], bytes.fromhex(r["key"]))
         v = logchain.Verifier(keys, keys_for=anc.get("id"), chain_id=anc.get("id"), seq=anc.get("seq"),
                               head=anc.get("head"))
+        fronts = [(f, got) for f in (a.get("chain") or {}).get("fs_from") or []
+                  if (got := logchain.anchor_front(f)) is not None]
+        if fronts and anc.get("id"):   # fsseal: con las fronteras según llegaron, cada una para su árbol
+            v.judge.front, v.judge.want_tid = fronts[0][1][1], fronts[0][1][0]
+            v.judge.later = {got[0]: got[1] for _f, got in fronts[1:]}
         # 0.1.2 (gatesign): en un servidor cuyo gate firma, lo que escribió su CLI llega sin sellar y lo ata la siguiente
         # línea del guardián: al final de la copia, aún no es un problema
         v.pending_ok = a.get("gate_signed") is True
@@ -1622,6 +1756,7 @@ def serve(listen: str | None = None, base: Path | None = None, ready=None) -> in
     base = base or base_dir()
     pin = ensure_cert(base)
     w = Witness(base)
+    w.up = w.now()
     w.anchor_fetch = _fetch_anchor   # L3-2: el servicio compara la pública inicial con la que recibió el relevo
     w.node_fetch = _fetch_node       # revisión A6: y las cadenas que registró antes la llave de red del nodo
     host, port = parse_listen(listen)

@@ -46,6 +46,7 @@ from __future__ import annotations
 import atexit
 import collections
 import contextlib
+import faulthandler
 import fnmatch
 import functools
 import gc
@@ -264,6 +265,16 @@ def _say_fds() -> bool:
     return not worst or worst[0][1] <= FDS_MAX
 
 
+HANG_S = 900               # sin que empiece otra prueba (ninguna dura tanto): el proceso dice dónde está y sale con 1
+_HANG: dict = {"after": None}     # solo en los procesos de este lanzador (_inner…), no en quien importe el módulo
+
+
+def _watch_hang() -> None:
+    """Rearma el plazo: cubre la prueba, lo que haya hasta la siguiente (setUpClass, tearDownModule) y la salida."""
+    if _HANG["after"]:
+        faulthandler.dump_traceback_later(_HANG["after"], exit=True, file=sys.__stderr__)
+
+
 class _EnvResult(unittest.TextTestResult):
     base: str | None = None   # el temporal que se mira (None: el de esta ejecución)
 
@@ -276,6 +287,7 @@ class _EnvResult(unittest.TextTestResult):
             _APPEARED[n] = f"tras {prev}" if prev else "antes de la primera prueba"
         self._before = now
         _NOW["test"] = test.id()
+        _watch_hang()
         self.__dict__.setdefault("started", set()).add(test.id())
         super().startTest(test)
 
@@ -290,6 +302,7 @@ class _EnvResult(unittest.TextTestResult):
         for n in self._after - getattr(self, "_before", self._after):
             _APPEARED[n] = test.id()
         self._prev = test.id()
+        _watch_hang()
         _NOW["test"] = f"tras {self._prev}"
         if len(_CREATED) > _CREATED_MAX:
             for n in set(_CREATED) - self._after:
@@ -359,6 +372,7 @@ def _inner(argv: list[str]) -> int:
     # lo primero que se registra sale lo último: después de lo que las pruebas borran al salir (sus atexit)
     atexit.register(_say_leftovers)
     _trace(tempfile.gettempdir())
+    _HANG["after"] = HANG_S
     start, public = "tests", True
     shard = os.environ.pop(SHARD_ENV, "")       # las pruebas que lanzan este mismo lanzador no lo heredan
     ran = os.environ.pop(RAN_ENV, None)
@@ -475,6 +489,7 @@ def _inner_public(argv: list[str]) -> int:
     shard = os.environ.pop(SHARD_ENV, "")
     atexit.register(_say_leftovers)   # el último en salir (ver _inner)
     _trace(tempfile.gettempdir())
+    _HANG["after"] = HANG_S
     patterns, verbose, failfast = _sealed_args(argv)
     tests = _load(os.path.abspath("tests"), patterns)
     if shard in ("", "1/" + shard.partition("/")[2]):       # todos cargan lo mismo: lo dice el primero
@@ -492,6 +507,7 @@ def _inner_private(argv: list[str]) -> int:
     os.environ.pop(RAN_ENV, None)
     atexit.register(_say_leftovers)   # con nombres de pruebas privadas: esta salida entera va al registro sellado
     _trace(tempfile.gettempdir())
+    _HANG["after"] = HANG_S
     patterns, _verbose, failfast = _sealed_args(argv)
     every = _load(start, patterns)
     with open(ids_in, encoding="utf-8") as f:

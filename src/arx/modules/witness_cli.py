@@ -7,6 +7,8 @@ En el servidor protegido:
   arx witness test                                 un latido ahora
   arx witness deadman URL [--fail URL] | --off     una URL a la que llamar en cada latido sano
   arx witness pause 30m [--reason …] | --end       vas a parar Arx: el testigo no avisa de su silencio (palabra)
+  arx witness alerts [URL|telegram|test|off]       por dónde te avisa el relevo si este servidor calla
+  arx witness life [NODO.CLAVE]                    lo que el relevo vio de este servidor (o de otro, con su enlace)
 En el testigo:
   arx witness install [--listen IP:PUERTO]         como servicio, sin root
   arx witness serve [--listen IP:PUERTO]           en primer plano
@@ -56,6 +58,14 @@ def register(sub) -> None:
     pp.add_argument("duration", nargs="?", help="30m, 2h, 1d")
     pp.add_argument("--reason", default="")
     pp.add_argument("--end", action="store_true")
+    al = s.add_parser("alerts", help=tr("where the Arx network relay tells you that this server went silent: an https URL "
+                                        "(webhook, ntfy, healthchecks), telegram, test or off"))
+    al.add_argument("what", nargs="?", default=None, metavar="URL|telegram|test|off")
+    al.add_argument("--type", dest="url_type", default=None, choices=("webhook", "ntfy", "healthchecks"),
+                    help=tr("what the URL is (without it, Arx tells by its address)"))
+    lf = s.add_parser("life", help=tr("what the Arx network relay saw of this server from outside, or of another one with "
+                                      "its link"))
+    lf.add_argument("link", nargs="?", default=None, metavar="NODE.KEY")
     pi = s.add_parser("install", help=tr("install the witness here as a service (no root, its own user)"))
     pi.add_argument("--listen", default=None, help="IP:PORT (0.0.0.0:8445)")
     ps = s.add_parser("serve", help=tr("run the witness in the foreground"))
@@ -173,6 +183,118 @@ def _ago(t) -> str:
     return tr("{s} s ago", s=int(time.time() - t))
 
 
+LINK_MIN = 15                 # lo que vale el enlace de Telegram (CODE_TTL_S del relevo)
+_WAIT_LIFE_S = 90             # un servicio recién arrancado: su primer latido de vida tarda unos segundos
+
+
+def _why(status: int, out: dict) -> str:
+    """Por qué el relevo no hizo lo que se le pidió, en palabras."""
+    err = str(out.get("error") or status)
+    return {"disabled": tr("the relay is off here (sudo arx config set log.public_anchor true)"),
+            "alerts off": tr("this relay does not send alerts"),
+            "telegram off": tr("this relay has no Telegram bot: give it an https URL (ntfy, healthchecks, a webhook)"),
+            "no life yet": tr("the relay has not heard this server yet: start Arx (sudo arx service install) and repeat it "
+                              "in a minute"),
+            "no channel": tr("there is no channel yet: arx witness alerts <https URL> | telegram"),
+            "channel": tr("that address did not take the test message: nothing was changed"),
+            "url": tr("that address is not valid: it must be a public https URL"),
+            "not found": tr("the relay does not know that server, or the link is not its own"),
+            "link": tr("this server has no link yet (Arx sends its first beat within a minute of starting)"),
+            "quota": tr("too many changes today: repeat it tomorrow")}.get(err, printable(err)[:120])
+
+
+def relay_alerts(what: str | None, url_type: str | None = None, wait_s: float = 0) -> int:
+    """El canal por el que el relevo avisa. `wait_s`: cuánto esperar a que oiga a este servidor por primera vez."""
+    from arx.i18n import lang
+    from arx.modules import extanchor
+    import socket
+    st = extanchor.status()
+    if what is None:
+        if not st["enabled"]:
+            print("  " + _why(0, {"error": "disabled"}))
+            return 1
+        print(tr("  if this server goes silent, the relay tells you:  {v}",
+                 v=tr("yes, there is a channel") if st["life"].get("alerts") else tr("no, it has no channel yet")))
+        got = extanchor.offers()
+        ways = [tr("an https URL (webhook, ntfy, healthchecks)")] + (["telegram"] if got and got["telegram"] else [])
+        print(tr("  it can use:  {v}", v=", ".join(ways)) if got and got["alerts"]
+              else "  " + (_why(0, {"error": "alerts off"}) if got else tr("the relay does not answer now")))
+        return 0
+    if what not in ("telegram", "test", "off") and not re.match(r"https://", what):
+        print(tr("Say an https URL, telegram, test or off."))
+        return 1
+    if not st["enabled"]:
+        print("  " + _why(0, {"error": "disabled"}))
+        return 1
+    if not _word(config.load_config() or {}, action="witness alerts"):
+        return 1
+    if wait_s and not st["life"].get("at"):
+        print(tr("  waiting for the relay to hear this server for the first time…"))
+        end = time.monotonic() + wait_s
+        while time.monotonic() < end and not extanchor.status()["life"].get("at"):
+            time.sleep(2)
+    extra = {"name": socket.gethostname()[:60], "lang": lang()} if what not in ("test", "off") else {}
+    if what in ("telegram", "test", "off"):
+        status, out = extanchor.alerts(what, **extra)
+    else:
+        status, out = extanchor.alerts("url", url=what, **extra, **({"type": url_type} if url_type else {}))
+    if status != 200 or not out.get("ok"):
+        print("  ✗ " + _why(status, out))
+        return 1
+    if what == "telegram":
+        print(tr("  Open this link and press Start (it works once, for {m} minutes):", m=LINK_MIN))
+        print("    " + printable(out.get("link"))[:200])
+        print(tr("  The bot answers you there; check it afterwards with:  arx witness alerts test"))
+    elif what == "off":
+        print(tr("✓ The relay will not alert you about this server any more."))
+    elif what == "test" and not out.get("sent"):
+        print("  ✗ " + tr("the channel did not take the message: set it again (arx witness alerts <https URL>)"))
+        return 1
+    else:
+        print(tr("✓ Test message sent. If this server goes silent, the relay tells you there."))
+    return 0
+
+
+def relay_line() -> str:
+    """Una línea para `arx status` y `arx witness status`: el testigo que viene de serie."""
+    from arx.modules import extanchor
+    st = extanchor.status()
+    if not st["enabled"]:
+        return tr("off (log.public_anchor)")
+    at = st["life"].get("at")
+    if not at:
+        return tr("not heard from outside yet")
+    return (tr("last beat {ago} · tells you if this server goes silent", ago=_ago(at)) if st["life"].get("alerts") else
+            tr("last beat {ago} · no channel to tell you (arx witness alerts)", ago=_ago(at)))
+
+
+def _life(which: str | None) -> int:
+    """Lo que el relevo vio, con la hora de aquí."""
+    from arx.modules import extanchor, life
+    status, out = extanchor.view(which)
+    if status != 200 or not out.get("ok"):
+        print("  ✗ " + _why(status, out))
+        return 1
+    num = lambda k: out[k] if type(out.get(k)) is int else 0  # noqa: E731
+    print(tr("\n▸ Seen from outside by the Arx network relay"))
+    print(tr("  last beat      {ago} ({at}) · one every {m} min", ago=_ago(num("seen")), at=life.clock(num("seen")),
+             m=max(1, num("every") // 60)))
+    bye = out.get("bye") if isinstance(out.get("bye"), dict) else None
+    if num("quiet"):
+        print("  ⚠ " + tr("silent since {a}", a=life.clock(num("seen"))))
+    elif bye:
+        print(tr("  announced      {why}", why=printable(life.why_words(str(bye.get("why"))))))
+    print(tr("  alerts         {v}", v=tr("yes, there is a channel") if out.get("alerts") else
+             tr("no channel (arx witness alerts)")))
+    for e in [x for x in out.get("events") or [] if isinstance(x, dict)][-16:]:
+        mark = {"crit": "✗", "high": "✗", "med": "⚠"}.get(str(e.get("sev")), "·")
+        print(f"  {mark} " + printable(life.words(e))[:300])
+    if which is None and (mine := extanchor.link()):
+        print(tr("  from another machine:  arx witness life {link}", link=mine))
+    print()
+    return 0
+
+
 def run(args: argparse.Namespace) -> int:
     from arx.modules import witness
     witness.set_source("cli")   # los latidos de la CLI llevan su cuenta y el testigo no los toma por el servicio
@@ -246,6 +368,10 @@ def run(args: argparse.Namespace) -> int:
         ok = witness.remove(args.which)
         print(tr("✓ Witness removed (it was told).") if ok else tr("No witness with that URL or name."))
         return 0 if ok else 1
+    if cmd == "alerts":
+        return relay_alerts(args.what, args.url_type)
+    if cmd == "life":
+        return _life(args.link)
     if cmd == "deadman":
         if (args.off or args.url) and not _word(config.load_config() or {}, action="witness deadman"):
             return 1   # la cuenta, antes del cerrojo
@@ -317,6 +443,7 @@ def run(args: argparse.Namespace) -> int:
             print(f"      · {printable(note)[:160]}")
         if (nat := natmap.told(t)):
             print(f"      {nat}")
+    print("  " + tr("relay          {v}", v=relay_line()))
     dm = st["deadman"]
     print(tr("  dead-man       {v}", v=(tr("on · last call {ago} ({ok})", ago=_ago(dm.get("at")),
                                            ok="ok" if dm.get("ok") else tr("failed"))
@@ -340,6 +467,13 @@ def _print_verify(rep: dict) -> int:
              s=rep.get("sealed", 0), l=rep.get("legacy", 0), u=rep.get("unsealed", 0)))
     print(tr("  seals checked {ok} · not checkable without an earlier key {un}", ok=rep.get("mac_ok", 0),
              un=rep.get("mac_unverifiable", 0)))
+    line = rep.get("per_line") or {}
+    if line.get("from_seq") is not None:   # 0.1.3 (fsseal)
+        print(tr("  lines with their own seal: from {seq} on · checked with the anchor {ok}", seq=line["from_seq"],
+                 ok=line.get("checked", 0)))
+    for note in [x for x in line.get("notes") or [] if x.get("lost")][-5:]:
+        print(tr("  ⓘ line {seq} says that {n} line(s) before it were sealed and never written (a write that was cut)",
+                 seq=note["seq"], n=note["lost"]))
     files = rep.get("files") or []
     if len(files) > 1:
         print(tr("  files {n}: {first} … {last}", n=len(files), first=files[0], last=files[-1]))
@@ -387,7 +521,11 @@ def run_log(args: argparse.Namespace) -> int:
             print(tr("The incident log is not sealed yet (it starts with the next incident)."))
             return 1
         print(tr("Anchor of the incident log (epoch {ep}, line {seq}):", ep=a["ep"], seq=a["seq"]))
-        print(f"  {logchain.format_anchor(a)}")
+        print(f"  {logchain.format_anchor({**a, 'fs': None})}")
+        if a.get("fs"):   # 0.1.3 (fsseal)
+            print(tr("The same anchor with the key of every line (long: for a password manager). It also checks each "
+                     "line on its own:"))
+            print(f"  {logchain.format_anchor(a)}")
         print(tr("Keep it OFF this server (a password manager, paper). With it, arx log verify --anchor checks every "
                  "seal written from now on; whoever takes this server later cannot forge them. Anyone who reads it "
                  "can forge the current hour's lines: do not paste it in a chat."))
