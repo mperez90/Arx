@@ -827,7 +827,9 @@ class EveryProgram(unittest.TestCase):
             g.round()
             self.assertEqual((g.state, g.why), ("on", None))
             g.round(True, sec)
-            self.assertEqual((g.state, g.why, g.sec is sec, g._known is sec), ("on", None, True, True))
+            # el número lo dice un programa LSM: sin «bpf» entre los LSM del arranque se carga y no corre, y no se sabe
+            judged = "bpf" in bpflsm.lsm_list()
+            self.assertEqual((g.state, g.why, g.sec is sec, g._known is sec), ("on", None, True, judged))
             for a in w.asked:                # el de referencia solo se carga: se mira cómo queda
                 a.attached |= a.name == "arx_reference"
 

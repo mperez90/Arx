@@ -119,6 +119,17 @@ def config_dir() -> Path:
     return _resolved("config", "ARX_CONFIG_DIR", "/etc/arx", (".arx",))
 
 
+def closed_to_us() -> str | None:
+    """La carpeta del Arx de este servidor (/etc/arx, /var/lib/arx) que esta cuenta no puede leer, o None. Con las
+    variables de entorno, la de Arx es otra y no se mira."""
+    if not hasattr(os, "geteuid") or os.geteuid() == 0:
+        return None
+    for env, system in (("ARX_CONFIG_DIR", "/etc/arx"), ("ARX_STATE_DIR", "/var/lib/arx")):
+        if not os.environ.get(env) and os.path.isdir(system) and not os.access(system, os.R_OK | os.X_OK):
+            return system
+    return None
+
+
 def config_path() -> Path:
     return config_dir() / "config.json"
 

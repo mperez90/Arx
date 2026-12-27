@@ -7977,6 +7977,8 @@ ES = {
         'Esto necesita root:  sudo arx pause <tiempo>',
     '⚠ Say how long, between 5 minutes and 4 hours: 30m, 90m, 2h, 4h':
         '⚠ Di cuánto tiempo, entre 5 minutos y 4 horas: 30m, 90m, 2h, 4h',
+    'This needs root:  sudo arx {cmd}':
+        'Esto necesita root:  sudo arx {cmd}',
     'This needs root:  sudo arx resume':
         'Esto necesita root:  sudo arx resume',
     'a maintenance pause, 5 min to 4 h: Arx keeps watching and still contains the unequivocal, does not act on what is only new, and resumes on its own':

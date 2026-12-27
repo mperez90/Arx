@@ -1689,12 +1689,39 @@ def _parse(argv: list[str] | None) -> tuple[argparse.ArgumentParser, argparse.Na
     return p, p.parse_args(argv)
 
 
+# Lo que tiene sentido sin leer el estado del Arx de este servidor: la consola (cada orden se mira por su cuenta), probar una
+# regla con un evento que se le da, y el testigo, que corre con su propia cuenta y su propia carpeta. None: con cualquier
+# acción. A lo demás se le dice que necesita root antes de empezar: sin leer el estado, una lista vacía no es una respuesta.
+ANY_ACCOUNT = {"shell": None, "sigma": ("test",),
+               "witness": ("serve", "pair", "agents", "verify", "port-ok", "nat-ok", "isolate", "life")}
+
+
+def _any_account(args: argparse.Namespace) -> bool:
+    if args.cmd not in ANY_ACCOUNT:
+        return False
+    only = ANY_ACCOUNT[args.cmd]
+    return only is None or getattr(args, args.cmd + "_cmd", None) in only
+
+
+def _closed(argv: list[str] | None) -> bool:
+    """Lo de Arx en este servidor no lo puede leer esta cuenta: se dice con qué orden sí."""
+    import shlex
+    from arx import config
+    if config.closed_to_us() is None:
+        return False
+    print(tr("This needs root:  sudo arx {cmd}", cmd=printable(shlex.join(sys.argv[1:] if argv is None else argv))),
+          file=sys.stderr)
+    return True
+
+
 def main(argv: list[str] | None = None) -> int:
     _streams_never_break()
     from arx.modules import netguard
     netguard.install()   # revisión L4: ningún hilo de Arx se queda esperando a un resolutor DNS que no contesta
     threading.excepthook = _thread_died   # y ninguno termina por un error sin que se cuente
     p, args = _parse(argv)
+    if not _any_account(args) and _closed(argv):
+        return 1
     if args.cmd != "guard":   # 0.1.2 · canarios (X1): fuera del guardián, la llave de los cebos solo en su ventana
         from arx.modules import canaryops
         canaryops.mark_cli()
@@ -1737,6 +1764,10 @@ def main(argv: list[str] | None = None) -> int:
         return 1
     except config.LockTimeout as e:   # Y1: otro proceso de Arx tiene el cerrojo de lo que esta orden escribe
         print("⛔ " + str(e))
+        return 1
+    except PermissionError:   # una de ANY_ACCOUNT que esta vez sí iba a leer lo de Arx
+        if not _closed(argv):
+            raise
         return 1
 
 
