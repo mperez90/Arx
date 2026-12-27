@@ -412,7 +412,16 @@ class CoreTests(World):
             self.connect(pid=700, ses=9)
             with log.open("a") as f:
                 f.write("h sshd[700]: pam_unix(sshd:session): session opened for user ana\n")
-            self.assertEqual([f["kind"] for f in self.sweeps()], ["access_unlogged"])
+            self.assertEqual(self.sweeps(), [])           # aún no se ha leído ahí ninguna entrada de este sshd
+            self.assertEqual(self.counts("core")["skipped"], {"unverified": 2})
+            self.accepted(pid=None, mono=None, source="file")
+            self.now += 60
+            for pid, changed, kinds in ((800, self.now - 100, ["access_unlogged"]), (900, self.now + 50, [])):
+                self.connect(pid=pid, ses=pid)
+                with log.open("a") as f:
+                    f.write(f"h sshd[{pid}]: pam_unix(sshd:session): session opened for user ana\n")
+                with mock.patch.object(keys, "conf_time", lambda *a, at=self.wall() - self.now + changed: at):
+                    self.assertEqual([f["kind"] for f in self.sweeps()], kinds)
 
     def test_a_reader_never_waits_for_the_sweep(self):
         with book._lock:
@@ -790,6 +799,30 @@ class CryptTests(World):
         self.assertEqual(len(lines), 3)
         self.assertIn("1", lines[2])
         self.assertEqual(book.lines({}), [])
+
+    def test_status_of_another_shape(self):
+        for st in ([], "x", {"rules": 5}, {"rules": []}):
+            self.assertEqual(book.lines(st), [])
+        for keys_rule in (5, {"ok": "x", "skipped": 3}, {"skipped": {"uid": "x"}}):
+            self.assertIn("0", book.lines({"rules": {"keys": keys_rule}})[0])
+        text = book.lines({"rules": {"keys": {"ok": 1, "skipped": {"other": 7}}}})[0]
+        self.assertIn("7", text)
+        self.assertNotRegex(text, r":\s*$")
+
+    def test_everything_pam_reads_counts_as_its_configuration(self):
+        with tempfile.TemporaryDirectory() as d:
+            conf = tuple(f"{d}/{n}" for n in ("etc", "usr", "pam.conf"))
+            os.makedirs(conf[0])
+            os.makedirs(conf[1])
+            real = os.stat
+            for path in (*conf, f"{conf[0]}/sshd", f"{conf[1]}/sshd"):
+                if not os.path.exists(path):
+                    Path(path).write_text("")
+                fake = lambda p, *a, top=path, **k: \
+                    mock.Mock(st_ctime=9e9 if str(p) == top else 5.0, st_mode=real(p).st_mode)  # noqa: E731
+                with self.subTest(path), mock.patch.object(book, "PAM_CONF", conf), \
+                        mock.patch.object(book.os, "stat", fake):
+                    self.assertEqual(book._pam_time(), 9e9)
 
 
 class PamTests(unittest.TestCase):

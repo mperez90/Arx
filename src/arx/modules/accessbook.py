@@ -797,12 +797,23 @@ def _core_verdict(conn: dict, asked: dict, now: float) -> tuple[str | None, dict
         raise accesskeys.Late("nolog")    # no contesta o va con retraso: en el barrido siguiente
     why = _quiet(conn, not by_journal)
     if why is None and not by_journal:
-        why = None if any(AFTER_AUTH.search(ln) for ln in written) else "unverified"
+        why = None if any(AFTER_AUTH.search(ln) for ln in written) and _file_tells(conn) else "unverified"
     elif why is None:
         why = _log_gap(asked, since, lines)
     if why is None and not conn["sure"]:
         why = "unread"
     return (why, None) if why else ("bad", _unlogged(conn))
+
+
+def _file_tells(conn: dict) -> bool:
+    """¿Se ha leído en el fichero la entrada de otra conexión, con el sshd y la configuración de ahora? Lo que abre PAM
+    y lo que acepta sshd pueden ir a ficheros distintos."""
+    ears = _listeners()
+    ears = [e for e in ears if e[0] == conn["listener"]] or ears
+    changed = [accesskeys.conf_time(o) for o in {(), *(accesskeys.options(t)[0] for _p, _s, t in ears)}]
+    changed += [_newest("/etc/rsyslog.conf", "/etc/rsyslog.d", "/etc/syslog-ng", "/etc/syslog-ng/conf.d")]
+    since = max([max(changed) - (time.time() - cryptprobe.boot_s()), *(start for _p, start, _t in ears)])
+    return any(a["source"] == "file" and a["at"] >= since for a in _st["recent"])
 
 
 def _log_gap(asked: dict, since: float, lines: list[str]) -> str | None:
@@ -1156,14 +1167,26 @@ def _crypt_verdict(a: dict, got: list | None) -> str:
     return "clock" if abs(time.time() - cryptprobe.boot_s() - a["offset"]) > 1 else "bad"
 
 
+PAM_CONF = ("/etc/pam.d", "/usr/lib/pam.d", "/etc/pam.conf")
+
+
 def _pam_time() -> float:
     """La última vez que cambió la configuración de PAM, que cada acceso lee de nuevo."""
+    return _newest(*PAM_CONF)
+
+
+def _newest(*paths: str) -> float:
+    """El último cambio de esos ficheros y de esas carpetas con lo que tienen dentro."""
     newest = 0.0
-    try:
-        for e in os.scandir("/etc/pam.d"):
-            newest = max(newest, e.stat().st_ctime)
-    except OSError:
-        pass
+    for path in paths:
+        try:
+            newest = max(newest, os.stat(path).st_ctime)
+            inside = os.listdir(path) if os.path.isdir(path) else []
+        except OSError:
+            continue
+        for name in inside:
+            with contextlib.suppress(OSError):
+                newest = max(newest, os.stat(os.path.join(path, name)).st_ctime)
     return newest
 
 
@@ -1289,28 +1312,37 @@ def _save() -> None:
 
 
 def status() -> dict:
-    return config.read_json(config.state_dir() / STATE, {}) or {}
+    return _table(config.read_json(config.state_dir() / STATE, {}))
+
+
+def _table(x) -> dict:
+    return x if isinstance(x, dict) else {}
+
+
+def _number(x) -> int:
+    return x if type(x) is int and x > 0 else 0
 
 
 def lines(st: dict | None = None) -> list[str]:
     """Una línea por regla, para `arx status` y `arx doctor`. Vacía si aquí no se han mirado accesos."""
-    st = status() if st is None else st
-    rules = st.get("rules") or {}
+    st = status() if st is None else _table(st)
+    rules = _table(st.get("rules"))
     if not rules:
         return []
     names = {"keys": tr("keys against what sshd authorizes"), "core": tr("sessions against the system log"),
              "crypt": tr("passwords against the password library")}
     out = []
     for rule in RULES:
-        c = rules.get(rule) or {}
+        c = _table(rules.get(rule))
         if rule == "crypt" and not st.get("passwords"):
             out.append(tr("{what}: sshd does not accept passwords", what=names[rule]))
             continue
-        text = tr("{what}: {ok} match, {bad} do not", what=names[rule], ok=c.get("ok", 0), bad=c.get("bad", 0))
-        skipped = c.get("skipped") or {}
+        text = tr("{what}: {ok} match, {bad} do not", what=names[rule], ok=_number(c.get("ok")), bad=_number(c.get("bad")))
+        skipped = {k: n for k, v in _table(c.get("skipped")).items() if (n := _number(v))}
         if skipped:
-            why = "; ".join(f"{WHY[k]()} ({n})" for k, n in sorted(skipped.items(), key=lambda kv: -kv[1])[:3] if k in WHY)
-            text += tr(", {n} not checked: {why}", n=sum(skipped.values()), why=why)
+            known = sorted(((n, k) for k, n in skipped.items() if k in WHY), key=lambda x: -x[0])[:3]
+            n, why = sum(skipped.values()), "; ".join(f"{WHY[k]()} ({n})" for n, k in known)
+            text += tr(", {n} not checked: {why}", n=n, why=why) if why else tr(", {n} not checked", n=n)
         if rule == "crypt" and not cryptprobe.status().get("active"):
             text += " · " + tr("not being watched now: {why}", why=cryptprobe.why_text())
         out.append(text)
