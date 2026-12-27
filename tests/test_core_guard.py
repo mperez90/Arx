@@ -235,7 +235,7 @@ class GuardResilienceTests(unittest.TestCase):
                                lambda: [{"sev": "high", "kind": "gauge", "detail": "sigue viendo", "why": "w"}]), \
              mock.patch("sys.stdout"):
             findings, _ = self.g.sweep(base, include_suid=False, cfg={})
-        self.assertEqual([f["detail"] for f in findings], ["sigue viendo"])
+        self.assertIn("sigue viendo", [f["detail"] for f in findings])       # y lo que haya en la máquina que la corre
 
     def test_the_mode_the_guard_really_runs_with_is_visible(self):
         self.assertIsNone(self.g.mode_seen())

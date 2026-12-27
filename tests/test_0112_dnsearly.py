@@ -664,6 +664,61 @@ class Unit(unittest.TestCase):
 
 
 # ── sin procesos y sin código cargado después ────────────────────────────────
+class WhileItLoads(unittest.TestCase):
+    """Un host lento tarda en compilar el código del vigía: el arranque del host no lo espera más de READY_BY_S, y
+    systemd no lo corta a medias."""
+
+    def setUp(self):
+        self.said = []
+        for patch in (mock.patch.object(dnsearly, "_tell_systemd", self.said.append),
+                      mock.patch.dict(dnsearly._loading, {"told": False})):
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def test_a_quick_start_says_nothing_until_it_listens(self):
+        with mock.patch.object(dnsearly, "_age_s", lambda: 1.0):
+            dnsearly._preload()
+        self.assertEqual(self.said, [])
+
+    def test_a_slow_one_is_ready_once_and_keeps_its_watchdog(self):
+        ages = iter([2.0, dnsearly.READY_BY_S])
+        with mock.patch.object(dnsearly, "_age_s", lambda: next(ages)):
+            for _ in range(4):
+                dnsearly._loading_step()
+        self.assertEqual(self.said, ["READY=1", "WATCHDOG=1", "WATCHDOG=1"])
+
+    def test_the_limit_of_the_unit_leaves_room_for_it(self):
+        text = dnsearly.unit_text("/usr/bin/arx")
+        limit = int(text.partition("TimeoutStartSec=")[2].split()[0])
+        self.assertGreaterEqual(limit, 4 * dnsearly.READY_BY_S)
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "/proc")
+    def test_its_age_counts_from_its_birth(self):
+        out = subprocess.run([sys.executable, "-c", "import sys,time; sys.path.insert(0, sys.argv[1]); time.sleep(0.5)\n"
+                              "from arx.modules import dnsearly; print(dnsearly._age_s())",
+                              os.path.dirname(os.path.dirname(os.path.abspath(config.__file__)))],
+                             capture_output=True, text=True, timeout=60)
+        self.assertGreaterEqual(float(out.stdout), 0.5)
+
+
+class TheWordToSystemd(unittest.TestCase):
+    def test_it_reaches_the_socket_and_never_raises(self):
+        d = tempfile.mkdtemp(dir="/tmp")
+        self.addCleanup(shutil.rmtree, d, True)
+        path = os.path.join(d, "n")
+        with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as s:
+            s.bind(path)
+            s.settimeout(5)
+            with mock.patch.dict(os.environ, {"NOTIFY_SOCKET": path}):
+                dnsearly._tell_systemd("READY=1")
+            self.assertEqual(s.recv(64), b"READY=1")
+        with mock.patch.dict(os.environ, {"NOTIFY_SOCKET": os.path.join(d, "nobody")}):
+            dnsearly._tell_systemd("READY=1")
+        with mock.patch.dict(os.environ):
+            os.environ.pop("NOTIFY_SOCKET", None)
+            dnsearly._tell_systemd("READY=1")
+
+
 class NoProcesses(unittest.TestCase):
     def test_the_python_barrier_says_who_tried(self):
         code = textwrap.dedent("""

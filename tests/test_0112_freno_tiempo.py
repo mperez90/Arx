@@ -131,6 +131,15 @@ class TheOwnBase(_Clock):
         self.reboot(off=9999)
         self.assertEqual(obstime.Own(kept).now(), (e, o + 103), "uno de la máquina: lo apagado no cuenta")
 
+    def test_what_was_kept_rounded_up_is_of_this_boot(self):
+        a = obstime.Own()
+        for boot in (5000.0004, 5000.0006, 5000.0009):
+            with self.subTest(boot), mock.patch.object(obstime, "_readings", lambda boot=boot: (boot, boot, "uno")):
+                e, o = a.now()
+                got = obstime.Own(a.kept()).now()
+                self.assertEqual(got[0], e)
+                self.assertAlmostEqual(got[1], o, delta=0.002)
+
     def test_what_is_not_its_own_starts_again(self):
         good = obstime.Own().kept()
         for bad in (None, {}, "x", {**good, "e": ""}, {**good, "e": 5}, {**good, "o": "1"}, {**good, "b": None},
