@@ -59,7 +59,8 @@ NODE_CTX = ("arx-beat-v1", "arx-req-v1", "arx-vote-v1", "arx-samples-v1", "arx-r
             "arx-life-v1", "arx-alerts-v1")
 NODE_SKEW_S = 3600
 # what each account permission lets the CLI ask for (the grant's operation, accounts._slug of its action)
-CLI_USES = {"beat": (("maintain", "configure"), ("witness-test", "witness-pause", "witness-remove")),
+CLI_USES = {"beat": (("maintain", "configure"), ("witness-test", "witness-pause", "witness-remove",
+                                             "canaries-own-zone")),
             "beat_stop": (("configure",), ("witness-remove",)),
             "pair": (("configure",), ("witness-add",)),
             "anchor": (("configure",), ("witness-add", "log-anchor")),

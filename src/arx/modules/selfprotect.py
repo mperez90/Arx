@@ -1205,7 +1205,7 @@ OP_KEYS = {
     "ai-level": ("ai.level",), "ai-shadow-off": ("ai.shadow",),
     "console-actions": ("console.actions_from",),
     "export-add-": ("export.sinks",), "export-rm-": ("export.sinks",),
-    "canaries-trust": ("canaries.trust",), "canaries-known-reader": ("canaries.known_readers",),
+    "canaries-own-zone": ("canaries.own_zone",), "canaries-trust": ("canaries.trust",), "canaries-known-reader": ("canaries.known_readers",),
     "canaries-baits-remove": ("ransomware.canaries",),
     "gate-prevent": ("gate.mode",), "gate-observe": ("gate.mode",), "gate-off": ("gate.mode",),
     "gate-allow": ("gate.allow",), "gate-immutable-remove": ("gate.immutable",), "gate-backend-": ("gate.backend",),

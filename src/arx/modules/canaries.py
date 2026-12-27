@@ -487,12 +487,12 @@ def _check_local(persist: bool = True) -> list[dict]:
     return findings
 
 
-def run(action: str, locations: list[str] | None = None, new_key: bool = False) -> int:
+def run(action: str, locations: list[str] | None = None, new_key: bool = False, zone: str | None = None) -> int:
     """`arx canaries …`: al guardián si corre (X1: lo que toca los cebos y su llave lo hace él); si no, aquí, en una
     ventana propia."""
     from arx.modules import canaryops
-    args = {"locations": list(locations or []), "new_key": bool(new_key)}
-    rc, lines = canaryops.run(action, args, lambda: run_op(action, args["locations"], args["new_key"]))
+    args = {"locations": list(locations or []), "new_key": bool(new_key), "zone": zone}
+    rc, lines = canaryops.run(action, args, lambda: run_op(action, args["locations"], args["new_key"], zone=zone))
     for line in lines:
         print(line)
     return rc
@@ -511,13 +511,19 @@ def fired() -> int:
 def serve_op(op: str, args: dict) -> tuple[int, list[str]]:
     """Lo que el guardián hace por la CLI (canaryops.serve)."""
     locs = [str(x) for x in args.get("locations") or [] if isinstance(x, str)][:256]
-    return run_op(op, locs, bool(args.get("new_key")), persist=False)
+    zone = args.get("zone") if isinstance(args.get("zone"), str) else None
+    return run_op(op, locs, bool(args.get("new_key")), persist=False, zone=zone)
 
 
 def run_op(action: str, locations: list[str] | None = None, new_key: bool = False,
-           persist: bool = True) -> tuple[int, list[str]]:
+           persist: bool = True, zone: str | None = None) -> tuple[int, list[str]]:
     from arx.modules import canaryecho
     out: list[str] = []
+    if action == "own-zone":   # B67: comprobar el nombre propio (con `zone`, uno que aún no se ha guardado)
+        from arx.modules import ownecho
+        if zone is not None and not canaryecho.valid_zone(zone):
+            return 1, [tr("Not a domain name: {v}", v=zone)]
+        return ownecho.run_check(zone)
     if action == "plant":
         locs = locations or default_locations()
         if not locs:

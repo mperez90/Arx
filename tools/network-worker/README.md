@@ -71,6 +71,9 @@ zones). It goes in the signed index, `canary.json`, which is published on the ne
 relay. Hosts read the index from the network relay and register, fetch the pages and collect their blind tickets at the
 relay the index names: `"own-account"` needs no change in Arx.
 
+Baits that carry a name of the client's own domain (`arx canaries own-zone`, 0.1.3) are heard by the client's witness and
+never reach this Worker: they need no zone, route, secret or migration here.
+
 An Arx canary with an echo carries an address that exists only for it (`https://<token>.<zone>`, `db-<token>.<zone>`,
 …). When someone tries the credential from their own machine, the request reaches this Worker through a proxied
 wildcard record of an echo zone (`CANARY_ZONES`, comma separated). The design is in the Arx repository's development

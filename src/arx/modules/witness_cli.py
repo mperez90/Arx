@@ -16,6 +16,7 @@ En el testigo:
   arx witness agents                               los servidores que vigila
   arx witness verify SERVIDOR                      su copia del registro, desde el ancla
   arx witness port-ok SERVIDOR PUERTO [--remove]   un puerto que contesta desde fuera y es tuyo (un reenvío)
+  arx witness echo on|off|status [--port SVC=N]    escuchar los cebos con un nombre de tu dominio (ownecho)
   arx witness isolate SERVIDOR --hetzner ID --keep RED [--witness-ip IP] [--auto] --token-stdin
                                                    aislarlo desde el proveedor ante un rootkit (--now, --undo, --off)
 El registro:
@@ -84,6 +85,11 @@ def register(sub) -> None:
                                         "ports lead to that server"))
     pn.add_argument("server", help=tr("host name or agent id"))
     pn.add_argument("--remove", action="store_true")
+    pe = s.add_parser("echo", help=tr("listen here for the baits that carry a name of your domain (arx canaries own-zone, "
+                                      "on each server)"))
+    pe.add_argument("what", nargs="?", choices=("on", "off", "status"), default="status")
+    pe.add_argument("--port", action="append", default=[], metavar="SERVICE=PORT|off",
+                    help=tr("another port for a service (pg, es, s3, kube, npm, git), or off; repeat for several"))
     pz = s.add_parser("isolate", help=tr("isolate a server from its provider when it reports a kernel rootkit (only "
                                          "management in, forensic snapshot): set up, --now, --undo, --off"))
     pz.add_argument("server", help=tr("host name or agent id"))
@@ -299,12 +305,20 @@ def run(args: argparse.Namespace) -> int:
     from arx.modules import witness
     witness.set_source("cli")   # los latidos de la CLI llevan su cuenta y el testigo no los toma por el servicio
     cmd = getattr(args, "witness_cmd", None) or "status"
-    if cmd in ("install", "serve", "pair", "agents", "verify", "port-ok", "nat-ok", "isolate"):
+    if cmd in ("install", "serve", "pair", "agents", "verify", "port-ok", "nat-ok", "isolate", "echo"):
         from arx.modules import witness_server as ws
-        if cmd in ("pair", "agents", "verify", "port-ok", "nat-ok", "isolate"):
+        if cmd == "echo" and args.what == "on":   # antes de bajar: la línea base de este host es de root
+            from arx.modules import ownecho, witness_echo
+            for p in {**ownecho.PORTS, **(witness_echo.parse_ports(args.port) or {})}.values():
+                if p:
+                    ws._accept_own_port(p)
+        if cmd in ("pair", "agents", "verify", "port-ok", "nat-ok", "isolate", "echo"):
             ws.drop_privileges()   # root nunca toca el directorio de otro usuario (revisión de seguridad, fase 3)
         if cmd == "isolate":
             return _isolate(ws, args)
+        if cmd == "echo":
+            from arx.modules import witness_echo
+            return witness_echo.run_cli(ws.base_dir(), args.what, args.port)
         if cmd == "port-ok":
             host = ws.set_port_ok(args.server, args.port, args.remove)
             if host is None:

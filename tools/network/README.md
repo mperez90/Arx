@@ -156,6 +156,10 @@ ni el VPS aceptan conexiones. `--no-publish` solo los deja en `--out`.
   Analytics** de esa zona, en un fichero 0600), saca el token de cada nombre (los nombres no se guardan), y manda cada
   tid al relevo (`/canary/v1/dns`, firmado), que lo sella como los demás. Comprobar en el despliegue, con la
   introspección de GraphQL, que la zona admite el filtro `queryName_like`.
+- **Cebos con un nombre del dominio del cliente** (0.1.3): los oye su testigo, no el relevo. Aquí y en el Worker no hay
+  nada que desplegar ni llaves nuevas; lo pone cada cliente, en este orden: Arx al día en el testigo y en los servidores;
+  en el testigo, `arx witness echo on` y abrir los puertos que dice en su cortafuegos; en su DNS, `*.<zona>` → el
+  testigo; en cada servidor, `sudo arx canaries own-zone <zona>` (lo comprueba antes de cambiar nada).
 - Sin `--canary-zone`, nada de esto corre. Diseño: `DevelopDocs/coord/0.1.2-canarios-diseno.md`.
 
 ## Comprobar lo publicado como un host

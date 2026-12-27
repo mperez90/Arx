@@ -33,7 +33,7 @@ from arx.modules import sweepwatch
 
 OPS_NAME = "canary-ops.json"
 LOCK = "canary_ops"
-OPS = ("plant", "list", "check", "count", "echo", "rotate")
+OPS = ("plant", "list", "check", "count", "echo", "rotate", "own-zone")
 POLL_S = 0.5           # donde no hay aviso de cambios, el guardián mira las peticiones cada medio segundo
 IDLE_S = 5.0           # donde lo hay, al llegar una (cada una, en su propio hilo: Y1) y, por si acaso, cada esto
 BEAT_S = 20.0          # y apunta que sigue vivo (Y2): su ventana se cierra con su último latido, no con el arranque

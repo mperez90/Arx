@@ -78,7 +78,10 @@ test("r → token, tid y pubid; etiquetas, zonas y prueba de trabajo como en Pyt
   for (const p of V.pow) assert.equal(await powOk(h(p.r), p.nonce, p.bits), p.ok, JSON.stringify(p));
   for (const z of ["example-echo.net", "a.b.example.org"]) assert.ok(validZone(z));
   for (const z of ["", "net", "Example.net", "*.example.net", "1.2.3.4", "a..b"]) assert.ok(!validZone(z), z);
-  for (const u of V.user_agents) assert.equal(clientOf(u.ua) === "scanner", u.scanner, u.ua);
+  for (const u of V.user_agents) {   // el mismo nombre que le da el testigo (witness_echo.client_of)
+    assert.equal(clientOf(u.ua), u.client, u.ua);
+    assert.equal(u.client === "scanner", u.scanner, u.ua);
+  }
   assert.equal(clientOf(""), "none");
   assert.deepEqual(zonesOf({ CANARY_ZONES: "a-echo.net, b-echo.org", CANARY_ZONE: "a-echo.net" }),
     ["a-echo.net", "b-echo.org"]);

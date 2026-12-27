@@ -1701,6 +1701,9 @@ class _Handler(http.server.BaseHTTPRequestHandler):
                 status, out = w.pair(obj, self.client_address[0])
             elif self.path == "/v1/beat":
                 status, out = w.beat(obj, self.client_address[0])
+            elif self.path == "/v1/echo":   # B67: los cebos con un nombre del cliente
+                from arx.modules import witness_echo
+                status, out = witness_echo.exchange(w, obj, self.client_address[0])
             else:
                 status, out = 404, {"ok": False}
         except Exception as e:  # una petición rara nunca tumba al testigo
@@ -1805,6 +1808,8 @@ def serve(listen: str | None = None, base: Path | None = None, ready=None) -> in
 
     threading.Thread(target=vitals.keep, args=(monitor,), name="arx-witness-monitor", daemon=True).start()
     threading.Thread(target=vitals.keep, args=(scanner_loop, w, stop), name="arx-witness-scanner", daemon=True).start()
+    from arx.modules import witness_echo
+    threading.Thread(target=vitals.keep, args=(witness_echo.loop, w, stop), name="arx-witness-echo", daemon=True).start()
     if ready is not None:
         ready(srv)
     try:

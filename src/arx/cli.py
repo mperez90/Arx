@@ -114,7 +114,7 @@ def cmd_canaries(args: argparse.Namespace) -> int:
             if not _authorized("configure", "canaries baits remove"):
                 return 1
         return ransomcanary.run_cli(args.bait_action)
-    if args.caction in ("echo", "rotate", "trust", "known-reader") and not _is_root():   # 0.1.2 · canarios: de root
+    if args.caction in ("echo", "rotate", "trust", "known-reader", "own-zone") and not _is_root():   # canarios: de root
         print(tr("This needs root:  sudo arx canaries {a}", a=args.caction))
         return 1
     if args.caction == "trust":   # H16: rebaja de crítico a medio lo que venga de ese origen: aflojar, con tu palabra
@@ -136,6 +136,21 @@ def cmd_canaries(args: argparse.Namespace) -> int:
         print(tr("✓ reads of the canary key by {v} will not alert (exclude canary.keys from its backups anyway)",
                  v=args.program))
         return 0
+    if args.caction == "own-zone" and args.zone:   # B67: cambia adónde llegan los usos de los cebos: con tu palabra
+        from arx.modules import canaryecho, ownecho
+        zone = args.zone.strip().rstrip(".").lower().removeprefix("*.")
+        if zone != "off" and not canaryecho.valid_zone(zone):
+            print(tr("Not a domain name: {v}", v=args.zone))
+            return 1
+        if not _authorized("configure", "canaries own-zone"):
+            return 1
+        if zone != "off" and (rc := canaries.run("own-zone", zone=zone)):
+            print(tr("Nothing changed: baits only get a name that works."))
+            return rc
+        ownecho.save_zone(None if zone == "off" else zone)
+        print(tr("✓ new baits no longer carry a name of your domain (the old ones keep listening)") if zone == "off" else
+              tr("✓ new baits carry a name under {zone}", zone=zone))
+        return canaries.run("rotate")
     return canaries.run(args.caction, locations=getattr(args, "in_dirs", None),
                         new_key=bool(getattr(args, "new_key", False)))
 
@@ -1576,6 +1591,9 @@ def build_parser(only: str | None = None) -> argparse.ArgumentParser:
     p_ck = csub.add_parser("known-reader", help=tr("a program of yours (a backup) that reads the canary key: no alert "
                                                    "(account)"))
     p_ck.add_argument("program", metavar="PATH")
+    p_co = csub.add_parser("own-zone", help=tr("baits with a name of your domain, heard by your witness: set the zone "
+                                               "(account), off, or check it now"))
+    p_co.add_argument("zone", nargs="?", default=None, metavar="ZONE|off")
     p_cb = csub.add_parser("baits", help=tr("ransomware baits: list, place now, or remove them (word)"))
     p_cb.add_argument("bait_action", nargs="?", choices=["list", "place", "remove"], default="list")
     p_svc = sub.add_parser("service", help=tr("install/remove Arx as a systemd service (24/7)"))
