@@ -60,8 +60,9 @@ class Severity(unittest.TestCase):
         self.assertEqual(change("pam", base, base + "session optional pam_motd.so\n").sev, "med")
 
     def test_a_new_or_replaced_pam_module_is_critical(self):
-        self.assertEqual(change("pam_modules", None, b"\x7fELF...").sev, "crit")
-        self.assertEqual(change("pam_modules", b"\x7fELF-a", b"\x7fELF-b").sev, "crit")
+        for group in ("pam_modules", "pam_modules_local"):
+            self.assertEqual(change(group, None, b"\x7fELF...").sev, "crit")
+            self.assertEqual(change(group, b"\x7fELF-a", b"\x7fELF-b").sev, "crit")
 
     def test_a_command_on_kernel_module_load_is_critical(self):
         self.assertEqual(change("kmod_conf", "", "install usb_storage /tmp/x\n").sev, "crit")

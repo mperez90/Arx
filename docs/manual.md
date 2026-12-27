@@ -2244,6 +2244,9 @@ Every alert names a finding id. The full guide is [docs/runbook.md](runbook.md).
 | "… has a socket that writes its own packets (…), opened by …" (medium) (since 0.1.3) | Alerted only, for a service, a container or a scheduled job that did not have one, and for a program a session left running. The services that carry the network of the server are recognised by their package | A network monitor of yours: `sudo arx accept <id>`. Otherwise see what opened it |
 | "… runs … (…), which gives access to this server from outside without opening a port" (since 0.1.3) | Alerted only: Cloudflare Tunnel, the VS Code tunnel, tmate, ngrok, AnyDesk, RustDesk, TeamViewer, Tailscale, frp, chisel and others, recognised by what the program is, by who it calls and by what it does, whatever its file is called. Installed from its package by whoever administers: informative, once, and it is then normal. Medium for a program without a package; high from a service account, from a temporary folder, with another name or inside a container made for something else | One of yours: `sudo arx accept <id>`. Otherwise stop the program, and see who put it there and what it did |
 | "there is an open socket that writes its own packets (…) and no process shows it as its own" (medium) (since 0.1.3) | Alerted only. It was looked for several times before saying it | See what was installed or started recently and the root processes you do not recognise |
+| "sshd let … in from … with a key that nothing on this server authorizes" (critical) (since 0.1.3) | Alerted only, in the next pass of the guard. The key is looked for where that sshd looks: the account's files, `AuthorizedKeysCommand` and the trusted authorities (section 10.8) | Close that session, check the sshd package (`sudo arx doctor`, `dpkg -V openssh-server` or `rpm -V openssh-server`) and reinstall it from the repository |
+| "a session of … was opened inside sshd and sshd did not record any login" (critical) (since 0.1.3) | Alerted only. The kernel saw the session start, and the system log, checked at that moment with a line of Arx's own, has no login for it | See who is connected (`who`, `ss -tnp`), close that session and check the sshd package |
+| "sshd accepted a password for … that does not correspond to the stored one" (critical) (since 0.1.3) | Alerted only, naming the PAM modules that no package installed. The password library never gave the result kept in `/etc/shadow` during that connection, and nothing else in PAM can accept it | Close that session, check `/etc/pam.d` and the PAM modules against their packages, and change the account's password afterwards |
 | "… and … use the same network address on …" or "… uses N network addresses" (medium) (since 0.1.3) | Alerted only, for containers on the same network. What a repeated address sends counts for the whole network | A copy made by hand, or a container with others inside: give it its own address, or `sudo arx accept <id>`. Otherwise see which one started last |
 | "… opens more destinations than Arx notes for one account" (medium), or "the limit of what Arx notes for the whole server was reached" (high) (since 0.1.2) | Alerted. Each account has its own room in what the kernel notes, and there is a reserve for whoever opens little, so the others keep theirs. How much each account opens is learned, and going past twice that is said | A proxy, a crawler or a mail server: `sudo arx accept <id>`. Otherwise see what opens so many connections |
 | "Account … asked for N different names under domain in 5 min" (high: encoded names or TXT/NULL; medium: mostly NXDOMAIN) | Recorded it in that account's story. The local resolver and the mail server are watched too, only for encoded names (mail to x@<data>.evil.com makes the mail server resolve that domain); an encoded or TXT tunnel is never learned in silence | Find what runs as that account; a legitimate tool: `sudo arx accept <id>` |
@@ -3163,6 +3166,38 @@ An administrator's root `strace` on a user's SSH session no longer removes its p
 `systemctl stop '<pattern>'` is expanded the instant it runs, before the units stop.
 
 Emergency exit: the same as section 10.6 (`kernel.guard observe` with an Arx account's window).
+
+### 10.8 The login book: every SSH login, seen from three places (since 0.1.3)
+
+An SSH login leaves a trace in three places: what sshd writes in the system log, the session the kernel sees start, and
+the answer of the password library. Arx puts the three side by side for every login, on its own and with nothing to
+configure, and alerts when two of them contradict each other.
+
+| Check | What it compares | Alert |
+|---|---|---|
+| Keys | The key sshd says it accepted, with what authorizes keys on this server: the account's files, `AuthorizedKeysCommand`, the trusted authorities and their principals, with the options of the sshd that is running | `access_key_unknown` |
+| Sessions | Each session the kernel sees open inside sshd, with the logins in the system log. Arx first writes a line of its own to the log and reads it back, so it knows the log is recording | `access_unlogged` |
+| Passwords | Each password login, with the result the system's `libcrypt` gave between the start of that connection and the login | `access_password_unmatched` |
+
+The three alerts are critical and arrive on the usual channels; Arx closes nothing by itself. The passwords are compared
+inside Arx's kernel gate: neither the password nor its stored result is written down, printed or sent.
+
+A login is judged only with sound data on both sides. Users of a directory (sssd, winbind) are recognized by the line
+their PAM module writes in the system log when it accepts them. One-time codes and PAM modules of a package, or already
+there when the server was sealed, count as what they are: another way in that you set up. A login whose files changed in
+the meantime is counted apart, with the reason.
+
+`arx status` and `arx doctor` show one line per check, with how many logins match, how many do not and how many were
+counted apart and why:
+
+```
+keys against what sshd authorizes: 41 match, 0 do not
+sessions against the system log: 44 match, 0 do not
+passwords against the password library: 3 match, 0 do not
+```
+
+The PAM modules built on this server (the ones in `/usr/local` and the ones `/etc/pam.d` names by path) are sealed with
+the baseline like the packaged ones: a new or changed one is a critical alert, and `arx accept` takes yours as known.
 
 ## 11. Tools
 

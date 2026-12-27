@@ -20,7 +20,7 @@ from unittest import mock  # noqa: E402
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 sys.path.insert(0, os.path.dirname(__file__))
 
-from arx.modules import (bindtrace, bpfgrant, bpflsm, bpflsm_hist, coreguard, dnsasked, doctor, execscript,  # noqa: E402
+from arx.modules import (bindtrace, bpfgrant, bpflsm, bpflsm_hist, coreguard, cryptprobe, dnsasked, doctor, execscript,  # noqa: E402
                          kbrake, keepguard, kguard, kshield, landtrace, modguard, origin, ownmark, piprun, procguard, readerlog, resumeguard,
                          sealedcopy, selfprotect, smbprobe, sysctlguard, unitchain, unithome, webopen)
 from test_0112_lim_kernel import OFF  # noqa: E402
@@ -396,6 +396,7 @@ def sweep(check=None, extra: dict | None = None) -> tuple[list, list]:
                 run(f"smbprobe ptrace ident={ident} over={over} btf={task_btf}",
                     lambda i=ident, ov=over, t=task_btf: smbprobe.ptrace_program(aoff, 3, i, ov, t))
     run("smbprobe task_free", lambda: smbprobe.task_free_program(aoff, 3))
+    run("cryptprobe ret", lambda: cryptprobe.program(3, 4, 80, aoff, list(range(1, 2 + cryptprobe.WORDS))))
     for eoff, exes, mains, tainted, over in ((None, None, None, None, None), (aoff, 4, 5, 6, (7, 8))):
         run(f"smbprobe entry off={eoff is not None}",
             lambda o=eoff, e=exes, mn=mains, t=tainted, ov=over: smbprobe.entry_program(

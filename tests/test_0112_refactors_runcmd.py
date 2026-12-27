@@ -28,6 +28,7 @@ DIRECT = {
     "modules/maintenance.py": {"subprocess.Popen"},           # el scope de mantenimiento, con su propio Popen
     "modules/fsworker.py": {"subprocess.Popen"},              # el trabajador de E/S con plazo, con tuberías
     "modules/sensors.py": {"subprocess.Popen"},               # el seguidor del journal (vive lo que el guardián)
+    "modules/accessbook.py": {"subprocess.Popen"},            # la primera línea del journal: se corta en cuanto llega
     "modules/vaccines.py": {"subprocess.Popen"},              # el hijo con límites que mide una regla
     "modules/yara.py": {"subprocess.Popen"},                  # yara sin privilegios: su grupo se mata antes de recogerlo
     "modules/bootlock.py": {"subprocess.Popen"},              # zstd en flujo: se lee la cola sin cargarlo entero

@@ -1012,7 +1012,7 @@ def classify(group: str, before: Parsed | None, after: Parsed | None) -> Change 
             return Change(sev, tr("how the system authenticates changed (PAM): {items}", items=_short(added)),
                           added, removed)
         return Change("high", tr("PAM lost entries: {items}", items=_short(removed)), added, removed)
-    if group == "pam_modules":
+    if group in ("pam_modules", "pam_modules_local"):
         if before is None:
             return Change("crit", tr("new PAM module (code that runs at every authentication)"), added, removed)
         if after is None:

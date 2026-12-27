@@ -1374,6 +1374,8 @@ def _detectors_010(base: dict, snap: dict, sets: dict) -> list[dict]:
     # W7: fuerza bruta contra web, FTP, Samba y PostgreSQL, y accesos con éxito desde orígenes nuevos
     from arx.modules import smbwatch
     out += _quietly(smbwatch.sweep, [])   # H4 (campo rc3): la de Samba que Samba no escribe, por sus conexiones
+    from arx.modules import accessbook
+    out += _quietly(accessbook.sweep, [])  # 0.1.3 · B50: cada acceso, entre sshd, el núcleo y libcrypt
     from arx.modules import authlogs, authwatch
     out += _quietly(authlogs.scan, [])    # 0.1.3 · B51: correo, bases de datos, VPN y formularios, por sus registros
     out += _quietly(authwatch.sweep, [])  # y las bases de datos que no escriben sus fallos, por lo que contestan

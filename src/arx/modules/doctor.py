@@ -1756,6 +1756,16 @@ def check_dns_boot(c: dict) -> dict:
     return _check("dns_boot", OK, " · ".join(parts))
 
 
+def check_logins(c: dict) -> dict:
+    """0.1.3 · B50: cada acceso por SSH, entre lo que dice sshd, lo que ve el núcleo y lo que responde libcrypt."""
+    from arx.modules import accessbook, cryptprobe
+    st = accessbook.status()
+    if not st.get("rules"):
+        return _check("logins", OK, tr("no SSH login to compare yet"))
+    blind = st.get("passwords") and not cryptprobe.status().get("active")
+    return _check("logins", WARN if blind else OK, " · ".join(accessbook.lines(st)))
+
+
 def check_samba(c: dict) -> dict:
     """S4 (cuarta revisión de detección): con Samba, ¿se cuentan sus rechazos dentro de smbd (smbprobe), y cómo? Si no,
     la auditoría de Samba es lo que los nombra todos, se vean o no en la red. T7: el porqué, traducido."""
@@ -1841,7 +1851,7 @@ CHECKS = (("version", check_version), ("service", check_service), ("gate_pin", c
            ("tpm", check_tpm), ("switches", check_kernel_switches), ("process_guard", check_process_guard),
            ("kshield", check_kshield),
            ("privileged", check_privileged), ("valuable", check_valuable), ("own_sockets", check_own_sockets),
-           ("dns_boot", check_dns_boot), ("samba", check_samba), ("yara", check_yara),
+           ("dns_boot", check_dns_boot), ("samba", check_samba), ("logins", check_logins), ("yara", check_yara),
            ("dnf5", check_dnf5))
 
 

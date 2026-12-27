@@ -482,7 +482,7 @@ def _status_data() -> dict:
             "locked_accounts": response.locked_accounts(), "quarantine": len(response.list_quarantine()),
             "observation": profile.summary(), "watch": guard.watch_status(),
             "telemetry": telemetry.consent(cfg), "pause": _pause_info(), "accounts": _accounts_info(cfg),
-            "samba": _samba_info(), "pkg_keys_waiting": _waiting_keys(), "web_laps": dict(webroots.slow_laps())}
+            "samba": _samba_info(), "logins": _logins_info(), "pkg_keys_waiting": _waiting_keys(), "web_laps": dict(webroots.slow_laps())}
 
 
 def _samba_info() -> dict | None:
@@ -493,6 +493,12 @@ def _samba_info() -> dict | None:
     st = smbprobe.status()
     return {"inside_smbd": bool(st.get("active")), "mode": st.get("mode") if st.get("active") else None,
             "text": smbprobe.mode_text(st) if st.get("active") else smbprobe.why_text(st)}
+
+
+def _logins_info() -> dict | None:
+    """El libro de accesos (B50): lo que cuadra, lo que no y lo que no se pudo comprobar, por regla."""
+    from arx.modules import accessbook
+    return accessbook.status() or None
 
 
 def _pause_info() -> dict | None:
@@ -612,6 +618,9 @@ def cmd_status(args: argparse.Namespace) -> int:
               if sp.get("active") else
               tr("  samba          refusals counted on the network only: {why}  ·  arx doctor",
                  why=smbprobe.why_text(sp)))
+    from arx.modules import accessbook as _book   # 0.1.3 · B50: lo que cuadra de cada acceso y lo que no se pudo mirar
+    for line in _quiet_lines(_book.lines):
+        print(f"  {tr('logins'):<15}{line}")
     from arx.modules import pkgseal as _pkgseal   # rev-pkgtofu2: una llave que espera a su paquete, al momento
     for line in _quiet_lines(_pkgseal.waiting_lines):
         print("  " + line)

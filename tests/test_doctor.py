@@ -43,6 +43,7 @@ IDS = ["version", "service", "gate_pin", "gate_secrets",
        "own_sockets",              # 0.1.2: las conexiones de Arx pasan por delante de sus propios bloqueos
        "dns_boot",                 # 0.1.2: el vigía del DNS desde el arranque (arx-dnsearly)
        "samba",                    # S4 (cuarta revisión de detección): los rechazos de Samba, dentro de smbd
+       "logins",                   # 0.1.3: cada acceso por SSH, entre sshd, el núcleo y libcrypt
        "yara",                     # rev-cierre (yara): con qué motor juzga arx scan las reglas importadas
        "dnf5"]                     # con qué lee Arx los paquetes antes de que dnf5 los instale
 

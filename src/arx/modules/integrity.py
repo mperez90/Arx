@@ -23,7 +23,7 @@ import subprocess
 import time
 import zlib
 
-from arx import config, fsname, redact, runcmd
+from arx import config, fsname, memo, redact, runcmd
 from arx.i18n import tr
 from arx.modules import cfgsem
 from arx.modules import statsig
@@ -147,15 +147,20 @@ GROUPS_0_1_2 = ("sshrc", "python_startup", "logrotate", "net_hooks", "pam_env", 
                 "gitconfig", "net_ifupdown", "sysctl_conf",
                 # las unidades de systemd que no están en /etc ni son de ningún paquete (_unit_file_paths)
                 "unit_files")
+# 0.1.3: los módulos de PAM que se compilan aquí, fuera de las carpetas de los paquetes (_pam_modules_local)
+GROUPS_0_1_3 = ("pam_modules_local",)
+PAM_MODULES = ("pam_modules", *GROUPS_0_1_3)
 # Donde lo que instaló un paquete, tal cual y dentro de su transacción, se adopta sin autoría de auditd. Los complementos de
-# dnf (los trae dnf-plugins-core, o el propio .rpm de Arx) solo así; lo que no se pueda decir de ellos sigue siendo alto.
-BY_CONTENT = (*GROUPS_0_1_2, "dnf_plugins")
+# dnf (los trae dnf-plugins-core, o el propio .rpm de Arx) y los módulos de PAM solo así; lo que no se pueda decir de ellos
+# conserva su gravedad.
+BY_CONTENT = (*GROUPS_0_1_2, "dnf_plugins", *PAM_MODULES)
 GROUP_NAMES = ("authorized_keys_root", "authorized_keys_users", "sudoers", "sudoers_d", "passwd", "ld_preload",
                "cron", "systemd", "apt_sources", "apt_conf", "apt_keys", "rc_local", "shell_init", "ld_conf", "ssh_ca",
-               *GROUPS_0_1_0, *GROUPS_0_1_2)
+               *GROUPS_0_1_0, *GROUPS_0_1_2, *GROUPS_0_1_3)
 # Grupos que se vigilan desde después de la primera base por fichero (0.0.9rc3): una base de entonces no guarda
 # `meta.integrity_groups` y no los conocía. Sus ficheros no son «nuevos» al actualizar: ya estaban (piloto A).
-ADDED_AFTER_PER_FILE = frozenset({"rc_local", "shell_init", "ld_conf", "ssh_ca", *GROUPS_0_1_0, *GROUPS_0_1_2})
+ADDED_AFTER_PER_FILE = frozenset({"rc_local", "shell_init", "ld_conf", "ssh_ca", *GROUPS_0_1_0, *GROUPS_0_1_2,
+                                  *GROUPS_0_1_3})
 
 
 def known_groups(meta: dict) -> set[str]:
@@ -218,6 +223,35 @@ def _pam_modules() -> list[str]:
                 seen.add(real)
                 out.append(real)
     return out
+
+
+_PAM_LOCAL_GLOBS = ("/usr/local/lib/security/*.so", "/usr/local/lib64/security/*.so", "/usr/local/lib/*/security/*.so")
+_PAM_STACKS = ("/etc/pam.d", "/usr/lib/pam.d", "/etc/pam.conf")
+_PAM_NAMED = re.compile(r"(?<![^\s=\]])/[^\s\]#]+\.so(?=\s|$)")
+_pam_named_cache = memo.Memo(ttl=3600.0, retry=1.0, retry_max=30.0, size=4)   # firma de los ficheros → rutas
+
+
+def _pam_named() -> list[str]:
+    """Las rutas absolutas de módulos que nombra la configuración de PAM. Se vuelve a leer si cambia algún fichero."""
+    files = [p for d in _PAM_STACKS[:2] for p in _glob(f"{d}/*")] + [_PAM_STACKS[2]]
+
+    def read():
+        out, whole = set(), True
+        for p in files:
+            _meta, data = _read_safely(os.path.realpath(p))   # en la familia RHEL, system-auth es un enlace
+            whole = whole and (data is not None or not os.path.isfile(p))
+            for line in (data or b"").decode("utf-8", errors="replace").replace("\\\n", " ").split("\n"):
+                out.update(_PAM_NAMED.findall(line.partition("#")[0]))
+        return sorted(out) if whole else memo.Partial(sorted(out))   # con uno sin leer, se repite enseguida
+    return _pam_named_cache.get(_dirs_signature(files), read, [])
+
+
+def _pam_modules_local(known=()) -> list[str]:
+    """Los módulos de PAM que no están en las carpetas de los paquetes: los de /usr/local y los que la configuración
+    nombra con su ruta."""
+    known = set(known or _pam_modules())
+    found = [*(p for g in _PAM_LOCAL_GLOBS for p in _glob(g)), *_pam_named()]
+    return sorted({r for p in found if (r := os.path.realpath(p)) not in known and os.path.exists(r)})
 
 
 def _account_homes() -> list[tuple[str, str]]:
@@ -373,7 +407,8 @@ def groups() -> dict[str, list[str]]:
         "systemd_user": _systemd_user_paths(),
         "motd": _glob("/etc/update-motd.d/*"),                    # corre como root en cada inicio de sesión
         "pam": ["/etc/pam.conf", *_glob("/etc/pam.d/*")],
-        "pam_modules": _pam_modules(),
+        "pam_modules": (packaged := _pam_modules()),
+        "pam_modules_local": _pam_modules_local(packaged),
         "udev": _glob("/etc/udev/rules.d/*"),                    # RUN+= corre una orden al aparecer un dispositivo
         "kmod_conf": ["/etc/modules", *_glob("/etc/modules-load.d/*"), *_glob("/etc/modprobe.d/*")],
         "at_jobs": [p for p in _glob("/var/spool/cron/atjobs/*") + _glob("/var/spool/at/*")
@@ -1091,7 +1126,10 @@ def drift(sealed: dict[str, dict], now: dict[str, dict], own: dict[str, str] | N
     el fichero según auditd, y eso viaja en la alerta.
     Revisión O5: en los grupos de BY_CONTENT (sin autoría de auditd en muchos hosts), `package_content(path)` dice si el
     contenido es el que registró el paquete (md5sums, conffiles, rpm -V) o pip (RECORD): True se adopta; «user» (el
-    RECORD de un virtualenv de otra cuenta) se dice en bajo (un complemento de dnf, no: corre como root en cada dnf).
+    RECORD de un virtualenv de otra cuenta) se dice en bajo. No un complemento de dnf, que corre como root en cada dnf,
+    ni un módulo de PAM: sin una transacción de su paquete conservan su gravedad.
+    Un módulo de PAM que se compiló aquí y que pam.d ya no nombra no se ha eliminado mientras siga en disco: se guarda
+    lo sellado, y si se vuelve a nombrar se compara con ello.
     `expected(path, group, before, after, added, removed) -> bool` dice si el cambio es exactamente el que dejó una
     propuesta que aprobó el operador (decisión 0.1.2: `lockdown=integrity` en la línea de arranque, una sola vez); se
     adopta sin aviso.
@@ -1141,6 +1179,8 @@ def drift(sealed: dict[str, dict], now: dict[str, dict], own: dict[str, str] | N
                 msg = tr("link {path} → {target}", path=fsname.shown(path), target=fsname.shown(a.get("link") or ""))
             findings.append(_finding(sev, group, path, a, msg, tr("a link here enables or redirects configuration")))
             continue
+        if a is None and group in GROUPS_0_1_3 and os.path.lexists(path):
+            continue
         change = cfgsem.classify(group, _parsed(b), _parsed(a))
         if change is None:
             if b and a and not b.get("ok") and not a.get("ok"):
@@ -1170,7 +1210,7 @@ def drift(sealed: dict[str, dict], now: dict[str, dict], own: dict[str, str] | N
             if pc is True:
                 adopt[path] = {**a, "by_package": True}   # lo que instaló apt, dnf o pip, tal cual
                 continue
-            if group == "dnf_plugins":
+            if group in ("dnf_plugins", *PAM_MODULES):
                 pc = None
         if b is None and a is not None and group == "user_shell_init" and account_template is not None:
             try:

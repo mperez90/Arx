@@ -427,6 +427,14 @@ _PLANS: dict[str, tuple[int, str, bool, str]] = {
     "web_memory_code": (0, N_("log and alert"), True,
                         N_("restarting the service clears the code and the evidence with it: keep a copy of the process "
                            "first")),
+    # 0.1.3 · B50 (libro de accesos): dos fuentes sanas que no cuadran sobre un acceso por SSH
+    "access_key_unknown": (0, N_("log and alert"), True,
+                           N_("closing a login that sshd accepted could lock you out: look at the session first")),
+    "access_unlogged": (0, N_("log and alert"), True,
+                        N_("closing a login that sshd accepted could lock you out: look at the session first")),
+    "access_password_unmatched": (0, N_("log and alert"), True,
+                                  N_("closing a login that sshd accepted could lock you out: look at the session "
+                                     "first")),
     "web_scan": (0, N_("log and alert"), True, N_("a scan of the site is noise until something answers it")),
     # H21 (campo de rc3): la fuerza bruta SSH repartida por debajo del umbral; lo que se bloquea son sus direcciones
     "ssh_campaign": (0, N_("log and alert; each address of the campaign with enough proof is blocked on its own"), True,
@@ -557,7 +565,8 @@ _TAGS = {
     }),
     # 0.1.3: someone got in, by any service: where from is a person's address (ai.privacy.note_finding)
     "login": frozenset({
-        "credential_guessed", "login_known", "login_users", "service_login_new"
+        "access_key_unknown", "access_password_unmatched", "credential_guessed", "login_known", "login_users",
+        "service_login_new"
     }),
     # 0.1.3: what a program does on the network: the report says whose it is (report._net_owner)
     "network": frozenset({

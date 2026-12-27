@@ -58,7 +58,8 @@ DISCOVERY = "discovery"   # rc9: explorar la red desde dentro (otra clase: con e
 AI = "ai"
 _PERSIST_GROUPS = {"cron", "cron_spool", "at_jobs", "anacron", "systemd", "systemd_user", "user_shell_init",
                    "shell_init", "shell_init_rhel", "authorized_keys_users", "authorized_keys_root", "rc_local",
-                   "rc_local_rhel", "motd", "udev", "kmod_conf", "ld_preload", "pam", "pam_modules"}
+                   "rc_local_rhel", "motd", "udev", "kmod_conf", "ld_preload", "pam", "pam_modules",
+                   "pam_modules_local"}
 _PRIVESC_GROUPS = {"sudoers", "sudoers_d", "passwd"}
 # 0.1.2 · cobertura-red (revisión 0.1.2, 06-H2…H12): las clases nuevas (credenciales y mando y control: hasta ahora
 # las tácticas se deducían de unos pocos tipos) y lo que aporta cada hallazgo nuevo a la historia de su cuenta.
@@ -70,7 +71,9 @@ _PRIVESC_GROUPS |= {"polkit"}
 _COB_RED = {"imds_access": ("cred", 4, "TA0006"), "beacon": ("c2", 3, "TA0011"), "dns_tunnel": ("c2", 3, "TA0011"),
             "c2_command": ("c2", 3, "TA0011"), "dns_over_https": ("c2", 2, "TA0011"), "ssh_lateral": ("discovery", 3, "TA0008"),
             "webshell_invoked": ("exec", 4, "TA0002"), "web_script_modified": ("exec", 4, "TA0003"),
-            "web_page_modified": ("exec", 3, "TA0003"), "web_memory_code": ("exec", 4, "TA0003")}
+            "web_page_modified": ("exec", 3, "TA0003"), "web_memory_code": ("exec", 4, "TA0003"),
+            "access_key_unknown": ("cred", 4, "TA0006"), "access_unlogged": ("cred", 4, "TA0006"),
+            "access_password_unmatched": ("cred", 4, "TA0006")}
 # 0.1.2 · canarios (decisión 5 de la revisión de la pista): el eco externo de un cebo que una cuenta LEYÓ aquí según
 # auditd (canaries.note_audit; nunca un barrido de ≥ 3 cebos ni un programa de respaldo) es una clase propia, fuerza 3,
 # credenciales robadas usadas fuera. Sola no confirma (no es inequívoca: puede ser el administrador probando su cebo);

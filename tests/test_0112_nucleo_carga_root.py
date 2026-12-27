@@ -36,7 +36,7 @@ sys.path[:0] = [os.path.join(HERE, "..", "src"), HERE]
 
 import test_0112_crear_en_el_nucleo as made  # noqa: E402
 from arx import cgroupfs, config  # noqa: E402
-from arx.modules import (bindtrace, bpflsm, bpfring, dnsasked, kbrake, keepguard, kguard, kshield, landtrace, modguard, origin,  # noqa: E402
+from arx.modules import (bindtrace, bpflsm, bpfring, cryptprobe, dnsasked, kbrake, keepguard, kguard, kshield, landtrace, modguard, origin,  # noqa: E402
                          ownmark, piprun, procguard, readerlog, resumeguard, smbprobe, sysctlguard, unitchain, webopen)
 
 PINS = "/sys/fs/bpf/arx-load-test"
@@ -76,6 +76,7 @@ COVERED = {
     ("modules/smbprobe.py", "_attach"): "test_smb_probe",
     ("modules/smbprobe.py", "_hook_ptrace"): "test_smb_probe",
     ("modules/smbprobe.py", "_hook_task_free"): "test_smb_probe",
+    ("modules/cryptprobe.py", "_load"): "test_crypt_probe",
 }
 # programa → (el núcleo que lo trae seguro, por qué uno más viejo no lo tiene o no toma su primera variante)
 SINCE = {
@@ -893,6 +894,21 @@ class EveryProgram(unittest.TestCase):
                 a.attached |= on and a.name in ("arx_smb_fail", *(("arx_smb_peer",) if live["eperf"] is not None else ()))
             self.assertEqual((on, live["mode"], live["hook_why"], live["free_why"]), (True, "address", None, None),
                              live.get("hook_detail"))
+
+    def test_crypt_probe(self):
+        """El programa, y si el sistema trae libcrypt, su sonda puesta: lo que devuelve a otro proceso queda resumido."""
+        tmp = tempfile.mkdtemp(prefix="arx-load-")
+        self.addCleanup(shutil.rmtree, tmp, True)
+        self.addCleanup(cryptprobe.close)
+        with mock.patch.object(config, "state_dir", return_value=pathlib.Path(tmp)), self.every("arx_crypt") as w:
+            libs = cryptprobe.libraries()
+            if libs and cryptprobe._safe(libs[0][0], cryptprobe.offsets(libs[0][0])[0])[0] is None:
+                self.assertTrue(cryptprobe.ensure(0.0), cryptprobe.status())
+                self.assertEqual(cryptprobe.lost(), 0)
+            else:                                # sin biblioteca (una imagen mínima) o sin poder engancharla: el programa
+                self.assertIsNotNone(cryptprobe._load())
+            for a in w.asked:                    # se engancha por perf, no por un enlace de BPF
+                a.attached = True
 
 
 if __name__ == "__main__":
