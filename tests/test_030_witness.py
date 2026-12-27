@@ -18,6 +18,7 @@ from unittest import mock  # noqa: E402
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
+from _nohost import no_installed_arx  # noqa: E402
 from arx import config, consensus  # noqa: E402
 from arx.modules import logchain, response, service, witness  # noqa: E402
 from arx.modules import witness_cli as wcli  # noqa: E402
@@ -52,6 +53,7 @@ class Base(unittest.TestCase):
         self.clock = Clock(time.time())
         self.alerts = []
         self.w = ws.Witness(self.d / "w", notify_fn=self.alerts.append, now_fn=self.clock, quiet=True)
+        no_installed_arx(self)
         patcher = mock.patch.object(witness, "post", self.route)
         patcher.start()
         self.addCleanup(patcher.stop)
@@ -465,6 +467,7 @@ class RealTLS(unittest.TestCase):
         os.environ["ARX_CONFIG_DIR"] = str(self.d / "c")
         for x in ("s", "c"):
             (self.d / x).mkdir()
+        no_installed_arx(self)
         self.base = self.d / "w"
         self.pin = ws.ensure_cert(self.base)
         self.w = ws.Witness(self.base, notify_fn=lambda t: None, quiet=True)

@@ -24,6 +24,7 @@ from unittest import mock  # noqa: E402
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
+from _nohost import no_installed_arx  # noqa: E402
 from arx import config  # noqa: E402
 from arx.export import formats, runner, schema, sinks, transports  # noqa: E402
 from arx.export import prom  # noqa: E402
@@ -42,6 +43,7 @@ class Base(unittest.TestCase):
         os.environ["ARX_CONFIG_DIR"] = str(self.d / "c")
         for x in ("s", "c"):
             (self.d / x).mkdir()
+        no_installed_arx(self)
 
     def incident(self, **kw):
         base = {"kind": "incident", "fp": "f97f79c89f", "sev": "high", "detail": "new in listen_ports: tcp 8099",

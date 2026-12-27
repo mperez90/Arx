@@ -761,6 +761,7 @@ class Review(Tree):
         self.addCleanup(lambda: [SUDO.pop(n, None) for n in ("carol", "dave", "erin", "frank")])
         self.write("etc/sudoers.d/91-list", "carol,  dave ALL=(ALL:ALL) ALL\n")
         self.write("etc/sudoers.d/92-inc", "@include ../sudoers-lab.local\n")
+        os.chmod(os.path.join(self.root, "etc/sudoers.d"), 0o755)   # como en un servidor, sea cual sea la umask de quien corre esto
         self.write("etc/sudoers-lab.local", "erin ALL=(ALL) ALL\n")
         self.write("etc/sudoers-lab.link", "frank ALL=(ALL) ALL\n")
         os.symlink("/etc/sudoers-lab.link", os.path.join(self.root, "etc/sudoers.d/93-link"))
