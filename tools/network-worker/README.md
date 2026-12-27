@@ -208,8 +208,13 @@ wrangler deploy
 ```
 
 From 0.1.2 to 0.1.3 the migration is `0006_life.sql`, with the `ALERT_KEY` secret and the second cron
-(`*/5 * * * *`), and `0007_cosign.sql` for the second signature. Deploy the relay before publishing the version: a server that finds no `/network/v1/life` asks again
-only every 6 hours, and until then nobody follows it. Everything else works the same meanwhile.
+(`*/5 * * * *`), and `0007_cosign.sql` for the second signature. Deploy the relay before publishing the version: a server that finds no
+`/network/v1/life` asks again only every 6 hours, and until then nobody follows it. Everything else works the same
+meanwhile.
+
+The relay must also be deployed before the authority of 0.1.3: from then on the pool can name nodes verified by `azure`,
+`oracle`, `alibaba` or `tpm`, and an older relay would compute another root for it and refuse to sign. The full order is in
+`tools/network/README.md`.
 
 For the canary echoes (0.1.2) the migration is `0005_canaries.sql` (`0003` and `0004` are the anchors and genesis
 ones), plus the new routes, `CANARY_ZONES`, `CANARY_POW_BITS`, `CANARY_TICKET_JWK` and `CANARY_ISOLATION` (see

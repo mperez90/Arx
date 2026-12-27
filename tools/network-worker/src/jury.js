@@ -17,7 +17,7 @@ export const drandRound = (at) => 1 + Math.max(0, Math.ceil((drawTime(at) - GENE
 export const poolHour = (at) => Math.floor(at / 3600) - 1;
 
 const FIELDS = ["node", "x25519", "asn", "country", "prefix_h"];
-const VERIFIED = new Set(["aws", "gcp"]);
+const VERIFIED = new Set(["aws", "gcp", "azure", "oracle", "alibaba", "tpm"]);
 const byNode = (a, b) => (a.node < b.node ? -1 : a.node > b.node ? 1 : 0);
 
 export function poolEntry(p) {

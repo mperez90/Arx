@@ -1754,7 +1754,7 @@ Las claves:
 | `log_keep_compact_mb` | 0–65536 | 256 | MiB de ficheros compactados del registro de incidentes que se guardan (sus incidentes graves); 0 borra enteros los ficheros viejos |
 | `log_keep_days` | 0–3650 | 0 | días que se guarda un fichero apartado del registro de incidentes; 0 no borra ninguno por su edad |
 | `log_keep_files` | 1–240 | 12 | ficheros apartados del registro de incidentes que se guardan enteros |
-| `network.attest` | auto / off | auto | enviar la prueba firmada por la nube de esta instancia (nodo verificado) cuando la haya |
+| `network.attest` | auto / off | auto | enviar la prueba firmada por la nube de esta instancia, o por su TPM (nodo verificado) cuando la haya |
 | `network.max_reviews_day` | 0–100 | 10 | como mucho, cuántas revisiones al día para la red de Arx (como jurado) |
 | `network.share_samples` | off / elf / all | elf | qué muestras en cuarentena comparte un informe, cifradas, con sus jurados |
 | `observe_only` | true / false | false | modo de prueba: nada automático, ni siquiera lo inequívoco |
@@ -3465,20 +3465,25 @@ jurados sean diversos, el relevo (un Worker de Cloudflare) guarda el proveedor d
 con llave de su rango /16, nunca la dirección entera. Oposición y retirada: el contacto de `SECURITY.md`.
 
 **Nodo verificado.** Lo que un host dice de sí mismo no prueba nada: quien monta una red ficticia es root en esas
-máquinas y Arx es código abierto. Una firma de un tercero, sí. En Google Cloud y AWS el proveedor firma la identidad
-de cada instancia (Google: un token de identidad para el destinatario `arx-network:<red>:<llave del nodo>`, válido una
-hora; AWS: el documento de identidad de la instancia y su firma RSA, comprobada con el certificado de AWS de su
-región). Con `network.attest` en `"auto"` (por defecto), un host que participa pide esa prueba a su propio servidor de
-metadatos en cada latido y la manda **cifrada para la autoridad de la red** (el relevo solo ve texto cifrado). La
-autoridad guarda solo lo que concluye: el proveedor, el país y un resumen del id de la instancia; nunca el token, la
-cuenta, el proyecto ni el nombre de la máquina. Un nodo está *verificado* cuando la firma es buena, el proveedor es
-aquel desde el que Cloudflare lo ve conectarse y la región está en el país que ve Cloudflare; una instancia verifica
-un solo nodo. Un nodo verificado **no tiene más peso** en el sorteo: el peso premiaría alquilar máquinas en la nube
-(la forma más barata de falsificar muchos hosts) y concentraría los jurados en dos proveedores. Se muestra en cada
-jurado de un panel, así cada host ve cuántos de los que confirmaron estaban verificados. Un nodo que presenta una
-prueba falsificada, o hecha para otro nodo, no puede informar ni juzgar. Los hosts de otros sitios (Hetzner, OVH, tu
-propio hardware) participan exactamente igual que antes. `arx network status` dice qué
-manda tu host.
+máquinas y Arx es código abierto. Una firma de un tercero, sí. En Google Cloud, AWS, Azure, Oracle Cloud y Alibaba Cloud
+el proveedor firma la identidad de cada instancia (Google: un token de identidad para el destinatario
+`arx-network:<red>:<llave del nodo>`, válido una hora; AWS: el documento de identidad de la instancia y su firma RSA,
+comprobada con el certificado de AWS de su región; Azure y Alibaba: un documento firmado que lleva un número sacado de
+este nodo y este latido; Oracle: el certificado de la instancia y una firma hecha con su llave, que no sale de la
+máquina). Donde nadie firma nada, vale el certificado que el fabricante grabó en el TPM del servidor: la autoridad deja
+un reto que solo ese chip puede abrir. Con `network.attest` en `"auto"` (por defecto), un host que participa pide esa
+prueba a su propio servidor de metadatos en cada latido y la manda **cifrada para la autoridad de la red** (el relevo
+solo ve texto cifrado). La autoridad guarda solo lo que concluye: el proveedor, el país y un resumen del id de la
+instancia; nunca el token, la cuenta, el proyecto, el certificado del TPM ni el nombre de la máquina. En Oracle Cloud,
+cuando la autoridad necesita las raíces de tu región, el host habla además con el servicio de identidad de Oracle
+(`auth.<región>.oraclecloud.com`). Un nodo está *verificado* cuando la firma es buena, el proveedor es aquel desde el
+que Cloudflare lo ve conectarse y la región está en el país que ve Cloudflare (con un TPM, cuando el chip contesta a su
+reto); una instancia, o un chip, verifica un solo nodo. Un nodo verificado **no tiene más peso** en el sorteo: el peso
+premiaría alquilar máquinas en la nube (la forma más barata de falsificar muchos hosts) y concentraría los jurados en
+unos pocos proveedores. Se muestra en cada jurado de un panel, así cada host ve cuántos de los que confirmaron estaban
+verificados. Un nodo que presenta una prueba falsificada, o hecha para otro nodo, no puede informar ni juzgar. Los hosts
+de otros sitios sin TPM (Hetzner, OVH, tu propio hardware) participan exactamente igual que antes. `arx network status`
+dice qué manda tu host.
 
 Un host informa desde el proveedor y el país desde los que lleva 7 días o más enviando latidos (un informe desde
 otro sitio se rechaza).

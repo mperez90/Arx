@@ -176,11 +176,45 @@ def _send(s: dict, ident: dict, path: str, obj: dict, post=None) -> tuple[int, d
 ATTEST_PROBE_S = 86400   # sin proveedor que firme (Hetzner, un servidor propio): se vuelve a mirar una vez al día
 
 
-def _note_attest_key(st: dict, doc: dict) -> None:
-    """La llave X25519 de la autoridad para la prueba de instancia: solo del índice firmado de los paneles."""
-    key = doc.get("attest_x25519") if isinstance(doc, dict) else None
+ATTEST_B64_MAX = 11_996  # lo que cabe en un latido (el Worker no admite más)
+
+
+def _note_attest_key(st: dict, doc: dict, node: str = "") -> None:
+    """La llave X25519 de la autoridad para la prueba de instancia y, desde 0.1.3, qué otras pruebas admite, de qué
+    regiones de Oracle pide las raíces y el reto del TPM de este nodo: solo del índice firmado de los paneles."""
+    from arx import attest_x509
+    if not isinstance(doc, dict):
+        return
+    key = doc.get("attest_x25519")
     if _is_hex64(key):
         st["attest_key"] = key
+    said, regions, ek = doc.get("attest_more"), doc.get("oci_roots_want"), doc.get("ek")
+    more = [p for p in attest_x509.PROVIDERS if isinstance(said, list) and p in said]
+    if more != (st.get("attest_more") or []):
+        st["attest_more"] = more
+        st.pop("attest_probe_at", None)                       # hay más con qué probar: se vuelve a mirar ya
+    st["attest_oci"] = [r for r in regions if isinstance(r, str) and r in attest_x509.OCI_REGIONS] \
+        if isinstance(regions, list) else []
+    mine = ek.get(node) if isinstance(ek, dict) else None
+    if isinstance(mine, dict) and all(isinstance(mine.get(k), str) and len(mine[k]) <= 1024 for k in ("id", "b", "s")):
+        st["attest_ek"] = {k: mine[k] for k in ("id", "b", "s")}
+
+
+def _sealed_proof(key: str, att: dict, aad: bytes) -> str | None:
+    """La prueba cifrada para la autoridad, en base64. Si no cabe en un latido, sin lo que se puede dejar para otro (las
+    peticiones de raíces) o sin lo que la autoridad puede buscar por su cuenta (los certificados intermedios)."""
+    from arx import attest_x509
+    for drop in ((), ("q",), ("q", "ch")):
+        body = {k: v for k, v in att.items() if k not in drop}
+        try:
+            blob = sealbox.seal_to(bytes.fromhex(key), attest_x509.pack(body) if att["p"] in attest_x509.PROVIDERS
+                                   else json.dumps(body, separators=(",", ":")).encode(), aad)
+        except ValueError:
+            continue
+        text = base64.b64encode(blob).decode("ascii")
+        if len(text) <= ATTEST_B64_MAX:
+            return text
+    return None
 
 
 def _attestation(s: dict, ident: dict, at: int, fetch_att=None) -> str | None:
@@ -192,27 +226,28 @@ def _attestation(s: dict, ident: dict, at: int, fetch_att=None) -> str | None:
     key = st.get("attest_key")
     if not _is_hex64(key):
         return None
+    want = {"kinds": st.get("attest_more") or [], "oci": st.get("attest_oci") or [], "ek": st.get("attest_ek"),
+            "memo": dict(st.get("attest_memo") or {})}
     if st.get("attest_provider") == "none" and 0 <= at - float(st.get("attest_probe_at") or 0) < ATTEST_PROBE_S:
         return None
     try:
         from arx.modules import cloudid
-        att = (fetch_att or cloudid.fetch)(s["net"], ident["node"], st.get("attest_provider"))
+        if fetch_att:
+            att = fetch_att(s["net"], ident["node"], st.get("attest_provider"))
+        else:
+            att = cloudid.fetch(s["net"], ident["node"], st.get("attest_provider"), at=at, want=want)
     except Exception:  # noqa: BLE001 - la prueba suma; sin ella, el latido sale igual
         att = None
     with _lock:
         cur = _load()
         cur["attest_provider"] = att["p"] if isinstance(att, dict) and att.get("p") in jury.VERIFIED else "none"
         cur["attest_probe_at"] = at
+        cur["attest_memo"] = want["memo"]
         _save(cur)
     if not isinstance(att, dict):
         return None
     from arx import attest
-    try:
-        blob = sealbox.seal_to(bytes.fromhex(key), json.dumps(att, separators=(",", ":")).encode(),
-                               attest.attest_aad(s["net"], ident["node"], at))
-    except ValueError:
-        return None
-    return base64.b64encode(blob).decode("ascii")
+    return _sealed_proof(key, att, attest.attest_aad(s["net"], ident["node"], at))
 
 
 # ── latido ───────────────────────────────────────────────────────────────────
@@ -791,7 +826,8 @@ def participate(cfg: dict | None, post=None, fetch=None, now: float | None = Non
         except Exception:  # noqa: BLE001
             pass
         fresh = _load()   # beat() apuntó su hora en el fichero: que el volcado final no la pise con la vieja
-        for k in ("last_beat", "last_beat_try", "clock_skew_s", "attest_provider", "attest_probe_at"):
+        for k in ("last_beat", "last_beat_try", "clock_skew_s", "attest_provider", "attest_probe_at",
+                  "attest_memo"):
             if k in fresh:
                 st[k] = fresh[k]
     # informes pendientes (la IA de este host decide si salen)
@@ -839,7 +875,7 @@ def participate(cfg: dict | None, post=None, fetch=None, now: float | None = Non
                 st["last_panels"] = now - PANELS_EVERY_S + PAGES_RETRY_S
         if panels is not None:
             st["panels_serial"], st["panels_delegation_serial"] = doc["serial"], doc["_delegation_serial"]
-            _note_attest_key(st, doc)
+            _note_attest_key(st, doc, ident["node"])
             voted = st.setdefault("voted", {})
             for p in panels:
                 if not _panel_ok(p) or now > p["deadline"] or p["case_id"] in doc["_unbacked"]:
@@ -926,7 +962,8 @@ def status_text(cfg: dict | None, net_stats: dict | None = None) -> str:
     return "\n".join(lines)
 
 
-_PROVIDER_NAMES = {"gcp": "Google Cloud", "aws": "AWS"}
+_PROVIDER_NAMES = {"gcp": "Google Cloud", "aws": "AWS", "azure": "Azure", "oracle": "Oracle Cloud",
+                   "alibaba": "Alibaba Cloud"}
 
 
 def _attest_text(s: dict, st: dict) -> str:
@@ -939,9 +976,12 @@ def _attest_text(s: dict, st: dict) -> str:
     if p in _PROVIDER_NAMES:
         return tr("{p} signs this instance; the proof goes sealed for the authority with each beat",
                   p=_PROVIDER_NAMES[p])
+    if p == "tpm":
+        return tr("the factory key of its TPM identifies this server; the proof goes sealed for the authority with each "
+                  "beat")
     if p == "none":
-        return tr("no: its provider does not sign its identity (only Google Cloud and AWS do); it takes part the same, "
-                  "with the same weight")
+        return tr("no: its provider does not sign its identity and it has no TPM with a factory certificate; it takes "
+                  "part the same, with the same weight")
     return tr("not checked yet (next beat)")
 
 

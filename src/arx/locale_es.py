@@ -3201,10 +3201,12 @@ ES = {
         'esperando la llave de la autoridad (llega con los paneles firmados)',
     '{p} signs this instance; the proof goes sealed for the authority with each beat':
         '{p} firma esta instancia; la prueba va cifrada para la autoridad en cada latido',
-    'no: its provider does not sign its identity (only Google Cloud and AWS do); it takes part the same, with the '
-    'same weight':
-        'no: su proveedor no firma su identidad (solo lo hacen Google Cloud y AWS); participa igual y con el mismo '
-        'peso',
+    'the factory key of its TPM identifies this server; the proof goes sealed for the authority with each beat':
+        'la llave de fábrica de su TPM identifica este servidor; la prueba va cifrada para la autoridad en cada latido',
+    'no: its provider does not sign its identity and it has no TPM with a factory certificate; it takes part the same, '
+    'with the same weight':
+        'no: su proveedor no firma su identidad y no tiene un TPM con certificado de fábrica; participa igual y con el '
+        'mismo peso',
     'not checked yet (next beat)': 'aún sin mirar (en el próximo latido)',
     'the profile failed: {e}': 'el perfilado falló: {e}',
     'saved in {path}': 'guardado en {path}',

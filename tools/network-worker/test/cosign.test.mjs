@@ -23,6 +23,7 @@ const T0 = H * HOUR;
 
 test("sorteo: los vectores de jury.py (foto, tiempos, tamaños y jurados)", async () => {
   assert.equal(await poolRoot(V.pool), V.pool_root);
+  assert.equal(await poolRoot(V.verified_pool.pool), V.verified_pool.pool_root);
   for (const t of V.times) {
     assert.deepEqual([drawTime(t.at), drandRound(t.at), poolHour(t.at)], [t.draw_time, t.round, t.pool_hour]);
   }

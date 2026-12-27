@@ -1739,7 +1739,7 @@ The keys:
 | `log_keep_compact_mb` | 0–65536 | 256 | MiB of compacted incident log files kept (their serious incidents); 0 removes old files whole |
 | `log_keep_days` | 0–3650 | 0 | days a set-aside incident log file is kept; 0 removes none because of its age |
 | `log_keep_files` | 1–240 | 12 | set-aside incident log files kept whole |
-| `network.attest` | auto / off | auto | send the cloud's signed proof of this instance (verified node) when there is one |
+| `network.attest` | auto / off | auto | send the signed proof of this instance from its cloud or its TPM (verified node) when there is one |
 | `network.max_reviews_day` | 0–100 | 10 | at most this many reviews a day for the Arx network (as a juror) |
 | `network.share_samples` | off / elf / all | elf | which quarantined samples a report shares, encrypted, with its jurors |
 | `observe_only` | true / false | false | test mode: nothing automatic at all, not even what is unequivocal |
@@ -3426,20 +3426,25 @@ processed on the basis of legitimate interest in network security (Recital 49). 
 (a Cloudflare Worker) keeps your host's network provider, country and a keyed hash of its /16 range, never the full
 address. Objections and removals: the contact in `SECURITY.md`.
 
-**Verified node.** A host's own word proves nothing: whoever builds a fake network is root on those machines and Arx
-is open source. A signature from a third party does. On Google Cloud and AWS the provider signs the identity of each
-instance (Google: an identity token for the audience `arx-network:<net>:<node key>`, valid for one hour; AWS: the
-instance identity document and its RSA signature, checked against AWS's certificate for its region). With
-`network.attest` set to `"auto"` (the default) a joined host asks its own metadata server for that proof once per
-beat and sends it **encrypted for the network authority** (the relay only sees ciphertext). The authority keeps only
-what it concludes: the provider, the country and a hash of the instance id; never the token, the account, the project
-or the machine name. A node is *verified* when the signature is good, the provider is the one Cloudflare sees it
-connecting from, and the region is in the country Cloudflare sees; one instance can verify one node only. A
-verified node gets **no extra weight** in the draw: weighting would reward renting cloud machines (the cheapest way
-to fake many hosts) and concentrate juries in two providers. It is shown on each juror of a panel, so every host can
-see how many of the jurors who confirmed were verified. A node that presents a forged proof, or one made for another
-node, is not eligible to report or to judge. Hosts elsewhere (Hetzner, OVH, your own hardware)
-take part exactly as before. `arx network status` says what your host sends.
+**Verified node.** A host's own word proves nothing: whoever builds a fake network is root on those machines and Arx is
+open source. A signature from a third party does. On Google Cloud, AWS, Azure, Oracle Cloud and Alibaba Cloud the
+provider signs the identity of each instance (Google: an identity token for the audience `arx-network:<net>:<node key>`,
+valid for one hour; AWS: the instance identity document and its RSA signature, checked against AWS's certificate for its
+region; Azure and Alibaba: a signed document that carries a number derived from this node and this beat; Oracle: the
+instance certificate and a signature made with its key, which never leaves the machine). Where nobody signs anything,
+the certificate the manufacturer wrote in the server's TPM will do: the authority leaves a challenge only that chip can
+open. With `network.attest` set to `"auto"` (the default) a joined host asks its own metadata server for that proof once
+per beat and sends it **encrypted for the network authority** (the relay only sees ciphertext). The authority keeps only
+what it concludes: the provider, the country and a hash of the instance id; never the token, the account, the project,
+the TPM certificate or the machine name. On Oracle Cloud, when the authority needs the roots of your region, the host
+also talks to Oracle's identity service (`auth.<region>.oraclecloud.com`). A node is *verified* when the signature is
+good, the provider is the one Cloudflare sees it connecting from, and the region is in the country Cloudflare sees (with
+a TPM, when the chip answers its challenge); one instance, or one chip, can verify one node only. A verified node gets
+**no extra weight** in the draw: weighting would reward renting cloud machines (the cheapest way to fake many hosts) and
+concentrate juries in a few providers. It is shown on each juror of a panel, so every host can see how many of the
+jurors who confirmed were verified. A node that presents a forged proof, or one made for another node, is not eligible
+to report or to judge. Hosts elsewhere without a TPM (Hetzner, OVH, your own hardware) take part exactly as before. `arx
+network status` says what your host sends.
 
 A host reports from the provider and country it has sent heartbeats from for 7 days or more (a report from anywhere
 else is refused).

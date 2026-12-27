@@ -26,11 +26,13 @@ Worker). El relevo repite el sorteo con sus propios datos —latidos, días vist
 pasaron por él— y solo entonces firma. Cada firma es una entrada de una cadena de resúmenes: cada Arx guarda las cabezas
 que ha visto y comprueba que la nueva las continúa, y la autoridad comprueba cada hora que todo lo apuntado salió de ella.
 
-**Orden de despliegue** (cada paso funciona solo; hasta el último, nadie exige nada nuevo):
+**Orden de despliegue** de esta parte, la identidad y el eco (cada paso funciona solo; hasta el último, nadie exige nada nuevo):
 
 1. El relevo: migración `0007_cosign.sql` en staging y en producción, y después `wrangler deploy`. Sin su secreto sigue
    sirviendo lo mismo que antes, y empieza a contar los días que ve a cada nodo.
-2. La autoridad: copiar `src/` y `tools/` (hay un fichero nuevo, `tools/network/publiclog.py`) y reiniciar.
+2. La autoridad: copiar `src/` y `tools/` (ficheros nuevos: `tools/network/publiclog.py` y
+   `attest_roots.py`) y reiniciar. Tiene que poder salir a `cacerts.digicert.com`, a los servidores de certificados de los
+   fabricantes de TPM y a `auth.<región>.oraclecloud.com`.
 3. La llave del relevo, en el Mac: `python3 tools/vaccines/feed.py relay-keygen --out /ruta/segura` (imprime la pública)
    y, desde `tools/network-worker`, `wrangler secret put RELAY_SIGN_KEY < /ruta/segura/arx-relay.key`.
 4. Su delegación: `RELAY_PUB=<la pública>` en `renew.conf` y una renovación (`renew-delegation.sh`), que la entrega al
@@ -39,8 +41,10 @@ que ha visto y comprueba que la nueva las continúa, y la autoridad comprueba ca
 6. La exigencia: `RELAY_FROM=<fecha>` en `renew.conf`, al menos 14 días después del paso 1 (antes, el relevo no ha visto
    a los jurados el tiempo que piden las reglas). También puede ir en la lista de revocaciones
    (`feed.py revocations --relay-from`), que llega aunque la autoridad no responda. **No tiene vuelta atrás**: cada Arx
-   se queda con la fecha más temprana que haya visto firmada por la maestra. Antes de ponerla, comprobar que varios días
-   seguidos el registro de la autoridad no dice `the relay does not back it` ni `leaves out`.
+   se queda con la fecha más temprana que haya visto firmada por la maestra. Desde esa misma
+   fecha la piscina publicada nombra también a los nodos verificados por Azure, Oracle, Alibaba o un TPM (un Arx o un
+   relevo anteriores calcularían otra raíz); hasta entonces la autoridad los cuenta y no los publica. Antes de ponerla,
+   comprobar que varios días seguidos el registro de la autoridad no dice `the relay does not back it` ni `leaves out`.
 
 **Si algo pasa:**
 
@@ -54,6 +58,22 @@ que ha visto y comprueba que la nueva las continúa, y la autoridad comprueba ca
   de antes): crear otra, ponerla como secreto, su pública en `RELAY_PUB`, renovar, retirar la anterior
   (`feed.py revocations --revoke-relay-key`) y `authority.py forget-log --state DIR`. Los Arx empiezan un registro nuevo
   con la llave nueva sin avisar de nada.
+
+## La identidad de los servidores (0.1.3)
+
+`attest_x509.py` juzga Azure, Alibaba Cloud, Oracle Cloud y la llave de fábrica de un TPM; Google y AWS siguen en
+`attest.py`. El índice firmado dice qué pruebas admite la autoridad (`attest_more`) y los nodos solo mandan esas, así
+que la autoridad se despliega antes que la versión de Arx. No hace falta ninguna llave nueva.
+
+- `attest_roots.py` lleva las raíces fijadas (Azure, Alibaba y los fabricantes de TPM). Lo escribe `make_roots.py`, que
+  dice de dónde sale cada una y comprueba su huella: volver a ejecutarlo si un proveedor anuncia una raíz nueva.
+- Las autoridades intermedias que falten las baja la autoridad de los servidores de cada emisor (lista cerrada, cuatro por
+  ciclo) y solo guarda las que acaban en una raíz fijada.
+- Oracle no publica sus raíces: su servicio las da a una petición firmada por una instancia de esa región. La autoridad
+  la pide en el índice (`oci_roots_want`), un nodo de allí la manda firmada y la autoridad la presenta en sus cinco
+  minutos. La primera vez, los nodos de una región tardan dos latidos en verificarse.
+- Un TPM recibe un reto en el índice (`ek`), lo abre y lo contesta en su latido; se renueva cada 30 días.
+- `status` cuenta los nodos por estado y proveedor (`attest`).
 
 ## En el NAS (Docker)
 

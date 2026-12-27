@@ -109,7 +109,7 @@ class Rules(unittest.TestCase):
         self.assertEqual(judge(None, 24940, "DE")["state"], "unverified")
 
     def test_garbage_is_a_lie(self):
-        for att in ({"p": "azure"}, "x", {"p": "aws", "doc": 5}, {"p": "gcp", "t": "a.b"}):
+        for att in ({"p": "other"}, "x", {"p": "aws", "doc": 5}, {"p": "gcp", "t": "a.b"}):
             self.assertEqual(judge(att, 16509, "DE")["state"], "invalid", att)
 
     def test_one_instance_one_node(self):

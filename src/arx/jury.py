@@ -161,7 +161,10 @@ def bucket(key: str, buckets: int) -> int:
 
 # ── la piscina y el sorteo ───────────────────────────────────────────────────
 POOL_FIELDS = ("node", "x25519", "asn", "country", "prefix_h")
-VERIFIED = ("aws", "gcp")   # rc12: nodo verificado por la firma de su proveedor (attest.py); no da peso en el sorteo
+# nodo verificado por la firma de su proveedor o del fabricante de su TPM (attest.py); no da peso en el sorteo. Los de
+# 0.1.3 entran en la piscina publicada cuando ya la leen todos (authority.py, `_shown`): una versión anterior no los
+# conoce y le saldría otra raíz
+VERIFIED = ("aws", "gcp", "azure", "oracle", "alibaba", "tpm")
 
 
 def pool_entry(node: dict) -> dict:

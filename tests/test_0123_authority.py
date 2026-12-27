@@ -1988,7 +1988,7 @@ class PagedPublishing(unittest.TestCase):
         self.w.cycle()
         index, pages = self.w.pages("panels")
         self.assertEqual(set(index), {"ctx", "kind", "net", "serial", "issued", "buckets", "pages",
-                                      "attest_x25519"})   # rc12: la llave para la prueba de instancia
+                                      "attest_x25519", "attest_more"})   # la llave para la prueba y qué se admite
         self.assertEqual((index["ctx"], index["kind"], index["net"]), ("arx-panels-v1", "network-panels", "prod"))
         self.assertGreater(index["buckets"], 1)
         self.assertIn(index["buckets"], jury.BUCKETS)

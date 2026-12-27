@@ -32,6 +32,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import calendar
 import collections
 import contextlib
 import hashlib
@@ -52,8 +53,9 @@ from datetime import datetime, timedelta, timezone
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path[:0] = [os.path.join(HERE, "..", "..", "src"), HERE]
 
+import attest_roots  # noqa: E402
 import publiclog  # noqa: E402
-from arx import attest, attest_aws, consensus, ed25519, jury, sealbox  # noqa: E402
+from arx import attest, attest_aws, attest_x509, consensus, ed25519, jury, sealbox, tpmek, x509min  # noqa: E402
 
 HOUR, DAY = 3600, 86400
 CYCLE_S = 600
@@ -151,6 +153,9 @@ CREATE TABLE IF NOT EXISTS penalties(node TEXT NOT NULL, case_id TEXT NOT NULL, 
   PRIMARY KEY(node, case_id, why));
 CREATE TABLE IF NOT EXISTS obs(node TEXT NOT NULL, at INTEGER NOT NULL, root TEXT NOT NULL, rx_at INTEGER NOT NULL,
   PRIMARY KEY(node, at));
+CREATE TABLE IF NOT EXISTS ek_challenges(node TEXT NOT NULL, id TEXT NOT NULL, ek_h TEXT NOT NULL, name TEXT NOT NULL,
+  secret TEXT NOT NULL, blob TEXT NOT NULL, hidden TEXT NOT NULL, created INTEGER NOT NULL, answered INTEGER,
+  PRIMARY KEY(node, id));
 """
 # 0.1.2 · lim-confianza (L3-3): `obs` guarda el compromiso de las series de latidos que cada nodo publica en su latido
 # (beaconstats), con la hora de llegada al relevo. Un beacon_here solo cuenta si su serie estaba comprometida ANTES de
@@ -191,8 +196,9 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
 _OPENER = urllib.request.build_opener(_NoRedirect)
 
 
-def http(url: str, data: bytes | None = None, timeout: int = 30) -> bytes:
-    headers = {"User-Agent": "arx-authority", **({"Content-Type": "application/json"} if data is not None else {})}
+def http(url: str, data: bytes | None = None, timeout: int = 30, more: dict | None = None) -> bytes:
+    headers = {"User-Agent": "arx-authority", **({"Content-Type": "application/json"} if data is not None else {}),
+               **(more or {})}
     with _OPENER.open(urllib.request.Request(url, data=data, headers=headers), timeout=timeout) as r:  # noqa: S310
         body = r.read(MAX_RESPONSE + 1)
     if len(body) > MAX_RESPONSE:
@@ -516,7 +522,7 @@ class Authority:
                  never_block: str = NEVER_BLOCK_FILE, relay_publish: bool = True, clock=time.time, post=None, get=None,
                  resolve=socket.getaddrinfo, log=_log, attest_secret: bytes | None = None, attest_judge=None,
                  revocations: str = "", canary_zone: str | list = "", cf_dns: dict | None = None, cf_post=None,
-                 canary_pow_bits: int = CANARY_POW_BITS, ticket_key: dict | None = None, canary_worker: str = ""):
+                 canary_pow_bits: int = CANARY_POW_BITS, ticket_key: dict | None = None, canary_worker: str = "", get_auth=None):
         self.worker = worker.rstrip("/")
         self.store = Store(state)
         try:
@@ -549,6 +555,10 @@ class Authority:
             os.path.join(state, ATTEST_KEY_FILE))
         self.attest_pub = sealbox.x25519(self.attest_secret, sealbox.BASE).hex()
         self.attest_judge = attest_judge or attest.assess
+        # 0.1.3 (B68): lo que las cadenas piden de fuera (autoridades intermedias, raíces de Oracle)
+        self.get_auth = get_auth or (lambda url, headers: http(url, timeout=15, more=headers))
+        self.roots = {k: x509min.load(map(base64.b64decode, getattr(attest_roots, k.upper())))
+                      for k in ("azure", "alibaba", "tpm")}
         # 0.1.2 · canarios: la zona del eco (vacía = sin canal de ecos) y, opcional, la analítica DNS de esa zona
         from arx.modules import canaryecho
         zones = [canary_zone] if isinstance(canary_zone, str) else list(canary_zone or [])
@@ -582,6 +592,10 @@ class Authority:
             self.pull()
         except (OSError, ValueError, KeyError, TypeError) as e:  # el relevo caído no detiene lo que ya está en marcha
             self.log(f"pull failed: {type(e).__name__}: {e}")
+        try:
+            self.refresh_trust()   # lo que pidieron los latidos recién leídos; vale para los siguientes
+        except (OSError, ValueError, KeyError, TypeError, AttributeError) as e:
+            self.log(f"trust not refreshed: {type(e).__name__}: {e}")
         if self.canary_zone:   # 0.1.2 · canarios: cada parte por su cuenta; ninguna para lo demás
             for step in (self.pull_canary, self.poll_dns, self.post_tickets):
                 try:
@@ -736,11 +750,144 @@ class Authority:
         except ValueError:
             return {"state": "invalid", "why": "shape"}
         try:
-            att = json.loads(sealbox.open_from(self.attest_secret, blob, attest.attest_aad(self.net, node, at)))
+            plain = sealbox.open_from(self.attest_secret, blob, attest.attest_aad(self.net, node, at))
         except ValueError:
             return {"state": "unverified", "why": "sealed for another key"}
+        try:
+            att = attest_x509.unpack(plain)
+        except (ValueError, RecursionError):
+            return {"state": "unverified", "why": "not understood"}
         jwks = {"keys": (self.store.meta("google_jwks") or {}).get("keys") or []}
-        return self.attest_judge(att, self.net, node, at, asn, country, jwks=jwks, aws_certs=attest_aws.KEYS)
+        more = {"trust": self._trust(node)} if isinstance(att, dict) and att.get("p") in attest_x509.PROVIDERS else {}
+        r = self.attest_judge(att, self.net, node, at, asn, country, jwks=jwks, aws_certs=attest_aws.KEYS, **more)
+        if r.get("answered"):
+            self.store.db.execute("UPDATE ek_challenges SET answered = ? WHERE node = ? AND id = ? AND answered IS NULL",
+                                  (int(self.clock()), node, r["answered"]))
+        if isinstance(r.get("need"), dict):
+            self._want(node, r["provider"], r["need"])
+        return r
+
+    # ── 0.1.3 (B68): con qué se juzgan Azure, Oracle, Alibaba y los TPM ──────
+    def _trust(self, node: str) -> attest_x509.Trust:
+        now = int(self.clock())
+        return attest_x509.Trust(
+            **self.roots,
+            pool=x509min.load(base64.b64decode(c["der"]) for c in self.store.meta("trust_pool") or []),
+            oracle={region: x509min.load(map(base64.b64decode, r["certs"]))
+                    for region, r in (self.store.meta("oracle_roots") or {}).items()},
+            ek=[{"id": r["id"], "ek": r["ek_h"], "secret": bytes.fromhex(r["secret"])} for r in self.store.all(
+                "SELECT * FROM ek_challenges WHERE node = ? AND created > ?", node, now - EK_KEEP_S)])
+
+    def _want(self, node: str, provider: str, need: dict) -> None:
+        """Apunta lo que le faltó a un juicio. Dentro de la transacción del latido: la red, después (`refresh_trust`)."""
+        now, want = int(self.clock()), self.store.meta("trust_want") or {}
+        aia, oracle = want.setdefault("aia", {}), want.setdefault("oracle", {})
+        if need.get("aia") and (node in aia or len(aia) < 32):
+            aia[node] = {"url": need["aia"], "p": provider}
+        elif need.get("ok") and need["oracle"] not in oracle:
+            return                                            # nadie las ha pedido: las que hay valen
+        elif need.get("oracle"):
+            row = oracle.setdefault(need["oracle"], {"at": now, "get": {}})
+            row["at"] = now
+            if need.get("get") and (node in row["get"] or len(row["get"]) < 8):
+                row["get"][node] = need["get"]
+        elif need.get("ek"):
+            self._challenge(node, need, now)
+            return
+        self.store.set_meta("trust_want", want)
+
+    def _challenge(self, node: str, need: dict, now: int) -> None:
+        """Un reto para el TPM de este nodo si no tiene uno en curso: sale en el índice firmado y solo lo abre ese chip."""
+        last = self.store.one("SELECT created, answered FROM ek_challenges WHERE node = ? AND ek_h = ? AND name = ? "
+                              "ORDER BY created DESC LIMIT 1", node, need["ek"], need["name"])
+        if last and now - last["created"] < (EK_RENEW_S if last["answered"] else EK_RETRY_S):
+            return
+        if len(self._challenges(now)) >= EK_OPEN_MAX:
+            return                                            # el índice no crece sin fin: en otro latido
+        secret = os.urandom(32)
+        try:
+            blob, hidden = tpmek.make_credential(need["key"], bytes.fromhex(need["name"]), secret)
+        except ValueError:                                    # una llave de otro tamaño
+            return
+        self.store.db.execute("INSERT INTO ek_challenges(node, id, ek_h, name, secret, blob, hidden, created) "
+                              "VALUES(?,?,?,?,?,?,?,?)", (node, os.urandom(8).hex(), need["ek"], need["name"],
+                                                          secret.hex(), attest_x509.b64(blob), attest_x509.b64(hidden), now))
+
+    def _challenges(self, now: int) -> dict:
+        """Los retos que se publican: los que nadie ha contestado aún."""
+        return {r["node"]: {"id": r["id"], "b": r["blob"], "s": r["hidden"]} for r in self.store.all(
+            "SELECT * FROM ek_challenges WHERE answered IS NULL AND created > ? ORDER BY created", now - EK_OPEN_S)}
+
+    def _attest_extra(self) -> dict:
+        """Lo que el índice firmado dice a los nodos para probar su identidad, además de la llave de la autoridad."""
+        regions = sorted((self.store.meta("trust_want") or {}).get("oracle") or {})
+        retos = self._challenges(int(self.clock()))
+        return {"attest_more": list(attest_x509.PROVIDERS), **({"oci_roots_want": regions} if regions else {}),
+                **({"ek": retos} if retos else {})}
+
+    def refresh_trust(self) -> None:
+        """Baja lo que los latidos dejaron pedido: las autoridades intermedias que faltaban (solo de los servidores de
+        cada emisor y solo si acaban en una raíz fijada) y las raíces de Oracle de una región, con la petición que firmó
+        un nodo de allí. Fuera de toda transacción."""
+        want, now = self.store.meta("trust_want") or {}, int(self.clock())
+        roots = {region: r for region, r in (self.store.meta("oracle_roots") or {}).items()
+                 if now - r["at"] < 3 * ORACLE_ROOTS_S}      # de una región donde ya no queda nadie
+        old = [region for region, r in roots.items() if now - r["at"] > ORACLE_ROOTS_S]
+        if not want and not old:
+            return
+        pool = self.store.meta("trust_pool") or []
+        failed = {u: t for u, t in (self.store.meta("trust_failed") or {}).items() if now - t < DAY}
+        urls = {w["url"]: w["p"] for w in (want.get("aia") or {}).values() if w["url"] not in failed}
+        for url, provider in list(urls.items())[:TRUST_URLS]:
+            try:
+                got = attest_x509.intermediate(self.get(url), provider, self.roots[provider],
+                                               x509min.load(base64.b64decode(c["der"]) for c in pool), self.get, now)
+            except (OSError, ValueError, KeyError, TypeError, IndexError) as e:
+                self.log(f"intermediate not read: {type(e).__name__}")
+                got = []
+            known = {c["der"] for c in pool}
+            pool += [{"der": d} for d in map(attest_x509.b64, got) if d not in known]
+            if not got:
+                failed[url] = now
+        regions = want.get("oracle") or {}
+        for region in old:
+            regions.setdefault(region, {"at": now, "get": {}})
+        for region, row in list(regions.items()):
+            tries = sorted((q for asked in row["get"].values() for q in asked), key=lambda q: abs(_http_date(q["d"]) - now))
+            row["get"] = {}
+            for q in tries[:TRUST_URLS]:
+                if abs(_http_date(q["d"]) - now) > ORACLE_WINDOW_S:
+                    break
+                try:
+                    found = _root_list(self.get_auth(f"https://{attest_x509.oracle_host(region)}"
+                                                     f"{attest_x509.OCI_ROOTS_PATH}",
+                                                     {"Date": q["d"], "Authorization": q["a"]}), now)
+                except (OSError, ValueError, KeyError, TypeError) as e:
+                    self.log(f"oracle roots of {region} not read: {type(e).__name__}")
+                    continue
+                if found:
+                    roots[region] = {"at": now, "certs": found}
+                    del regions[region]
+                    self.log(f"oracle roots of {region}: {len(found)}")
+                    break
+            if region in regions and now - row["at"] > 7 * DAY:     # nadie de allí ha vuelto a pedirlas
+                del regions[region]
+        with self.store.tx():
+            self.store.set_meta("trust_pool", pool[-64:])
+            self.store.set_meta("trust_failed", dict(sorted(failed.items(), key=lambda kv: kv[1])[-256:]))
+            self.store.set_meta("oracle_roots", roots)
+            self.store.set_meta("trust_want", {"aia": {}, "oracle": regions})
+
+    def _shown(self) -> set[str]:
+        """Los proveedores que la piscina publicada puede nombrar. Los de 0.1.3, desde la fecha `relay_from` que firmó la
+        maestra: antes hay versiones en la red que no los conocen, y con ellos les saldría otra raíz de la piscina."""
+        try:
+            with open(self.delegation_path, encoding="utf-8") as f:
+                d = consensus.unseal(json.load(f), self.master) or {}
+        except (OSError, ValueError, TypeError):
+            d = {}
+        since = consensus._parse(d.get("relay_from")) if d.get("relay_from") else None
+        return set(jury.VERIFIED) if since and since.timestamp() <= self.clock() else {"aws", "gcp"}
 
     def _reporter_ok(self, node: str, now: int) -> bool:
         row = self.store.one("SELECT * FROM nodes WHERE node = ?", node)
@@ -905,9 +1052,11 @@ class Authority:
             # fuera de la foto la entrada que no vale, y el nodo conserva su plaza
             chosen = members + newcomers[:room]
             # rc12: verificado solo si su instancia no la presenta otro nodo (una instancia, un nodo); sin más peso
+            shown = self._shown()
             checked = attest.unique({r["node"]: {"state": r["att_state"], "inst_h": r["att_inst"]} for r in chosen})
             entries = sorted((jury.pool_entry({**dict(r), "v": r["att_provider"]
-                                               if checked[r["node"]]["state"] == "verified" else None})
+                                               if checked[r["node"]]["state"] == "verified"
+                                               and r["att_provider"] in shown else None})
                               for r in chosen if self._entry_ok(r)), key=lambda p: p["node"])
             last = self.store.one("SELECT root FROM pools ORDER BY h DESC LIMIT 1")
             self.store.db.execute("INSERT INTO pools(h, root, prev, size, asns, entries) VALUES(?,?,?,?,?,?)",
@@ -1457,8 +1606,9 @@ class Authority:
         """El índice firmado de los paneles, sus páginas y cuántos casos quedaron retenidos. Las páginas llevan el serial
         del índice, así que el serial se decide antes: no cambia mientras no cambien los casos, y entonces ni un byte."""
         panels = self.panels()
-        digest = hashlib.sha256(jury.canonical({"net": self.net, "panels": panels,
-                                                "attest_x25519": self.attest_pub})).hexdigest()
+        extra = self._attest_extra()
+        digest = hashlib.sha256(jury.canonical({"net": self.net, "panels": panels, "attest_x25519": self.attest_pub,
+                                                **extra})).hexdigest()
         last = self.store.meta("signed:panels") or {}
         if last.get("digest") == digest:
             buckets, pages, held = panel_pages(panels, self.net, int(last["serial"]))
@@ -1473,7 +1623,7 @@ class Authority:
             buckets, pages, held = panel_pages(panels, self.net, serial)
             sealed = consensus.seal({"ctx": "arx-panels-v1", "kind": "network-panels", "net": self.net, "serial": serial,
                                      "issued": _iso(now), "buckets": buckets, "attest_x25519": self.attest_pub,
-                                     "pages": [hashlib.sha256(r).hexdigest() for r in pages]}, self.secret)
+                                     **extra, "pages": [hashlib.sha256(r).hexdigest() for r in pages]}, self.secret)
             self.store.set_meta("signed:panels", {"digest": digest, "serial": serial, "sealed": sealed})
         return sealed, pages, held
 
@@ -1507,6 +1657,7 @@ class Authority:
             db.execute("DELETE FROM cases WHERE seen_at < ? AND status IN ('rejected', 'approved')", (now - KEEP_S,))
             db.execute("DELETE FROM penalties WHERE at < ?", (now - 2 * SUSPEND_WINDOW,))
             db.execute("DELETE FROM obs WHERE rx_at < ?", (now - OBS_KEEP_S,))
+            db.execute("DELETE FROM ek_challenges WHERE created < ?", (now - EK_KEEP_S,))
             db.execute("DELETE FROM seen_days WHERE day < ?", (now // DAY - 2 * self.policy.seen_window,))
             db.execute("DELETE FROM nodes WHERE last_seen < ?", (now - KEEP_S,))
             db.execute("DELETE FROM pools WHERE h < ? AND h NOT IN (SELECT pool_h FROM cases WHERE status = 'drawn' "
@@ -1747,6 +1898,23 @@ class Authority:
 ATTEST_KEY_FILE = "attest.key"
 ATTEST_MAX_B64 = 24 * 1024
 JWKS_EVERY_S = 6 * HOUR
+# 0.1.3 (B68). El reto de un TPM: se publica 12 h (los nodos leen el índice cada hora), se repite a la semana si nadie lo
+# contestó, se renueva al mes y su secreto vale 45 días
+EK_OPEN_S, EK_RETRY_S, EK_RENEW_S, EK_KEEP_S, EK_OPEN_MAX = 12 * HOUR, 7 * DAY, 30 * DAY, 45 * DAY, 32
+TRUST_URLS = 4             # direcciones distintas por ciclo
+ORACLE_WINDOW_S = 290      # Oracle admite cinco minutos entre la fecha de la petición y su reloj
+ORACLE_ROOTS_S = 30 * DAY  # y cambia sus raíces: se vuelven a pedir
+
+
+def _http_date(text: str) -> int:
+    return calendar.timegm(time.strptime(text, "%a, %d %b %Y %H:%M:%S GMT"))
+
+
+def _root_list(raw: bytes, at: int) -> list[str]:
+    """Las raíces de la respuesta de Oracle ({"certificates": [DER en base64]}): solo autoridades firmadas por sí mismas."""
+    said = json.loads(raw)["certificates"]
+    certs = x509min.load(attest_x509.unb64(c, 8000) for c in said[:32] if isinstance(c, str))
+    return [attest_x509.b64(c.der) for c in certs if c.ca is not None and c.valid_at(at) and c.signed_by(c)]
 
 
 def load_or_create_ticket_key(path: str) -> dict:

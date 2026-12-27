@@ -117,5 +117,16 @@
   {"pool": 1000, "n": 15, "need": 9},
   {"pool": 9999, "n": 15, "need": 9},
   {"pool": 10000, "n": 25, "need": 15}
- ]
+ ],
+ "verified_pool": {"pool": [
+   {"node": "ec839c00d9c3eb741d67c65a18b40dc218a51be171926f6ffb9850b0b6c55041", "x25519": "5334f747c22d96871ebf97801dc3c400cd6fe98795f7c8cc28a9a5f3a06d3fb2", "asn": 64600, "country": "C0", "prefix_h": "ea0bb7bf02171435", "v": "aws"},
+   {"node": "3c7cbc9005611aaed79d00a2636cc6613a10deb8b0ccdecf8ca2f8f13f14dbee", "x25519": "101e0c7d9dba545203d5db8170b2a7c6715d8533e66d790026acb83c28f7f915", "asn": 64601, "country": "C1", "prefix_h": "1ff72504b665a939", "v": "gcp"},
+   {"node": "6f7aef96e1923088a97c17a355d5c586eabe7b096665eb2a643abaa44f2c52cb", "x25519": "4a6242b490db38b86b55134e29ae88b10e3df7761922f299d4fa08d60ea30d6d", "asn": 64602, "country": "C2", "prefix_h": "f9cf36bdfb97aeb2", "v": "azure"},
+   {"node": "4395d7096c96f1dd9f6540951cca4f3cd06383e51d7160403781e010dbbb242e", "x25519": "cd8fa65e52e54e903ec040ba15facfb926ff163909f053693cae5164a6d68b1c", "asn": 64603, "country": "C3", "prefix_h": "98670b833c26f665", "v": "oracle"},
+   {"node": "42b450b0b942a4018d5ad3ecb13f5cd8d67090ffa2b5067057aea84bd3fc0387", "x25519": "69896e480b2dc19131ace3200744d5a369a3c612bce1a1d7a8b6f4ce717bf583", "asn": 64604, "country": "C4", "prefix_h": "cd49fa61edc95c07", "v": "alibaba"},
+   {"node": "5c08759280ff700f8800fe17cba3c7d6ca9de6d6f763daa0fcd2a4594bd8fedb", "x25519": "681d54a4eda18bae0175d1dfcd4795e88a225f8739d2a8b0cf14dc2e275eeab3", "asn": 64605, "country": "C5", "prefix_h": "c6aff608b0e2afb0", "v": "tpm"},
+   {"node": "875d101e7af7b29bfb7d46cf5a07250a1bdc29af1e19acf8dadb9be905343f29", "x25519": "d2958f8bd5e3cd6b1554b46b8e186694334f2a0419b99c877c42a13142673b95", "asn": 64606, "country": "C6", "prefix_h": "d36eadb234a0cf09", "v": "other"}
+  ],
+  "shown": ["aws", "gcp", "azure", "oracle", "alibaba", "tpm", null],
+  "pool_root": "53878823befb3f56eb8f99a9643ad5ee482c6da0cb8943fe45ac61e16cbb7743"}
 }
