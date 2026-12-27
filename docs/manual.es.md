@@ -1654,8 +1654,11 @@ permita su sistema de ficheros:
   pasa del 80 %, no se hace y se avisa.
 - **Copias protegidas** en todo lo demás (ext4 o XFS en una partición normal, lo habitual en un VPS): un espejo
   incremental en `/var/lib/arx/recovery/` (solo root, 0600), con enlaces duros para lo que no cambió y reflinks donde
-  el sistema los permite. Con presupuesto: como mucho `recovery.copies_max_gb` (20 por defecto) y nunca más del 10 %
-  de ese disco; los ficheros de más de 512 MB se quedan fuera. Lo que no cabe se avisa, con lo que haría falta.
+  el sistema los permite. Con un presupuesto para todas las carpetas de datos: como mucho `recovery.copies_max_gb` (20
+  por defecto) y nunca más del 10 % de ese disco. La mitad se reparte por igual y la otra es de la carpeta que la
+  necesite. Los repositorios de otros programas de copias (borg, restic, kopia, rsnapshot) van al final y usan como
+  mucho la mitad del sitio. Los ficheros de más de 512 MB se quedan fuera. Lo que no cabe se avisa, con lo que haría
+  falta.
 
 Guarda 24 versiones horarias y una al día durante 7 días, en un hilo con la prioridad de CPU y de disco más baja.
 

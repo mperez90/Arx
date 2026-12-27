@@ -1640,8 +1640,10 @@ backup. Every hour Arx keeps a version of each data root (the ones it watches fo
   the pool is over 80 % full.
 - **Protected copies** everywhere else (ext4 or XFS on a plain partition, the usual VPS): an incremental mirror in
   `/var/lib/arx/recovery/` (root only, 0600), hard links for what did not change and reflinks where the filesystem
-  allows them. Within a budget: at most `recovery.copies_max_gb` (20 by default) and never more than 10 % of that
-  disk; files over 512 MB are left out. What does not fit is reported, with what it would need.
+  allows them. Within one budget for all the data folders: at most `recovery.copies_max_gb` (20 by default) and never
+  more than 10 % of that disk. Half of it is shared out equally, the other half goes to whichever folder needs it. The
+  repositories of other backup programs (borg, restic, kopia, rsnapshot) come last and use at most half of the room.
+  Files over 512 MB are left out. What does not fit is reported, with what it would need.
 
 It keeps 24 hourly versions and one a day for 7 days, in a thread with the lowest CPU and disk priority.
 
