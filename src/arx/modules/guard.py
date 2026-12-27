@@ -1813,6 +1813,7 @@ def _recovery_take() -> list[dict]:
 def _leaving() -> None:
     """Lo que el guardián suelta al irse, antes de dejar su registro en el núcleo."""
     from arx.modules import ransomware, recovery, snapkeep
+    recovery.let_go()
     ransomware.let_go()
     snapkeep.let_go(recovery._run)
 

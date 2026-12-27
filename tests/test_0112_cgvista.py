@@ -1415,6 +1415,7 @@ class WhoTouchesTheTreeByItsPath(unittest.TestCase):
         ("modules/selfprotect.py", "_cgroup_inodes"): COPY,
         ("modules/selfprotect.py", "_cgroup_members"): COPY,
         ("modules/selfprotect.py", "_cgroup_tree"): COPY,
+        ("modules/selfprotect.py", "_guard_running"): COPY,
         ("modules/selfprotect.py", "_open_cg_root"): OPEN,
         ("modules/selfprotect.py", "_own_limit"): COPY,
         ("modules/selfprotect.py", "_procs_of"): COPY,

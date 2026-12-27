@@ -329,6 +329,45 @@ class StillTheSame(copias._Base):
         self.addCleanup(os.chmod, self.p("cerrada"), 0o700)
         self.assertEqual([self.tick(), self.tick()], [1, 1])
 
+    def test_a_guardian_that_leaves_in_the_middle_of_a_copy(self):
+        """Lo que se queda a medias no es una versión, y el guardián siguiente la hace nada más empezar."""
+        self.addCleanup(recovery._go.clear)
+        base = recovery._copies_root() / recovery._rootkey(self.root)
+        real = recovery._reflink_or_copy
+
+        def second(*a, n=[0]):
+            n[0] += 1
+            if n[0] == 2:
+                recovery._go.set()
+            with mock.patch.object(recovery.fcntl, "ioctl", side_effect=OSError(errno.EOPNOTSUPP, "x")):
+                real(*a)
+        with mock.patch.object(recovery, "_reflink_or_copy", second):
+            self.assertRaises(recovery._Leaving, self.tick)
+        self.assertEqual((recovery._names(base), len([n for n in os.listdir(base) if n.endswith(".part")])), ([], 1))
+        self.assertRaises(recovery._Leaving, self.tick)                 # ni empieza otra
+        recovery._go.clear()
+        self.now -= recovery.EVERY_S
+        self.assertEqual(self.tick(), 1)
+        self.assertEqual(recovery._names(base), [self.row()["versions"][-1]["name"]])
+        self.assertEqual([n for n in os.listdir(base) if n.endswith(".part")], [])
+
+    def test_a_version_half_removed_is_no_longer_one(self):
+        self.addCleanup(recovery._go.clear)
+        self.tick()
+        base, name = recovery._copies_root() / recovery._rootkey(self.root), self.row()["versions"][-1]["name"]
+        real = recovery.treeops.remove
+
+        def one(*a, **k):
+            recovery._go.set()
+            return real(*a, **k)
+        with mock.patch.object(recovery.treeops, "remove", one):
+            self.assertRaises(recovery._Leaving, recovery._drop_copy, base, name)
+        self.assertRaises(recovery._Leaving, recovery.drop, self.b, name)
+        recovery._go.clear()
+        self.assertEqual((recovery._names(base), os.path.isdir(base / (name + ".part"))), ([], True))
+        recovery._leftovers(base)
+        self.assertEqual((recovery._taken(base), [n for n in os.listdir(base) if name in n]), (0, []))
+
     def test_the_index_of_an_earlier_version(self):
         """Sin la ficha de cada fichero: no basta para darla por vigente, y lo suyo se enlaza si no cambió desde antes."""
         self.tick()

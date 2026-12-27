@@ -26,7 +26,7 @@ ONLY_ASKS = frozenset({"status", "windows", "names", "grant_check", "permit_chec
 
 # lo que el gate deja para una vuelta siguiente
 WAITING = ("totp_wait", "_auth_recheck", "_adopt_unverified", "_kernel_due", "_exiting", "_auth_later", "_put_later",
-           "_guard_hold", "auth_unsaved", "_unsure", "kexec_open", "crash_down")
+           "_guard_hold", "_keep_wait", "auth_unsaved", "_unsure", "kexec_open", "crash_down")
 PARTS = ("asked", "cfg", "mounts", "units", "procs", "files", "tpm", "kdump", "fds", "user_slice", "unlike",
          "slice_writer", "known")
 

@@ -5,6 +5,7 @@ import os
 os.environ["ARX_LANG"] = "es"
 
 import contextlib  # noqa: E402
+import errno  # noqa: E402
 import io  # noqa: E402
 import re  # noqa: E402
 import shutil  # noqa: E402
@@ -25,6 +26,7 @@ from _cuentas_fake import CLI, GUARD, KEY, _Gate  # noqa: E402
 import _fakeproc  # noqa: E402,F401  (pids inventados: su /proc, simulado)
 
 DAY = 86400
+GUARD_RUNNING = selfprotect._guard_running
 T0 = 1_790_000_000.0
 
 
@@ -601,6 +603,69 @@ class WhereTheyAre(unittest.TestCase):
         self.r.look()
         with mock.patch.object(keepguard.Roots, "_btrfs", side_effect=AssertionError):
             self.r.look()
+
+
+class TheGuardianFirst(unittest.TestCase):
+    """Keeper._sync_keep: las raíces entran por primera vez en un conjunto cuando el guardián en marcha ya consta en él."""
+
+    def setUp(self):
+        self.k = selfprotect.Keeper.__new__(selfprotect.Keeper)
+        self.k._event = mock.Mock()
+        self.k.__dict__["_keep_roots"] = mock.Mock(look=lambda _i: [], keys=lambda: [(5, 1, 0)])
+        self.sec = mock.Mock(fds={"keep": 9}, who=set())
+        self.sec.set_keep.return_value = True
+        self.put, self.now = {}, 100.0
+        self.running, self.inside = True, {}
+        for p in (mock.patch.object(selfprotect, "_guard_running", lambda: self.running),
+                  mock.patch.object(selfprotect, "_who_alive", lambda _key: True),
+                  mock.patch.object(keepguard, "entries", lambda _fd: self.inside),
+                  mock.patch.object(selfprotect.time, "monotonic", lambda: self.now)):
+            p.start()
+            self.addCleanup(p.stop)
+
+    def sync(self) -> bool:
+        """Una vuelta. ¿Están puestas?"""
+        self.k._sync_keep(self.put, self.sec)
+        self.assertEqual(self.k._keep_wait, not self.sec.set_keep.called, "mientras espera, cada vuelta es entera")
+        return self.sec.set_keep.called
+
+    def test_it_waits_until_the_guardian_is_registered(self):
+        self.assertFalse(self.sync())
+        self.now += 2
+        self.assertFalse(self.sync())
+        self.sec.who = {(50, keepguard.bpflsm.ROLE_GUARD, 7)}
+        self.assertTrue(self.sync())
+        self.sec.set_keep.assert_called_once_with([(5, 1, 0)])
+
+    def test_not_for_ever(self):
+        self.assertFalse(self.sync())
+        self.now += self.k.KEEP_WAIT_S
+        self.sec.set_keep.side_effect = OSError(errno.EPERM, "x")
+        for _ in range(2):                              # y si no se pudo, no se vuelve a esperar
+            with self.assertRaises(OSError):
+                self.sync()
+
+    def test_without_a_guardian_at_once(self):
+        self.running = False
+        self.assertTrue(self.sync())
+
+    def test_a_set_that_already_has_them_does_not_wait(self):
+        self.inside = {(5, 1, 0): 1}
+        self.assertTrue(self.sync())
+
+    def test_what_changes_afterwards_does_not_wait(self):
+        self.running = False
+        self.assertTrue(self.sync())
+        self.running = True
+        self.sec.set_keep.reset_mock()
+        self.k.__dict__["_keep_roots"].keys = lambda: [(5, 1, 0), (300, 9, 5)]
+        self.assertTrue(self.sync())
+
+    def test_who_is_in_its_cgroup(self):
+        with mock.patch.object(selfprotect, "_cg_text", side_effect=[FileNotFoundError(), "populated 1\nfrozen 0\n"]):
+            self.assertTrue(GUARD_RUNNING())
+        with mock.patch.object(selfprotect, "_cg_text", side_effect=["populated 0\n", FileNotFoundError()]):
+            self.assertFalse(GUARD_RUNNING())
 
 
 def _btrfs_tools() -> bool:

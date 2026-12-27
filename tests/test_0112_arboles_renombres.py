@@ -44,6 +44,7 @@ RENAMES = {
     ("arx/modules/logchain.py", "_rotate", "os.replace", "tmp"): "el registro (clase a): el guardián",
     ("arx/modules/logchain.py", "_compact_one", "os.replace", "tmp"): "el registro (clase a): el guardián",
     ("arx/modules/recovery.py", "copy_version", "os.rename", "tmp"): "las versiones que guarda el guardián",
+    ("arx/modules/recovery.py", "_drop_copy", "os.rename", "base / name"): "la versión que se quita, a su nombre de a medias",
     ("arx/modules/recovery.py", "_restore_one", "os.rename", "tmp"): "el fichero devuelto, en los datos",
     ("arx/modules/recovery.py", "_to_evidence", "os.rename", "name"): "el fichero cifrado, en los datos",
     ("arx/modules/rpmtrust.py", "official_copy", "os.rename", "os.path.join(workdir, files[0])"): "el llavero de rpm",

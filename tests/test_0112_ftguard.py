@@ -425,11 +425,12 @@ class ItIsTold(unittest.TestCase):
 class TheGuardianReadsThemAll(unittest.TestCase):
     def test_in_one_go(self):
         from arx.modules import gatebreak
-        with mock.patch.object(gate, "read_events", lambda: ["e"]), mock.patch.object(gate, "findings", lambda evs: [("gate", evs)]), \
+        events = [{"action": "x"}]
+        with mock.patch.object(gate, "read_events", lambda: events), mock.patch.object(gate, "findings", lambda evs: [("gate", evs)]), \
                 mock.patch.object(gatebreak, "answer") as answer, mock.patch.object(gate, "health_findings", lambda: ["health"]), \
                 mock.patch.object(ftguard, "local_findings", lambda: ["switches"]):
-            self.assertEqual(guard._gate_findings(), [("gate", ["e"]), "health", "switches"])
-        answer.assert_called_once_with(["e"])
+            self.assertEqual(guard._gate_findings(), [("gate", events), "health", "switches"])
+        answer.assert_called_once_with(events)
 
 
 class TheGateStarts(Kernel):

@@ -310,6 +310,7 @@ def drop(b: dict, name: str) -> bool:
     kind = b.get("kind")
     if not _dated(name):
         return False
+    _stay()
     if kind == "btrfs":
         try:
             snapkeep.btrfs_drop(_snap_dir(b), name)
@@ -407,6 +408,32 @@ def keep(names_at: list[tuple[str, float]], now: float, until: dict[str, float] 
 
 
 # ── copias protegidas ────────────────────────────────────────────────────────
+class _Leaving(Exception):
+    """El guardián se va: lo que se estaba haciendo se deja donde está (la vez siguiente quita lo que quede a medias)."""
+
+
+LET_GO_S = 3.0                 # lo que el guardián que se va espera a que este hilo deje de escribir
+_go = threading.Event()        # el guardián se va: ni una escritura más en las versiones
+_turn = threading.Lock()       # la tiene el hilo mientras hace, quita o apunta versiones
+
+
+def _stay() -> None:
+    if _go.is_set():
+        raise _Leaving
+
+
+def let_go(timeout: float = LET_GO_S) -> bool:
+    """El guardián que se va: el hilo de las versiones deja lo que esté haciendo, y no empieza nada más. Espera, con tope,
+    a que ya no escriba: desde que el guardián deja su registro en el núcleo, el árbol de las copias es de otro."""
+    _go.set()
+    _rush.set()
+    _wake.set()
+    if not _turn.acquire(timeout=timeout):
+        return False
+    _turn.release()
+    return True
+
+
 def _reflink_or_copy(src_fd: int, dst_fd: int, still: bool = False) -> None:
     """El mismo contenido, con sus huecos. `still`: el origen no cambia mientras se lee."""
     try:
@@ -414,7 +441,8 @@ def _reflink_or_copy(src_fd: int, dst_fd: int, still: bool = False) -> None:
         return
     except OSError:
         pass
-    filecopy.data(src_fd, dst_fd, still)
+    if not filecopy.data(src_fd, dst_fd, still, late=_go.is_set):
+        raise _Leaving
 
 
 def _attrs_of(path: str, st: os.stat_result) -> str | None:
@@ -453,7 +481,7 @@ def _leftovers(base) -> None:
         return
     for n in names:
         if n.endswith(".part"):
-            treeops.rmtree(Path(base) / n, ignore_errors=True)
+            treeops.rmtree(Path(base) / n, ignore_errors=True, each=lambda _f: _stay())
 
 
 def _store_bytes(base) -> int | None:
@@ -520,22 +548,29 @@ def _note_taken(base, names: list[str], total: int, counted: float) -> None:
 
 
 def _drop_copy(base: Path, name: str) -> bool:
-    """Fuera una versión de copias, y lo que solo estaba en ella, restado de lo que ocupan."""
+    """Fuera una versión de copias, y lo que solo estaba en ella, restado de lo que ocupan. Primero pierde su nombre: a
+    medio quitar ya no es una versión, y lo que quede lo quita `_leftovers`."""
     d = config.read_json(_store_note(base), {}) or {}
     noted = isinstance(d.get("names"), list) and name in d["names"] and type(d.get("bytes")) is int
-    if noted:      # antes de empezar: si se corta a medias, las que hay no son las apuntadas y se vuelven a contar
-        rest = [n for n in d["names"] if n != name]
-        _note_taken(base, rest, d["bytes"], d.get("counted") or 0)
+    rest = [n for n in d["names"] if n != name] if noted else []
+    at = base / (name + ".part")
+    try:           # si se corta aquí, las que hay no son las apuntadas y se vuelven a contar
+        os.rename(base / name, at)
+    except OSError:
+        at = base / name
+        if noted:
+            _note_taken(base, rest, d["bytes"], d.get("counted") or 0)
     freed = 0
 
     def last_link(f) -> None:
         nonlocal freed
+        _stay()
         st = os.lstat(f)
         freed += st.st_size if st.st_nlink == 1 else 0
-    gone = treeops.rmtree(base / name, ignore_errors=True, each=last_link)   # tiene la forma del árbol que copia
+    gone = treeops.rmtree(at, ignore_errors=True, each=last_link)            # tiene la forma del árbol que copia
     if noted and gone:
         _note_taken(base, rest, d["bytes"] - freed, d.get("counted") or 0)
-    return gone
+    return gone or at.suffix == ".part"
 
 
 class _Index:
@@ -791,11 +826,13 @@ def _files(root: str, unreadable: _Count):
             st if st is not None and stat.S_ISREG(st.st_mode) else None, last
 
     for d, e in walk(root, enter):
+        _stay()
         if e.name in _REPO_FILES and d != root and len(repos) < LATE_MAX and _repository(d, e.name):
             repos.add(d)
         yield one(e.path, e, False)
     for d in late:
         for _dir, e in walk(d, lambda x: not _arx_copies(x)):
+            _stay()
             yield one(e.path, e, True)
 
 
@@ -881,6 +918,7 @@ def _same_bytes(sfd: int, path: str) -> bool:
         return False
     try:
         while True:
+            _stay()
             a, c = os.read(sfd, 1 << 20), os.read(cfd, 1 << 20)
             if a != c:
                 return False
@@ -1018,6 +1056,7 @@ def copy_version(b: dict, name: str, cfg: dict | None = None) -> tuple[str | Non
         treeops.rmtree(tmp, ignore_errors=True)
         return None, tr("nothing fits the copies budget ({gb} GB)", gb=s["copies_max_gb"])
     _to_disk(tmp)          # todo lo copiado, antes de que la versión tenga su nombre: con él, se da por buena
+    _stay()
     os.rename(tmp, base / name)
     try:
         config._fsync_dir(base)
@@ -1209,6 +1248,7 @@ def _tick(roots: list[str], cfg: dict | None, now: float) -> list[dict]:
         return seen[key]
 
     for root in roots:
+        _stay()
         r = d["roots"].setdefault(root, {"versions": []})
         b = backs[root]
         if _is_away(r, b, now):
@@ -1269,15 +1309,21 @@ def _tick(roots: list[str], cfg: dict | None, now: float) -> list[dict]:
                 continue
         r["idle_run"] = 0
         t0 = time.monotonic()
-        same = b.get("kind") == "copies" and bool(last.get("name")) and still_same(b, last["name"], cfg)
         store = _store_of(b)
+        try:
+            same = b.get("kind") == "copies" and bool(last.get("name")) and still_same(b, last["name"], cfg)
+            made_now = None if same or store in made else take(b, now, cfg) if b.get("kind") else (None, b.get("why"))
+        except _Leaving:               # no se hizo, y no porque algo lo tumbara: la hace el siguiente nada más empezar
+            r["last_try"] = 0
+            _save(d)
+            raise
         if same:      # todo sigue como en la última versión: esa vale, y se apunta hasta cuándo
             last["until"] = now
             name, err = last["name"], last.get("why")
         elif store in made:
             name, err = made[store]
         else:
-            name, err = take(b, now, cfg) if b.get("kind") else (None, b.get("why"))
+            name, err = made_now
             if store:
                 made[store] = (name, err)
                 seen.pop(store, None)
@@ -1760,16 +1806,21 @@ def run_tick_thread(roots_fn, cfg_fn, on_findings, every_s: float = 300.0):
         except (OSError, AttributeError):
             pass
         while True:
-            _ours[0] = float("inf")
-            try:
-                if _ask[0] or _owed:
-                    _drops()
-                found = tick(roots_fn(), cfg_fn())
-                if found:
-                    on_findings(found)
-            except Exception:  # noqa: BLE001 - las versiones son un extra: nunca tumban al guardián
-                pass
-            _ours[0] = time.monotonic() + 2.0
+            with _turn:
+                if _go.is_set():
+                    return
+                _ours[0] = float("inf")
+                try:
+                    if _ask[0] or _owed:
+                        _drops()
+                    found = tick(roots_fn(), cfg_fn())
+                    if found:
+                        on_findings(found)
+                except _Leaving:
+                    return
+                except Exception:  # noqa: BLE001 - las versiones son un extra: nunca tumban al guardián
+                    pass
+                _ours[0] = time.monotonic() + 2.0
             if _wake.wait(min(NUDGE_S, every_s) if _owed else every_s):
                 # que termine lo que corre, y sin seguirle el paso
                 _rush.wait(max(3.0, NUDGE_S - (time.monotonic() - _ours[0])))

@@ -608,7 +608,7 @@ class FakeLibc:
 def gate_with(libc, tops, cap=None):
     from arx.modules import gate
     g = gate.Gate.__new__(gate.Gate)
-    g.libc, g.fd, g.dirwatch_fd = libc, 50, 51
+    g.libc, g.fd, g.dirwatch_fd, g.cfg = libc, 50, 51, {}
     g.tops, g.zones, g.failed, g.counts = list(tops), {}, [], __import__("collections").Counter()
     g.queue, g.dir_marks, g.dir_handles, g.top_fds, g.unlimited = __import__("collections").deque(), 0, {}, {}, False
     g.dirs_capped, g.dirs_capped_at, g.top_ids, g.top_paths = None, 0.0, {}, []

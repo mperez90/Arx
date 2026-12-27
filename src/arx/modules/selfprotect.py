@@ -5622,8 +5622,23 @@ class Keeper:
         if gone:
             self._event("self_keep_gone", paths=sorted({str(g["path"]) for g in gone if g["path"]})[:8])
         keys = kept.keys()
+        if keys and "keep" not in put and self._keep_wait_guard(put, sec):
+            return
         if keys != put.get("keep") and sec.set_keep(keys):
             put["keep"] = keys
+
+    KEEP_WAIT_S = 30.0
+
+    def _keep_wait_guard(self, put: dict, sec) -> bool:
+        """¿Se espera a poner las raíces de las versiones de recuperación por primera vez en este conjunto? Con el guardián en
+        marcha y aún sin registrar (systemd no ha dicho todavía cuál es), puede estar escribiendo una copia: primero entra él y
+        después las raíces, KEEP_WAIT_S como mucho. Un conjunto que ya las tiene no espera."""
+        from arx.modules import keepguard
+        now = time.monotonic()
+        wait = now < put.setdefault("keep_by", now + self.KEEP_WAIT_S) and not _live_guards(sec) and _guard_running() and \
+            not keepguard.entries(sec.fds["keep"])
+        self._keep_wait = wait                           # en gatecalm.WAITING: mientras dura, cada vuelta es entera
+        return wait
 
     def _sync_code(self, put: dict, roots: list) -> None:
         """`code`, solo cuando puede haber cambiado: algo en las carpetas de esos ficheros (DirChanges), las raíces (una
@@ -20812,6 +20827,15 @@ def _secret_sets_quiet() -> list:
         return bpflsm.secret_sets()
     except OSError:
         return []
+
+
+def _guard_running() -> bool:
+    """¿Hay algún proceso en el cgroup de arx.service, sea cual sea? Se mira en el núcleo: no espera a lo que diga systemd."""
+    for root in (CGROUP, LEGACY_CGROUP):
+        with contextlib.suppress(OSError):
+            if "populated 1" in _cg_text(os.path.join(root, "arx.service", "cgroup.events")):
+                return True
+    return False
 
 
 def _live_guards(sec) -> set:

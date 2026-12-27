@@ -193,12 +193,47 @@ class TheGuardianSaysItAsItLeaves(unittest.TestCase):
                 mock.patch.object(ransomware, "_reader", [t]):
             self.assertFalse(ransomware.let_go(timeout=0.01))
 
+    def test_the_thread_of_the_copies_ends_its_turn_and_starts_no_other(self):
+        from arx.modules import recovery
+        busy, turns, stopped = threading.Event(), [], threading.Event()
+
+        def tick(_roots, _cfg):
+            turns.append(1)
+            busy.set()
+            recovery._go.wait(5)
+            stopped.set()
+            recovery._stay()
+        for e in (recovery._go, recovery._wake, recovery._rush):
+            self.addCleanup(e.clear)
+        with mock.patch.object(recovery, "tick", tick), mock.patch.object(recovery, "_ask", [False]), \
+                mock.patch.object(recovery, "_owed", []), mock.patch.object(recovery, "_ours", [0.0]), \
+                mock.patch.object(recovery.os, "setpriority", side_effect=OSError):
+            t = recovery.run_tick_thread(lambda: [], dict, None, every_s=0.01)
+            self.assertTrue(busy.wait(5))
+            self.assertTrue(recovery.let_go())
+            self.assertTrue(stopped.is_set())
+            t.join(5)
+        self.assertEqual((t.is_alive(), turns), (False, [1]))
+
+    def test_it_does_not_wait_forever_for_the_copies_either(self):
+        from arx.modules import recovery
+        for e in (recovery._go, recovery._wake, recovery._rush):
+            self.addCleanup(e.clear)
+        with recovery._turn:
+            self.assertFalse(recovery.let_go(timeout=0.01))
+
     def test_the_guardian_hands_its_leave_to_goodbye(self):
         from arx.modules import guard
         with open(guard.__file__, encoding="utf-8", newline="\n") as f:
             src = f.read()
         self.assertEqual(src.count("on_leave=_goodbye"), 2)
-        self.assertEqual(src.count("before_leave=ransomware.let_go"), 2)
+        self.assertEqual(src.count("before_leave=_leaving"), 2)
+        from arx.modules import recovery, snapkeep
+        said = mock.Mock()
+        with mock.patch.object(recovery, "let_go", said.copies), mock.patch.object(ransomware, "let_go", said.marks), \
+                mock.patch.object(snapkeep, "let_go", said.holds):
+            guard._leaving()
+        self.assertEqual(said.mock_calls, [mock.call.copies(), mock.call.marks(), mock.call.holds(recovery._run)])
         self.assertIn('service.goodbye("memory")', src)
         self.assertIn("_service.report_unsaid", src)
 
