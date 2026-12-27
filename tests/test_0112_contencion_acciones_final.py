@@ -219,14 +219,14 @@ class TruthfulTexts(Isolated):
 
     def test_undo_of_a_process_ended_for_its_lost_origin_says_why_and_not_sigcont_to_zero(self):
         rv = {"tool": "sigstop", "exe": "/tmp/x", "pids": [NOPID], "births": {str(NOPID): 7}, "frozen": ["c"]}
-        with mock.patch.object(response, "_brake_thaw", lambda pids: None), \
+        with mock.patch.object(response, "_brake_thaw", lambda pids, births=None: None), \
                 mock.patch.object(response, "_release_cells", lambda revert: {NOPID}), \
                 mock.patch.object(response, "_signal", side_effect=AssertionError("SIGCONT a un terminado")):
             out = response._apply_revert(rv)
         self.assertNotIn("SIGCONT", out)
         self.assertIn("su servicio o su sesión ya no existe", out)
         rv2 = {**rv, "pids": [NOPID, NOPID + 1], "births": {str(NOPID): 7, str(NOPID + 1): 8}}
-        with mock.patch.object(response, "_brake_thaw", lambda pids: None), \
+        with mock.patch.object(response, "_brake_thaw", lambda pids, births=None: None), \
                 mock.patch.object(response, "_release_cells", lambda revert: {NOPID}), \
                 mock.patch.object(response, "_signal", lambda pid, sig, **k: True):
             out = response._apply_revert(rv2)

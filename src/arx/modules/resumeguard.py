@@ -17,7 +17,6 @@ no se toca. Para soltar, el camino de siempre (kbrake.request_thaw): el gate qui
 from __future__ import annotations
 
 import os
-import platform
 import signal
 import struct
 import threading
@@ -43,7 +42,7 @@ def possible() -> str | None:
     """None si este equipo puede retener en el núcleo; si no, por qué."""
     if not hasattr(os, "geteuid") or os.geteuid() != 0:
         return tr("needs root")
-    if platform.machine() not in b.SYS_BPF or not os.path.exists(b.BTF_PATH):
+    if not os.path.exists(b.BTF_PATH):
         return tr("this kernel has no BTF or no bpf() for this machine")
     return None
 
@@ -117,7 +116,7 @@ class Still:
             for kind, tid in ids.items():
                 if tid is None:
                     continue
-                fd, _log = b.prog_load(deny_program(kind, self.off, self.held_fd), tid, f"arx_still_{kind}".encode(), **how)
+                fd, _log = b.prog_load(deny_program(kind, self.off, self.held_fd), tid, f"arx_still_{kind}".encode("ascii"), **how)
                 self.fds.append(fd)
                 self.links[kind] = b.attach(fd)
             self.told = self._told(on_resumed) if on_resumed is not None else None

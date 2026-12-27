@@ -468,7 +468,7 @@ class HeldInTheFreezer(Isolated):
                 (response, "_move_into", self.move_into),
                 (response, "_cgroup_of", lambda pid: self.where.get(pid, "user.slice/user-1000.slice/session-3.scope")),
                 (response, "_signal", lambda pid, sig, **k: self.events.append(("sig", pid, sig)) or True),
-                (response, "_brake_thaw", lambda pids: None),
+                (response, "_brake_thaw", lambda pids, births=None: None),
                 (procsig, "birth_of", lambda pid: 777)):
             p = mock.patch.object(obj, name, value)
             p.start()
