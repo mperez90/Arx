@@ -952,7 +952,7 @@ def _serves(short: str) -> float:
                for d in (os.listdir("/proc") if os.path.isdir("/proc") else ()) if d.isdigit()):
         shift, last = cryptprobe.boot_s() - time.monotonic(), []
         for block in _systemctl(["ActiveState", "InactiveEnterTimestampMonotonic"], units, "external").split("\n\n"):
-            got = dict(ln.partition("=")[::2] for ln in block.splitlines())
+            got = dict(ln.partition("=")[::2] for ln in block.split("\n"))
             left = got.get("InactiveEnterTimestampMonotonic", "")
             if got.get("ActiveState") in ("inactive", "failed") and left.isdigit():
                 last.append(int(left) / 1e6 + shift if int(left) else 0.0)

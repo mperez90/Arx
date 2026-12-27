@@ -16,6 +16,7 @@ from unittest import mock
 os.environ["ARX_LANG"] = "es"
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
+from arx import memo  # noqa: E402
 from arx.modules import accessbook as book  # noqa: E402
 from arx.modules import accesskeys as keys  # noqa: E402
 from arx.modules import baseline, cryptprobe, doors, integrity, provenance, sensors, users  # noqa: E402
@@ -913,7 +914,7 @@ class LocalPamModulesTests(unittest.TestCase):
         for f in ("local/pam_own.so", "opt/pam_named.so", "opt/pam_other.so"):
             Path(self.d, f).write_bytes(b"\x7fELF-a")
         self.stack(f"auth required {self.d}/opt/pam_named.so arg\n# auth required {self.d}/opt/pam_other.so\n")
-        for name, value in (("_PAM_LOCAL_GLOBS", (f"{self.d}/local/*.so",)), ("_pam_named_cache", [None]),
+        for name, value in (("_PAM_LOCAL_GLOBS", (f"{self.d}/local/*.so",)), ("_pam_named_cache", memo.Memo(ttl=60.0)),
                             ("_PAM_STACKS", (f"{self.d}/pam.d", f"{self.d}/none", f"{self.d}/pam.conf"))):
             p = mock.patch.object(integrity, name, value)
             p.start()
@@ -928,6 +929,24 @@ class LocalPamModulesTests(unittest.TestCase):
         self.assertEqual(integrity._pam_modules_local(self.both[:1]), self.both[1:])
         self.stack(f"auth [success=1 default=ignore] {self.d}/opt/pam_other.so")
         self.assertEqual(integrity._pam_modules_local(["x"]), [self.both[0], f"{self.d}/opt/pam_other.so"])
+
+    def test_a_stack_that_is_a_link(self):
+        self.stack("auth include system-auth")
+        Path(self.d, "system-auth").write_text(f"auth required {self.d}/opt/pam_other.so")
+        os.symlink(f"{self.d}/system-auth", f"{self.d}/pam.d/system-auth")
+        self.assertEqual(integrity._pam_named(), [f"{self.d}/opt/pam_other.so"])
+
+    def test_a_file_that_could_not_be_read_is_read_again(self):
+        clock, real = [0.0], integrity._read_safely
+        with mock.patch.object(integrity, "_pam_named_cache", memo.Memo(ttl=60.0, clock=lambda: clock[0])), \
+                mock.patch.object(integrity, "_dirs_signature", lambda files: tuple(files)):
+            with mock.patch.object(integrity, "_read_safely", lambda p: (None, None)):
+                self.assertEqual(integrity._pam_named(), [])
+            clock[0] = 5.0
+            with mock.patch.object(integrity, "_read_safely", side_effect=real) as read:
+                self.assertEqual(integrity._pam_named(), self.both[1:])
+                once = read.call_count
+                self.assertEqual((integrity._pam_named(), read.call_count), (self.both[1:], once))
 
     def test_a_server_sealed_before_takes_them_as_known(self):
         from arx.modules import guard

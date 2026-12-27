@@ -23,7 +23,7 @@ import subprocess
 import time
 import zlib
 
-from arx import config, fsname, redact, runcmd
+from arx import config, fsname, memo, redact, runcmd
 from arx.i18n import tr
 from arx.modules import cfgsem
 from arx.modules import statsig
@@ -223,21 +223,22 @@ def _pam_modules() -> list[str]:
 _PAM_LOCAL_GLOBS = ("/usr/local/lib/security/*.so", "/usr/local/lib64/security/*.so", "/usr/local/lib/*/security/*.so")
 _PAM_STACKS = ("/etc/pam.d", "/usr/lib/pam.d", "/etc/pam.conf")
 _PAM_NAMED = re.compile(r"(?<![^\s=\]])/[^\s\]#]+\.so(?=\s|$)")
-_pam_named_cache: list = [None]  # [(firma de las carpetas y sus ficheros, rutas)]
+_pam_named_cache = memo.Memo(ttl=3600.0, retry=1.0, retry_max=30.0, size=4)   # firma de los ficheros → rutas
 
 
 def _pam_named() -> list[str]:
     """Las rutas absolutas de módulos que nombra la configuración de PAM. Se vuelve a leer si cambia algún fichero."""
     files = [p for d in _PAM_STACKS[:2] for p in _glob(f"{d}/*")] + [_PAM_STACKS[2]]
-    sign = _dirs_signature(files)
-    if _pam_named_cache[0] is None or _pam_named_cache[0][0] != sign:
-        out: set[str] = set()
+
+    def read():
+        out, whole = set(), True
         for p in files:
-            _meta, data = _read_safely(p)
-            for line in (data or b"").decode("utf-8", errors="replace").replace("\\\n", " ").splitlines():
+            _meta, data = _read_safely(os.path.realpath(p))   # en la familia RHEL, system-auth es un enlace
+            whole = whole and (data is not None or not os.path.isfile(p))
+            for line in (data or b"").decode("utf-8", errors="replace").replace("\\\n", " ").split("\n"):
                 out.update(_PAM_NAMED.findall(line.partition("#")[0]))
-        _pam_named_cache[0] = (sign, sorted(out))
-    return _pam_named_cache[0][1]
+        return sorted(out) if whole else memo.Partial(sorted(out))   # con uno sin leer, se repite enseguida
+    return _pam_named_cache.get(_dirs_signature(files), read, [])
 
 
 def _pam_modules_local(known=()) -> list[str]:

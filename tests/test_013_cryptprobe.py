@@ -210,6 +210,12 @@ class RoomInTheMap(unittest.TestCase):
         self.assertEqual(self.reads, 1)
         self.assertLess(c._live["dropped"], self.now - c.KEEP_S)
 
+    def test_a_line_that_is_not_text_does_not_stop_it(self):
+        self.stored += "\udce9"
+        self.put("$y$j9T$otra", 1, self.now - 60)
+        c.sift()
+        self.assertEqual(self.pids(), [])
+
     def test_what_is_taken_out_is_not_counted_as_seen(self):
         self.put(self.stored, 1, self.now - 700)
         self.put(self.stored, 2, self.now - 500)

@@ -400,7 +400,7 @@ def _wanted() -> tuple[float, set[int] | None]:
         if rows is None:
             return then, None
         fields = {f[1] for f in (str(row).split(":", 2) for row in rows) if len(f) > 1 and f[1][:1] == "$"}
-        _live["stored"] = (sign, {digest(f.encode(), _live["seeds"]) for f in fields})
+        _live["stored"] = (sign, {digest(f.encode("utf-8", "surrogateescape"), _live["seeds"]) for f in fields})
     return then, _live["stored"][1]
 
 
