@@ -59,7 +59,8 @@ export const probe = { run: null };
 export async function call(env, req, now = NOW) {
   const answer = () => handle(req, env, {}, now);
   const res = await (probe.run ? probe.run(answer) : answer());
-  return { status: res.status, body: await res.json(), headers: res.headers };
+  const text = (res.headers.get("content-type") || "").startsWith("text/plain");
+  return { status: res.status, body: await (text ? res.text() : res.json()), headers: res.headers };
 }
 
 export async function post(env, path, obj, kp, opts = {}) {

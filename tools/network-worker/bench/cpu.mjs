@@ -3,7 +3,7 @@
 import { randomBytes } from "node:crypto";
 import { D1 } from "../test/lib/d1.mjs";
 import { probe } from "../test/lib/helpers.mjs";
-import { H, HOUR, T0, castVotes, itemOf, makeCase, setup, withDrand } from "../test/lib/network.mjs";
+import { H, HOUR, T0, castVotes, inner, itemOf, makeCase, setup, withDrand } from "../test/lib/network.mjs";
 
 const CASES = Number(process.env.CASES || 50);
 let by = new Map();
@@ -66,6 +66,15 @@ for (const size of (process.argv.slice(2).length ? process.argv.slice(2) : ["40"
         await s.panels(cases.map((c) => c.entry), end + k);
         await s.feed(items, end + k);
       }
+      kind = "copiar";
+      const pages = await s.copy(end + 20);
+      const log = (await s.feed(items, end + 21)).body.relay.log;
+      s.env.DB = new D1();
+      for (const page of pages) {
+        kind = `reponer ${inner(JSON.parse(page.split("\n")[0])).part}`;
+        await s.restorePage(page, end + 30, { log });
+      }
+      kind = null;
     } finally {
       drand.restore();
     }

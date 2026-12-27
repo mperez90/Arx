@@ -10,6 +10,7 @@ import { canaryHit, canaryLabel, dnsEcho, exportEchoes, myTickets, postTickets, 
   register as canaryRegister, zonesOf } from "./canary.js";
 import { dayOf, takeAll } from "./counters.js";
 import { alerts, life, purgeLife, sweep, telegramHook, view, offers } from "./life.js";
+import { copy, restore } from "./backup.js";
 import { LOG_FILE, beatDays, cosign, isCosigned, logPage, prepare, purgeCosign, relayDelegation, signedHead, today,
   withoutDays } from "./cosign.js";
 
@@ -728,6 +729,9 @@ const ROUTES = {
   // 0.1.3 · como publish, con el documento detrás del sobre y no dentro: una línea con el sobre y, después, sus bytes
   "/network/v1/put": { ctx: "arx-put-v1", fn: publish, max: MAX_PUBLISHED + MAX_BODY, nas: true, req: true, raw: true },
   "/network/v1/prepare": { ctx: "arx-prepare-v1", fn: prepared, max: MAX_PUBLISHED + MAX_BODY, nas: true, req: true, raw: true },
+  // 0.1.3 · la copia diaria del relevo, y ponerla en una base nueva (src/backup.js)
+  "/network/v1/copy": { ctx: "arx-copy-v1", fn: copy, nas: true, req: true },
+  "/network/v1/restore": { ctx: "arx-restore-v1", fn: restore, max: MAX_PUBLISH_BODY, nas: true, req: true, raw: true },
   "/network/v1/anchor": { ctx: "arx-anchor-v1", fn: anchor },
   "/network/v1/life": { ctx: "arx-life-v1", fn: life },        // 0.1.3 · llave de vida
   "/network/v1/alerts": { ctx: "arx-alerts-v1", fn: alerts },

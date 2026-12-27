@@ -81,13 +81,38 @@ export async function setup(over = {}, size = V.pool.length) {
   };
   s.feed = (items, now, more = {}) => s.index("network.json", "feed", { ctx: "arx-network-feed-v1", kind: "network-feed",
     items, ...more }, now);
+  // la copia del relevo, página a página, y ponerla: lo que hace la autoridad
+  s.copy = async (now) => {
+    const pages = [];
+    let id = "";
+    for (let k = 0; ; k += 1) {
+      const r = await post(env, "/network/v1/copy", { ctx: "arx-copy-v1", net: "prod", at: now, node: nas.pub,
+        path: "/network/v1/copy", id, k }, nas, { now });
+      assert.equal(r.status, 200, JSON.stringify(r.body));
+      pages.push(r.body);
+      const head = inner(JSON.parse(r.body.split("\n")[0]));
+      id = head.id;
+      if (head.last) return pages;
+    }
+  };
+  s.restorePage = async (page, now, more = {}) => call(env, request("/network/v1/restore", `${JSON.stringify(await seal(
+    { ctx: "arx-restore-v1", net: "prod", at: now, node: nas.pub, path: "/network/v1/restore", entries: [], ...more },
+    nas))}\n${page}`), now);
+  s.restore = async (pages, now, more = {}) => {
+    let r;
+    for (const page of pages) {
+      r = await s.restorePage(page, now, more);
+      if (r.status !== 200) break;
+    }
+    return r;
+  };
   s.served = async (name) => (await call(env, request(`/vaccines/${name}`, undefined, { method: "GET" }), s.at + 600)).body;
   return s;
 }
 
 export async function relayPub(s, now) {
   const d = await seal({ kind: "relay-delegation", net: "prod", relay_key: "0".repeat(64), serial: 1,
-    not_before: iso(NOW - DAY), not_after: iso(NOW + DAY) }, s.asl);
+    not_before: iso(NOW - DAY), not_after: iso(NOW + 20 * DAY) }, s.asl);
   const r = await post(s.env, "/network/v1/relay-delegation", { ctx: "arx-relay-delegation-v1", net: "prod", at: now,
     node: s.asl.pub, delegation: d }, s.asl, { now });
   assert.equal(r.status, 409);

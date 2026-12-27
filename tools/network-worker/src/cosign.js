@@ -58,7 +58,7 @@ const digest = async (obj) => hex(await sha256(enc.encode(JSON.stringify(obj))))
 // ── la llave del relevo ──────────────────────────────────────────────────────
 const signers = new Map();
 
-async function signer(env) {
+export async function signer(env) {
   const secret = typeof env.RELAY_SIGN_KEY === "string" ? env.RELAY_SIGN_KEY.trim() : "";   // de un fichero: con su salto
   if (!HEX64.test(secret)) return null;
   let s = signers.get(secret);
@@ -72,7 +72,7 @@ async function signer(env) {
   return s;
 }
 
-async function sealWith(s, obj) {
+export async function sealWith(s, obj) {
   const bytes = canonical(obj);
   return { payload: b64encode(bytes), sig: hex(new Uint8Array(await crypto.subtle.sign({ name: "Ed25519" }, s.key, bytes))) };
 }
@@ -618,7 +618,9 @@ export async function cosign(env, name, body, authority, now) {
       log: { n: head.n, head: head.h } });
     return { relay: { delegation, sign, log: { from, entries: rows.filter((r) => r.n > from.n)
       .map((r) => [r.n, r.name, r.doc, r.at]) } }, add,
+      // `entry` y `log`: la que se acaba de apuntar y la cabeza firmada, para que quien publica las tenga ya
       said: { ok, out: out.length, pending: res.pending || 0, n: head.n, head: head.h, key: s.pub.slice(0, 16),
+        ...(add ? { entry: [entry.n, name, doc, now] } : {}), log: await sealHead(env, s, head, now),
         ...(ok ? {} : { why: res.why }) } };
   } catch (err) {
     if (missing(err)) return null;   // sin la migración 0007 todavía
@@ -628,6 +630,7 @@ export async function cosign(env, name, body, authority, now) {
 
 // La cabeza firmada, para la respuesta de cada latido: quien late la compara con la historia que conoce
 const heads = new WeakMap();
+const sealHead = (env, s, { n, h }, now) => sealWith(s, { ctx: "arx-relay-head-v1", net: env.NET, n, head: h, at: now });
 
 export async function signedHead(env, now) {
   const hit = heads.get(env.DB);
@@ -636,7 +639,7 @@ export async function signedHead(env, now) {
   try {
     const s = await signer(env);
     const row = s ? await env.DB.prepare("SELECT n, h FROM netlog ORDER BY n DESC LIMIT 1").first() : null;
-    if (row) value = await sealWith(s, { ctx: "arx-relay-head-v1", net: env.NET, n: row.n, head: row.h, at: now });
+    if (row) value = await sealHead(env, s, row, now);
   } catch {
     // sin la migración 0007: el latido vale igual
   }
