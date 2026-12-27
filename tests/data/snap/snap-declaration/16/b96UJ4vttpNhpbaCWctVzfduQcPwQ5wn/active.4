@@ -1,0 +1,85 @@
+type: snap-declaration
+format: 4
+authority-id: canonical
+revision: 18
+series: 16
+snap-id: b96UJ4vttpNhpbaCWctVzfduQcPwQ5wn
+plugs:
+  hardware-observe:
+    allow-auto-connection: true
+  kernel-module-control:
+    allow-auto-connection: true
+    allow-installation: true
+  log-observe:
+    allow-auto-connection: true
+  network-control:
+    allow-auto-connection: true
+  network-manager:
+    allow-auto-connection: true
+  system-files:
+    allow-auto-connection: true
+    allow-installation:
+      -
+        plug-attributes:
+          write: /etc/update-motd\.d/99-livepatch-kernel-upgrade-required
+        plug-names:
+          - etc-update-motd-d
+      -
+        plug-attributes:
+          read: /var/lib/snapd/hostfs/var/local/canonical_livepatch_mode
+        plug-names:
+          - hostfs-var-local-canonical-livepatch-mode
+      -
+        plug-attributes:
+          read: /run/cloud-init/instance-data\.json
+        plug-names:
+          - run-cloud-init-instance-data-json
+      -
+        plug-attributes:
+          read: /var/lib/snapd/hostfs/var/lib/dpkg
+        plug-names:
+          - hostfs-var-lib-dpkg
+      -
+        plug-attributes:
+          read: /etc/dpkg
+        plug-names:
+          - etc-dpkg
+      -
+        plug-attributes:
+          read: /sys/kernel/livepatch
+        plug-names:
+          - sys-kernel-livepatch
+      -
+        plug-attributes:
+          write: /etc/kernel/postinst.d/livepatch-kernel-installed
+        plug-names:
+          - etc-kernel-postinst-d
+      -
+        plug-attributes:
+          write: /etc/apt/apt\.conf\.d/20canonical-livepatch
+        plug-names:
+          - etc-apt-conf-d
+      -
+        plug-attributes:
+          read: /var/lib/snapd/hostfs/boot/grub/(grub\.cfg|grubenv)
+        plug-names:
+          - boot-grub
+  system-observe:
+    allow-auto-connection: true
+  system-packages-doc:
+    allow-auto-connection: true
+publisher-id: canonical
+snap-name: canonical-livepatch
+timestamp: 2026-10-15T14:27:51.337328Z
+sign-key-sha3-384: BWDEoaqyr25nF5SNCvEv2v7QnM9QsfCc0PBMYD_i2NGSQ32EF2d4D0hqUel3m8ul
+
+AcLBUgQAAQoABgUCatDi6AAAeEwQAI+6HuS7t9LMsT0ve3D/cebvyTH+vmZVBsD7h5Yc8b3sHkPF
+zuGez3X3JsCnosc4PiHOKQNhM0NIjqWgKXrbyUOeRA0jisjB4VfJByz+xzMHtkGt2RNx1v/kg12R
++zd+pJSnzeNw47j15iOQx4LKTJzh+mxxw8gJc/P+6xrhYDRkgtlb9i2L0qME2ywHJN68zocKaWUF
+ar5+C+e8VXpm7K1Bc5PN/Udbs+Cd73WE6lf7ddXYE4mEA5z9h8tNF0a6vOG7dDkf3DlJ0MEY6cs4
+Gtyl2Hq9y7BF6PN/jBdoawjIq4wsLGtyINbWvDEq5oUKsm9nRfOtea3LrKvHVMherg0EvmxNy+xH
+g2aDI/e/pJkDBzFYy0zCKletukQgTENN+jgrqQLoVg9N/KfR3Umh+t031o3jEgEOtz6UWouMbXJS
+IBSn/SVphePON2YeeLRAvqy2KlDLTBcqKOvoOrJV8qjewIJr/KfW7NHicfLr4q+Q0TPZ7qDEfSdJ
+50Rtk2GIkFpQ4+cq12zX+mAt1TSh5ULDV58YplNiDtQZmPPudIE0CPOrZn4jNJpyMMEoTI4wPt6d
+Pzh2zX5ONBS7PsAqKizQzSqPinoT20MCdD65kwB37O2IhLNiQW5KKfRn3+WRqjwmzEv9DK9h2CHo
+428QsVoSKvdCJpI9nsH3mb/61yb6

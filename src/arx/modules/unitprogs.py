@@ -30,7 +30,7 @@ import time
 from collections import namedtuple
 
 from arx.modules import bpflsm as b
-from arx.modules import bpfring, unitchain, unithome, vitals
+from arx.modules import bpfring, snapseal, unitchain, unithome, vitals
 
 # por qué no vale. El número va al núcleo (`settled`): solo se añade por el final
 CODES = ("", "unpackaged", "changed", "unsigned", "replaced", "swapped", "inline", "stdin", "args", "lost", "touched", "edited",
@@ -117,6 +117,7 @@ class Programs:
 
     def __init__(self, homes, units, tell=None):
         self.homes, self.units, self.tell = homes, units, tell
+        self.snaps = getattr(units, "snaps", None)    # snapseal.Snaps
         self.accepted: dict[str, set[str]] = {}       # ruta → sha256 aceptados
         self.images: dict[str, set[str]] = {}         # registro/repositorio → digest con que se aceptó
         self.coming: dict[str, str] = {}              # ruta → md5, de los .deb comprobados que se están instalando
@@ -237,8 +238,12 @@ class Programs:
 
     def _begin(self) -> None:
         """Lo que dejó el gate anterior: lo comprobado, a quién se le escribió encima, sus nudos y quien esperaba."""
+        if self.snaps is not None:
+            self.snaps.observe()
         for key, raw in self.homes.progs().items():
             flags, path = struct.unpack_from("<I", raw, 0)[0], raw[unitchain.P_NAME:].split(b"\0", 1)[0]
+            if flags & unitchain.P_SEAL:              # lo lleva snapseal
+                continue
             if flags & unitchain.P_OK and 0 < len(path) < len(raw) - unitchain.P_NAME - 1:
                 self.known[key] = File(True, "", os.fsdecode(path), "", flags & ~unitchain.P_OK, key,
                                        struct.unpack_from("<Q", raw, 16)[0])
@@ -249,8 +254,9 @@ class Programs:
         last, done = self.homes.taint()
         if last != done and not self.written:         # se leyó el aviso y no dio tiempo a mirar a quién le tocaba
             since = done + self.clock
+            disks = self.snaps.since(since) if self.snaps is not None else []
             for pid, m in self.homes.all().items():
-                if (got := _changed_since(pid, since)) is not None:
+                if (got := _changed_since(pid, since) or _on_disks(pid, disks)) is not None:
                     self.tainted[(pid, m["birth"])] = got
             self._mark()
             self.homes.untaint(last)
@@ -322,6 +328,7 @@ class Programs:
             self.lost, self.skipped = lost, self.homes.skipped()
             self._sweep()
             self.written |= {k for k in self.known if self.homes.prog(k) is None}
+            self.written |= self.snaps.fallen() if self.snaps is not None else set()
         self._spread()
         if now >= self.next_round:
             self.next_round = now + ROUND_S
@@ -357,14 +364,19 @@ class Programs:
                 every = self.homes.all()
                 for key in written:
                     ino, dev = struct.unpack_from("<QI", key)
+                    disks = self.snaps.disks(key) if self.snaps is not None else []
                     for pid, m in every.items():
-                        if (pid, m["birth"]) not in self.tainted and (got := _mapped(pid, ino, None if m["box"] else dev)):
+                        if (pid, m["birth"]) in self.tainted:
+                            continue
+                        if got := _mapped(pid, ino, None if m["box"] else dev) or [p for p in [_on_disks(pid, disks)] if p]:
                             self.tainted[(pid, m["birth"])] = got[0]
                 self._mark(every)
                 if set(self.tainted) <= have:
                     break
             for key in written:
                 self.known.pop(key, None)
+                if self.snaps is not None:
+                    self.snaps.forget(key)
             self.homes.untaint(last)
         except OSError:                               # no caben más marcas: siguen preguntando todos
             self.written |= written
@@ -411,7 +423,8 @@ class Programs:
         self.said = {k: v for k, v in list(self.said.items())[-512:] if k in here or v.ok is False}
         there = self.homes.progs()
         if len(there) > PROGS_MAX:                    # los más antiguos, menos los guiones que alguien está ejecutando
-            keep = {m["skey"] for m in every} | {v.script[0] for v in self.final.values() if v.script}
+            keep = {m["skey"] for m in every} | {v.script[0] for v in self.final.values() if v.script} | \
+                {k for k, raw in there.items() if raw[0] & unitchain.P_SEAL}
             old = sorted(there.keys() - keep, key=lambda k: struct.unpack_from("<Q", there[k], 16)[0])
             for key in old[:len(there) // 2]:
                 self.homes.distrust(key)
@@ -658,16 +671,25 @@ class Programs:
     def _opened(self, n: int, rec: dict, got: dict, box: dict | None, by: int) -> Verdict | None:
         """El guion que se le dio a un intérprete: el fichero que abrió, según el núcleo."""
         from arx.modules import fusefence
-        where = self._root(rec, box)
-        try:
-            st = fusefence.proc_stat(where + got["script"])
-        except OSError:
+        where, fid, there = self._root(rec, box), None, False
+        views = [where + got["script"]]
+        if not box and rec["file"]["dev"] >> 20 == snapseal.LOOP_MAJOR and self.snaps is not None:       # con la raíz de su snap
+            views += [f"/proc/{rec['tgid']}/root{got['script']}"] * self._alive(rec) + \
+                self.snaps.places(rec["file"]["dev"] & 0xFFFFF, got["script"])
+        for view in views:
+            try:
+                st = fusefence.proc_stat(view)
+            except OSError:
+                continue
+            dev, there = b.kernel_dev(st.st_dev), True
+            fid = self.homes.opened(n, st.st_ino, dev)
+            if fid is None and box is None:
+                real = _dev_of(view)
+                fid = self.homes.opened(n, st.st_ino, real) if real is not None and real != dev else None
+            if fid is not None:
+                break
+        if not there:
             return Verdict(False, "unknown", got["script"])
-        dev = b.kernel_dev(st.st_dev)
-        fid = self.homes.opened(n, st.st_ino, dev)
-        if fid is None and box is None:
-            real = _dev_of(where + got["script"])
-            fid = self.homes.opened(n, st.st_ino, real) if real is not None and real != dev else None
         if fid is None:
             if self._starting(rec):                   # el intérprete está empezando: aún no lo ha abierto
                 return None
@@ -682,7 +704,7 @@ class Programs:
             return None
         if got.ok and _KITS.search(got.path) and by == PROGRAM:
             return Verdict(False, "args", got.path)
-        return Verdict(got.ok, got.code, got.path, got.item, SCRIPT, (got.key, got.ver) if got.ok else None)
+        return Verdict(got.ok, got.code, got.path, got.item, SCRIPT, (got.key, got.ver) if got.ok and got.key else None)
 
     def _starting(self, rec: dict) -> bool:
         """¿Sigue vivo y acaba de hacer ese exec? (quien pide algo ya pasó de ahí)."""
@@ -734,13 +756,17 @@ class Programs:
             names.append(f"/proc/{rec['tgid']}/exe")
         elif live and not names:
             names += _mapped(rec["tgid"], fid["ino"], fid["dev"])
+        if not box and self.snaps is not None and fid["dev"] >> 20 == snapseal.LOOP_MAJOR:       # con otra raíz, o ya terminó
+            names += [p for n in names[:1] for p in self.snaps.places(fid["dev"] & 0xFFFFF, n)]
+            names += [f"/proc/{rec['tgid']}/root{n}" for n in names[:1] if live]
         for name in names:
-            got = self._check(where, name, fid, key, box, fid.get("at", rec["at"]))
+            got = self._check(where, name, fid, key, box, fid.get("at", rec["at"]), rec["tgid"] if live else None)
             if got is not False:
                 return got
         return File(False, "replaced", path)
 
-    def _check(self, where: str, name: str, fid: dict, key: bytes, box: dict | None, at: int) -> File | None | bool:
+    def _check(self, where: str, name: str, fid: dict, key: bytes, box: dict | None, at: int,
+               pid: int | None = None) -> File | None | bool:
         """El fichero que hay en `name`, si es `fid`, que se usó en el instante `at`. False: no lo es."""
         from arx.modules import fusefence
         fd = fusefence.safe_open(where + name)
@@ -756,6 +782,12 @@ class Programs:
                     return File(False, "drift", real)          # de un volumen, no de la imagen
             elif b.kernel_dev_of(fd, st.st_dev) != fid["dev"] or b.file_generation_or_none(fd) not in (None, fid["gen"]):
                 return False
+            elif self.snaps is not None and fid["dev"] >> 20 == snapseal.LOOP_MAJOR and \
+                    (site := self.snaps.program(fd, real, at, pid)) is not False:
+                if site is None:
+                    return None
+                got = self._content(fd, site, None, sealed=True)
+                return got and got._replace(flags=unitchain.P_ARGS if _programmable(site) or _PCP.search(site) else 0)
             ct, seen = divmod(st.st_ctime_ns, 10 ** 9), self.homes.seen(key)
             if not (seen is not None and seen <= at + 1000) and (ct != fid["ct"] or at <= self.stepped):
                 return File(False, "swapped", real)            # puede haber cambiado desde que se usó: ni el núcleo ni su ctime
@@ -773,14 +805,15 @@ class Programs:
         finally:
             os.close(fd)
 
-    def _content(self, fd: int, real: str, box: dict | None) -> File | None:
+    def _content(self, fd: int, real: str, box: dict | None, sealed: bool = False) -> File | None:
         """¿Es lo que tiene que ser, leído ahora? Con dpkg a medias, un no puede ser un aún no."""
         from arx.modules import containers, knownunits
         if box:
             drift = containers.drifted(real, box["upper"])
             return File(True, "", real) if drift is False else File(False, "drift", real)
         sums = functools.cache(lambda: _digests(fd))
-        ok, why = knownunits.origin({real: knownunits.Piece((real,), sums, real)}, self.accepted, self.coming, fresh=True)[real]
+        one = knownunits.Piece((real,), sums, real, snap=(lambda: True) if sealed else None)
+        ok, why = knownunits.origin({real: one}, self.accepted, self.coming, fresh=True)[real]
         if ok:
             return File(True, "", real)
         if ok is None:
@@ -883,6 +916,19 @@ def _mapped(pid: int, ino: int, dev: int | None = None) -> list[str]:
                                       and where in (None, p[3])))
     except OSError:
         return []
+
+
+def _on_disks(pid: int, minors: list[int]) -> str | None:
+    """Algo que ese proceso tiene cargado de uno de esos discos loop. None: nada."""
+    if not minors:
+        return None
+    where = {f"{snapseal.LOOP_MAJOR:02x}:{n:02x}" for n in minors}
+    try:
+        with open(f"/proc/{pid}/maps", encoding="utf-8", errors="surrogateescape", newline="\n") as f:
+            return next((p[5].rstrip("\n").removesuffix(" (deleted)") for ln in f
+                         if len(p := ln.split(None, 5)) == 6 and p[3] in where), None)
+    except OSError:
+        return None
 
 
 def _changed_since(pid: int, since: int) -> str | None:

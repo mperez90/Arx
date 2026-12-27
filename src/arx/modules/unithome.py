@@ -325,6 +325,16 @@ class Homes(execscript.Kept):
             return False
         return True
 
+    def hold(self, key: bytes, ver: int, flags: int, path: str, seq: int = 0, new: bool = False) -> bool:
+        """Apunta un .snap (snapseal), con el número del disco que lo enseña. False: se cayó mientras tanto (sin `new`)."""
+        try:
+            b.map_update(self.map_fds["uprogs"], key, _prog(flags, (seq, 0), ver, path), 0 if new else EXIST)
+        except OSError:
+            if new:
+                raise
+            return False
+        return True
+
     def distrust(self, key: bytes) -> None:
         b.map_delete(self.map_fds["uprogs"], key)
 

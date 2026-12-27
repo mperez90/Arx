@@ -29,7 +29,7 @@ from collections import namedtuple
 
 from arx import sdbus
 from arx.i18n import tr
-from arx.modules import unitcheck, vitals
+from arx.modules import snapseal, unitcheck, vitals
 
 ROOT = "/sys/fs/cgroup"
 RUNTIME = "/run/systemd"
@@ -47,6 +47,7 @@ ASK_MAX = 48                     # unidades por pregunta
 FIRST_S = 90.0                   # lo que espera la primera pasada a lo que no se sabe aún
 SLOW_S, AGAIN_S, FIRST_AGAIN_S, TRIES_MAX = 30.0, 1.0, 0.05, 12
 ROUND_S, ALL_S = 60.0, 600.0
+SNAPS_S = 0.1                    # entre una mirada a los montajes de los snaps y la siguiente
 COMING_S = 3600.0
 ACCEPTED_MAX, FILE_MAX = 4096, unitcheck.FILE_MAX
 RESTART_S = 1800.0               # lo que se tardó en saber que una unidad era conocida, para volver a arrancarla
@@ -172,15 +173,16 @@ def packages(paths, fresh: bool = False) -> dict[str, tuple[bool | None, str]]:
     return out
 
 
-Piece = namedtuple("Piece", "names sums asks why", defaults=("", ""))
+Piece = namedtuple("Piece", "names sums asks why snap", defaults=("", "", None))
 #                   `names`: las rutas con que se aceptó; `sums()`: (sha256, md5); `asks`: por cuál se pregunta a los paquetes,
-#                   y si por ninguna, `why` no se conoce
+#                   y si por ninguna, `why` no se conoce; `snap()`: si es de un snap firmado (None: aún no se sabe)
 
 
 def origin(pieces: dict[str, Piece], accepted: dict, coming: dict[str, str], fresh: bool = False) -> dict[str, tuple[bool | None, str]]:
     """Lo único que decide si un fichero de un servicio se conoce, sea de su unidad o de lo que ejecuta: {clave: (¿sí?, por qué
     no)}. Se conoce lo que se aceptó (`accepted`: {ruta: sha256, o varios}), lo que trae un .deb comprobado que se está
-    instalando (`coming`: {ruta: md5}) y lo que es de un paquete comprobado. Un origen nuevo se añade aquí."""
+    instalando (`coming`: {ruta: md5}), lo que es de un snap firmado por la tienda (snapseal) y lo que es de un paquete
+    comprobado. Un origen nuevo se añade aquí."""
     def told(one: Piece) -> bool:
         sha, md5 = one.sums()
         have = [accepted.get(n) or () for n in one.names]
@@ -188,6 +190,9 @@ def origin(pieces: dict[str, Piece], accepted: dict, coming: dict[str, str], fre
             bool(md5) and md5 in [coming.get(n) for n in one.names]
 
     out = {} if fresh else {k: (True, "") for k, one in pieces.items() if told(one)}
+    for k, one in pieces.items():
+        if k not in out and one.snap is not None and (ok := one.snap()) is not False:
+            out[k] = (True, "") if ok or told(one) else (None, "pending")
     left = {k: one for k, one in pieces.items() if k not in out}
     asks = list(dict.fromkeys(one.asks for one in left.values() if one.asks))
     got = {} if not asks else packages(asks, fresh=True) if fresh else packages(asks)
@@ -221,6 +226,8 @@ def look(paths, accepted: dict[str, str], coming: dict[str, str]) -> dict[str, t
             if made and not script and (by := _generated(text)):
                 gens[p] = by
             one = one._replace(asks=script or "", why="runtime")
+        elif snapseal.UNIT.fullmatch(p):
+            one = one._replace(snap=functools.partial(snapseal.unit, p, text))
         pieces[p] = one
     out.update(origin(pieces, accepted, coming))
     for p, made in gens.items():
@@ -291,6 +298,7 @@ class Units:
     def __init__(self, homes, tell=None):
         """`homes`: unithome.Homes. `tell(aviso, **datos)`: lo que hay que decir."""
         self.homes, self.tell = homes, tell
+        self.snaps = snapseal.Snaps(homes)
         self.units: dict[str, Unit] = {}
         self.names: dict[int, str] = {}         # id de cgroup → unidad, también de las que terminaron
         self.accepted: dict[str, str] = {}
@@ -306,6 +314,8 @@ class Units:
         self.fd = self.rfd = self.wfd = -1
         self.libc = None
         self.next_round = self.next_all = 0.0
+        self.mounts = -1                        # la tabla de montajes, que avisa cuando cambia (los snaps)
+        self.snaps_at, self.snaps_due = 0.0, None
         self.executor: tuple | None = None
         self.rearm = False
         self.kept = homes.known() if self.ready else {}
@@ -345,8 +355,8 @@ class Units:
         u, now = self.units.get(self.names.get(cg_id, "")), self.homes.known_as(cg_id)
         if now is not None and (launch <= now[0] or launch >= now[1]):
             return True
-        if u is not None and u.ok is not None and u.mark is None:
-            return False
+        if u is not None and u.ok is not None and u.mark is None and not u.dirty and (now is not None or not u.ok):
+            return False                        # con ficheros nuevos, o en un cgroup recién hecho, aún se está mirando
         if not ask:
             return None
         with self.lock:
@@ -399,13 +409,20 @@ class Units:
         poll.register(self.fd, select.POLLIN)
         poll.register(self.rfd, select.POLLIN)
         try:
+            self.mounts = os.open("/proc/self/mountinfo", os.O_RDONLY | os.O_CLOEXEC)
+            poll.register(self.mounts, select.POLLPRI | select.POLLERR)
+        except OSError:                         # sin /proc: los snaps se miran cada minuto
+            pass
+        try:
             while not self.stop_ev.is_set():
                 try:
                     if lost:                    # al empezar, o si se perdió algún aviso: todo lo que hay
                         self.arm()
                         lost = False
                     self.turn()
-                    if poll.poll(self._wait() * 1000):
+                    if got := poll.poll(self._wait() * 1000):
+                        if any(fd == self.mounts for fd, _ev in got):
+                            self._snaps()
                         lost = self._drain()
                 except Exception as err:  # noqa: BLE001 - se cuenta y se vuelve a mirar todo
                     if self.stop_ev.is_set():
@@ -416,12 +433,24 @@ class Units:
         finally:
             with self.lock:
                 fds, self.fd, self.rfd, self.wfd = (self.fd, self.rfd, self.wfd), -1, -1, -1
-            for fd in fds:
+            for fd in (*fds, *([self.mounts] if self.mounts >= 0 else ())):
                 os.close(fd)
 
     def _wait(self) -> float:
         now = time.monotonic()
-        return max(0.0, min([self.next_round, *(u.due for u in self.units.values() if u.due is not None)]) - now)
+        return max(0.0, min([self.next_round, *([self.snaps_due] if self.snaps_due is not None else ()),
+                             *(u.due for u in self.units.values() if u.due is not None)]) - now)
+
+    def _snaps(self) -> None:
+        """Cambió un montaje o llegó un .snap: se mira ya, y otra vez cuando pare de cambiar (como mucho, una cada SNAPS_S)."""
+        if not self.snaps.held and not os.path.isdir(snapseal.SNAPS):
+            return
+        now = time.monotonic()
+        if now - self.snaps_at >= SNAPS_S:
+            self.snaps_at = now
+            self.snaps.observe()
+        if self.snaps_due is None:
+            self.snaps_due = now + SNAPS_S
 
     def _drain(self) -> bool:
         """Lo que trajo inotify, en su orden. ¿Se perdió algo?"""
@@ -475,6 +504,7 @@ class Units:
                 self._watch(f"{d}/{n}", self._file_mask(), ("drop", n[:-2]))
         self._watch(RUNTIME, events.IN_CREATE | events.IN_DELETE | events.IN_MOVED_TO | events.IN_CLOSE_WRITE, ("run", ""))
         self._watch("/usr/lib/systemd", events.IN_MOVED_TO | events.IN_CLOSE_WRITE, ("exec", ""))
+        self._watch(snapseal.SNAPS, events.IN_CREATE | events.IN_MOVED_TO | events.IN_CLOSE_WRITE, ("snap", ""))
 
     @staticmethod
     def _file_mask() -> int:
@@ -486,6 +516,7 @@ class Units:
         """Las vigilancias, y después lo que ya hay."""
         self._find_tools()
         self._watch_files()
+        self.snaps.observe()
         self._walk("")
         for u in self.units.values():
             u.dirty, u.due, u.tries = True, 0.0, 0
@@ -532,6 +563,8 @@ class Units:
                 self._reloading()
             elif kind == "exec" and name == "systemd-executor":
                 self.homes.executors()
+            elif kind == "snap" and name.endswith(".snap"):
+                self._snaps()
         return False
 
     def _born(self, parent: str, name: str, ino: int) -> None:
@@ -638,6 +671,9 @@ class Units:
         if self.rearm:
             self.rearm = False
             self._watch_files()
+        if self.snaps_due is not None and now >= self.snaps_due:
+            self.snaps_at, self.snaps_due = now, None
+            self.snaps.observe()
         if now >= self.next_round:
             self._round(now)
         due = [u for u in self.units.values() if u.due is not None and u.due <= now]
@@ -651,6 +687,7 @@ class Units:
         """Cada minuto: con qué prepara systemd los servicios, lo que ya no está, y lo que no se dio por bueno."""
         self.homes.executors()
         self._find_tools()
+        self.snaps.observe()
         whole = now >= self.next_all
         self.next_round, self.next_all = now + ROUND_S, now + ALL_S if whole else self.next_all
         for u in self.units.values():

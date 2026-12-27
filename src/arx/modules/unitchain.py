@@ -43,6 +43,7 @@ H_EDITED, H_TOUCHED, H_INIT, H_READ = 1, 2, 4, 8
 
 PROG_VALUE, P_NAME = 256, 24       # P_* (4), ctime (ns 4, s 8), versión (8) y su ruta
 P_OK, P_ARGS, P_BOX = 1, 2, 4      # comprobado; lo que hace lo dicen sus argumentos; vale solo en su contenedor
+P_SEAL = 8                         # el fichero de un snap (snapseal): solo se vigila si alguien lo abre para escribir
 SETTLED_VALUE = 256                # OK o BAD (4), por qué (4), el guion en `progs` (16) y su versión (8), y el fichero
 OK, BAD = 1, 2
 S_SKEY, S_SVER, S_NAME = 8, 24, 32
