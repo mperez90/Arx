@@ -1671,8 +1671,9 @@ instantáneas de otros programas (snapper, timeshift, btrbk, sanoid) no se tocan
 
 Tras un aviso de ransomware, **«♻ Recuperar los ficheros»** (o `sudo arx recover <id>`) toma la lista de los ficheros
 que tocó ESE cifrador (Arx la guarda mientras escribe) y devuelve cada uno desde la última versión de antes del
-ataque: un fichero que renombró (`informe.docx` → `informe.docx.locked`) vuelve con su nombre, su dueño, su modo y su
-fecha. Lo cifrado no se borra: se mueve, en el mismo disco, a `<montaje>/.arx-recovery/<id>/` (solo root). Solo
+ataque: un fichero que renombró (`informe.docx` → `informe.docx.locked`) vuelve con su nombre, su dueño, su modo, su
+fecha, su ACL, sus etiquetas (SELinux) y sus atributos extendidos, y con los huecos de un fichero disperso. Lo que no se
+pueda poner se dice. Lo cifrado no se borra: se mueve, en el mismo disco, a `<montaje>/.arx-recovery/<id>/` (solo root). Solo
 funciona con el cifrador parado (congelado o muerto) y pide tu cuenta: sobrescribe ficheros.
 
 Guarda también copias fuera del servidor.

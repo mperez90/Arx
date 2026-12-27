@@ -868,6 +868,9 @@ def _drop_versions(root: str, name: str) -> int:
     if not _authorized("decide", "recover"):
         return 1
     why = recovery.ask_drop(root, name)
+    if why == recovery.BUSY:
+        print(tr("Arx is making a version right now: run it again in a minute."))
+        return 1
     if why:
         print(tr("The gate did not authorize it ({why}).", why=printable(why)))
         return 1
@@ -1528,7 +1531,8 @@ def build_parser(only: str | None = None) -> argparse.ArgumentParser:
                                               "it (no id: the versions kept)"))
     p_rec.add_argument("ref", nargs="?", help=tr("ransomware incident id"))
     p_rec.add_argument("--drop", nargs=2, metavar=(tr("FOLDER"), tr("VERSION")),
-                       help=tr("remove a version that Arx keeps of that folder, or all of them (all)"))
+                       help=tr("remove a version that Arx keeps of that folder, or all of them (all). Also "
+                               "when ZFS answers «dataset is busy» to zfs destroy or zfs rollback"))
     p_res = sub.add_parser("restore", help=tr("view/put back quarantined files"))
     p_res.add_argument("qid", nargs="?", help=tr("file id (no id: list the quarantine)"))
     p_res.add_argument("--forget", action="store_true",

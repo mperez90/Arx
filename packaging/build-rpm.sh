@@ -460,6 +460,12 @@ exit 0
 if [ "\$1" -eq 0 ] && [ -e /var/lib/arx/uninstall-unfinished ]; then
   echo "arx: an uninstall of Arx did not finish: /etc/arx and /var/lib/arx are kept. To finish it, install Arx again and run:  sudo arx uninstall  then  sudo dnf remove arx" >&2
 elif [ "\$1" -eq 0 ]; then
+  # las versiones de ZFS que retuvo un guardián que no llegó a soltarlas se quedan, sin el hold
+  if [ -d /sys/module/zfs ] && command -v zfs >/dev/null 2>&1; then
+    for snap in \$(timeout 60 zfs list -H -t snapshot -o name,userrefs 2>/dev/null | grep -Ev '[[:space:]]0\$' | cut -f1 | grep -E '@arx-[0-9]{8}T[0-9]{6}\$'); do
+      timeout 20 zfs release arx "\$snap" 2>/dev/null || true
+    done
+  fi
   rm -rf /run/arx
 fi
 if [ "\$1" -eq 0 ] && head -n 1 /etc/yum.repos.d/arx.repo 2>/dev/null | grep -q '^# Arx: signed repository'; then

@@ -1656,7 +1656,8 @@ programs (snapper, timeshift, btrbk, sanoid) are not touched.
 
 After a ransomware alert, **«♻ Recover the files»** (or `sudo arx recover <id>`) takes the list of the files THAT
 encryptor touched (Arx keeps it while it writes) and brings each one back from the last version before the attack: a
-file it renamed (`report.docx` → `report.docx.locked`) returns under its own name, with its owner, mode and date. The
+file it renamed (`report.docx` → `report.docx.locked`) returns under its own name, with its owner, mode, date, ACL,
+labels (SELinux) and extended attributes, and with the holes of a sparse file. What could not be put back is said. The
 encrypted files are not deleted: they are moved, on the same disk, to `<mount>/.arx-recovery/<id>/` (root only). It
 only runs with the encryptor stopped (frozen or gone) and it needs your account: it overwrites files.
 

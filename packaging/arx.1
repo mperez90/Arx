@@ -240,7 +240,11 @@ files are kept as evidence. No id lists the versions kept per data root (snapsho
 .BI \-\-drop " folder version"
 removes one of them, or all of them with
 .B all
-(an account).
+(an account): use it too when
+.B zfs destroy
+or
+.B zfs rollback
+answers \(lqdataset is busy\(rq, because Arx holds its ZFS versions.
 .TP
 .BR "explain " [ \fIid\fP "] [" \-\-json ]
 Explain an incident: evidence (diff, author), the model's analysis, the actions you can take, related incidents and its history. Read-only. No id lists recent incidents.
