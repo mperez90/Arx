@@ -656,6 +656,8 @@ class ConcreteProcesses(Isolated):
                                  (response, "_can_confine", lambda: False),
                                  (response, "_can_freeze", lambda: False),
                                  (response, "_signal", lambda pid, sig, **k: self.sent.append((pid, sig, k)) or True),
+                                 (response, "end", lambda who: [self.sent.append((p, signal.SIGKILL, k)) or p
+                                                                for p, k in who.items()]),
                                  # fusión con contención-identidad: shared_exe es procid.shared (lo puso root donde solo
                                  # root escribe); aquí los binarios del sistema de la prueba no existen en el disco
                                  (procid, "trusted_file", _system_binary_is_trusted)):

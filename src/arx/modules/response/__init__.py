@@ -47,6 +47,7 @@ fachada; entre submódulos se nombran por su módulo.
   quarantine      la cuarentena                      accounts_lock  cuentas, sesiones y huérfanos
   identity        C2, origen y sesiones (logind)     freezer    el congelador y sus celdas
   confinement     sin red por systemd y cgroups      actuators  las acciones y su reversión
+  ending          terminar un grupo entero, hasta que no queda nadie
   tier2           lo que decide una persona          tier1      la ejecución de lo automático
   actors          quién lo provoca, su cupo y su contención  decide  handle(): una huella a la vez
 
@@ -58,11 +59,12 @@ import importlib
 import sys
 import types
 
-from arx.modules.response import (_base, accounts_lock, actors, actuators, blocking, confinement, decide, findings_store,
-                                  freezer, identity, intents, netmem, nft, policy, quarantine, tier1, tier2, vault)
+from arx.modules.response import (_base, accounts_lock, actors, actuators, blocking, confinement, decide, ending,
+                                  findings_store, freezer, identity, intents, netmem, nft, policy, quarantine, tier1, tier2,
+                                  vault)
 
 _PARTS = (_base, policy, findings_store, blocking, intents, netmem, nft, vault, quarantine, accounts_lock, identity,
-          freezer, confinement, actuators, tier2, tier1, actors, decide)
+          freezer, ending, confinement, actuators, tier2, tier1, actors, decide)
 
 if "_HOLDERS" in globals():   # importlib.reload(response): los submódulos también vuelven a cargarse
     _PARTS = tuple(importlib.reload(m) for m in _PARTS)

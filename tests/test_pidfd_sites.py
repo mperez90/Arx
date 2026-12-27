@@ -339,7 +339,8 @@ class KillAndNewcomers(SiteCase):
             out = self.r._kill_and_quarantine({"target": {"exe": "/tmp/miner"}})
         self.assertEqual(self.w.opened, [(7001, {"exe": "/tmp/miner", "birth": 11}),
                                          (7002, {"exe": "/tmp/miner", "birth": 22})])
-        self.assertEqual(self.w.sent, [(7001, signal.SIGKILL), (7002, signal.SIGKILL)])
+        self.assertEqual(self.w.sent, [(7001, signal.SIGSTOP), (7002, signal.SIGSTOP),
+                                       (7001, signal.SIGKILL), (7002, signal.SIGKILL)])   # todos parados, y después
         self.assertIn("2", out)
 
     def test_a_pid_that_is_no_longer_that_program_is_not_counted_as_killed(self):
@@ -347,7 +348,7 @@ class KillAndNewcomers(SiteCase):
         with mock.patch.object(self.r, "_pids_for_exe", pids_with_births({7001: 11, 7002: 22})), \
                 mock.patch.object(self.r, "quarantine_file", lambda *a, **k: "/q/miner"):
             out = self.r._kill_and_quarantine({"target": {"exe": "/tmp/miner"}})
-        self.assertEqual(self.w.sent, [(7002, signal.SIGKILL)])
+        self.assertEqual(self.w.sent, [(7002, signal.SIGSTOP), (7002, signal.SIGKILL)])
         self.assertIn("1", out.split("·")[0])
 
     def test_new_processes_of_a_contained_program_are_stopped_by_pidfd(self):

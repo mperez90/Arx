@@ -4,15 +4,16 @@ from __future__ import annotations
 import ipaddress
 import os
 import re
+import signal
 import stat
 import time
 from datetime import datetime
 
 from arx import config
 from arx.i18n import tr
-from arx.modules import procid, recon, selfnet, vitals
+from arx.modules import procid, procsig, recon, selfnet, vitals
 from arx.redact import printable
-from arx.modules.response import _base, accounts_lock, intents, netmem, nft, policy, tier1
+from arx.modules.response import _base, accounts_lock, actuators, confinement, ending, freezer, intents, netmem, nft, policy, tier1
 from arx.textio import textlines
 
 
@@ -384,8 +385,9 @@ def _close_ssh_session(user: str, origin: str) -> tuple[list[dict], list[int]]:
     """Cierra UNA sesión: el sshd de esa conexión y lo que nació de él, nada más. Devuelve (cerrados, supervivientes).
 
     Para root no se puede cerrar «todo lo de la cuenta» (compartiría uid con el sistema entero); la sesión sí
-    es separable. SIGSTOP antes de SIGKILL, como en `_close_sessions`, para que nada se reproduzca mientras se recorre.
-    Jamás el proceso 1, Arx ni su padre."""
+    es separable: el ámbito que systemd le dio (`session-N.scope`), si nada de Arx corre en él, con `cgroup.kill`; y el
+    árbol de ese sshd, parado entero (hasta que dos vueltas seguidas no encuentren a nadie nuevo) antes de terminarlo.
+    Se repasa hasta que la sesión no esté, con plazo. Jamás el proceso 1, Arx ni su padre."""
     import pwd
 
     try:
@@ -394,19 +396,56 @@ def _close_ssh_session(user: str, origin: str) -> tuple[list[dict], list[int]]:
         return [], []
     spared = {1, os.getpid(), os.getppid()}
     closed: dict[int, dict] = {}
-    for _ in range(3):
+    scopes: set[str] = set()
+    quiet = rounds = 0
+    deadline = time.monotonic() + ending.BUDGET_S
+    while quiet < ending.QUIET and rounds < ending.STUCK and time.monotonic() < deadline:
         roots = _ssh_session_pids(user, uid, origin) - spared
+        roots |= {p for s in scopes for p in freezer._cgroup_procs(s) if p not in spared}   # lo que quedó en su ámbito
         if not roots:
-            break
-        births: dict[int, int] = {}
-        pids = _tree(roots, births) - spared
-        for pid in pids:
-            closed.setdefault(pid, {"pid": pid, "cmd": printable(policy._proc_title(pid).strip())})
-        # el nacimiento es el de la pasada que armó el árbol; sin tabla de procesos (nada que comprobar) no hay identidad
-        accounts_lock._stop_and_kill({pid: births.get(pid) for pid in sorted(pids) if not births or pid in births})
+            quiet += 1
+            time.sleep(ending.PAUSE_S)
+            continue
+        quiet, rounds = 0, rounds + 1
+        scopes |= {s for p in roots if (s := confinement._cgroup_of(p)) and freezer._SESSION_SCOPE_RE.fullmatch(s)
+                   and not any(m in spared or actuators._is_own_process(m) for m in ending.members(s))}
+        _end_session(roots, scopes, spared, closed, deadline)
         time.sleep(0.2)
     alive = [pid for pid in closed if _pid_alive(pid)]
     return [p for pid, p in closed.items() if pid not in alive], alive
+
+
+def _end_session(roots: set[int], scopes: set[str], spared: set[int], closed: dict, deadline: float) -> None:
+    """Una vuelta de `_close_ssh_session`: todo el árbol parado, su ámbito y cada proceso terminados. Rellena `closed`."""
+    handles: dict[int, procsig.Proc] = {}
+    seen: set[int] = set()
+    calm = 0
+
+    def note(pid: int) -> None:
+        closed.setdefault(pid, {"pid": pid, "cmd": printable(policy._proc_title(pid).strip())})
+    try:
+        while calm < ending.QUIET and time.monotonic() < deadline:
+            births: dict[int, int] = {}
+            fresh = _tree(roots | seen, births) - spared - seen
+            calm = 0 if fresh else calm + 1
+            for pid in sorted(fresh):
+                seen.add(pid)
+                note(pid)
+                # el nacimiento es el de la pasada que armó el árbol; sin tabla de procesos no hay identidad
+                if births and pid not in births:
+                    continue
+                h = procsig.acquire(pid, birth=births.get(pid))
+                if h is not None:
+                    _base._note_fallback(h)
+                    handles[pid] = h
+                    h.send(signal.SIGSTOP)
+        for pid in ending.kill_own(scopes, lambda p: p not in spared):
+            note(pid)
+        for h in handles.values():
+            h.send(signal.SIGKILL)
+    finally:
+        for h in handles.values():
+            h.close()
 
 
 def _session_summary(rep: dict) -> str:

@@ -8,13 +8,14 @@ import signal
 import subprocess
 import time
 
-from arx import runcmd
+from arx import fswalk, runcmd
 from arx.i18n import tr
 from arx.modules import procsig, vitals
-from arx.modules.response import _base, actuators, confinement, policy
+from arx.modules.response import _base, actuators, confinement, ending, policy
 from arx.textio import kernel_set, textlines
 
 
+HOLD_BUDGET_S = 3.0   # el plazo de los repasos al retener
 HOLD_STOP_S = 20   # lo que se espera a que systemd pare la zona antes de matarla
 
 
@@ -35,24 +36,20 @@ def _stop_hold_area() -> None:
         cells = sorted(f"{area}/{d}" for d in os.listdir(base) if d.startswith("h-") and os.path.isdir(f"{base}/{d}"))
     except OSError:
         cells = []
-    for cell in cells:
+    ended: set[int] = set()
+    for cell in cells:   # el núcleo termina la celda entera sin soltarla; donde no sabe, uno a uno tras descongelarla
+        inside = _cell_procs(cell)
+        if ending.kill_cgroup(cell):
+            ended.update(inside)
         _freeze_cgroup(cell, False)
-    ended = []
-    for cell in cells:
-        for pid in _cell_procs(cell):
-            b = procsig.birth_of(pid)
-            proc = procsig.acquire(pid, birth=b) if isinstance(b, int) else None
-            if proc is None:
-                continue
-            try:
-                inside = (confinement._cgroup_of(pid) or "") == cell or any(_task_cgroup(pid, t) == cell for t in _live_tasks(pid))
-                if inside and proc.send(signal.SIGKILL):
-                    ended.append(pid)
-            finally:
-                proc.close()
     deadline = time.monotonic() + 3
     for cell in cells:
-        while _cell_procs(cell) and time.monotonic() < deadline:
+        while (left := _cell_procs(cell)):
+            for pid in left:
+                if pid not in ended and _end_inside(cell, pid):
+                    ended.add(pid)
+            if time.monotonic() >= deadline:
+                break
             time.sleep(0.05)
         _drop_cell(cell)
     if ended:
@@ -77,6 +74,19 @@ def _stop_hold_area() -> None:
         runcmd.run(["systemctl", "reset-failed", _HOLD_UNIT], capture_output=True, timeout=10)
     except (OSError, subprocess.TimeoutExpired):
         pass
+
+
+def _end_inside(cell: str, pid: int) -> bool:
+    """SIGKILL a ese proceso, por su descriptor, si de verdad está en la celda."""
+    b = procsig.birth_of(pid)
+    proc = procsig.acquire(pid, birth=b) if isinstance(b, int) else None
+    if proc is None:
+        return False
+    try:
+        inside = (confinement._cgroup_of(pid) or "") == cell or any(_task_cgroup(pid, t) == cell for t in _live_tasks(pid))
+        return bool(inside and proc.send(signal.SIGKILL))
+    finally:
+        proc.close()
 
 
 def _cell_procs(cell: str) -> list[int]:
@@ -292,41 +302,41 @@ def _freeze_held(revert: dict) -> list[str]:
         _drop_cell(cell)
         return []
     origins = dict(revert.get("origins") or {}) if isinstance(revert.get("origins"), dict) else {}
-    held = []
-    for p in pids:
-        origin = _move_into(cell, p, births.get(str(p)))
+    held: list[int] = []
+
+    def enter(p: int, b) -> bool:
+        origin = _move_into(cell, p, b)
         if origin:
             origins[str(p)] = origin
             held.append(p)
-    from arx.modules import execwatch
-    for p in list(held):   # lo que lanzó entre el SIGSTOP y la celda: parado (por pidfd y nacimiento) y dentro
-        for m in execwatch.freeze_family(p):
-            c, b = m.get("pid"), m.get("start")
-            if isinstance(c, int) and c not in held and (origin := _move_into(cell, c, b)):
-                origins[str(c)] = origin
-                held.append(c)
-                births[str(c)] = b
-                revert["pids"] = list(revert.get("pids") or []) + [c]
-    # 0.1.2 · lim-kernel (L1-8): lo que el núcleo marcó al nacer (hijos y nietos de lo marcado antes del SIGSTOP, aunque
-    # hayan quedado huérfanos) y, para el resto del hueco, los huérfanos nacidos después de la marca en ese cgroup
+            births[str(p)] = b
+            if p not in (revert.get("pids") or []):
+                revert["pids"] = list(revert.get("pids") or []) + [p]
+        return bool(origin)
+
     mark = revert.get("hold_mark")
-    extra: list[tuple[int, int | None]] = []
-    if isinstance(mark, int):
-        extra += _hold_marked(mark)
-        extra += _presumed_orphans(origins, held, revert.get("hold_marked_at"))
-    for c, b in extra:
-        if not isinstance(c, int) or c in held or c <= 1 or actuators._spared(c):
-            continue
-        b = b if isinstance(b, int) else procsig.birth_of(c)
-        if not isinstance(b, int) or procsig.birth_of(c) != b:
-            continue
-        if not procsig.send(c, signal.SIGSTOP, birth=b):
-            continue
-        if (origin := _move_into(cell, c, b)):
-            origins[str(c)] = origin
-            held.append(c)
-            births[str(c)] = b
-            revert["pids"] = list(revert.get("pids") or []) + [c]
+    whole = _freeze_origins(pids)   # los cgroups que son enteros de lo retenido: quietos mientras se vacían
+    try:
+        for p in pids:
+            enter(p, births.get(str(p)))
+        from arx.modules import execwatch
+        for p in list(held):   # lo que lanzó entre el SIGSTOP y la celda: parado (por pidfd y nacimiento) y dentro
+            for m in execwatch.freeze_family(p):
+                if isinstance(m.get("pid"), int) and m["pid"] not in held:
+                    enter(m["pid"], m.get("start"))
+        # y otra vez hasta que dos vueltas seguidas no encuentren a nadie
+        quiet, tried = 0, set()
+        deadline = time.monotonic() + HOLD_BUDGET_S
+        while held and quiet < ending.QUIET and time.monotonic() < deadline:
+            fresh = [x for x in _hold_leftovers(held, whole, origins, mark, revert.get("hold_marked_at")) if x not in tried]
+            quiet = 0 if fresh else quiet + 1
+            for c, b in fresh:
+                tried.add((c, b))
+                if procsig.birth_of(c) == b and procsig.send(c, signal.SIGSTOP, birth=b):
+                    enter(c, b)
+    finally:
+        for path in whole:
+            _freeze_moving(path, False)
     if isinstance(mark, int):
         _hold_unmark(mark)
     if not held:
@@ -336,6 +346,75 @@ def _freeze_held(revert: dict) -> list[str]:
     revert["origins"] = origins
     revert["frozen"] = list(dict.fromkeys([*(revert.get("frozen") or []), cell]))
     return [cell]
+
+
+def _hold_leftovers(held: list[int], whole: list[str], origins: dict, mark, since) -> list[tuple[int, int]]:
+    """[(pid, nacimiento)] de lo que es de la familia retenida y aún no está dentro: sus descendientes, lo que quede en
+    los cgroups que eran enteros suyos, lo que el núcleo marcó al nacer (0.1.2 · lim-kernel, L1-8: hijos y nietos de lo
+    marcado antes del SIGSTOP, aunque hayan quedado huérfanos) y, para el resto del hueco, los huérfanos nacidos después
+    de la marca en ese cgroup."""
+    births: dict[int, int] = {}
+    found: dict[int, int | None] = {p: births.get(p) for p in ending.family(held, births)}
+    for path in whole:
+        found.update({p: births.get(p) for p in ending.members(path)})
+    if isinstance(mark, int):
+        found.update(_hold_marked(mark))
+        found.update(_presumed_orphans(origins, held, since))
+    out = []
+    for c, b in found.items():
+        if not isinstance(c, int) or c in held or c <= 1 or actuators._spared(c) or policy.protected_daemon(None, c):
+            continue
+        b = b if isinstance(b, int) else procsig.birth_of(c)
+        if isinstance(b, int):
+            out.append((c, b))
+    return out
+
+
+def _freeze_origins(pids: list[int]) -> list[str]:
+    """Congela, mientras dura el traslado, cada cgroup de `pids` que sea entero de ellos y de lo que lanzaron: ahí no puede
+    nacer nada mientras se vacía. Uno compartido con otros no se toca. Devuelve los congelados."""
+    family = ending.family(pids)
+    out: list[str] = []
+    for path in dict.fromkeys(confinement._cgroup_of(p) or "" for p in pids if not confinement._in_container(p)):
+        if path and f"{confinement._CONFINE_SLICE}/" not in f"{path}/" and not _cgroup_frozen(path) \
+                and ending.own(path, family.__contains__) and _freeze_moving(path, True):
+            out.append(path)
+    return out
+
+
+def _freeze_moving(path: str, on: bool) -> bool:
+    """El congelado de paso de `_freeze_origins`, con su marca en el propio cgroup puesta antes y quitada después: si
+    Arx muere en medio, `sweep_moving` lo suelta al arrancar."""
+    where = f"{_cgfs()}/{path}"
+    try:
+        if os.stat(f"{where}/cgroup.freeze").st_uid != 0:
+            return False
+        if on:
+            os.setxattr(where, _FROZEN_MARK, _MOVING)   # sin marca posible no se congela
+        kernel_set(f"{where}/cgroup.freeze", int(on))
+        if not on:
+            os.removexattr(where, _FROZEN_MARK)
+        return True
+    except (OSError, AttributeError):
+        return False
+
+
+def sweep_moving() -> list[dict]:
+    """Los cgroups que Arx congeló de paso y no llegó a soltar (murió en medio): se sueltan. [{what, unit}]."""
+    out: list[dict] = []
+    if not _can_freeze():
+        return out
+    tree = _cgfs()
+    for d, _dirs, _files in fswalk.tree(tree):
+        try:
+            if os.getxattr(d, _FROZEN_MARK) != _MOVING:
+                continue
+        except (OSError, AttributeError):
+            continue
+        path = d[len(tree) + 1:]
+        if path and _freeze_moving(path, False):
+            out.append({"what": "cgroup", "unit": path.rsplit("/", 1)[-1]})
+    return out
 
 
 def _drop_cell(cell: str) -> None:
@@ -604,6 +683,7 @@ def _cgfs() -> str:
 
 
 _FROZEN_MARK = "trusted.arx_frozen"
+_MOVING = b"2"   # congelado de paso (`_freeze_moving`); b"1", la sesión de una cuenta contenida
 _SESSION_SCOPE_RE = re.compile(r"(?:[A-Za-z0-9@_.:\\-]{1,200}/){0,8}user\.slice/user-(\d{1,10})\.slice/session-\w{1,32}\.scope")
 
 

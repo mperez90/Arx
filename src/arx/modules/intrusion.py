@@ -30,7 +30,6 @@ import itertools
 import os
 import pwd
 import re
-import signal
 import threading
 import time
 from datetime import datetime, timedelta, timezone
@@ -971,7 +970,7 @@ def _actor_owns_dropper(path: str, user: str | None) -> bool:
 
 
 def _end(fi: dict, user: str | None = None) -> str | None:
-    """Termina los procesos concretos de una señal (por su identidad: nacimiento o programa) y, si su programa es un
+    """Termina los procesos concretos de una señal (por su identidad: nacimiento o programa), con lo que lanzaron, y, si su programa es un
     dropper del propio actor en un sitio que él escribe, lo manda a la cuarentena (`arx restore` lo devuelve). Nada
     más se borra: lo demás ya quedó copiado como evidencia."""
     from arx.modules import response
@@ -979,9 +978,8 @@ def _end(fi: dict, user: str | None = None) -> str | None:
     exe = str(t.get("exe") or "")
     births = t.get("births") or {}
     pids = [p for p in _recorded_pids(t) if not response._is_own_process(p)]
-    killed = sum(response._signal(p, signal.SIGKILL, **({"birth": births[str(p)]} if str(p) in births
-                                                        else {"exe": exe}))
-                 for p in pids) if exe.startswith("/") else 0
+    killed = len(response.end({p: {"birth": births[str(p)]} if str(p) in births else {"exe": exe} for p in pids})) \
+        if exe.startswith("/") else 0
     parts = [tr("{n} process(es) of {exe} ended", n=killed, exe=exe)] if killed else []
     if exe.startswith("/") and not response.shared_exe(exe) and _actor_owns_dropper(exe, user):
         q = response.quarantine_file(exe, bfp=f"intrusion:{user}", kind="intrusion")   # de esta intrusión (el informe a la red)
