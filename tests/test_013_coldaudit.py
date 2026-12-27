@@ -150,6 +150,27 @@ class Audit(Desk):
         self.assertEqual(again["news"], 0)                   # ya dicho: no se repite el aviso
         self.assertTrue(again["changes"])
 
+    def test_a_reference_it_cannot_read_gives_way_to_the_one_before(self):
+        self.ref(-6000, self.files)
+        self.ref(-5000, self.files)
+        coldaudit.suspect(self.base, AID, "algo", self.now - 3000)
+        real, bad = coldaudit.read, {coldaudit.load(self.base, AID)["refs"][1]["d"]}
+
+        def read(base, aid, d):
+            if d in bad:
+                raise ValueError("format")
+            return real(base, aid, d)
+        with mock.patch.object(coldaudit, "read", read):
+            bad.add(coldaudit.load(self.base, AID)["refs"][0]["d"])
+            res = self.run_()
+            self.assertEqual((res["verdict"], res["ref"]), ("incomplete", None))
+            self.assertIn("doubt", coldaudit.load(self.base, AID))
+            bad.remove(coldaudit.load(self.base, AID)["refs"][0]["d"])
+            res = self.run_()
+        self.assertEqual((res["verdict"], res["left"]), ("clean", []))
+        self.assertAlmostEqual(res["ref"], self.now - 6000, delta=2)
+        self.assertNotIn("doubt", coldaudit.load(self.base, AID))
+
     def test_what_was_already_told_is_still_to_check(self):
         self.ref(-5000, self.files)
         coldaudit.suspect(self.base, AID, "algo", self.now - 3000)

@@ -440,17 +440,17 @@ def conclude(base: Path, aid: str, rid: str, got: dict, how: str, err: str | Non
     if err or not got:
         res.update(verdict="failed", error=err or "?")
         return _keep(base, aid, res, [], st)
-    ref, sure = _reference(st)
-    old = None
-    if ref is None:
-        left.append(tr("there is no earlier list of this server to compare with"))
-    else:
+    old, usable = None, list(refs)
+    while (ref := (told := _reference({**st, "refs": usable}))[0]) and old is None:
         try:
             old = read(base, aid, ref["d"])
         except (OSError, ValueError, zlib.error):
-            left.append(tr("the earlier list of this server cannot be read"))
-        if not sure:
-            left.append(tr("the oldest list of this server is later than the first warning"))
+            usable.remove(ref)               # de otro formato, o dañada: vale la que haya antes
+    if ref is None:
+        left.append(tr("the earlier list of this server cannot be read") if refs else
+                    tr("there is no earlier list of this server to compare with"))
+    elif not told[1]:
+        left.append(tr("the oldest list of this server is later than the first warning"))
     cold, rep = coldref._sane(got["view"]), got["rep"]
     v1 = v2 = None
     try:

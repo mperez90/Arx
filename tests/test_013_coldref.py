@@ -144,12 +144,24 @@ class Owners(unittest.TestCase):
         own = {"map": self.MAP, "at": {"/": False}}
         rows = {"/a": ((0, 0), (100000, 100000)), "/b": ((1000, 50), (5000, 100050)), "/c": ((1001, 0), (101001, 100000)),
                 "/d": ((65534, 65534), (7, 8))}
-        self.assertEqual(self.seen(rows, own), ([], []))
+        self.assertEqual(self.seen(rows, own), ([], ["/d"]))                   # el número solo lo sabe el disco
         for other in ((101000, 100000), (100000, 100001), (0, 100000)):
-            self.assertEqual(self.seen({**rows, "/e": ((0, 0), other)}, own), (["/e"], []), other)
-        self.assertEqual(self.seen({**rows, "/e": ((65534, 0), (100000, 100000))}, own)[0], ["/e"])     # ese sí se vería
+            self.assertEqual(self.seen({**rows, "/e": ((0, 0), other)}, own), (["/e"], ["/d"]), other)
+        for there in (100000, 100005, 5000):                                   # esos sí se verían con su número
+            self.assertEqual(self.seen({**rows, "/e": ((65534, 0), (there, 100000))}, own), (["/e"], ["/d"]), there)
         same = {p: (a, a) for p, (a, _b) in rows.items()}                      # el núcleo ya traduce al montar
         self.assertEqual(self.seen(same, own), ([], []))
+        self.assertEqual(self.seen({**same, "/e": ((65534, 0), (7, 0))}, own), (["/e"], []))
+        self.assertEqual(self.seen({**same, "/e": ((65534, 0), (100005, 0))}, own), ([], ["/e"]))
+
+    def test_a_container_inside_another(self):
+        own = {"map": {k: [[0, 100000, 65536]] for k in ("uid", "gid")}, "at": {"/": False}}
+        rows = {f"/{i}": ((i % 2, 0), (300000 + i % 2, 300000)) for i in range(6)}
+        rows["/n"] = ((65534, 0), (165534, 300000))
+        self.assertEqual(self.seen(rows, own), ([], sorted(rows)))
+        self.assertEqual(self.seen({**rows, "/x": ((0, 0), (300001, 300000))}, own)[0], ["/x"])
+        alone = {"/n": ((65534, 65534), (5, 100005))}                          # nada con qué saber cuál de los mapas es
+        self.assertEqual(self.seen(alone, own), ([], ["/n"]))
 
     def test_a_mount_with_its_own_map(self):
         own = {"map": None, "at": {"/": False, "/opt": True}}

@@ -565,13 +565,31 @@ def _mapped(rows: list):
     return lambda n: next((out + n - a for a, out, many in rows if a <= n < a + many), None)
 
 
+def _way(seen: dict[tuple[int, int], int], rows: list | None) -> tuple:
+    """(del número que se ve al del disco, ¿se vería con su número ese del disco?, ¿lo dice el mapa?)."""
+    firm = {x: many for x, many in seen.items() if x[0] != NOBODY}
+    if rows:                                 # tal cual, si el núcleo ya traduce al montar, o por el mapa
+        ways = [(lambda n: n, [[a, a, many] for a, _out, many in rows]), (_mapped(rows), rows)]
+        fits = [sum(many for (n, d), many in firm.items() if way(n) == d) for way, _r in ways]
+        if any(fits):
+            way, there = ways[fits.index(max(fits))]
+            return way, lambda d: any(out <= d < out + many for _a, out, many in there), True
+    shifts: dict[int, int] = {0: 0}
+    for (n, d), many in firm.items():
+        shifts[d - n] = shifts.get(d - n, 0) + many
+    shift = max(shifts, key=lambda s: (shifts[s], s == 0, -s))
+    return lambda n: n + shift, lambda _d: False, False
+
+
 def on_disk(view: dict, cold: dict) -> tuple[dict, list[str]]:
     """(la vista con los dueños que tendrían en el disco, las rutas donde eso no se puede saber).
 
     Dentro de un contenedor, o en un montaje con su propio mapa, el dueño que se ve no es el número que hay en el disco. El
     mapa de un contenedor lo dice la vista; el de un montaje no se puede preguntar en todos los núcleos, y se deduce: el
     que cuadra con más ficheros. Solo ahí un dueño que nunca cuadra con él, y siempre lleva al mismo número, puede ser de
-    otro tramo del mapa: se dice, ni limpio ni mentira."""
+    otro tramo del mapa: se dice, ni limpio ni mentira. Un contenedor dentro de otro solo conoce su propio mapa: si no
+    cuadra con ningún fichero, se deduce igual y se dice de todos. Lo que se ve como de nadie no está en el mapa: si el
+    dueño del disco sí está, es una diferencia; si no, no se puede saber."""
     own, unsure = view.get("owners") or {}, set()
     at = own.get("at") or {}
     if not own or not at:
@@ -592,21 +610,16 @@ def on_disk(view: dict, cold: dict) -> tuple[dict, list[str]]:
             for _p, n, d in pairs:
                 if d is not None:
                     seen[n, d] = seen.get((n, d), 0) + 1
-            shifts: dict[int, int] = {0: 0}
-            for (n, d), many in seen.items():
-                shifts[d - n] = shifts.get(d - n, 0) + many
-            shift = max(shifts, key=lambda s: (shifts[s], s == 0, -s))
-            ways = [lambda n, by=shift: n + by] if not own.get("map") else [lambda n: n, _mapped(own["map"][k])]
-            way = max(ways, key=lambda w: sum(many for (n, d), many in seen.items() if w(n) == d))
+            way, inside, told = _way(seen, (own.get("map") or {}).get(k))
+            if own.get("map") and not told:
+                unsure.update(p for p, _n, d in pairs if d is not None)
             used = {way(n) for _p, n, _d in pairs}
             for p, n, d in pairs:
                 to = way(n)
-                if d is not None and to != d and d not in used:
-                    if n == NOBODY:
-                        to = d           # uno que no está en el mapa: el número solo lo sabe el disco
-                    elif not own.get("map") and [x for x in seen if n == x[0] or d == x[1]] == [(n, d)]:
-                        to = d
-                        unsure.add(p)
+                if d is not None and to != d and d not in used and (not inside(d) if n == NOBODY else not told and [
+                        x for x in seen if n == x[0] or d == x[1]] == [(n, d)]):
+                    to = d
+                    unsure.add(p)
                 files[p][i] = -1 if to is None else to
     return {**view, "files": files}, sorted(unsure)
 
