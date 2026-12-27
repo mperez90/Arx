@@ -294,10 +294,12 @@ def ssh_ports() -> set[int]:
     """Los puertos de SSH de este host: los de la configuración EFECTIVA de sshd (`sshd -T`, con sus Include; 07-#1) y
     los que escucha de verdad un sshd del sistema que corre como root (el kernel: una unidad de socket o un `-p` en la
     línea de órdenes no salen en la configuración). La unión: proteger un puerto de más no deja a nadie fuera."""
-    from arx.modules import recon
+    from arx.modules import recon, sweepcache
 
-    ports = {int(p) for p in ((recon.collect_ssh() or {}).get("ports") or []) if str(p).isdigit()}
-    return ports | _sshd_listen_ports() | _ssh_socket_ports() or {22}
+    def look():
+        ports = {int(p) for p in ((recon.collect_ssh() or {}).get("ports") or []) if str(p).isdigit()}
+        return frozenset(ports | _sshd_listen_ports() | _ssh_socket_ports() or {22})
+    return set(sweepcache.memo(("ssh_ports",), look))     # una vez por barrido: lo preguntan varios
 
 
 _LISTEN_RE = re.compile(r"^Listen=(?:\S*:)?(\d{1,5}) \(Stream\)\s*$", re.M)
@@ -424,12 +426,14 @@ def _sshd_session_conns(ssh: set[int] | None = None) -> list[dict]:
     """Las conexiones ESTABLECIDAS a un puerto de SSH cuyo dueño es un proceso de sesión de sshd ya autenticada (un
     `nc host 22` sin autenticar no cuenta: B29) y es el sshd del sistema (03-H1: un programa llamado sshd no basta), con
     su IP ya normalizada (03-H6) y el uid al que sirve."""
-    ssh = ssh_ports() if ssh is None else ssh
     out = []
     for c in recon.connection_owners():
         pid = c.get("pid")
-        if c.get("state") != "ESTABLISHED" or c.get("local_port") not in ssh or not isinstance(pid, int) \
-                or (c.get("exe") or "").rsplit("/", 1)[-1] not in _base._SSHD_EXES or not _is_ssh_session(pid):
+        if c.get("state") != "ESTABLISHED" or not isinstance(pid, int) \
+                or (c.get("exe") or "").rsplit("/", 1)[-1] not in _base._SSHD_EXES:
+            continue
+        ssh = ssh_ports() if ssh is None else ssh     # solo si hay alguna conexión de un sshd
+        if c.get("local_port") not in ssh or not _is_ssh_session(pid):
             continue
         ip = selfnet.canon(c.get("remote_ip"))
         if ip and _verified_sshd_memo(pid, c.get("exe")):

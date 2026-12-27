@@ -22,7 +22,7 @@ from arx import cgroupfs, config  # noqa: E402
 from arx.modules import actionlog, canaryops, dnsearly, dnstunnel, events, gatecalm, kdumpid, modguard, peerid  # noqa: E402
 from arx.modules import pkgdb, pkgstory, pkgtx, provenance, sweepcache  # noqa: E402
 from arx.modules import selfprotect, statsig, sweepwatch, tpmusers, users, vitals  # noqa: E402
-from arx.modules.response import blocking  # noqa: E402
+from arx.modules.response import blocking, policy  # noqa: E402
 
 LINUX = sys.platform.startswith("linux") and events._libc() is not None and bool(config.mount_table())
 
@@ -728,6 +728,44 @@ class TheThreadsThatWaitForAFile(Tmp):
             self.assertEqual(made, [])
             selfprotect.guardian_tpm_watch(stop, sleep=selfprotect.time.sleep, tpm=False)
             self.assertEqual(made, [pkgdb.generation_paths])
+
+
+class ThePortsOfSsh(Tmp):
+    """Los puertos de SSH, una vez por barrido, y solo si hay una conexión de un sshd que mirar."""
+
+    def setUp(self):
+        super().setUp()
+        self.conf, self.asked, self.conns = {"ports": [2222]}, [], []
+        self.patch(policy.recon, "collect_ssh", lambda: self.asked.append(1) or self.conf)
+        self.patch(policy, "_sshd_listen_ports", set)
+        self.patch(policy, "_ssh_socket_ports", set)
+        self.patch(policy.recon, "connection_owners", lambda: self.conns)
+        self.patch(policy, "_is_ssh_session", lambda pid: True)
+        self.patch(policy, "_verified_sshd_memo", lambda pid, exe: True)
+        self.patch(policy.accounts_lock, "_proc_uid", lambda pid: 0)
+        self.addCleanup(sweepcache.end_sweep)
+
+    def conn(self, **k):
+        return {"state": "ESTABLISHED", "pid": 7, "exe": "/usr/sbin/sshd", "local_port": 2222, "remote_ip": "192.0.2.9", **k}
+
+    def test_the_next_sweep_sees_another_port(self):
+        sweepcache.begin_sweep()
+        policy.ssh_ports().add(1)
+        self.assertEqual((policy.ssh_ports(), len(self.asked)), ({2222}, 1))
+        self.conf = {"ports": [2200]}
+        sweepcache.begin_sweep()
+        self.assertEqual(policy.ssh_ports(), {2200})
+        sweepcache.end_sweep()
+        self.conf = {"ports": [2201]}
+        self.assertEqual(policy.ssh_ports(), {2201}, "al actuar se pregunta de nuevo")
+
+    def test_only_with_a_connection_of_sshd(self):
+        self.conns = [self.conn(exe="/usr/sbin/nginx"), self.conn(state="LISTEN"), self.conn(pid=None)]
+        self.assertEqual((policy.ssh_session_peers(), self.asked), (set(), []))
+        self.conns.append(self.conn(local_port=22))
+        self.assertEqual(policy.ssh_session_peers(), set())
+        self.conns.append(self.conn())
+        self.assertEqual(policy.ssh_session_peers(), {"192.0.2.9"})
 
 
 class TheRunsOfPackages(Tmp):
