@@ -29,6 +29,7 @@ on:
       - src/arx/modules/kbrake.py
       - src/arx/modules/kguard.py
       - src/arx/modules/kshield.py
+      - src/arx/modules/landtrace.py
       - src/arx/modules/modguard.py
       - src/arx/modules/natmap.py
       - src/arx/modules/nftnl.py

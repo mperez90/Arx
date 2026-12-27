@@ -892,7 +892,7 @@ def proposal_text(unit: str, policy: dict, ports, abi: int, shield: str | None =
                      "of this service once it finishes learning; Landlock only knows ports."))
     why += " " + tr("It takes effect the next time it restarts. If it then fails to start, Arx never removes it on a "
                     "hunch: with the kernel's Landlock audit (Linux 6.15+) it removes it once; otherwise it runs a trial "
-                    "start under the kernel's audit and only widens it with what the package or root's configuration "
+                    "start watched in the kernel and only widens it with what the package or root's configuration "
                     "declares")
     return title, why
 
@@ -1573,7 +1573,13 @@ def heal_plan(denials: list[dict], old: dict, new: dict | None, main_exe: str, d
               package_of=None) -> tuple[list[dict], list[dict]]:
     """(lo legitimado que Landlock negó, lo demás que Landlock negó). `dac(d) -> bool|None`."""
     legit, rest = [], []
+    # abrir para escribir o ejecutar puede pedir también leer, y el gancho no dice cuál faltó: se miran los dos
+    reading = int(old.get("handled_fs", 0)) & FS_READ_FILE
+    denials = [x for d in denials for x in ((d, dict(d, op="read")) if d.get("reads") and reading else (d,))]
     for d in denials:
+        if d.get("unsure"):
+            rest.append(d)     # no se sabe con seguridad qué ruta era: lo decide una persona
+            continue
         if d["op"] not in ("bind", "connect") and not d.get("landlock"):
             if dac is not None and dac(d) is not True:
                 continue   # lo niega el permiso normal (o no se sabe): no es de Landlock
@@ -1639,8 +1645,24 @@ def _widened(new: dict, legit: list[dict], learned: dict | None = None) -> dict:
     return out
 
 
+class Measured(list):
+    """Lo negado en una prueba que lo midió entero: vacía, Landlock no negó nada. `running`: el servicio arrancó."""
+    running = False
+
+
 def _trial(unit: str, show: dict, run=None, records=None, wait=time.sleep) -> list[dict] | None:
-    """El arranque de prueba: regla de auditoría temporal, reinicio, lectura de lo negado. None si no se pudo."""
+    """El arranque de prueba: reinicio y lectura de lo negado. None si no se pudo. Con el registro de Landlock (ABI 7+), por
+    la auditoría del núcleo, con una regla temporal; sin él, por los propios ganchos de Landlock (landtrace), que no
+    necesitan auditoría. Cada vía suple a la otra."""
+    from arx.modules import auditnl, landtrace
+    live = records is None and run is None
+    trace = landtrace.start(unit) if live and available() < 7 else None
+    if trace is not None:
+        return _traced_trial(unit, trace, wait)
+    if live and (auditnl.status() or {}).get("failure") == 2:
+        # revisión (ronda 2): con «-f 2» un registro perdido es un pánico del núcleo; una prueba no lo arriesga
+        trace = landtrace.start(unit)
+        return None if trace is None else _traced_trial(unit, trace, wait)
     import pwd
     user = show.get("User") or "root"
     try:
@@ -1651,15 +1673,9 @@ def _trial(unit: str, show: dict, run=None, records=None, wait=time.sleep) -> li
     # 0.1.2 · lim-red (L2-4): la auditoría del núcleo por netlink (auditnl), sin auditd: la regla, encender la
     # auditoría si estaba apagada (y dejarla como estaba) y leer el multicast que también lee journald. auditctl y sus
     # ficheros quedan como otra vía, no como requisito
-    from arx.modules import auditnl
     via_nl = records is None and run is None and auditnl.available()
     data, reader, held = None, None, None
     datas: list = []
-    if records is None and run is None:
-        st0 = auditnl.status() or {}
-        if st0.get("failure") == 2:
-            # revisión (ronda 2): con «-f 2» un registro perdido es un pánico del núcleo; una prueba no lo arriesga
-            return None
     if via_nl:
         auditnl.remove_key(TRIAL_KEY)   # lo que quedara de una prueba interrumpida
         auditnl.restore_held()
@@ -1679,17 +1695,9 @@ def _trial(unit: str, show: dict, run=None, records=None, wait=time.sleep) -> li
             reader = auditnl.Reader(TRIAL_KEY).__enter__()
     if not via_nl and records is None and not _auditctl(["-a", "always,exit", *rule], run):
         return None
-    from arx.modules import noexec
     start = time.time()
     try:
-        # revisión #5: sin reset-failed (anularía StartLimitBurst: un bucle de reinicios con la venia de Arx)
-        noexec._systemctl("restart", unit)
-        for _ in range(int(TRIAL_WAIT_S / 0.5)):
-            st = _show(unit, ("ActiveState", "SubState", "ExecMainPID", "ExecMainCode"))
-            if st.get("ActiveState") in ("failed", "inactive") or st.get("SubState") in ("auto-restart", "running"):
-                if st.get("SubState") != "running" or time.time() - start > 3:
-                    break
-            wait(0.5)
+        _start_once(unit, wait)
     finally:
         if via_nl:
             reader.__exit__(None, None, None)
@@ -1705,8 +1713,50 @@ def _trial(unit: str, show: dict, run=None, records=None, wait=time.sleep) -> li
         recs = list(reader.records)
     else:
         recs = records if records is not None else [r for r in audit_records(start - 1, time.time() + 1)]
-    exes = {os.path.realpath(x) for x in (_orig_exe(unit), sys.executable, _launcher_python(unit)) if x}
-    return trial_denials(recs, st.get("ExecMainPID"), exes=exes)
+    return trial_denials(recs, st.get("ExecMainPID"), exes=_trial_exes(unit))
+
+
+def _trial_exes(unit: str) -> set[str]:
+    return {os.path.realpath(x) for x in (_orig_exe(unit), sys.executable, _launcher_python(unit)) if x}
+
+
+def _start_once(unit: str, wait=time.sleep) -> None:
+    """Lo reinicia y espera a ver en qué queda."""
+    from arx.modules import noexec
+    start = time.monotonic()
+    # revisión #5: sin reset-failed (anularía StartLimitBurst: un bucle de reinicios con la venia de Arx)
+    noexec._systemctl("restart", unit)
+    for _ in range(int(TRIAL_WAIT_S / 0.5)):
+        st = _show(unit, ("ActiveState", "SubState", "ExecMainPID", "ExecMainCode"))
+        if st.get("ActiveState") in ("failed", "inactive") or st.get("SubState") in ("auto-restart", "running"):
+            if st.get("SubState") != "running" or time.monotonic() - start > 3:
+                break
+        wait(0.5)
+
+
+def _traced_trial(unit: str, trace, wait=time.sleep) -> list[dict] | None:
+    """La prueba, con lo que negaron los ganchos de Landlock mientras duró. None si no se vio arrancar a nadie de la unidad o
+    si se perdió algo y de lo que hay no sale nada."""
+    from arx.modules import landtrace
+    try:
+        _start_once(unit, wait)
+        records, lost, watched = trace.read()
+    except (OSError, ValueError):
+        return None
+    finally:
+        trace.close()
+    st = _show(unit, ("ActiveState", "SubState", "ExecMainPID"))
+    whole = watched > 0 and not lost and available() <= landtrace.KNOWN_ABI
+    if st.get("ActiveState") == "active" and st.get("SubState") == "running":
+        out = Measured() if whole else []
+        if whole:
+            out.running = True
+        return out
+    exes = {landtrace.ident(x) for x in _trial_exes(unit)} - {None}
+    found = landtrace.denials(records, st.get("ExecMainPID"), exes)
+    if found:
+        return found[:64]
+    return Measured() if whole and not records else None
 
 
 def _launcher_python(unit: str) -> str:
@@ -1820,12 +1870,15 @@ def sweep(now: float | None = None, journal=None) -> list[dict]:
             dirty = True
             healed = _quiet_trial(unit, show)
             mark["trial_inv"] = _show(unit, ("InvocationID",)).get("InvocationID", "")   # la de la propia prueba
+            mark.pop("cleared", None)
+            if healed is not None and healed.get("kind") == "landlock_cleared":
+                mark["cleared"] = mark["trial_key"]       # medido con esta política: no se repite la duda en cada reinicio
             if healed is not None:
                 out.append(healed)
                 if healed.get("kind") == "landlock_healed":
                     continue
         if not landlock:
-            if mark.get("told") != inv:   # una vez por invocación: que lo mire una persona
+            if mark.get("told") != inv and mark.get("cleared", "-") != _policy_key(unit):   # una vez por invocación: que lo mire una persona
                 mark["told"] = inv
                 dirty = True
                 out.append({
@@ -1836,9 +1889,9 @@ def sweep(now: float | None = None, journal=None) -> list[dict]:
                     "why": (tr("Arx removes the confinement by itself only with the kernel's Landlock audit for that "
                                "very process (Linux 6.15+), never because of what the service prints. If it is "
                                "Landlock:  arx proposals revert landlock:{unit}", unit=unit) if abi >= 7 else
-                            tr("this kernel cannot prove that Landlock caused it (its Landlock audit needs Linux "
-                               "6.15+), and what the service prints is not proof, so Arx never removes it by itself "
-                               "here. Look at journalctl -u {unit}; if it is Landlock:  arx proposals revert "
+                            tr("Arx tries one start a day watching what Landlock denies, and only widens the "
+                               "confinement with what the package or root's configuration declares; what the "
+                               "service prints is not proof. Look at journalctl -u {unit}; if it is Landlock:  arx proposals revert "
                                "landlock:{unit}", unit=unit)),
                     "target": {"unit": unit, "result": show.get("Result"), "substate": sub}})
             continue
@@ -1905,6 +1958,8 @@ def trial_and_heal(unit: str, show: dict, run=None, records=None, dac=None, pack
     denials = _trial(unit, show, run, records)
     if denials is None:
         return None
+    if not denials and isinstance(denials, Measured):
+        return _cleared(unit, denials.running)
     try:
         with open(os.path.join(dropin_dir(unit), LAUNCHER), encoding="utf-8", newline="\n") as f:
             m = re.search(r"^POLICY = (\{.*\})$", f.read(), re.M)
@@ -1949,7 +2004,7 @@ def trial_and_heal(unit: str, show: dict, run=None, records=None, dac=None, pack
         shown = ", ".join(f"{d['op']} {d.get('path') or d.get('port')}" for d in legit[:6])
         response.record({"kind": "landlock_healed", "detail": unit, "result": shown[:300]})
         return {"sev": "med", "kind": "landlock_healed", "fp_key": f"landlock_healed|{unit}|{shown[:80]}",
-                "detail": tr("{unit} did not start confined: a trial start under the kernel's audit showed Landlock "
+                "detail": tr("{unit} did not start confined: a trial start watched in the kernel showed Landlock "
                              "denied {what}, which its package or root's configuration declares. Arx widened the "
                              "confinement with exactly that (it stays confined) and started it again ({state})",
                              unit=unit, what=shown,
@@ -1958,7 +2013,7 @@ def trial_and_heal(unit: str, show: dict, run=None, records=None, dac=None, pack
                 "target": {"unit": unit, "added": legit[:16]}}
     if rest or denials:
         return {"sev": "high", "kind": "landlock_suspect", "fp_key": f"landlock_trial|{unit}|{shown[:80]}",
-                "detail": tr("{unit} does not start confined. A trial start under the kernel's audit shows Landlock "
+                "detail": tr("{unit} does not start confined. A trial start watched in the kernel shows Landlock "
                              "denied: {what}; neither its package nor root's configuration declares it, so the "
                              "confinement stays", unit=unit, what=shown or "-"),
                 "why": tr("an intruder with the service's account can make it fail and ask for anything, but not "
@@ -1966,6 +2021,19 @@ def trial_and_heal(unit: str, show: dict, run=None, records=None, dac=None, pack
                           "revert landlock:{unit}", unit=unit),
                 "target": {"unit": unit, "denied": (legit + rest)[:16]}}
     return None
+
+
+def _cleared(unit: str, running: bool) -> dict:
+    """La prueba midió lo que negaba Landlock y no negó nada: la causa es otra."""
+    from arx.i18n import tr
+    return {"sev": "med", "kind": "landlock_cleared", "fp_key": f"landlock_cleared|{unit}",
+            "detail": (tr("{unit}, confined by Landlock, was failing. Arx started it once more while watching what "
+                          "Landlock answers: it denied nothing, and the service is running", unit=unit) if running else
+                       tr("{unit}, confined by Landlock, is failing for another reason: in a trial start, watched at "
+                          "Landlock itself, Landlock denied nothing", unit=unit)),
+            "why": tr("removing the confinement would not fix it. The service says why in:  journalctl -u {unit}",
+                      unit=unit),
+            "target": {"unit": unit, "running": running}}
 
 
 def _stale_binary(main_pid) -> bool:
