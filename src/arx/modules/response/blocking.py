@@ -356,61 +356,65 @@ def _clock_sig(path):
 
 
 def _reanchor_blocks(n, w: float, trust: bool) -> None:
-    blocks = _load_blocks()
-    changed = False
-    for b in blocks if isinstance(blocks, list) else []:
-        if isinstance(b, dict):
-            changed |= _reanchor_iso(b, "expires_at", "exp_o", n, w, trust)
-            changed |= _reanchor_iso(b, "native_until", "nat_o", n, w, trust)
-    if changed:
-        _save_blocks(blocks)
+    with config.locked():   # el mismo de `note_clock`: el cerrojo es reentrante
+        blocks = _load_blocks()
+        changed = False
+        for b in blocks if isinstance(blocks, list) else []:
+            if isinstance(b, dict):
+                changed |= _reanchor_iso(b, "expires_at", "exp_o", n, w, trust)
+                changed |= _reanchor_iso(b, "native_until", "nat_o", n, w, trust)
+        if changed:
+            _save_blocks(blocks)
 
 
 def _reanchor_actions(budget: str, n, w: float, trust: bool) -> None:
-    entries = _actions_file(budget).read([], part=budget or None) or []
-    moved = False
-    out = []
-    for e in entries if isinstance(entries, list) else []:
-        e = dict(e) if isinstance(e, dict) else {"at": e, "cls": "other", "origin": ""}
-        moved |= _reanchor_iso(e, "at", "o", n, w, trust)
-        out.append(e)
-    if moved:
-        _actions_file(budget).write(out, soft=True, part=budget or None)
+    with config.locked():   # el mismo de `note_clock`: el cerrojo es reentrante
+        entries = _actions_file(budget).read([], part=budget or None) or []
+        moved = False
+        out = []
+        for e in entries if isinstance(entries, list) else []:
+            e = dict(e) if isinstance(e, dict) else {"at": e, "cls": "other", "origin": ""}
+            moved |= _reanchor_iso(e, "at", "o", n, w, trust)
+            out.append(e)
+        if moved:
+            _actions_file(budget).write(out, soft=True, part=budget or None)
 
 
 def _reanchor_strikes(n, w: float, trust: bool) -> None:
-    st = netmem.STRIKES_FILE.read({}) or {}
-    moved = False
-    for part in ("ip", "net"):
-        for v in (st.get(part) or {}).values() if isinstance(st, dict) else ():
-            if not isinstance(v, dict) or not isinstance(v.get("last"), (int, float)):
-                continue
-            implied = _implied(v.get("lo"), n, w)
-            if implied is None:
-                if trust:
-                    v["lo"] = {"e": n[0], "o": round(n[1] + (float(v["last"]) - w), 3)}
+    with config.locked():   # el mismo de `note_clock`: el cerrojo es reentrante
+        st = netmem.STRIKES_FILE.read({}) or {}
+        moved = False
+        for part in ("ip", "net"):
+            for v in (st.get(part) or {}).values() if isinstance(st, dict) else ():
+                if not isinstance(v, dict) or not isinstance(v.get("last"), (int, float)):
+                    continue
+                implied = _implied(v.get("lo"), n, w)
+                if implied is None:
+                    if trust:
+                        v["lo"] = {"e": n[0], "o": round(n[1] + (float(v["last"]) - w), 3)}
+                        moved = True
+                elif abs(implied - float(v["last"])) > REANCHOR_TOLERANCE_S:
+                    v["last"] = implied
                     moved = True
-            elif abs(implied - float(v["last"])) > REANCHOR_TOLERANCE_S:
-                v["last"] = implied
-                moved = True
-    if moved:
-        netmem.STRIKES_FILE.write(st, soft=True)
+        if moved:
+            netmem.STRIKES_FILE.write(st, soft=True)
 
 
 def _reanchor_findings(n, w: float, trust: bool) -> None:
-    fst = findings_store._read_findings()
-    moved = False
-    for fp, e in list(fst.items()):
-        if not isinstance(e, dict):
-            continue
-        e2 = dict(e)
-        c = _reanchor_iso(e2, "last_seen", "seen_o", n, w, trust)
-        c |= _reanchor_iso(e2, "gone_at", "gone_o", n, w, trust)
-        if c:
-            fst[fp] = e2
-            moved = True
-    if moved:
-        findings_store._save_findings(fst)
+    with config.locked():   # el mismo de `note_clock`: el cerrojo es reentrante
+        fst = findings_store._read_findings()
+        moved = False
+        for fp, e in list(fst.items()):
+            if not isinstance(e, dict):
+                continue
+            e2 = dict(e)
+            c = _reanchor_iso(e2, "last_seen", "seen_o", n, w, trust)
+            c |= _reanchor_iso(e2, "gone_at", "gone_o", n, w, trust)
+            if c:
+                fst[fp] = e2
+                moved = True
+        if moved:
+            findings_store._save_findings(fst)
 
 
 def note_clock(wall: float | None = None) -> float | None:

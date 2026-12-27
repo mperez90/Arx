@@ -49,7 +49,7 @@ _FILE_MASK = events.IN_MODIFY | events.IN_CLOSE_WRITE | events.IN_ATTRIB | _SELF
 
 def _watch_limit() -> int:
     try:
-        with open("/proc/sys/fs/inotify/max_user_watches", encoding="ascii") as f:
+        with open("/proc/sys/fs/inotify/max_user_watches", encoding="ascii", newline="\n") as f:
             return int(f.read())
     except (OSError, ValueError):
         return 0
@@ -332,7 +332,7 @@ def run(name: str, sign, fn, every: float = EVERY_S):
     if sig is not None:
         # la primera vez vence antes, cada una en su momento: así no caen todas en el mismo barrido
         first = kept is None
-        part = (zlib.crc32(name.encode()) % 1000) / 1000 if first else 1.0
+        part = (zlib.crc32(name.encode("utf-8", "surrogateescape")) % 1000) / 1000 if first else 1.0
         _phases[name] = {"sig": sig, "at": now, "every": every * (0.2 + 0.8 * part), "value": copy.deepcopy(value)}
     return value
 
