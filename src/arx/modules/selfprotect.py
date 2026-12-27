@@ -16907,7 +16907,7 @@ _RECURSIVE = re.compile(r"--recursive|-[A-Za-z]*R[A-Za-z]*")
 _ERASES = re.compile(r"--(?:remove|purge|erase)|-[A-Za-z]*[reP][A-Za-z]*")
 ORDER_ARGS = 4096
 ORDER_DIRS = 256
-_pkg_memo = memo.Memo(ttl=3600.0, retry=1.0, retry_max=30.0, size=512)   # (disco, inodo, tamaño, fecha) → el paquete que dice ser
+_pkg_memo = memo.Memo(ttl=3600.0, retry=1.0, retry_max=30.0, size=ORDER_ARGS)   # (disco, inodo, tamaño, fecha) → el paquete que dice ser
 
 
 def package_name(path: str) -> str | None:
@@ -16958,20 +16958,47 @@ def order_packages(proc: str, p: str, argv: list[str]) -> tuple[list[str], set[s
     los paquetes de Arx, los argumentos que son el fichero de otro paquete, ¿se miró todo?). Una ruta relativa, desde el
     directorio de ese proceso; con `dpkg --recursive`, los .deb de cada carpeta (así da apt los suyos a dpkg cuando son
     muchos). Una palabra suelta («paquete») es un fichero solo para dpkg y rpm, y si no están quitando."""
-    from arx.modules import fusefence
     mine: dict[str, None] = {}
-    others, whole = set(), len(argv) <= ORDER_ARGS
-    deep = any(_RECURSIVE.fullmatch(a) for a in argv[1:])
-    loose = bool(argv) and os.path.basename(argv[0]) in ("dpkg", "rpm") and \
-        not any(_ERASES.fullmatch(a) for a in argv[1:])
-    cwd = None
 
     def add(path: str) -> str | None:
         name = package_name(path)
         if name == "arx":
             mine[os.path.realpath(path)] = None
         return name
+    others, whole = _order_files(proc, p, argv, add)
+    return list(mine), others, whole
 
+
+def packages_named(proc: str, p: str, argv: list[str]) -> set[str]:
+    """0.1.3: los paquetes cuyos ficheros nombra la orden de un gestor de paquetes (se buscan como en order_packages)."""
+    names: set[str] = set()
+
+    def add(path: str) -> str | None:
+        name = package_name(path)
+        names.add(package_said(path, name))
+        return name
+    _order_files(proc, p, argv, add)
+    return names - {""}
+
+
+def package_said(path: str, inside: str | None = None) -> str:
+    """El paquete de ese fichero: el que dice dentro (`inside`, si ya se leyó) o, si no se puede leer (dpkg ya lo
+    borró), el de su nombre, <paquete>_<versión>_<arquitectura>.deb. "" si no es ninguno."""
+    inside = package_name(path) if inside is None else inside
+    if inside is None and path.endswith(".deb"):
+        return os.path.basename(path).split("_", 1)[0]
+    return inside or ""
+
+
+def _order_files(proc: str, p: str, argv: list[str], add) -> tuple[set[str], bool]:
+    """Da a `add` la ruta de cada fichero que nombra esa orden. (Los argumentos que son el fichero de un paquete que no
+    es Arx, ¿se miró todo?)."""
+    from arx.modules import fusefence
+    others, whole = set(), len(argv) <= ORDER_ARGS
+    deep = any(_RECURSIVE.fullmatch(a) for a in argv[1:])
+    loose = bool(argv) and os.path.basename(argv[0]) in ("dpkg", "rpm") and \
+        not any(_ERASES.fullmatch(a) for a in argv[1:])
+    cwd = None
     for a in argv[1:ORDER_ARGS]:
         if not a or a.startswith("-") or not (loose or "/" in a or _PKG_EXT.search(a)):
             continue
@@ -16990,7 +17017,7 @@ def order_packages(proc: str, p: str, argv: list[str]) -> tuple[list[str], set[s
             others.add(a)
         elif name is None and deep and (st := fusefence.safe_stat(path)) is not None and stat.S_ISDIR(st.st_mode):
             whole &= _packages_below(path, add)
-    return list(mine), others, whole
+    return others, whole
 
 
 def _packages_below(top: str, add) -> bool:

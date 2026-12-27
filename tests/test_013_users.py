@@ -25,7 +25,7 @@ from unittest import mock  # noqa: E402
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
 from arx import archivekeys  # noqa: E402
-from arx.modules import users  # noqa: E402
+from arx.modules import selfprotect, users  # noqa: E402
 
 NOW = 1_800_000_000.0
 DEB = "04B54C3CDCA79751B16BC6B5225629DF75B188BD"   # Debian Archive Automatic Signing Key (13/trixie), de archivekeys
@@ -1813,6 +1813,28 @@ class Rev013f1e(Tree):
             task(500, 1, 10000 - users.TX_MAX_S - 60, ["apt-get", "install", "--reinstall", "bubblewrap"])
             users._tx_memo.clear()
             self.assertFalse(users._package_manager_writing("bubblewrap", proc))   # más de TX_MAX_S con el cerrojo
+
+            def dpkg(argv, opened=None):
+                """Un dpkg con el cerrojo, lanzado desde una carpeta que tiene los .deb."""
+                task(502, 1, 9950, argv)
+                for n, to in (("cwd", debs), ("fd/7", opened)):
+                    at = os.path.join(proc, "502", n)
+                    if os.path.lexists(at):
+                        os.unlink(at)
+                    if to:
+                        os.symlink(to, at)
+                users._tx_memo.clear()
+                return [n for n in ("bubblewrap", "sudo") if users._package_manager_writing(n, proc)]
+            debs = os.path.join(self.d, "debs")
+            inside = {os.path.join(debs, "paquete"): "bubblewrap", os.path.join(debs, "sudo_1_arm64.deb"): "bubblewrap"}
+            holders(f"1: POSIX  ADVISORY  WRITE 502 fd:01:{ino} 0 EOF\n")
+            with mock.patch.object(selfprotect, "package_name", lambda p: inside.get(os.path.normpath(p))):   # lo que dice dentro manda sobre el nombre
+                self.assertEqual(dpkg(["dpkg", "-i", "paquete"]), ["bubblewrap"])
+                self.assertEqual(dpkg(["dpkg", "-i", "./sudo_1_arm64.deb"]), ["bubblewrap"])
+                self.assertEqual(dpkg(["dpkg", "-i", "x"], opened=os.path.join(debs, "paquete")), ["bubblewrap"])
+                self.assertEqual(dpkg(["dpkg", "-i", "sudo_2_arm64.deb"]), ["sudo"])   # ya no está: por su nombre
+                self.assertEqual(dpkg(["dpkg", "-i", "x"], opened=f"{debs}/sudo_2_arm64.deb"), ["sudo"])
+                self.assertEqual(dpkg(["dpkg", "-i", "x"]), [])
 
     def test_v1_a_replaced_helper_in_a_first_use_seal_is_forged_not_unchecked(self):
         """rev-013-f1f, V1: /usr/bin/bwrap sustituido por sh -p en un paquete sellado al primer uso y sin verificar:

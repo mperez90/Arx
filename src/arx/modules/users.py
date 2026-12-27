@@ -2063,7 +2063,7 @@ def _package_manager_writing(name: str, proc: str = "/proc") -> bool:
         return _tx_memo[("writing", name)]
     found = False
     try:
-        from arx.modules import kguard
+        from arx.modules import kguard, selfprotect
         pids = [int(n) for n in os.listdir(proc) if n.isdigit()]
     except Exception:  # noqa: BLE001
         pids, kguard = [], None
@@ -2083,9 +2083,7 @@ def _package_manager_writing(name: str, proc: str = "/proc") -> bool:
             argv = [a for a in _read(f"{proc}/{pid}/cmdline", 65536).split("\0") if a]
         except Exception:  # noqa: BLE001
             argv = []
-        names = [a.split(":", 1)[0] for a in argv] + [os.path.basename(a).split("_", 1)[0] for a in argv
-                                                      if a.endswith(".deb")]
-        if name in names:
+        if name in [a.split(":", 1)[0] for a in argv] or name in selfprotect.packages_named(proc, str(pid), argv):
             found = True
             break
         for fd in _listdir(f"{proc}/{pid}/fd"):
@@ -2093,8 +2091,7 @@ def _package_manager_writing(name: str, proc: str = "/proc") -> bool:
                 target = os.readlink(f"{proc}/{pid}/fd/{fd}")
             except OSError:
                 continue
-            if target.startswith(info) or (target.endswith(".deb")
-                                           and os.path.basename(target).split("_", 1)[0] == name):
+            if target.startswith(info) or selfprotect.package_said(target) == name:
                 found = True
                 break
         if found:
