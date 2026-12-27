@@ -16903,7 +16903,8 @@ def package_db_busy(locks=PKG_LOCKS, proc_locks: str = "/proc/locks", proc: str 
     cerrojo cualquiera que tenga un gestor de paquetes de verdad de root (los ficheros de cerrojo se pueden quitar y
     volver a crear: el del gestor ya no casaría por inodo)? Sin poder leer /proc/locks, sí (no se da por acabado lo que
     no se puede ver)."""
-    ids = {(os.major(d), os.minor(d), i) for d, i in lock_ids(locks).values()}
+    ids = {(os.major(d), os.minor(d), i) for path, (dev, i) in lock_ids(locks).items()
+           for d in config.lock_devs(dev, path)}
     try:
         with open(proc_locks, encoding="ascii", errors="replace", newline="\n") as f:
             text = f.read()
