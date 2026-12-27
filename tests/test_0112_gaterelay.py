@@ -2477,6 +2477,25 @@ class Lab14InodeGenerationAndOrphans(unittest.TestCase):
         loads = [struct.unpack_from("<h", code, 8 * i + 2)[0] for i in range(len(code) // 8) if code[8 * i] == 0x61]
         self.assertIn(72, loads, "lee inode->i_generation")
 
+    def test_who_is_counted(self):
+        """Solo abren el gate y el relevo. Lo negado se cuenta, menos lo del guardián registrado: por su registro (pid,
+        papel y comienzo), no por su pid."""
+        off = {"group_leader": 8, "start": 16, "i_ino": 64, "i_sb": 40, "s_dev": 16, "f_inode": 32, "i_generation": 72}
+        m = {"who": 3, "files": 4, "tries": 8}
+        code, tick = bpflsm.sec_open_program(off, m), bpflsm.NSEC_PER_TICK
+        for role, pid, start, inode, want in (
+                (bpflsm.ROLE_GATE, 70, 500, 77, ("allow", 0)), (bpflsm.ROLE_RELAY, 70, 500, 77, ("allow", 0)),
+                (bpflsm.ROLE_GUARD, 70, 500, 77, ("deny", 0)), (bpflsm.ROLE_GUARD, 70, 501, 77, ("deny", 1)),
+                (bpflsm.ROLE_GUARD, 71, 500, 77, ("deny", 1)), (bpflsm.ROLE_GUARD, 71, 500, 78, ("allow", 0))):
+            tables = {"who": {bpflsm.who_key(70, role, 500): bytes(4)}, "files": {bpflsm.file_key(8, 77, 5): bytes(4)},
+                      "tries": {}}
+            vm = ByteVM(m, tables, {"who": 16, "files": 16, "tries": 8}, pid, task=(0x5000,))
+            for at, size, value in ((0x1000, 8, 0x2000), (0x2000 + 32, 8, 0x3000), (0x3000 + 64, 8, inode),
+                                    (0x3000 + 40, 8, 0x4000), (0x4000 + 16, 4, 8), (0x3000 + 72, 4, 5),
+                                    (0x5000 + 8, 8, 0x5000), (0x5000 + 16, 8, start * tick)):
+                vm.put(at, size, value)
+            self.assertEqual((vm.run(code, 0x1000), len(tables["tries"])), want, (role, pid, start, inode))
+
     def test_set_files_with_generation(self):
         k = _Maps()
         g = bpflsm.SecretGuard.__new__(bpflsm.SecretGuard)

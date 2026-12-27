@@ -1808,7 +1808,8 @@ TREE_WHO_SCHEMA = 9        # los mismos árboles; sus programas miran a los regi
 # mapas `core`, `coreok` y `swaps` (coreguard)
 CORE_SCHEMA = 10
 VOUCH_SCHEMA = 11          # los mismos de coreguard, con los paquetes comprobados: el mapa `corepid`, y `coreok` más grande
-SET_SCHEMA = VOUCH_SCHEMA
+LOOK_SCHEMA = 14           # al abrir lo del conjunto, lo negado al guardián registrado no va a `tries`
+SET_SCHEMA = LOOK_SCHEMA
 ROOT_MARK = 246            # 246 = crear en bpffs algo con el nombre de un conjunto de los secretos (247 es EXEW_MARK)
 LEAD_GATE, LEAD_RELAY = 0, 1
 MAX_GONE = 64
@@ -1910,7 +1911,8 @@ def _sec_tail(tries_fd: int) -> list:
 
 def sec_open_program(off: dict, m: dict) -> bytes:
     """file_open: un fichero de `files` solo lo abre el gate registrado, o el relevo de una actualización (ni root, ni
-    pid 1, ni el guardián, ni con la ventana: nadie más los necesita)."""
+    pid 1, ni el guardián, ni con la ventana: nadie más los necesita). Lo negado se cuenta en `tries`, menos lo del
+    guardián registrado: al vigilar los ficheros del sistema, el núcleo le abre también estos."""
     return assemble([
         mov_reg(6, 1),
         ldx_dw(1, 6, 0),                       # file
@@ -1935,8 +1937,13 @@ def sec_open_program(off: dict, m: dict) -> bytes:
         "listed",
         # gatepin (revisión M5): el relevo de una actualización atiende las cuentas con esos secretos mientras no hay gate
         *_sec_who(off, m["who"], (ROLE_GATE, ROLE_RELAY), "allow"),
+        st_w(10, -12, ROLE_GUARD), ld_map_fd(1, m["who"]), mov_reg(2, 10), add_imm(2, -16),
+        call(HELPER_MAP_LOOKUP), ("jne_imm", 0, 0, "guard"),
         mov_imm(7, SECRET_MARK),
         *_sec_tail(m["tries"]),
+        "guard",
+        mov_imm(0, -EPERM),
+        exit_(),
     ])
 
 
