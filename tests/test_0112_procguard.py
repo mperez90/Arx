@@ -779,6 +779,7 @@ class Kept(unittest.TestCase):
         with mock.patch.object(selfprotect.Keeper, "_sync_host", side_effect=Done), \
                 mock.patch.object(selfprotect, "arx_procs", dict), \
                 mock.patch.object(selfprotect.Keeper, "_sync_cgfiles", lambda s, p: None), \
+                mock.patch.object(selfprotect.Keeper, "_sync_modules", lambda s, ids: None), \
                 mock.patch.object(selfprotect.Keeper, "_sync_arx_files", lambda s: None), self.assertRaises(Done):
             k.sync()
 

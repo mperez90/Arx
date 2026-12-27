@@ -1745,12 +1745,15 @@ def _traced_trial(unit: str, trace, wait=time.sleep) -> list[dict] | None:
         return None
     finally:
         trace.close()
-    st = _show(unit, ("ActiveState", "SubState", "ExecMainPID"))
-    whole = watched > 0 and not lost and available() <= landtrace.KNOWN_ABI
+    st = _show(unit, ("ActiveState", "SubState", "ExecMainPID", "Delegate"))
+    # en un grupo delegado, lo suyo puede estar en grupos de dentro, que no llevan el nombre de la unidad
+    whole = watched > 0 and not lost and trace.grouped and st.get("Delegate") != "yes" and \
+        available() <= landtrace.KNOWN_ABI
     if st.get("ActiveState") == "active" and st.get("SubState") == "running":
-        out = Measured() if whole else []
-        if whole:
-            out.running = True
+        if not whole or records:   # arrancó, pero algo se le negó o no se vio todo: no dice nada
+            return []
+        out = Measured()
+        out.running = True
         return out
     exes = {landtrace.ident(x) for x in _trial_exes(unit)} - {None}
     found = landtrace.denials(records, st.get("ExecMainPID"), exes)

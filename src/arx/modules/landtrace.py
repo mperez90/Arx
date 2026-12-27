@@ -6,8 +6,9 @@ ruta (los nombres desde el fichero hasta la raíz de su disco) o el puerto, y el
 de Landlock en persona: ni el permiso normal ni otro módulo de seguridad pasan por ahí. No hace falta la auditoría del
 núcleo, y no cambia nada de lo que se decide.
 
-Solo cuentan los hijos directos de systemd en el grupo (cgroup) de esa unidad: lo mira el programa. De esos, fuera del
-núcleo, el proceso principal o quien ejecute el programa de la unidad o su lanzador (`exes`).
+Solo se apunta lo de los hijos directos de systemd en el grupo (cgroup) de esa unidad: lo mira el programa. De esos, fuera
+del núcleo, el proceso principal o quien ejecute el programa de la unidad o su lanzador (`exes`). Lo negado a lo que ellos
+lanzaron se cuenta, sin su registro, entre lo que no cupo: la prueba no dice entonces que no se negara nada.
 
 Se enganchan todos los ganchos que este núcleo tenga o ninguno: así «Landlock no negó nada» es una medida."""
 from __future__ import annotations
@@ -95,14 +96,16 @@ def targets(btf: b.BTF) -> dict[str, tuple[int, list[str]]]:
     return out
 
 
-def _whose(off: dict, parent: int, group: bytes | None) -> list:
-    """r7 = la tarea; a «out» si no es hija directa de `parent` en el grupo que se llama `group`."""
+def _whose(off: dict, parent: int, group: bytes | None, ctl_fd: int, asked: list) -> list:
+    """r7 = la tarea; a «out» si no es hija directa de `parent` en el grupo que se llama `group`. De otra de ese grupo, lo
+    negado (`asked`) se cuenta en LOST."""
     from arx.modules import kshield
     out = [b.call(b.HELPER_CURRENT_TASK_BTF), b.mov_reg(7, 0),
            b.ldx_dw(1, 7, off["real_parent"]), ("jeq_imm", 1, 0, "out"),
-           b.ldx_w(1, 1, off["tgid"]), ("jne32_imm", 1, parent, "out")]
+           b.ldx_w(1, 1, off["tgid"])]
     if group is None:
-        return out
+        return [*out, ("jne32_imm", 1, parent, "out")]
+    out += [b.mov_imm(9, 1), ("jeq32_imm", 1, parent, "direct"), b.mov_imm(9, 0), *asked, "direct"]
     text = group.ljust((len(group) // 8 + 1) * 8 + 8, b"\0")    # sitio de sobra: uno más largo no pasa por este
     out += [b.st_dw(10, STR + i, 0) for i in range(0, len(text), 8)]
     out += [b.ldx_dw(1, 7, off["cgroups"]), ("jeq_imm", 1, 0, "out"),
@@ -113,7 +116,7 @@ def _whose(off: dict, parent: int, group: bytes | None) -> list:
             b.call(b.HELPER_PROBE_READ_KERNEL_STR), ("jne_imm", 0, len(group) + 1, "out")]
     for i in range(0, len(text), 8):
         out += [b.ldx_dw(1, 10, STR + i), b.ld_imm64(2, struct.unpack_from("<Q", text, i)[0]), ("jne_reg", 1, 2, "out")]
-    return out
+    return [*out, ("jne_imm", 9, 0, "whose"), *_count(ctl_fd, LOST, "other"), ("ja", "out"), "whose"]
 
 
 def _count(ctl_fd: int, slot: int, tag: str) -> list:
@@ -190,7 +193,7 @@ def program(name: str, params: list[str], off: dict, fds: dict, parent: int = 1,
     """El fexit de hook_<name>: ctx lleva sus parámetros y, detrás, lo que respondió."""
     ret = 8 * len(params)
     asked = [b.ldx_dw(1, 6, ret), ("jeq32_imm", 1, 0, "out")]
-    who = _whose(off, parent, group)
+    who = _whose(off, parent, group, fds["ctl"], asked)
     out = [b.mov_reg(6, 1)]
     if name == "file_open":                  # todo arranque abre algo: la cuenta dice que se estaba mirando a quien era
         out += [*who, *_count(fds["ctl"], WATCHED, "counted"), *asked]
@@ -214,6 +217,7 @@ class Trace:
         off, hooks = offsets(btf), targets(btf)
         if off is None or "file_open" not in hooks:
             raise ValueError("this kernel's BTF lacks what tracing Landlock needs")
+        self.grouped = group is not None         # sin su grupo no se distingue lo de la unidad de lo de otra
         self.fds: dict[str, int] = {}
         self.progs: list[int] = []
         self.links: list[int] = []
@@ -232,7 +236,7 @@ class Trace:
             raise
 
     def read(self) -> tuple[list[dict], int, int]:
-        """(lo negado, cuánto no cupo, cuántas aperturas se vieron de quien se miraba)."""
+        """(lo negado, cuánto no cupo o fue de quien lanzaron, cuántas aperturas se vieron de quien se miraba)."""
         ctl = [struct.unpack("<Q", v)[0] for _k, v in sorted(b.map_items(self.fds["ctl"], 4, 8, 3, True).items())]
         out = []
         for i in range(min(ctl[NEXT], RECORDS)):

@@ -106,6 +106,15 @@ class OneDecisionAtATime(Own):
         path.parent.mkdir(parents=True, exist_ok=True)
         os.symlink(f"{pid}:{birth}:{boot}", path)
 
+    def test_only_the_thread_that_set_the_mark_takes_it_out(self):
+        self.assertTrue(decide._doing_set(self.fp))
+        t = threading.Thread(target=decide._doing_clear, args=(self.fp,))
+        t.start()
+        t.join(5)
+        self.assertTrue(os.path.lexists(decide._doing_path(self.fp)))
+        decide._doing_clear(self.fp)
+        self.assertEqual((os.path.lexists(decide._doing_path(self.fp)), decide._doing), (False, {}))
+
     def test_a_mark_whose_owner_no_longer_exists_does_not_count(self):
         p = subprocess.Popen([sys.executable, "-c", ""])
         p.wait()
@@ -374,6 +383,12 @@ class HeldWhole(Tree):
         self.assertEqual(seen, [("1", {os.path.join(self.cg, "a.service"): b"2"})] * 2)
         self.assertEqual((self.frozen("a.service"), self.xattrs), ("0", {}))
 
+    def test_one_that_could_not_be_frozen_keeps_no_mark(self):
+        self.put("a.service", 10)
+        self.patch(mock.patch.object(freezer, "kernel_set", mock.Mock(side_effect=OSError(5, "EIO"))))
+        self.assertFalse(freezer._freeze_moving("a.service", True))
+        self.assertEqual(self.xattrs, {})
+
     def test_a_shared_cgroup_is_not_touched_and_newcomers_are_still_found(self):
         self.parents = {10: 1}
         self.put("a.service", 10, 50)
@@ -565,6 +580,35 @@ class NoRoomInAnyFile(Own):
                 self.assertFalse(w.ok)
         self.assertEqual(self.kernel, {})
 
+    def test_what_was_left_halfway_is_taken_out_and_only_that(self):
+        self.addCleanup(intentmap._loose.clear)
+        rec = {"intent": "00112233445566ff", "detail": os.urandom(3000).hex()}
+        half = {"intent": "aabbccddeeff0011", "detail": os.urandom(3000).hex()}
+        for r in (rec, half):
+            self.assertTrue(intentmap.put(r["intent"], json.dumps(r).encode()))
+        del self.kernel[intentmap._key(half["intent"], 0)]
+        self.patch(mock.patch.object(intentmap, "path", lambda: "/sys/fs/bpf/arx-intents"))
+        now = [1000.0]
+        self.patch(mock.patch.object(intentmap.time, "monotonic", lambda: now[0]))
+        before = len(self.kernel)
+        self.assertTrue(intentmap.ensure())
+        self.assertEqual(len(self.kernel), before)      # puede que alguien la esté anotando
+        now[0] += intentmap.LOOSE_S
+        self.assertTrue(intentmap.ensure())
+        self.assertEqual({k[:8].hex() for k in self.kernel}, {rec["intent"]})
+        self.assertEqual((intentmap.load(), intentmap._loose), ([rec], {}))
+
+    def test_one_that_lost_a_part_while_it_was_written_is_not_noted(self):
+        update = bpflsm.map_update
+
+        def late(fd, key, value):
+            update(fd, key, value)
+            if key[8:] == b"\0\0\0\0":
+                self.kernel.pop(max(self.kernel))
+        self.patch(mock.patch.object(bpflsm, "map_update", late))
+        self.assertFalse(intentmap.put("00112233445566ff", os.urandom(3000)))
+        self.assertEqual(self.kernel, {})
+
     def test_an_action_not_done_leaves_no_intent(self):
         with self.full(), intents._write_ahead(self.f, self.rv) as w:
             self.assertTrue(w.ok)
@@ -612,6 +656,55 @@ class TheMapAmongWhatTheSetKeeps(unittest.TestCase):
             k.sec.path = "/sys/fs/bpf/arx-sec-2"                           # otro conjunto: también ahí
             k._keep_intents()
             self.assertEqual(len(told), 2)
+
+
+class WhoTakesTheMapAway(Own):
+    """El mapa se va con el gate: al desinstalar, al bajar de versión y al quitar el paquete; con un gate que sigue, se queda."""
+
+    def uninstall(self, stays):
+        from _stopped import units_stopped
+        from arx.modules import maintenance, profile, response, service
+        taken = []
+        with mock.patch.object(service, "_systemd_available", lambda: True), \
+                mock.patch.object(service, "_is_root", lambda: True), \
+                mock.patch.object(service, "_gate_holds_removal", lambda: stays), \
+                mock.patch.object(service, "_in_package_script", lambda: False), \
+                mock.patch.object(service, "PLANNED_STOP", os.path.join(self.d, "planned")), \
+                mock.patch.object(service.subprocess, "run", lambda argv, **k: mock.Mock(returncode=0, stdout="")), \
+                mock.patch.object(maintenance, "stop_all", lambda: None), \
+                mock.patch.object(profile, "release_all", lambda: None), \
+                mock.patch.object(response, "release_all_confinements", lambda: 0), units_stopped(), \
+                mock.patch.object(service.runcmd, "tool", lambda c: None), mock.patch("sys.stdout"), \
+                mock.patch.object(intentmap, "remove", lambda: taken.append(1)):
+            service.uninstall()
+        return len(taken)
+
+    def test_uninstalling_takes_it_unless_the_gate_goes_on(self):
+        self.assertEqual((self.uninstall(False), self.uninstall(True)), (1, 0))
+
+    def test_a_downgrade_takes_it_once_the_gate_is_gone(self):
+        here = os.path.join(self.d, "raiz")
+        path = os.path.join(here, "sys/fs/bpf/arx-intents")
+        os.makedirs(os.path.dirname(path))
+        with open(os.path.join(os.path.dirname(__file__), "..", "packaging", "pkg-stop.sh"), encoding="utf-8",
+                  newline="\n") as f:
+            sh = f.read()
+        for d in ("/var/lib/arx", "/etc/systemd/system", "/sys/fs/bpf", "/run/arx"):
+            sh = sh.replace(d, here + d)
+        for gone in (False, True):
+            with open(path, "w", encoding="utf-8"):
+                pass
+            subprocess.run(["sh", "-c", f"{sh}\nsystemctl() {{ :; }}\narx_unit_gone() {{ {str(gone).lower()}; }}\n"
+                            "arx_finish_downgrade"], check=True, timeout=60)
+            self.assertEqual(os.path.exists(path), not gone)
+
+    def test_the_package_takes_it_when_arx_could_not_uninstall(self):
+        for name in ("build-deb.sh", "build-rpm.sh"):
+            with open(os.path.join(os.path.dirname(__file__), "..", "packaging", name), encoding="utf-8",
+                      newline="\n") as f:
+                text = f.read().replace("\\$", "$")
+            rest = text[text.index("disable --now arx arx-dnsearly arx-gate arx-firewall"):]
+            self.assertLess(rest.index("keeps running: nothing was removed"), rest.index('rm -f "$arx_intents_map"'), name)
 
 
 @unittest.skipUnless(LINUX and hasattr(os, "geteuid") and os.geteuid() == 0, "necesita root en Linux")

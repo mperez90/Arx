@@ -2344,8 +2344,9 @@ def uninstall() -> int:
     from arx.modules import sensors
     sensors.remove_loaded_rules()      # las de Arx cargadas en el núcleo, por su clave (las de otros se quedan)
     sensors.remove_audit_rules_file()
-    from arx.modules.response import intentmap
-    intentmap.remove()
+    if not keep_gate:   # el gate que sigue anota ahí; con él se va
+        from arx.modules.response import intentmap
+        intentmap.remove()
     systemctl("daemon-reload", check=False)
     # ninguna unidad de Arx queda «not-found failed», y sus slices, vacías, se paran (de dentro afuera)
     systemctl("reset-failed", *UNIT_PATTERNS, *(() if keep_gate else ("arx-gate.service",)), check=False)

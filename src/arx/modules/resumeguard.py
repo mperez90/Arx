@@ -7,7 +7,8 @@ congelador de cgroup eso no basta para que vuelva a correr; esto vale también d
 SIGCONT hacia ello (task_kill y file_send_sigiotask) y engancharse a ello para depurarlo (ptrace_access_check). Con el
 LSM `bpf` van a sus ganchos; sin él, a las mismas funciones security_* como fmod_ret, que no pide nada en `lsm=`. Quien lo
 intentó queda apuntado. SIGKILL y lo demás llegan como siempre: se puede terminar un proceso retenido, y systemd para su
-servicio. Lo que reanuda el propio núcleo (un temporizador del proceso, su grupo huérfano) no pasa por ningún permiso: un
+servicio: la señal con la que lo termina se queda pendiente mientras está parado, y el gate acaba con él sin que vuelva a
+correr, para que ni parar el servicio ni apagar el equipo esperen a su plazo. Lo que reanuda el propio núcleo (un temporizador del proceso, su grupo huérfano) no pasa por ningún permiso: un
 tracepoint avisa por el ringbuf urgente y el gate lo vuelve a parar en el acto.
 
 `Held`, qué se retiene: lo que el gate paró (took) y lo que dicen los bloqueos activos (suspensiones y confinamientos),
@@ -31,8 +32,10 @@ BPF_MODIFY_RETURN = 26             # el attach_type de fmod_ret (5.7+)
 SIGCONT = 18                       # los números de las señales en Linux
 PTRACE_MODE_REALCREDS = 0x10       # ptrace(2) y process_vm_*: con las credenciales de verdad; /proc, con las de ficheros
 MAX_HELD = 4096
-VALUE = struct.Struct("<QQII")     # nacimiento (ticks), negados, el último que lo intentó: tgid y uid
+VALUE = struct.Struct("<QQIIQ")    # nacimiento (ticks), negados, el último que lo intentó (tgid y uid) y negados a pid 1
 ROUND_S = 2.0                      # con algo retenido, cada cuánto se repasa; sin nada, ninguna vuelta
+ENDING = sum(1 << (s - 1) for s in (2, 3, 15, 28))   # INT, QUIT, TERM y WINCH: con las que systemd termina un servicio
+MANAGERS = ("/usr/lib/systemd/systemd", "/lib/systemd/systemd")
 ALONE_S = 600.0                    # lo que el gate paró y ningún bloqueo recogió: hasta cuándo se retiene
 AGAIN_SAID = 3                     # reanudado por el propio núcleo tantas veces: se dice
 KEY, REC = -4, -24                 # pila: la clave, y el registro del aviso (tipo, tgid, nacimiento)
@@ -64,7 +67,7 @@ def _find(off: dict, held_fd: int) -> list:
 def deny_program(kind: str, off: dict, held_fd: int) -> bytes:
     """task_kill(p, info, sig, cred), file_send_sigiotask(tsk, fown, sig) y ptrace_access_check(child, mode). Los dos
     primeros, solo con SIGCONT; el tercero, solo al engancharse. pid 1 (systemd manda SIGCONT tras cada SIGTERM) recibe
-    la misma respuesta, sin contar."""
+    la misma respuesta, y se cuenta aparte."""
     out = [b.mov_reg(6, 1)]
     if kind == "trace":
         out += [b.ldx_dw(2, 6, 8), b.mov_reg(3, 2), b.and_imm(3, b.PTRACE_MODE_ATTACH), ("jeq_imm", 3, 0, "allow"),
@@ -72,10 +75,11 @@ def deny_program(kind: str, off: dict, held_fd: int) -> bytes:
     else:
         out += [b.ldx_dw(2, 6, 16), ("jne32_imm", 2, SIGCONT, "allow")]
     out += [b.ldx_dw(7, 6, 0), ("jeq_imm", 7, 0, "allow"), *_find(off, held_fd),
-            b.call(b.HELPER_PID_TGID), b.rsh_imm(0, 32), ("jeq_imm", 0, 1, "deny"), b.stx_w(8, 0, 16),
+            b.call(b.HELPER_PID_TGID), b.rsh_imm(0, 32), ("jeq_imm", 0, 1, "first"), b.stx_w(8, 0, 16),
             b.call(b.HELPER_UID_GID), b.stx_w(8, 0, 20),
             b.mov_imm(1, 1), b.atomic_add_dw(8, 1, 8),
             "deny", b.mov_imm(0, -b.EPERM), b.exit_(),
+            "first", b.mov_imm(1, 1), b.atomic_add_dw(8, 1, 24), b.mov_imm(0, -b.EPERM), b.exit_(),
             "allow", b.mov_imm(0, 0), b.exit_()]
     return b.assemble(out)
 
@@ -137,18 +141,18 @@ class Still:
         return None
 
     def mark(self, pid: int, birth: int) -> None:
-        b.map_update(self.held_fd, struct.pack("<I", pid), VALUE.pack(birth, 0, 0, 0))
+        b.map_update(self.held_fd, struct.pack("<I", pid), VALUE.pack(birth, 0, 0, 0, 0))
 
     def unmark(self, pid: int) -> None:
         b.map_delete(self.held_fd, struct.pack("<I", pid))
 
-    def denied(self) -> dict[int, tuple[int, int, int]]:
-        """{pid: (veces negadas, el último tgid que lo intentó, su uid)}, de lo retenido con alguna."""
+    def denied(self) -> dict[int, tuple[int, int, int, int]]:
+        """{pid: (veces negadas, el último tgid que lo intentó, su uid, veces negadas a pid 1)}, de lo retenido con alguna."""
         out = {}
         for k, v in b.map_items(self.held_fd, 4, VALUE.size).items():
-            _birth, n, by, uid = VALUE.unpack(v[:VALUE.size])
-            if n:
-                out[struct.unpack("<I", k)[0]] = (n, by, uid)
+            _birth, n, by, uid, first = VALUE.unpack(v[:VALUE.size])
+            if n or first:
+                out[struct.unpack("<I", k)[0]] = (n, by, uid, first)
         return out
 
     def close(self) -> None:
@@ -188,6 +192,26 @@ def _exe(pid: int) -> str | None:
         return None
 
 
+def _ending(pid: int) -> bool:
+    """¿Tiene pendiente una señal con la que se termina un servicio? Parado, no la atiende."""
+    try:
+        with open(f"/proc/{pid}/status", "rb") as f:
+            return any(int(line.split()[1], 16) & ENDING for line in f if line.startswith((b"SigPnd:", b"ShdPnd:")))
+    except (OSError, ValueError, IndexError):
+        return False
+
+
+def _session_manager(pid: int) -> bool:
+    """¿Es el systemd de la sesión de una cuenta (`systemd --user`), hijo de pid 1?"""
+    if pid <= 1 or _exe(pid) not in MANAGERS:
+        return False
+    try:
+        with open(f"/proc/{pid}/stat", "rb") as f:
+            return f.read().rsplit(b")", 1)[1].split()[1] == b"1"
+    except (OSError, IndexError):
+        return False
+
+
 class Held:
     """Lo retenido ahora. `tell(registro)`: a la cola de avisos del gate; `alive(pid)`: su nacimiento o None;
     `state(pid)`: su estado (`T` si está parado)."""
@@ -198,6 +222,8 @@ class Held:
         self.lock = threading.Lock()
         self.held: dict[int, dict] = {}
         self.released: dict[tuple[int, int], float] = {}
+        self.want: dict = {}          # held_by_blocks de la última lectura
+        self.left: dict[tuple[int, int], float] = {}   # lo que ya corría en la primera lectura: el bloqueo que se leyó
         self.pending = False          # hay algo en los bloqueos que todavía no se pudo retener
         self.blocks_changed = True
         self.first = True             # la primera lectura: lo que ya está parado, nada más
@@ -232,7 +258,7 @@ class Held:
             return
         self.still.mark(pid, birth)
         self.released.pop((pid, birth), None)
-        self.held[pid] = {"birth": birth, "block": block, "since": time.monotonic(), "denied": 0, "again": 0,
+        self.held[pid] = {"birth": birth, "block": block, "since": time.monotonic(), "denied": 0, "first": 0, "again": 0,
                           "stopped": False, "said": False}
 
     def _unmark(self, pid: int) -> None:
@@ -285,9 +311,16 @@ class Held:
                 self.over.wait(ROUND_S)
 
     def round(self) -> None:
-        if self.blocks_changed or self.pending:
+        if self.blocks_changed:
             self.blocks_changed = False
-            self._follow(held_by_blocks(self.blocks()))
+            try:
+                self.want = held_by_blocks(self.blocks())
+            except BaseException:
+                self.blocks_changed = True
+                raise
+            self.pending = True
+        if self.pending:
+            self._follow(self.want)
             self.first = False
         self._check()
         self.publish()
@@ -303,7 +336,7 @@ class Held:
             e.get("pid") == pid and e.get("start") in (None, birth) and float(e.get("at") or 0) >= since for e in asked)
 
     def _follow(self, want: dict) -> None:
-        asked, fresh, self.pending = self._asked(), [], False
+        asked, fresh, left, self.pending = self._asked(), [], {}, False
         for pid, (birth, exe, at) in want.items():
             now = self.alive(pid)
             if now is None or (birth is not None and now != birth):
@@ -317,12 +350,17 @@ class Held:
             if self._let_go_since(asked, pid, now, at) or state in ("Z", "X", "") or (
                     birth is None and (exe is None or _exe(pid) != exe)):
                 continue
-            # lo que se sabe cuál es y corre, se vuelve a parar; al arrancar el gate, o sin su nacimiento, solo se retiene lo
-            # que ya está parado
-            if state not in ("T", "t") and (self.first or birth is None):
-                self.pending = True
-                continue
+            # lo que se sabe cuál es y corre, se vuelve a parar. Sin su nacimiento, solo se retiene lo que ya está parado; y lo
+            # que corría al arrancar el gate se deja hasta que se pare, o hasta que un bloqueo posterior lo pare
+            if state not in ("T", "t"):
+                if birth is None:
+                    continue
+                if self.first or at <= self.left.get((pid, now), -1.0):
+                    left[(pid, now)] = at if self.first else self.left[(pid, now)]
+                    self.pending = True
+                    continue
             fresh.append((pid, now, at))
+        self.left = left
         for pid, rec in list(self.held.items()):
             if pid not in want and rec["block"]:
                 with self.lock:           # su bloqueo terminó: quien lo quitó decide si sigue
@@ -337,6 +375,7 @@ class Held:
                     self._mark(pid, birth, block=True)
 
     def _check(self) -> None:
+        from arx.modules import procsig
         asked = None
         denied = self.still.denied() if self.held else {}
         news, again = [], []
@@ -353,8 +392,13 @@ class Held:
                     rec["stopped"] = True
                 elif state not in ("Z", "X", ""):
                     self._stop(pid, rec)
-                n, by, uid = denied.get(pid, (0, 0, 0))
-                if n > rec["denied"]:
+                n, by, uid, first = denied.get(pid, (0, 0, 0, 0))
+                ended = (first > rec["first"] or n > rec["denied"] and _session_manager(by)) and _ending(pid)
+                rec["first"] = first
+                if ended:                 # se para su servicio, o la sesión de su cuenta: termina ya, sin volver a correr
+                    procsig.send(pid, signal.SIGKILL, birth=rec["birth"])
+                    rec["denied"] = n
+                elif n > rec["denied"]:
                     asked = self._asked() if asked is None else asked
                     if not any(e.get("pid") == pid and e.get("start") in (None, now)
                                and float(e.get("at") or 0) >= time.time() - 2 * ROUND_S for e in asked):

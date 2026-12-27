@@ -11,6 +11,7 @@ os.environ["ARX_LANG"] = "es"
 
 import ctypes  # noqa: E402
 import errno  # noqa: E402
+import shutil  # noqa: E402
 import signal  # noqa: E402
 import struct  # noqa: E402
 import subprocess  # noqa: E402
@@ -47,7 +48,7 @@ class VM(ByteVM):
 class TheProgramsDecide(unittest.TestCase):
     def vm(self, held=True, birth=BIRTH, by=ME):
         maps = {"held": 3, "ring": 4, "lost": 5}
-        tables = {"held": {struct.pack("<I", PID): resumeguard.VALUE.pack(BIRTH, 0, 0, 0)} if held else {}}
+        tables = {"held": {struct.pack("<I", PID): resumeguard.VALUE.pack(BIRTH, 0, 0, 0, 0)} if held else {}}
         vm = VM(maps, tables, {"held": 4, "ring": 4, "lost": 4}, by)
         vm.put(TASK + OFF["tgid"], 4, PID)
         vm.put(TASK + OFF["group_leader"], 8, LEAD)
@@ -84,12 +85,12 @@ class TheProgramsDecide(unittest.TestCase):
         for mode in (read | fs, attach | fs, read | real):
             self.assertEqual(self.trace(self.vm(), mode), "allow", hex(mode))
 
-    def test_who_tried_is_written_down_except_the_first_process(self):
-        for by, want in ((ME, (BIRTH, 1, ME, 0)), (1, (BIRTH, 0, 0, 0))):
+    def test_who_tried_is_written_down_the_first_process_apart(self):
+        for by, want in ((ME, (BIRTH, 1, ME, 0, 0)), (1, (BIRTH, 0, 0, 0, 1))):
             vm = self.vm(by=by)
             self.assertEqual(self.signal(vm, resumeguard.SIGCONT), "deny")
             at = 0x900000                                       # la primera entrada que devolvió el mapa
-            self.assertEqual((vm.get(at, 8), vm.get(at + 8, 8), vm.get(at + 16, 4), vm.get(at + 20, 4)), want)
+            self.assertEqual((vm.get(at, 8), vm.get(at + 8, 8), vm.get(at + 16, 4), vm.get(at + 20, 4), vm.get(at + 24, 8)), want)
 
     def test_a_delivered_resume_is_told(self):
         for sig, held, out in ((18, True, [struct.pack("<IIQ", bpfring.KIND_RESUMED, PID, BIRTH)]), (18, False, []), (19, True, [])):
@@ -185,7 +186,45 @@ class WhatIsHeld(OwnState):
         self.blocks = [self.block(PID)]
         h = self.held()
         h.round()
-        self.assertEqual((h.still.marks, self.sent, h.pending), ({}, [], True))
+        for _ in range(3):
+            h.round()
+            self.assertEqual((h.still.marks, self.sent, h.pending), ({}, [], True))
+        h.look()                                             # cambió otro bloqueo: este sigue igual
+        h.round()
+        self.assertEqual((h.still.marks, self.sent), ({}, []))
+        self.states[PID] = "T"
+        h.round()
+        self.assertEqual((h.still.marks, self.sent, h.pending), ({PID: BIRTH}, [], False))
+
+    def test_a_later_block_stops_what_ran_when_the_gate_started(self):
+        self.process(PID, state="S")
+        self.blocks = [self.block(PID)]
+        h = self.held()
+        h.round()
+        self.blocks = [self.block(PID, applied_t=time.time())]
+        h.look()
+        h.round()
+        self.assertEqual((h.still.marks, self.states[PID]), ({PID: BIRTH}, "T"))
+
+    def test_without_its_birth_what_runs_is_not_waited_for(self):
+        self.process(PID, state="S")
+        self.blocks = [self.block(PID, birth=None)]
+        h = self.held()
+        with mock.patch.object(resumeguard, "_exe", lambda pid: "/opt/x"):
+            h.round()
+        self.assertEqual((h.still.marks, self.sent, h.pending), ({}, [], False))
+
+    def test_the_blocks_are_read_once_while_something_is_waited_for(self):
+        self.process(PID, state="S")
+        self.blocks = [self.block(PID)]
+        h = self.held()
+        read = mock.Mock(side_effect=[OSError(5, "EIO"), self.blocks])
+        h.blocks = read
+        with self.assertRaises(OSError):
+            h.round()
+        for _ in range(4):
+            h.round()
+        self.assertEqual(read.call_count, 2)
 
     def test_when_the_block_goes_it_is_no_longer_held(self):
         self.process(PID)
@@ -222,6 +261,28 @@ class WhatIsHeld(OwnState):
         with mock.patch.object(h, "round") as r, mock.patch.object(resumeguard, "ROUND_S", 0.02):
             time.sleep(0.3)
         self.assertEqual(r.call_count, 0)
+
+
+class WhenTheBlocksChange(OwnState):
+    def test_also_when_only_the_copy_in_run_does(self):
+        from arx.modules import gate
+        with tempfile.TemporaryDirectory() as run, mock.patch.dict(os.environ, {"ARX_RUN_DIR": run}), \
+                mock.patch.object(gate, "_blocks_stamp", [None]):
+            from arx import config
+            from arx.modules.response import blocking
+            path = blocking.BLOCKS_FILE.path()
+            seen = [gate._blocks_changed(), gate._blocks_changed()]
+            with open(path, "w", encoding="utf-8") as f:
+                f.write("[]")
+            seen += [gate._blocks_changed(), gate._blocks_changed()]
+            copy = config._run_file(str(path))
+            os.makedirs(copy.parent, mode=0o700)
+            with open(copy, "w", encoding="utf-8") as f:
+                f.write("[1]")
+            seen += [gate._blocks_changed(), gate._blocks_changed()]
+            os.unlink(copy)
+            seen += [gate._blocks_changed(), gate._blocks_changed()]
+        self.assertEqual(seen, [True, False] * 4)
 
 
 class LettingGo(OwnState):
@@ -276,11 +337,37 @@ class WhatIsSaid(OwnState):
         self.process(PID)
         h = self.held()
         h.took(PID, BIRTH)
-        h.still.tried[PID] = (2, 555, 1000)
+        h.still.tried[PID] = (2, 555, 1000, 0)
         h.round()
         h.round()
         self.assertEqual([(e["action"], e["n"], e["pids"], e["by"], e["uid"]) for e in self.said],
                          [("resume_denied", 2, [PID], 555, 1000)])
+
+    def test_a_service_being_stopped_ends_at_once(self):
+        for by, manager in ((0, False), (555, True)):
+            for ending in (True, False):
+                with self.subTest(manager=manager, ending=ending):
+                    self.said.clear()
+                    self.sent.clear()
+                    self.process(PID)
+                    h = self.held()
+                    h.took(PID, BIRTH)
+                    h.still.tried[PID] = (1, by, 1000, 0) if manager else (0, 0, 0, 1)
+                    with mock.patch.object(resumeguard, "_ending", lambda pid: ending), \
+                            mock.patch.object(resumeguard, "_session_manager", lambda pid: pid == 555):
+                        h.round()
+                    self.assertEqual(self.sent, [(PID, signal.SIGKILL)] if ending else [])
+                    self.assertEqual([e["action"] for e in self.said], ["resume_denied"] if manager and not ending else [])
+
+    def test_somebody_else_does_not_end_it(self):
+        self.process(PID)
+        h = self.held()
+        h.took(PID, BIRTH)
+        h.still.tried[PID] = (1, 555, 1000, 0)
+        with mock.patch.object(resumeguard, "_ending", lambda pid: True), \
+                mock.patch.object(resumeguard, "_session_manager", lambda pid: False):
+            h.round()
+        self.assertEqual((self.sent, [e["action"] for e in self.said]), ([], ["resume_denied"]))
 
     def test_what_the_kernel_resumes_is_stopped_again_and_told(self):
         self.process(PID)
@@ -381,6 +468,20 @@ class WithRealProcesses(unittest.TestCase):
         self.assertIn("resume_again", [e["action"] for e in self.said])
         ran = sum(gate._proc_state(p.pid) not in ("T", "t") for _ in range(400) if not time.sleep(0.002))
         self.assertLess(ran, 40)
+
+    @unittest.skipUnless(shutil.which("systemd-run") and os.path.isdir("/run/systemd/system"), "hace falta systemd")
+    def test_its_service_stops_at_once(self):
+        unit = f"arx-resumeguard-{os.getpid()}.service"
+        subprocess.run(["systemd-run", "-q", "--unit", unit, "-p", "TimeoutStopSec=60", "sleep", "300"], check=True)
+        self.addCleanup(subprocess.run, ["systemctl", "kill", "-s", "KILL", unit], check=False, stderr=subprocess.DEVNULL)
+        pid = int(subprocess.run(["systemctl", "show", unit, "-P", "MainPID"], capture_output=True, text=True).stdout)
+        os.kill(pid, signal.SIGSTOP)
+        self.wait(mock.Mock(pid=pid), "T")
+        self.h.took(pid, gate._start_of(pid))
+        at = time.monotonic()
+        subprocess.run(["systemctl", "stop", unit], check=True, timeout=90)
+        self.assertLess(time.monotonic() - at, 15)
+        self.assertEqual(self.said, [])
 
     def test_arx_lets_it_go(self):
         p = self.child()

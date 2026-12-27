@@ -1,6 +1,7 @@
 """Arx · response · freezer: el congelador: la zona de retención, sus celdas y los cgroups congelados (revisión 0.1.2, 05-B R4)."""
 from __future__ import annotations
 
+import contextlib
 import os
 import re
 import secrets
@@ -396,6 +397,9 @@ def _freeze_moving(path: str, on: bool) -> bool:
             os.removexattr(where, _FROZEN_MARK)
         return True
     except (OSError, AttributeError):
+        if on:   # no quedó congelado: tampoco su marca
+            with contextlib.suppress(OSError, AttributeError):
+                os.removexattr(where, _FROZEN_MARK)
         return False
 
 

@@ -140,6 +140,16 @@ class WhatLandlockDoesWithIt(unittest.TestCase):
     def test_one_that_starts(self):
         self.show = {"ActiveState": "active", "SubState": "running", "ExecMainPID": "70"}
         self.assertTrue(self.trial().running)
+        for more in ({"records": [raw("file_open", ["x"])]}, {"lost": 1}, {"watched": 0}):
+            with self.subTest(more):
+                got = self.trial(**more)
+                self.assertEqual((got, type(got)), ([], list))
+
+    def test_a_delegated_group_is_not_a_measure(self):
+        for state, want in ((("failed", "failed"), None), (("active", "running"), [])):
+            self.show = {"ActiveState": state[0], "SubState": state[1], "ExecMainPID": "70", "Delegate": "yes"}
+            got = self.trial()
+            self.assertEqual((got, type(got)), (want, type(want)))
 
     def test_the_finding_says_the_cause_is_another(self):
         for running in (False, True):
@@ -241,7 +251,10 @@ class ForReal(unittest.TestCase):
         self.addCleanup(lambda: os.path.exists(path) and os.unlink(path))
         self.addCleanup(subprocess.run, ["systemctl", "reset-failed", unit], check=False, stderr=subprocess.DEVNULL)
         self.addCleanup(subprocess.run, ["systemctl", "stop", unit], check=False)
-        for what, policy, last in (("denied", {"handled_fs": int(landlock.HANDLED), "paths": []}, "open(%r, 'w')\n"),
+        nested = ("import os\nif not os.fork():\n    try:\n        open(%r, 'w')\n    finally:\n        os._exit(0)\n"
+                  "os.wait()\nsys.exit(3)\n")
+        for what, policy, last in (("nested", {"handled_fs": int(landlock.HANDLED), "paths": []}, nested),
+                                   ("denied", {"handled_fs": int(landlock.HANDLED), "paths": []}, "open(%r, 'w')\n"),
                                    ("clean", {"handled_fs": int(landlock.HANDLED), "paths": []}, "sys.exit(3)  # %r\n"),
                                    ("running", {"handled_fs": int(landlock.HANDLED), "paths": []}, "time.sleep(60)  # %r\n")):
             with self.subTest(what):
@@ -255,7 +268,9 @@ class ForReal(unittest.TestCase):
                 subprocess.run(["systemctl", "daemon-reload"], check=True)
                 with mock.patch.object(landlock, "available", lambda: 4):      # la vía de los ganchos, en cualquier núcleo
                     got = landlock._trial(unit, {"User": "root"})
-                if what == "denied":
+                if what == "nested":                  # lo negado fue a quien lanzó: ni es lo suyo ni es «nada»
+                    self.assertIsNone(got)
+                elif what == "denied":
                     self.assertEqual(got, [{"op": "write", "landlock": True, "path": target, "create": True}])
                 else:
                     self.assertEqual((got, type(got).__name__, got.running), ([], "Measured", what == "running"))

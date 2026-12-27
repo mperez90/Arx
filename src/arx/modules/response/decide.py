@@ -124,7 +124,9 @@ def _doing_set(fp: str) -> bool:
 
 
 def _doing_clear(fp: str) -> None:
-    _doing.pop(fp, None)
+    if _doing.get(fp) != threading.get_ident():   # ya es de otro hilo: la quita él
+        return
+    del _doing[fp]
     path = _doing_path(fp)
     with contextlib.suppress(OSError):
         if os.readlink(path) == _doing_mine():

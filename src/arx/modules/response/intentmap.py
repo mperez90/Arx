@@ -15,6 +15,7 @@ import os
 import stat
 import struct
 import sys
+import time
 import zlib
 
 from arx.modules import treeops
@@ -26,6 +27,7 @@ HEAD = struct.Struct("<HHI")    # trozos, bytes de este trozo, crc32 de todo
 VALUE = 1024
 ENTRIES = 512
 PARTS_MAX = 64
+LOOSE_S = 60.0
 RAW_MAX = 1 << 20               # lo que se lee de una intención, como de su fichero
 
 
@@ -67,8 +69,45 @@ def _open(write: bool = True) -> int | None:
     return None
 
 
+_loose: dict[str, float] = {}   # marca → cuándo se vio por primera vez con trozos y sin el 0
+
+
+def _entire(got: dict[bytes, bytes], token: str) -> bool:
+    first = got.get(_key(token, 0))
+    return first is not None and all(_key(token, n) in got for n in range(min(HEAD.unpack_from(first)[0], PARTS_MAX)))
+
+
+def _sweep(fd: int) -> None:
+    """Los trozos de una intención que no llegó a estar entera (murió quien la anotaba) ocupan sitio: fuera, si sigue
+    igual pasados LOOSE_S. Anotarla es cosa de milisegundos."""
+    from arx.modules import bpflsm
+    try:
+        got = bpflsm.map_items(fd, KEY.size, VALUE, ENTRIES)
+    except OSError:
+        return
+    now, parts = time.monotonic(), {}
+    for k in got:
+        t, n = KEY.unpack(k)
+        parts.setdefault(t.hex(), []).append(n)
+    parts = {t: ns for t, ns in parts.items() if not _entire(got, t)}
+    for token in _loose.keys() - parts.keys():
+        del _loose[token]
+    old = [t for t in parts if now - _loose.setdefault(t, now) >= LOOSE_S]
+    wfd = _open() if old else None
+    if wfd is None:
+        return
+    try:
+        for token in old:
+            for n in parts[token]:
+                bpflsm.map_delete(wfd, _key(token, n))
+            del _loose[token]
+    finally:
+        os.close(wfd)
+
+
 def ensure() -> bool:
-    """El mapa, creado y fijado si falta. True si está. Lo hacen el gate, al arrancar, y el guardián."""
+    """El mapa, creado y fijado si falta, y sin trozos sueltos. True si está. Lo hacen el gate, al arrancar, y el
+    guardián."""
     p = path()
     if p is None:
         return False
@@ -90,7 +129,10 @@ def ensure() -> bool:
             finally:
                 os.close(fd)
         return True
-    os.close(fd)
+    try:
+        _sweep(fd)
+    finally:
+        os.close(fd)
     return True
 
 
@@ -131,6 +173,8 @@ def put(token: str, raw: bytes) -> bool:
             for n in range(len(chunks) - 1, -1, -1):
                 bpflsm.map_update(fd, _key(token, n),
                                   (HEAD.pack(len(chunks), len(chunks[n]), crc) + chunks[n]).ljust(VALUE, b"\0"))
+            if len(chunks) > 1 and not _entire(bpflsm.map_items(fd, KEY.size, VALUE, ENTRIES), token):
+                raise OSError(errno.EAGAIN, "a part was taken for a leftover")
         except OSError:
             for n in range(len(chunks)):
                 bpflsm.map_delete(fd, _key(token, n))

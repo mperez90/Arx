@@ -3198,13 +3198,17 @@ _blocks_stamp: list = [None]
 
 
 def _blocks_changed() -> bool:
-    """¿Cambiaron los bloqueos activos? Un stat por vuelta, solo con algo que los siga (resumeguard)."""
+    """¿Cambiaron los bloqueos activos? Dos stat por vuelta (su fichero y, con el disco lleno, su copia en /run), solo con
+    algo que los siga (resumeguard)."""
     from arx.modules.response import blocking
-    try:
-        st = os.stat(blocking.BLOCKS_FILE.path())
-        now = (st.st_mtime_ns, st.st_ino, st.st_size)
-    except OSError:
-        now = None
+    now = []
+    path = blocking.BLOCKS_FILE.path()
+    for p in (path, config._run_file(str(path))):
+        try:
+            st = os.stat(p) if p is not None else None
+        except OSError:
+            st = None
+        now.append(st and (st.st_mtime_ns, st.st_ino, st.st_size))
     if now != _blocks_stamp[0]:
         _blocks_stamp[0] = now
         return True
