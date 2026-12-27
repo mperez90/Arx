@@ -198,6 +198,11 @@ def invalidate() -> None:
         _cache["now"] = {**_cache["now"], "at": None}
 
 
+def mounts() -> tuple:
+    """Todos los montajes; la misma tupla mientras la tabla no cambie."""
+    return _table()["mounts"]
+
+
 def untrusted_mounts() -> tuple:
     return _table()["untrusted"]
 

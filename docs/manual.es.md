@@ -1640,6 +1640,7 @@ Con `"ai": {"pending": "shadow"}` decide y lo cuenta todo sin tocar nada (tambi�
 ```bash
 sudo arx recover              # las versiones guardadas de cada raíz de datos
 sudo arx recover <id>         # devolver lo que cifró ese ransomware (cuenta)
+sudo arx recover --drop /srv all   # quitar las versiones de esa carpeta, o una por su nombre (cuenta)
 ```
 
 Arx congela un cifrador en segundos, pero lo que ya había reescrito (decenas de ficheros) se perdía si no había
@@ -1661,6 +1662,12 @@ permita su sistema de ficheros:
   falta.
 
 Guarda 24 versiones horarias y una al día durante 7 días, en un hilo con la prioridad de CPU y de disco más baja.
+
+Las versiones solo las quita Arx: las copias y las instantáneas de btrfs las guarda el núcleo mientras el gate está en
+marcha, las de ZFS llevan un `hold` («arx») y las de LVM son de solo lectura. Para quitarlas antes de tiempo, o si
+`zfs destroy -r` o `zfs rollback -r` dicen que el dataset está ocupado: `sudo arx recover --drop <carpeta> all`, con tu
+segundo factor. Si una deja de estar o cambia sin que la quitara Arx, llega un aviso alto y se hace otra en el acto. Las
+instantáneas de otros programas (snapper, timeshift, btrbk, sanoid) no se tocan.
 
 Tras un aviso de ransomware, **«♻ Recuperar los ficheros»** (o `sudo arx recover <id>`) toma la lista de los ficheros
 que tocó ESE cifrador (Arx la guarda mientras escribe) y devuelve cada uno desde la última versión de antes del
@@ -4955,7 +4962,7 @@ superadmin. En un servidor todavía sin cuentas, `sudo arx setup` pone una palab
 | `arx unblock` | `[<ip\|id>]` | levantar un bloqueo antes de tiempo (cuenta) |
 | `arx unlock` | `[<cuenta>]` | desbloquear una cuenta (cuenta) |
 | `arx restore` | `[<id>]` | devolver un fichero de la cuarentena (cuenta) |
-| `arx recover` | `[<id>]` | devolver lo que cifró un ransomware (cuenta); sin id: las versiones guardadas |
+| `arx recover` | `[<id>] [--drop CARPETA VERSIÓN]` | devolver lo que cifró un ransomware (cuenta); sin id: las versiones guardadas; `--drop` las quita |
 | `arx explain` | `[<id>] [--json]` | toda la historia de un incidente |
 | `arx blocks` | `[keep\|permanent\|share\|lift <ref>] [--preview]` | lo que una intrusión dejó bloqueado sin plazo: mantener, permanente, compartir con la red, levantar (cuenta) |
 | `arx triage` | `[--json]` | ¿este servidor ya está comprometido? (sección 5.1.1) |

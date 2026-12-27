@@ -1628,6 +1628,7 @@ sudo arx ai pending run              # analyze now instead of waiting for the ne
 ```bash
 sudo arx recover              # the versions kept for each data root
 sudo arx recover <id>         # bring back what that ransomware encrypted (account)
+sudo arx recover --drop /srv all   # remove the versions of that folder, or one by its name (account)
 ```
 
 Arx freezes an encryptor within seconds, but what it rewrote by then (dozens of files) used to be lost without a
@@ -1646,6 +1647,12 @@ backup. Every hour Arx keeps a version of each data root (the ones it watches fo
   Files over 512 MB are left out. What does not fit is reported, with what it would need.
 
 It keeps 24 hourly versions and one a day for 7 days, in a thread with the lowest CPU and disk priority.
+
+Only Arx removes the versions: the kernel guards the copies and the btrfs snapshots while the gate is running, the ZFS
+ones carry a hold ("arx") and the LVM ones are read-only. To remove them before their time, or if `zfs destroy -r` or
+`zfs rollback -r` say that the dataset is busy: `sudo arx recover --drop <folder> all`, with your second factor. If one
+is gone or changed and it was not Arx, a high alert arrives and a new one is made at once. The snapshots of other
+programs (snapper, timeshift, btrbk, sanoid) are not touched.
 
 After a ransomware alert, **«♻ Recover the files»** (or `sudo arx recover <id>`) takes the list of the files THAT
 encryptor touched (Arx keeps it while it writes) and brings each one back from the last version before the attack: a
@@ -4877,7 +4884,7 @@ admin can remove and re-invite you, or two admins can claim the superadmin role.
 | `arx unblock` | `[<ip\|id>]` | lift a block early (an account: section 7.12) |
 | `arx unlock` | `[<account>]` | unlock an account (an account: section 7.12) |
 | `arx restore` | `[<id>]` | put a quarantined file back (an account: section 7.12) |
-| `arx recover` | `[<id>]` | bring back what ransomware encrypted (an account: section 7.12); no id: the versions kept |
+| `arx recover` | `[<id>] [--drop FOLDER VERSION]` | bring back what ransomware encrypted (an account: section 7.12); no id: the versions kept; `--drop` removes them |
 | `arx explain` | `[<id>] [--json]` | the whole story of an incident |
 | `arx blocks` | `[keep\|permanent\|share\|lift <ref>] [--preview]` | what an intrusion left blocked with no time limit: keep, make permanent, share with the network, lift (an account: section 7.12) |
 | `arx triage` | `[--json]` | is this server already compromised? (section 5.1.1) |

@@ -16,8 +16,11 @@ subir: los de las copias llevan el bit de MARK_MODE, que en un fichero normal no
 from __future__ import annotations
 
 import errno
+import fcntl
+import os
 import struct
 
+from arx import config
 from arx.modules import bpflsm
 from arx.modules.bpflsm import (HELPER_MAP_LOOKUP, HELPER_PID_TGID, HELPER_PROBE_READ_KERNEL, _sec_tail, _tree_rule, add_imm,
                                 and_imm, assemble, call, insn, ld_map_fd, ldx_dw, ldx_w, mov_imm, mov_reg,
@@ -208,3 +211,135 @@ PROGRAMS = ({h: "name_program" for h in NAME_HOOKS}
             | {"keep_rename": "rename_program", "keep_link": "link_program", "keep_open": "open_program",
                "keep_attr": "attr_program", "keep_ioctl": "ioctl_program", "keep_ioctl32": "ioctl_program",
                "keep_mount": "mount_program", "keep_mvmnt": "mount_program", "keep_perm": "perm_program"})
+
+
+# ── qué raíces hay (en el gate) ──────────────────────────────────────────────
+SNAP_DIR = ".arx-snapshots"        # recovery.SNAP_DIR (este módulo lo carga el gate, sin aquel)
+COPIES_DIR = "recovery"            # en el directorio de estado
+STATE = "recovery.json"
+FS_INFO = 0x8400941F               # BTRFS_IOC_FS_INFO: 1024 bytes, el fsid en 16-32
+SYS_BTRFS = "/sys/fs/btrfs"        # una carpeta por cada sistema btrfs montado, en cualquier espacio de montajes
+MAX_ROOTS = 90                     # del mapa (128): cada raíz ocupa una entrada, y cada disco otra
+
+
+def _btrfs_id(fd: int) -> str | None:
+    buf = bytearray(1024)
+    try:
+        fcntl.ioctl(fd, FS_INFO, buf)
+    except OSError:
+        return None
+    h = bytes(buf[16:32]).hex()
+    return "-".join((h[:8], h[8:12], h[12:16], h[16:20], h[20:]))
+
+
+class Roots:
+    """Las raíces de las versiones de recuperación, para SecretGuard.set_keep: la carpeta de las copias y cada
+    `.arx-snapshots` de un btrfs montado (en la raíz de un montaje, donde dice recovery.json o, si ese sistema se monta en otro
+    sitio, donde estaba dentro de él). Una de btrfs se queda mientras su sistema siga montado en algún sitio, aunque algo la
+    tape o su montaje de aquí ya no esté; después sale: el núcleo da sus números a otro."""
+
+    def __init__(self):
+        self.have: dict[tuple, dict] = {}     # (ino, dev, subvol) → {path, fsid}
+        self.inner: dict[str, set] = {}       # fsid → dónde está dentro del sistema de ficheros
+        self.sign = None                      # con qué se miró la última vez
+
+    def look(self, inherited=()) -> list[dict]:
+        """Al día. Devuelve las que dejan de estar (su sistema de ficheros se desmontó del todo). `inherited`: las del conjunto
+        que se adoptó, que cuentan como de aquí."""
+        from arx.modules import fusefence
+        state = str(config.standing_state_dir())
+        table = fusefence.mounts()
+        sign = (self._stat(os.path.join(state, STATE)), self._stat(os.path.join(state, COPIES_DIR), True), id(table))
+        if sign == self.sign and self._table is table:
+            return []
+        found = {}
+        copies = self._key(os.path.join(state, COPIES_DIR), None)
+        if copies:
+            found[copies[0]] = {"path": os.path.join(state, COPIES_DIR), "fsid": None}
+        btrfs = [m for m in table if m["fstype"] == "btrfs"]
+        if btrfs or self.have:
+            found.update(self._btrfs(btrfs, state, inherited))
+        gone = []
+        for key, at in self.have.items():
+            if key in found or at["fsid"] is None:
+                continue
+            if os.path.isdir(os.path.join(SYS_BTRFS, at["fsid"])):
+                found.setdefault(key, at)
+            else:
+                gone.append(at)
+        self.have = dict(list(found.items())[:MAX_ROOTS])
+        self.sign, self._table = sign, table
+        return gone
+
+    _table = None
+
+    @staticmethod
+    def _stat(path: str, whole: bool = False):
+        try:
+            st = os.stat(path, follow_symlinks=False)
+        except OSError:
+            return None
+        return (st.st_dev, st.st_ino) if whole else (st.st_dev, st.st_ino, st.st_mtime_ns, st.st_size)
+
+    @staticmethod
+    def _key(path: str, fsid) -> tuple | None:
+        """((inodo, dispositivo, subvolumen), fsid) de una carpeta de root, sin seguir un enlace; None si no lo es."""
+        try:
+            fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0))
+        except OSError:
+            return None
+        try:
+            if os.fstat(fd).st_uid != 0:
+                return None
+            key = bpflsm.root_key(fd)
+            return None if key[2] is None else (key, _btrfs_id(fd) if key[2] and fsid is None else fsid)
+        except OSError:
+            return None
+        finally:
+            os.close(fd)
+
+    def _btrfs(self, table: list, state: str, inherited) -> dict:
+        found: dict[tuple, dict] = {}
+        said = config.read_json(os.path.join(state, STATE), {}) or {}
+        roots = said.get("roots") if isinstance(said, dict) else None
+        subvols = [r["back"].get("subvol") for r in (roots.values() if isinstance(roots, dict) else ())
+                   if isinstance(r, dict) and isinstance(r.get("back"), dict)]
+        points: dict[str, dict] = {}
+        for m in table:                       # el último montaje de un punto es el que se ve
+            points[m["point"]] = m
+        by_dev: dict[int, str] = {}
+        look = [os.path.join(s, SNAP_DIR) for s in subvols if isinstance(s, str) and s.startswith("/")]
+        look += [os.path.join(p, SNAP_DIR) for p in points]
+        for p, m in points.items():
+            fsid = self._fsid(p)
+            if fsid:
+                by_dev[bpflsm.kernel_dev(m["dev"])] = fsid
+                top = m["root"].rstrip("/") + "/"
+                look += [os.path.join(p, i[len(top):]) for i in self.inner.get(fsid, ()) if i.startswith(top)]
+        for path in dict.fromkeys(look):
+            got = self._key(path, None)
+            if not got or not got[0][2] or not got[1]:
+                continue
+            found[got[0]] = {"path": path, "fsid": got[1]}
+            at = max((p for p in points if path.startswith(p.rstrip("/") + "/")), key=len, default=None)
+            if at is not None:
+                self.inner.setdefault(got[1], set()).add(
+                    os.path.join(points[at]["root"], os.path.relpath(path, at)))
+        for key in inherited:                 # sin ruta: las que ya guardaba el conjunto y no se ven desde aquí
+            if key[2] and key not in found and key[1] in by_dev:
+                found[key] = {"path": None, "fsid": by_dev[key[1]]}
+        return found
+
+    @staticmethod
+    def _fsid(point: str) -> str | None:
+        try:
+            fd = os.open(point, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0))
+        except OSError:
+            return None
+        try:
+            return _btrfs_id(fd)
+        finally:
+            os.close(fd)
+
+    def keys(self) -> list[tuple]:
+        return sorted(self.have)

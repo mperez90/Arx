@@ -5602,12 +5602,28 @@ class Keeper:
                 self._sync_code(put, roots)
             if roots != put.get("roots") and sec.set_roots(roots):
                 put["roots"] = roots
+            if "keep" in fds:
+                self._sync_keep(put, sec)
             put.pop("failed", None)
         except (OSError, ValueError) as e:
             vitals.counted("selfprotect.Keeper._tree_sync", e)
             if put.get("failed") != (err := f"{type(e).__name__}: {e}"[:200]):   # el mismo fallo, una vez
                 put["failed"] = err
                 self._event("self_tree_sync_failed", error=err)
+
+    def _sync_keep(self, put: dict, sec) -> None:
+        """`keep`: las raíces de las versiones de recuperación (keepguard.Roots), solo si cambiaron. Si el sistema de ficheros de
+        unas se desmontó del todo, se dice: mientras no vuelva, nadie las guarda."""
+        from arx.modules import keepguard
+        kept = self.__dict__.get("_keep_roots")
+        if kept is None:
+            kept = self.__dict__["_keep_roots"] = keepguard.Roots()
+        gone = kept.look(() if "keep" in put else keepguard.entries(sec.fds["keep"]))
+        if gone:
+            self._event("self_keep_gone", paths=sorted({str(g["path"]) for g in gone if g["path"]})[:8])
+        keys = kept.keys()
+        if keys != put.get("keep") and sec.set_keep(keys):
+            put["keep"] = keys
 
     def _sync_code(self, put: dict, roots: list) -> None:
         """`code`, solo cuando puede haber cambiado: algo en las carpetas de esos ficheros (DirChanges), las raíces (una
@@ -11535,12 +11551,17 @@ class Keeper:
             # cola hasta el cierre de ese fichero)
             lookup = getattr(self, "authored", None)
             reply = {"ok": True, "authored": lookup(req.get("dev"), req.get("ino")) if lookup else None}
+        elif op == "version_drops":     # recuperación: lo que una cuenta pidió quitar; lo quita el guardián
+            mine = is_service_now(pid)
+            with self.state_lock:
+                drops = self.__dict__.pop("_version_drops", []) if mine else []
+            reply = {"ok": mine, "drops": drops}
         elif op == "package_step":
             # el gestor de paquetes que lo lanzó va a empezar (packaging/dpkg-guard): fuera del cerrojo del estado, que espera a que
             # su hilo lo haya mirado
             reply = {"ok": True, "met": self._vouch().meet(pid)}
         else:
-            if op in ("wrote", "tree_remove", "tree_replace"):
+            if op in ("wrote", "tree_remove", "tree_replace", "version_drop"):
                 # un guardián recién arrancado que el gate aún no reconoce: lo de systemd se relee aquí, antes del
                 # cerrojo del estado (S1), para que lo reconozca desde su primer anuncio
                 is_service_now(pid)
@@ -11563,6 +11584,8 @@ class Keeper:
             reply = self._tree_remove(req, pid)
         elif op == "tree_replace":    # árboles de Arx: la unidad que una orden de Arx pone (safepath.put)
             reply = self._tree_replace(req, pid)
+        elif op == "version_drop":    # arx recover --drop: una versión de recuperación, o todas las de una raíz
+            reply = self._version_drop(req, pid)
         elif op == "wrote":
             reply = self._wrote(req, pid)
         elif op == "base":   # C1: la base de lo que una orden va a escribir
@@ -13344,6 +13367,24 @@ class Keeper:
             return {"ok": False, "why": why}
         self._event("self_tree_removed", path=path[:300], what=what, peer=pid, account=(g or {}).get("account"))
         return {"ok": True}
+
+    def _version_drop(self, req: dict, pid) -> dict:
+        """Una versión de recuperación que se quiere quitar (o «all»): con la autorización de una cuenta, como lo que se borra de
+        los árboles. Se apunta y se avisa al guardián, que es quien las quita."""
+        from arx.modules import recovery
+        root, name = req.get("root"), req.get("name")
+        if not isinstance(root, str) or not root.startswith("/") or len(root) > 4096 or not isinstance(name, str) \
+                or not (name == "all" or recovery._name_re.match(name)):
+            return {"ok": False, "why": "path"}
+        why, g = self._tree_who({"path": root, "what": "version", "grant": req.get("grant")}, pid)
+        if why:
+            return {"ok": False, "why": why}
+        asks = self.__dict__.setdefault("_version_drops", [])
+        if len(asks) >= VERSION_DROPS_MAX:
+            return {"ok": False, "why": "wait"}
+        asks.append({"root": root, "name": name})
+        self._event("self_version_drop", path=root[:300], version=name, peer=pid, account=(g or {}).get("account"))
+        return {"ok": True, "queued": True}
 
     def _tree_replace(self, req: dict, pid) -> dict:
         """Árboles de Arx: una orden de Arx va a poner una unidad de Arx (o algo de sus drop-ins). El temporal ya está escrito y
@@ -15498,6 +15539,7 @@ _SIGN_OPS = frozenset(("sign_keys", "sign_beat", "sign_pair", "sign_node", "sign
                        "lc_seal", "lc_check", "lc_evolve", "lc_rekey", "lc_genesis", "lc_sign_start", "lc_cert",
                        "lc_promote",
                        "lc_discard", "lc_anchor"))   # gatesign.OPS
+VERSION_DROPS_MAX = 64      # peticiones de `arx recover --drop` que esperan al guardián
 RELAY_OPS = ("auth_begin", "authorize", "code", "unlock", "lock", "permit", "permit_check", "status", "names",
              "grant_check", "secrets_state", "dest_check")
 RELAY_SERVED = RELAY_OPS + ("relay_proof",)   # lo que atiende el socket del relevo (relay_proof: el reto, R2)
@@ -18452,6 +18494,8 @@ def findings(events: list[dict]) -> list[dict]:
                 if e.get("sig") == 246 \
                 else tr("remove, empty, move, link or write over Arx's own files, its units or the code it runs") \
                 if e.get("sig") == _tree_mark() \
+                else tr("remove, change or write over the recovery versions Arx keeps") \
+                if e.get("sig") == bpflsm.KEEP_MARK \
                 else tr("send signal {s} to Arx", s=e.get("sig"))
             why = tr("only Arx's gate and guardian touch what guards those secrets") if e.get("sig") in (249, 250) \
                 else tr("only Arx's gate makes those sets, and the one there keeps the place while Arx runs") \
@@ -18463,6 +18507,9 @@ def findings(events: list[dict]) -> list[dict]:
                         "nobody writes over it") if e.get("sig") == 247 \
                 else tr("only Arx's gate and guardian change them, an account's window or the verified package "
                         "transaction") if e.get("sig") == _tree_mark() \
+                else tr("they are what brings your files back after an encryption, so only Arx removes them, when they are "
+                        "old or an account asks: arx recover --drop <folder> <version|all>") \
+                if e.get("sig") == bpflsm.KEEP_MARK \
                 else tr("systemd (PID 1) sets the options of cgroup2 when the system starts; nobody else changes them "
                         "afterwards, and Arx keeps the ones that were set. If it was systemd-remount-fs (/sys/fs/cgroup "
                         "in /etc/fstab), nothing is lost: those options are already set; the line can go from "
@@ -18721,6 +18768,22 @@ def findings(events: list[dict]) -> list[dict]:
                                      who=e.get("account") or tr("Arx's guardian or the window"),
                                      path=str(e.get("path") or "?")[:200]),
                         "fp_key": f"self_tree|removed|{e.get('path')}|{int(float(e.get('at') or 0))}"})
+        elif a == "self_version_drop":
+            out.append({"sev": "info", "kind": "self_authorized",
+                        "detail": tr("{who} asked Arx to remove recovery versions of {path}: {name}",
+                                     who=e.get("account") or tr("Arx's guardian or the window"),
+                                     path=str(e.get("path") or "?")[:200], name=str(e.get("version") or "?")[:40]),
+                        "fp_key": f"self_tree|version|{e.get('path')}|{int(float(e.get('at') or 0))}"})
+        elif a == "self_keep_gone":
+            paths = [str(p) for p in e.get("paths") or [] if isinstance(p, str)]
+            if paths:
+                out.append({"sev": "med", "kind": "recovery",
+                            "detail": tr("the volume with Arx's recovery versions was unmounted: {paths}",
+                                         paths=", ".join(paths)[:300]),
+                            "why": tr("while it is unmounted Arx does not guard what is in it, and there are no new versions. "
+                                      "If you unmounted it, nothing to do: Arx guards them again when it is mounted. If "
+                                      "not, look at who was administering the server"),
+                            "fp_key": f"recovery|unmounted|{paths[0]}|{int(float(e.get('at') or 0)) // 86400}"})
         elif a == "self_tree_written":
             out.append({"sev": "info", "kind": "self_authorized",
                         "detail": tr("{who} wrote {path}, one of Arx's units, with the gate's authorization",

@@ -17318,4 +17318,40 @@ ES = {
         'en más de {k} destinos distintos ({n} de esas veces, en los que vinieron después)',
     'on {k} different targets':
         'en {k} destinos distintos',
+    'These recovery versions of {root} will be gone for good: {names}':
+        'Estas versiones de recuperación de {root} se quitan para siempre: {names}',
+    'Removed: {names}':
+        'Quitadas: {names}',
+    'Arx keeps no such version of {root}. It keeps: {names}':
+        'Arx no guarda esa versión de {root}. Guarda: {names}',
+    'The gate did not authorize it ({why}).':
+        'El gate no lo autorizó ({why}).',
+    "Not removed yet: {names}. Arx's guardian removes them; look again in a minute with: arx recover":
+        'Sin quitar todavía: {names}. Las quita el guardián de Arx; vuelve a mirar en un minuto con: arx recover',
+    'remove a version that Arx keeps of that folder, or all of them (all)':
+        'quitar una versión que Arx guarda de esa carpeta, o todas (all)',
+    'FOLDER':
+        'CARPETA',
+    'VERSION':
+        'VERSIÓN',
+    'ZFS did not let Arx hold it':
+        'ZFS no dejó que Arx la retuviera',
+    '{n} recovery version(s) of {root} are gone or changed, and it was not Arx: {names}':
+        '{n} versión(es) de recuperación de {root} ya no están o han cambiado, y no fue Arx: {names}',
+    'they are what brings the files back after an encryption, and an encryptor removes them first. Arx makes a new one at once; look at who was administering the server and at what is writing in that folder':
+        'son lo que devuelve los ficheros tras un cifrado, y un cifrador las quita antes de empezar. Arx hace una nueva en el acto; mira quién estaba administrando el servidor y qué está escribiendo en esa carpeta',
+    '{root} is on another volume now, and the recovery versions Arx kept of it are not there':
+        '{root} está ahora en otro volumen, y las versiones de recuperación que Arx guardaba de ella no están ahí',
+    'a disk made again, a restore or a rollback does this. If it was not you, look at who administered the server; Arx starts again with a new version':
+        'lo hace un disco rehecho, una restauración o una vuelta atrás. Si no fuiste tú, mira quién administró el servidor; Arx empieza otra vez con una versión nueva',
+    'they are what brings your files back after an encryption, so only Arx removes them, when they are old or an account asks: arx recover --drop <folder> <version|all>':
+        'son lo que devuelve tus ficheros tras un cifrado, así que solo las quita Arx, cuando son viejas o lo pide una cuenta: arx recover --drop <carpeta> <versión|all>',
+    'remove, change or write over the recovery versions Arx keeps':
+        'quitar, cambiar o reescribir las versiones de recuperación que guarda Arx',
+    '{who} asked Arx to remove recovery versions of {path}: {name}':
+        '{who} pidió a Arx quitar versiones de recuperación de {path}: {name}',
+    "the volume with Arx's recovery versions was unmounted: {paths}":
+        'se desmontó el volumen con las versiones de recuperación de Arx: {paths}',
+    'while it is unmounted Arx does not guard what is in it, and there are no new versions. If you unmounted it, nothing to do: Arx guards them again when it is mounted. If not, look at who was administering the server':
+        'mientras está desmontado, Arx no guarda lo que hay en él ni hace versiones nuevas. Si lo desmontaste tú, nada que hacer: Arx las guarda otra vez cuando se monte. Si no, mira quién estaba administrando el servidor',
 }
