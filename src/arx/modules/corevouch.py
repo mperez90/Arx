@@ -725,17 +725,18 @@ class Installs:
             began = time.monotonic()
             if began < self.later.get((pid, st[1]), (0.0,))[0] or (what := self.kind(pid)) is None:
                 continue
-            i = Install(pid, st[1], what[1])
+            i, unsure = Install(pid, st[1], what[1]), None
             try:
                 self.check(i, what[0])
             except Unknown as e:
-                if (pid, st[1]) not in self.adopted:
-                    self.later[pid, st[1]] = again(began), i.name, str(e)
-                    continue
+                unsure = str(e)
             except (Refused, OSError, ValueError) as e:
                 # el que ya comprobó el gate anterior sigue: a mitad de su instalación, el estado de dpkg ya es otro
                 i.why = None if (pid, st[1]) in self.adopted else str(e) or type(e).__name__
             if _stat(self.proc, pid) != st or self.kind(pid) != what:
+                continue                        # un hijo del gestor, que ya ejecuta otra cosa
+            if unsure is not None and (pid, st[1]) not in self.adopted:
+                self.later[pid, st[1]] = again(began), i.name, unsure
                 continue
             self.now[pid, st[1]] = i
             self.manager = i.name, pid

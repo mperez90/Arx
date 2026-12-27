@@ -346,11 +346,12 @@ class OrdinaryAccountTests(unittest.TestCase):
     def test_what_does_not_read_the_state_still_runs(self):
         from arx import cli
         for argv, name in ((["sigma", "test", "r.yml", "e.json"], "cmd_sigma"), (["witness", "serve"], "cmd_witness"),
-                           (["shell"], "cmd_shell")):
+                           (["shell"], "cmd_shell"), (["service", "status"], "cmd_service")):
             with self.subTest(argv), mock.patch.object(cli, name, return_value=0) as cmd:
                 self.assertEqual(self._run(argv), (0, "", ""))
                 cmd.assert_called_once()
-        self.assertEqual(self._run(["sigma", "list"])[0], 1)
+        for argv in (["sigma", "list"], ["service", "uninstall"]):
+            self.assertEqual(self._run(argv)[0], 1)
         for cmd, actions in cli.ANY_ACCOUNT.items():     # lo que nombra existe
             for a in actions or ():
                 with self.subTest(cmd=cmd, action=a), mock.patch("sys.stdout"), self.assertRaises(SystemExit) as r:

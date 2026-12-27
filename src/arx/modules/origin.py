@@ -385,8 +385,8 @@ _PT_REGS = {"x86_64": (112, 104), "aarch64": (0, 8)}        # el primer argument
 IOC_ENABLE, IOC_SET_BPF = 0x2400, 0x40042408
 
 
-def _kprobe(func: str, prog_fd: int) -> int:
-    """Un kprobe en esa función con el programa puesto; se quita al cerrar el descriptor."""
+def _kprobe(func: str, prog_fd: int, at_return: bool = False) -> int:
+    """Un kprobe en esa función (`at_return`: cuando vuelve) con el programa puesto; se quita al cerrar el descriptor."""
     import fcntl
     nr = _PERF_EVENT_OPEN.get(platform.machine())
     if nr is None:
@@ -395,7 +395,7 @@ def _kprobe(func: str, prog_fd: int) -> int:
         kind = int(f.read())
     name = ctypes.create_string_buffer(func.encode())
     attr = bytearray(136)
-    struct.pack_into("<II", attr, 0, kind, len(attr))
+    struct.pack_into("<IIQ", attr, 0, kind, len(attr), int(at_return))
     struct.pack_into("<QQ", attr, 56, ctypes.addressof(name), 0)
     libc = ctypes.CDLL(None, use_errno=True)
     libc.syscall.restype = ctypes.c_long

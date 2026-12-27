@@ -729,9 +729,14 @@ class EveryProgram(unittest.TestCase):
         with open(bpflsm.BTF_PATH, "rb") as f:
             hooks = landtrace.targets(bpflsm.BTF(f.read()))
         self.assertTrue({"file_open", "path_mknod", "path_rename"} <= set(hooks), sorted(hooks))
-        with self.every(*(landtrace.prog_name(h).decode() for h in hooks)):
-            trace = self.closing(landtrace.Trace("arx.service"))
-            self.assertEqual(len(trace.links), len(hooks))
+        real = bpflsm.BTF.find
+        for hidden in ((), ("hook_file_open",), tuple("hook_" + h for h in hooks)):     # en el BTF, o por quien los llama
+            apart = [h for h, (_tid, _params, caller) in hooks.items() if caller or "hook_" + h in hidden]
+            names = [landtrace.prog_name(h).decode() for h in hooks] + [landtrace.prog_name(h, "lr").decode() for h in apart]
+            with self.subTest(hidden=len(hidden)), self.every(*names), \
+                    mock.patch.object(bpflsm.BTF, "find", lambda btf, kind, name: None if name in hidden else real(btf, kind, name)):
+                trace = self.closing(landtrace.Trace("arx.service"))
+                self.assertEqual(len(trace.links), len(names))
 
     def test_bind_trace(self):
         with self.every("arx_bind"):

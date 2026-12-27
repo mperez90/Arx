@@ -1694,9 +1694,10 @@ def _parse(argv: list[str] | None) -> tuple[argparse.ArgumentParser, argparse.Na
 
 
 # Lo que tiene sentido sin leer el estado del Arx de este servidor: la consola (cada orden se mira por su cuenta), probar una
-# regla con un evento que se le da, y el testigo, que corre con su propia cuenta y su propia carpeta. None: con cualquier
-# acción. A lo demás se le dice que necesita root antes de empezar: sin leer el estado, una lista vacía no es una respuesta.
-ANY_ACCOUNT = {"shell": None, "sigma": ("test",),
+# regla con un evento que se le da, el testigo, que corre con su propia cuenta y su propia carpeta, y si el servicio está en
+# marcha, que lo dice systemd. None: con cualquier acción. A lo demás se le dice que necesita root antes de empezar: sin
+# leer el estado, una lista vacía no es una respuesta.
+ANY_ACCOUNT = {"shell": None, "sigma": ("test",), "service": ("status",),
                "witness": ("serve", "pair", "agents", "verify", "port-ok", "nat-ok", "isolate", "life")}
 
 
@@ -1704,7 +1705,7 @@ def _any_account(args: argparse.Namespace) -> bool:
     if args.cmd not in ANY_ACCOUNT:
         return False
     only = ANY_ACCOUNT[args.cmd]
-    return only is None or getattr(args, args.cmd + "_cmd", None) in only
+    return only is None or getattr(args, "saction" if args.cmd == "service" else args.cmd + "_cmd", None) in only
 
 
 def _closed(argv: list[str] | None) -> bool:

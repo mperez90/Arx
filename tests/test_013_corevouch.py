@@ -478,6 +478,17 @@ class TheInstallations(Tree):
         self.i.look(3)
         self.assertEqual((self.i.later, self.i.unsure), ({}, set()))
 
+    def test_a_child_that_already_runs_something_else_is_not_a_manager(self):
+        """Entre que se le reconoce y se le mira, el hijo del gestor ya ejecuta el guion: ni se apunta ni se dice."""
+        kinds = iter([("deb", "dpkg")])
+        self.start()
+        with mock.patch.object(self.i, "kind", lambda pid: next(kinds, None)), \
+                mock.patch.object(self.i, "check", side_effect=cv.Unknown("/usr/bin/dash")):
+            self.i.find()
+        self.end()
+        self.i.look(1)
+        self.assertEqual((self.i.later, self.i.now, self.told), ({}, {}, []))
+
     def test_the_wait_grows_with_what_it_cost(self):
         for spent, wait in ((0.0, cv.TICK_S), (2.0, 38.0)):
             with mock.patch.object(time, "monotonic", lambda: 100.0):
