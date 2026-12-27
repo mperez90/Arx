@@ -17389,4 +17389,19 @@ ES = {
         'se desmontó el volumen con las versiones de recuperación de Arx: {paths}',
     'while it is unmounted Arx does not guard what is in it, and there are no new versions. If you unmounted it, nothing to do: Arx guards them again when it is mounted. If not, look at who was administering the server':
         'mientras está desmontado, Arx no guarda lo que hay en él ni hace versiones nuevas. Si lo desmontaste tú, nada que hacer: Arx las guarda otra vez cuando se monte. Si no, mira quién estaba administrando el servidor',
+    # 0.1.3 · cryptprobe: por qué no se mira lo que responde libcrypt
+    "this processor is not supported": "este procesador no está admitido",
+    "the system password library (libcrypt) was not found":
+        "no se encontró la biblioteca de contraseñas del sistema (libcrypt)",
+    "this kernel does not publish its data types (BTF)": "este núcleo no publica sus tipos de datos (BTF)",
+    "this kernel does not offer user probes": "este núcleo no ofrece sondas de usuario",
+    "in this kernel a return probe could stop a program that uses a shadow stack":
+        "en este núcleo una sonda de vuelta podría parar un programa que usa pila en la sombra",
+    "in this kernel ({kernel}) a return probe could stop a program with a system call filter":
+        "en este núcleo ({kernel}) una sonda de vuelta podría parar un programa con un filtro de llamadas al sistema",
+    "it could not be checked that the probe is safe in this kernel ({kernel})":
+        "no se pudo comprobar que la sonda sea segura en este núcleo ({kernel})",
+    "the kernel did not accept it: {error}": "el núcleo no la aceptó: {error}",
+    "its own check did not see the answer it was waiting for": "su propia prueba no vio la respuesta que esperaba",
+    "sshd does not accept passwords": "sshd no acepta contraseñas",
 }

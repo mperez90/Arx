@@ -283,6 +283,8 @@ _ENTRIES = (
     StateFile("smb-monitors.json", "smbwatch"),   # R7: los monitores de Samba que declaró el operador
     # S4: si los rechazos de Samba se cuentan dentro de smbd, y si no, por qué
     StateFile("smbprobe.json", "smbprobe", lock="smbprobe"),
+    # 0.1.3 (libro de accesos): si se mira lo que responde libcrypt, y si no, por qué
+    StateFile("cryptprobe.json", "cryptprobe"),
     StateFile("release-sums", "repoindex", shape="dir"),   # R2: SHA256SUMS de las publicaciones, solo si verifican
     # N8: la cabecera rpm de una candidata de Arx, sellada al primer uso
     StateFile("self-rpm.json", "rpmtrust", lock="rpmtrust"),
