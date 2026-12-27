@@ -46,6 +46,7 @@ class Kernel(unittest.TestCase):
         self.held = {}
         for p in (mock.patch.object(nh, "_dump", self.dump), mock.patch.object(nh, "links", lambda: list(self.bpf)),
                   mock.patch.object(rootcheck, "bpf_prog_info", lambda i: self.progs.get(i)), mock.patch.object(rootcheck, "bpf_held", lambda *a, **k: self.held),
+                  mock.patch.object(rootcheck, "bpf_pinned", lambda *a, **k: {}),       # nada de lo fijado en el servidor de las pruebas
                   mock.patch.object(selfprotect, "arx_bpf_ids", lambda: {90}), mock.patch.dict(nh._now, programs=None, rules=None),
                   mock.patch.dict(nh._ids, clear=True), mock.patch.dict(rootcheck._state, bpf_seen={}, bpf_told=set())):
             p.start()

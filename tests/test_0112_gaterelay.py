@@ -18,6 +18,7 @@ import io  # noqa: E402
 import json  # noqa: E402
 import struct  # noqa: E402
 import sys  # noqa: E402
+import tempfile  # noqa: E402
 import unittest  # noqa: E402
 from unittest import mock  # noqa: E402
 
@@ -26,6 +27,17 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 from arx.modules import arxprog, bpflsm, gate, gaterelay, modguard, selfprotect  # noqa: E402
 
 SET = "/sys/fs/bpf/arx-sec-77"
+
+
+def setUpModule():
+    """El estado del relevo (/run/arx/gate-relay.json) es del servidor: pasadas como root, estas pruebas dejaban ahí el
+    suyo y el Arx que se instalara después lo leía como el de una actualización de verdad."""
+    d = tempfile.TemporaryDirectory()
+    unittest.addModuleCleanup(d.cleanup)
+    for f in (gaterelay.read_state, gaterelay.write_state):
+        p = mock.patch.object(f, "__defaults__", (os.path.join(d.name, "gate-relay.json"),))
+        p.start()
+        unittest.addModuleCleanup(p.stop)
 
 
 class ByteVM:
@@ -1262,6 +1274,8 @@ class RelayFindings(unittest.TestCase):
     def test_left_without_handing_over(self):
         self.assertEqual(self.findings({"phase": "left", "why": "unlocked", "at": 1}), [("high", "relay_left")])
         self.assertEqual(self.findings({"phase": "left", "why": "remove", "at": 1}), [])
+        self.assertEqual(self.findings({"phase": "left", "why": "shutdown", "at": 1}), [],
+                         "el final de un apagado: tras un soft-reboot el fichero de /run sigue ahí")
 
     def test_no_proof_late_unguarded_failed(self):
         self.assertEqual(self.findings({"phase": "holding", "since": 1, "late": True, "unguarded": True,
@@ -1438,6 +1452,18 @@ class EverythingLoadedBeforeThePackageChanges(unittest.TestCase):
         with mock.patch.object(upgrade_permit, "transaction_packages", lambda strict=False: []), \
                 mock.patch.object(gaterelay, "final_shutdown", lambda: False):
             self.assertEqual(gaterelay.decide(mock.Mock(decide=lambda: "package")), "remove")
+
+
+class TheStateOfTheServer(unittest.TestCase):
+    def test_these_tests_do_not_touch_it(self):
+        def stamp():
+            try:
+                return os.stat(gaterelay.STATE).st_mtime_ns
+            except OSError:
+                return None
+        before = stamp()
+        gaterelay.write_state({"phase": "left", "why": "x"})
+        self.assertEqual((stamp(), gaterelay.read_state().get("why")), (before, "x"))
 
 
 class ModuleGuardWhileArxCreates(unittest.TestCase):

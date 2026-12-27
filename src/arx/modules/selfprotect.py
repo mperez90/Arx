@@ -22715,7 +22715,8 @@ def relay_findings() -> list[dict]:
                               "server (keeps every code), or each account makes its code again with its 12 words:  "
                               "sudo arx account recover <name>. Look at:  journalctl -u arx-gate-relay"),
                     "fp_key": f"self_tamper|relay_stalled|{since}"})
-    elif phase == "left" and s.get("why") not in ("remove",):
+    elif phase == "left" and s.get("why") not in ("remove", "shutdown"):
+        # «shutdown» solo lo escribe al final de un apagado (gaterelay.final_shutdown): tras un soft-reboot, /run sigue
         out.append({"sev": "high", "kind": "self_tamper",
                     "detail": tr("Arx's relay left during an update without handing the protection over to the new "
                                  "gate ({why})", why=s.get("why") or "?"),
