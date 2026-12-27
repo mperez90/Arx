@@ -23,7 +23,7 @@ sys.path.insert(0, os.path.dirname(__file__))
 
 from arx import accounts  # noqa: E402
 from arx.console import auth as cauth  # noqa: E402
-from arx.modules import sandbox, yara  # noqa: E402
+from arx.modules import gate, sandbox, yara  # noqa: E402
 from test_0112_cuentas_consola import CPW  # noqa: E402
 from test_0112_cuentas_rev_consola import _Auth  # noqa: E402
 
@@ -86,7 +86,7 @@ class SystemYara(unittest.TestCase):
         self.assertIsNone(hits)
         self.assertEqual(seen, {})                                              # ni se lanza
         self.assertIn("no se pudo ejecutar sin privilegios", yara.last_text())
-        for kw in ({"uid": None}, {"arch": "riscv64"}, {"mnt": None}):          # sin uid libre; otra arquitectura; sin raíz
+        for kw in ({"uid": None}, {"arch": "mips64"}, {"mnt": None}):          # sin uid libre; otra arquitectura; sin raíz
             self.assertEqual(self.run_with((0, ""), **kw), (None, {}))
             self.assertEqual(yara.last()["why"], "unprivileged")
         hits, _seen = self.run_with((97, ""))
@@ -205,14 +205,15 @@ class SystemYara(unittest.TestCase):
 
 def _seccomp(prog: bytes, nr: int, arch: int, arg0: int = 0, arg1: int = 0, arg2: int = 0) -> int:
     """El filtro de llamadas (BPF clásico) ejecutado sobre un seccomp_data."""
-    data = struct.pack("<IIQ", nr, arch, 0) + struct.pack("<QQQ", arg0, arg1, arg2) + bytes(24)
-    ins = [struct.unpack_from("<HBBI", prog, i) for i in range(0, len(prog), 8)]
+    end = ">" if arch == yara.AUDIT_ARCH["s390x"] else "<"
+    data = struct.pack(f"{end}IIQ", nr, arch, 0) + struct.pack(f"{end}QQQ", arg0, arg1, arg2) + bytes(24)
+    ins = [struct.unpack_from("=HBBI", prog, i) for i in range(0, len(prog), 8)]
     a, pc = 0, 0
     for _ in range(1000):
         code, jt, jf, k = ins[pc]
         pc += 1
         if code == 0x20:
-            a = struct.unpack_from("<I", data, k)[0]
+            a = struct.unpack_from(f"{end}I", data, k)[0]
         elif code == 0x15:
             pc += jt if a == k else jf
         elif code == 0x35:
@@ -242,6 +243,36 @@ class Confinement(unittest.TestCase):
                                      (ARM, 220, yara.CLONE_THREAD, allow), (ARM, 220, 0, eperm),
                                      (0x40000003, 3, 0, eperm)):                                         # i386: todo
             self.assertEqual(_seccomp(f, nr, arch, arg0), want, (hex(arch), nr, arg0))
+
+    def test_every_architecture_has_its_numbers(self):
+        """Los de cada tabla del núcleo, y los mismos que usa el filtro del gate."""
+        f = yara.seccomp_filter()
+        eperm, allow, enosys = yara.SECCOMP_RET_ERRNO | 1, yara.SECCOMP_RET_ALLOW, yara.SECCOMP_RET_ERRNO | 38
+        #                 read write socket socketcall fork unlink unlinkat mkdirat open openat
+        tables = {"ppc64le": (3, 4, 326, 102, 2, 10, 292, 287, 5, 286), "s390x": (3, 4, 359, 102, 2, 10, 294, 289, 5, 288),
+                  "riscv64": (63, 64, 198, None, None, None, 35, 34, None, 56)}
+        for arch, (read, write, *no, opens, openat) in tables.items():
+            n = yara.AUDIT_ARCH[arch]
+            for nr in (read, write):
+                self.assertEqual(_seccomp(f, nr, n), allow, (arch, nr))
+            for nr in filter(None, no):
+                self.assertEqual(_seccomp(f, nr, n), eperm, (arch, nr))
+            for nr in (435, 437):
+                self.assertEqual(_seccomp(f, nr, n), enosys, (arch, nr))
+            for flags, want in ((0o2000000, allow), (0o1, eperm), (0o2, eperm), (0o101, eperm), (0o1000, eperm)):
+                self.assertEqual(_seccomp(f, openat, n, 0, 0o1, flags), want, (arch, flags))
+                if opens:
+                    self.assertEqual(_seccomp(f, opens, n, 0o1, flags), want, (arch, flags))
+        self.assertEqual(set(yara.AUDIT_ARCH), {a for a, v in gate.SECCOMP_ABIS.items() if v[0] & 0x80000000})
+        for arch, number in yara.AUDIT_ARCH.items():
+            other, _nr, calls = gate.SECCOMP_ABIS[arch]
+            self.assertEqual((number, yara.CLONE_NR[arch]), (other, calls["clone"]))
+            for name in ("fork", "vfork", "ptrace", "process_vm_readv", "process_vm_writev", "socket"):
+                if name in calls:
+                    self.assertEqual(_seccomp(f, calls[name], number), eperm, (arch, name))
+            at = gate.CLONE_FLAGS_ARG.get(arch, 0)
+            for flags, want in ((yara.CLONE_THREAD | 0x100, allow), (0x11, eperm)):
+                self.assertEqual(_seccomp(f, calls["clone"], number, *([0] * at + [flags])), want, (arch, flags))
 
     def test_b7_nothing_is_created_or_changed_by_its_path_and_files_open_only_to_read(self):
         f = yara.seccomp_filter()
