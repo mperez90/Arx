@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import os
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -40,10 +41,19 @@ def short_tmp(prefix: str = "g") -> str:
     return d
 
 
-def kill_agents(home: str) -> None:
+def kill_agents(home: str, wait: float = 20) -> None:
     """Para los procesos de gpg de ese GNUPGHOME (gpg-agent, keyboxd, dirmngr): si no, siguen vivos con sus sockets
-    después de la prueba y pueden volver a escribir en un directorio ya borrado."""
-    subprocess.run(["gpgconf", "--homedir", home, "--kill", "all"], capture_output=True)
+    después de la prueba y pueden volver a escribir en un directorio ya borrado. Con plazo y dos intentos: si el agente
+    se está cerrando justo entonces, gpg-connect-agent (hijo de gpgconf) espera una respuesta que ya no llega."""
+    for _ in range(2):
+        p = subprocess.Popen(["gpgconf", "--homedir", home, "--kill", "all"], stdin=subprocess.DEVNULL,
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+        try:
+            p.wait(timeout=wait)
+            return
+        except subprocess.TimeoutExpired:
+            os.killpg(p.pid, signal.SIGKILL)      # el grupo entero: el que espera es su hijo
+            p.wait()
 
 
 def rm_gnupg(home: str) -> None:
