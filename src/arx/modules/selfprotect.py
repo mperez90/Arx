@@ -15303,10 +15303,11 @@ IDS_FILE = "arx-bpf-ids.json"
 
 
 PUBLISH_EVERY_S = 60.0
-_published: dict = {"ids": None, "at": 0.0, "loading": -1e9, "last": None}
+_published: dict = {"ids": None, "at": 0.0, "loading": -1e9, "last": None, "more": False}
 _publishing = threading.Lock()
 PUBLISH_LOADING_S = 0.25     # mientras carga: cada escritura llega al disco
 GATE_LOADING_S = 5.0         # entre dos escrituras de un gate que está cargando
+GATE_LOAD_MAX_S = 60.0       # lo que vale, desde que se escribió, que la lista diga que faltan
 
 
 def _zfs_dev_ok(d) -> bool:
@@ -15321,18 +15322,19 @@ def _zfs_dev_ok(d) -> bool:
         return False
 
 
-def _publish_ids(ids, now: float | None = None) -> None:
+def _publish_ids(ids, now: float | None = None, more: bool = False) -> None:
     """Los ids de los programas y mapas de Arx, para que las comprobaciones de Arx no los pidan (lo negaría el núcleo
     a la CLI, que no es un proceso del servicio). rc12: los mismos ids no se reescriben cada 2 s (0,3 ms): al cambiar,
-    al momento; si no, una vez por minuto (por si alguien borró el fichero)."""
+    al momento; si no, una vez por minuto (por si alguien borró el fichero). `more`: el gate sigue cargando y la lista lo dice."""
     now = time.monotonic() if now is None else now
     ids = frozenset(int(i) for i in ids)
-    if ids == _published["ids"] and 0 <= now - _published["at"] < PUBLISH_EVERY_S:
+    if ids == _published["ids"] and more == _published.get("more", False) and 0 <= now - _published["at"] < PUBLISH_EVERY_S:
         return
     try:
         from arx.modules import ownprogs
-        config.write_json(config.state_dir() / IDS_FILE, {"boot": ownprogs.boot_id(), "ids": sorted(ids)})
-        _published.update(ids=ids, at=now)
+        config.write_json(config.state_dir() / IDS_FILE, {"boot": ownprogs.boot_id(), "ids": sorted(ids),
+                                                            **({"more": True} if more else {})})
+        _published.update(ids=ids, at=now, more=more)
     except OSError:
         pass
 
@@ -15364,7 +15366,7 @@ def _publish_more() -> None:
     """Lo publicado y lo que lleva cargado este proceso."""
     from arx.modules import bpflsm
     with contextlib.suppress(OSError, config.LockTimeout):
-        _publish_ids(gate_ids() | set(bpflsm.loaded))
+        _publish_ids(gate_ids() | set(bpflsm.loaded), more=True)
 
 
 def gate_publishing() -> bool:
@@ -15373,6 +15375,19 @@ def gate_publishing() -> bool:
         return 0 <= time.time() - os.stat(config.state_dir() / IDS_FILE).st_mtime < GATE_LOADING_S
     except OSError:
         return False
+
+
+def gate_loading() -> bool:
+    """¿Dice la lista del gate que aún le faltan programas por apuntar? Con el disco cargado, escribir cada una puede
+    tardar segundos."""
+    from arx.modules import ownprogs
+    path = config.state_dir() / IDS_FILE
+    try:
+        d, age = config.read_json(path, {}), time.time() - os.stat(path).st_mtime
+    except OSError:
+        return False
+    return isinstance(d, dict) and d.get("more") is True and d.get("boot") == ownprogs.boot_id() \
+        and 0 <= age < GATE_LOAD_MAX_S
 
 
 def arx_bpf_ids() -> set[int]:

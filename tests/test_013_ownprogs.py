@@ -15,7 +15,7 @@ os.environ["ARX_LANG"] = "es"
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
 
 from arx import config, obstime
-from arx.modules import bpflsm, ownprogs, pkgdb, selfprotect
+from arx.modules import bpflsm, ownprogs, pkgdb, rootcheck, selfprotect
 
 GET = ownprogs.BPF_PROG_GET_FD_BY_ID
 
@@ -186,6 +186,40 @@ class Programs(unittest.TestCase):
                 last.join(10)
         self.assertEqual(self.other(), set(range(101, 121)))
         self.assertIsNone(selfprotect._published["last"])
+
+    def test_the_list_says_when_more_are_coming(self):
+        self.assertFalse(selfprotect.gate_loading())
+        with mock.patch.object(pkgdb, "NO_PROCESSES", True):
+            self.arx()
+        self.assertTrue(selfprotect.gate_loading())
+        now = time.monotonic()
+        selfprotect._publish_ids({101}, now=now)           # ya los tiene todos: los mismos, y la lista deja de decirlo
+        self.assertFalse(selfprotect.gate_loading())
+        selfprotect._publish_ids({101}, now=now, more=True)
+        old = time.time() - selfprotect.GATE_LOAD_MAX_S - 1    # un gate que se quedó a medias no aplaza nada
+        os.utime(config.state_dir() / selfprotect.IDS_FILE, (old, old))
+        self.assertFalse(selfprotect.gate_loading())
+        selfprotect._publish_ids({101, 102}, more=True)
+        self.boot = "b"
+        self.assertFalse(selfprotect.gate_loading())
+
+    def test_a_program_is_judged_once_the_gate_has_listed_them_all(self):
+        """Con la lista a medias, uno que no está en ella se mira en la pasada siguiente; con la lista entera, ya."""
+        info = {"type": "lsm", "name": "x", "calls": [1], "uid": 0}
+
+        def look():
+            with mock.patch.object(bpflsm, "loaded", set()):
+                return [f["target"]["id"] for f in rootcheck.check_bpf(held=False)]
+
+        with mock.patch.multiple(rootcheck, bpf_prog_ids=lambda: [102, 900], bpf_prog_info=lambda i: {"id": i, **info},
+                                 kallsyms=lambda _w: {"a": 1}, helper_names=lambda *_a: ["bpf_send_signal"]), \
+                mock.patch.dict(rootcheck._state, {"bpf_seen": {}, "bpf_told": set()}), \
+                mock.patch.object(ownprogs, "SETTLE_S", 0.0):
+            selfprotect._publish_ids({101}, more=True)
+            self.assertEqual(look(), [])
+            selfprotect._publish_ids({101, 102})
+            self.assertEqual(look(), [900])
+            self.assertEqual(look(), [])
 
     def test_a_file_that_is_not_what_arx_writes(self):
         for d in ([], [1, 2], {"boot": "a"}, {"boot": "a", "programs": [1]}, {"boot": "a", "programs": {"x": 1}},

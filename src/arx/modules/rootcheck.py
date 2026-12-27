@@ -528,6 +528,15 @@ def bpf_held(proc_root: str = PROC, links: bool = False) -> dict[int, list[int]]
     return out
 
 
+def _gate_loading() -> bool:
+    try:
+        from arx.modules import selfprotect
+        return selfprotect.gate_loading()
+    except Exception as err:  # noqa: BLE001
+        vitals.swallowed("rootcheck._gate_loading", err)
+        return False
+
+
 def _settled(unknown: set[int]) -> set[int]:
     """Los que resultan ser de Arx al volver a leer su lista (ownprogs.settled)."""
     if not unknown:
@@ -566,9 +575,13 @@ def check_bpf(own_pids: set[int] | None = None, held: bool = True) -> list[dict]
         seen[i] = info
         if bad := helper_names(info["calls"], syms) if syms else []:
             found[i] = (info, bad)
+    loading = _gate_loading() if found else False
     ours = _settled(set(found))                  # el gate los publica según los carga: puede que justo ahora
+    late = set(found) - ours if loading or found and _gate_loading() else set()
+    for i in late:                               # aún no los apuntó todos: se juzga en la pasada siguiente
+        seen.pop(i, None)
     for i, (info, bad) in found.items():
-        if i not in ours:
+        if i not in ours and i not in late:
             _state["bpf_told"].add(i)
             out.append(_finding(
                 "rootkit_bpf", "crit" if "bpf_probe_write_user" in bad or "bpf_override_return" in bad else "high",
