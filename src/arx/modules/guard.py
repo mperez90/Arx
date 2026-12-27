@@ -550,6 +550,7 @@ def _integrity_drift(base: dict, include_suid: bool) -> list[dict]:
                                                    f"integrity|cambió {g} desde el sellado de la línea base|"
                                                    f"{legacy_now.get(g)}"))
     own, skip = _own_artifacts()
+    own.update(integrity.package_files(now_files))   # los complementos de dnf que trae el paquete de esta versión
     found, adopt = integrity.drift(files, now_files, own, vault_read=response.vault_copy,
                                    skip=skip | skip_legacy, writers=sensors.authors_of,
                                    package_wrote=_package_wrote, package_enabled=_package_enabled,
