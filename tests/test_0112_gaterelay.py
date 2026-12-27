@@ -24,7 +24,7 @@ from unittest import mock  # noqa: E402
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
-from arx.modules import arxprog, bpflsm, gate, gaterelay, keepguard, modguard, selfprotect  # noqa: E402
+from arx.modules import arxprog, bpflsm, gate, gaterelay, keepguard, modguard, selfprotect, treeops  # noqa: E402
 
 SET = "/sys/fs/bpf/arx-sec-77"
 
@@ -341,7 +341,8 @@ class GuardianLeavesTheRelay(unittest.TestCase):
                 (selfprotect, "_set_not_arx_seen", lambda path, why: self.calls.append(("not arx", path))),
                 (selfprotect, "_release_gate_backend", lambda path: self.calls.append(("release", path))),
                 (selfprotect, "_relay_failed", lambda paths, why: self.calls.append(("failed", why))),
-                (selfprotect, "_guard_registered", lambda path: path in sets)):
+                (selfprotect, "_guard_registered", lambda path: path in sets),
+                (treeops, "_left", list(treeops._left)), (treeops, "_known", list(treeops._known))):
             p = mock.patch.object(obj, name, fn)
             p.start()
             self.addCleanup(p.stop)

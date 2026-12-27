@@ -218,7 +218,10 @@ class Views(Base):
             (self.root / p).parent.mkdir(parents=True, exist_ok=True)
             (self.root / p).write_bytes(t)
         self.hide: set[str] = set()
-        for p in (mock.patch.object(coldref, "_scan", self.scan), mock.patch.object(coldref, "MARGIN_S", 0),
+        # la raíz de aquí es una carpeta: lo que tenga montado la máquina (en un contenedor, un overlay en /) no es suyo
+        for p in (mock.patch.object(coldref.Live, "mounts", return_value={}),
+                  mock.patch.object(coldref.Live, "owners", return_value={}),
+                  mock.patch.object(coldref, "_scan", self.scan), mock.patch.object(coldref, "MARGIN_S", 0),
                   mock.patch.object(witness, "_SOURCE", ["service"]), mock.patch.object(coldref, "_flush")):
             p.start()
             self.addCleanup(p.stop)

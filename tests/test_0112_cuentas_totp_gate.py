@@ -593,6 +593,13 @@ class V0c8_PinnedSecretsInTheGate(_Held):
 
 
 class V0c8_TheGuardianHandsOver(_Held):
+    def setUp(self):
+        super().setUp()
+        for name in ("_left", "_known"):      # «este guardián ya se va» es de todo el proceso: no pasa a otras pruebas
+            p = mock.patch.object(treeops, name, list(getattr(treeops, name)))
+            p.start()
+            self.addCleanup(p.stop)
+
     def test_while_the_gate_waits_its_accounts_are_not_compared(self):
         st = {"started": 123.0, "accounts": "otra", "totp_wait": True}
         with mock.patch.object(selfprotect, "secrets_handover", lambda s: []) as _h:
