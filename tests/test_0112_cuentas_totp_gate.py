@@ -768,9 +768,9 @@ class V0c8_GoingBackKeepsTheSecrets(_Held):
         el secreto del superadmin."""
         from test_0112_cuentas_gate import AKEY
         self.held_and_scrubbed()
-        creds = self.login("ana", AKEY, "configure", "authorize-upgrade --to 0.1.2rc1", creds=True)
+        creds = self.login("ana", AKEY, "configure", "authorize-upgrade --to 0.1.1.1", creds=True)
         self.assertIsNotNone(creds)
-        r = self.ask({"op": "permit", "grant": creds.gate["grant"], "what": "downgrade", "to": "0.1.2rc1"})
+        r = self.ask({"op": "permit", "grant": creds.gate["grant"], "what": "downgrade", "to": "0.1.1.1"})
         self.assertEqual(r.get("totp"), {"ana": self.secrets["ana"]})
 
     def test_when_the_permit_ends_the_cost_goes_back_up(self):
@@ -800,7 +800,8 @@ class V0c8_GoingBackKeepsTheSecrets(_Held):
         with mock.patch("arx.__version__", "0.1.2"):
             self.assertFalse(selfprotect.totp_back_for("0.1.2"))
             self.assertFalse(selfprotect.totp_back_for("0.1.3"))
-            self.assertTrue(selfprotect.totp_back_for("0.1.2rc4"))       # una candidata puede ser de antes
+            for rc in ("0.1.2rc1", "0.1.2rc4", "0.1.2~rc4", "0.1.2-0.rc4.fc42", "0.1.3rc1"):   # sus candidatas también
+                self.assertFalse(selfprotect.totp_back_for(rc), rc)
             self.assertTrue(selfprotect.totp_back_for("0.1.1.1"))
             self.assertFalse(selfprotect.totp_back_for("nope"))
         for running in ("0.1.1.1", "0.1.2rc4", "0.1.2", "0.1.3"):   # solo cuenta la de destino, se llame como se llame

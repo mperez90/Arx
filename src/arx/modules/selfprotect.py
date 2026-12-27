@@ -4824,9 +4824,9 @@ def _sealed_why(err: BaseException, retry: bool) -> str:
 
 TOTP_AAD = b"arx-gate-totp-v2"
 TOTP_PRINT_LOCKED = "locked"   # S1: la huella de una cuenta que tiene que rehacer su código (ninguna semilla la da)
-# Desde esta versión los secretos TOTP viven con el gate (664c069, 0.1.2). Bajar a una anterior (también a una
-# candidata de 0.1.2, que puede ser de antes) necesita tenerlos otra vez en secrets.json.
-TOTP_IN_GATE_SINCE = "0.1.2"
+# Desde esta versión los secretos TOTP viven con el gate (664c069; todas las candidatas de 0.1.2 lo llevan, desde la
+# primera). Bajar a una anterior necesita tenerlos otra vez en secrets.json.
+TOTP_IN_GATE_SINCE = "0.1.2rc1"
 
 
 def totp_back_for(to: str | None) -> bool:

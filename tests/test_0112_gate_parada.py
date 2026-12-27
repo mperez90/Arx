@@ -982,8 +982,7 @@ class TheSameVersionAgain(_Env):
 
     def test_the_codes_secrets_stay_with_the_gate(self):
         """Solo por la versión de destino: también cuando la que corre se llama como una anterior."""
-        with mock.patch.object(selfprotect, "TOTP_IN_GATE_SINCE", "0.1.2"), \
-                mock.patch("arx.__version__", "0.1.1.1"):
+        with mock.patch("arx.__version__", "0.1.1.1"):
             self.assertTrue(selfprotect.totp_back_for("0.1.0"))
             self.assertTrue(selfprotect.totp_back_for("0.1.1.1"))
             self.assertFalse(selfprotect.totp_back_for("0.1.2"))
