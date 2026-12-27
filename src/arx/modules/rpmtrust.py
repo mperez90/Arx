@@ -154,8 +154,11 @@ def _key_files(spec: str, variables: dict[str, str] | None = None) -> list[str]:
 def _ini(path: str) -> configparser.ConfigParser | None:
     cp = configparser.ConfigParser(interpolation=None, strict=False)
     try:
-        cp.read(path, encoding="utf-8")
-    except (configparser.Error, OSError, UnicodeDecodeError):
+        with open(path, encoding="utf-8", errors="replace") as f:     # un nombre en otra codificación no quita las claves
+            cp.read_file(f)
+    except FileNotFoundError:
+        pass
+    except (configparser.Error, OSError):
         return None
     return cp
 

@@ -14995,7 +14995,15 @@ def arx_bpf_ids() -> set[int]:
     los de este mismo."""
     from arx.modules import bpflsm, ownprogs
     own = ownprogs.known() | bpflsm.loaded
-    d = config.read_json(config.state_dir() / IDS_FILE, {})
+    path = config.state_dir() / IDS_FILE
+    d = config.read_json(path, {})
+    if isinstance(d, list):
+        # un gate de la versión anterior, que sigue hasta su relevo, publica la lista sola: vale mientras la renueve
+        try:
+            age = time.time() - os.stat(path).st_mtime
+        except OSError:
+            return own
+        d = {"boot": ownprogs.boot_id(), "ids": d} if 0 <= age < min(2 * PUBLISH_EVERY_S, time.monotonic()) else {}
     if not isinstance(d, dict) or d.get("boot") != ownprogs.boot_id():     # los de otro arranque son ya otros programas
         return own
     try:

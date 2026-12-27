@@ -269,10 +269,12 @@ def cmd_authorize_upgrade(args: argparse.Namespace) -> int:
     if getattr(args, "mark_refused", False):
         return 0 if up.mark_refused() else 1   # B1: que el gate anote la transacción cuya bajada no apartó a Arx
     if args.check == "step":
-        # el gancho de dpkg, antes de cada operación: el gate comprueba a ese dpkg antes de que empiece (corevouch). No decide
+        # el gancho de dpkg, antes de cada operación: el gate comprueba a ese dpkg antes de que empiece (corevouch). No decide.
+        # 124, como `timeout`: se agotó el plazo, y el gancho no vuelve a esperar en esta transacción
         from arx.modules import corevouch, selfprotect
+        since = time.monotonic()
         selfprotect.ask_gate({"op": "package_step"}, timeout=corevouch.ASKED_S + 1)
-        return 0
+        return 124 if time.monotonic() - since >= corevouch.ASKED_S else 0
     if args.check == "scripts":
         # 0.1.3: el gancho de dpkg, cuando hay guiones de paquetes posteriores a la última mirada. Avisa y no decide
         import sys

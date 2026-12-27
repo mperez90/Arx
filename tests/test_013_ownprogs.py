@@ -6,6 +6,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -70,6 +71,14 @@ class Programs(unittest.TestCase):
         with mock.patch.object(bpflsm, "loaded", set()), mock.patch.object(ownprogs, "_checked", set()):
             return selfprotect.arx_bpf_ids()
 
+    def test_the_list_of_an_earlier_gate_counts_while_it_renews_it(self):
+        f = config.state_dir() / selfprotect.IDS_FILE
+        f.write_text("[7, 8]")
+        self.assertEqual(self.other(), {7, 8})
+        old = time.time() - 3 * selfprotect.PUBLISH_EVERY_S
+        os.utime(f, (old, old))
+        self.assertEqual(self.other(), set())
+
     def test_another_process_knows_them_after_the_one_that_loaded_them_is_gone(self):
         self.arx(2)
         self.assertEqual(self.other(), {101, 102})
@@ -123,7 +132,7 @@ class Programs(unittest.TestCase):
         for d in ([], [1, 2], {"boot": "a"}, {"boot": "a", "programs": [1]}, {"boot": "a", "programs": {"x": 1}},
                   {"boot": "a", "programs": {"1": None}}):
             config.write_json(config.state_dir() / ownprogs.FILE, d)
-            config.write_json(config.state_dir() / selfprotect.IDS_FILE, d)
+            config.write_json(config.state_dir() / selfprotect.IDS_FILE, ["x"] if isinstance(d, list) else d)
             self.assertEqual(self.other(), set(), d)
 
     def test_a_program_that_was_not_loaded_is_not_noted(self):

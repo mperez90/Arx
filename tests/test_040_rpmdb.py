@@ -473,12 +473,16 @@ class Keys(unittest.TestCase):
                 os.makedirs(os.path.dirname(p), exist_ok=True)
                 with open(p, "w", encoding="utf-8") as f:
                     f.write(text.replace("%s", d))
+            with open(f"{d}/etc/a.repo", "ab") as f:      # un nombre en latin-1 no quita las claves de ese fichero
+                f.write(b"[latin]\nname=Espa\xf1a\ngpgcheck=1\n")
             with mock.patch.object(rpmtrust, "DNF_CONF", (f"{d}/dnf.conf",)), \
                     mock.patch.object(rpmtrust, "REPO_DIRS", (f"{d}/etc", f"{d}/distro", f"{d}/usr")), \
                     mock.patch.object(rpmtrust, "OVERRIDE_DIRS", (f"{d}/over", f"{d}/usrover")), \
                     mock.patch.object(rpmtrust, "DNF_VAR_DIRS", (f"{d}/vars",)):
                 self.assertEqual({r["id"]: r["checked"] for r in rpmtrust.enabled_repos()},
-                                 {"in-conf": True, "one": True, "plain": False, "lab-9": False, "fedora": True, "testing": True})
+                                 {"in-conf": True, "one": True, "plain": False, "lab-9": False, "fedora": True, "testing": True,
+                                  "latin": True})
+                self.assertIsNotNone(rpmtrust._ini(f"{d}/missing"))
                 self.assertEqual(rpmtrust.repo_key_files(), [f"{d}/key", f"{d}/key-9"])
                 self.assertEqual([r["what"].split("]")[0] + "]" for r in rpmtrust.unsigned_repos()], ["[plain]", "[lab-9]"])
 

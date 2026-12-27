@@ -1120,5 +1120,9 @@ class Vouch:
                 wait = self.step(time.monotonic())
             except Exception as err:  # noqa: BLE001 - lo que llevan los mapas sigue puesto; en la vuelta siguiente, otra vez
                 vitals.swallowed("corevouch.step", err)
-            if self.wake.wait(wait):
-                self.soon = time.monotonic() + SOON_S
+            try:
+                if self.wake.wait(wait):
+                    self.soon = time.monotonic() + SOON_S
+            except Exception as err:  # noqa: BLE001 - sin avisos se mira a cada vuelta: quien espera respuesta la tiene
+                vitals.swallowed("corevouch.wait", err)
+                time.sleep(TICK_S)
