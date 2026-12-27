@@ -8,7 +8,8 @@ of that network:
   the arrival time) and stores them in D1;
 - the authority (the NAS) exports everything, paginated, and does the rest: eligibility, the draw, the count and the
   publication;
-- it **does not** draw juries, count votes or sign anything. It holds no signing key.
+- it **does not** draw juries or count votes. Since 0.1.3 it also signs what the authority publishes, with a key of its
+  own, when its own data backs it (see [Second signature](#second-signature-013)).
 - 0.1.2 (L3-3): before it lets a vote in, it checks the published panels as every Arx does: the master's delegation for
   the authority key (in force, for this `NET`, not revoked in the master's latest list it holds), that key's signature on
   `network-panels.json` and the page's sha256 against the index. Anything that does not add up leaves the case without a
@@ -48,6 +49,8 @@ Bodies are limited to 16 KB (2 MiB for `/samples`).
 | `POST /network/v1/alerts` | `arx-alerts-v1` | The owner's alert channel: `op` is `url`, `telegram`, `test`, `off` or `status`. Only for a server that has a contact. |
 | `POST /network/v1/tg` | – | The Telegram bot's webhook: only with the header secret `TG_WEBHOOK_SECRET`. |
 | `POST /network/v1/revocations` | `arx-revocations-v1` | 0.1.2 (L3-3): only for `MASTER_PUBKEY` (checked before the signature): the master key's whole signed revocation list (`revocations`, sealed by the master itself), stored as `network-revocations.json` if its `serial` is higher (an older one → `409 stale`; `issued` in the future → 400). The second path of revocations, independent of the NAS. |
+| `POST /network/v1/relay-delegation` | `arx-relay-delegation-v1` | 0.1.3: only for `MASTER_PUBKEY`: the master's delegation for this relay's signing key (at most 30 days). It must name the key of `RELAY_SIGN_KEY`; an older `serial` → `409 stale`. |
+| `GET /vaccines/network-log-<k>.json` | – | 0.1.3: page `k` of the public log, 512 entries each (the last one, partial). |
 | `GET /vaccines/<name>` | – | One of those files (indexes and pages), byte for byte as published (`Cache-Control: public, max-age=60`), or 404. Receivers verify the signature inside (a page through the sha256 its signed index carries); the Worker does not interpret it. |
 | `GET /network/v1/stats` | – | Public counts, no identities: `online_3h`, `online_24h`, `nodes`, `reports_24h` (cached 60 s). |
 | `/reports/*` | – | `410 {"error": "gone: update Arx"}` (the endpoint of earlier releases). |
@@ -88,6 +91,31 @@ longer reads the day's rows. The network endpoints (`beat`, `report`, `samples`,
 their previous `COUNT(*)` queries while the database lacks migration `0005_canaries.sql`. The daily cron deletes echoes
 after 7 days, expired canaries (day granularity), expired counters and picked-up tickets after 7 days. Sealing costs
 ~2-3 ms of CPU per echo.
+
+## Second signature (0.1.3)
+
+An index (`network.json`, `network-panels.json`, `network-pool.json`) needs two signatures: the authority's and this
+relay's. The master key delegates each one separately, so neither is enough alone.
+
+- **What it checks.** The pool snapshot lists nodes it has heard, from the network it saw, on enough different days, and
+  there is one snapshot per hour. For each case it repeats the draw (`src/jury.js`, the same rules as
+  `src/arx/jury.py`, with shared vectors in `tests/vectors/jury.json`) with that hour's snapshot and drand's round, and
+  checks that the votes came through it. A case it cannot back is named in `out` and servers skip only that one; a case
+  still waiting for data is `pending` and the authority uploads the index again in its next cycle.
+- **What it adds.** `relay: {delegation, sign, log}` beside the authority's signature. Earlier versions of Arx ignore it.
+- **The public log.** Each signed document is an entry `[n, name, sha256, at]` of a hash chain,
+  `h(n) = sha256("arx-netlog-v1" ‖ h(n-1) ‖ entry)` (`tests/vectors/netlog.json`). The last 64 entries travel in every index
+  and the signed head in the answer to every heartbeat, so comparing them costs no request.
+- **Cost.** Every publication stays within the 50 D1 queries of the free plan (the tests count them); nothing in the scheduled jobs but the purge.
+- **Without** the secret, its delegation or migration `0007_cosign.sql`, everything is served as before, unsigned.
+
+```sh
+python3 tools/vaccines/feed.py relay-keygen --out DIR          # prints the public key only
+cd tools/network-worker && wrangler secret put RELAY_SIGN_KEY < DIR/arx-relay.key
+```
+
+`MASTER_PUBKEY` must be set. The order of the whole deployment, the date from which both signatures are required and how
+to change this key (also after restoring the database: the log must not go back) are in `tools/network/README.md`.
 
 ## Life key (0.1.3)
 
@@ -180,7 +208,7 @@ wrangler deploy
 ```
 
 From 0.1.2 to 0.1.3 the migration is `0006_life.sql`, with the `ALERT_KEY` secret and the second cron
-(`*/5 * * * *`). Deploy the relay before publishing the version: a server that finds no `/network/v1/life` asks again
+(`*/5 * * * *`), and `0007_cosign.sql` for the second signature. Deploy the relay before publishing the version: a server that finds no `/network/v1/life` asks again
 only every 6 hours, and until then nobody follows it. Everything else works the same meanwhile.
 
 For the canary echoes (0.1.2) the migration is `0005_canaries.sql` (`0003` and `0004` are the anchors and genesis

@@ -1,0 +1,37 @@
+{
+ "note": "h(0) = sha256('arx-netlog-v1:' + net); h(n) = sha256('arx-netlog-v1' || h(n-1) || canonical({at, doc, n, name}))",
+ "net": "prod",
+ "entries": [
+  [
+   1,
+   "network-pool.json",
+   "a2a5535cfd14b3dda3d8bed1245906ada835711fbf387e8ea6c77a077a578801",
+   1796371260
+  ],
+  [
+   2,
+   "network.json",
+   "d7926eae4093ccabac73554e0c9f7407f335a348b763ecde6f9b2aa1605158f2",
+   1796371320
+  ],
+  [
+   3,
+   "network-panels.json",
+   "b5d646c945342a80273f4c52ba9f2f4025f323ba3c9e8a13f40b9cdbefba7032",
+   1796371380
+  ],
+  [
+   4,
+   "network.json",
+   "ac6eed1d9f1878bab3d01f2796f34b438eefe1dcfcb182147a7f23c17d7531e6",
+   1796371440
+  ]
+ ],
+ "heads": [
+  "06af90ae0aa39e4d543903674407a69bbfb2f8dbb5e94a5f0a814ccfe24f6b50",
+  "296b4421fb27cb537becd6fd910e0fecff1e2b48f48b9e2a4ac73f5373f5f51d",
+  "14642f34c7edca2f986d2a3cb3e812844a4f796a9c66c719d64e1a5d15e820fc",
+  "349aed322dcd14ed2fb0c72e2a910bba1aa262ba6f0beb3dd9bcb8c66cd8c46b",
+  "0d4893f505821c6c4a223ebdd6429a036042aa3335a4bb4e428e997811f174d3"
+ ]
+}

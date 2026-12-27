@@ -17344,4 +17344,35 @@ ES = {
         'en más de {k} destinos distintos ({n} de esas veces, en los que vinieron después)',
     'on {k} different targets':
         'en {k} destinos distintos',
+    # relaylog (0.1.3 · la segunda firma de la red y su registro)
+    "the Arx network's public log has two different histories at entry {n} (known here {a}, now shown {b}): someone may be showing this server a different network from the one the others see. Nothing already applied changes. Compare the entry with another of your servers (arx network status) and report it to ASL: both signed heads are kept in {path}":
+        'el registro público de la red de Arx tiene dos historias distintas en la entrada {n} (conocida aquí {a}, ahora se enseña {b}): alguien puede estar enseñando a este servidor una red distinta de la que ven los demás. Lo ya aplicado no cambia. Compara la entrada con otro de tus servidores (arx network status) y avisa a ASL: las dos cabezas firmadas quedan en {path}',
+    "the Arx network's public log does not show entries {a} to {b}, so this server cannot check that what it knew continues in what it sees now. Nothing already applied changes. Compare with another of your servers (arx network status); if they differ, report it to ASL":
+        'el registro público de la red de Arx no enseña las entradas {a} a {b}, así que este servidor no puede comprobar que lo que conocía continúa en lo que ve ahora. Lo ya aplicado no cambia. Compáralo con otro de tus servidores (arx network status); si no coinciden, avisa a ASL',
+    "it lacks the relay's signature, required since {date}":
+        'le falta la firma del relevo, exigida desde el {date}',
+    "the network's public log shows two histories":
+        'el registro público de la red enseña dos historias',
+    "the relay's own data does not back it":
+        'los datos del propio relevo no lo sostienen',
+    "the relay's signature is not valid":
+        'la firma del relevo no es válida',
+    'relay key revoked by ASL':
+        'llave del relevo revocada por ASL',
+    'two different histories at entry {n}: see arx status':
+        'dos historias distintas en la entrada {n}: mira arx status',
+    'not seen yet':
+        'aún no visto',
+    'entry {n} ({h}), checked {t}':
+        'entrada {n} ({h}), comprobada {t}',
+    'two signatures required':
+        'dos firmas exigidas',
+    'two signatures required from {date}':
+        'dos firmas exigidas desde el {date}',
+    '{n} stretch(es) still to check':
+        '{n} tramo(s) por comprobar',
+    '  public log     {v}':
+        '  registro       {v}',
+    "this server and {other} see two different histories of the Arx network's public log (entry {n}): someone may be showing one of them a different network. What they had applied does not change. Compare arx network status on both and report it to ASL":
+        'este servidor y {other} ven dos historias distintas del registro público de la red de Arx (entrada {n}): alguien puede estar enseñando a uno de ellos una red distinta. Lo que ya habían aplicado no cambia. Compara arx network status en los dos y avisa a ASL',
 }

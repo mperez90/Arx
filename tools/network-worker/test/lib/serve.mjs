@@ -7,7 +7,10 @@ import { handle } from "../../src/index.js";
 import { D1 } from "./d1.mjs";
 
 const env = { DB: new D1(), NET: "lab", NAS_PUBKEY: process.argv[2], PREFIX_KEY: "local-test-only",
-  CANARY_ZONES: process.argv[3], CANARY_POW_BITS: process.argv[4] || "4", CANARY_ISOLATION: "paid" };
+  CANARY_ZONES: process.argv[3], CANARY_POW_BITS: process.argv[4] || "4", CANARY_ISOLATION: "paid",
+  // 0.1.3 · la segunda firma (tests/test_013_netlog_e2e.py): la maestra y la llave del relevo, de pruebas
+  ...(process.env.TEST_MASTER_PUBKEY ? { MASTER_PUBKEY: process.env.TEST_MASTER_PUBKEY } : {}),
+  ...(process.env.TEST_RELAY_SIGN_KEY ? { RELAY_SIGN_KEY: process.env.TEST_RELAY_SIGN_KEY } : {}) };
 
 const server = http.createServer(async (req, res) => {
   const chunks = [];

@@ -625,6 +625,7 @@ EVENT_KINDS: frozenset[str] = frozenset({
     "hold_reapplied", "identity_refused", "identity_unlocked", "incident", "intel_key_rejected", "intel_off",
     "intel_report_off", "intel_report_on", "intel_reported", "intrusion_brake", "landlock_followed",
     "landlock_healed", "lock_reapplied", "lockout_accepted", "log_flooded", "log_foreign_file", "net_blocked", "network_error",
+    "network_log_fork",   # 0.1.3: the network's public log contradicts what this host knew
     "notify_result", "operator_action", "operator_block", "orphan_released", "pending_linked", "pidfd_fallback",
     "profile_cut_open",
     "profile_shared", "profile_watching", "proposal_applied", "proposal_reverted", "quarantine_forgotten",

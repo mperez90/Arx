@@ -1,0 +1,469 @@
+"""0.1.3 · B69 · la segunda firma de la red (el relevo) y su registro público: la cadena y sus vectores, lo que hace un
+Arx con y sin ella, la llave del relevo en el productor, el repaso de la autoridad, las cabezas en el testigo y una
+vuelta entera con el Worker de verdad.
+
+Corre con: python -m unittest discover -s tests
+"""
+import os
+
+os.environ["ARX_LANG"] = "es"
+
+import base64
+import hashlib
+import json
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+import urllib.error
+import urllib.request
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from unittest import mock
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+for part in ("src", os.path.join("tools", "vaccines"), os.path.join("tools", "network")):
+    sys.path.insert(0, os.path.join(HERE, "..", part))
+
+import authority  # noqa: E402
+import feed  # noqa: E402
+from test_0112_canarios_e2e import SERVE, _node_ok  # noqa: E402
+from test_0123_authority import HOUR, MASTER, MASTER_PUB, NAS, NAS_PUB, Node, World, secret  # noqa: E402
+
+from arx import config, consensus, ed25519, jury, relaylog  # noqa: E402
+from arx.modules import response, vaccines  # noqa: E402
+from arx.modules import witness_server as ws  # noqa: E402
+
+RELAY, RELAY2 = secret("relay", 1), secret("relay", 2)
+RELAY_PUB = ed25519.public_key(RELAY).hex()
+NOW = datetime(2026, 12, 27, 10, 0, tzinfo=timezone.utc)
+DAY = timedelta(days=1)
+URL = "https://relay.test/vaccines/network.json"
+
+
+def vectors(name: str) -> dict:
+    with open(os.path.join(HERE, "vectors", name), encoding="utf-8") as f:
+        return json.load(f)
+
+
+class Vectors(unittest.TestCase):
+    """Los mismos ficheros que comprueba el Worker (test/cosign.test.mjs)."""
+
+    def test_the_chain(self):
+        v = vectors("netlog.json")
+        self.assertEqual(relaylog.genesis(v["net"]), v["heads"][0])
+        self.assertEqual(list(relaylog.walk(0, v["heads"][0], v["entries"]).values()), v["heads"])
+
+    def test_the_draw(self):
+        v = vectors("jury.json")
+        self.assertEqual(jury.pool_root(v["pool"]), v["pool_root"])
+        for t in v["times"]:
+            self.assertEqual((jury.draw_time(t["at"]), jury.drand_round(t["at"]), jury.pool_hour(t["at"])),
+                             (t["draw_time"], t["round"], t["pool_hour"]))
+        for s in v["sizes"]:
+            n = jury.jury_size(s["pool"])
+            self.assertEqual((n, jury.need(n)), (s["n"], s["need"]))
+        for c in v["draw"]:
+            got = jury.draw(c["cid"], c["round"], c["randomness"], v["pool"], c["reporter"], net=c["net"],
+                            recused=frozenset(c["recused"]), keep=c["keep"], others=c["others"])
+            self.assertEqual(got and [p["node"] for p in got], c["panel"], c["cid"])
+
+    def test_a_series_that_is_not_consecutive_is_not_a_chain(self):
+        v = vectors("netlog.json")
+        self.assertIsNone(relaylog.walk(0, v["heads"][0], v["entries"][1:]))
+        self.assertIsNone(relaylog.walk(0, v["heads"][0], [[1, "other.json", "0" * 64, 1]]))
+        self.assertIsNone(relaylog.walk(0, v["heads"][0], [[1, "network.json", "0" * 63, 1]]))
+
+
+class Cosigner:
+    """El relevo, con su registro: firma cada índice y sirve sus páginas."""
+
+    def __init__(self, key=RELAY, serial=1, net="prod", tail=64):
+        self.key, self.serial, self.net, self.tail = key, serial, net, tail
+        self.entries, self.heads = [], [relaylog.genesis(net)]
+
+    def delegation(self, now=NOW, **over):
+        return consensus.seal({"kind": "relay-delegation", "ctx": "arx-delegation-v1", "net": self.net, "serial": self.serial,
+                               "relay_key": ed25519.public_key(self.key).hex(), "not_before": (now - DAY).isoformat(),
+                               "not_after": (now + 20 * DAY).isoformat(), **over}, MASTER)
+
+    def add(self, name, doc, at):
+        n = len(self.entries) + 1
+        self.entries.append([n, name, doc, at])
+        self.heads.append(relaylog.link(self.heads[-1], n, name, doc, at))
+
+    def fill(self, count, at=1):
+        for i in range(count):
+            self.add("network-pool.json", hashlib.sha256(f"{at}|{i}".encode()).hexdigest(), at)
+
+    def sign(self, outer, part, name="network.json", now=NOW, **over):
+        doc, at = hashlib.sha256(base64.b64decode(outer[part]["payload"])).hexdigest(), int(now.timestamp())
+        self.add(name, doc, at)
+        n = len(self.entries)
+        first = max(0, n - self.tail)
+        body = {"ctx": "arx-relay-sign-v1", "net": self.net, "name": name, "doc": doc, "at": at, "ok": True, "out": [],
+                "entry": n, "log": {"n": n, "head": self.heads[n]}, **over}
+        return {**outer, "relay": {"delegation": self.delegation(now), "sign": consensus.seal(body, self.key),
+                                   "log": {"from": {"n": first, "h": self.heads[first]}, "entries": self.entries[first:]}}}
+
+    def head(self, now=NOW, n=None):
+        n = len(self.entries) if n is None else n
+        return consensus.seal({"ctx": "arx-relay-head-v1", "net": self.net, "n": n, "head": self.heads[n],
+                               "at": int(now.timestamp())}, self.key)
+
+    def page(self, url):
+        k = int(url.rsplit("-", 1)[1][:-5])
+        rows = self.entries[(k - 1) * relaylog.PAGE:k * relaylog.PAGE]
+        if not rows:
+            raise urllib.error.HTTPError(url, 404, "no", {}, None)
+        return json.dumps({"ctx": "arx-netlog-page-v1", "net": self.net, "page": k, "entries": rows}).encode()
+
+
+class Host(unittest.TestCase):
+    """Un Arx con su propio estado que lee el canal con `vaccines.update_network`, tal cual."""
+
+    def setUp(self):
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, True)
+        env = mock.patch.dict(os.environ, {"ARX_STATE_DIR": d + "/s", "ARX_CONFIG_DIR": d + "/c"})
+        env.start()
+        self.addCleanup(env.stop)
+        os.makedirs(d + "/s")
+        os.makedirs(d + "/c")
+        self.events = []
+        p = mock.patch.object(response, "record", self.events.append)
+        p.start()
+        self.addCleanup(p.stop)
+        self.relay, self.serial = Cosigner(), 0
+
+    def outer(self, now=NOW, relay_from=None, serial=None):
+        self.serial = serial or self.serial + 1
+        d = {"ctx": "arx-delegation-v1", "kind": "network-delegation", "net": "prod", "network_key": NAS_PUB, "serial": 1,
+             "not_before": (now - DAY).isoformat(), "not_after": (now + 20 * DAY).isoformat()}
+        if relay_from:
+            d["relay_from"] = relay_from.isoformat()
+        body = {"kind": "network-feed", "net": "prod", "serial": self.serial, "issued": now.isoformat(), "items": []}
+        return {"delegation": consensus.seal(d, MASTER), "feed": consensus.seal(body, NAS)}
+
+    def update(self, outer, now=NOW):
+        return vaccines.update_network(fetch=lambda url: json.dumps(outer).encode(), pubkey=MASTER_PUB, cfg={}, now=now)
+
+    def kinds(self):
+        return [e["kind"] for e in self.events]
+
+    def test_an_index_without_the_second_signature_still_applies_before_the_date(self):
+        self.assertTrue(self.update(self.outer())["ok"])
+        self.assertTrue(self.update(self.outer(relay_from=NOW + DAY))["ok"])
+        self.assertEqual(self.events, [])
+
+    def test_from_the_date_on_both_signatures_are_needed(self):
+        since = NOW - DAY
+        r = self.update(self.outer(relay_from=since))
+        self.assertFalse(r["ok"])
+        self.assertIn("relevo", r["reason"])
+        self.update(self.outer(relay_from=since))
+        self.assertEqual(self.kinds(), ["vaccine_rejected"])              # por lo mismo, se dice una vez
+        self.assertTrue(self.update(self.relay.sign(self.outer(relay_from=since), "feed"))["ok"])
+        self.assertIn("dos firmas", relaylog.status_line(NOW))
+
+    def test_the_date_stays_even_if_a_later_delegation_does_not_carry_it(self):
+        self.assertTrue(self.update(self.relay.sign(self.outer(relay_from=NOW - DAY), "feed"))["ok"])
+        self.assertFalse(self.update(self.outer())["ok"])
+
+    def test_the_date_can_come_in_the_revocation_list(self):
+        out = self.outer()
+        out["revocations"] = feed.revocations(MASTER, relay_from=(NOW - DAY).isoformat(), now=NOW)
+        self.assertFalse(self.update(out)["ok"])
+
+    def test_a_signature_of_another_key_document_or_name_is_not_the_relays(self):
+        for change in ("key", "doc", "name", "net", "head"):
+            with self.subTest(change):
+                relay, outer = Cosigner(), self.outer(relay_from=NOW - DAY)
+                if change == "key":
+                    signed = relay.sign(outer, "feed")
+                    signed["relay"]["sign"] = consensus.seal(consensus.unseal(signed["relay"]["sign"], RELAY_PUB), RELAY2)
+                elif change == "doc":
+                    signed = {**relay.sign(self.outer(relay_from=NOW - DAY), "feed"), "feed": outer["feed"]}
+                elif change == "head":
+                    signed = relay.sign(outer, "feed", log={"n": 1, "head": "0" * 64})
+                else:
+                    signed = relay.sign(outer, "feed", **{change: "lab" if change == "net" else "network-pool.json"})
+                self.assertFalse(self.update(signed)["ok"])
+
+    def test_what_the_relay_does_not_back_waits_only_once_it_is_required(self):
+        self.assertTrue(self.update(self.relay.sign(self.outer(), "feed", ok=False))["ok"])
+        self.assertFalse(self.update(self.relay.sign(self.outer(relay_from=NOW - DAY), "feed", ok=False))["ok"])
+
+    def test_a_revoked_relay_key_does_not_sign(self):
+        out = self.relay.sign(self.outer(relay_from=NOW - DAY), "feed")
+        out["revocations"] = feed.revocations(MASTER, relay_revoked=[RELAY_PUB], now=NOW)
+        self.assertFalse(self.update(out)["ok"])
+
+    def test_the_log_must_continue_the_one_already_seen(self):
+        self.relay.fill(3)
+        self.assertTrue(self.update(self.relay.sign(self.outer(), "feed"))["ok"])
+        other = Cosigner()
+        other.fill(5, at=2)
+        self.assertTrue(self.update(other.sign(self.outer(), "feed"))["ok"])   # aún no hace falta: solo se dice
+        self.assertEqual(self.kinds(), ["network_log_fork"])
+        self.assertFalse(self.update(other.sign(self.outer(relay_from=NOW - DAY), "feed"))["ok"])
+        self.assertEqual(self.kinds().count("network_log_fork"), 1)
+        fresh = Cosigner(RELAY2, serial=2)                                     # la maestra delega otra llave: otra historia
+        self.assertTrue(self.update(fresh.sign(self.outer(relay_from=NOW - DAY), "feed"))["ok"])
+
+    def test_the_head_of_a_beat_is_compared_with_the_index(self):
+        self.assertTrue(self.update(self.relay.sign(self.outer(), "feed"))["ok"])
+        self.relay.fill(2)
+        relaylog.note_head(self.relay.head(), "prod", NOW.timestamp())
+        self.assertTrue(self.update(self.relay.sign(self.outer(), "feed"))["ok"])
+        self.assertEqual(self.events, [])
+        other = Cosigner()
+        other.fill(3, at=9)
+        relaylog.note_head(other.head(), "prod", NOW.timestamp())
+        self.assertEqual(self.kinds(), ["network_log_fork"])
+
+    def test_a_stretch_not_seen_is_checked_with_the_pages(self):
+        self.assertTrue(self.update(self.relay.sign(self.outer(), "feed"))["ok"])
+        self.relay.fill(5 * relaylog.PAGE)
+        self.assertTrue(self.update(self.relay.sign(self.outer(), "feed"))["ok"])
+        self.assertIn("1 tramo", relaylog.status_line(NOW))
+        asked, t = [], NOW.timestamp()
+        fetch = lambda url: asked.append(url) or self.relay.page(url)  # noqa: E731
+        self.assertEqual(relaylog.catch_up(URL, "prod", fetch, now=t), 1)
+        self.assertEqual(len(asked), relaylog.PAGES_PER_CYCLE)
+        self.assertEqual(relaylog.catch_up(URL, "prod", fetch, now=t + 1), 0)
+        n = len(asked)
+        relaylog.catch_up(URL, "prod", fetch, now=t + 2)                       # sin nada pendiente no pide nada
+        self.assertEqual((len(asked), self.events), (n, []))
+
+    def test_a_stretch_nobody_shows_is_told_after_two_days(self):
+        self.assertTrue(self.update(self.relay.sign(self.outer(), "feed"))["ok"])
+        self.relay.fill(200)
+        self.assertTrue(self.update(self.relay.sign(self.outer(), "feed"))["ok"])
+
+        def nothing(url):
+            raise urllib.error.HTTPError(url, 404, "no", {}, None)
+        relaylog.catch_up(URL, "prod", nothing, now=NOW.timestamp())
+        self.assertEqual(self.events, [])
+        relaylog.catch_up(URL, "prod", nothing, now=NOW.timestamp() + 3 * 86400)
+        self.assertEqual([(e["kind"], e["sev"]) for e in self.events], [("network_log_fork", "med")])
+
+    def test_a_stretch_that_never_joins_is_another_history(self):
+        self.assertTrue(self.update(self.relay.sign(self.outer(), "feed"))["ok"])
+        other = Cosigner()
+        other.fill(200, at=4)
+        self.assertTrue(self.update(other.sign(self.outer(), "feed"))["ok"])
+        for i in range(relaylog.GAP_TRIES):
+            self.assertEqual(self.events, [])
+            relaylog.catch_up(URL, "prod", other.page, now=NOW.timestamp() + i * relaylog.GAP_RETRY_S)
+        self.assertEqual([(e["kind"], e["sev"]) for e in self.events], [("network_log_fork", "high")])
+
+
+class Producer(unittest.TestCase):
+    def test_the_relay_key_and_its_delegation(self):
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, True)
+        self.assertEqual(feed.main(["relay-keygen", "--out", d]), 0)
+        self.assertEqual(os.stat(d + "/arx-relay.key").st_mode & 0o777, 0o600)
+        sealed = feed.delegate(MASTER, RELAY_PUB, 30, 4, kind="relay")
+        body = consensus.unseal(sealed, MASTER_PUB)
+        self.assertEqual((body["kind"], body["relay_key"], body["serial"]), ("relay-delegation", RELAY_PUB, 4))
+        req = feed.relay_request(MASTER, sealed)
+        inner = consensus.unseal(req, MASTER_PUB)
+        self.assertEqual((req["node"], inner["ctx"], inner["delegation"]), (MASTER_PUB, "arx-relay-delegation-v1", sealed))
+        with self.assertRaises(ValueError):
+            feed.relay_request(MASTER, feed.delegate(MASTER, NAS_PUB, 30, 1, kind="network"))
+        with self.assertRaises(ValueError):                                    # una llave retirada no se delega más
+            feed.delegate(MASTER, RELAY_PUB, 30, 5, kind="relay", revoked={RELAY_PUB})
+
+    def test_the_date_only_moves_earlier(self):
+        first = feed.revocations(MASTER, relay_from="2027-02-01T00:00:00+00:00")
+        later = feed.revocations(MASTER, previous=first, relay_from="2027-03-01")
+        earlier = feed.revocations(MASTER, previous=later, relay_from="2027-01-15")
+        kept = feed.revocations(MASTER, previous=earlier, relay_revoked=[RELAY_PUB])
+        got = [consensus._parse(consensus.unseal(x, MASTER_PUB)["relay_from"]).date().isoformat()
+               for x in (first, later, earlier, kept)]
+        self.assertEqual(got, ["2027-02-01", "2027-02-01", "2027-01-15", "2027-01-15"])
+        self.assertEqual(consensus.unseal(kept, MASTER_PUB)["relay_revoked"], [RELAY_PUB])
+        with self.assertRaises(ValueError):
+            feed.revocations(MASTER, relay_from="soon")
+
+
+class AuthorityAudit(unittest.TestCase):
+    """La autoridad repasa el registro del relevo: lo que hay en él salió de ella."""
+
+    def setUp(self):
+        self.d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.d, True)
+        self.w = World(self.d, [Node(i) for i in range(3)])
+        self.relay, self.answer = Cosigner(), {}
+        post = self.w.relay.post
+
+        def cosigned(url, raw, *a, **k):
+            out = post(url, raw, *a, **k)
+            env = raw if isinstance(raw, dict) else json.loads(raw)
+            req = json.loads(base64.b64decode(env["payload"]))
+            if req.get("ctx") == "arx-publish-v1" and req["name"] in relaylog.NAMES:
+                doc = hashlib.sha256(base64.b64decode(json.loads(req["body"])[{
+                    "network.json": "feed", "network-panels.json": "panels", "network-pool.json": "pool"}[req["name"]]][
+                        "payload"])).hexdigest()
+                self.relay.add(req["name"], doc, int(self.w.t))
+                n = len(self.relay.entries)
+                relay = {"ok": True, "out": 0, "pending": 0, "n": n, "head": self.relay.heads[n], **self.answer}
+                out = json.dumps({**json.loads(out), "relay": relay}).encode()
+            return out
+
+        def get(url):
+            return self.relay.page(url) if "network-log-" in url else self.w.drand.get(url)
+        self.w.authority = self.w.make(post=cosigned, get=get)
+
+    def alerts(self):
+        return [x for x in self.w.logs if "ALERT public log" in x]
+
+    def test_its_own_entries_are_its_own(self):
+        self.w.ready_for_a_report()
+        st = self.w.authority.status()["public_log"]
+        self.assertGreater(st["entry"], 0)
+        self.assertEqual((st["head"], st["not_ours"], st["other_histories"]),
+                         (self.relay.heads[st["entry"]], [], []))
+        self.assertEqual(self.alerts(), [])
+
+    def test_an_entry_from_elsewhere_and_another_head_are_told_once(self):
+        self.w.ready_for_a_report()
+        self.relay.add("network-panels.json", "ab" * 32, int(self.w.t))
+        node = self.w.nodes[0]
+        self.w.t += 60
+        env = node.sealed({**json.loads(base64.b64decode(node.beat(int(self.w.t), "prod")["payload"])),
+                           "log": {"n": 1, "head": "cd" * 32}})
+        self.w.relay.beat(node, env)
+        for _ in range(3):
+            self.w.t += HOUR
+            self.w.beat_all(self.w.nodes[1:])
+            self.w.cycle()
+        st = self.w.authority.status()["public_log"]
+        self.assertEqual(len(st["not_ours"]), 1)
+        self.assertEqual(st["other_histories"], [{"n": 1, "head": "cd" * 32, "seen_by": 1}])
+        self.assertEqual(len(self.alerts()), 2)
+
+    def test_what_the_relay_does_not_back_yet_is_uploaded_again(self):
+        self.answer = {"pending": 1}
+        self.w.ready_for_a_report()
+        n = len(self.relay.entries)
+        self.w.cycle()
+        self.assertGreater(len(self.relay.entries), n)
+        self.answer = {}
+        self.w.cycle()
+        n = len(self.relay.entries)
+        self.w.cycle()
+        self.assertEqual(len(self.relay.entries), n)
+
+    def test_forgetting_reads_the_log_from_the_start(self):
+        self.w.ready_for_a_report()
+        self.w.authority.public_log.forget()
+        self.assertIsNone(self.w.authority.status()["public_log"]["entry"])
+
+
+class WitnessHeads(unittest.TestCase):
+    def test_two_servers_with_another_head_for_the_same_entry(self):
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, True)
+        w = ws.Witness(Path(d), notify_fn=lambda *a: None, quiet=True)
+        a, b, c = ({"id": x * 32, "host": f"srv-{x}"} for x in "abc")
+        w.agents.update({x["id"]: x for x in (a, b, c)})
+        with mock.patch.object(w, "alert") as alert:
+            w._netlog_check(a, {"n": 7, "head": "11" * 32, "key": "k1"})
+            w._netlog_check(b, {"n": 7, "head": "11" * 32, "key": "k1"})
+            w._netlog_check(b, {"n": 8, "head": "22" * 32, "key": "k1"})
+            w._netlog_check(c, {"n": 7, "head": "33" * 32, "key": "k2"})       # la llave nueva del relevo: otro registro
+            w._netlog_check(c, {"n": "7", "head": None})
+            alert.assert_not_called()
+            w._netlog_check(a, {"n": 8, "head": "44" * 32, "key": "k1"})
+            self.assertEqual(alert.call_args[0][1:3], ("high", "netlog|8"))
+            self.assertIn("srv-b", alert.call_args[0][3])
+        for n in range(200):
+            w._netlog_check(a, {"n": n + 9, "head": "55" * 32, "key": "k1"})
+        self.assertEqual(len(a["netlog"]), ws.NETLOG_KEEP)
+
+
+@unittest.skipUnless(_node_ok(), "sin Node con node:sqlite sin bandera (22.13+)")
+class RealRelay(unittest.TestCase):
+    """La autoridad y el productor (Python) contra el Worker de verdad (JavaScript), y un Arx que lee el resultado."""
+
+    def setUp(self):
+        self.d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.d, True)
+        env = mock.patch.dict(os.environ, {"ARX_STATE_DIR": self.d + "/s", "ARX_CONFIG_DIR": self.d + "/c"})
+        env.start()
+        self.addCleanup(env.stop)
+        os.makedirs(self.d + "/s")
+        os.makedirs(self.d + "/c")
+        self.proc = subprocess.Popen(["node", "--no-warnings", SERVE, NAS_PUB, "example-echo.net", "4"],
+                                     stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
+                                     env={**os.environ, "TEST_MASTER_PUBKEY": MASTER_PUB, "TEST_RELAY_SIGN_KEY": RELAY.hex() + "\n"})
+        self.addCleanup(self.stop)
+        line = self.proc.stdout.readline().strip()
+        if not line.isdigit():
+            self.skipTest("el Worker local no arrancó")
+        self.url = f"http://127.0.0.1:{int(line)}"
+        self.delegation = self.d + "/delegation.json"
+        config.write_json(Path(self.delegation), feed.delegate(
+            MASTER, NAS_PUB, 20, 1, now=datetime.now(timezone.utc) - DAY, kind="network", net="lab",
+            relay_from=(datetime.now(timezone.utc) - timedelta(hours=1)).isoformat()))
+        self.logs = []
+
+    def stop(self):
+        self.proc.terminate()
+        try:
+            self.proc.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            self.proc.kill()
+        self.proc.stdout.close()
+
+    def authority(self, name):
+        a = authority.Authority(os.path.join(self.d, name), "lab", worker=self.url, secret=NAS, delegation=self.delegation,
+                                out=os.path.join(self.d, name + "-public"), master=MASTER_PUB, resolve=lambda *a, **k: [],
+                                log=self.logs.append)
+        self.addCleanup(a.close)
+        return a
+
+    def update(self):
+        def fetch(url):
+            with urllib.request.urlopen(url, timeout=10) as r:  # noqa: S310 - 127.0.0.1
+                return r.read()
+        return vaccines.update_network(fetch=fetch, pubkey=MASTER_PUB,
+                                       cfg={"network": {"net": "lab", "feed_url": self.url + "/vaccines/network.json"}})
+
+    def test_both_signatures_and_one_history(self):
+        nodes = [Node(i) for i in range(3)]
+        for n in nodes:
+            req = urllib.request.Request(self.url + "/network/v1/beat", method="POST",
+                                         data=json.dumps(n.beat(int(time.time()), "lab")).encode(),
+                                         headers={"X-Arx-Lab-Attrs": "64500,NL,203.0.113.9"})
+            with urllib.request.urlopen(req, timeout=10) as r:  # noqa: S310 - 127.0.0.1
+                self.assertEqual(r.status, 200)
+        a = self.authority("one")
+        a.cycle()
+        self.assertFalse(self.update()["ok"])                                  # el relevo aún no tiene su delegación
+        sealed = feed.delegate(MASTER, RELAY_PUB, 20, 1, now=datetime.now(timezone.utc) - DAY, kind="relay", net="lab")
+        status, out = feed.post_json(self.url + "/network/v1/relay-delegation", feed.relay_request(MASTER, sealed, net="lab"))
+        self.assertEqual(status, 200, out)
+        with a.store.tx():
+            a.store.db.execute("DELETE FROM meta WHERE k LIKE 'relay:%'")      # lo mismo, otra vez, ya con las dos llaves
+        time.sleep(1.1)
+        a.cycle()
+        got = self.update()
+        self.assertTrue(got["ok"], (got, self.logs))
+        self.assertIsNotNone(relaylog.tip())
+        st = a.status()["public_log"]
+        self.assertGreaterEqual(st["entry"], 1)
+        self.assertEqual((st["not_ours"], st["other_histories"]), ([], []))
+        mine = {str(r["n"]): r["h"] for r in a.store.all("SELECT n, h FROM log_entries")}
+        both = set(mine) & set(relaylog.load()["heads"])
+        self.assertTrue(both)
+        self.assertEqual({n: mine[n] for n in both}, {n: relaylog.load()["heads"][n] for n in both})
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,6 +1,7 @@
 // Red de Arx (rc11) · el Worker es solo un RELEVO: recibe sobres firmados, añade lo que solo él ve (ASN, país y prefijo
-// de quien llama, y la hora de llegada) y lo guarda en D1, de donde el NAS lo exporta paginado. No sortea, no cuenta y
-// no firma nada: la autoridad es el NAS. Sin dependencias; nada de cabeceras ni de `cf` va a ningún registro.
+// de quien llama, y la hora de llegada) y lo guarda en D1, de donde el NAS lo exporta paginado. No sortea ni
+// cuenta: la autoridad es el NAS. Lo que ella publica lo firma además él, con su propia llave, si sus datos lo sostienen
+// (0.1.3, cosign.js). Sin dependencias; nada de cabeceras ni de `cf` va a ningún registro.
 
 import { HEX64, HttpError, b64decode, b64encode, hex, isObj, openEnvelope, readBody, sha256, unsealWith, utf8 }
   from "./envelope.js";
@@ -9,6 +10,8 @@ import { canaryHit, canaryLabel, dnsEcho, exportEchoes, myTickets, postTickets, 
   register as canaryRegister, zonesOf } from "./canary.js";
 import { dayOf, takeAll } from "./counters.js";
 import { alerts, life, purgeLife, sweep, telegramHook, view, offers } from "./life.js";
+import { LOG_FILE, beatDays, cosign, isCosigned, logPage, purgeCosign, relayDelegation, signedHead, today,
+  withoutDays } from "./cosign.js";
 
 const MAX_BODY = 16 * 1024;
 // Una muestra de 1 MiB + 16 va en base64 dentro de un payload que va otra vez en base64: ≈ 1,79 MiB con 25 envolturas
@@ -113,16 +116,32 @@ async function beat({ env, now, e, a }) {
   // 0.1.2 · canarios (R1): hasta 4 mensajes cegados por latido, para tickets de alta de canarios (los firma el NAS)
   if (o.tickets !== undefined && (!Array.isArray(o.tickets) || o.tickets.length > 4 ||
       o.tickets.some((t) => typeof t !== "string" || !/^[A-Za-z0-9+/]{340,700}={0,2}$/.test(t)))) throw bad("payload");
+  const juror = o.ai && o.participate ? 1 : 0;
+  const beaten = async () => {
+    const log = await signedHead(env, now);   // la cabeza del registro: quien late la compara con la que conoce
+    return { ok: true, server_time: now, ...(log ? { log } : {}) };
+  };
   const prev = await env.DB.prepare("SELECT last_at, rx_at FROM nodes WHERE node = ?1").bind(e.node).first();
   if (prev) {
     if (o.at <= prev.last_at) throw new HttpError(409, { error: "replay" });
     if (now - prev.rx_at < BEAT_MIN_GAP_S) throw new HttpError(429, { error: "too soon" });
-    const r = await env.DB.prepare(
-      "UPDATE nodes SET x25519 = ?2, env = ?3, last_at = ?4, rx_at = ?5, asn = ?6, country = ?7, prefix_h = ?8, " +
-      `seq = ${nextSeq("nodes")} WHERE node = ?1 AND last_at < ?4 AND rx_at <= ?5 - ${BEAT_MIN_GAP_S}`,
-    ).bind(e.node, o.x25519, e.text, o.at, now, a.asn, a.country, a.prefix_h).run();
+    // 0.1.3 · segunda firma: los días vistos van en la misma fila (ni una escritura más); sin la 0007, como antes
+    const update = () => {
+      const days = beatDays(env, 9);
+      return env.DB.prepare(
+        "UPDATE nodes SET x25519 = ?2, env = ?3, last_at = ?4, rx_at = ?5, asn = ?6, country = ?7, prefix_h = ?8, " +
+        `${days}seq = ${nextSeq("nodes")} WHERE node = ?1 AND last_at < ?4 AND rx_at <= ?5 - ${BEAT_MIN_GAP_S}`,
+      ).bind(e.node, o.x25519, e.text, o.at, now, a.asn, a.country, a.prefix_h, ...(days ? [today(now), juror] : [])).run();
+    };
+    let r;
+    try {
+      r = await update();
+    } catch (err) {
+      if (!withoutDays(env, err)) throw err;
+      r = await update();
+    }
     if (!r.meta.changes) throw new HttpError(409, { error: "replay" }); // otro latido se coló entre medias
-    return json(200, { ok: true, server_time: now });
+    return json(200, await beaten());
   }
   const maxNew = globalCap(env, "MAX_NEW_NODES_DAY");
   // 0.1.2 · canarios (H4): los topes de altas con contadores O(1); sin su tabla (migración 0005), la consulta de antes
@@ -139,7 +158,7 @@ async function beat({ env, now, e, a }) {
     "INSERT INTO nodes (node, x25519, env, last_at, rx_at, asn, country, prefix_h, born_at, born_prefix, seq) " +
     `SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?5, ?8, ${nextSeq("nodes")} ${legacy} ON CONFLICT(node) DO NOTHING`,
   ).bind(e.node, o.x25519, e.text, o.at, now, a.asn, a.country, a.prefix_h, now - DAY, maxNew).run();
-  if (r.meta.changes) return json(200, { ok: true, server_time: now });
+  if (r.meta.changes) return json(200, await beaten());   // el alta no cuenta días: el primero es el del latido siguiente
   if (await env.DB.prepare("SELECT 1 AS x FROM nodes WHERE node = ?1").bind(e.node).first()) {
     throw new HttpError(409, { error: "replay" }); // dos altas de la misma llave a la vez
   }
@@ -368,7 +387,7 @@ async function revocations({ env, now, e }) {
   if (!r || r.kind !== "revocations" || !Number.isSafeInteger(r.serial)) throw bad("revocations");
   const issued = isoSeconds(r.issued);
   if (issued === null || issued > now + 300) throw bad("issued");
-  for (const f of ["decoy_revoked", "network_revoked", "revoked"]) {
+  for (const f of ["decoy_revoked", "network_revoked", "relay_revoked", "revoked"]) {
     if (r[f] !== undefined && (!Array.isArray(r[f]) || r[f].length > 20000)) throw bad(f);
   }
   const body = JSON.stringify(o.revocations);
@@ -476,7 +495,7 @@ const MASTER_FILES = new Set(["network-revocations.json"]);   // L3-3: solo los 
 const PAGE = /^(?:network-(?:panels|pool)|canary)-(?:[1-9]|[1-9][0-9]|1[0-9][0-9]|2[0-4][0-9]|25[0-6])\.json$/;
 const PAGE_TTL_S = 7 * DAY; // la autoridad resube cada pocas horas lo que sigue citando: lo que pasa de 7 días, sobra
 const isPublished = (name) => typeof name === "string" && (INDEXES.has(name) || PAGE.test(name));
-const isServed = (name) => isPublished(name) || MASTER_FILES.has(name);
+const isServed = (name) => isPublished(name) || MASTER_FILES.has(name) || LOG_FILE.test(name);
 const MAX_PUBLISHED = 1_900_000; // bytes; una fila de D1 admite 2 000 000
 // El cuerpo HTTP en el peor caso: JSON escapado dentro del payload (hasta ×2) y en base64 (×4/3) ≈ 5,1 MB
 const MAX_PUBLISH_BODY = 6 * 1024 * 1024;
@@ -493,23 +512,34 @@ async function publish({ env, now, e }) {
   const bytes = new TextEncoder().encode(o.body);
   if (bytes.length > MAX_PUBLISHED) throw new HttpError(413, { error: "too large" });
   if (hex(await sha256(bytes)) !== o.sha256) throw bad("sha256");
+  let parsed;
   try {
-    JSON.parse(o.body);
+    parsed = JSON.parse(o.body);
   } catch {
     throw bad("body");
   }
-  const r = await env.DB.prepare(
+  // 0.1.3 · segunda firma: los índices de la red salen con lo que el relevo sostiene con sus propios datos
+  let body = o.body;
+  let second = null;
+  if (isCosigned(o.name) && isObj(parsed)) {
+    if (Object.hasOwn(parsed, "relay")) throw bad("body");   // esa parte la escribe el relevo
+    second = await cosign(env, o.name, parsed, await authorityKey(env, parsed, now), now);
+    if (second) body = JSON.stringify({ ...parsed, relay: second.relay });
+    if (body.length > MAX_PUBLISHED + 60_000) throw new HttpError(413, { error: "too large" });
+  }
+  const store = env.DB.prepare(
     "INSERT INTO published (name, body, sha256, at, rx_at) VALUES (?1, ?2, ?3, ?4, ?5) " +
     "ON CONFLICT(name) DO UPDATE SET body = excluded.body, sha256 = excluded.sha256, at = excluded.at, " +
     "rx_at = excluded.rx_at WHERE excluded.at > published.at",
-  ).bind(o.name, o.body, o.sha256, o.at, now).run();
+  ).bind(o.name, body, o.sha256, o.at, now);
+  const [r] = await env.DB.batch([store, ...(second && second.add ? [second.add(o.at, o.sha256)] : [])]);
   if (!r.meta.changes) {
     const cur = await env.DB.prepare("SELECT sha256, at FROM published WHERE name = ?1").bind(o.name).first();
     if (cur && cur.at === o.at && cur.sha256 === o.sha256) return json(200, { ok: true, name: o.name, dup: true });
     throw new HttpError(409, { error: "stale" });
   }
-  memoFor(env).set(o.name, { at: now, body: o.body });
-  return json(200, { ok: true, name: o.name, sha256: o.sha256 });
+  memoFor(env).set(o.name, { at: now, body });
+  return json(200, { ok: true, name: o.name, sha256: o.sha256, ...(second ? { relay: second.said } : {}) });
 }
 
 function memoFor(env) {
@@ -522,7 +552,9 @@ async function served(env, name, now) {
   const memo = memoFor(env);
   let hit = memo.get(name);
   if (!hit || now - hit.at >= PUBLISHED_TTL_S) {
-    const row = await env.DB.prepare("SELECT body FROM published WHERE name = ?1").bind(name).first();
+    const log = LOG_FILE.exec(name);
+    const row = log ? { body: await logPage(env, Number(log[1])) }
+      : await env.DB.prepare("SELECT body FROM published WHERE name = ?1").bind(name).first();
     hit = { at: now, body: row ? row.body : null };
     memo.set(name, hit);
   }
@@ -656,6 +688,7 @@ export async function purge(env, now) {
   }
   await purgeCanaries(env, now, PAGE_TTL_S); // 0.1.2 · canarios: en su lote (sin la migración 0003, no rompe esta)
   await purgeLife(env, now);
+  await purgeCosign(env, now);
 }
 
 // ── rutas ────────────────────────────────────────────────────────────────────
@@ -671,6 +704,7 @@ const ROUTES = {
   "/network/v1/life": { ctx: "arx-life-v1", fn: life },        // 0.1.3 · llave de vida
   "/network/v1/alerts": { ctx: "arx-alerts-v1", fn: alerts },
   "/network/v1/revocations": { ctx: "arx-revocations-v1", fn: revocations, master: true },
+  "/network/v1/relay-delegation": { ctx: "arx-relay-delegation-v1", fn: relayDelegation, master: true },
 };
 // Altas de la llave de vida por día, por prefijo y en total: una red entera se actualiza el mismo día
 const lifeCaps = (env) => (a, now) => [

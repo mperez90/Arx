@@ -50,8 +50,9 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-sys.path.insert(0, os.path.join(HERE, "..", "..", "src"))
+sys.path[:0] = [os.path.join(HERE, "..", "..", "src"), HERE]
 
+import publiclog  # noqa: E402
 from arx import attest, attest_aws, consensus, ed25519, jury, sealbox  # noqa: E402
 
 HOUR, DAY = 3600, 86400
@@ -542,6 +543,7 @@ class Authority:
         self.post = post or (lambda url, body: http(url, body))
         self.get = get or (lambda url: http(url, timeout=15))
         self._never: NeverBlock | None = None
+        self.public_log = publiclog.PublicLog(self.store, self.net, self.worker, self.get, clock, log)   # 0.1.3 (B69)
         # rc12: la llave X25519 con la que los nodos cifran su prueba de instancia (solo la autoridad la abre)
         self.attest_secret = attest_secret if attest_secret is not None else load_or_create_attest_key(
             os.path.join(state, ATTEST_KEY_FILE))
@@ -590,6 +592,10 @@ class Authority:
         self.draw_due()
         self.close_due()
         self.publish()
+        try:
+            self.public_log.audit()
+        except (OSError, ValueError, KeyError, TypeError, IndexError) as e:
+            self.log(f"public log not checked: {type(e).__name__}: {e}")
         self.purge()
         with self.store.tx():
             self.store.set_meta("last_cycle", int(self.clock()))
@@ -694,6 +700,8 @@ class Authority:
         self.store.db.execute("UPDATE nodes SET att_state = ?, att_provider = ?, att_country = ?, att_inst = ?, "
                               "att_why = ? WHERE node = ?", (r["state"], r.get("provider"), r.get("country"),
                                                              r.get("inst_h"), str(r.get("why") or "")[:64], node))
+        if isinstance(beat.get("log"), dict):   # 0.1.3 (B69): la cabeza del registro que ve ese nodo
+            self.public_log.head(node, beat["log"].get("n"), beat["log"].get("head"))
         return None
 
     # ── nodo verificado (rc12) ───────────────────────────────────────────────
@@ -1316,6 +1324,7 @@ class Authority:
                                   "node": self.pub, "name": name, "body": data.decode("ascii"), "sha256": digest},
                                  self.secret)
         request["node"] = self.pub
+        self.public_log.published(name, data)
         try:
             answer = json.loads(self.post(base + path, json.dumps(request).encode()))
             if not isinstance(answer, dict) or answer.get("ok") is not True:
@@ -1324,6 +1333,8 @@ class Authority:
             self.log(f"publish {name} failed: {type(e).__name__}: {e}")
             if isinstance(e, urllib.error.HTTPError):
                 e.close()
+            return False
+        if not self.public_log.answered(name, answer.get("relay")):   # lo guardó, pero su firma aún no lo sostiene
             return False
         with self.store.tx():
             self.store.set_meta(f"relay:{name}", {"sha256": digest, "at": now})
@@ -1503,6 +1514,7 @@ class Authority:
             db.execute("DELETE FROM canary_echoes2 WHERE seen_at < ?", (now - CANARY_KEEP_S,))
             db.execute("DELETE FROM canary_drops WHERE seen_at < ?", (now - CANARY_KEEP_S,))
             db.execute("DELETE FROM canary_tickets WHERE at < ?", (now - 14 * DAY,))
+            self.public_log.purge(db, now)
 
     # ── 0.1.2 · canarios con eco externo ─────────────────────────────────────
     def _ticket_key(self) -> dict:
@@ -1728,7 +1740,8 @@ class Authority:
             "SELECT att_state, att_provider, COUNT(*) AS n FROM nodes GROUP BY att_state, att_provider")}
         return {"net": self.net, "last_cycle": self.store.meta("last_cycle"),
                 "nodes": self.store.one("SELECT COUNT(*) FROM nodes")[0], "attest": attested,
-                "pool": dict(pool) if pool else None, "cases": counts, "escalated": escalated}
+                "pool": dict(pool) if pool else None, "cases": counts, "escalated": escalated,
+                "public_log": self.public_log.status()}
 
 
 ATTEST_KEY_FILE = "attest.key"
@@ -1807,7 +1820,7 @@ def main(argv: list[str] | None = None, **deps) -> int:
     run.add_argument("--cf-dns-token", default="", help="0.1.2: a file (0600) with a Cloudflare API token that can only "
                                                         "read the echo zone's analytics (optional DNS echoes)")
     run.add_argument("--cf-zone-tag", default="", help="0.1.2: the echo zone's id, for the DNS echoes")
-    for name in ("status", "pool", "approve", "reject", "rewind", "canary-ticket-key"):
+    for name in ("status", "pool", "approve", "reject", "rewind", "canary-ticket-key", "forget-log"):
         s = sub.add_parser(name)
         if name in ("approve", "reject"):
             s.add_argument("case_id")
@@ -1890,6 +1903,9 @@ def _command(authority: Authority, a: argparse.Namespace) -> int:
         with authority.store.tx():
             authority.store.db.execute("DELETE FROM meta WHERE k = 'cursor'")
         print("cursor rewound: the next cycle pulls the relay from the beginning (nothing is counted twice)")
+    elif a.cmd == "forget-log":                            # tras rehacer la base del relevo con otra llave de firma
+        authority.public_log.forget()
+        print("public log forgotten: the next cycle reads the relay's log from its first entry")
     else:
         try:
             authority.approve(a.case_id) if a.cmd == "approve" else authority.reject(a.case_id, a.reason)

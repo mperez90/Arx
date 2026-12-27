@@ -342,6 +342,12 @@ def build(state: str = "running", why: str | None = None, entries: list[str] | N
             beat["shield"] = shield
     except Exception:  # noqa: BLE001 - el latido nunca se cae por esto
         pass
+    try:   # 0.1.3 (B69): la cabeza del registro público de la red que ve este host; el testigo compara las de todos
+        from arx import relaylog
+        if (head := relaylog.tip()) is not None:
+            beat["netlog"] = head
+    except Exception:  # noqa: BLE001 - el latido sale igual
+        pass
     beat.update(extra or {})
     return beat
 

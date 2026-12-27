@@ -1,7 +1,8 @@
 # La autoridad de la red de Arx (rc11)
 
 `authority.py` es la autoridad: lleva el registro de nodos, firma cada hora la foto de la piscina, sortea los jurados
-con drand, cuenta los votos y publica el canal «red». El relevo (el Worker) no sortea, no cuenta y no firma nada.
+con drand, cuenta los votos y publica el canal «red». El relevo (el Worker) no sortea ni cuenta; desde la 0.1.3 firma
+también, con su propia llave, lo que sus datos sostienen, y lo apunta en un registro público (ver «La segunda firma»).
 Solo la biblioteca estándar; el mismo código en el NAS (contenedor) y en un VPS (systemd).
 
 ## La llave y su delegación
@@ -17,6 +18,42 @@ Solo la biblioteca estándar; el mismo código en el NAS (contenedor) y en un VP
        NETWORK_PUB=<la pública del paso 1>
        NETWORK_PATH=<ruta de network-delegation.json en el servidor>
        NETWORK_SSH="…"                      # solo si no es el NAS
+
+## La segunda firma y el registro público (0.1.3)
+
+Cada índice lo firman dos llaves que la maestra delega por separado: la «red» (aquí) y la del relevo (secreto del
+Worker). El relevo repite el sorteo con sus propios datos —latidos, días vistos, la foto de esa hora, los votos que
+pasaron por él— y solo entonces firma. Cada firma es una entrada de una cadena de resúmenes: cada Arx guarda las cabezas
+que ha visto y comprueba que la nueva las continúa, y la autoridad comprueba cada hora que todo lo apuntado salió de ella.
+
+**Orden de despliegue** (cada paso funciona solo; hasta el último, nadie exige nada nuevo):
+
+1. El relevo: migración `0007_cosign.sql` en staging y en producción, y después `wrangler deploy`. Sin su secreto sigue
+   sirviendo lo mismo que antes, y empieza a contar los días que ve a cada nodo.
+2. La autoridad: copiar `src/` y `tools/` (hay un fichero nuevo, `tools/network/publiclog.py`) y reiniciar.
+3. La llave del relevo, en el Mac: `python3 tools/vaccines/feed.py relay-keygen --out /ruta/segura` (imprime la pública)
+   y, desde `tools/network-worker`, `wrangler secret put RELAY_SIGN_KEY < /ruta/segura/arx-relay.key`.
+4. Su delegación: `RELAY_PUB=<la pública>` en `renew.conf` y una renovación (`renew-delegation.sh`), que la entrega al
+   relevo. Comprobar que `status` de la autoridad enseña `public_log.entry` y que `/vaccines/network.json` trae `relay`.
+5. La versión de Arx con la segunda firma, publicada.
+6. La exigencia: `RELAY_FROM=<fecha>` en `renew.conf`, al menos 14 días después del paso 1 (antes, el relevo no ha visto
+   a los jurados el tiempo que piden las reglas). También puede ir en la lista de revocaciones
+   (`feed.py revocations --relay-from`), que llega aunque la autoridad no responda. **No tiene vuelta atrás**: cada Arx
+   se queda con la fecha más temprana que haya visto firmada por la maestra. Antes de ponerla, comprobar que varios días
+   seguidos el registro de la autoridad no dice `the relay does not back it` ni `leaves out`.
+
+**Si algo pasa:**
+
+- `status` trae `public_log`: `entry` y `head` (lo último comprobado), `not_ours` (entradas que no publicó esta
+  autoridad) y `other_histories` (cabezas distintas para una misma entrada, y cuántos las ven). Lo mismo sale en el
+  registro como `ALERT public log …`, una vez por caso. Un nodo puede mentir: una cabeza que trae uno solo pide mirar, no
+  prueba nada; la del relevo, sí.
+- `not_ours` sin haber restaurado este estado de una copia: otra persona publica con la llave «red». Retirarla
+  (`feed.py revocations --revoke-network-key`) y crear otra.
+- **Cambiar la llave del relevo** (perdida, o tras rehacer o restaurar su base D1, porque su registro ya no continúa el
+  de antes): crear otra, ponerla como secreto, su pública en `RELAY_PUB`, renovar, retirar la anterior
+  (`feed.py revocations --revoke-relay-key`) y `authority.py forget-log --state DIR`. Los Arx empiezan un registro nuevo
+  con la llave nueva sin avisar de nada.
 
 ## En el NAS (Docker)
 
@@ -49,6 +86,7 @@ ni el VPS aceptan conexiones. `--no-publish` solo los deja en `--out`.
     authority.py reject CASO --reason "…" --state DIR   # también retira uno ya publicado
     authority.py pool --state DIR [--source DIR|URL]   # resumen de la foto y auditoría de lo publicado (ver abajo)
     authority.py rewind --state DIR               # si se reconstruye el relevo: volver a tirar de todo
+    authority.py forget-log --state DIR           # y, con su llave nueva, volver a leer su registro desde el principio
 
 - **Qué se publica:** tres índices firmados (`network.json`, `network-panels.json`, `network-pool.json`) y las páginas
   de los dos últimos (`network-panels-<b>.json`, `network-pool-<k>.json`). Las páginas no van firmadas: el índice firma

@@ -27,7 +27,7 @@ import urllib.parse
 import urllib.request
 from datetime import datetime, timezone
 
-from arx import __version__, config, consensus, jury, sealbox
+from arx import __version__, config, consensus, jury, relaylog, sealbox
 from arx.i18n import tr
 from arx.textio import textlines
 
@@ -242,7 +242,18 @@ def beat(cfg: dict | None, post=None, now: float | None = None, ai: bool | None 
             obj["tickets"] = tickets
     except Exception:  # noqa: BLE001 - el latido sale igual
         pass
+    try:   # 0.1.3: la última cabeza que conoce del registro de la red; la autoridad la compara con la suya
+        tip = relaylog.tip()
+        if tip:
+            obj["log"] = tip
+    except Exception:  # noqa: BLE001 - el latido sale igual
+        pass
     status, out = _send(s, ident, "beat", obj, post)
+    if 200 <= status < 300:
+        try:
+            relaylog.note_head(out.get("log"), s["net"], now)
+        except Exception:  # noqa: BLE001 - la cabeza vuelve a venir en el latido siguiente
+            pass
     with _lock:
         st = _load()
         st["last_beat_try"] = now
@@ -280,7 +291,10 @@ def open_panels(raw: bytes, s: dict, master: str, now: datetime) -> tuple[dict |
         return None, tr("invalid signature: discarded unopened")
     if doc["serial"] < st.get("panels_serial", 0):
         return None, tr("package older than the one applied: possible replay attack")
-    return {**doc, "_delegation_serial": d["serial"]}, ""
+    second = relaylog.check(outer, "network-panels.json", "panels", d, master, s["net"], vst, now)   # la del relevo
+    if not second.ok:
+        return None, second.why
+    return {**doc, "_delegation_serial": d["serial"], "_unbacked": second.out}, ""
 
 
 # ── las páginas de los paneles (rc11b) ───────────────────────────────────────
@@ -828,7 +842,7 @@ def participate(cfg: dict | None, post=None, fetch=None, now: float | None = Non
             _note_attest_key(st, doc)
             voted = st.setdefault("voted", {})
             for p in panels:
-                if not _panel_ok(p) or now > p["deadline"]:
+                if not _panel_ok(p) or now > p["deadline"] or p["case_id"] in doc["_unbacked"]:
                     continue
                 if p["case_id"] in mine and mine[p["case_id"]].get("samples"):
                     out["samples"] += _upload_samples(s, ident, mine[p["case_id"]], p, post)
@@ -898,6 +912,7 @@ def status_text(cfg: dict | None, net_stats: dict | None = None) -> str:
         lines.append(tr("  network        {o} online (24 h) · jury in force {n} (needs {k})", o=online, n=n,
                         k=jury.need(n, s["net"])))
     lines.append(tr("  verified node  {v}", v=_attest_text(s, st)))
+    lines.append(tr("  public log     {v}", v=relaylog.status_line()))
     if st.get("last_beat"):
         lines.append(tr("  last beat      {t}", t=time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime(st["last_beat"]))))
     box = st.get("outbox") or {}

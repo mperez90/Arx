@@ -960,7 +960,8 @@ def apply_revocations(sealed, master: str, st: dict, now: datetime) -> list[str]
     decoy, network = items("decoy_revoked", _SHA_RE, REVOCATIONS_MAX_KEYS), items("network_revoked", _SHA_RE,
                                                                                   REVOCATIONS_MAX_KEYS)
     ids = items("revoked", _ID_RE, REVOCATIONS_MAX_IDS)
-    if decoy is None or network is None or ids is None:
+    relay = items("relay_revoked", _SHA_RE, REVOCATIONS_MAX_KEYS)   # 0.1.3: las del relevo, que cofirma la red
+    if decoy is None or network is None or ids is None or relay is None:
         response.record({"kind": "vaccine_rejected", "sev": "high",
                          "detail": tr("revocation list rejected: malformed or larger than allowed")})
         return []
@@ -973,6 +974,11 @@ def apply_revocations(sealed, master: str, st: dict, now: datetime) -> list[str]
     st["decoy_revoked"] = sorted(set(st.get("decoy_revoked") or []) | set(decoy))
     st["network_revoked"] = sorted(set(st.get("network_revoked") or []) | set(network))
     st["revoked_ids"] = sorted(set(st.get("revoked_ids") or []) | set(ids))
+    if relay:
+        st["relay_revoked"] = sorted(set(st.get("relay_revoked") or []) | set(relay))
+    since = [d for d in (consensus._parse(v) for v in (r.get("relay_from"), st.get("relay_from")) if v) if d]
+    if since:   # desde cuándo hace falta la segunda firma de la red (relaylog): solo se adelanta
+        st["relay_from"] = _iso(min(since))
     applied = st.setdefault("applied", {})
     gone = [vid for vid, a in applied.items()
             if vid in ids or (a.get("channel") == "decoy" and a.get("key") in decoy)
@@ -1011,7 +1017,7 @@ def update_network(fetch=None, pubkey: str | None = None, cfg: dict | None = Non
                    now: datetime | None = None) -> dict:
     """El canal «red»: lo que aprobó un jurado de pares, vuelto a contar aquí y con los límites de este host. Lo que
     deja de venir en el paquete deja de aplicarse (la autoridad retiró el caso). Nunca lanza."""
-    from arx import jury
+    from arx import jury, relaylog
     fetch = fetch or _fetch
     cfg = cfg if cfg is not None else config.load_config()
     now = now or _now()
@@ -1061,8 +1067,22 @@ def update_network(fetch=None, pubkey: str | None = None, cfg: dict | None = Non
                              "detail": tr("old package (serial {serial} < {serial2}): possible "
                                           "replay", serial=serial, serial2=st.get("network_serial"))})
             return {"ok": False, "reason": tr("package older than the one applied: possible replay attack")}
+        # 0.1.3: la segunda firma (el relevo) y el registro público, desde la fecha que diga la maestra
+        second = relaylog.check(outer, "network.json", "feed", d, master, s["net"], st, now)
+        if not second.ok:
+            if st.get("network_second_noted") != second.why:   # mientras siga por lo mismo, se dice una vez
+                st["network_second_noted"] = second.why
+                _save(st)
+                response.record({"kind": "vaccine_rejected", "sev": "high",
+                                 "fp_key": f"network_second_signature|{second.why}",
+                                 "detail": tr("network channel package rejected: {why}", why=second.why)})
+            return {"ok": False, "reason": second.why}
+        if st.pop("network_second_noted", None):
+            _save(st)
         out = {"ok": True, "serial": serial, "applied": [], "rejected": [], "skipped_ips": [], "withdrawn": []}
-        if serial == st.get("network_serial") and st.get("network_delegation_serial") == d["serial"]:
+        unbacked = sorted(second.out)
+        if serial == st.get("network_serial") and st.get("network_delegation_serial") == d["serial"] \
+                and unbacked == (st.get("network_unbacked") or []):
             return out
         applied, disabled = st.setdefault("applied", {}), st.setdefault("disabled", {})
         legit_ips, legit_nets = _legit_sources()
@@ -1070,6 +1090,10 @@ def update_network(fetch=None, pubkey: str | None = None, cfg: dict | None = Non
         fresh, keep = {}, set()
         items = feed.get("items") if isinstance(feed.get("items"), list) else []
         for item in items[:NETWORK_MAX_ITEMS]:
+            if isinstance(item, dict) and item.get("case_id") in second.out:   # sus datos no están en el relevo
+                out["rejected"].append({"id": printable(str(item["case_id"]))[:16], "status": "unbacked",
+                                        "reason": tr("the relay's own data does not back it")})
+                continue
             ih = hashlib.sha256(jury.canonical(item)).hexdigest() if isinstance(item, dict) else ""
             vconf = 0
             if ih and ih in cache:
@@ -1119,6 +1143,8 @@ def update_network(fetch=None, pubkey: str | None = None, cfg: dict | None = Non
         st["network_verified"] = fresh
         st["network_serial"], st["network_delegation_serial"] = serial, d["serial"]
         st["network_issued"] = _iso(issued)
+        if unbacked or st.get("network_unbacked"):
+            st["network_unbacked"] = unbacked
         _save(st)
     _reset_index()
     return out
@@ -1371,7 +1397,7 @@ def update_safely() -> None:
             # L3-3: antes que los canales delegados, la lista de la maestra por la vía que no pasa por el NAS
             steps.append((update_revocations, "revocations_checked"))
         if network_due():
-            steps.append((update_network, "network_last_check"))
+            steps += [(update_network, "network_last_check"), (_catch_up_log, "network_last_check")]
         if decoy_due():
             steps.append((update_decoy, "decoy_last_check"))
         for step, key in steps:
@@ -1384,6 +1410,14 @@ def update_safely() -> None:
     finally:
         _running.clear()
         _run_lock.release()
+
+
+def _catch_up_log() -> None:
+    """0.1.3: lo que pasó en el registro de la red con este host apagado (solo pide algo si le falta un tramo)."""
+    from arx import relaylog
+    s = network_settings(config.load_config())
+    if s["enabled"]:
+        relaylog.catch_up(s["url"], s["net"], _fetch)
 
 
 def _mark_checked(key: str) -> None:
