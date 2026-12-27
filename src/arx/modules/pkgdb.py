@@ -54,6 +54,7 @@ WARM_MAX = 512               # las usadas en la generación anterior se renuevan
 # en vez de `dpkg-query -S` (que además abre un scope de systemd). Misma caché por generación, mismo NoAnswer.
 NO_PROCESSES = False
 INFO_DIR = "/var/lib/dpkg/info"
+FEW_PATHS = 16               # hasta estas, cada lista se busca por bytes; con más sale a cuenta partirla en líneas
 LIST_SCANS_PER_MIN = 6       # recorridos de las listas como mucho por minuto (lo pedido ya va en caché por generación)
 _list_scans: list[float] = []
 
@@ -151,6 +152,11 @@ def generation() -> str | None:
     if backend() == "rpm":
         return _rpm().generation()
     return _dpkg_generation()
+
+
+def generation_paths() -> list[str]:
+    """Los ficheros de los que sale `generation()` en un host dpkg."""
+    return [str(STATUS), str(UPDATES), str(DIVERSIONS)]
 
 
 def _dpkg_generation() -> str | None:
@@ -426,6 +432,9 @@ def _search(paths: list[str], dpkg_host: bool) -> dict[str, list[str]]:
         return {p: [n] for p, n in got.items() if n}
     if NO_PROCESSES:
         return _list_owners(paths)
+    here = _search_here(paths) if dpkg_host else None
+    if here is not None:
+        return here
     found: dict[str, list[str]] = {}
     wanted = set(paths)
     for batch in _batches(paths):
@@ -442,6 +451,22 @@ def _search(paths: list[str], dpkg_host: bool) -> dict[str, list[str]]:
     return found
 
 
+def _search_here(paths: list[str]) -> dict[str, list[str]] | None:
+    """Lo que contestaría `dpkg-query -S`, de las mismas listas que lee él y sin lanzarlo: cada pregunta suelta abría una
+    unidad de systemd. Un dueño solo vale si dpkg lo tiene en su base (una lista suelta en la carpeta no hace dueño a
+    nadie). None si algo no se puede leer o no cuadra: entonces se pregunta a dpkg, como siempre."""
+    if os.path.dirname(INFO_DIR) != os.path.dirname(STATUS):   # las listas de otra base no contestan por esta
+        return None
+    try:
+        found = _scan_lists(paths, INFO_DIR)
+        known = versions() if found else None
+    except NoAnswer:
+        return None
+    if known is not None and any(known.get(p) is None for pkgs in found.values() for p in pkgs):
+        return None
+    return found
+
+
 def _search_lists(paths: list[str], info_dir: str | None = None) -> dict[str, str]:
     """{ruta: el primer paquete que la lista}, sin mirar los desvíos (`owners_in_lists` los mira)."""
     return {p: pkgs[0] for p, pkgs in _list_owners(paths, info_dir).items()}
@@ -452,11 +477,16 @@ def _list_owners(paths: list[str], info_dir: str | None = None) -> dict[str, lis
     lo dice `dpkg-query -S` («nginx» o «libc6:arm64»). Una lista que no se puede leer es NoAnswer, nunca «de ningún
     paquete»."""
     info_dir = INFO_DIR if info_dir is None else info_dir
-    now = time.monotonic()
+    now = time.monotonic()   # el tope de recorridos, solo para quien no puede lanzar dpkg (arx-gate)
     _list_scans[:] = [t for t in _list_scans if 0 <= now - t < 60]
     if len(_list_scans) >= LIST_SCANS_PER_MIN:   # muchas rutas nuevas seguidas: no se recorre el disco sin fin
         raise NoAnswer("dpkg lists: too many scans this minute")
     _list_scans.append(now)
+    return _scan_lists(paths, info_dir)
+
+
+def _scan_lists(paths: list[str], info_dir: str) -> dict[str, list[str]]:
+    """El recorrido de las listas. Unas pocas rutas se buscan enteras en cada una, sin partirla en líneas."""
     wanted: set[str] = set(paths)
     found: dict[str, list[str]] = {}
     shared = wanted & diversions().keys()   # un nombre desviado lo listan dos paquetes: hacen falta los dos
@@ -464,13 +494,20 @@ def _list_owners(paths: list[str], info_dir: str | None = None) -> dict[str, lis
         lists = sorted(n for n in os.listdir(info_dir) if n.endswith(".list"))
     except OSError as e:
         raise NoAnswer(f"{info_dir}: {e.strerror}") from e
+    few = [(p, b"\n%b\n" % p.encode("utf-8", "surrogateescape")) for p in sorted(wanted)] \
+        if len(wanted) <= FEW_PATHS else None
     for name in lists:
         try:
             with open(os.path.join(info_dir, name), "rb") as f:
-                text = f.read().decode("utf-8", "surrogateescape")
+                raw = f.read()
         except OSError as e:
             raise NoAnswer(f"{name}: {e.strerror}") from e
-        for line in text.split("\n"):   # solo «\n» separa (splitlines también parte por \x1c, \x85, \u2028…)
+        if few is not None:
+            raw = b"\n%b\n" % raw
+            lines = [p for p, line in few if line in raw]
+        else:
+            lines = raw.decode("utf-8", "surrogateescape").split("\n")
+        for line in lines:   # solo «\n» separa (splitlines también parte por \x1c, \x85, \u2028…)
             if line in wanted and (line in shared or line not in found):
                 found.setdefault(line, []).append(name[:-len(".list")])
         if not shared and len(found) == len(wanted):

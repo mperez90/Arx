@@ -111,7 +111,8 @@ class RootlessEngineStore(unittest.TestCase):
             clear()
             self.addCleanup(clear)
         self.conf = os.path.join(self.root, "storage.conf")
-        for name, value in (("SUBUID", os.path.join(self.root, "sin-subuid")), ("STORAGE_CONF", (self.conf,))):
+        for name, value in (("SUBUID", os.path.join(self.root, "sin-subuid")), ("STORAGE_CONF", (self.conf,)),
+                            ("DOCKER_CONF", self.conf)):
             p = mock.patch.object(ransomware, name, value)                                   # los del equipo, no
             p.start()
             self.addCleanup(p.stop)
@@ -247,13 +248,12 @@ class RootlessEngineStore(unittest.TestCase):
         self.assertIsNotNone(self.judge(self.keys[:4], {**self.info("/usr/bin/podman"), "uid": 0, "uids": [0]}))
 
     def test_root_is_not_the_rootless_engine(self):
-        """Aunque su almacén tenga la forma y sea suyo: el motor de root guarda en /var/lib/containers, y root no se
-        exime por esto."""
+        """Aunque un almacén de una cuenta tenga la forma y sea suyo: del motor de root solo vale el que declara root."""
         real = os.lstat
         with mock.patch.object(ransomware.os, "lstat", lambda p: SimpleNamespace(
                 **{k: getattr(real(p), k) for k in ("st_mode", "st_ino", "st_dev")}, st_uid=0)), \
                 mock.patch("pwd.getpwuid", lambda u: SimpleNamespace(pw_dir=self.home, pw_name="ana")):
-            self.assertTrue(ransomware._engine_inner(0))                       # su forma y su dueño, sí
+            self.assertEqual(ransomware._engine_inner(0), [])
             from arx.modules import secretreads
             with mock.patch.object(secretreads, "_signed", lambda p: "podman"):
                 self.assertFalse(ransomware.engine_store_cleanup({**self.info("podman"), "uid": 0}, self.dirs))
@@ -391,6 +391,63 @@ class RootlessEngineStore(unittest.TestCase):
                     self.assertEqual(ransomware._declared_stores(1001), want)
             self.declare('[storage]\nrootless_storage_path = "/srv/x"\n', root_only=False)
             self.assertEqual(ransomware._declared_stores(1001), [])            # lo puede escribir otro: no cuenta
+
+    def judge_root(self, keys, exe):
+        """Lo mismo, con el motor de root: el almacén y todo lo suyo son de root."""
+        real, self.uid = os.lstat, 0
+        info = {**self.info(exe), "uid": 0, "uids": [0]}
+        with mock.patch.object(ransomware, "_owned", lambda path, uid, gone_ok: uid == self.owner and os.path.isdir(path)), \
+                mock.patch.object(ransomware, "_by_root_links", os.path.realpath):
+            self.assertIs(real, os.lstat)
+            return self.judge(keys, info)
+
+    def test_the_engine_of_root_where_a_file_of_root_puts_its_store(self):
+        """data-root de daemon.json y graphroot de storage.conf en /srv: lo que borra ahí el motor de root es suyo."""
+        self.owner = 0
+        self.w.roots.append(os.path.join(self.root, "srv"))
+        docker = os.path.join(self.root, "srv", "docker")
+        remapped = ("165536.165536/overlay2/bb/diff", "165536.165536/overlay2/bb/work", "165536.165536/image/overlay2/layerdb")
+        cases = (("dockerd", docker, '{"data-root": "%s", "log-driver": "journald"}' % docker, "engine-id",
+                  ("overlay2/aa/diff", "overlay2/aa/work", "image/overlay2/layerdb", *remapped,
+                   "volumes/v/_data/a", "volumes/v/_data/b", "volumes/v/_data/c")),
+                 ("podman", os.path.join(self.root, "srv", "capas"),
+                  '[storage]\ngraphroot = "%s/srv/capas"\n' % self.root, "overlay-layers/layers.json",
+                  ("overlay/aa/diff", "overlay/aa/work", "overlay-containers/x/userdata",
+                   "volumes/v/_data/a", "volumes/v/_data/b", "volumes/v/_data/c")))
+        for exe, graph, text, form, inner in cases:
+            with self.subTest(exe=exe):
+                keys = self.store_at(graph, inner=inner, form=form)
+                if os.path.exists(self.conf):
+                    os.unlink(self.conf)
+                self.assertIsNotNone(self.judge_root(keys[:-3], exe))              # nadie lo declara: se juzga
+                self.declare(text)
+                self.assertIsNone(self.judge_root(keys[:-3], exe))
+                self.assertIsNotNone(self.judge_root(keys[-3:], exe))              # los volúmenes son datos
+                self.assertIsNotNone(self.judge_root(keys[:-3], "rm"))             # el mismo borrado, otro programa
+                self.assertIsNotNone(self.judge_root([self.keys[4], *self.keys[:3]], exe))   # y fuera de su almacén
+                self.owner = 1001
+                self.assertIsNotNone(self.judge_root(keys[:-3], exe))              # el almacén no es de root
+                self.owner = 0
+                self.declare(text, root_only=False)
+                self.assertIsNotNone(self.judge_root(keys[:-3], exe))              # lo puede escribir otro: no cuenta
+                os.unlink(os.path.join(graph, form))
+                self.declare(text)
+                self.assertIsNotNone(self.judge_root(keys[:-3], exe))              # sin la forma de un almacén
+
+    def test_what_a_docker_declaration_must_be(self):
+        for text, want in (('{"data-root": "/srv/x/../docker/"}', ["/srv/docker"]), ('{"graph": "/data/d"}', ["/data/d"]),
+                           ('{"data-root": "docker"}', []), ('{"data-root": "/"}', []), ('{"data-root": "//"}', []),
+                           ('{"data-root": 3}', []), ('["/srv/x"]', []), ('{"data-root": "/srv/x"', []), ("{}", []),
+                           ('{"data-root": "/srv/\\u0000x"}', [])):
+            with self.subTest(text=text):
+                self.declare(text)
+                self.assertEqual(ransomware._declared_docker(), want)
+        self.declare('{"data-root": "/srv/x"}', root_only=False)
+        self.assertEqual(ransomware._declared_docker(), [])
+        self.declare('[storage]\ngraphroot = "/srv/x"\nrootless_storage_path = "/srv/$UID"\n')
+        with mock.patch("pwd.getpwuid", lambda u: SimpleNamespace(pw_dir="/root", pw_name="root")):
+            self.assertEqual(ransomware._declared_stores(0), ["/srv/x"])          # el de root, y no el de las cuentas
+            self.assertEqual(ransomware._declared_stores(1001), ["/srv/1001"])
 
     def test_a_link_on_the_way_counts_only_if_root_made_it(self):
         there, link = os.path.join(self.root, "disco"), os.path.join(self.root, "enlace")

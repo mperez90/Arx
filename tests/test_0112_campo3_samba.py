@@ -224,7 +224,7 @@ class Journal(unittest.TestCase):
                 mock.patch.object(sensors.sys, "platform", "linux"):
             self.assertEqual(sensors._smbd_match(), ["_EXE=/usr/sbin/smbd", "+"])
             cmd = sensors._follow_cmd(None)
-            self.assertEqual(cmd[6:8], ["_EXE=/usr/sbin/smbd", "+"])     # su grupo, delante: en OR con el resto
+            self.assertIn("+ _EXE=/usr/sbin/smbd + _COMM=", " ".join(cmd))     # su grupo, aparte: en OR con el resto
             self.assertEqual(cmd[-3:], sensors._SSHD_COMM)
         with mock.patch.object(sensors.os.path, "exists", lambda p: False), \
                 mock.patch.object(sensors.sys, "platform", "linux"):

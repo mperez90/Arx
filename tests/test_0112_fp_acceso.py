@@ -105,7 +105,7 @@ class Machine(ByteVM):
                 for name, key, at, size in self.found:
                     self.tables[name][key] = bytes(self.mem.get(at + i, 0) for i in range(size))
                 v = r[0] - (1 << 64) if r[0] >= 1 << 63 else r[0]
-                return {0: "allow", -bpflsm.EPERM: "deny"}[v]
+                return {0: "allow", -bpflsm.EPERM: "deny", -modguard.ENOENT: "gone"}[v]
             else:
                 raise AssertionError(f"opcode {op:#x}")
         raise AssertionError("no termina")
@@ -194,7 +194,7 @@ class GrantedLoads(unittest.TestCase):
             self.tables.pop("denied", None)
             code = modguard.bpf_program(OFF, FD["ids"], FD["procs"], FD["denied"], FD["state"], MAPS, FD["loads"], FD["seq"],
                                         grant=self.grant(asks))
-            for pid, obj, said in ((300, 7, "deny"), (300, 7, "deny"), (300, 8, "allow"), (500, 7, "allow")):
+            for pid, obj, said in ((300, 7, "gone"), (300, 7, "gone"), (300, 8, "allow"), (500, 7, "allow")):
                 with self.subTest(asks=asks, pid=pid, obj=obj):
                     vm = self.machine(0, pid=pid, ptype=obj)
                     vm.put(CTX, 8, modguard.BPF_MAP_GET_FD_BY_ID)

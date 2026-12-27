@@ -1,4 +1,5 @@
 """0.1.3: lo que un paquete firmado hace al instalarse es un incidente; lo que no cuadra avisa por separado."""
+import copy
 import os
 import sys
 import tempfile
@@ -164,7 +165,7 @@ class World(Base):
     def setUp(self):
         super().setUp()
         self.windows = {}
-        self.patch(pkgtx, "windows", lambda: self.windows)
+        self.patch(pkgtx, "windows", lambda: copy.deepcopy(self.windows))   # como pkgtx: otro objeto si cambió algo
         self.patch(pkgtx, "_deferred", [])
         self.patch(pkgtx, "_load_deferred", lambda: None)
         from arx.modules.response import policy

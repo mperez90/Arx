@@ -1303,10 +1303,34 @@ def _stale_kubelet(pid: str, proc: str, path: str) -> str | None:
     return prev[1]
 
 
+KUBELET_PROCS = "system.slice/kubelet.service/cgroup.procs"
+
+
+def _kubelet_pids(proc: str) -> list[str]:
+    """Los procesos entre los que buscar al kubelet: los de su cgroup, si se puede leer el árbol v2 del sistema; si no,
+    todos."""
+    if proc == "/proc":
+        from arx import cgroupfs
+        try:
+            tree = cgroupfs.Root()
+        except OSError:
+            tree = None
+        if tree is not None:
+            try:
+                return tree.read(KUBELET_PROCS).decode("ascii").split()
+            except FileNotFoundError:
+                return []        # el árbol se ve y el servicio no está en marcha
+            except (OSError, ValueError):
+                pass
+            finally:
+                tree.close()
+    return [p for p in os.listdir(proc) if p.isdigit()] if os.path.isdir(proc) else []
+
+
 def check_kubelet(proc: str = "/proc") -> None:
     """En el guardián: un kubelet que sigue en marcha con el binario de su versión anterior (ya sustituido por una
     actualización) se dice una vez, para que se reinicie (rev-firmas H3)."""
-    for pid in [p for p in os.listdir(proc) if p.isdigit()] if os.path.isdir(proc) else []:
+    for pid in _kubelet_pids(proc):
         if (_read(f"{proc}/{pid}/comm") or "").strip() != "kubelet":
             continue
         try:
@@ -1396,7 +1420,7 @@ def effective_slice_writer(now: float | None = None) -> str | None:
     try:
         from arx import accounts
         from arx.modules import selfprotect
-        st = selfprotect.ask_gate({"op": "status"})
+        st = selfprotect.gate_status()
         if isinstance(st, dict) and "slice_writer" in st:
             who, said = st.get("slice_writer") or None, st.get("slice_seal")
         elif st is None and (accounts.gate_was_ruling() or accounts.governed()):   # R2b: con cuentas, nunca el disco

@@ -46,7 +46,7 @@ ALLOWED = {
     ("modules/provenance.py", "_apt_generation_now"): "listas de apt y dpkg (root)",
     ("modules/provenance.py", "_journal_open"): "/var/lib/dpkg/updates (root)",
     ("modules/provenance.py", "available"): "/var/lib/dpkg/info (root)",
-    ("modules/provenance.py", "_md5sums_files"): "/var/lib/dpkg/info (root)",
+    ("modules/provenance.py", "_with_arch"): "/var/lib/dpkg/info (root)",
     ("modules/provenance.py", "verify_package_why"): "md5sums de dpkg (root)",
     ("modules/provenance.py", "expected_digests"): "md5sums de dpkg (root); el fichero, quien pregunta (por fsworker)",
     ("modules/provenance.py", "_trusted_yes_urls"): "/etc/apt (root)",

@@ -285,6 +285,7 @@ class InTheKeeper(unittest.TestCase):
         self.k = selfprotect.Keeper.__new__(selfprotect.Keeper)
         self.k.sg, self.k.runs, self.k.lock, self.k.events = None, ftguard.Runs(), contextlib.nullcontext(), []
         self.k.sec = self.k.mg = self.k.kc = None
+        self.k.gap = types.SimpleNamespace(restart=lambda: False)
         self.ok = True
         # con los pids del núcleo, corra donde corra la suite; en un contenedor, la prueba que lo dice
         p = mock.patch.object(kshield, "nested_pidns", lambda *a: False)
@@ -312,6 +313,14 @@ class InTheKeeper(unittest.TestCase):
             got = [e for e in self.k.poll() if e["action"] == "kernel_switch"]
             self.assertEqual([(e["what"], e["ok"]) for e in got], [("quiet", False), ("quiet", True)])
             self.assertEqual(self.k.poll(), [])
+
+    def test_its_own_switches_before_it_is_registered_are_no_attempt(self):
+        tries = [{"sender": who, "n": 1, "sig": bpflsm.SWITCH_MARK, "target": 0, "uid": 0, "comm": "x"}
+                 for who in (os.getpid(), 4_000_000)]
+        self.k.sec = types.SimpleNamespace(attempts=lambda: tries, anchors=dict, fds={})
+        with mock.patch.object(selfprotect, "_tries_full", lambda s: []), \
+                mock.patch.object(selfprotect, "_main_pid", lambda unit: None):
+            self.assertEqual([e["sender"] for e in self.k.poll() if e["action"] == "self_denied"], [4_000_000])
 
     def test_without_self_protection_in_the_kernel_it_says_it_at_once(self):
         self.k._announce("antes")

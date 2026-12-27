@@ -321,5 +321,55 @@ class FileServerBudget(unittest.TestCase):
                                  {os.path.join(root, "c0", "nuevo")})
 
 
+class WhatAnIdleServerCosts(unittest.TestCase):
+    """Consumo en reposo: lo que se mira en un barrido sin cambios y las veces por segundo que despierta cada hilo."""
+
+    SWEEPS = 20          # diez minutos
+
+    def setUp(self):
+        _settled.start(self)
+        integrity.clear_cache()
+        self.addCleanup(integrity.clear_cache)
+        self.d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.d, True)
+
+    def test_what_a_sweep_without_changes_asks_of_the_watched_files(self):
+        files = [os.path.join(self.d, f"f{i}") for i in range(200)]
+        for p in files:
+            with open(p, "w") as f:
+                f.write(p)
+        with mock.patch.object(integrity, "groups", lambda: {"cron": list(files)}):
+            for _ in range(2):
+                integrity.snapshot()
+            asked, opened, real_stat, real_open = [], [], os.lstat, os.open
+            with mock.patch.object(os, "lstat", lambda p, *a, **k: asked.append(p) or real_stat(p, *a, **k)), \
+                    mock.patch.object(os, "open", lambda p, *a, **k: opened.append(p) or real_open(p, *a, **k)):
+                for _ in range(self.SWEEPS):
+                    integrity.snapshot()
+        mine = [p for p in opened if p in set(files)]
+        self.assertEqual(mine, [])
+        self.assertLessEqual(len([p for p in asked if p in set(files)]), 2 * len(files) * self.SWEEPS)
+
+    def test_the_signature_of_many_places_is_one_question_for_each(self):
+        from arx.modules import sweepwatch
+        paths = [os.path.join(self.d, f"g{i}") for i in range(100)]
+        for p in paths:
+            open(p, "w").close()
+        asked, real = [], os.lstat
+        with mock.patch.object(os, "lstat", lambda *a, **k: asked.append(a) or real(*a, **k)):
+            sweepwatch.files(*paths)
+        self.assertEqual(len(asked), len(paths))
+
+    def test_how_often_each_thread_wakes(self):
+        """Los que miran cada tanto porque nadie les avisa: entre todos, como mucho estas veces por segundo."""
+        from arx.modules import canaryops, gate, gatecalm, ransomware
+        guard = 1000 / ransomware.POLL_MS + 1 / canaryops.BEAT_S
+        kernel = 1000 / gate.POLL_MS + 1 / gate.LIMITS_EVERY_S + 1 / gate.VIGIL_EVERY_S + 1 / gate.THREADS_EVERY_S
+        self.assertLessEqual(guard, 2.1)
+        self.assertLessEqual(kernel, 5.5)
+        self.assertGreaterEqual(gatecalm.CALM_S, 20)          # la vuelta entera del gate, sin cambios
+        self.assertLessEqual(gatecalm.CALM_S, 300)
+
+
 if __name__ == "__main__":
     unittest.main()

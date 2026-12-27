@@ -42,6 +42,7 @@ KEEP = 32
 CONF_DIRS = ("/etc/sysctl.d", "/run/sysctl.d", "/usr/local/lib/sysctl.d", "/usr/lib/sysctl.d", "/lib/sysctl.d")
 CONF_LAST = "/etc/sysctl.conf"         # el de `sysctl --system`, después de los demás
 CONF_MAX = 1 << 20
+CMDLINE = "/proc/cmdline"
 
 
 def current(key: str, proc_sys: str | None = None) -> str | None:
@@ -230,6 +231,16 @@ def boot_change(added, removed=()) -> tuple[str, str] | None:
 
 
 _ON_CMDLINE = re.compile(r"(?:^|[\s\"'=])sysctl[./]([\w./*-]+)=([^\s\"']*)")
+
+
+def cmdline_value(key: str) -> str | None:
+    """Lo que la línea con la que arrancó el núcleo le pone a esa clave (el último cuenta), o None."""
+    try:
+        with open(CMDLINE, encoding="utf-8", errors="replace", newline="\n") as f:
+            line = f.read(1 << 16)
+    except OSError:
+        return None
+    return next((v for name, v in reversed(_ON_CMDLINE.findall(line)) if norm(name) == key), None)
 
 
 def on_cmdline(line: str) -> list[str]:

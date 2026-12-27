@@ -19,7 +19,8 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."
 sys.path.insert(0, os.path.dirname(__file__))
 
 from arx import sdbus  # noqa: E402
-from arx.modules import arxprog, bpflsm, gate, kbrake, kguard, kshield, pkgseal, procid, rootcheck, rpmdb, selfprotect, statsig, vitals  # noqa: E402
+from arx.modules import arxprog, bpflsm, coreguard, corevouch, gate, kbrake, kguard, kshield, pkgseal, procid, rootcheck, rpmdb, selfprotect, statsig, vitals  # noqa: E402
+from _nohost import next_tick, no_installed_arx  # noqa: E402
 from test_0112_cuentas_sdbus import FakeSystemd, _Fake  # noqa: E402
 
 GUARD, GATE = "arx.service", "arx-gate.service"
@@ -80,6 +81,7 @@ class _Units(unittest.TestCase):
         self.now, self.full, self.light, self.answers = 1000.0, [], [], True
         self.state = {u: {"ActiveState": "active", "MainPID": pid, "changed": 5} for u, pid in ((GUARD, 500), (GATE, 600))}
         self.read, self.units = 7, (GUARD, GATE)
+        no_installed_arx(self)
         for p in (mock.patch.dict(selfprotect._unit_cache, {"on": True, "data": {}, "at": {}}),
                   mock.patch.dict(selfprotect._unit_since, clear=True),
                   mock.patch.dict(selfprotect._unit_full, {"at": -1e18, "units": (), "marks": None, "heard": None}),
@@ -343,6 +345,7 @@ class WhatTheGateReadsAgain(unittest.TestCase):
             self.assertEqual((read.call_count, walk.call_count), (1, 1))
             self.assertFalse(sh.stale())
             self.assertEqual(read.call_count, 2)
+            next_tick(d)
             os.utime(tools[0], (7, 7))
             self.assertTrue(sh.stale())
         self.assertEqual({struct.unpack("<QIIq", k)[1] for k in kept["exempt"]}, {kguard.kernel_dev(0, 45)})
@@ -461,11 +464,13 @@ ROUNDS = {
     "arx-gate-apart": (gate, "_settle_loop", ("SETTLE_AGAIN_S",), gate.SETTLE_AGAIN_S),
     "arx-kbrake": (kbrake, "_links_loop", ("LINKS_EVERY_S",), kbrake.LINKS_EVERY_S),
     "arx-gate-writer": (gate, "_run", ("WRITER_IDLE_S",), gate.WRITER_IDLE_S),
+    "arx-corevouch": (corevouch, "run", ("wait", "TICK_S"), corevouch.IDLE_S),      # TICK_S: si no pudo esperar un aviso
     "arx-gate-vigil": (gate, "threads_vigil", ("VIGIL_EVERY_S",), gate.VIGIL_EVERY_S),
 }
 # Los que esperan a que alguien llame, los de una sola vez y los que no son del gate.
 NO_ROUNDS = {"arx-gate-protect", "arx-gate-client", "arx-gate-leave", "arx-close", "arx-close-", "arx-close-links", "arx-kbrake-load", "arx-canary",
-             "arx-cg2-options", "arx-gatewake", "arx-kdump-accept", "arx-launched", "arx-secrets-relay", "arx-tpm-seal"}
+             "arx-cg2-options", "arx-gatewake", "arx-held", "arx-hibernated", "arx-kdump-accept",
+             "arx-launched", "arx-secrets-relay", "arx-tpm-seal"}
 ROUNDS_PER_MIN = 870
 
 
@@ -475,7 +480,7 @@ class HowOftenTheGateWakes(unittest.TestCase):
 
     def test_every_thread_is_written_down(self):
         names = set()
-        for mod in (gate, selfprotect, kbrake, kshield, bpflsm, kguard):
+        for mod in (gate, selfprotect, kbrake, kshield, bpflsm, kguard, coreguard):
             with open(mod.__file__, encoding="utf-8") as f:
                 tree = ast.parse(f.read())
             for call in ast.walk(tree):

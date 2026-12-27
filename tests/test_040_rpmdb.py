@@ -13,6 +13,7 @@ import struct  # noqa: E402
 import sys  # noqa: E402
 import tempfile  # noqa: E402
 import unittest  # noqa: E402
+from unittest import mock  # noqa: E402
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
@@ -456,6 +457,34 @@ class Keys(unittest.TestCase):
         armored = ("-----BEGIN PGP PUBLIC KEY BLOCK-----\n\n" + base64.b64encode(pkt).decode()
                    + "\n=abcd\n-----END PGP PUBLIC KEY BLOCK-----\n")
         self.assertEqual(rpmtrust.keyids(rpmtrust._dearmor(armored)), {expect})
+
+    def test_the_repositories_dnf_sees(self):
+        from arx.modules import rpmtrust
+        with tempfile.TemporaryDirectory() as d:
+            for rel, text in {
+                    "dnf.conf": "[main]\ngpgcheck=0\n[in-conf]\ngpgcheck=1\nbaseurl=x\n",
+                    "etc/a.repo": "[one]\ngpgcheck=1\ngpgkey=file://%s/key\n[off]\nenabled=0\n[plain]\nname=x\n",
+                    "etc/bad.repo": "sin cabecera\n",
+                    "distro/a.repo": "[one]\ngpgcheck=0\n[lab-$v]\ngpgcheck=True\n",
+                    "usr/fedora.repo": "[fedora]\ngpgcheck=1\ngpgkey=file://%s/key-$v\n[testing]\nenabled=0\ngpgcheck=1\n",
+                    "over/1.repo": "[lab-*]\ngpgcheck=0\n", "over/2.repo": "[test*]\nenabled=1\n",
+                    "usrover/2.repo": "[fedora]\nenabled=0\n", "vars/v": "9\n", "key": "", "key-9": ""}.items():
+                p = os.path.join(d, rel)
+                os.makedirs(os.path.dirname(p), exist_ok=True)
+                with open(p, "w", encoding="utf-8") as f:
+                    f.write(text.replace("%s", d))
+            with open(f"{d}/etc/a.repo", "ab") as f:      # un nombre en latin-1 no quita las claves de ese fichero
+                f.write(b"[latin]\nname=Espa\xf1a\ngpgcheck=1\n")
+            with mock.patch.object(rpmtrust, "DNF_CONF", (f"{d}/dnf.conf",)), \
+                    mock.patch.object(rpmtrust, "REPO_DIRS", (f"{d}/etc", f"{d}/distro", f"{d}/usr")), \
+                    mock.patch.object(rpmtrust, "OVERRIDE_DIRS", (f"{d}/over", f"{d}/usrover")), \
+                    mock.patch.object(rpmtrust, "DNF_VAR_DIRS", (f"{d}/vars",)):
+                self.assertEqual({r["id"]: r["checked"] for r in rpmtrust.enabled_repos()},
+                                 {"in-conf": True, "one": True, "plain": False, "lab-9": False, "fedora": True, "testing": True,
+                                  "latin": True})
+                self.assertIsNotNone(rpmtrust._ini(f"{d}/missing"))
+                self.assertEqual(rpmtrust.repo_key_files(), [f"{d}/key", f"{d}/key-9"])
+                self.assertEqual([r["what"].split("]")[0] + "]" for r in rpmtrust.unsigned_repos()], ["[plain]", "[lab-9]"])
 
 
 class DnfWindows(unittest.TestCase):

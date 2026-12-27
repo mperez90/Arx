@@ -93,12 +93,14 @@ VALUE = 104     # n, ktime, uid_gid, loginuid, cgroup de 2º nivel, a, b, decisi
 # user-<loginuid>.slice (un servicio no puede entrar en user.slice) o una sesión que se hizo root con un su/sudo/doas/
 # pkexec autenticado; «no administra» es lo COMPROBADO (o un proceso que escaló sin razón); sin loginuid, un servicio;
 # lo demás, desconocido: solo se apunta, nunca se niega ni se para.
-CLS_UNKNOWN, CLS_SERVICE, CLS_NONADMIN, CLS_ADMIN = 0, 1, 2, 3
-CLASS_NAME = {CLS_UNKNOWN: "unknown", CLS_SERVICE: "service", CLS_NONADMIN: "nonadmin", CLS_ADMIN: "admin"}
+CLS_UNKNOWN, CLS_SERVICE, CLS_NONADMIN, CLS_ADMIN, CLS_UNIT = 0, 1, 2, 3, 4
+# «unit» (solo en memdev, con la autoprotección puesta): lo que arrancó systemd desde una unidad que Arx no conoce
+CLASS_NAME = {CLS_UNKNOWN: "unknown", CLS_SERVICE: "service", CLS_NONADMIN: "nonadmin", CLS_ADMIN: "admin",
+              CLS_UNIT: "unit"}
 POLL_S = 0.2
 # las víctimas de H5 (su comm del núcleo: 15 caracteres)
-VICTIMS = ("sshd", "sshd-session", "sshd-auth", "sudo", "su", "ssh-agent", "gpg-agent", "systemd-logind", "polkitd",
-           "login", "passwd", "unix_chkpwd", "sssd", "sssd_be", "gnome-keyring-d", "keepassxc", "vault", "krb5kdc")
+VICTIMS = ("sshd", "sshd-session", "sshd-auth", "sudo", "sudo-rs", "su", "su-rs", "ssh-agent", "gpg-agent",
+           "systemd-logind", "polkitd", "login", "passwd", "unix_chkpwd", "sssd", "sssd_be", "gnome-keyring-d", "keepassxc", "vault", "krb5kdc")
 # los sockets de un agente de SSH: el de ssh-agent y el que reenvía sshd (/tmp/ssh-XXXX/agent.<pid>), el de systemd,
 # el de gpg-agent, el del llavero de GNOME y el de OpenSSH ≥ 10.1 (~/.ssh/agent/s.*)
 AGENT_RE = re.compile(r"^(?:/tmp/ssh-[A-Za-z0-9_.-]+/agent\.\d+|/run/user/\d+/(?:ssh-agent\.socket|gnupg/S\.gpg-agent"
@@ -149,8 +151,8 @@ def offsets(btf: b.BTF) -> dict:
     from arx.modules import kbrake
     m = btf.member
     out: dict = {"hooks": {}, "arg": {},
-                 "loginuid": m("task_struct", "loginuid"), "tgid": m("task_struct", "tgid"),
-                 "group_leader": m("task_struct", "group_leader"), 
+                 "loginuid": m("task_struct", "loginuid"), "sessionid": m("task_struct", "sessionid"),
+                 "tgid": m("task_struct", "tgid"), "group_leader": m("task_struct", "group_leader"),
                  "start_boottime": m("task_struct", "start_boottime") or m("task_struct", "real_start_time"),
                  "comm": m("task_struct", "comm"),
                  "cred_uid": m("cred", "uid"), "cred_euid": m("cred", "euid"), "cred_suid": m("cred", "suid"),
@@ -546,6 +548,8 @@ def program(hook: str, off: dict, fds: dict, task_btf: bool = True) -> bytes:
                 b.ldx_dw(3, 10, V + O_A), ("jeq_reg", 0, 3, "allow"),
                 "ag_session"]
     out += classify(fds, V + O_LU) if lu is not None else [b.mov_imm(9, CLS_UNKNOWN)]
+    if hook == "memdev" and lu is not None and _ks._lock_ready(off, fds):
+        out += _ks.lock_class(V + O_LU, 9, CLS_SERVICE, CLS_UNKNOWN, CLS_UNIT)
     if hook in _ks.FILTERS:
         # verificación de 5e578fe: una excepción de kshield vale para un servicio o un administrador (sin registro),
         # nunca para quien no administra (para él sigue la política); sin clase (< 5.11), como antes
@@ -673,6 +677,7 @@ CAP_SETGID, CAP_SETUID = 6, 7
 # tercera ronda (punto 3): los grupos que valen lo que root, resueltos por nombre en este host al cargar (y cada 30 s)
 SENSITIVE_GROUP_NAMES = ("disk", "docker", "shadow", "sudo", "wheel", "adm", "admin")
 SGIDS_MAX = 64
+LOCK_SLACK_NS = 500_000_000
 
 
 def sensitive_gids() -> list[int]:
@@ -920,6 +925,15 @@ class Accounts:
         """La de statsig.settling: al cambiar uno se decide, y otra vez cuando se asienta (nada caduca aquí por tiempo)."""
         return tuple((p, statsig.settling_at(p)) for p in self.SOURCES)
 
+    def pending(self) -> bool:
+        """¿Tiene `refresh` algo que hacer aunque ningún fichero de SOURCES haya cambiado? Lo que dijo el guardián y aún
+        no se ha tomado, lo suyo que caduca, un uid visto por el que no se ha preguntado, o uno sin respuesta que se
+        vuelve a preguntar (fuera del gate)."""
+        with self._told_lock:
+            if self._told_next is not None or (self.told and time.monotonic() - self._told_seen > TOLD_TTL_S):
+                return True
+        return not self.seen <= self.known.keys() or (not self.local_only and None in self.known.values())
+
     def slices(self) -> dict[int, int]:
         """{uid: id del cgroup de su user-<uid>.slice} de las sesiones de ahora, desde la copia del árbol
         (selfprotect._cg_entries): un montaje encima de user.slice no decide qué id va al núcleo. Con la vigilancia del
@@ -1006,6 +1020,9 @@ WATCH_AGAIN_S = 5.0     # sin poder vigilar user.slice (aún no existe, o se qui
 SLICE_WATCH = (b.CGROUP_ROOT + "/user.slice", "/run/systemd/users")
 
 
+PROGS_AGAIN_S = 300.0   # el programa de cada enlace, leído otra vez aunque su descriptor no pueda cambiar de programa
+
+
 class SliceWatch:
     """Verificación final (O1): una sesión nueva se comprueba al aparecer, no en la vuelta siguiente. inotify en la
     user.slice del cgroup (aparece user-<uid>.slice) y en /run/systemd/users (logind escribe <uid>): la primera orden
@@ -1082,6 +1099,11 @@ class SliceWatch:
             return True
         was, self.moved = self.moved, False
         return was
+
+    def quiet(self) -> bool:
+        """¿Está vigilada user.slice y no ha llegado nada desde la última vez que se recorrió? (`changed`, sin tomarlo)."""
+        return self.fd >= 0 and not self.moved and self.paths[0] in self.wds.values() and \
+            time.monotonic() - self.set_at < SLICES_FULL_S
 
     def wait(self, timeout: float) -> set[int]:
         """Espera hasta `timeout`; devuelve los uid de las sesiones que aparecieron."""
@@ -1173,11 +1195,13 @@ class KernelCover:
             self.log_fd = self._map(8, VALUE, MAX_LOG, b"arx_kc_log", 9)   # LRU: nunca se llena (se vacía al leer)
             self.userns_fd = self._map(8, VALUE, MAX_USERNS, b"arx_kc_userns", 9)
             self.sgids_fd = self._map(4, 8, SGIDS_MAX, b"arx_kc_sgids")
+            self.lock_fd = self._map(4, _ks.LOCK_VALUE, 1, b"arx_kc_lock", b.BPF_MAP_TYPE_ARRAY)
+            self.lock_put: tuple | None = None
             self.sgids: list[int] = []
             self.set_sensitive_gids(sensitive_gids())
             fds = {"state": self.state_fd, "seq": self.seq_fd, "victims": self.victims_fd,
                    "mounted": self.mounted_fd, "log": self.log_fd, "userns": self.userns_fd,
-                   "sgids": self.sgids_fd, **self.maps.fds_dict()}
+                   "sgids": self.sgids_fd, "lock": self.lock_fd, **self.maps.fds_dict()}
             want_shield = [h for h in SHIELD_HOOKS if hooks is None or h in hooks]
             if want_shield and self.task_btf:
                 try:
@@ -1196,7 +1220,7 @@ class KernelCover:
                     self.why["copies"] = tr("the sealed copies of container runtimes cannot be compared: where the kernel "
                                             "does not hash files, they are refused ({e})", e=str(e)[:160])
             if lineage is not None:
-                fds.update({k: v for k, v in lineage.fds_dict().items() if k in ("credexp", "shield_state")})
+                fds.update({k: v for k, v in lineage.fds_dict().items() if k in ("credexp", "shield_state", "homes", "units")})
             self._prepare_pins()
             self._load_commit_tracker(fds)   # antes que setuid: con él, setuid deja la identidad pendiente (#15)
             self.fds_all = fds
@@ -1322,16 +1346,24 @@ class KernelCover:
     def verify(self) -> dict:
         """Revisión de L1 (punto 5a): cada enlace esperado sigue vivo, con SU programa (el prog_id del enlace es el del
         programa que se cargó) y la huella del programa (prog_tag, un resumen de sus instrucciones) es la de la carga.
-        {ok, total, bad: [nombre…]}."""
+        {ok, total, bad: [nombre…]}. El programa se identifica por el descriptor que Arx tiene abierto, y mientras lo
+        esté ni su id ni su huella cambian: comprobado una vez, se vuelve a leer cada PROGS_AGAIN_S; el del enlace, siempre."""
         bad = []
+        now = time.monotonic()
+        read = self.__dict__.setdefault("_progs_read", {})
         links = list(getattr(self, "links", []))
         alive = kernel_link_ids()   # verificación de 5e578fe: los enlaces que el núcleo dice que existen
         for name, prog_fd, link_fd, tag, pid_ in links:
-            pi, li = _fdinfo(prog_fd), _fdinfo(link_fd)
+            pi, at = read.get((prog_fd, pid_, tag), (None, 0.0))
+            if pi is None or not 0 <= now - at < PROGS_AGAIN_S:
+                pi = _fdinfo(prog_fd)
+                read[(prog_fd, pid_, tag)] = pi, now
+            li = _fdinfo(link_fd)
             if not pi or not li or pi.get("prog_tag") != tag or pi.get("prog_id") != pid_ or \
                     (li.get("prog_id") is not None and li.get("prog_id") != pid_) or \
                     (alive is not None and isinstance(li.get("link_id"), int) and li["link_id"] not in alive):
                 bad.append(name)
+                read.pop((prog_fd, pid_, tag), None)
         return {"ok": len(links) - len(bad), "total": len(links), "bad": bad}
 
     def missing(self) -> dict[str, str]:
@@ -1606,7 +1638,7 @@ class KernelCover:
             self.continued = True
             return
         try:
-            if armed_at:
+            if armed_at or getattr(lin, "reused", False):   # también lo que dejó un gate que se fue con credforge en pausa
                 lin.disarm()
             lin.arm()
             self.armed = True
@@ -1622,6 +1654,24 @@ class KernelCover:
             if want != self.flags:
                 b.map_update(self.state_fd, struct.pack("<I", 0), struct.pack("<Q", want))
                 self.flags = want
+
+    def set_lock(self, on: bool, until_ns: int, session, user_cg: int | None, hibernates: bool = False,
+                 units: bool = False) -> None:
+        """0.1.2: con la autoprotección puesta (`on`), leer la memoria del núcleo pide la ventana de módulos a cualquier
+        sesión, e hibernar, a todos, salvo que este servidor pueda sin ella (`hibernates`: coreguard). `until_ns` (reloj
+        monótono) y `session` (loginuid, sesión de auditoría): la ventana abierta y quién la abrió. `units`: lo que arranca
+        systemd desde una unidad que Arx no conoce, también (knownunits). El plazo se da de nuevo en cada repaso: solo se
+        escribe si cambia de verdad."""
+        ok = bool(session) and None not in session and UNSET not in session and until_ns > 0
+        who = int(session[0]) | int(session[1]) << 32 if ok else 0
+        flags = (1 | (_ks.LOCK_HIBERNATES if hibernates else 0) | (_ks.LOCK_UNITS if units else 0)) if on else 0
+        want = (flags, max(0, int(until_ns)), who, max(0, int(until_ns)) if ok else 0, int(user_cg or 0))
+        was = self.lock_put
+        if was is not None and (was[0], was[2], was[4], bool(was[1]), bool(was[3])) == \
+                (want[0], want[2], want[4], bool(want[1]), bool(want[3])) and abs(was[1] - want[1]) < LOCK_SLACK_NS:
+            return
+        b.map_update(self.lock_fd, struct.pack("<I", 0), struct.pack("<QQQQQ", *want))
+        self.lock_put = want
 
     def set_sensitive_gids(self, gids) -> None:
         """gid sensible → su bit (1 << posición). Se rehace entero si cambia (un grupo docker que aparece)."""
@@ -1670,10 +1720,12 @@ class KernelCover:
 
     def seq(self) -> int:
         try:
-            raw = b._elem(b.BPF_MAP_LOOKUP_ELEM, self.seq_fd, struct.pack("<I", 0), b"\0" * 8)
+            count = self.__dict__.get("_seq")
+            if count is None or count.fd != self.seq_fd:
+                count = self._seq = b.Counter(self.seq_fd)
+            return count.read()
         except (b.BpfError, OSError):
             return self.last_seq
-        return struct.unpack("<Q", raw[:8])[0] if raw else self.last_seq
 
     def drain(self) -> list[dict]:
         """Lo apuntado desde la última vez (y fuera del mapa: uno lleno perdería lo siguiente)."""
@@ -1692,6 +1744,8 @@ class KernelCover:
                 if ev["hook"] == "memdev":   # la razón de lockdown por su nombre (el número cambia con el núcleo)
                     names = {v: k for k, v in (self.off.get("lockdown") or {}).items()}
                     ev["reason"] = names.get(ev["a"], str(ev["a"]))
+                    if ev["denied"] and self.lock_put is not None and self.lock_put[0]:
+                        ev["locked"] = True          # con la autoprotección puesta: lo que pide la ventana
                 out.append(ev)
         return out
 
@@ -1909,8 +1963,8 @@ def should_stop(ev: dict) -> bool:
     (variante sin sesión: todo parece un servicio), ni systemd, ni un ptrace concedido (parar a quien se enganchó puede
     dejar parada a la víctima: eso lo decide response, que lo termina si hace falta)."""
     hook, cls = ev.get("hook"), ev.get("class")
-    if ev.get("pid") in (0, 1, os.getpid()) or hook == "userns" or cls in ("admin", "unknown"):
-        return False
+    if ev.get("pid") in (0, 1, os.getpid()) or hook == "userns" or cls in ("admin", "unknown", "unit"):
+        return False   # «unit»: un servicio que Arx no conoce aún puede ser de quien administra: basta con la negativa
     if ev.get("package_tx") or ev.get("fcap"):
         return False   # lo de una transacción de paquetes nunca se para (un grub-install a medias: O6); ni una fcap
         # aprendida (bloque 7, O7)
@@ -1918,6 +1972,9 @@ def should_stop(ev: dict) -> bool:
         return False
     if ev.get("self_clone"):
         return False   # revisión de L1 (#3): un runtime que se reejecuta desde su copia sellada (se aprende)
+    if ev.get("reason") == "LOCKDOWN_HIBERNATION":
+        return False   # 0.1.2: lo pregunta systemd-logind (CanHibernate) y lo pide systemd-sleep, por encargo de quien
+        # lo ordenó: basta con la negativa, y un logind parado deja las sesiones nuevas esperando
     if ev.get("denied") and hook == "credforge" and _ks.protected_daemon(ev.get("pid")):
         # 0.1.2 · lim-kernel: el núcleo ya negó; a sshd, journald o systemd no se les para nunca (un falso positivo
         # en la cuenta de credenciales no puede dejar a nadie sin entrar al servidor)
@@ -2210,7 +2267,7 @@ def findings(events: list[dict]) -> list[dict]:
 
 def status() -> dict:
     from arx.modules import selfprotect
-    st = selfprotect.ask_gate({"op": "status"}) or {}
+    st = selfprotect.gate_status() or {}
     return {"loaded": st.get("kcover"), "why": st.get("kcover_why"), "modes": st.get("kcover_modes") or {},
             "enforcing": st.get("kcover_enforcing") or []}
 

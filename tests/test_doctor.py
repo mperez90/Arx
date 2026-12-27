@@ -36,6 +36,7 @@ IDS = ["version", "service", "gate_pin", "gate_secrets",
        "packages", "log_anchor", "life",   # 0.1.2 · lim-confianza (L3-1, L3-2): manifiestos y ancla externa del registro
        "tpm",                      # revisión de L3 (R6): el estado del gate sellado al TPM y la atadura de arranque
        "switches",                 # 0.1.2: los interruptores del núcleo que usan los programas de Arx
+       "process_guard",            # 0.1.2: lo que el núcleo guarda de los procesos de Arx
        "kshield",                  # 0.1.2: un programa del escudo del núcleo que no cargó, con su porqué
        "privileged",               # 0.1.2: los programas que dan poderes se comparan antes de que corran
        "valuable",                 # 0.1.2: el presupuesto de cada árbol valioso (aprendiendo, fijado o el suyo)

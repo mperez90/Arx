@@ -538,7 +538,7 @@ class Watching(Clean):
         def is_stuck(waited, since_brake):
             stuck.append(since_brake)
             return over.get("stuck", False)
-        with mock.patch.object(gate, "throttle_mark", over.get("mark", lambda: 5)), mock.patch.object(gate, "_stuck", is_stuck), \
+        with mock.patch.object(gate, "throttle_mark", lambda **k: over.get("mark", lambda: 5)()), mock.patch.object(gate, "_stuck", is_stuck), \
                 mock.patch.object(gate, "_watch_stop", lambda g: freed.append("fin")), mock.patch.object(gate, "_look_threads", over.get("look", lambda: None)), \
                 mock.patch.object(gate.fanfd, "retire", lambda fd: freed.append(fd)), \
                 mock.patch.object(gate.os, "_exit", mock.Mock(side_effect=SystemExit)):

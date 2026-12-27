@@ -18,7 +18,7 @@ from unittest import mock  # noqa: E402
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path[:0] = [os.path.join(HERE, "..", "src"), HERE]
 
-from arx.modules import authorwatch, bindtrace, bpflsm, flowwatch, integrity, origin, sensors  # noqa: E402
+from arx.modules import authorwatch, bindtrace, bpflsm, bpfring, flowwatch, integrity, origin, sensors  # noqa: E402
 
 
 def _ready() -> bool:
@@ -34,6 +34,7 @@ class Counted(unittest.TestCase):
     parts: tuple = ("exec", "fork", "listen", "files")
 
     def setUp(self):
+        self.addCleanup(bpfring.close)           # es de todo el proceso: después de quien escribe en él
         self.addCleanup(origin.stop)
         self.assertTrue(origin.start(self.parts), origin.status())
         st = origin.status()
@@ -55,6 +56,15 @@ class WhatRan(Counted):
         self.assertEqual(e["parent_start"], authorwatch._birth(os.getpid()))
         self.assertLess(e["ago_s"], 30)
         self.assertEqual(origin.execs_of(p.pid, e["start"] + 1), [])          # el mismo pid, otro proceso
+
+    def test_who_it_was_after_it_ended(self):
+        """Lo que había en ese número a la hora de un mensaje suyo, con el proceso ya terminado."""
+        for _ in range(20):
+            before = time.monotonic_ns()
+            p = subprocess.Popen(["/bin/sh", "-c", "exit 0"])
+            p.wait()
+            self.assertEqual(origin.ran_by(p.pid, time.monotonic_ns()), os.path.realpath("/bin/sh"))
+            self.assertIsNone(origin.ran_by(p.pid, before))
 
     def test_the_clock_of_the_dates_of_the_files(self):
         """Con lo ejecutado y con quien nace va también el reloj con el que se fechan los cambios."""

@@ -39,7 +39,6 @@ SYSTEM_DIRS = ("/usr/sbin/", "/usr/bin/", "/sbin/", "/bin/", "/usr/local/sbin/",
 INPROCESS = re.compile(r"(?:libphp[0-9.]*\.so|mod_php[0-9]*\.so|mod_perl\.so|mod_wsgi[^/]*\.so|mod_lua\.so|"
                        r"mod_python\.so|ngx_http_lua_module\.so|ngx_http_js_module\.so|ngx_stream_js_module\.so|"
                        r"ngx_http_perl_module\.so|libluajit[^/]*\.so|mod_ruby\.so|mod_passenger\.so)")
-WEB_PORTS = (80, 443, 8080, 8443)
 FAN_MODIFY, FAN_CLOSE_WRITE, FAN_OPEN, FAN_Q_OVERFLOW = 0x2, 0x8, 0x20, 0x4000
 FAN_CLOSE_NOWRITE = 0x10   # H13 (campo rc3): quien lo abrió solo para leer lo cierra así
 FAN_EVENT_ON_CHILD = 0x08000000
@@ -173,26 +172,6 @@ def _root(pid: int, proc: str) -> bool:
 def _cgroup(pid: int, proc: str) -> str | None:
     lines = textlines(_read(f"{proc}/{pid}/cgroup", 4096))
     return lines[-1].split("::", 1)[-1].strip() if lines else None
-
-
-def _listener_cgroups(proc: str = "/proc", owners=None) -> set[str]:
-    """Los cgroups de los procesos que escuchan en un puerto web (el servidor de verdad)."""
-    if owners is None:
-        try:
-            from arx.modules import recon
-            owners = [p for p in recon.collect_ports() if str(p.get("local") or "").rsplit(":", 1)[-1].isdigit()
-                      and int(str(p["local"]).rsplit(":", 1)[-1]) in WEB_PORTS]
-        except Exception:  # noqa: BLE001
-            owners = []
-    out = set()
-    for o in owners:
-        pids = o.get("pids") or ([o["pid"]] if o.get("pid") else
-                                 [int(x) for x in re.findall(r"pid=(\d+)", str(o.get("process") or ""))])
-        for pid in pids:
-            cg = _cgroup(int(pid), proc)
-            if cg:
-                out.add(cg)
-    return out
 
 
 def _ppid_start(pid: int, proc: str) -> tuple[int | None, int | None]:

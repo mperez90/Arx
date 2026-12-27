@@ -53,9 +53,11 @@ def first_key(t, key=KEY, code=None) -> bool:
         t.out.write(str(problem))
         return False
     try:
-        ok, _res = accounts.key_add("labadmin", LAB.line)
-    except accounts.BaseRefused:
-        return False
+        ok, res = accounts.key_add("labadmin", LAB.line)
+    except accounts.BaseRefused as e:
+        ok, res = False, f"BaseRefused {e}"
+    if not ok:
+        t.out.write(str(res))                                        # lo que diga la prueba que falle
     return ok
 
 
@@ -153,7 +155,7 @@ class FromEveryStateThereIsAWayOut(_NewInstall):
             with self.subTest(state=name):
                 self.setUp()
                 reach()
-                self.assertTrue(self.first_key(), name)
+                self.assertTrue(self.first_key(), f"{name}: {self.out.getvalue()}")
                 self.assertTrue(self.photo().get("keys"), name)
 
     def test_with_wrong_credentials_nothing_goes_in(self):

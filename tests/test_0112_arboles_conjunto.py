@@ -26,7 +26,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 sys.path.insert(0, os.path.dirname(__file__))
 
 from arx import config, obstime  # noqa: E402
-from arx.modules import bpflsm, selfprotect, treeops  # noqa: E402
+from arx.modules import bpflsm, coreguard, selfprotect, treeops  # noqa: E402
 from arx.modules.bpflsm import assemble, exit_, ldx_dw, mov_imm, mov_reg  # noqa: E402
 from test_0112_pinroot import VM, _step  # noqa: E402
 
@@ -599,6 +599,7 @@ class TheMapsOfTheTreesInTheSet(_Maps, unittest.TestCase):
                                                 "real_parent", "p_type", "p_len", "p_insns", "p_aux", "a_id",
                                                 "a_dst"))}
         off.update({h: 1 for h in bpflsm.SEC_HOOKS})
+        off.update(dict.fromkeys((*coreguard.HOOKS, "switch")))        # este núcleo no da lo de los de coreguard
         with mock.patch.object(bpflsm, "map_create", create), \
                 mock.patch.object(bpflsm, "map_info", lambda fd: {"id": fd}), \
                 mock.patch.object(bpflsm, "sec_offsets", lambda btf: off), \

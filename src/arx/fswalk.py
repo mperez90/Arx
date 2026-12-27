@@ -214,17 +214,21 @@ class _Spool:
             f.close()
 
 
-def spooled(top, spool, skip=(), unreadable: list | None = None, skip_ids=(), max_bytes: int = SPOOL_MAX):
+def spooled(top, spool, skip=(), unreadable: list | None = None, skip_ids=(), max_bytes: int = SPOOL_MAX,
+            enter=None):
     """(carpeta, entrada de os.scandir) por cada cosa de `top` hacia abajo que no es una carpeta, por niveles, sin seguir
     enlaces y con lo pendiente en el fichero `spool` (sin nombre desde que se abre): la memoria no crece con el árbol,
     ni con lo hondo ni con lo ancho. `skip`: nombres de carpeta por los que no se baja; `skip_ids`: (dispositivo, inodo)
     de las carpetas por las que no se baja, se llamen como se llamen. `unreadable`: (carpeta, error) de las que no se
     pudieron listar (las que ya no están, no) y de las que no cupieron en la cola: `max_bytes` acota lo que se escribe
-    en ella, así que el recorrido termina aunque el árbol crezca mientras se recorre."""
+    en ella, así que el recorrido termina aunque el árbol crezca mientras se recorre. `enter(carpeta)`: se pregunta justo
+    antes de listar cada una, cuando ya se vio lo que hay en la de arriba; si dice que no, no se lista."""
     q = _Spool(spool, max_bytes)
     try:
         q.put(os.fspath(top))
         while (d := q.get()) is not None:
+            if enter is not None and not enter(d):
+                continue
             try:
                 with os.scandir(d) as it:
                     for e in it:

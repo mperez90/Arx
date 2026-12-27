@@ -91,6 +91,7 @@ C_ALL = C_UNKNOWN | C_SERVICE | C_NONADMIN | C_ADMIN
 # Las capacidades que se exceptúan por el ejecutable (mapa `exempt`: clave del ejecutable → bits)
 X_RUNTIME, X_BPFREAD, X_KCORE, X_SWAP, X_DEVMEM, X_SELFMEM, X_AGENT = 1, 2, 4, 8, 16, 32, 64
 X_PKGMGR = 128            # un gestor de paquetes de verdad: el freno de árboles valiosos no le cuenta
+X_DISK = 256              # abrir en crudo los discos de coreguard.DISK (rawdisk): lo mira el conjunto fijado, no estos filtros
 EXEMPT_MAX = 1024
 HASHES_MAX = 256
 CREDEXP_MAX_CAP = 1 << 20
@@ -119,6 +120,11 @@ BPF_F_NO_PREALLOC = 1
 BPF_PROG_TYPE_RAW_TRACEPOINT = 17
 LOCKDOWN_DENY = ("LOCKDOWN_KCORE", "LOCKDOWN_DEV_MEM", "LOCKDOWN_BPF_READ_KERNEL", "LOCKDOWN_BPF_WRITE_USER")
 # revisión de L1 (#17): sin HIBERNATION (systemd-logind lo pregunta en cada CanHibernate) ni KEXEC (lo mira modguard)
+# 0.1.2: y con la autoprotección puesta, sin ventana: las sondas desde una sesión (una kprobe, y las que se escriben en
+# tracefs, que leen la memoria del núcleo y la del proceso que miran), e hibernar (la imagen de la memoria se queda en
+# el disco)
+LOCKDOWN_PROBES = ("LOCKDOWN_KPROBES", "LOCKDOWN_TRACEFS")
+LOCKDOWN_LOCKED = (*LOCKDOWN_PROBES, "LOCKDOWN_HIBERNATION")
 LOCKDOWN_RECORD = ("LOCKDOWN_IOPORT", "LOCKDOWN_MSR", "LOCKDOWN_PCI_ACCESS", "LOCKDOWN_MMIOTRACE", "LOCKDOWN_ACPI_TABLES", "LOCKDOWN_TIOCSSERIAL",
                    "LOCKDOWN_MODULE_PARAMETERS", "LOCKDOWN_EFI_TEST", "LOCKDOWN_XMON_WR", "LOCKDOWN_DBG_WRITE_KERNEL",
                    "LOCKDOWN_DBG_READ_KERNEL")
@@ -147,6 +153,16 @@ COPY_ASK = 24                             # lo que se le pregunta: tgid, inodo, 
 COPY_PAUSE_NS, PAUSE_READS, PAUSE_ROUNDS = 250_000, 64, 200
 ERESTARTNOINTR = 513
 RB_FORCE_WAKEUP = 2
+# 0.1.2: con la autoprotección puesta, la memoria del núcleo pide la ventana a cualquier sesión, administre o no (una
+# cuenta de administración robada no saca de ella nada de Arx). El filtro no sabe la clase: lo deja dicho en [P], y
+# kguard suma las sesiones a lo que ya se niega. PX_USER: corre en user.slice; PX_UNIT: lo que arrancó systemd desde una
+# unidad que Arx no conoce (unithome, knownunits), que sigue la regla de una sesión
+PX_LOCK, PX_USER, PX_UNIT = 1 << 10, 1 << 11, 1 << 12
+C_UNIT = 1 << 4
+LOCK_HIBERNATES = 2       # en el primer campo: puede hibernar sin ventana (coreguard)
+LOCK_UNITS = 4            # y las unidades conocidas ya están dichas
+UH = -504                 # lo de unithome.placed: [-504, -480)
+LOCK_VALUE = 40           # ¿puesta?, la ventana más larga (hasta), sesión que la abrió (loginuid|ses<<32), hasta, user.slice
 PV = -480                 # (cred nueva, identidad) pendiente de un setuid: [-480, -464) (solo en setuid, sin suidmap)
 
 
@@ -777,28 +793,103 @@ def filter_memdev(off: dict, fds: dict, sleepable: bool = False) -> list:
         out += [("jeq_imm", 7, val, f"md_{name}")]
     for val in rec:
         out += [("jeq_imm", 7, val, "md_record")]
+    locked = {n: lv[n] for n in LOCKDOWN_LOCKED if n in lv} if _lock_ready(off, fds) else {}
+    for name, val in locked.items():
+        out += [("jeq_imm", 7, val, "md_probes" if name in LOCKDOWN_PROBES else f"md_{name}")]
+    end = "md_lock" if _lock_ready(off, fds) else "md_end"      # lo que además pide la ventana, tras la política de siempre
     out += [("ja", "allow")]
+    if any(n in locked for n in LOCKDOWN_PROBES):
+        out += ["md_probes", *_arx_itself(off, fds, PV, "allow"),
+                *_lock(off, fds, "mlk", "md_locked", "md_win", "allow")]
+    if "LOCKDOWN_HIBERNATION" in locked:
+        # hiberna un servicio (systemd-sleep) por encargo de quien abrió la ventana: vale la de cualquier sesión
+        out += ["md_LOCKDOWN_HIBERNATION", *_lock(off, fds, "mlh", "mlh_on", "allow", "allow", whole=True),
+                "mlh_on", b.ldx_dw(1, 8, 0), b.and_imm(1, LOCK_HIBERNATES), ("jne_imm", 1, 0, "allow"),
+                b.mov_imm(1, C_ALL), b.stx_dw(10, 1, P), ("ja", "md_end")]
     if "LOCKDOWN_KCORE" in deny:
         # B108: el guardián lee /proc/kcore para comprobar el texto del núcleo
         out += ["md_LOCKDOWN_KCORE", *_arx_itself(off, fds, PV, "allow"), *exempt(off, fds, X_KCORE, "mdk_x", "mdk"),
-                *_policy(fds, F_MEMDEV, C_SERVICE | C_NONADMIN, "mdk"), ("ja", "md_end"),
-                "mdk_x", *_exempted(fds, F_MEMDEV, "mdkx", "md_end")]
+                *_policy(fds, F_MEMDEV, C_SERVICE | C_NONADMIN, "mdk"), ("ja", end),
+                "mdk_x", *_exempted(fds, F_MEMDEV, "mdkx", end)]
     if "LOCKDOWN_DEV_MEM" in deny:
         out += ["md_LOCKDOWN_DEV_MEM", *exempt(off, fds, X_DEVMEM, "mdm_x", "mdm"),
-                *_policy(fds, F_MEMDEV, C_NONADMIN, "mdm", ((F_DEVMEM_SVC, C_SERVICE),)), ("ja", "md_end"),
-                "mdm_x", *_exempted(fds, F_MEMDEV, "mdmx", "md_end")]
+                *_policy(fds, F_MEMDEV, C_NONADMIN, "mdm", ((F_DEVMEM_SVC, C_SERVICE),)), ("ja", end),
+                "mdm_x", *_exempted(fds, F_MEMDEV, "mdmx", end)]
     if "LOCKDOWN_BPF_READ_KERNEL" in deny:
         out += ["md_LOCKDOWN_BPF_READ_KERNEL", *_arx_itself(off, fds, PV, "allow"),
                 *exempt(off, fds, X_BPFREAD, "mdb_x", "mdb"),
                 *_policy(fds, F_MEMDEV, C_NONADMIN, "mdb"), *_svc_policy(off, fds, F_MEMDEV, "mdb"),
-                ("ja", "md_end"),
-                "mdb_x", *_exempted(fds, F_MEMDEV, "mdbx", "md_end")]
+                ("ja", end),
+                "mdb_x", *_exempted(fds, F_MEMDEV, "mdbx", end)]
     if "LOCKDOWN_BPF_WRITE_USER" in deny:
         # sin excepción para nadie: ningún programa de Arx escribe en la memoria de un proceso
         out += ["md_LOCKDOWN_BPF_WRITE_USER",
-                *_policy(fds, F_MEMDEV, C_SERVICE | C_NONADMIN | C_UNKNOWN, "mdw"), ("ja", "md_end")]
-    out += ["md_record", b.st_dw(10, P, 0), "md_end"]
-    return out
+                *_policy(fds, F_MEMDEV, C_SERVICE | C_NONADMIN | C_UNKNOWN, "mdw"), ("ja", end)]
+    out += ["md_record", b.st_dw(10, P, 0), ("ja", "md_end")]
+    if end == "md_lock":
+        out += ["md_lock", *_lock(off, fds, "ml", "md_locked", "md_win", "md_end"),
+                "md_win", b.st_dw(10, P, 0), ("ja", "md_end"),        # en su ventana: se deja y se apunta
+                "md_locked", b.mov_imm(7, PX_LOCK),
+                b.mov_imm(1, 1), b.call(b.HELPER_ANCESTOR_CGROUP), b.ldx_dw(1, 8, 32),
+                ("jeq_imm", 1, 0, "ml_nouser"), ("jne_reg", 0, 1, "ml_nouser"), _or_imm(7, PX_USER), "ml_nouser",
+                *_unplaced(off, fds),
+                b.ldx_dw(1, 10, P), b.insn(0x4F, 1, 7), b.stx_dw(10, 1, P)]
+    return [*out, "md_end"]
+
+
+def _unplaced(off: dict, fds: dict) -> list:
+    """Con LOCK_UNITS en el mapa del cerrojo (r8), r7 |= PX_UNIT si quien llama no viene de una unidad conocida; para leer la
+    memoria del núcleo, tampoco si su cadena ha ejecutado algo sin comprobar (unitchain). Abrir /proc/kcore o /dev/mem espera
+    a que el gate lo decida; a media verificación de un programa BPF (BPF_READ_KERNEL) no se puede: lo hizo ya su carga."""
+    from arx.modules import unitchain, unithome
+    if "units" not in fds or off.get("group_leader") is None or off.get("start_boottime") is None:
+        return []
+    lv = off.get("lockdown") or {}
+    reads = [lv[n] for n in ("LOCKDOWN_KCORE", "LOCKDOWN_DEV_MEM", "LOCKDOWN_BPF_READ_KERNEL") if n in lv]
+    opens = [("jeq_imm", 1, lv[n], "ml_opens") for n in ("LOCKDOWN_KCORE", "LOCKDOWN_DEV_MEM") if n in lv]
+    follow = [] if "uprogs" not in fds else [
+        b.ldx_dw(1, 10, _v("O_A")), *[("jeq_imm", 1, v, "ml_reads") for v in reads], ("ja", "ml_placed"),
+        "ml_reads", *unithome.placed(off, fds, UH, "ml_unit", "ml_stray", "ur", chain=True, wait="ml_wait",
+                                     unless=[b.ldx_dw(1, 10, _v("O_A")), *opens, ("ja", "ml_stray"), "ml_opens"]),
+        "ml_wait", *unitchain.wait_exit(), "ml_placed"]
+    return [b.ldx_dw(1, 8, 0), b.and_imm(1, LOCK_UNITS), ("jeq_imm", 1, 0, "ml_unit"), *follow,
+            *unithome.placed(off, fds, UH, "ml_unit", "ml_stray", "uh"),
+            "ml_stray", _or_imm(7, PX_UNIT), "ml_unit"]
+
+
+def _lock_ready(off: dict, fds: dict) -> bool:
+    return "lock" in fds and None not in (off.get("loginuid"), off.get("sessionid"))
+
+
+def _lock(off: dict, fds: dict, tag: str, on: str, window: str, no: str, whole: bool = False) -> list:
+    """¿Pide la autoprotección una ventana para esto? A `no` si no está puesta; a `window` si la hay y la abrió la sesión
+    de quien llama (`whole`: cualquiera); si no, a `on`, con el valor del mapa en r8. Usa r0-r3, r8, [CK] y [CV]."""
+    mine = [("ja", on)] if whole else [
+        b.call(HELPER_CURRENT_TASK_BTF), ("jeq_imm", 0, 0, on),
+        b.ldx_w(1, 0, off["loginuid"]), b.stx_w(10, 1, CV), b.ldx_w(1, 0, off["sessionid"]), b.stx_w(10, 1, CV + 4),
+        b.ldx_dw(1, 10, CV), b.ldx_dw(2, 8, 16), ("jne_reg", 1, 2, on),
+        b.call(b.HELPER_KTIME), b.ldx_dw(3, 8, 24), ("jgt_reg", 3, 0, window), ("ja", on)]
+    return [b.st_w(10, CK, 0), b.ld_map_fd(1, fds["lock"]), b.mov_reg(2, 10), b.add_imm(2, CK),
+            b.call(b.HELPER_MAP_LOOKUP), ("jeq_imm", 0, 0, no), b.mov_reg(8, 0),
+            b.ldx_dw(1, 8, 0), ("jeq_imm", 1, 0, no),
+            *([b.call(b.HELPER_KTIME), b.ldx_dw(3, 8, 8), ("jgt_reg", 3, 0, window)] if whole else []), *mine]
+
+
+def lock_class(lu_slot: int, cls_reg: int, cls_service: int, cls_unknown: int, cls_unit: int) -> list:
+    """Con PX_LOCK en [P], tras saber la clase: a una sesión se le niega, administre o no, con excepción o sin ella; y
+    cuenta como sesión lo que nació de un inicio de sesión (loginuid) o corre en user.slice, aunque se haya movido a la
+    unidad de un servicio. Lo que systemd arrancó desde una unidad que Arx no conoce (PX_UNIT), igual, con su clase. Un
+    servicio, como sin ella. Usa r1-r3."""
+    return [b.ldx_dw(1, 10, P), b.and_imm(1, PX_LOCK), ("jeq_imm", 1, 0, "lk_no"),
+            ("jne_imm", cls_reg, cls_service, "lk_sess"),
+            b.ldx_dw(2, 10, lu_slot), b.mov_imm(3, -1), b.rsh_imm(3, 32), ("jne_reg", 2, 3, "lk_unk"),
+            b.ldx_dw(1, 10, P), b.and_imm(1, PX_USER), ("jne_imm", 1, 0, "lk_unk"),
+            b.ldx_dw(1, 10, P), b.and_imm(1, PX_UNIT), ("jeq_imm", 1, 0, "lk_no"),
+            b.mov_imm(cls_reg, cls_unit), ("ja", "lk_sess"),
+            "lk_unk", b.mov_imm(cls_reg, cls_unknown),
+            "lk_sess", b.ldx_dw(1, 10, P), b.and_imm(1, ~PX_EXEMPT), _or_imm(1, C_NONADMIN | C_ADMIN | C_UNKNOWN | C_UNIT),
+            b.stx_dw(10, 1, P),
+            "lk_no"]
 
 
 def _arx_itself(off: dict, fds: dict, at: int, yes: str) -> list:
@@ -3156,6 +3247,7 @@ def seed_containers(lin: "Lineage", proc: str = "/proc") -> int:
 # ── revisión de L1 (punto 5b): el root que ya había al armar credforge ─────────
 ELEVATION_LOGGERS = ("pkexec", "doas", "sudo", "sudo-rs", "su", "run0")   # los que ejecutan en el sitio y lo apuntan
 UNEXPLAINED_MAX = 32
+SETTLE_S = 0.05             # entre leer las identidades de /proc y volver a mirar las que se escribieron (Lineage.reconcile)
 
 
 def _proc_ids(pid: int, proc: str = "/proc") -> tuple | None:
@@ -3173,10 +3265,34 @@ def _proc_ids(pid: int, proc: str = "/proc") -> tuple | None:
     return (uids, ppid) if uids and ppid is not None else None
 
 
+def _numbers(path: str) -> list[int]:
+    try:
+        return [int(n) for n in os.listdir(path) if n.isdigit()]
+    except OSError:
+        return []
+
+
+def _thread_uids(proc: str, pid: int, tid: int) -> tuple | None:
+    got = _proc_ids(tid, f"{proc}/{pid}/task")
+    return got[0] if got is not None else None
+
+
+def _identity_value(uids: tuple) -> bytes:
+    """Lo que apuntan los rastreadores en `credexp` (_cred_val): ¿alguno de los cuatro uid es 0?, y el efectivo."""
+    return struct.pack("<II", int(0 in uids), uids[1])
+
+
+def _exe_of(proc: str, pid: int) -> str:
+    try:
+        return os.readlink(f"{proc}/{pid}/exe").removesuffix(" (deleted)")
+    except OSError:
+        return "?"
+
+
 def _setuid_root_file(path: str) -> bool:
     """¿Es un set-uid de root que solo root pudo poner ahí? (dueño 0, bit S_ISUID, sin escritura de grupo u otros)"""
     try:
-        st = os.stat(path)
+        st = fusefence.proc_stat(path)
     except OSError:
         return False
     return st.st_uid == 0 and bool(st.st_mode & stat.S_ISUID) and not st.st_mode & 0o022
@@ -3300,8 +3416,7 @@ class Lineage:
 
     def __init__(self, btf_path: str = b.BTF_PATH, store: PinStore | None = None):
         self.btf_path = btf_path
-        with open(btf_path, "rb") as f:
-            self.off = lineage_offsets(b.BTF(f.read()))
+        self.off = lineage_offsets(self._btf())
         if self.off is None:
             raise b.BpfError(0, tr("this kernel's BTF lacks what the lineage needs"))
         self.fds: list[int] = []
@@ -3373,6 +3488,8 @@ class Lineage:
             if not self.reused and root:
                 self.seeded = seed_containers(self)
             self._load_scripts()
+            self._load_homes()
+            self._btf_read = None                 # megas, y ya no hace falta
             # revisión de L1 (#1): ya no se arma aquí. Lo arma KernelCover (arm) cuando el seguimiento del exec y el de
             # setuid están enganchados; hasta entonces el fork no crea identidades ni credforge juzga nada
             self.load_ns = 0
@@ -3381,6 +3498,13 @@ class Lineage:
             raise
         self.last_esc = 0
         self.next_hold = 1
+
+    def _btf(self) -> b.BTF:
+        """El BTF de este núcleo, leído una vez mientras se carga todo."""
+        if getattr(self, "_btf_read", None) is None:
+            with open(self.btf_path, "rb") as f:
+                self._btf_read = b.BTF(f.read())
+        return self._btf_read
 
     def _load_scripts(self) -> None:
         """0.1.2: qué guion corre cada proceso, dicho por el núcleo en el exec (execscript). Pide el LSM bpf; sin él, o si
@@ -3393,8 +3517,7 @@ class Lineage:
         try:
             if "bpf" not in b.lsm_list():
                 raise b.BpfError(0, tr("the kernel's bpf LSM is off"))
-            with open(self.btf_path, "rb") as f:
-                off = execscript.offsets(b.BTF(f.read()))
+            off = execscript.offsets(self._btf())
             if off is None:
                 raise b.BpfError(0, tr("this kernel's BTF lacks what telling which script runs needs"))
             self.scripts = execscript.Scripts(off, self.store)
@@ -3402,13 +3525,41 @@ class Lineage:
         except (OSError, ValueError) as e:
             self.why["scripts"] = str(e)[:300]
 
+    def _load_homes(self) -> None:
+        """0.1.2: en qué unidad de systemd empezó cada proceso (unithome) y qué ha ejecutado su cadena (unitchain). Sin lo
+        primero el resto del linaje sigue, y lo que arranca systemd cuenta todo como un servicio."""
+        from arx.modules import unithome
+        self.homes = None
+        if self.nested:
+            self.why["homes"] = tr("Arx runs inside a container with its own pid namespace")
+            return
+        try:
+            off = unithome.offsets(self._btf())
+            if off is None:
+                raise b.BpfError(0, tr("this kernel's BTF lacks what telling the unit of each process needs"))
+            if off["chain"] is None:
+                self.why["chain"] = tr("this kernel's BTF lacks what telling which programs a service runs needs")
+            elif "bpf" not in b.lsm_list():
+                self.why["chain"] = tr("the kernel's bpf LSM is off")
+            else:
+                try:
+                    self.homes = unithome.Homes(off, self.store, chain=True)
+                except (OSError, ValueError) as e:           # este núcleo no lo acepta: cuenta la unidad, sin más
+                    self.why["chain"] = str(e)[:300]
+            self.homes = self.homes or unithome.Homes(off, self.store)
+            self.loaded["homes"] = True
+        except (OSError, ValueError) as e:
+            self.why["homes"] = str(e)[:300]
+
+    def _kept(self) -> list:
+        return [x for x in (getattr(self, "scripts", None), getattr(self, "homes", None)) if x is not None]
+
     def map_fds(self) -> list[int]:
-        """Los mapas clavados, los del linaje y los de los guiones."""
-        return [getattr(self, a) for a, *_r in self.MAPS.values()] + \
-            list(self.scripts.map_fds.values() if getattr(self, "scripts", None) is not None else ())
+        """Los mapas clavados: los del linaje, los de los guiones y los de las unidades."""
+        return [getattr(self, a) for a, *_r in self.MAPS.values()] + [fd for k in self._kept() for fd in k.map_fds.values()]
 
     def own_fds(self) -> list[int]:
-        return self.fds + (self.scripts.fds if getattr(self, "scripts", None) is not None else [])
+        return self.fds + [fd for k in self._kept() for fd in k.fds]
 
     def _map(self, k: int, v: int, n: int, name: bytes, kind: int = b.BPF_MAP_TYPE_HASH, flags: int = 0) -> int:
         a = bytearray(b._attr([(0, "I", kind), (4, "I", k), (8, "I", v), (12, "I", n), (16, "I", flags)]))
@@ -3481,6 +3632,51 @@ class Lineage:
         self.continuous = True
         return self.load_ns
 
+    def pause(self) -> bool:
+        """credforge deja de juzgar y el fork de apuntar, sin borrar nada. True si estaba armado."""
+        armed = bool(self.armed_ns())
+        if armed:
+            b.map_update(self.state_fd, struct.pack("<I", 0), struct.pack("<Q", 0))
+        return armed
+
+    def reconcile(self, proc: str = "/proc") -> list[dict]:
+        """En pausa, con los rastreadores contestando otra vez: la identidad legítima de cada hilo pasa a ser la que tiene,
+        lo de los hilos que ya no están se borra y los contenedores nuevos reciben su marca. Después, arm(). Devuelve
+        [{pid, exe, uids}] de los procesos con un hilo que no era root y ahora lo es, sin que su ejecutable sea un set-uid
+        de root."""
+        kept, raised, wrote = set(), {}, []
+        for pid in _numbers(proc):
+            for tid in _numbers(f"{proc}/{pid}/task"):
+                key, uids = struct.pack("<I", tid), _thread_uids(proc, pid, tid)
+                if uids is None:
+                    continue
+                kept.add(key)
+                was, now = self._identity(key), _identity_value(uids)
+                if was == now:
+                    continue
+                if was is not None and 0 in uids and not was[0] & 1 and pid not in raised and \
+                        not _setuid_root_file(f"{proc}/{pid}/exe"):
+                    raised[pid] = {"pid": pid, "exe": _exe_of(proc, pid), "uids": list(uids)}
+                b.map_update(self.credexp_fd, key, now)
+                wrote.append((key, pid, tid))
+        if wrote:
+            time.sleep(SETTLE_S)      # un setuid que se aplicaba mientras se leía: el rastreador y /proc ya dicen lo mismo
+        for key, pid, tid in wrote:
+            uids = _thread_uids(proc, pid, tid)
+            if uids is not None and self._identity(key) != _identity_value(uids):
+                b.map_update(self.credexp_fd, key, _identity_value(uids))
+        for key in b.map_items(self.credexp_fd, 4, 8, limit=CREDEXP_MAX_CAP):
+            if key not in kept:
+                b.map_delete(self.credexp_fd, key)
+        seed_containers(self, proc)
+        return list(raised.values())[:UNEXPLAINED_MAX]
+
+    def _identity(self, key: bytes) -> bytes | None:
+        try:
+            return b._elem(b.BPF_MAP_LOOKUP_ELEM, self.credexp_fd, key, b"\0" * 8)
+        except (b.BpfError, OSError):
+            return None
+
     def disarm(self) -> None:
         """Sin rastreadores (la cobertura del núcleo se cierra o se recarga): credforge se apaga y las identidades se
         borran. Lo que cambie de cuenta mientras tanto no queda con una identidad vieja; al volver a armar, TOFU."""
@@ -3497,7 +3693,7 @@ class Lineage:
         return {"credexp": self.credexp_fd, "holds": self.holds_fd, "ctrs": self.ctrs_fd,
                 "escapes": self.escapes_fd, "esc_seq": self.esc_seq_fd, "shield_state": self.state_fd,
                 "lineage_state": self.lstate_fd, "lineage_cnt": self.lcnt_fd, "pending": self.pending_fd,
-                "kids": self.kids_fd}
+                "kids": self.kids_fd, **(self.homes.lsm_fds() if getattr(self, "homes", None) is not None else {})}
 
     def born_of_init(self, pid: int, birth_ns: int) -> bool | None:
         """¿Lanzó el PID 1 a ese proceso (el que nació en ese instante, en ns desde el arranque)? None: no se sabe (nació
@@ -3510,13 +3706,14 @@ class Lineage:
 
     def counters(self) -> dict[str, int]:
         """Revisión de L1 (#22): {«holds_full»: marcas de retención que no cupieron, «ctrs_full»: de contenedor,
-        «scripts_full»: procesos de los que no cupo su guion}."""
+        «scripts_full»: procesos de los que no cupo su guion, «homes_full»: ni su unidad}."""
         out = {}
-        if getattr(self, "scripts", None) is not None:
-            try:
-                out["scripts_full"] = self.scripts.lost()
-            except (b.BpfError, OSError):
-                out["scripts_full"] = 0
+        for name, kept in (("scripts_full", getattr(self, "scripts", None)), ("homes_full", getattr(self, "homes", None))):
+            if kept is not None:
+                try:
+                    out[name] = kept.lost()
+                except (b.BpfError, OSError):
+                    out[name] = 0
         for i, name in enumerate(LCNT):
             try:
                 raw = b._elem(b.BPF_MAP_LOOKUP_ELEM, self.lcnt_fd, struct.pack("<I", i), b"\0" * 8)
@@ -3569,8 +3766,10 @@ class Lineage:
     def escapes(self) -> list[dict]:
         """Lo que ejecutó con la raíz del host teniendo la marca de contenedor, desde la última vez (y fuera del mapa)."""
         try:
-            raw = b._elem(b.BPF_MAP_LOOKUP_ELEM, self.esc_seq_fd, struct.pack("<I", 0), b"\0" * 8)
-            seq = struct.unpack("<Q", raw[:8])[0]
+            count = self.__dict__.get("_esc")
+            if count is None or count.fd != self.esc_seq_fd:
+                count = self._esc = b.Counter(self.esc_seq_fd)
+            seq = count.read()
         except (b.BpfError, OSError):
             seq = self.last_esc + 1
         if seq == self.last_esc:
@@ -3597,8 +3796,8 @@ class Lineage:
         return n
 
     def close(self) -> None:
-        if getattr(self, "scripts", None) is not None:
-            self.scripts.close()
+        for kept in self._kept():
+            kept.close()
         for fd in reversed(self.fds):
             try:
                 os.close(fd)
@@ -3682,16 +3881,18 @@ RUNTIMES = ("runc", "crun", "youki", "runsc", "containerd-shim-runc-v2", "contai
 # revisión de L1 (#18): sin sshd ni sshd-session: también escuchan los sockets de `ssh -R` (streamlocal), que no son
 # agentes; el del reenvío del agente (/tmp/ssh-XXXX/agent.<pid>) ya lo reconoce kguard por su nombre
 AGENTS = ("ssh-agent", "gpg-agent", "gnome-keyring-daemon", "ssh-agent-switcher")
-SWAP_TOOLS = ("systemd-udevd", "udevadm", "blkid", "lvm", "swapon", "swapoff", "mkswap", "swaplabel", "lsblk",
-              "udisksd", "mdadm", "multipathd", "cryptsetup", "wipefs", "blockdev", "partprobe", "grub-probe",
-              "grub2-probe", "os-prober", "fsck", "systemd-fsck", "e2fsck", "sfdisk", "fdisk", "parted", "dmsetup",
-              "kpartx", "zramctl", "systemd-zram-generator", "smartctl", "smartd", "hdparm", "fwupd")
+SWAP_TOOLS = ("systemd-udevd", "udevadm", "systemd-logind", "systemd-sleep", "blkid", "lvm", "swapon", "swapoff",
+              "mkswap", "swaplabel", "lsblk", "udisksd", "mdadm", "multipathd", "cryptsetup",
+              "wipefs", "blockdev", "partprobe", "grub-probe", "grub2-probe", "os-prober", "fsck", "systemd-fsck",
+              "e2fsck", "sfdisk", "fdisk", "parted", "dmsetup", "kpartx", "partx", "multipath", "btrfs", "bcachefs", "zpool",
+              "zramctl", "systemd-zram-generator", "smartctl", "smartd", "hdparm", "fwupd")
 # revisión de L1 (#8): kexec-tools lee /proc/kcore (cabeceras ELF) para preparar kdump en x86_64; kdump-tools corre como
 # servicio; makedumpfile también. crash no (verificación de 5e578fe): es una herramienta interactiva que lee la memoria
 # del núcleo a voluntad de quien la usa; quien la necesite, la acepta
 KCORE_TOOLS = ("kexec", "makedumpfile", "kdump-config")
 BPF_TOOLS = ("falco", "tetragon", "cilium-agent", "bpftrace", "bpftool", "ebpf.plugin", "system-probe", "sysdig",
-             "osqueryd", "tracee", "kubearmor", "pixie", "parca-agent", "pyroscope", "beyla", "systemd")
+             "osqueryd", "tracee", "kubearmor", "pixie", "parca-agent", "pyroscope", "beyla", "systemd", "systemd-nsresourced",
+             "udev-hid-bpf", "bpftune", "xdp-loader", "xdp-filter")
 TOOL_DIRS = ("/usr/bin", "/usr/sbin", "/bin", "/sbin", "/usr/lib/systemd", "/lib/systemd", "/usr/libexec",
              "/usr/lib/openssh", "/usr/libexec/openssh", "/usr/local/bin", "/usr/local/sbin",
              "/usr/libexec/netdata/plugins.d", "/usr/lib/netdata/plugins.d", "/opt/falco/bin",
@@ -3808,15 +4009,25 @@ def _sig(path: str):
 
 
 def exempt_paths(learned: dict | None = None, comms: dict[str, str] | None = None) -> dict[str, int]:
-    """{ruta: bits X_*} de lo que se exceptúa: los runtimes de contenedores, los agentes de claves, las herramientas
-    de disco para leer el swap y los agentes de eBPF de serie, más lo aprendido (ruta → bits) que pase el mismo filtro.
+    """{ruta: bits X_*} de lo que se exceptúa: lo de serie y lo aprendido (exempt_sets)."""
+    out, more = exempt_sets(learned, comms)
+    for p, bits in more.items():
+        out[p] = out.get(p, 0) | bits
+    return dict(list(out.items())[:EXEMPT_MAX])
+
+
+def exempt_sets(learned: dict | None = None,
+                comms: dict[str, str] | None = None) -> tuple[dict[str, int], dict[str, int]]:
+    """({ruta: bits X_*} de serie, los mismos de lo aprendido). De serie: los runtimes de contenedores, los agentes de claves, las
+    herramientas de disco y los agentes de eBPF. De lo aprendido (ruta → bits), lo que pase el mismo filtro.
     Verificación de 5e578fe: de serie, por su nombre, SOLO ficheros de un paquete y como los instaló (python3 copiado
     como /usr/local/bin/bpftrace ya no hereda la excepción); el resto, solo aprendido o aceptado."""
-    from arx.modules import procid
+    from arx.modules import procid, rawdisk
     out: dict[str, int] = {}
     named: dict[str, int] = {}
     for bit, names in ((X_RUNTIME, RUNTIMES), (X_AGENT, AGENTS), (X_SWAP, SWAP_TOOLS), (X_BPFREAD, BPF_TOOLS),
-                       (X_KCORE, KCORE_TOOLS), (X_PKGMGR, PKG_TOOLS)):
+                       (X_KCORE, KCORE_TOOLS), (X_PKGMGR, PKG_TOOLS), (X_DISK, rawdisk.TOOLS),
+                       (X_DISK, [n for n in SWAP_TOOLS if n not in rawdisk.SHOW])):
         for p in find_tools(names):
             named[p] = named.get(p, 0) | bit
     engine = engine_runtimes(comms=comms)   # revisión de L1 (#3): los runtimes que no viven en los directorios de siempre
@@ -3826,10 +4037,9 @@ def exempt_paths(learned: dict | None = None, comms: dict[str, str] | None = Non
     for p, bits in named.items():
         if p in ok:
             out[p] = bits
-    for p, bits in (learned or {}).items():
-        if isinstance(p, str) and isinstance(bits, int) and p.startswith("/") and procid.trusted_file(p):
-            out[p] = out.get(p, 0) | (bits & (X_BPFREAD | X_KCORE | X_SWAP | X_DEVMEM | X_SELFMEM | X_RUNTIME))
-    return dict(list(out.items())[:EXEMPT_MAX])
+    accepts = X_BPFREAD | X_KCORE | X_SWAP | X_DEVMEM | X_SELFMEM | X_RUNTIME | X_DISK
+    return out, {p: bits & accepts for p, bits in (learned or {}).items()
+                 if isinstance(p, str) and isinstance(bits, int) and p.startswith("/") and procid.trusted_file(p)}
 
 
 def self_clone(pid: int, proc: str = "/proc", ino: int | None = None, dev: int | None = None) -> bytes | None:
@@ -4147,9 +4357,12 @@ def swap_devices(swaps: str | None = None, dev_root: str = "") -> set[int]:
 
 
 def strict_devmem() -> bool | None:
-    """¿Trae este núcleo CONFIG_STRICT_DEVMEM (/dev/mem no da la RAM)? None si no se sabe (sin config)."""
+    """¿Trae este núcleo CONFIG_STRICT_DEVMEM (/dev/mem no da la RAM)? None si no se sabe (sin config). Lo que se supo
+    vale mientras corra este núcleo: su configuración es la de cuando se compiló."""
     import gzip
     rel = os.uname().release
+    if rel in _devmem:
+        return _devmem[rel]
     for path in (f"/boot/config-{rel}", "/proc/config.gz", f"/lib/modules/{rel}/config"):
         try:
             if path.endswith(".gz"):
@@ -4160,8 +4373,12 @@ def strict_devmem() -> bool | None:
                     text = f.read()
         except OSError:
             continue
-        return "CONFIG_STRICT_DEVMEM=y" in text
+        _devmem[rel] = "CONFIG_STRICT_DEVMEM=y" in text
+        return _devmem[rel]
     return None
+
+
+_devmem: dict[str, bool] = {}     # la versión del núcleo → lo que dijo su configuración
 
 
 # Los mapas de identidad en uso (uno por ShieldMaps, también el que se está construyendo): lo que el gate comprueba llega
@@ -4410,7 +4627,8 @@ class ShieldMaps:
 
 
 # ── lo que ve el guardián ─────────────────────────────────────────────────────
-MEMORY_REASONS = ("LOCKDOWN_KCORE", "LOCKDOWN_DEV_MEM", "LOCKDOWN_BPF_READ_KERNEL", "LOCKDOWN_BPF_WRITE_USER")
+MEMORY_REASONS = ("LOCKDOWN_KCORE", "LOCKDOWN_DEV_MEM", "LOCKDOWN_BPF_READ_KERNEL", "LOCKDOWN_BPF_WRITE_USER",
+                  *LOCKDOWN_PROBES)
 
 
 # Revisión de las decisiones de 0.1.2: dónde instalan sus paquetes cada demonio que el gate nunca para (Debian, Ubuntu,
@@ -4563,23 +4781,49 @@ def findings_for(e: dict, target: dict, who: str, user, verdict: str, cls: str) 
                  "target": {**target, "old_uid": bb, "forged": True},
                  "fp_key": f"uid_elevation|credforge|{e.get('exe')}|{user}"}]
     if hook == "memdev":
+        from arx.modules import modguard
         reason = e.get("reason") or str(a)
+        if reason == "LOCKDOWN_HIBERNATION":
+            return [{"kind": "memory_access", "sev": "info" if cls in ("service", "admin") else "med",
+                     "detail": tr("{who} asked the kernel to hibernate, or whether it can: with self-protection on, not "
+                                  "without a window", who=who),
+                     "why": tr("hibernating leaves the server's whole memory on the disk, with the secrets of everything "
+                               "that runs. To do it:  sudo arx protect modules unlock --minutes 10  and then systemctl "
+                               "hibernate. If this computer is to do it by itself:  sudo arx protect hibernate allow"),
+                     "target": {**target, "reason": reason},
+                     "fp_key": f"memory_access|{reason}|{e.get('exe')}|{user}"}]
         memory = reason in MEMORY_REASONS
-        sev = _sev(e, cls, unequivocal=False) if memory else ("info" if cls == "admin" else "med")
+        locked = bool(e.get("locked")) and cls in ("admin", "unknown")
+        sev = "med" if locked or not memory and cls != "admin" else _sev(e, cls, unequivocal=False) if memory else "info"
         what = {"LOCKDOWN_KCORE": tr("the kernel's memory through /proc/kcore"),
                 "LOCKDOWN_DEV_MEM": tr("physical memory through /dev/mem or /dev/port"),
                 "LOCKDOWN_BPF_READ_KERNEL": tr("kernel memory from a BPF program (bpf_probe_read_kernel)"),
+                "LOCKDOWN_KPROBES": tr("a probe on the kernel's code (kprobe), which can read its memory"),
+                "LOCKDOWN_TRACEFS": tr("the kernel's tracing files (tracefs), where probes that read memory are set"),
                 "LOCKDOWN_BPF_WRITE_USER": tr("the memory of other processes from a BPF program "
                                               "(bpf_probe_write_user)")}.get(reason) or \
             tr("an operation that kernel lockdown would refuse ({reason})", reason=reason)
+        would = []
+        if e.get("would") or cls == "unit" and e.get("denied"):
+            from arx.modules import knownunits
+            would = [knownunits.finding(e, "memory_access", who, tr("access to {what}", what=what), {**target, "reason": reason})]
+            if not e.get("would"):
+                return would
+        if cls == "service" and reason in LOCKDOWN_PROBES:
+            # lo pide el servicio de una unidad conocida (un agente que mide el servidor): queda apuntado
+            return [{"kind": "memory_access", "sev": "info",
+                     "detail": tr("the service {who} asked for {what}: {verdict}", who=who, what=what, verdict=verdict),
+                     "target": {**target, "reason": reason},
+                     "fp_key": f"memory_access|{reason}|{e.get('exe')}|service"}]
         bit = {"LOCKDOWN_KCORE": X_KCORE, "LOCKDOWN_DEV_MEM": X_DEVMEM, "LOCKDOWN_BPF_READ_KERNEL": X_BPFREAD}.get(reason)
-        return [{"kind": "memory_access", "sev": sev,
+        return [*would, {"kind": "memory_access", "sev": sev,
                  **_exempt_item(e, cls, bit),
                  "detail": tr("{who} asked for {what}: {verdict}", who=who, what=what, verdict=verdict),
-                 "why": tr("with root, these are the ways around every file permission: they read the keys, passwords "
-                           "and sessions of every process, or let code into the kernel"),
+                 "why": modguard.kmem_why() if locked else
+                 tr("with root, these are the ways around every file permission: they read the keys, passwords "
+                    "and sessions of every process, or let code into the kernel"),
                  "target": {**target, "reason": reason},
-                 "fp_key": f"memory_access|{reason}|{e.get('exe')}|{user}"}]
+                 "fp_key": f"memory_access|{reason}|{e.get('exe')}|{user}" + ("|locked" if locked else "")}]
     if hook == "swapread":
         sev = _sev(e, cls, unequivocal=False)
         dev = int(a or 0)

@@ -10,8 +10,10 @@ había copia. Aquí, cada hora, una versión de cada raíz de datos, la más bar
     lectura un momento. Si el pool pasa del 80 %, no se hace y se avisa.
   · Copias protegidas, donde no hay nada de eso (ext4, XFS sobre una partición: lo normal en un VPS): un espejo
     incremental en `/var/lib/arx/recovery/` (solo root), con enlaces duros para lo que no cambió y reflink donde el
-    sistema lo permite. Con presupuesto: como mucho `recovery.copies_max_gb` (20 por defecto) y nunca más del 10 % del
-    disco que las guarda; lo que no cabe, no se copia y se dice. Ficheros de más de 512 MB, tampoco.
+    sistema lo permite. Con presupuesto, uno para todas las raíces: como mucho `recovery.copies_max_gb` (20 por defecto) y
+    nunca más del 10 % del disco que las guarda; la mitad se reparte por igual y la otra es de quien la necesite. Lo que
+    no cabe, no se copia y se dice. Ficheros de más de 512 MB, tampoco. El repositorio de otro programa de copias (borg,
+    restic, kopia, rsnapshot), lo último y solo en la mitad del sitio; las copias de Arx que haya dentro, no.
 
 Se guardan 24 horarias y una diaria de los últimos 7 días.
 
@@ -57,6 +59,8 @@ COPIES_MAX_GB = 20
 COPIES_DISK_SHARE = 0.10
 FILE_MAX = 512 << 20
 WALK_MAX = 200_000
+LATE_MAX = 1000                  # carpetas de repositorios que se dejan para el final; las demás, en su turno
+OVER = 1.25                      # tan por encima del presupuesto (se bajó, o es de una versión anterior), se quitan versiones
 INDEX_DB = "index.db"            # el índice de una versión de copias (rel → metadatos), en el disco: no en memoria
 INDEX_BATCH = 1000              # filas del índice por escritura
 RACY_S = 60.0                   # un fichero tocado tan cerca de una versión pudo cambiar después con la misma fecha (lo
@@ -67,6 +71,9 @@ CMD_TIMEOUT_S = 120
 SAFETY_S = 2.0                 # una versión hecha en los 2 s antes del primer fichero cifrado no cuenta
 FICLONE = 0x40049409
 _name_re = re.compile(r"^arx-(\d{8}T\d{6})$")
+_key_re = re.compile(r"[0-9a-f]{12}")                      # la carpeta de copias de una raíz (_rootkey)
+_REPO_FILES = ("config", "kopia.repository.f")            # lo que dice que una carpeta es un repositorio (_repository)
+_rotated_re = re.compile(r"/(?:alpha|beta|gamma|delta|hourly|daily|weekly|monthly|yearly)\.\d+$")   # rsnapshot
 
 
 def _state_path():
@@ -544,12 +551,46 @@ class _IndexWriter:
         self.db.close()
 
 
+def _ceiling(root_dir, max_gb: float) -> int:
+    """Lo más que pueden ocupar todas las copias, haya el sitio libre que haya."""
+    try:
+        st = os.statvfs(root_dir)
+    except OSError:
+        return 0
+    return int(min(max_gb * (1 << 30), st.f_blocks * st.f_frsize * COPIES_DISK_SHARE))
+
+
 def _disk_budget(root_dir, max_gb: float) -> int:
     try:
         st = os.statvfs(root_dir)
     except OSError:
         return 0
-    return int(min(max_gb * (1 << 30), st.f_blocks * st.f_frsize * COPIES_DISK_SHARE, st.f_bavail * st.f_frsize * 0.5))
+    return int(min(_ceiling(root_dir, max_gb), st.f_bavail * st.f_frsize * 0.5))
+
+
+def _stores() -> list[Path]:
+    """La carpeta de copias de cada raíz, también de las que ya no se vigilan."""
+    top = _copies_root()
+    try:
+        return sorted(top / n for n in os.listdir(top) if _key_re.fullmatch(n))
+    except OSError:
+        return []
+
+
+def _limit(b: dict, cfg: dict | None) -> int:
+    """Hasta dónde pueden llegar las copias de esa raíz: el presupuesto es uno, y a cada una de las otras (`peers`) se le
+    descuenta lo que ocupa o, si es más, su parte de la mitad que se reparte por igual: la primera en copiarse no deja a
+    las demás sin sitio."""
+    own = _copies_root() / _rootkey(b["root"])
+    budget = _disk_budget(own, settings(cfg)["copies_max_gb"])
+    peers = {_rootkey(p) for p in b.get("peers") or ()} - {own.name}
+    share = budget // (2 * (len(peers) + 1))
+    others = dict.fromkeys(peers, share)
+    for base in _stores():
+        if base.name != own.name:
+            held = _taken(base)
+            others[base.name] = max(others.get(base.name, 0), budget // (len(peers) + 1) if held is None else held)
+    return max(0, budget - sum(others.values()))
 
 
 def _to_disk(path) -> None:
@@ -577,19 +618,67 @@ def _mine() -> set:
         return set()
 
 
+def _arx_copies(d: str) -> bool:
+    """¿Es la carpeta de copias de un Arx, dentro de una copia del servidor (rsnapshot, un rsync, otro disco)?"""
+    return d.endswith("/var/lib/arx/recovery")
+
+
+def _repository(d: str, name: str) -> bool:
+    """¿Dice ese fichero que `d` es el repositorio de un programa de copias? Cada uno, por lo que él mismo pone ahí."""
+    if name == "kopia.repository.f":
+        return True
+    if name != "config" or not os.path.isdir(d + "/data"):
+        return False
+    if all(os.path.isdir(f"{d}/{n}") for n in ("index", "keys", "snapshots")):     # restic
+        return True
+    try:
+        fd = fusefence.quiet(os.open(d + "/config", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC))
+    except OSError:
+        return False
+    try:
+        return os.read(fd, 12) == b"[repository]"                                  # borg
+    except OSError:
+        return False
+    finally:
+        os.close(fd)
+
+
 def _files(root: str, unreadable: _Count):
-    """(ruta, ruta dentro de la raíz, stat) de cada cosa de la raíz que no es una carpeta; None en vez del stat si no es un
-    fichero o ya no está. Memoria acotada sea cual sea el árbol: lo pendiente del recorrido, en un fichero."""
+    """(ruta, ruta dentro de la raíz, stat, si es de un repositorio de copias) de cada cosa de la raíz que no es una carpeta;
+    None en vez del stat si no es un fichero o ya no está. Memoria acotada sea cual sea el árbol: lo pendiente del
+    recorrido, en un fichero. Los repositorios de otros programas de copias, al final: lo suyo ya es una copia, y suele
+    ser mucho más que los datos."""
     top = root.rstrip("/") + "/"
-    for _dir, e in fswalk.spooled(root, _spool(_copies_root()), skip=(SNAP_DIR, EVIDENCE_DIR, ".zfs"),
-                                  unreadable=unreadable, skip_ids=_mine()):
-        p = e.path
+    repos: set[str] = set()
+    late: list[str] = []
+
+    def enter(d: str) -> bool:
+        if _arx_copies(d):
+            return False
+        if d != root and len(late) < LATE_MAX and (os.path.dirname(d) in repos or _rotated_re.search(d)):
+            late.append(d)
+            return False
+        return True
+
+    def walk(start: str, ask):
+        return fswalk.spooled(start, _spool(_copies_root()), skip=(SNAP_DIR, EVIDENCE_DIR, ".zfs"),
+                              unreadable=unreadable, skip_ids=_mine(), enter=ask)
+
+    def one(p: str, e, last: bool):
         try:
             st = e.stat(follow_symlinks=False)
         except OSError:
             st = None
-        yield p, p[len(top):] if p.startswith(top) else os.path.relpath(p, root), \
-            st if st is not None and stat.S_ISREG(st.st_mode) else None
+        return p, p[len(top):] if p.startswith(top) else os.path.relpath(p, root), \
+            st if st is not None and stat.S_ISREG(st.st_mode) else None, last
+
+    for d, e in walk(root, enter):
+        if e.name in _REPO_FILES and d != root and len(repos) < LATE_MAX and _repository(d, e.name):
+            repos.add(d)
+        yield one(e.path, e, False)
+    for d in late:
+        for _dir, e in walk(d, lambda x: not _arx_copies(x)):
+            yield one(e.path, e, True)
 
 
 def _settled(ctime_ns: int, started: float, ended: float) -> bool:
@@ -628,6 +717,10 @@ def still_same(b: dict, name: str, cfg: dict | None = None) -> bool:
         return False
 
 
+def _short(meta: dict) -> bool:
+    return meta.get("miss") is not None or meta.get("miss_late") is not None
+
+
 def _stands(b: dict, name: str, cfg: dict | None) -> bool:
     base = _copies_root() / _rootkey(b["root"])
     if _names(base)[-1:] != [name]:
@@ -638,12 +731,13 @@ def _stands(b: dict, name: str, cfg: dict | None) -> bool:
         when = _when(base / name, name, meta) if meta.get("whole") == 1 else None
         if when is None:
             return False
-        if meta.get("miss") is not None:       # algo no cupo: ¿cabría ahora?
-            used = _taken(base, short=True)
-            if used is None or used + meta["miss"] <= _disk_budget(base, settings(cfg)["copies_max_gb"]):
+        if _short(meta):                       # algo no cupo: ¿cabría ahora?
+            used, budget = _taken(base, short=True), _limit(b, cfg)
+            if used is None or any(meta.get(k) is not None and used + meta[k] <= most
+                                   for k, most in (("miss", budget), ("miss_late", budget // 2))):
                 return False
         walked, n, bad = 0, 0, _Count()
-        for _p, rel, st in _files(b["root"], bad):
+        for _p, rel, st, _late in _files(b["root"], bad):
             walked += 1
             if walked > WALK_MAX:
                 return False
@@ -692,8 +786,8 @@ def copy_version(b: dict, name: str, cfg: dict | None = None) -> tuple[str | Non
     _leftovers(base)
     started = time.time()
     prev = _Index(base / before[-1]) if before else None
-    budget = _disk_budget(base, s["copies_max_gb"])
-    used = _taken(base, short=prev is not None and prev.meta.get("miss") is not None)
+    budget = _limit(b, cfg)
+    used = _taken(base, short=prev is not None and _short(prev.meta))
     if used is None:
         if prev is not None:
             prev.close()
@@ -704,12 +798,12 @@ def copy_version(b: dict, name: str, cfg: dict | None = None) -> tuple[str | Non
     os.makedirs(tmp / "data", mode=0o700)
     index = _IndexWriter(tmp / INDEX_DB)
     new_bytes, wrote, seen, files, skipped, failed, over = 0, 0, 0, 0, 0, 0, False
-    miss: int | None = None          # lo menos que necesitaba lo que no cupo
+    miss: dict[bool, int] = {}       # lo menos que necesitaba lo que no cupo: de los datos y de los repositorios de copias
     unreadable = _Count()            # carpetas que no se pudieron listar: la copia no se queda a medias sin decirlo
     to, was = f"{tmp}/data/", f"{base / before[-1]}/data/" if before else ""
     made = None                      # la última carpeta hecha: los ficheros de una vienen seguidos
     try:
-        for p, rel, st in _files(root, unreadable):
+        for p, rel, st, late in _files(root, unreadable):
             seen += 1
             if seen > WALK_MAX:
                 over = True          # una carpeta que no deja de llenarse tampoco deja la copia sin terminar
@@ -741,10 +835,10 @@ def copy_version(b: dict, name: str, cfg: dict | None = None) -> tuple[str | Non
                     new_bytes += row
                     continue
                 need = st.st_size + row
-                fits = used + new_bytes + need <= budget
+                fits = used + new_bytes + need <= (budget // 2 if late else budget)
                 if not fits and not alike:
                     skipped += 1
-                    miss = need if miss is None else min(miss, need)
+                    miss[late] = min(miss.get(late, need), need)
                     index.out(rel, st)
                     continue
                 sfd = fusefence.quiet(os.open(p, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC))
@@ -763,7 +857,7 @@ def copy_version(b: dict, name: str, cfg: dict | None = None) -> tuple[str | Non
                         continue
                     if not fits:
                         skipped += 1
-                        miss = need if miss is None else min(miss, need)
+                        miss[late] = min(miss.get(late, need), need)
                         index.out(rel, st)
                         continue
                     dfd = os.open(dst, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_CLOEXEC, 0o600)
@@ -780,7 +874,8 @@ def copy_version(b: dict, name: str, cfg: dict | None = None) -> tuple[str | Non
                 skipped += 1
                 failed += 1
                 continue
-        index.about(started=started, ended=time.time(), files=files, miss=miss,
+        index.about(started=started, ended=time.time(), files=files, miss=miss.get(False),
+                    miss_late=miss.get(True),
                     whole=int(not (over or failed or unreadable.n)))
     finally:
         index.close()
@@ -810,6 +905,39 @@ def copy_version(b: dict, name: str, cfg: dict | None = None) -> tuple[str | Non
     return name, why
 
 
+def _forgotten(known: dict[str, set[str]], now: float) -> None:
+    """Fuera las versiones que ya nadie rota y tienen más de KEEP_DAILY días: de una raíz que ya no se vigila, o que el
+    estado no nombra (se rehízo el disco, se perdió el estado). `known`: las que nombra, por carpeta."""
+    old = PREFIX + _stamp(now - KEEP_DAILY * 86400)
+    for base in _stores():
+        try:
+            names = _names(base)
+        except OSError:
+            continue
+        for n in names:
+            if n < old and n not in known.get(base.name, ()):
+                _drop_copy(base, n)
+
+
+def _slim(b: dict, versions: list[dict], n_roots: int, cfg: dict | None, now: float) -> None:
+    """Las copias ocupan mucho más que el presupuesto (se bajó, o las hizo un Arx que lo contaba por raíz): fuera las
+    versiones más viejas de esta raíz, si pasa de su parte; las del último día y la última se quedan."""
+    base = _copies_root() / _rootkey(b["root"])
+    most = _ceiling(base, settings(cfg)["copies_max_gb"])
+    others = [_taken(o) for o in _stores() if o.name != base.name]
+    own = _taken(base)
+    if own is None or None in others or own + sum(others) <= OVER * most:
+        return
+    for v in sorted(versions, key=lambda v: v["at"])[:-1]:
+        if own + sum(others) <= most or own <= most // n_roots or now - max(v["at"], v.get("until") or 0) < 86400:
+            return
+        if drop(b, v["name"]):
+            versions.remove(v)
+        own = _taken(base)
+        if own is None:
+            return
+
+
 # ── el ciclo ─────────────────────────────────────────────────────────────────
 def tick(roots: list[str], cfg: dict | None = None, now: float | None = None) -> list[dict]:
     """Una versión por raíz cada EVERY_S y la poda. Devuelve avisos (una vez al día por raíz y causa)."""
@@ -818,9 +946,13 @@ def tick(roots: list[str], cfg: dict | None = None, now: float | None = None) ->
     now = time.time() if now is None else now
     d = _load()
     out = []
+    backs = {root: _backend_cached(root, cfg, now) for root in roots}
+    copied = [root for root in backs if backs[root].get("kind") == "copies"]
     for root in roots:
         r = d["roots"].setdefault(root, {"versions": []})
-        b = _backend_cached(root, cfg, now)
+        b = backs[root]
+        if b.get("kind") == "copies":
+            b = {**b, "peers": [p for p in copied if p != root]}
         ident = fs_id(b)
         if r.get("fs") != ident:   # otro sistema de ficheros (o el primero): lo de antes no es de este
             r.update(versions=[], fs=ident, last_try=0)
@@ -866,6 +998,8 @@ def tick(roots: list[str], cfg: dict | None = None, now: float | None = None) ->
             for v in [v for v in r["versions"] if v["name"] not in kept]:
                 if drop(b, v["name"]):
                     r["versions"].remove(v)
+        if b.get("kind") == "copies":
+            _slim(b, r["versions"], len(copied), cfg, now)
         r["error"] = err
         day = time.strftime("%Y-%m-%d", time.gmtime(now))
         if err and r.get("warned") != f"{day}|{err[:60]}":
@@ -874,6 +1008,7 @@ def tick(roots: list[str], cfg: dict | None = None, now: float | None = None) ->
                         "detail": tr("versions of {root} for ransomware recovery: {err}", root=root, err=err),
                         "why": tr("without a recent version, what an encryptor reaches before it is frozen is lost"),
                         "target": {"root": root, "backend": b.get("kind")}, "fp_key": f"recovery|{root}|{day}"})
+    _forgotten({_rootkey(root): {v["name"] for v in d["roots"][root].get("versions", [])} for root in roots}, now)
     _save(d)
     return out
 

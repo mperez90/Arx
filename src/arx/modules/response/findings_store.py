@@ -25,8 +25,9 @@ def _findings_path():
 # acumulan aquí y se vuelcan a disco cada SEEN_FLUSH_S, o en cuanto algo cambia de verdad (un hallazgo nuevo, un estado
 # distinto, otro que guarda el estado), o al salir. Antes cada barrido reescribía el estado entero, con su fsync, por cada
 # hallazgo persistente que nadie acepta (M5.4). Quien lee desde este proceso (`load_findings`) ve la cuenta exacta; otro
-# proceso (la CLI) la ve con hasta SEEN_FLUSH_S de retraso. Si Arx muere de golpe se pierde, como mucho, ese minuto de cuenta.
-SEEN_FLUSH_S = 60.0
+# proceso (la CLI) la ve con hasta SEEN_FLUSH_S de retraso. Si Arx muere de golpe se pierde, como mucho, ese rato de cuenta.
+# Quien mira «visto hace poco» desde otro proceso (la IA: RECENT_S, BLIND_LIVE_S) lo hace con una hora de margen.
+SEEN_FLUSH_S = 300.0
 _pending_seen: dict[str, dict] = {}   # fp → {"n": vistas sin volcar, "last": la hora de la última, "o": y en tiempo observado}
 _seen_flushed = [0.0]
 

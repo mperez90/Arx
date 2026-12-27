@@ -29,11 +29,13 @@ from contextlib import contextmanager
 
 from arx import config, sealbox
 from arx.i18n import tr
+from arx.modules import sweepwatch
 
 OPS_NAME = "canary-ops.json"
 LOCK = "canary_ops"
 OPS = ("plant", "list", "check", "count", "echo", "rotate")
-POLL_S = 0.5           # el guardián mira las peticiones cada medio segundo; cada una, en su propio hilo (Y1)
+POLL_S = 0.5           # donde no hay aviso de cambios, el guardián mira las peticiones cada medio segundo
+IDLE_S = 5.0           # donde lo hay, al llegar una (cada una, en su propio hilo: Y1) y, por si acaso, cada esto
 BEAT_S = 20.0          # y apunta que sigue vivo (Y2): su ventana se cierra con su último latido, no con el arranque
 BEAT_STALE_S = 3 * BEAT_S   # sin latir esto, no corre: la CLI lo hace ella
 RESULT_S = 900.0       # plantar en muchos hogares con el eco puede tardar
@@ -51,8 +53,14 @@ def _path():
 
 
 def _read() -> dict:
+    beaten = config.beaten(_path())   # antes de leer: nunca de un fichero más nuevo que lo leído
     d = config.read_json(_path(), {})
-    return d if isinstance(d, dict) else {}
+    d = d if isinstance(d, dict) else {}
+    if beaten is not None:   # el guardián siguió latiendo después de escribirlo (_beat_window)
+        for w in d.get("windows") if isinstance(d.get("windows"), list) else ():
+            if isinstance(w, dict) and w.get("guard") and w.get("to") is None:
+                w["beat"] = beaten   # siempre posterior a lo escrito, también si el reloj volvió atrás
+    return d
 
 
 def _write(d: dict) -> None:
@@ -122,8 +130,11 @@ def _prune(ws, now: float) -> list[dict]:
 
 
 def _beat_window(pid: int, at: float) -> None:
-    """Y2: el latido del guardián `pid`, en su ventana."""
+    """Y2: el latido del guardián `pid`, en su ventana: la fecha del fichero si lo último que hay en él lo escribió este
+    guardián (_read la pone en la ventana), y si no, escrito."""
     with config.locked(LOCK):
+        if pid == os.getpid() and config.beat(_path(), at):
+            return
         st = _read()
         for w in st.get("windows") or []:
             if isinstance(w, dict) and w.get("guard") and w.get("pid") == pid and w.get("to") is None:
@@ -263,8 +274,10 @@ def serve(execute, _stop_for_tests: bool = False):
 
     def loop():
         seen, beat = None, time.monotonic()
-        while not stop.wait(POLL_S):
+        bell = sweepwatch.Bell(lambda: [str(_path())])
+        while not stop.wait(0 if bell.wait(IDLE_S) else POLL_S):
             try:
+                bell.arm()     # antes de mirar: la petición que llegue desde ahora despierta al hilo
                 if time.monotonic() - beat >= BEAT_S:
                     beat = time.monotonic()
                     _beat_window(os.getpid(), time.time())

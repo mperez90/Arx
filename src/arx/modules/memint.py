@@ -61,8 +61,8 @@ WHOLE_FILE = 1 << 28      # de una biblioteca mayor se resume el principio, y cu
 SHOWN = 5
 
 AUTH_NAMES = frozenset({
-    "sshd", "sshd-session", "sshd-auth", "sudo", "su", "runuser", "login", "systemd-logind", "polkitd", "cron", "crond",
-    "atd", "vsftpd", "dropbear", "cockpit-session", "gdm-session-worker", "sssd_pam", "sssd_be", "winbindd",
+    "sshd", "sshd-session", "sshd-auth", "sudo", "sudo-rs", "su", "su-rs", "runuser", "login", "systemd-logind", "polkitd",
+    "cron", "crond", "atd", "vsftpd", "dropbear", "cockpit-session", "gdm-session-worker", "sssd_pam", "sssd_be", "winbindd",
     "unix_chkpwd"})
 
 # Aquí se engancha lo que quiera juzgar los mismos procesos sin volver a recorrerlos: funciones f(pid, exe, objetos) ->

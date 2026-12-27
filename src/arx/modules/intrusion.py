@@ -65,7 +65,7 @@ _PRIVESC_GROUPS = {"sudoers", "sudoers_d", "passwd"}
 # las tácticas se deducían de unos pocos tipos) y lo que aporta cada hallazgo nuevo a la historia de su cuenta.
 CRED, C2 = "cred", "c2"
 _PERSIST_GROUPS |= {"sshrc", "python_startup", "logrotate", "net_hooks", "pam_env", "boot", "boot_menu", "gitconfig",
-                     "net_ifupdown"}
+                     "net_ifupdown", "unit_files"}
 _PRIVESC_GROUPS |= {"polkit"}
 # tipo → (clase, fuerza máxima, táctica)
 _COB_RED = {"imds_access": ("cred", 4, "TA0006"), "beacon": ("c2", 3, "TA0011"), "dns_tunnel": ("c2", 3, "TA0011"),
@@ -345,7 +345,7 @@ def signal_of(finding: dict) -> tuple[str, int] | None:
         # revisión 0.1.2 (bloque 3, O5): lo de una sesión de administración, o de una que no se pudo comprobar, queda en la
         # línea de tiempo para la persona y fuera de las historias; y ninguna cuenta se contiene por una señal del
         # núcleo sin haber comprobado si administra
-        if t.get("admin") or t.get("session") in ("admin", "unknown") or \
+        if t.get("admin") or t.get("session") in ("admin", "unknown", "unit") or \
                 ("account_admin" in t and t.get("account_admin") is None):
             return None
         if t.get("via") == "content":
@@ -408,11 +408,11 @@ def signal_of(finding: dict) -> tuple[str, int] | None:
 # inequívoca); leer la memoria de sshd o usar el agente de otro, credenciales; destruir, impacto; esconder, evasión.
 KERNEL_COVER_KINDS = frozenset({"uid_elevation", "gid_elevation", "memory_access", "agent_hijack", "disk_wipe",
                                 "data_destruction", "service_stop", "timestomp", "hidden_mount",
-                                "system_binary_modified", "bpf_load"})
+                                "system_binary_modified", "bpf_load", "disk_read"})
 _KERNEL_COVER_CLASS = {"uid_elevation": PRIVESC, "gid_elevation": PRIVESC, "memory_access": PRIVESC,
                        "agent_hijack": PRIVESC, "disk_wipe": IMPACT, "data_destruction": IMPACT, "service_stop": IMPACT,
                        "timestomp": EVASION, "hidden_mount": EVASION, "system_binary_modified": PERSIST,
-                       "bpf_load": EVASION}
+                       "bpf_load": EVASION, "disk_read": PRIVESC}
 
 
 def _strong_harm(finding: dict) -> bool:
@@ -478,7 +478,7 @@ def tactic_of(sig: dict) -> str:
         return _CANARY_KINDS[kind][2]
     if kind in ("reverse_shell",):
         return TA_C2
-    if kind in ("sensitive_denied", "memory_access", "agent_hijack"):   # 0.1.2: memoria y agentes, credenciales
+    if kind in ("sensitive_denied", "memory_access", "agent_hijack", "disk_read"):   # 0.1.2: memoria, agentes y disco: credenciales
         return TA_CRED
     if kind in ("timestomp", "hidden_mount"):
         return TA_STEALTH
@@ -1501,8 +1501,9 @@ def _journal_history(days: int) -> list[tuple[float, str, str]]:
     sshd = sensors.sshd_exes_filter()
     try:
         r = runcmd.run(["journalctl", "--no-pager", "-q", "-o", "json", f"--since=-{int(days)}d",
-                            "--output-fields=MESSAGE,_COMM,_EXE",
-                            *sensors._SSHD_COMM_ALL, "+", "_COMM=sudo", "+", "_COMM=su"],
+                            "--output-fields=MESSAGE,_COMM,_EXE,SYSLOG_IDENTIFIER,_PID,_BOOT_ID,"
+                            "_SOURCE_REALTIME_TIMESTAMP",
+                            *sensors._SSHD_COMM_ALL, "+", *sensors._LOCAL_AUTH_COMM, "+", *sensors._LOCAL_AUTH_MATCH[:-1]],
                            capture_output=True, text=True, errors="replace", timeout=120)
     except (OSError, subprocess.TimeoutExpired):
         return []
@@ -1512,10 +1513,10 @@ def _journal_history(days: int) -> list[tuple[float, str, str]]:
             e = _json.loads(line)
         except ValueError:
             continue
-        comm, exe = str(e.get("_COMM") or ""), e.get("_EXE")
+        if not isinstance(e, dict) or not sensors._name_local_auth(e):
+            continue
+        comm, exe = str(e.get("_COMM") or ""), sensors._exe(e)
         if comm in ("sudo", "su"):
-            if exe not in sensors._LOCAL_AUTH_EXES:
-                continue
             who = comm
         elif sshd is not None and exe in sshd:
             who = "sshd"

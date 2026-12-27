@@ -23,6 +23,7 @@ _REAL_JOURNAL = _sensors._journal_sshd_lines
 _no_journal = mock.patch.object(_sensors, "_journal_sshd_lines", lambda: None)
 
 import _debian_host  # noqa: E402
+from _nohost import no_installed_arx as _no_installed_gate  # noqa: E402,F401
 import _settled  # noqa: E402,F401
 
 
@@ -55,14 +56,6 @@ def _isolate(test):
     response._tracking.update(ok_until=0.0, epoch=0)
     sweepcache.end_sweep()
     return d
-
-
-def _no_installed_gate(test):
-    """El Arx instalado en este equipo no cuenta: su gate no avala los secretos de la prueba (como en _cuentas_fake)."""
-    from arx.modules import gate
-    p = mock.patch.object(gate, "UNIT_PATH", os.path.join(os.environ["ARX_STATE_DIR"], "arx-gate.service"))
-    p.start()
-    (test.addClassCleanup if isinstance(test, type) else test.addCleanup)(p.stop)
 
 
 def _undo_service_switches(test):

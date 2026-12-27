@@ -66,7 +66,7 @@ class PublishedIds(unittest.TestCase):
             selfprotect._publish_ids({5, 6}, now=1000.0 + 2 * t)
         self.assertEqual(len(self.writes), 1)
         selfprotect._publish_ids({5, 6, 7}, now=1030.0)               # otro programa: al momento
-        self.assertEqual(self.writes[-1], [5, 6, 7])
+        self.assertEqual(self.writes[-1]["ids"], [5, 6, 7])
         selfprotect._publish_ids({5, 6, 7}, now=1030.0 + selfprotect.PUBLISH_EVERY_S + 1)   # y al minuto, igual
         self.assertEqual(len(self.writes), 3)
 

@@ -23,9 +23,10 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 sys.path.insert(0, os.path.dirname(__file__))
 
 from arx import accounts, config, totp  # noqa: E402
-from arx.modules import bpflsm, selfprotect  # noqa: E402
+from arx.modules import bpflsm, selfprotect, treeops  # noqa: E402
 from test_0112_cuentas_gate import KEY, _Gate, code_at  # noqa: E402
 import _fakeproc  # noqa: E402  (pids inventados: su /proc, simulado)
+from _fakefds import closes_all_but  # noqa: E402
 
 
 def disk_secrets():
@@ -336,16 +337,21 @@ class V0c8_ThePinnedSetAssembles(unittest.TestCase):
     saltos dentro del programa y llevan su marca (el núcleo los verifica en el lab)."""
     OFF = {"group_leader": 1, "start": 2, "f_inode": 3, "i_ino": 4, "i_sb": 5, "s_dev": 6, "d_inode": 7, "mnt_sb": 8,
            "map_id": 9, "tgid": 10, "i_generation": 11, "p_type": 12, "p_len": 13, "p_aux": 14, "p_insns": 15, "a_id": 16,
-           "a_dst": 17,
-           # pinroot
-           "s_magic": 18, "d_name": 19, "qstr_name": 20, "p_dentry": 21, "d_parent": 22, "pid": 23,
-           "real_parent": 24, "f_path": 25, "f_mode": 26, "ia_valid": 27, "setattr_dentry": 1}                     # y los árboles
-    MAPS = {"who": 3, "files": 4, "pins": 5, "ids": 6, "occupied": 7, "tries": 8, "knobs": 9, "judged": 10, "lead": 11,
-            "gone": 12, "left": 13, "roots": 14, "store": 15, "tx": 16, "allow": 17,
-            "code": 18}   # y los árboles
+           "a_dst": 17, "f_mode": 18, "s_magic": 19, "sysctl_entry": -20, "procname": 21, "i_flags": 22, "i_mode": 23,
+           "i_rdev": 24, "loginuid": 25, "mm": 26, "exe_file": 27, "reasons": {"LOCKDOWN_KCORE": 20},
+           **{name: 28 + i for i, name in enumerate((
+               "real_parent", "task_fs", "fs_root", "path_dentry", "thread_pid", "pid_level", "pid_numbers", "upid_ns",
+               "child_reaper", "cgroups", "dfl_cgrp", "cg_level", "kn", "cg_self", "css_parent", "kn_name", "event_attr", "attr_type",
+               "f_path", "d_name", "qstr_name", "p_dentry", "d_parent", "pid", "ia_valid"))},
+           "setattr_dentry": 1}
+    MAPS = {name: 3 + i for i, name in enumerate((
+        "who", "files", "pins", "ids", "occupied", "tries", "knobs", "judged", "lead", "gone",
+        "left", "roots", "store", "tx", "allow", "code",        # los árboles de Arx
+        "core", "coreok", "swaps", "corepid"))}
 
     def test_jumps_stay_inside_and_the_marks_are_there(self):
         import struct
+        from arx.modules import coreguard, procguard
         # gatepin (relevo): task_kill apunta la señal misma (en r7 desde el contexto), no una marca
         marks = {"open": bpflsm.SECRET_MARK, "unlink": bpflsm.PIN_MARK, "rename": bpflsm.PIN_MARK,
                  "umount": bpflsm.PIN_MARK, "map": bpflsm.MAPW_MARK, "kill": -bpflsm.EPERM,
@@ -359,7 +365,9 @@ class V0c8_ThePinnedSetAssembles(unittest.TestCase):
                  "rmdir": bpflsm.PIN_MARK, "mount": bpflsm.PIN_MARK, "mvmount": bpflsm.PIN_MARK,
                  **{h: bpflsm.ROOT_MARK for h in bpflsm.ROOT_NAME_HOOKS}, "free": 0,
                  **{h: bpflsm.TREE_MARK for h in bpflsm.SEC_HOOKS if h.startswith("tree_")},
-                 "tree_free": 0}                  # los árboles de Arx: la muerte del gate, apuntada (no niega)
+                 "tree_free": 0,                  # los árboles de Arx: la muerte del gate, apuntada (no niega)
+                 "sigio": procguard.SIGIO_MARK, "limit": procguard.LIMIT_MARK, "switch": bpflsm.SWITCH_MARK,
+                 **dict.fromkeys(coreguard.HOOKS, coreguard.CORE_MARK)}
         for hook, _link, build, _name in bpflsm.SEC_PROGRAMS:
             code = build(self.OFF, self.MAPS)
             n = len(code) // 8
@@ -613,7 +621,7 @@ class V0c8_TheGuardianHandsOver(_Held):
                 mock.patch.object(bpflsm, "map_delete", lambda fd, k: True), \
                 mock.patch.object(selfprotect, "probe_outsider", lambda path: None), \
                 mock.patch.object(selfprotect, "set_foreign_why", lambda path, registered=False: None), \
-                mock.patch.object(selfprotect.os, "close", lambda fd: None), \
+                mock.patch.object(selfprotect.os, "close", closes_all_but(50, 51)), \
                 mock.patch.object(selfprotect, "ask_gate", lambda req, **kw: told.append(req) or {"ok": True}), \
                 mock.patch.object(selfprotect, "_guard_registered", lambda path: True), \
                 mock.patch.object(selfprotect, "recorded_set_ok", lambda path, rec: None):   # el anotado (P1)
@@ -635,7 +643,7 @@ class V0c8_TheGuardianHandsOver(_Held):
                 mock.patch.object(bpflsm, "obj_get", lambda p, f=0: 60 if p.endswith("/who") else 61), \
                 mock.patch.object(bpflsm, "map_delete", lambda fd, k: deleted.append(fd) or True), \
                 mock.patch.object(bpflsm, "map_items", lambda fd, ks, vs, n=0: {}), \
-                mock.patch.object(selfprotect.os, "close", lambda fd: None), \
+                mock.patch.object(selfprotect.os, "close", closes_all_but(60, 61)), \
                 mock.patch.object(selfprotect, "_guard_registered", lambda path: True):
             selfprotect.guardian_leave_secrets()
         self.assertEqual(deleted, [60, 61])
@@ -651,7 +659,7 @@ class V0c8_TheGuardianHandsOver(_Held):
                 mock.patch.object(selfprotect, "unit_foreign", lambda u: ([], [])), \
                 mock.patch.object(selfprotect, "_gate_tampered", lambda pid: None), \
                 mock.patch.object(selfprotect, "_relay_holding", lambda: None), \
-                mock.patch.object(selfprotect.os, "close", lambda fd: None):
+                mock.patch.object(selfprotect.os, "close", closes_all_but(60)):
             selfprotect.guardian_leave_secrets()
             selfprotect._try_handover_locked({"started": 5.0, "totp_wait": True})
         self.assertEqual([a for a in asked if not a[1]], [], "nada para escribir")
@@ -761,9 +769,9 @@ class V0c8_GoingBackKeepsTheSecrets(_Held):
         el secreto del superadmin."""
         from test_0112_cuentas_gate import AKEY
         self.held_and_scrubbed()
-        creds = self.login("ana", AKEY, "configure", "authorize-upgrade --to 0.1.2rc1", creds=True)
+        creds = self.login("ana", AKEY, "configure", "authorize-upgrade --to 0.1.1.1", creds=True)
         self.assertIsNotNone(creds)
-        r = self.ask({"op": "permit", "grant": creds.gate["grant"], "what": "downgrade", "to": "0.1.2rc1"})
+        r = self.ask({"op": "permit", "grant": creds.gate["grant"], "what": "downgrade", "to": "0.1.1.1"})
         self.assertEqual(r.get("totp"), {"ana": self.secrets["ana"]})
 
     def test_when_the_permit_ends_the_cost_goes_back_up(self):
@@ -793,7 +801,8 @@ class V0c8_GoingBackKeepsTheSecrets(_Held):
         with mock.patch("arx.__version__", "0.1.2"):
             self.assertFalse(selfprotect.totp_back_for("0.1.2"))
             self.assertFalse(selfprotect.totp_back_for("0.1.3"))
-            self.assertTrue(selfprotect.totp_back_for("0.1.2rc4"))       # una candidata puede ser de antes
+            for rc in ("0.1.2rc1", "0.1.2rc4", "0.1.2~rc4", "0.1.2-0.rc4.fc42", "0.1.3rc1"):   # sus candidatas también
+                self.assertFalse(selfprotect.totp_back_for(rc), rc)
             self.assertTrue(selfprotect.totp_back_for("0.1.1.1"))
             self.assertFalse(selfprotect.totp_back_for("nope"))
         for running in ("0.1.1.1", "0.1.2rc4", "0.1.2", "0.1.3"):   # solo cuenta la de destino, se llame como se llame
@@ -884,9 +893,10 @@ class C0d_MapsNoProgramWrites(unittest.TestCase):
         self.assertEqual(made[0], (b"arx_sec_who", bpflsm.BPF_F_RDONLY_PROG))
         self.assertEqual(set(bpflsm.SEC_RDONLY_PROG), {"who", "files", "pins", "ids", "occupied", "episode", "anchors",
                                                        "knobs", "lead", "progs",                          # pinroot
-                                                       "roots", "store", "tx", "code"})   # los árboles de Arx
+                                                       "roots", "store", "tx", "code",                    # los árboles de Arx
+                                                       "core", "coreok", "swaps", "corepid"})
         self.assertEqual(set(bpflsm.SEC_MAP_SPECS) - set(bpflsm.SEC_RDONLY_PROG),
-                         {"tries", "judged", "gone", "left", "allow"},
+                         {"tries", "judged", "gone", "left", "allow", "killed"},
                          "los que escriben sus programas")
         self.assertEqual(bpflsm.SEC_ANY_FD, ("gone", "left"),
                          "y de esos, los que deciden: ni para leer sin estar registrado")
@@ -905,7 +915,7 @@ class C0d_MapsNoProgramWrites(unittest.TestCase):
                  for i, (n, (ks, vs, _m, _k)) in enumerate(bpflsm.SEC_MAP_SPECS.items(), 1)}
         with mock.patch.object(bpflsm, "obj_get", lambda p, f=0: 9), \
                 mock.patch.object(bpflsm, "map_info", lambda fd, _it=iter(infos.values()): next(_it)), \
-                mock.patch.object(bpflsm.os, "close", lambda fd: None):
+                mock.patch.object(bpflsm.os, "close", closes_all_but(9)):
             with self.assertRaises(bpflsm.BpfError):
                 bpflsm.SecretGuard.adopt("/sys/fs/bpf/arx-sec-1", {n: v["id"] for n, v in infos.items()})
 
@@ -1137,6 +1147,12 @@ class C0d_Small(_Held):
 class E8_AGuardedInodeIsNeverFreedWhileListed(_Held):
     """Verificación de e8f946b (media, sonda vm/inoreuse.py): un conjunto que ya no se puede actualizar lista el inodo
     hasta reiniciar; si el fichero se sustituye, ext4 da ese número a otro fichero cualquiera y nadie puede abrirlo."""
+
+    def setUp(self):
+        super().setUp()
+        p = mock.patch.object(treeops, "_direct", lambda: True)     # aquí es el gate; el de un Arx instalado no se pregunta
+        p.start()
+        self.addCleanup(p.stop)
 
     def test_a_rewrite_keeps_the_old_inode_until_the_kernel_drops_it(self):
         self.held_and_scrubbed()

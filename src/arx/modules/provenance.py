@@ -34,7 +34,9 @@ APT_STATE = ("/var/lib/apt/lists", "/etc/apt/sources.list", "/etc/apt/sources.li
              "/etc/apt/preferences.d", "/etc/apt/trusted.gpg", "/etc/apt/trusted.gpg.d", "/etc/apt/keyrings")
 # W9: en un host rpm, lo que cambia la respuesta de la procedencia es la base de rpm y la configuración de dnf
 # (repositorios, sus llaves y sus variables): un repositorio nuevo o una llave importada no deben servir respuestas viejas
-RPM_STATE = ("/etc/yum.repos.d", "/etc/pki/rpm-gpg", "/etc/dnf/vars", "/etc/dnf/dnf.conf", "/etc/yum.conf")
+RPM_STATE = ("/etc/yum.repos.d", "/etc/distro.repos.d", "/usr/share/dnf5/repos.d", "/etc/dnf/repos.override.d",
+             "/usr/share/dnf5/repos.override.d", "/etc/pki/rpm-gpg", "/usr/share/dnf5/vars.d", "/etc/dnf/vars", "/etc/yum/vars",
+             "/etc/dnf/dnf.conf", "/etc/yum.conf")
 MAX_HASH_BYTES = 1024 * 1024 * 1024
 # El código real de un intérprete está en el script: verificar `python3` no dice nada del programa.
 _INTERPRETER_RE = re.compile(r"^(?:python[0-9.]*|perl[0-9.]*|ruby[0-9.]*|node(?:js)?|php[0-9.]*|"
@@ -162,11 +164,31 @@ def _md5_file(path: str) -> str | None:
     return got.get("hex") if got and not got.get("too_big") else None
 
 
+_multiarch: dict = {}   # "kept": (carpeta, su firma, {paquete: [ficheros]})
+
+
+def _with_arch(name: str) -> list[str]:
+    """Los `paquete:arquitectura.md5sums` de ese paquete. La carpeta de dpkg se lista cuando cambia: quien pone, quita o
+    renombra algo en ella le cambia la fecha."""
+    folder = DPKG_INFO
+    try:
+        sig = statsig.sig(os.stat(folder))   # antes de listarla
+    except OSError:
+        return []
+    kept = _multiarch.get("kept")
+    if kept is None or kept[0] != folder or kept[1] != sig:
+        found: dict[str, list[str]] = {}
+        for f in glob.glob(f"{glob.escape(folder)}/*:*.md5sums"):
+            found.setdefault(os.path.basename(f).partition(":")[0], []).append(f)
+        kept = _multiarch["kept"] = (folder, sig, found)
+    return kept[2].get(name, [])
+
+
 def _md5sums_files(pkg: str) -> list[str]:
     """Los `.md5sums` que dpkg puede haber guardado para el paquete (con y sin arquitectura)."""
     name, _, arch = pkg.partition(":")
     return [f"{DPKG_INFO}/{name}:{arch}.md5sums", f"{DPKG_INFO}/{name}.md5sums"] if arch else \
-        [f"{DPKG_INFO}/{name}.md5sums", *glob.glob(f"{DPKG_INFO}/{glob.escape(name)}:*.md5sums")]
+        [f"{DPKG_INFO}/{name}.md5sums", *_with_arch(name)]
 
 
 _MD5_RE = re.compile(r"^[0-9a-f]{32}$")

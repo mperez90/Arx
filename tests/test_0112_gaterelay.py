@@ -95,6 +95,9 @@ class ByteVM:
             elif op in (0x15, 0x55):
                 if (r[dst] == (imm & self.M64)) == (op == 0x15):
                     pc += off
+            elif op in (0x16, 0x56):
+                if (r[dst] & 0xFFFFFFFF == imm & 0xFFFFFFFF) == (op == 0x16):
+                    pc += off
             elif op == 0x1D:
                 if r[dst] == r[src]:
                     pc += off
@@ -1463,11 +1466,12 @@ class ModuleGuardWhileArxCreates(unittest.TestCase):
         vm.put(attr, 4, mid)
         code = modguard.bpf_program(self.OFF, self.MAPS["ids"], self.MAPS["procs"], self.MAPS["denied"],
                                     hold_fd=self.MAPS["hold"], task_btf=task_btf)
-        return "allow" if vm.run(code, ctx) == 0 else "deny", tables
+        got = vm.run(code, ctx) & 0xFFFFFFFF
+        return {0: "allow", -bpflsm.EPERM & 0xFFFFFFFF: "deny", -2 & 0xFFFFFFFF: "exit -2"}[got], tables
 
     def test_as_always_without_the_hold(self):
         self.assertEqual(self.run_prog(self.OTHER, 77)[0], "allow")                  # un mapa que no es de Arx
-        self.assertEqual(self.run_prog(self.OTHER, 77, arx_ids=(77,))[0], "deny")     # uno de Arx
+        self.assertEqual(self.run_prog(self.OTHER, 77, arx_ids=(77,))[0], "exit -2")  # uno de Arx: ENOENT
         self.assertEqual(self.run_prog(self.ARX, 77, arx_ids=(77,))[0], "allow")
 
     def test_arx_is_its_number_and_its_start(self):
@@ -1476,7 +1480,7 @@ class ModuleGuardWhileArxCreates(unittest.TestCase):
             for held, ids in ((False, (77,)), (True, ())):
                 self.assertEqual(self.run_prog(self.ARX, 77, held=held, arx_ids=ids, task_btf=task_btf)[0], "allow")
                 got, tables = self.run_prog(self.ARX, 77, held=held, arx_ids=ids, born=self.BORN + 1, task_btf=task_btf)
-                self.assertEqual(got, "deny")
+                self.assertEqual(got, "deny" if held else "exit -2")
                 self.assertIn(struct.pack("<I", self.ARX), tables["hold" if held else "denied"])
 
     def test_while_arx_creates_no_map_by_id_for_outsiders(self):
@@ -1532,7 +1536,7 @@ class KeeperCreating(unittest.TestCase):
         class FakeMG:
             n = 0
 
-            def __init__(self, maps=None, provisional=None):
+            def __init__(self, maps=None, provisional=None, homes=None):
                 FakeMG.n += 1
                 self.name = "boot" if provisional is not None else "real"
                 self.ids = set()
@@ -1561,10 +1565,11 @@ class KeeperCreating(unittest.TestCase):
         k.events = []
         k.mg, k.sg, k.bt, k.kc, k.extra_fds = None, None, None, None, None
         k._session_maps = lambda: log.append(("session maps",)) or "MAPS"
+        k._sync_lineage = lambda: log.append(("lineage",))
         with mock.patch.object(modguard, "ModGuard", FakeMG), mock.patch.object(selfprotect.os, "getpid", lambda: 7), \
                 mock.patch.object(selfprotect, "_stat", lambda pid: (1, 70) if pid == 7 else None):
             k._new_modguard({(1, 10)})
-        self.assertEqual(log, [("new", "boot", None, [(1, 10), (7, 70)]), ("session maps",),
+        self.assertEqual(log, [("new", "boot", None, [(1, 10), (7, 70)]), ("lineage",), ("session maps",),
                                ("new", "real", "MAPS", None), ("procs", "real", [(1, 10), (7, 70)]), ("ids", "real"),
                                ("close", "boot")])
         self.assertEqual(k.mg.name, "real")

@@ -677,6 +677,22 @@ def _elem(cmd: int, fd: int, key: bytes, value: bytes | None = None, flags: int 
     return buf.raw[at:]
 
 
+class Counter:
+    """El primer u64 de un mapa de tipo array, para quien lo mira varias veces por segundo: la orden y su búfer, ya
+    hechos. De un solo hilo."""
+
+    def __init__(self, fd: int):
+        self.fd = fd
+        self.buf = (ctypes.c_uint64 * 2)()          # la clave (0) y, detrás, el valor
+        where = ctypes.addressof(self.buf)
+        self.attr = _ELEM_ATTR.pack(fd, where, where + 8, 0)
+
+    def read(self) -> int:
+        """Lo que vale ahora. BpfError si no se puede leer."""
+        _sys(BPF_MAP_LOOKUP_ELEM, self.attr)
+        return self.buf[1]
+
+
 def map_update(fd: int, key: bytes, value: bytes, flags: int = BPF_ANY) -> None:
     _elem(BPF_MAP_UPDATE_ELEM, fd, key, value, flags)
 
@@ -821,6 +837,9 @@ def sealed_now() -> dict:
     return {aid: _sealer["sealed"].get(aid, "?") for (kind, a, aid) in have if kind == ANCHOR_PROG_SEALED and a == aux}
 
 
+loaded: set[int] = set()     # los ids de los programas que cargó este proceso (el núcleo no los repite)
+
+
 def prog_load(insns: bytes, attach_btf_id: int, name: bytes = b"arx_gate_tmpfs", flags: int = 0,
               prog_type: int | None = None, attach_type: int | None = None,
               lic: bytes = b"Dual BSD/GPL") -> tuple[int, str]:
@@ -828,6 +847,7 @@ def prog_load(insns: bytes, attach_btf_id: int, name: bytes = b"arx_gate_tmpfs",
     `prog_type`/`attach_type`: otro tipo que un LSM (BPF_PROG_TYPE_TRACING + BPF_TRACE_FENTRY para un fentry).
     gate-vuelve (2), con el conjunto del gate (seal_with): uno sellado no se carga (BpfError); antes de cargar, se apunta
     que se está cargando; si el verificador lo rechaza (con su registro), queda sellado."""
+    from arx.modules import ownprogs
     sec, key = _sealer["sec"], None
     if sec is not None:
         key = prog_key(name, prog_type, attach_type, attach_btf_id, flags)
@@ -846,7 +866,9 @@ def prog_load(insns: bytes, attach_btf_id: int, name: bytes = b"arx_gate_tmpfs",
         except OSError:
             key = None
     try:
-        got = _prog_load(insns, attach_btf_id, name, flags, prog_type, attach_type, lic)
+        with ownprogs.loading() as seen:
+            got = _prog_load(insns, attach_btf_id, name, flags, prog_type, attach_type, lic)
+            seen(got[0])
         if key is not None:
             with _quiet():
                 sec.prog_drop(ANCHOR_PROG_DIED, seal_aux(), _prog_id(key))   # cargó: lo de antes ya no es seguido
@@ -1716,12 +1738,17 @@ SEC_HOOKS = {"open": "bpf_lsm_file_open", "unlink": "bpf_lsm_inode_unlink", "ren
              "tree_free": "bpf_lsm_task_free", "tree_unlink": "bpf_lsm_inode_unlink", "tree_rmdir": "bpf_lsm_inode_rmdir",
              "tree_rename": "bpf_lsm_inode_rename", "tree_ptrunc": "bpf_lsm_path_truncate",
              "tree_ftrunc": "bpf_lsm_file_truncate", "tree_link": "bpf_lsm_inode_link",
-             "tree_open": "bpf_lsm_file_open", "tree_setattr": "bpf_lsm_inode_setattr"}
+             "tree_open": "bpf_lsm_file_open", "tree_setattr": "bpf_lsm_inode_setattr",
+             "sigio": "bpf_lsm_file_send_sigiotask", "limit": "bpf_lsm_task_setrlimit",
+             "switch": "bpf_lsm_file_open", "core": "bpf_lsm_locked_down", "kread": "bpf_lsm_kernel_read_file",
+             "kload": "bpf_lsm_kernel_load_data", "swap": "bpf_lsm_file_open", "trace": "bpf_lsm_bpf",
+             "probe": "bpf_lsm_perf_event_alloc"}
 SEC_MAPS = ("who", "files", "pins", "ids", "occupied", "tries")
 SEC_LINKS = ("l_open", "l_unlink", "l_rename", "l_umount", "l_map", "l_kill", "l_ptrace", "l_ioctl", "l_lock",
              "l_ioctl32", "l_bpf", "l_prog", "l_rmdir", "l_mkdir", "l_symlink", "l_create", "l_link", "l_renin",
              "l_mount", "l_mvmount", "l_free", "l_tree_free", "l_tree_unlink", "l_tree_rmdir", "l_tree_rename",
-             "l_tree_ptrunc", "l_tree_ftrunc", "l_tree_link", "l_tree_open", "l_tree_setattr")
+             "l_tree_ptrunc", "l_tree_ftrunc", "l_tree_link", "l_tree_open", "l_tree_setattr",
+             "l_sigio", "l_limit", "l_switch", "l_core", "l_kread", "l_kload", "l_swap", "l_trace", "l_probe")
 SEC_SYSCTL = "c_sysctl"     # el programa de sysctl del gate (sysctlguard), fijado en el conjunto: no tiene enlace
 # revisión gatepin (rev-gatepin7): un descriptor de un fichero de `files` que alguien no registrado llegue a tener (el
 # reto del relevo pasa uno sin acceso por SCM_RIGHTS) no sirve para ioctl (FS_IOC_SETFLAGS: inmutable) ni para flock,
@@ -1732,8 +1759,8 @@ SEC_FD_GUARD = ("l_ioctl", "l_lock")
 # y los de release); 2 = con generación (buscan con ella y sin ella); 3 = el de rename mira también el destino
 # (sec_rename_program); 4 = la clave de `tries` lleva también la clase del intento (_note_try); 5 = también
 # file_ioctl_compat (los ioctl de 32 bits), con la regla de file_ioctl; SYSCTL_SCHEMA = l_bpf, l_prog y los mapas `knobs` y
-# `judged` (sysctlguard); ROOT_SCHEMA = el conjunto guarda dónde vive (pinroot: sus programas, `lead` y `gone`). Un gate
-# que adopta uno de esquema menor pone sus programas encima (upgrade_programs)
+# `judged` (sysctlguard); ROOT_SCHEMA = el conjunto guarda dónde vive (pinroot: sus programas, `lead` y `gone`); los demás,
+# donde se definen. Un gate que adopta uno de esquema menor pone sus programas encima (upgrade_programs)
 SYSCTL_SCHEMA = 6
 GEN_SCHEMA = 2             # desde aquí los programas buscan la generación en «files»
 # 0.1.2 (gatepin): el relevo del gate en una actualización (gaterelay) se registra con su propio rol: pide los mapas del
@@ -1744,8 +1771,9 @@ ROLE_RELAY = 5
 SEC_OPTIONAL_HOOKS = ("kill", "ptrace", "ioctl", "lock", "ioctl32", "bpf", "prog",
                       "rmdir", "mkdir", "symlink", "create", "link", "renin", "mount", "mvmount", "free",
                       "tree_free", "tree_unlink", "tree_rmdir", "tree_rename", "tree_ptrunc",
-                      "tree_ftrunc", "tree_link", "tree_open", "tree_setattr")   # los de los árboles (file_truncate,
-                                                                             # desde Linux 6.2)
+                      "tree_ftrunc", "tree_link", "tree_open", "tree_setattr",
+                      "sigio", "limit", "switch", "core", "kread", "kload", "swap", "trace", "probe")   # los de los árboles:
+                                                                             # file_truncate, desde Linux 6.2)
 RELAY_OK_SIGNALS = (0, 17, 18, 23, 28, 15, 2)   # las inofensivas, y SIGTERM y SIGINT (decide él: StopPolicy)
 PIN_MARK = 250             # 250 = quitar, mover o desmontar lo fijado de los secretos (252 es el TPM, L3)
 MAPW_MARK = 249            # 249 = pedir un descriptor para escribir en sus mapas (251 es tpm-auth.key, L3)
@@ -1776,7 +1804,11 @@ MAX_WHO, MAX_SEC_FILES, MAX_PINS, MAX_IDS = 8, 16, 32, 32
 ROOT_SCHEMA = 7
 TREE_SCHEMA = 8            # los árboles de Arx: sus mapas (SEC_NEW_MAPS) y sus programas (tree_<x>)
 TREE_WHO_SCHEMA = 9        # los mismos árboles; sus programas miran a los registrados antes que nada (_tree_rule)
-SET_SCHEMA = TREE_WHO_SCHEMA
+# l_sigio y l_limit (procguard), l_switch y el mapa `killed`; l_core, l_kread, l_kload, l_swap, l_trace, l_probe y los
+# mapas `core`, `coreok` y `swaps` (coreguard)
+CORE_SCHEMA = 10
+VOUCH_SCHEMA = 11          # los mismos de coreguard, con los paquetes comprobados: el mapa `corepid`, y `coreok` más grande
+SET_SCHEMA = VOUCH_SCHEMA
 ROOT_MARK = 246            # 246 = crear en bpffs algo con el nombre de un conjunto de los secretos (247 es EXEW_MARK)
 LEAD_GATE, LEAD_RELAY = 0, 1
 MAX_GONE = 64
@@ -1826,10 +1858,18 @@ def sec_offsets(btf: BTF) -> dict | None:
     prog = {"p_type": btf.member("bpf_prog", "type"), "p_len": btf.member("bpf_prog", "len"),
             "p_insns": btf.member("bpf_prog", "insnsi"), "p_aux": btf.member("bpf_prog", "aux"),
             "a_id": btf.member("bpf_prog_aux", "id"), "a_dst": btf.member("bpf_prog_aux", "saved_dst_prog_type")}
-    if None in prog.values():
-        out["prog"] = None
-    return {**out, **prog} if all(v is not None for k, v in out.items() if k not in SEC_OPTIONAL_HOOKS and k not in extra and
-                             k not in mount) else None
+    entry, inode = btf.member("proc_inode", "sysctl_entry"), btf.member("proc_inode", "vfs_inode")
+    switch = {"f_mode": btf.member("file", "f_mode"), "s_magic": btf.member("super_block", "s_magic"),
+              "sysctl_entry": None if entry is None or inode is None else entry - inode,
+              "procname": btf.member("ctl_table", "procname")}
+    from arx.modules import coreguard
+    guarded, more = coreguard.needs(btf)
+    if any(v is None for k, v in out.items() if k not in SEC_OPTIONAL_HOOKS and k not in extra and k not in mount):
+        return None
+    for hook, needs in (("prog", prog), ("switch", switch), *guarded.items()):
+        if None in needs.values():
+            out[hook] = None
+    return {**more, **guarded["core"], **guarded["swap"], **guarded["probe"], **out, **prog, **switch}
 
 
 def _sec_who(off: dict, who_fd: int, roles: tuple, yes: str) -> list:
@@ -2735,18 +2775,54 @@ def _sec_target_relay(off: dict, who_fd: int, task_reg: int, no: str) -> list:
     ]
 
 
+KILLED = struct.Struct("<IIIIQII16s")     # señal, tgid y uid de quien la mandó, tgid del gate, cuándo (ns), por qué pasó, 0, nombre
+KILLED_WHY = {1: "systemd", 2: "account", 3: "arx"}
+
+
+def _killed_note(killed_fd: int) -> list:
+    """Apunta en `killed` la señal que le llega al gate (r7), con su tgid en r8, quién la manda en [r10-16] y por qué pasa
+    en r9."""
+    return [stx_w(10, 7, -112), ldx_w(1, 10, -16), stx_w(10, 1, -108),
+            call(HELPER_UID_GID), stx_w(10, 0, -104), stx_w(10, 8, -100),
+            call(HELPER_KTIME), stx_dw(10, 0, -96), stx_w(10, 9, -88), st_w(10, -84, 0),
+            st_dw(10, -80, 0), st_dw(10, -72, 0), mov_reg(1, 10), add_imm(1, -80), mov_imm(2, 16), call(HELPER_COMM),
+            st_w(10, -60, 0), ld_map_fd(1, killed_fd), mov_reg(2, 10), add_imm(2, -60), mov_reg(3, 10), add_imm(3, -112),
+            mov_imm(4, BPF_ANY), call(HELPER_MAP_UPDATE)]
+
+
 def sec_kill_program(off: dict, m: dict) -> bytes:
     """task_kill: al relevo registrado solo le llegan de fuera las señales inofensivas, SIGTERM y SIGINT (las decide
     él, como el guardián); SIGKILL, SIGSTOP y las demás, solo de un proceso registrado en el conjunto (tampoco pid 1:
-    `systemctl kill -s KILL` no lo saca; una parada de verdad le llega como SIGTERM)."""
+    `systemctl kill -s KILL` no lo saca; una parada de verdad le llega como SIGTERM). Al gate registrado, las que no son
+    inofensivas solo le llegan de un proceso registrado, de systemd (pid 1) o con la ventana de una cuenta (`knobs`,
+    KNOB_SYSRQ), y la última queda apuntada en `killed` (SecretGuard.killed_by): lo que manda el propio núcleo no pasa
+    por aquí."""
+    window = [] if m.get("knobs") is None else [
+        *_knob(m["knobs"], KNOB_SYSRQ), ("jeq_imm", 0, 0, "no"), ldx_dw(6, 0, 8), call(HELPER_KTIME),
+        mov_imm(9, 2), ("jgt_reg", 6, 0, "passes")]
     return assemble([
         mov_reg(6, 1),
         ldx_w(7, 6, 16),                       # la señal (tercer argumento)
-        *[("jeq_imm", 7, sig, "allow") for sig in RELAY_OK_SIGNALS],
+        *[("jeq_imm", 7, sig, "allow") for sig in HARMLESS_SIGNALS],
         ldx_dw(1, 6, 0),                       # el destino
-        *_sec_target_relay(off, m["who"], 1, "allow"),
+        ldx_w(8, 1, off["tgid"]), stx_w(10, 8, -16), st_w(10, -12, ROLE_RELAY),
+        ldx_dw(2, 1, off["group_leader"]), ("jeq_imm", 2, 0, "allow"), ldx_dw(3, 2, off["start"]), div_imm(3, NSEC_PER_TICK),
+        stx_dw(10, 3, -8),
+        ld_map_fd(1, m["who"]), mov_reg(2, 10), add_imm(2, -16), call(HELPER_MAP_LOOKUP), ("jne_imm", 0, 0, "relay"),
+        st_w(10, -12, ROLE_GATE),
+        ld_map_fd(1, m["who"]), mov_reg(2, 10), add_imm(2, -16), call(HELPER_MAP_LOOKUP), ("jeq_imm", 0, 0, "allow"),
+        *_sec_vacant(m["occupied"], "allow"),
+        call(HELPER_PID_TGID), rsh_imm(0, 32), ("jeq_reg", 0, 8, "allow"),      # él mismo
+        *_sec_who(off, m["who"], (ROLE_GATE, ROLE_GUARD, ROLE_RELAY), "arx"),
+        mov_imm(9, 1), ldx_w(1, 10, -16), ("jeq_imm", 1, 1, "passes"),
+        *window,
+        ("ja", "no"),
+        "arx", mov_imm(9, 3),
+        "passes", *(_killed_note(m["killed"]) if m.get("killed") is not None else []), ("ja", "allow"),
+        "relay",
+        *[("jeq_imm", 7, sig, "allow") for sig in RELAY_OK_SIGNALS if sig not in HARMLESS_SIGNALS],
         *_sec_who(off, m["who"], (ROLE_GATE, ROLE_GUARD, ROLE_RELAY), "allow"),
-        *_sec_tail(m["tries"]),
+        "no", *_sec_tail(m["tries"]),
     ])
 
 
@@ -3378,6 +3454,88 @@ def tree_setattr_program(off: dict, m: dict) -> bytes:
     return tree_code_program(off, m, setattr=True)
 
 
+def sec_sigio_program(off: dict, m: dict) -> bytes:
+    """file_send_sigiotask(task, fown, sig): una señal por E/S al relevo registrado, negada salvo las inofensivas, la
+    haga llegar quien la haga llegar (quien corre es quien hizo la E/S: se apunta sin autor)."""
+    from arx.modules import procguard
+    return assemble([
+        mov_reg(6, 1),
+        ldx_w(7, 6, 16),                       # la señal; 0 = SIGIO
+        *[("jeq_imm", 7, sig, "allow") for sig in procguard.HARMLESS_IO],
+        ldx_dw(1, 6, 0),
+        ldx_w(8, 1, off["tgid"]),
+        stx_w(10, 8, -16), st_w(10, -12, ROLE_RELAY),
+        ldx_dw(2, 1, off["group_leader"]), ("jeq_imm", 2, 0, "allow"),
+        ldx_dw(3, 2, off["start"]),
+        div_imm(3, NSEC_PER_TICK),
+        stx_dw(10, 3, -8),
+        ld_map_fd(1, m["who"]), mov_reg(2, 10), add_imm(2, -16),
+        call(HELPER_MAP_LOOKUP),
+        ("jeq_imm", 0, 0, "allow"),
+        lsh_imm(7, 32), or_reg(8, 7),          # el destino y, arriba, la señal
+        mov_imm(7, procguard.SIGIO_MARK),
+        st_w(10, -16, 0),
+        *_sec_tail(m["tries"]),
+    ])
+
+
+def sec_limit_program(off: dict, m: dict) -> bytes:
+    """task_setrlimit(task, …): los límites del relevo registrado los cambian él, los demás procesos de Arx y pid 1."""
+    from arx.modules import procguard
+    return assemble([
+        mov_reg(6, 1),
+        ldx_dw(1, 6, 0),
+        *_sec_target_relay(off, m["who"], 1, "allow"),
+        ("jeq_imm", 0, 1, "allow"),            # pid 1
+        *_sec_who(off, m["who"], (ROLE_GATE, ROLE_GUARD, ROLE_RELAY), "allow"),
+        mov_imm(1, procguard.LIMITS["rlimit"]), lsh_imm(1, 32), or_reg(8, 1),
+        mov_imm(7, procguard.LIMIT_MARK),
+        *_sec_tail(m["tries"]),
+    ])
+
+
+def sec_switch_program(off: dict, m: dict) -> bytes:
+    """file_open: mientras `knobs` lo diga (KNOB_OPEN: el programa de sysctl de Arx no está puesto, como en un servidor sin
+    cgroup2), abrir para escribir las claves de ftguard.SWITCHES es solo del gate registrado. La clave se reconoce por el
+    nombre de su ctl_table, el mismo en todos los montajes de /proc."""
+    if m.get("knobs") is None:
+        return assemble([mov_imm(0, 0), exit_()])       # un conjunto de antes, que aún no tiene ese mapa
+    from arx.modules import ftguard, procguard, sysctlguard
+    names = [(sysctlguard.KEYS.index(key), key.rsplit("/", 1)[1].encode("ascii")) for key in ftguard.SWITCHES]
+    size = max(len(n) for _i, n in names) + 1           # con su cero
+    out = [
+        mov_reg(6, 1),
+        ldx_dw(1, 6, 0),
+        ldx_w(2, 1, off["f_mode"]), and_imm(2, FMODE_WRITE), ("jeq_imm", 2, 0, "allow"),
+        ldx_dw(9, 1, off["f_inode"]), ("jeq_imm", 9, 0, "allow"),
+        ldx_dw(2, 9, off["i_sb"]), ldx_dw(2, 2, off["s_magic"]), ("jne_imm", 2, procguard.PROC_MAGIC, "allow"),
+        st_w(10, -20, KNOB_OPEN), ld_map_fd(1, m["knobs"]), mov_reg(2, 10), add_imm(2, -20), call(HELPER_MAP_LOOKUP),
+        ("jeq_imm", 0, 0, "allow"),
+        ldx_w(1, 0, 0), ("jeq_imm", 1, 0, "allow"),
+        *_sec_vacant(m["occupied"], "allow"),
+        *procguard._read(9, off["sysctl_entry"], 8), ldx_dw(7, 10, -40), ("jeq_imm", 7, 0, "allow"),
+        *procguard._read(7, off["procname"], 8), ldx_dw(7, 10, -40),
+        st_dw(10, -40, 0), st_dw(10, -32, 0),
+        *procguard._read(7, 0, size),
+        ldx_dw(7, 10, -40), ldx_dw(9, 10, -32),
+    ]
+    for i, name in names:
+        out += [sysctlguard._imm64(1, sysctlguard._word(name)), ("jne_reg", 7, 1, f"k{i}"),
+                sysctlguard._imm64(1, sysctlguard._word(name[8:])), ("jne_reg", 9, 1, f"k{i}"),
+                mov_imm(8, sysctlguard.OPENED + i), ("ja", "who"), f"k{i}"]
+    return assemble([*out, ("ja", "allow"), "who", *_sec_who(off, m["who"], (ROLE_GATE,), "allow"),
+                     mov_imm(7, SWITCH_MARK), *_sec_tail(m["tries"])])
+
+
+def _core(name: str):
+    """El programa de ese nombre de coreguard (que importa este módulo)."""
+    def build(off: dict, m: dict) -> bytes:
+        from arx.modules import coreguard
+        return getattr(coreguard, name)(off, m)
+    build.__name__ = name
+    return build
+
+
 SEC_PROGRAMS = (("open", "l_open", sec_open_program, b"arx_sec_open"),
                 ("unlink", "l_unlink", sec_pin_program, b"arx_sec_unlink"),
                 ("rename", "l_rename", sec_rename_program, b"arx_sec_rename2"),
@@ -3409,7 +3567,18 @@ SEC_PROGRAMS = (("open", "l_open", sec_open_program, b"arx_sec_open"),
                 ("tree_ftrunc", "l_tree_ftrunc", tree_ftrunc_program, b"arx_tree_ftrunc"),
                 ("tree_link", "l_tree_link", tree_link_program, b"arx_tree_link"),
                 ("tree_open", "l_tree_open", tree_code_program, b"arx_tree_open"),
-                ("tree_setattr", "l_tree_setattr", tree_setattr_program, b"arx_tree_setatt"))
+                ("tree_setattr", "l_tree_setattr", tree_setattr_program, b"arx_tree_setatt"),
+                ("sigio", "l_sigio", sec_sigio_program, b"arx_sec_sigio"),
+                ("limit", "l_limit", sec_limit_program, b"arx_sec_limit"),
+                ("switch", "l_switch", sec_switch_program, b"arx_sec_switch"),
+                ("core", "l_core", _core("reason_program"), b"arx_sec_core"),
+                ("kread", "l_kread", _core("read_program"), b"arx_sec_kread"),
+                ("kload", "l_kload", _core("load_program"), b"arx_sec_kload"),
+                ("swap", "l_swap", _core("swap_program"), b"arx_sec_swap"),
+                ("trace", "l_trace", _core("trace_program"), b"arx_sec_trace"),
+                ("probe", "l_probe", _core("probe_program"), b"arx_sec_probe"))
+
+
 def old_builds(link: str) -> tuple:
     """Los constructores de los programas de versiones anteriores de Arx para ese enlace (bpflsm_hist): un conjunto que
     los lleve se reconoce como de Arx y recibe los de esta versión (mend)."""
@@ -3480,8 +3649,10 @@ class SelfGuard:
     def __init__(self, btf_path: str = BTF_PATH, ring: tuple[int, int] | None = None):
         """`ring`: (fd, fd de los perdidos) del ringbuf urgente del gate (bpfring.urgent), para lo que tiene que saber en
         el acto (cgvista4: las opciones de cgroup2)."""
+        from arx.modules import procguard
         with open(btf_path, "rb") as f:
-            self.off = self_offsets(BTF(f.read()))
+            btf = BTF(f.read())
+        self.off = self_offsets(btf)
         if self.off is None:
             raise BpfError(0, tr("this kernel's BTF lacks what self-protection needs"))
         self.fds: list[int] = []
@@ -3618,6 +3789,7 @@ class SelfGuard:
                     self.setattr_guarded = True
                 except BpfError:
                     self.setattr_guarded = False
+            self.procguard = procguard.ProcGuard(self, btf)
         except BaseException:
             self.close()
             raise
@@ -3893,6 +4065,10 @@ SEC_MAP_SPECS = {"who": (16, 4, MAX_WHO, b"arx_sec_who"), "files": (16, 4, MAX_S
                  "knobs": (4, 16, 4, b"arx_sec_knobs"), "judged": (4, 16, 1, b"arx_sec_judged"),
                  # pinroot: {slot: clave de `who`} del gate (LEAD_GATE) y del relevo (LEAD_RELAY); los muertos apuntados
                  "lead": (4, 16, 2, b"arx_sec_lead"), "gone": (16, 8, MAX_GONE, b"arx_sec_gone"),
+                 "killed": (4, KILLED.size, 1, b"arx_sec_killed"),
+                 "core": (4, 32, 16, b"arx_sec_core"), "coreok": (16, 4, 4096, b"arx_sec_coreok"),
+                 "corepid": (16, 4, 256, b"arx_sec_corepid"),
+                 "swaps": (4, 4, 256, b"arx_sec_swaps"),
                  # gate-vuelve (2): las anclas de los programas (cargando, muerto, sellado), aparte de las de la parada
                  # y la purga: llenar uno no deja sin sitio al otro
                  "progs": (16, 40, 32, b"arx_sec_progs"),
@@ -3905,7 +4081,7 @@ SEC_MAP_SPECS = {"who": (16, 4, MAX_WHO, b"arx_sec_who"), "files": (16, 4, MAX_S
 # el tipo y los flags de los que no son HASH (las 4-tuplas de arriba se desempaquetan en muchos sitios)
 SEC_MAP_KINDS = {"roots": (BPF_MAP_TYPE_ARRAY, 0), "store": (BPF_MAP_TYPE_LPM_TRIE, BPF_F_NO_PREALLOC)}
 SEC_RDONLY_PROG = ("who", "files", "pins", "ids", "occupied", "episode", "anchors", "knobs", "lead", "progs",
-                   "roots", "store", "tx", "code")
+                   "roots", "store", "tx", "code", "core", "coreok", "swaps", "corepid")
 # ni para leer a quien no esté registrado (IDS_ANY_FD): `gone` lo escribe un programa (sec_free); `left` (los árboles), el
 # programa de task_free y el gate: con un descriptor, root se daría «se fue con permiso» y abriría los árboles
 SEC_ANY_FD = ("gone", "left")
@@ -3919,13 +4095,20 @@ SEC_ANY_FD = ("gone", "left")
 TREE_MAPS = ("roots", "left", "store", "tx", "allow", "code")
 # Desde SYSCTL_SCHEMA: `knobs`, lo que el gate les dice a estos programas (KNOB_SYSRQ: la base de kernel.sysrq y hasta cuándo
 # vale una ventana, en el CLOCK_MONOTONIC del núcleo), y `judged`, lo que sec_prog_program le contesta. Desde ROOT_SCHEMA
-# (pinroot), `lead` y `gone`. Desde TREE_SCHEMA, los de los árboles de Arx. `progs` (gate-vuelve) no lo usa ningún
+# (pinroot), `lead` y `gone`. Desde TREE_SCHEMA, los de los árboles de Arx. Desde CORE_SCHEMA, KNOB_OPEN: 1 si las claves
+# las guarda sec_switch_program (l_switch); `killed`, la última señal que le llegó al gate (sec_kill_program), y los de
+# coreguard: `core` (qué se hace con cada cosa, y hasta cuándo dura cada ventana y de quién es),
+# `coreok` (los ejecutables que pasan) y `swaps` (los dispositivos de swap). Desde VOUCH_SCHEMA, `corepid`: los gestores de
+# paquetes con una transacción comprobada y los servicios que son un guion de un paquete comprobado. `progs` (gate-vuelve) no lo usa ningún
 # programa: el gate registrado lo crea en un conjunto que no lo tenga (SecretGuard.ensure_map)
-SEC_OPTIONAL = ("episode", "anchors", "knobs", "judged", "lead", "gone", "progs") + TREE_MAPS
+SEC_OPTIONAL = ("episode", "anchors", "knobs", "judged", "lead", "gone", "killed", "core", "coreok", "swaps",
+                "corepid", "progs") + TREE_MAPS
 SEC_NEW_MAPS = {SYSCTL_SCHEMA: ("knobs", "judged"),   # los que trae cada esquema: al subir, nacen vacíos (upgrade_programs)
                 ROOT_SCHEMA: ("lead", "gone"),
-                TREE_SCHEMA: TREE_MAPS}
-KNOB_SYSRQ, KNOB_NEW_VALUE, KNOB_OPEN_TO_ALL = 0, 2, 3
+                TREE_SCHEMA: TREE_MAPS,
+                CORE_SCHEMA: ("killed", "core", "coreok", "swaps"),
+                VOUCH_SCHEMA: ("coreok", "corepid")}
+KNOB_SYSRQ, KNOB_OPEN, KNOB_NEW_VALUE, KNOB_OPEN_TO_ALL = 0, 1, 2, 3
 
 
 def tree_ready(fds: dict) -> bool:
@@ -4028,6 +4211,38 @@ def anchor_key(kind: int, aux: int, aid: int) -> bytes:
 
 def anchor_value(at: float, digest: bytes) -> bytes:
     return struct.pack("<d", float(at)) + bytes(digest or b"")[:32].ljust(32, b"\0")
+
+
+def killed_note(raw: bytes | None) -> dict | None:
+    """Lo que sec_kill_program dejó en `killed`: {"sig", "sender", "uid", "gate", "at" (hora del reloj), "by" (KILLED_WHY),
+    "comm"}. None si no hay nada."""
+    if raw is None or len(raw) < KILLED.size:
+        return None
+    sig, sender, uid, gate, ktime, why, _zero, comm = KILLED.unpack_from(raw)
+    if not gate:
+        return None
+    ago = max(0, time.monotonic_ns() - timens_monotonic_offset_ns() - ktime) / 1e9
+    return {"sig": sig, "sender": sender, "uid": uid, "gate": gate, "at": time.time() - ago, "by": KILLED_WHY.get(why, "?"),
+            "comm": comm.split(b"\0", 1)[0].decode("utf-8", "replace")}
+
+
+def last_killed(root: str | None = None) -> list[dict]:
+    """La última señal que llegó al gate de cada conjunto fijado (leer lo deja el núcleo a todos), como killed_note."""
+    out = []
+    for path in secret_sets(root):
+        try:
+            fd = obj_get(os.path.join(path, "killed"), BPF_F_RDONLY)
+        except OSError:
+            continue                      # un conjunto de antes, sin ese mapa
+        try:
+            got = killed_note(map_items(fd, 4, KILLED.size, 1).get(struct.pack("<I", 0)))
+        except OSError:
+            got = None
+        finally:
+            os.close(fd)
+        if got is not None:
+            out.append(got)
+    return out
 
 
 def anchor_entries(root: str | None = None) -> list[dict] | None:
@@ -4924,7 +5139,7 @@ class SecretGuard:
     def _new_maps(self, only: list[str] | None = None) -> None:
         """Los mapas que traen los esquemas que a este conjunto le faltan (SEC_NEW_MAPS), o los de `only`: creados ahora (lo
         que hubiera con ese nombre se sustituye), en «ids» ANTES de fijarlos (nadie los pide por id sin pasar por
-        sec_map_program), con IDS_ANY_FD los de SEC_ANY_FD. Lo que ya creó este proceso en un intento anterior no se vuelve
+        sec_map_program), con IDS_ANY_FD los de SEC_ANY_FD; `coreok`, con lo que llevaba. Lo que ya creó este proceso en un intento anterior no se vuelve
         a crear: un conjunto con poco sitio en «ids» avanza de uno en uno (pinroot). `lead` cuenta en cuanto están él y
         `gone`. Si uno falla, lo suyo sale de «ids», se suelta y lanza (se reintenta)."""
         made = self.__dict__.setdefault("_made_maps", set())
@@ -4938,6 +5153,9 @@ class SecretGuard:
             fd = sec_map_create(name)       # con su tipo y sus flags (SEC_MAP_KINDS)
             mid = None
             try:
+                if name == "coreok" and name in self.fds:       # el de antes, más pequeño: lo suyo sigue valiendo
+                    for k, v in map_items(self.fds[name], *SEC_MAP_SPECS[name][:3]).items():
+                        map_update(fd, k, v)
                 mid = map_info(fd)["id"]
                 map_update(self.fds["ids"], struct.pack("<I", mid),
                            struct.pack("<I", IDS_ANY_FD if name in SEC_ANY_FD else 1))
@@ -5537,6 +5755,19 @@ class SecretGuard:
         for k, v in map_items(fd, 16, 40, SEC_MAP_SPECS["anchors"][2], whole=True).items():
             out[struct.unpack("<IIQ", k)] = (struct.unpack_from("<d", v)[0], bytes(v[8:40]))
         return out
+
+    def killed_by(self, pid: int) -> dict | None:
+        """La última señal que le llegó de fuera al gate `pid` de este conjunto (killed_note: "sig", "sender", "uid", "comm",
+        "at", "by"), sin contar las inofensivas. None si no le llegó ninguna (una que manda el núcleo, como la falta de
+        memoria, no se apunta), si no se sabe o si el conjunto es de antes de ese mapa."""
+        fd = self.fds.get("killed")
+        if fd is None:
+            return None
+        try:
+            got = killed_note(_elem(BPF_MAP_LOOKUP_ELEM, fd, struct.pack("<I", 0), b"\0" * KILLED.size))
+        except OSError:
+            return None
+        return got if got is not None and got["gate"] == pid else None
 
     def episode_drop(self, eid: int) -> None:
         fd = self.fds.get("episode")

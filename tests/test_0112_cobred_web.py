@@ -7,6 +7,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from unittest import mock
@@ -199,6 +200,8 @@ class FanotifyKernel(unittest.TestCase):
         webrce._roots_cache.put(None, [root])
         self.addCleanup(webrce._roots_cache.forget)
         webrce._events.clear()
+        was = dict(webrce._state)
+        self.addCleanup(self.the_watch_ends, was)
         self.assertTrue(webrce.start())
         webrce.mark_new()
         subprocess.run(["runuser", "-u", "nobody", "--", "sh", "-c",
@@ -210,6 +213,16 @@ class FanotifyKernel(unittest.TestCase):
         found = {f["kind"]: f for f in webrce.sweep(False, {}, now=time.time())}
         self.assertEqual(found["webshell_file"]["target"]["path"], os.path.join(root, "up", "s.php"))
         self.assertTrue(found["web_script_modified"]["target"]["modified"])
+
+    def the_watch_ends(self, was):
+        """En el guardián dura lo que el proceso; aquí, el hilo ve que ya no es el suyo, acaba, y se cierra lo que leía."""
+        fds = [webrce._state[k] for k in ("fd", "dirfd") if webrce._state[k] >= 0 and webrce._state[k] != was[k]]
+        webrce._state.update(was)
+        for t in [t for t in threading.enumerate() if t.name == "arx-webwrite"]:
+            t.join(5)
+            self.assertFalse(t.is_alive(), "el hilo del vigía sigue")
+        for fd in fds:
+            os.close(fd)
 
 
 def fake_elf(path: str, interp: bytes) -> None:

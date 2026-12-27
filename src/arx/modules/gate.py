@@ -4134,22 +4134,27 @@ def _limits_watch(keeper, stop: threading.Event) -> threading.Thread | None:
     return t
 
 
-def throttle_mark(cgroup_root: str = "/sys/fs/cgroup", proc: str = "/proc/self") -> int | None:
+def throttle_mark(cgroup_root: str = "/sys/fs/cgroup", proc: str = "/proc/self",
+                  kept: "cgroupfs.KeptFiles | None" = None) -> int | None:
     """Cuántas veces ha frenado el núcleo a este proceso por topes de memoria: memory.events (high y max) de su cgroup
     y de cada uno de encima (el frenado lo paga el proceso, pero lo cuenta el cgroup que tiene el tope: uno en el
-    slice de encima frena al gate desde arriba). None si no se sabe."""
-    try:
-        with open(f"{proc}/cgroup", encoding="ascii", errors="replace", newline="\n") as f:
-            rel = next((line.split("::", 1)[1].strip() for line in f if line.startswith("0::")), None)
-    except OSError:
-        return None
+    slice de encima frena al gate desde arriba). None si no se sabe. Con `kept` (el vigía, que lo mira cada segundo), los
+    ficheros quedan abiertos de una vuelta a otra."""
+    rel = _own_cgroup_rel(proc, kept)
     if not rel:
         return None
-    total, seen, parts = 0, False, [p for p in rel.strip("/").split("/") if p]
+    total, seen, parts = 0, False, [p for p in rel.split("/") if p]
     from arx.modules import selfprotect
     for i in range(len(parts), 0, -1):
         try:
-            text = selfprotect._cg_text(os.path.join(cgroup_root, *parts[:i], "memory.events"))
+            path = os.path.join(cgroup_root, *parts[:i], "memory.events")
+            if kept is None:
+                text = selfprotect._cg_text(path)
+            else:
+                def opened(path=path):
+                    with selfprotect._cg_at(path) as (r, at):
+                        return r.open(at, os.O_RDONLY)
+                text = kept.read(path, opened, 4096)
             ev = dict(line.split(None, 1) for line in textlines(text) if " " in line)
             total += int(ev.get("high", 0)) + int(ev.get("max", 0))
             seen = True
@@ -4531,10 +4536,11 @@ def _watchdog(g, writer) -> None:
     llega a soltar los grupos en STOP_BUDGET_S, o soltarlos tarda más de RELEASE_BUDGET_S, el grupo de permiso se suelta aquí y
     se sale; y lo que viene después (esperar al escritor, lo último que se escribe), tampoco pasa de STOP_TOTAL_S (_watch_stop)."""
     mark = throttled_at = None
+    levels = cgroupfs.KeptFiles()    # los memory.events de su cgroup y de los de encima (throttle_mark)
 
     def braked():
         nonlocal mark, throttled_at
-        now_mark = throttle_mark()
+        now_mark = throttle_mark(kept=levels)
         if now_mark is not None and mark is not None and now_mark != mark:
             throttled_at = time.monotonic()   # el núcleo lo frenó por sus topes de memoria: no está colgado
         mark = now_mark if now_mark is not None else mark
@@ -4569,6 +4575,7 @@ def _watchdog(g, writer) -> None:
                 good = False
         if good:
             turns.mark("watchdog")
+    levels.close()
     _watch_stop(g)
 
 
@@ -5350,14 +5357,32 @@ SECCOMP_ABIS = {
                                "ptrace": 26, "process_vm_readv": 347, "process_vm_writev": 348}),
     "arm": (0x40000028, 383, {"fork": 2, "vfork": 190, "execve": 11, "execveat": 387, "clone": 120, "clone3": 435,
                               "ptrace": 26, "process_vm_readv": 376, "process_vm_writev": 377, "socket": 281}),
+    # 0.1.3: las otras de 64 bits, de los asm/unistd.h de cada una. En ppc64le y s390x existe además socketcall(2), la
+    # forma antigua de socket(): ver SOCKETCALL
+    "ppc64le": (0xC0000015, 358, {"fork": 2, "vfork": 189, "execve": 11, "execveat": 362, "clone": 120, "clone3": 435,
+                                  "ptrace": 26, "process_vm_readv": 351, "process_vm_writev": 352, "socket": 326}),
+    "s390x": (0x80000016, 348, {"fork": 2, "vfork": 190, "execve": 11, "execveat": 354, "clone": 120, "clone3": 435,
+                                "ptrace": 26, "process_vm_readv": 340, "process_vm_writev": 341, "socket": 359}),
+    "riscv64": (0xC00000F3, 277, {"execve": 221, "execveat": 281, "clone": 220, "clone3": 435, "ptrace": 117,
+                                  "process_vm_readv": 270, "process_vm_writev": 271, "socket": 198}),
 }
+# struct seccomp_data: los argumentos, de 64 bits, desde el octeto 16; el filtro los lee de 32 en 32, y los 32 bajos van
+# los primeros en little-endian y los segundos en big-endian (s390x)
+BIG_ENDIAN_ABIS = frozenset({"s390x"})
+CLONE_FLAGS_ARG = {"s390x": 1}      # clone(pila, flags, …) en s390 (CONFIG_CLONE_BACKWARDS2); en las demás, las flags delante
+# socketcall(2) lleva sus argumentos en memoria, donde el filtro no llega. En ppc64le la libc llama a socket() derecho
+# (glibc y musl): con el protocolo netlink acotado, socketcall no existe (ENOSYS). La glibc de s390x (como la de i386)
+# abre por ahí todos sus sockets: se deja.
+SOCKETCALL = {"ppc64le": 102}
 SECCOMP_ARCHES = SECCOMP_ABIS   # el nombre de gatefix4
 DENIED_CALLS = ("fork", "vfork", "execve", "execveat", "ptrace", "process_vm_readv", "process_vm_writev")
 # (bits, e_machine del ELF) → ABI; y los núcleos donde puede correr
-_ELF_ABI = {(64, 62): "x86_64", (64, 183): "aarch64", (32, 3): "i386", (32, 40): "arm"}
+_ELF_ABI = {(64, 62): "x86_64", (64, 183): "aarch64", (32, 3): "i386", (32, 40): "arm",
+            (64, 21): "ppc64le", (64, 22): "s390x", (64, 243): "riscv64"}
 _KERNELS = {"x86_64": ("x86_64", "amd64"), "aarch64": ("aarch64", "arm64"),
             "i386": ("i386", "i486", "i586", "i686", "x86_64", "amd64"),
-            "arm": ("armv6l", "armv7l", "armv8l", "arm", "aarch64", "arm64")}
+            "arm": ("armv6l", "armv7l", "armv8l", "arm", "aarch64", "arm64"),
+            "ppc64le": ("ppc64le",), "s390x": ("s390x",), "riscv64": ("riscv64",)}
 _seccomp_state: dict = {"on": False, "why": None, "abi": None, "log": False}
 
 
@@ -5380,8 +5405,8 @@ def interpreter_abi(exe: str = "/proc/self/exe", maxsize: int | None = None,
     if (bits, e_machine) == (32, 62):
         return None, "x32 ABI"
     abi = _ELF_ABI.get((bits, e_machine))
-    if abi is None:
-        return None, f"ELF class {bits} machine {e_machine}"
+    if abi is None or (hdr[5] == 2) != (abi in BIG_ENDIAN_ABIS):     # ppc64 y ppc64le comparten el número de máquina
+        return None, f"ELF class {bits} machine {e_machine} data {hdr[5]}"
     if (maxsize > 2 ** 32) != (bits == 64):
         return None, f"a {bits}-bit ELF but sys.maxsize says otherwise"
     if machine not in _KERNELS[abi]:
@@ -5397,6 +5422,8 @@ def seccomp_program(machine: str, netlink: int | None = None) -> bytes | None:
     """El programa BPF clásico del filtro (struct sock_filter[]) para una ABI de SECCOMP_ABIS, o None si no se
     conoce. Con `netlink`, un socket AF_NETLINK solo de ese protocolo (el gate: NETLINK_SOCK_DIAG); en una ABI cuyo
     socket() no es una llamada propia (i386 lo pasa por socketcall), sin ese filtro."""
+    def arg(n: int) -> int:
+        return 16 + 8 * n + (4 if machine in BIG_ENDIAN_ABIS else 0)      # los 32 bits bajos de args[n]
     spec = SECCOMP_ABIS.get(machine)
     if spec is None:
         return None
@@ -5413,14 +5440,16 @@ def seccomp_program(machine: str, netlink: int | None = None) -> bytes | None:
     prog += [("jeq", calls["clone3"], "enosys", None), ("jeq", calls["clone"], "clone", None)]
     if sock:
         prog.append(("jeq", calls["socket"], "socket", None))
+        if machine in SOCKETCALL:
+            prog.append(("jeq", SOCKETCALL[machine], "enosys", None))
     prog += [("ret", SECCOMP_RET_ALLOW),
-             # clone: args[0] (las flags; sus 32 bits bajos, en little-endian) — los saltos de BPF solo van hacia delante
-             ("label", "clone"), ("ld", 16), ("jset", CLONE_THREAD, "thread", "eperm"),
+             # clone: las flags (sus 32 bits bajos) — los saltos de BPF solo van hacia delante
+             ("label", "clone"), ("ld", arg(CLONE_FLAGS_ARG.get(machine, 0))), ("jset", CLONE_THREAD, "thread", "eperm"),
              ("label", "thread"), ("ret", SECCOMP_RET_ALLOW)]
     if sock:
-        # socket(dominio, tipo, protocolo): args[0] en 16 y args[2] en 32 (sus 32 bits bajos)
-        prog += [("label", "socket"), ("ld", 16), ("jeq", AF_NETLINK, "netlink", "allow"),
-                 ("label", "netlink"), ("ld", 32), ("jeq", netlink, "allow", "eperm"),
+        # socket(dominio, tipo, protocolo): args[0] y args[2] (sus 32 bits bajos)
+        prog += [("label", "socket"), ("ld", arg(0)), ("jeq", AF_NETLINK, "netlink", "allow"),
+                 ("label", "netlink"), ("ld", arg(2)), ("jeq", netlink, "allow", "eperm"),
                  ("label", "allow"), ("ret", SECCOMP_RET_ALLOW)]
     prog += [("label", "eperm"), ("ret", eperm),
              ("label", "enosys"), ("ret", enosys)]

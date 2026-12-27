@@ -12,14 +12,16 @@ os.environ["ARX_LANG"] = "es"
 
 import contextlib  # noqa: E402
 import io  # noqa: E402
+import itertools  # noqa: E402
 import struct  # noqa: E402
 import sys  # noqa: E402
 import unittest  # noqa: E402
 from unittest import mock  # noqa: E402
 
-sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
+sys.path[:0] = [os.path.join(os.path.dirname(__file__), "..", "src"), os.path.dirname(__file__)]
 
 from arx.modules import bpflsm, bpflsm_hist, selfprotect  # noqa: E402
+from _fakefds import closes_all_but  # noqa: E402
 
 SET = "/sys/fs/bpf/arx-sec-77"
 FULL_OFF = {"group_leader": 1, "start": 2, "f_inode": 3, "i_ino": 4, "i_sb": 5, "s_dev": 6, "d_inode": 7, "mnt_sb": 8,
@@ -300,7 +302,6 @@ class TheAdoptingGateHoldsTheLinks(unittest.TestCase):
 
     def test_the_same_maps_in_another_order_do_not_count(self):
         """Dos mapas de la misma forma, uno en el sitio del otro (el tag pone a cero sus referencias): otro orden."""
-        import itertools
         for perm in itertools.permutations(SET_MAPS):
             if perm == SET_MAPS:
                 continue
@@ -426,7 +427,7 @@ class GuardRegistered(unittest.TestCase):
                 return b"\1\0\0\0"
             raise bpflsm.BpfError(2, "ENOENT")
         with mock.patch.object(bpflsm, "obj_get", lambda path, flags=0: 9), \
-                mock.patch.object(bpflsm, "_elem", elem), mock.patch.object(selfprotect.os, "close", lambda fd: None):
+                mock.patch.object(bpflsm, "_elem", elem), mock.patch.object(selfprotect.os, "close", closes_all_but(9)):
             return selfprotect._guard_registered(SET)
 
     def test_with_the_guardian_role(self):
@@ -480,7 +481,7 @@ class TheGuardianHoldsTheSets(unittest.TestCase):
         self.addCleanup(selfprotect._set_holds.clear)
         self.inodes = {n: 10 + i for i, n in enumerate(bpflsm.SEC_LINKS)}
         self.sets, self.closed, self.got = [SET], [], []
-        counter = iter(range(600, 1600))       # descriptores de sobra para todos los enlaces del conjunto
+        counter = itertools.count(600)
 
         def obj_get(path, flags=0):
             fd = next(counter)

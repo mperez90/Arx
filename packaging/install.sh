@@ -214,7 +214,7 @@ foreign_sources() {
   if [ "$KIND" = deb ]; then
     set -- "$R/etc/apt/sources.list" "$R"/etc/apt/sources.list.d/*.list "$R"/etc/apt/sources.list.d/*.sources
   else
-    set -- "$R"/etc/yum.repos.d/*.repo
+    set -- "$R"/etc/yum.repos.d/*.repo "$R"/etc/distro.repos.d/*.repo "$R"/usr/share/dnf5/repos.d/*.repo
   fi
   for f in "$@"; do
     [ -f "$f" ] && grep -qsF "$where" "$f" || continue

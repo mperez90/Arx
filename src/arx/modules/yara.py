@@ -694,70 +694,91 @@ def free_uid(proc: str = "/proc", tries: int = 64) -> int | None:
 
 
 # ── el filtro de llamadas del hijo (rev-cierre, B4) ───────────────────────────────────────────────────────────────
-AUDIT_ARCH = {"x86_64": 0xC000003E, "aarch64": 0xC00000B7}
+AUDIT_ARCH = {"x86_64": 0xC000003E, "aarch64": 0xC00000B7, "ppc64le": 0xC0000015, "s390x": 0x80000016,
+              "riscv64": 0xC00000F3}
 # lo que yara no necesita y abre camino fuera del encierro: sockets (D-Bus, el varlink de resolved), la IPC SysV, ptrace
 # y process_vm_*, crear procesos (fork, vfork, clone sin CLONE_THREAD), espacios de nombres, io_uring (hace E/S sin
-# pasar por el filtro) y bpf
+# pasar por el filtro) y bpf. En ppc64le y s390x, además, ipc y socketcall (y spu_create), que son varias de esas en una
 DENY = {"x86_64": (41, 53, 101, 310, 311, 57, 58, 29, 30, 31, 67, 64, 65, 66, 220, 68, 69, 70, 71, 272, 308,
                    425, 426, 427, 321),
         "aarch64": (198, 199, 117, 270, 271, 194, 195, 196, 197, 190, 191, 192, 193, 186, 187, 188, 189, 97, 268,
-                    425, 426, 427, 280)}
+                    425, 426, 427, 280),
+        "ppc64le": (326, 333, 26, 351, 352, 2, 189, 395, 397, 396, 398, 393, 394, 392, 399, 400, 401, 402, 282, 350,
+                    425, 426, 427, 361, 117, 102, 279),
+        "s390x": (359, 360, 26, 340, 341, 2, 190, 395, 397, 396, 398, 393, 394, 392, 399, 400, 401, 402, 303, 339, 425,
+                  426, 427, 351, 117, 102),
+        "riscv64": (198, 199, 117, 270, 271, 194, 195, 196, 197, 190, 191, 192, 193, 186, 187, 188, 189, 97, 268, 425,
+                    426, 427, 280)}
 # rev-cierre (B7): nada que cree, borre, renombre o cambie un fichero por su ruta, en ninguna parte (también si una
 # carpeta montada quedase escribible): crear, enlazar, borrar, renombrar, truncar, permisos, dueño, fechas y atributos
 WRITE_DENY = {"x86_64": (85, 83, 258, 133, 259, 84, 86, 265, 88, 266, 87, 263, 82, 264, 316, 76, 77, 285, 90, 91,
                          268, 452, 92, 93, 94, 260, 132, 235, 261, 280, 188, 189, 190, 197, 198, 199, 463, 466, 303,
                          304, 161, 165, 166, 155),
               "aarch64": (34, 33, 35, 36, 37, 38, 276, 45, 46, 47, 52, 53, 452, 54, 55, 88, 5, 6, 7, 14, 15, 16, 463,
+                          466, 264, 265, 51, 40, 39, 41),
+              "ppc64le": (8, 39, 287, 14, 288, 40, 9, 294, 83, 295, 10, 292, 38, 293, 357, 92, 93, 309, 15, 94, 297,
+                          452, 181, 95, 16, 289, 30, 251, 290, 304, 209, 210, 211, 218, 219, 220, 463, 466, 345, 346,
+                          61, 21, 22, 52, 203),
+              "s390x": (8, 39, 289, 14, 290, 40, 9, 296, 83, 297, 10, 294, 38, 295, 347, 92, 93, 314, 15, 94, 299, 452,
+                        212, 207, 198, 291, 30, 313, 292, 315, 224, 225, 226, 233, 234, 235, 463, 466, 335, 336, 61,
+                        21, 22, 52, 217),
+              "riscv64": (34, 33, 35, 36, 37, 38, 276, 45, 46, 47, 52, 53, 452, 54, 55, 88, 5, 6, 7, 14, 15, 16, 463,
                           466, 264, 265, 51, 40, 39, 41)}
 # abrir: solo para leer (open lleva las banderas en el segundo argumento; openat, en el tercero)
-OPEN_FLAGS_ARG = {"x86_64": {2: 1, 257: 2}, "aarch64": {56: 2}}
+OPEN_FLAGS_ARG = {"x86_64": {2: 1, 257: 2}, "aarch64": {56: 2}, "ppc64le": {5: 1, 286: 2}, "s390x": {5: 1, 288: 2},
+                  "riscv64": {56: 2}}
 OPEN_WRITE_FLAGS = 0o1 | 0o2 | 0o100 | 0o1000      # O_WRONLY, O_RDWR, O_CREAT, O_TRUNC (O_TMPFILE lleva una de las dos)
 OPENAT2_NR = 437                                  # sus banderas van en una estructura: ENOSYS, y glibc usa openat
-CLONE_NR = {"x86_64": 56, "aarch64": 220}
+CLONE_NR = {"x86_64": 56, "aarch64": 220, "ppc64le": 120, "s390x": 120, "riscv64": 220}
 CLONE3_NR = 435
 SECCOMP_RET_ALLOW, SECCOMP_RET_ERRNO = 0x7FFF0000, 0x00050000
 EPERM, ENOSYS = 1, 38
 
 
 def seccomp_filter() -> bytes:
-    """El filtro (BPF clásico) para el hijo: por arquitectura (x86_64 y aarch64; x32 y cualquier otra, todo negado con
+    """El filtro (BPF clásico) para el hijo: por arquitectura (las de AUDIT_ARCH; x32 y cualquier otra, todo negado con
     EPERM), lo de DENY y WRITE_DENY con EPERM, abrir solo para leer, clone solo con CLONE_THREAD (los hilos de yara) y
     clone3 y openat2 con ENOSYS (glibc vuelve a clone y a openat, cuyas banderas mira el filtro). Lo demás se deja."""
+    from arx.modules import gate
     prog: list = []
 
     def ins(code, k, jt=None, jf=None):
         prog.append([code, jt, jf, k])
     LD, JEQ, JGE, JSET, RET = 0x20, 0x15, 0x35, 0x45, 0x06
     ins(LD, 4)                                                       # seccomp_data.arch
-    ins(JEQ, AUDIT_ARCH["x86_64"], "x86_64", None)
-    ins(JEQ, AUDIT_ARCH["aarch64"], "aarch64", None)
-    ins(RET, SECCOMP_RET_ERRNO | EPERM)
-    for arch in ("x86_64", "aarch64"):
-        prog.append(arch)
+    for arch, number in AUDIT_ARCH.items():                          # cada una con sus finales: un salto llega a 255
+        def at(label, arch=arch):
+            return f"{arch} {label}"
+
+        def low(n, arch=arch):                                       # args[n], la parte baja
+            return 16 + 8 * n + (4 if arch in gate.BIG_ENDIAN_ABIS else 0)
+        ins(JEQ, number, None, at("next"))
         ins(LD, 0)                                                   # seccomp_data.nr
         if arch == "x86_64":
-            ins(JGE, 0x40000000, "eperm", None)                      # x32
+            ins(JGE, 0x40000000, at("eperm"), None)                  # x32
         for nr in DENY[arch] + WRITE_DENY[arch]:
-            ins(JEQ, nr, "eperm", None)
-        ins(JEQ, CLONE3_NR, "enosys", None)
-        ins(JEQ, OPENAT2_NR, "enosys", None)
-        ins(JEQ, CLONE_NR[arch], "clone", None)
+            ins(JEQ, nr, at("eperm"), None)
+        ins(JEQ, CLONE3_NR, at("enosys"), None)
+        ins(JEQ, OPENAT2_NR, at("enosys"), None)
+        ins(JEQ, CLONE_NR[arch], at("clone"), None)
         for nr, arg in OPEN_FLAGS_ARG[arch].items():
-            ins(JEQ, nr, f"open{arg}", None)
+            ins(JEQ, nr, at(f"open{arg}"), None)
         ins(RET, SECCOMP_RET_ALLOW)
-    prog.append("clone")
-    ins(LD, 16)                                                      # args[0], la parte baja: las banderas
-    ins(JSET, CLONE_THREAD, "allow", "eperm")
-    for arg in (1, 2):
-        prog.append(f"open{arg}")
-        ins(LD, 16 + 8 * arg)                                        # args[arg], la parte baja: las banderas
-        ins(JSET, OPEN_WRITE_FLAGS, "eperm", "allow")
-    prog.append("allow")
-    ins(RET, SECCOMP_RET_ALLOW)
-    prog.append("eperm")
+        prog.append(at("clone"))
+        ins(LD, low(gate.CLONE_FLAGS_ARG.get(arch, 0)))
+        ins(JSET, CLONE_THREAD, at("allow"), at("eperm"))
+        for arg in sorted(set(OPEN_FLAGS_ARG[arch].values())):
+            prog.append(at(f"open{arg}"))
+            ins(LD, low(arg))
+            ins(JSET, OPEN_WRITE_FLAGS, at("eperm"), at("allow"))
+        prog.append(at("allow"))
+        ins(RET, SECCOMP_RET_ALLOW)
+        prog.append(at("eperm"))
+        ins(RET, SECCOMP_RET_ERRNO | EPERM)
+        prog.append(at("enosys"))
+        ins(RET, SECCOMP_RET_ERRNO | ENOSYS)
+        prog.append(at("next"))
     ins(RET, SECCOMP_RET_ERRNO | EPERM)
-    prog.append("enosys")
-    ins(RET, SECCOMP_RET_ERRNO | ENOSYS)
     labels, pos = {}, 0
     for p in prog:
         if isinstance(p, str):
@@ -777,7 +798,7 @@ def seccomp_filter() -> bytes:
             if not 0 <= d <= 255:
                 raise ValueError("seccomp: jump too far")
             return d
-        out += struct.pack("<HBBI", code, rel(jt), rel(jf), k & 0xFFFFFFFF)
+        out += struct.pack("=HBBI", code, rel(jt), rel(jf), k & 0xFFFFFFFF)      # en el orden de esta máquina
         pos += 1
     return bytes(out)
 

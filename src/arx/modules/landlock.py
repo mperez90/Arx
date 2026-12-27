@@ -846,7 +846,7 @@ def memfd_shield(status: dict | None = None, lsms=None) -> str | None:
     if status is None:
         try:
             from arx.modules import selfprotect
-            status = selfprotect.ask_gate({"op": "status"}, timeout=1.5)
+            status = selfprotect.gate_status(1.5)
         except Exception:  # noqa: BLE001 - sin gate, no se sabe: se dice lo de sin escudo
             status = None
     loaded, enforcing = set((status or {}).get("kcover") or []), set((status or {}).get("kcover_enforcing") or [])

@@ -230,6 +230,9 @@ _PLANS: dict[str, tuple[int, str, bool, str]] = {
                      N_("suspending stops it from signing with keys that are not its own")),
     "disk_wipe": (1, N_("freeze the process that opened a mounted disk for writing and cut its network"), True,
                   N_("every second it runs is more of the filesystem gone")),
+    "disk_read": (0, N_("log and alert (after its first week, the kernel refuses it)"), True,
+                  N_("a disk opened in raw gives every file in it: the kernel asks for a window, and a service of this server "
+                     "that needs it is accepted once")),
     "data_destruction": (1, N_("freeze the process that is destroying files, what it launched and its scope"), True,
                          N_("every second it runs is more data lost; freezing keeps it intact for you to decide")),
     "service_stop": (0, N_("log and alert"), True,
@@ -252,6 +255,9 @@ _PLANS: dict[str, tuple[int, str, bool, str]] = {
                                 "the server")),
     "bpf_load": (0, N_("log and alert (the kernel already refused it if it came from a session without "
                        "administration)"), True, N_("what the program does (its helpers) is checked at once")),
+    "bpf_hook_new": (0, N_("log and alert"), True,
+                     N_("a sensor of yours may do it: if it is yours, arx accept; unloading it by hand could stop what it "
+                        "protects")),
     "io_uring_use": (0, N_("log and alert"), True,
                      N_("a database or a program of yours may use io_uring: if it is yours, arx accept")),
     # C1: una vulnerabilidad conocida. Con el arreglo ya en tu repositorio, actualizar (con tu palabra: cambia un
@@ -580,9 +586,10 @@ _NO_PLAN = (
     "log_seal_gap", "log_unsealed_bound", "maintainers_tampered", "manifest_mismatch", "pkg_script_changed", "manifest_tamper",
     "boot_seal_tampered", "modules_signed", "own_memory", "past_root", "pkg_distro_changed", "pkg_distro_mixed", "pkg_distro_unknown", "pkg_index_unsupported", "pkg_key_revoked", "pkg_manifest_sealed", "pkg_replaced_unsigned", "pkg_seal_tampered", "pkg_seal_unconfirmed", "pkg_unverified",
     "privileged_files", "python_module_new", "recovery", "remote_breakglass", "repo_key_untrusted", "repo_unauthenticated",
-    "root_unexplained", "self_accounts", "self_authorized", "self_check_unavailable", "self_guard_incomplete",
+    "root_unexplained", "self_accounts", "self_authorized", "self_check_unavailable", "self_guard_incomplete", "self_image_new",
     "self_permit", "self_refused",
-    "self_secrets_read", "self_state_unsaved", "self_unsigned_build", "self_writes_untaken", "sensitive_denied",
+    "self_secrets_read", "self_state_unsaved", "self_unit_known", "self_units_enforced", "self_unsigned_build", "self_writes_untaken",
+    "sensitive_denied",
     "smbd_untrusted", "suid_scope_added", "unverified_change", "valuable_brake", "valuable_dir_moved",
     "valuable_dir_refused",
     "valuable_budget_fixed", "valuable_budget_sealed", "valuable_learning_peak", "valuable_stopped",

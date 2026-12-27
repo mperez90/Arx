@@ -84,7 +84,7 @@ SYSTEM_DIRS = ("/usr/bin/", "/usr/sbin/", "/bin/", "/sbin/", "/usr/lib/", "/usr/
 SENSITIVE_GROUPS = ("shadow", "disk", "docker")
 CRIT_GROUPS = ("disk", "docker")
 # H5: a quién se le lee la memoria para robar una contraseña o una llave (comm del kernel, 15 caracteres)
-SENSITIVE_VICTIMS = frozenset({"sshd", "sshd-session", "sshd-auth", "sudo", "su", "ssh-agent", "gpg-agent",
+SENSITIVE_VICTIMS = frozenset({"sshd", "sshd-session", "sshd-auth", "sudo", "sudo-rs", "su", "su-rs", "ssh-agent", "gpg-agent",
                                "systemd-logind", "polkitd", "login", "passwd", "unix_chkpwd", "sssd", "sssd_be",
                                "gnome-keyring-d", "keepassxc", "vault", "krb5kdc"})
 _SUDO = ("sudo", "sudo-rs")

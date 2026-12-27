@@ -246,7 +246,7 @@ def shield_health(now: float) -> list[dict]:
     if not _due("shield_at", SHIELD_EVERY_S, now):
         return []
     from arx.modules import selfprotect
-    st = selfprotect.ask_gate({"op": "status"}, timeout=2.0) or {}
+    st = selfprotect.gate_status(2.0) or {}
     if not st or (st.get("kcover") is None and not st.get("kcover_failed")):
         _state["shield"] = None          # apagado o sin LSM bpf: no aplica (lo dice `arx protect`)
         return []
@@ -312,11 +312,13 @@ def shield_parts(rep: dict) -> list[str]:
         parts.append(tr("its programs do not answer when the gate checks them"))
     if rep["canary"] is False:
         parts.append(tr("the credential canary was not refused"))
-    if set(rep["full"]) - {"scripts_full"}:
+    if set(rep["full"]) - {"scripts_full", "homes_full"}:
         parts.append(tr("kernel marks that did not fit (map full): holds {h}, containers {c}",
                         h=rep["full"].get("holds_full", 0), c=rep["full"].get("ctrs_full", 0)))
     if rep["full"].get("scripts_full"):
         parts.append(tr("processes whose script the kernel could not note (map full): {n}", n=rep["full"]["scripts_full"]))
+    if rep["full"].get("homes_full"):
+        parts.append(tr("processes whose systemd unit the kernel could not note (map full): {n}", n=rep["full"]["homes_full"]))
     return parts
 
 
@@ -386,8 +388,9 @@ def _send_state(now: float) -> None:
     y si kshield niega también a los servicios no aprendidos (BPF que lee el núcleo, el swap), las excepciones
     aprendidas o aceptadas y los pares (set-uid, biblioteca) aceptados. Y el contenido comprobado de cada programa
     privilegiado (privcontent): en modo «prevent», el gate lo compara antes de que corra."""
-    from arx.modules import kguard, privcontent, privwatch, selfprotect
-    st = {**privwatch.kernel_state(), "strict_services": bool(_state.get("shield_strict")),
+    from arx.modules import coreguard, kguard, privcontent, privwatch, selfprotect
+    st = {**privwatch.kernel_state(), "hibernated": _quiet(coreguard.hibernated, None),
+          "strict_services": bool(_state.get("shield_strict")),
           "privileged": _quiet(privcontent.refs, []),
           "exempt": dict(_state.get("exempt") or {}), "suid_pairs": list(_state.get("suid_pairs") or [])}
     admins_ = _state.get("admins")
@@ -404,7 +407,7 @@ def _send_state(now: float) -> None:
     sig = (tuple(st["sessions"]), tuple(st["marked"]), tuple(st.get("fcaps") or ()), tuple(st.get("admins") or ()),
            tuple(st.get("nonadmins") or ()), tuple(st["zfs"]), st["strict_services"],
            tuple(sorted(st["exempt"].items())), tuple(st["suid_pairs"]), tuple(sorted(st["tpm_origins"].items())),
-           tuple(map(tuple, st["privileged"])))
+           tuple(map(tuple, st["privileged"])), st["hibernated"])
     if sig == _state.get("sent") and now - (_state.get("sent_at") or -1e9) < 60:
         return
     if selfprotect.ask_gate({"op": "kcover_state", **st}, timeout=1.0) is not None:
@@ -762,7 +765,7 @@ def ptrace_lsm() -> bool:
         return hit[1]
     from arx.modules import selfprotect
     try:
-        yes = "ptrace" in ((selfprotect.ask_gate({"op": "status"}, timeout=1.0) or {}).get("kcover") or ())
+        yes = "ptrace" in ((selfprotect.gate_status(1.0) or {}).get("kcover") or ())
     except Exception:  # noqa: BLE001
         yes = False
     _state["ptrace_lsm"] = (now, yes)

@@ -757,6 +757,46 @@ def image_name(box: dict | None) -> str | None:
     return repo
 
 
+def full_repository(name: str) -> str:
+    """El registro y el repositorio de una imagen, enteros y sin etiqueta: `falcosecurity/falco:1` →
+    `docker.io/falcosecurity/falco`. «» si no es un nombre."""
+    short = repository(name)
+    if not short:
+        return ""
+    head, slash, _rest = short.partition("/")
+    if slash and ("." in head or ":" in head or head == "localhost"):
+        return short
+    return f"docker.io/{short}" if slash else f"docker.io/library/{short}"
+
+
+DOCKER_REPOS = "/var/lib/docker/image/*/repositories.json"
+
+
+def registry_ref(box: dict | None, layers_key: str = "") -> dict | None:
+    """De qué imagen es un contenedor, con el registro: {repo, digest, pulled}. `digest`: el del registro si se descargó de
+    él; si no, el id de la imagen, o la huella de sus capas (`layers_key`). `pulled`: ¿se descargó de ese repositorio? Una
+    construida aquí, o a la que se puso ese nombre, no."""
+    import glob
+    cid = str((box or {}).get("id") or "")
+    if not _ID_RE.match(cid):
+        return None
+    if box.get("runtime") == "docker":
+        name, image = str((_summary(cid) or {}).get("image") or ""), _docker_image_id(cid) or ""
+        repo = full_repository(name)
+        if not repo or not image:
+            return None
+        for path in sorted(glob.glob(DOCKER_REPOS)):
+            known = (_json_file(path) or {}).get("Repositories")
+            for refs in (known if isinstance(known, dict) else {}).values():
+                for ref, ident in (refs if isinstance(refs, dict) else {}).items():
+                    if ident == image and "@" in ref and full_repository(ref) == repo:
+                        return {"repo": repo, "digest": ref.split("@", 1)[1], "pulled": True}
+        return {"repo": repo, "digest": image, "pulled": False}
+    short = image_name(box)
+    repo = full_repository(short or "")
+    return {"repo": repo, "digest": layers_key, "pulled": box.get("runtime") != "podman"} if repo and layers_key else None
+
+
 _POD_RE = re.compile(r"(?:^|/)kubepods[a-z._/-]*?(?:/|-)pod([0-9a-f]{8}[-_][0-9a-f]{4}[-_][0-9a-f]{4}[-_][0-9a-f]{4}[-_][0-9a-f]{12})"
                      r"(?:\.slice)?(?=/|$)")
 _QOS_RE = re.compile(r"(?:^|/)kubepods(?:\.slice)?(?:/kubepods-|/)(burstable|besteffort)(?:\.slice)?(?=/|$)")

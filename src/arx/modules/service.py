@@ -518,6 +518,11 @@ def revive_due(run=None) -> int:
     except (OSError, subprocess.TimeoutExpired):
         return 0
     try:
+        from arx.modules import unithome
+        unithome.let_go(late=True)     # quien esperaba a un gate que ya no está, sigue
+    except Exception:  # noqa: BLE001 - lo hace también el gate que vuelve
+        pass
+    try:
         if dead_package_marks():
             return 0
         if dns_watch_left_down(run):
@@ -1970,7 +1975,7 @@ def _off_by_an_account() -> bool:
     que no contesta, no: la parada queda crítica."""
     from arx.modules import selfprotect
     try:
-        st = selfprotect.ask_gate({"op": "status"})
+        st = selfprotect.gate_status()
         return isinstance(st, dict) and st.get("off_vouched") is True and bool(selfprotect.gate_trusted(st))
     except Exception:  # noqa: BLE001 - la parada se dice igual, en crítico
         return False
@@ -2147,7 +2152,7 @@ def own_dropin_text(path: str, text: str, unknown_plausible: bool = False) -> bo
     from arx.modules import selfprotect
     if os.path.basename(path) == selfprotect.LIMITS_DROPIN_NAME:
         unit = os.path.basename(os.path.dirname(path))[:-2]
-        accepted = selfprotect.accepted_limits(selfprotect.ask_gate({"op": "status"}))
+        accepted = selfprotect.accepted_limits(selfprotect.gate_status())
         if accepted is None:   # F1-b: sin respuesta del gate ni nada recordado
             if not unknown_plausible:
                 return None
@@ -2288,7 +2293,8 @@ def uninstall() -> int:
             except Exception:  # noqa: BLE001
                 pass
             try:   # revisión de L1 (#11): sin el gate, el linaje que dejó clavado en bpffs se suelta (y sus rastreadores)
-                from arx.modules import kshield
+                from arx.modules import kshield, unithome
+                unithome.let_go()
                 kshield.PinStore(create=False).clear()
             except Exception:  # noqa: BLE001
                 pass

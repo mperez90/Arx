@@ -113,7 +113,7 @@ LEARNING_KINDS = frozenset({
     "rootkit_taint", "rootkit_hook", "rootkit_bpf", "rootkit_process", "rootkit_port",
     # 0.1.2 · cobertura-kernel: lo que es ataque sin mirar la base
     "uid_elevation", "gid_elevation", "memory_access", "agent_hijack", "disk_wipe", "data_destruction",
-    "hidden_mount", "system_binary_modified", "bpf_load",
+    "hidden_mount", "system_binary_modified", "bpf_load", "bpf_hook_new", "disk_read",
     # 0.1.3: el código y las bibliotecas de un servicio, frente a sus ficheros y paquetes
     "process_code_changed", "auth_library_unknown",
     # revisión 0.1.2 (04-A1/A2/A3/M8): la salud del propio guardián no depende de lo normal del servidor
@@ -491,6 +491,7 @@ def _integrity_drift(base: dict, include_suid: bool) -> list[dict]:
     findings: list[dict] = []
     _quietly(baseline.refresh_door_seals, False)   # rc4 (puertas): la contraseña y los grupos de cada cuenta, sellados
     sensors.poll_writers()  # la autoría al día antes de comparar (y para invalidar la caché)
+    integrity.watch_units(base.get("integrity_files") or {})
     now_files, overflow = integrity.snapshot(cached=True, writers=sensors.writers_of)
     for g in overflow:
         findings.append({"sev": "high", "kind": "integrity", "set": "integrity", "item": g,
@@ -1030,11 +1031,14 @@ def _maturation_decide(finding: dict, kind: str, strict, unit_ok, starting_unit)
 def _adopt_kernel_exempt(f: dict) -> bool:
     """Revisión de L1 (#4): mientras se aprende o madura la base, un servicio que lee la memoria del núcleo (kcore, BPF
     que la lee, /dev/mem) o el swap con un programa de root de un directorio del sistema que nadie más puede reescribir
-    (un agente de eBPF, kdump) se aprende: conjunto kernel_exempt. Lo de un contenedor o un programa escribible no."""
+    (un agente de eBPF, kdump) se aprende: conjunto kernel_exempt. Lo de un contenedor o un programa escribible no, ni quien
+    abre un disco en crudo: eso lo apunta el gate en su primera semana, y después lo acepta una cuenta."""
     if f.get("set") != "kernel_exempt" or not f.get("item"):
         return False
-    path = str(f["item"]).rpartition("|")[0]
-    from arx.modules import procid
+    from arx.modules import kshield, procid
+    (path, bits), = kshield.learned_exemptions([f["item"]]).items() or [("", 0)]
+    if bits & kshield.X_DISK:
+        return False
     if not path.startswith(procid.SYSTEM_DIRS + ("/usr/local/", "/opt/")) or procid.trusted_file(path) is None:
         return False
     try:
@@ -1049,13 +1053,39 @@ def _adopt_kernel_exempt(f: dict) -> bool:
     return False
 
 
+def _adopt_unit(f: dict) -> bool:
+    """Mientras se aprende o madura la base: el programa sin paquete de un servicio que lee la memoria del núcleo, si es de root
+    y está en un directorio del sistema que nadie más puede reescribir, y la imagen del contenedor que lo hace. Solo lo que
+    Arx dejó pasar mientras miraba."""
+    if f.get("set") not in ("unit_programs", "unit_images") or not f.get("item") or not (f.get("target") or {}).get("would"):
+        return False
+    from arx.modules import procid
+    if f["set"] == "unit_programs":
+        path = str(f["item"]).rpartition(" sha256:")[0]
+        if not path.startswith(procid.SYSTEM_DIRS + ("/usr/local/", "/opt/")) or procid.trusted_file(path) is None:
+            return False
+    try:
+        if not baseline.accept(f["set"], str(f["item"])):
+            return False
+        response.record({"kind": "adopted_while_maturing", "sev": "info",
+                         "detail": tr("new {kind} adopted while the baseline matures: {item}", kind=f.get("kind"),
+                                      item=f["item"])})
+        return True
+    except Exception as err:  # noqa: BLE001
+        vitals.swallowed("guard._adopt_unit", err)
+        return False
+
+
 def _maturation_step(findings: list[dict], base: dict) -> list[dict]:
     """Adopta lo «ok» (info, al resumen diario), RETIENE lo «pending» (postponed, vuelve otro barrido), deja
     pasar («no») el resto para que alerte. Un fallo nunca convierte un hallazgo en no-hallazgo."""
+    from arx.modules import gapcheck
+    if gapcheck.noted(findings):   # los programas del núcleo dejaron de contestar hace menos de un día: nada se aprende solo
+        return findings
     kept = []
     learning = not (base.get("meta") or {}).get("sealed") or baseline.in_maturation(base)
     for f in findings:
-        if learning and _adopt_kernel_exempt(f):
+        if learning and (_adopt_kernel_exempt(f) or _adopt_unit(f)):
             continue
         try:
             d = maturation_decision(f, base)
@@ -1859,6 +1889,8 @@ def sweep(base: dict, enforce: bool = False, include_suid: bool = True,
     except Exception as _err:  # noqa: BLE001
         vitals.swallowed("guard.sweep", _err)
         pass
+    from arx.modules import knownunits   # lo aceptado en la base, para saber qué unidades conoce Arx
+    _quietly(lambda: knownunits.teller.accept(base), None)
     findings += _detectors_010(base, snap, sets)
     # ¿pierde eventos algún sensor (una inundación que lo ciega), o está el host saturado? (laboratorio de saturación)
     findings += _quietly(lambda: pressure.check(_sensor_counters()), [])
@@ -1870,6 +1902,8 @@ def sweep(base: dict, enforce: bool = False, include_suid: bool = True,
     findings += _quietly(lambda: auditmute.findings(sets.get(auditmute.SET), learning), [])   # y las de otros que callan
     from arx.modules import nethooks
     findings += _quietly(lambda: nethooks.findings(sets, learning), [])   # lo que actúa antes que el cortafuegos
+    from arx.modules import tracehooks
+    findings += _quietly(lambda: tracehooks.findings(sets, learning), [])   # quién más decide dentro del núcleo
     findings += _quietly(lambda: vaccines.findings(known=sets.get("intel_allow") or ()), [])
     from arx.modules import pkgseal   # 0.1.2 · lim-confianza (L3-1, L3-4): manifiestos y llaves de los repositorios
     sealed = _quietly(lambda: pkgseal.findings(known=sets.get("pkg_trust") or ()), None)   # None: no se pudo mirar
@@ -2669,6 +2703,14 @@ def _needs_full(woken: list[str], last_full: float) -> bool:
     return bool(heavy)
 
 
+def _scope(woken: list[str], last_full: float, last_suid: float) -> tuple[bool, bool]:
+    """(¿este barrido va entero?, ¿y mira también los set-uid?). Los dos, sin esperar a que les toque, tras un tramo en el que
+    los programas del núcleo no contestaron (gapcheck)."""
+    from arx.modules import gapcheck
+    full = gapcheck.take("files") or _needs_full(woken, last_full)
+    return full, full and (gapcheck.take("suid") or time.monotonic() - last_suid >= SUID_EVERY_S)
+
+
 def _wait(interval: float, last_start: float) -> list[str]:
     """Espera al barrido siguiente: el intervalo, o menos si llega un evento (pero no antes de MIN_GAP_S desde que
     empezó el anterior; MIN_GAP_BUSY_S si los adelantos ya gastaron su presupuesto). Un evento llegado DURANTE el barrido
@@ -3347,8 +3389,8 @@ _stray_signals: collections.deque = collections.deque(maxlen=32)
 
 
 def _stray_signal(signum, _frame) -> None:
-    """SIGHUP o SIGINT al guardián del servicio: nadie de Arx los manda y systemd da por limpia la salida que causan (así
-    pasaría por una parada ordenada). No se sale. Solo se apunta (un manejador corre entre dos instrucciones del hilo
+    """SIGHUP, SIGINT o SIGIO al guardián del servicio: nadie de Arx los manda y systemd da por limpia la salida que causan
+    los dos primeros (así pasaría por una parada ordenada). No se sale. Solo se apunta (un manejador corre entre dos instrucciones del hilo
     principal: ni cerrojos ni E/S aquí, que ese hilo puede tenerlos tomados); lo dice la vuelta siguiente."""
     _stray_signals.append(signum)
 
@@ -3371,7 +3413,7 @@ def _drain_stray_signals() -> None:
 
 def _ignore_stray_signals() -> None:
     import signal as _signal
-    for sig in (_signal.SIGHUP, _signal.SIGINT):
+    for sig in (_signal.SIGHUP, _signal.SIGINT, _signal.SIGIO):
         _signal.signal(sig, _stray_signal)
 
 
@@ -3809,6 +3851,9 @@ def run(once: bool = False, interval: int = 30, chat: bool = False, enforce: boo
         _quietly(rootpast.start, None)
     if not once and response._is_linux_root():   # la historia de antes de esta versión, una vez y en su hilo
         threading.Thread(target=_retro_hunt, args=(cfg, protect), name="arx-retro", daemon=True).start()
+    if not once and response._is_linux_root():   # las unidades que trae un .deb firmado, al gate mientras dpkg lo instala
+        from arx.modules import knownunits
+        _spawn(knownunits.teller.run, "arx-unit-debs")
     if not once and response._is_linux_root():   # gatepin: lo nuevo de un paquete del TPM, al gate sin esperar al barrido
         from arx.modules import selfprotect as _sp   # y sin TPM, en dpkg, los de WATCH_PKGS (kubelet)
         _watch = _quietly(_sp.pkg_watch_mode, None)
@@ -3950,11 +3995,10 @@ def run(once: bool = False, interval: int = 30, chat: bool = False, enforce: boo
                 _quietly(lambda: remote.tell_new_networks(cfg_now), None)
             from arx.modules import confirm   # 0.1.2 (decisión a): aflojar desde un canal es pedir; se dice una vez
             _quietly(lambda: confirm.upgrade_notice(cfg_now), None)
-            full = _needs_full(woken, last_full)
+            full, include_suid = _scope(woken, last_full, last_suid)
             if full:
                 last_full = time.monotonic()
-            include_suid = full and time.monotonic() - last_suid >= SUID_EVERY_S  # solo cuenta si de verdad se mira
-            if include_suid:
+            if include_suid:      # solo cuenta si de verdad se mira
                 last_suid = time.monotonic()
             if not once:
                 _quietly(selfprofile.maybe_start, False)  # `arx profile`: se mide dentro del servicio, sin reiniciarlo

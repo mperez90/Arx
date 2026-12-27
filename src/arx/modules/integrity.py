@@ -21,6 +21,7 @@ import re
 import stat
 import subprocess
 import time
+import zlib
 
 from arx import config, fsname, redact, runcmd
 from arx.i18n import tr
@@ -56,6 +57,62 @@ def _dirs_signature(dirs) -> tuple:
     return tuple(out)
 
 
+# 0.1.3: what a pattern matches is listed again only when a directory it goes through changed. A name that comes, goes or
+# is renamed changes the ctime of its directory, and nobody can set a ctime; a directory that changed less than 2 s ago is
+# always listed (statsig), one on a mount whose server is a process too, and every pattern again within GLOB_AGAIN_S.
+GLOB_AGAIN_S = 300
+GLOBS_MAX = 4096
+_globs: dict = {}
+
+
+def _dir_sig(path: str):
+    try:
+        return statsig.sig(os.stat(path))
+    except OSError:
+        return None
+
+
+def _walked(pattern: str) -> list | None:
+    """[(directory, its signature)] of every directory whose names decide what `pattern` matches, signed before anything
+    is listed. None: one of them is on a mount that is not to be believed."""
+    from arx.modules import fusefence
+    out: dict = {}
+    parts = pattern.strip("/").split("/")
+    cur, wild = ["/"], False
+    for part in parts:
+        if glob.has_magic(part) or wild:
+            for d in cur:
+                if d not in out:
+                    out[d] = _dir_sig(d)
+        if glob.has_magic(part):
+            wild = True
+            cur = [p for d in cur for p in glob.glob(os.path.join(glob.escape(d), part))]
+        else:
+            cur = [os.path.join(d, part) for d in cur]
+    foreign = fusefence.devs()
+    if any(isinstance(sig, tuple) and sig[0] in foreign for sig in out.values()):
+        return None
+    return list(out.items())
+
+
+def _glob(pattern: str) -> list[str]:
+    """`glob.glob(pattern)`, of an absolute pattern, listed again only when something it depends on changed."""
+    hit, now, how = _globs.get(pattern), time.monotonic(), glob.glob
+    if hit and hit[0] is how and 0 <= now - hit[1] < hit[2] and all(_dir_sig(d) == sig for d, sig in hit[3]):
+        return list(hit[4])
+    if not pattern.startswith("/"):
+        return how(pattern)
+    walked = _walked(pattern)
+    got = how(pattern)
+    if len(_globs) >= GLOBS_MAX:
+        _globs.clear()
+    if walked is None:
+        _globs.pop(pattern, None)
+        return got
+    _globs[pattern] = (how, now, GLOB_AGAIN_S * (0.5 + zlib.crc32(os.fsencode(pattern)) % 32 / 64), walked, tuple(got))
+    return got
+
+
 def _systemd_paths() -> list[str]:
     top = (*_SYSTEMD_DIRS, *_GENERATOR_DIRS)
     hit, now = _systemd_cache.get("v"), time.monotonic()
@@ -87,7 +144,9 @@ GROUPS_0_1_0 = ("systemd_user", "motd", "pam", "pam_modules", "udev", "kmod_conf
 # 0.1.2 · cobertura-red (revisión 0.1.2, 06-H9): persistencias que ningún grupo veía. Como en 0.1.0, cada lugar va en
 # un grupo NUEVO: lo que ya hubiera al actualizar se adopta una vez y se dice (no sale como «nuevo»).
 GROUPS_0_1_2 = ("sshrc", "python_startup", "logrotate", "net_hooks", "pam_env", "polkit", "boot", "boot_menu", "fstab",
-                "gitconfig", "net_ifupdown", "sysctl_conf")
+                "gitconfig", "net_ifupdown", "sysctl_conf",
+                # las unidades de systemd que no están en /etc ni son de ningún paquete (_unit_file_paths)
+                "unit_files")
 GROUP_NAMES = ("authorized_keys_root", "authorized_keys_users", "sudoers", "sudoers_d", "passwd", "ld_preload",
                "cron", "systemd", "apt_sources", "apt_conf", "apt_keys", "rc_local", "shell_init", "ld_conf", "ssh_ca",
                *GROUPS_0_1_0, *GROUPS_0_1_2)
@@ -134,14 +193,14 @@ def _systemd_user_paths() -> list[str]:
     out = []
     for d in dirs:
         for ext in _UNIT_EXT:
-            out += glob.glob(f"{d}/*{ext}")
+            out += _glob(f"{d}/*{ext}")
         # revisión de la pista (TOCTOU/kernel, 4): `glob` recorría un `x.wants` que es un enlace del usuario (a /proc,
         # a /etc): sus «unidades» eran /proc/sysrq-trigger o /etc/shadow. Un .wants/.d que es un enlace no se recorre
-        for sub in glob.glob(f"{d}/*.d") + glob.glob(f"{d}/*.wants"):
+        for sub in _glob(f"{d}/*.d") + _glob(f"{d}/*.wants"):
             if os.path.islink(sub):
                 out.append(sub)   # el enlace en sí se vigila (su destino cambia = la persistencia cambia)
                 continue
-            out += glob.glob(f"{sub}/*.conf") if sub.endswith(".d") else glob.glob(f"{sub}/*")
+            out += _glob(f"{sub}/*.conf") if sub.endswith(".d") else _glob(f"{sub}/*")
     return out
 
 
@@ -150,7 +209,7 @@ def _pam_modules() -> list[str]:
     /usr fusionado, /lib es un enlace a /usr/lib: se cuenta cada fichero una vez."""
     seen, out = set(), []
     for pattern in _PAM_MODULE_GLOBS:
-        for p in glob.glob(pattern):
+        for p in _glob(pattern):
             real = os.path.realpath(p)
             if real not in seen:
                 seen.add(real)
@@ -159,7 +218,7 @@ def _pam_modules() -> list[str]:
 
 
 def _account_homes() -> list[tuple[str, str]]:
-    return [("root", "/root"), *((os.path.basename(h), h) for h in sorted(glob.glob("/home/*")))]
+    return [("root", "/root"), *((os.path.basename(h), h) for h in sorted(_glob("/home/*")))]
 
 
 def _sshd_T() -> str | None:
@@ -195,7 +254,7 @@ def _directives(path: str, depth: int = 0, seen: set | None = None):
         if kw == "include":
             for pat in val.split():
                 pat = pat if os.path.isabs(pat) else os.path.join(SSHD_DIR, pat)
-                for inc in sorted(glob.glob(pat)):
+                for inc in sorted(_glob(pat)):
                     yield from _directives(inc, depth + 1, seen)
             continue
         yield kw, val
@@ -286,62 +345,64 @@ def ssh_ca_files() -> list[str]:
 
 def groups() -> dict[str, list[str]]:
     """Grupo → rutas candidatas (existan o no). El grupo decide cómo se entiende el contenido."""
-    home_keys = [f"{h}/.ssh/{n}" for h in glob.glob("/home/*") for n in ("authorized_keys", "authorized_keys2")]
+    home_keys = [f"{h}/.ssh/{n}" for h in _glob("/home/*") for n in ("authorized_keys", "authorized_keys2")]
     return {
         "authorized_keys_root": ["/root/.ssh/authorized_keys", "/root/.ssh/authorized_keys2"],
         "authorized_keys_users": home_keys,
         "sudoers": ["/etc/sudoers"],
-        "sudoers_d": glob.glob("/etc/sudoers.d/*"),
+        "sudoers_d": _glob("/etc/sudoers.d/*"),
         "passwd": ["/etc/passwd"],
         "ld_preload": ["/etc/ld.so.preload"],
-        "cron": ["/etc/crontab", *glob.glob("/etc/cron.d/*"), *glob.glob("/var/spool/cron/crontabs/*"),
-                 *(p for d in ("hourly", "daily", "weekly", "monthly") for p in glob.glob(f"/etc/cron.{d}/*"))],
+        "cron": ["/etc/crontab", *_glob("/etc/cron.d/*"), *_glob("/var/spool/cron/crontabs/*"),
+                 *(p for d in ("hourly", "daily", "weekly", "monthly") for p in _glob(f"/etc/cron.{d}/*"))],
         "systemd": _systemd_paths(),
-        "apt_sources": ["/etc/apt/sources.list", *glob.glob("/etc/apt/sources.list.d/*")],
-        "apt_conf": ["/etc/apt/apt.conf", *glob.glob("/etc/apt/apt.conf.d/*")],
-        "apt_keys": ["/etc/apt/trusted.gpg", *glob.glob("/etc/apt/trusted.gpg.d/*"), *glob.glob("/etc/apt/keyrings/*")],
+        "apt_sources": ["/etc/apt/sources.list", *_glob("/etc/apt/sources.list.d/*")],
+        "apt_conf": ["/etc/apt/apt.conf", *_glob("/etc/apt/apt.conf.d/*")],
+        "apt_keys": ["/etc/apt/trusted.gpg", *_glob("/etc/apt/trusted.gpg.d/*"), *_glob("/etc/apt/keyrings/*")],
         # persistencias clásicas que no pasan por systemd ni cron (HZ#M3-6: rc-local.service ejecuta /etc/rc.local)
         "rc_local": ["/etc/rc.local"],
-        "shell_init": ["/etc/profile", *glob.glob("/etc/profile.d/*"), "/etc/bash.bashrc", "/etc/environment",
+        "shell_init": ["/etc/profile", *_glob("/etc/profile.d/*"), "/etc/bash.bashrc", "/etc/environment",
                        *(f"/root/{n}" for n in _USER_SHELL_FILES)],
-        "ld_conf": ["/etc/ld.so.conf", *glob.glob("/etc/ld.so.conf.d/*")],
+        "ld_conf": ["/etc/ld.so.conf", *_glob("/etc/ld.so.conf.d/*")],
         # M4: las CA que sshd acepta para certificados de usuario y los principales que les permite
         "ssh_ca": ssh_ca_files(),
         # ── W0 (0.1.0) ──
         "systemd_user": _systemd_user_paths(),
-        "motd": glob.glob("/etc/update-motd.d/*"),                    # corre como root en cada inicio de sesión
-        "pam": ["/etc/pam.conf", *glob.glob("/etc/pam.d/*")],
+        "motd": _glob("/etc/update-motd.d/*"),                    # corre como root en cada inicio de sesión
+        "pam": ["/etc/pam.conf", *_glob("/etc/pam.d/*")],
         "pam_modules": _pam_modules(),
-        "udev": glob.glob("/etc/udev/rules.d/*"),                    # RUN+= corre una orden al aparecer un dispositivo
-        "kmod_conf": ["/etc/modules", *glob.glob("/etc/modules-load.d/*"), *glob.glob("/etc/modprobe.d/*")],
-        "at_jobs": [p for p in glob.glob("/var/spool/cron/atjobs/*") + glob.glob("/var/spool/at/*")
+        "udev": _glob("/etc/udev/rules.d/*"),                    # RUN+= corre una orden al aparecer un dispositivo
+        "kmod_conf": ["/etc/modules", *_glob("/etc/modules-load.d/*"), *_glob("/etc/modprobe.d/*")],
+        "at_jobs": [p for p in _glob("/var/spool/cron/atjobs/*") + _glob("/var/spool/at/*")
                     if not os.path.basename(p).startswith(".")],
         "anacron": ["/etc/anacrontab"],
-        "sshd_config": ["/etc/ssh/sshd_config", *glob.glob("/etc/ssh/sshd_config.d/*")],
+        "sshd_config": ["/etc/ssh/sshd_config", *_glob("/etc/ssh/sshd_config.d/*")],
         "nss": ["/etc/nsswitch.conf"],
-        "initramfs": ["/etc/initramfs-tools/modules", "/etc/dracut.conf", *glob.glob("/etc/initramfs-tools/hooks/*"),
-                      *glob.glob("/etc/initramfs-tools/scripts/*/*"), *glob.glob("/etc/initramfs-tools/conf.d/*"),
-                      *glob.glob("/etc/dracut.conf.d/*")],
-        "user_shell_init": [f"{h}/{n}" for h in sorted(glob.glob("/home/*")) for n in _USER_SHELL_FILES],
+        "initramfs": ["/etc/initramfs-tools/modules", "/etc/dracut.conf", *_glob("/etc/initramfs-tools/hooks/*"),
+                      *_glob("/etc/initramfs-tools/scripts/*/*"), *_glob("/etc/initramfs-tools/conf.d/*"),
+                      *_glob("/etc/dracut.conf.d/*")],
+        "user_shell_init": [f"{h}/{n}" for h in sorted(_glob("/home/*")) for n in _USER_SHELL_FILES],
         "hosts": ["/etc/hosts"],
         # ── W9 (0.1.0): RHEL, Fedora, Amazon Linux ──
-        "rpm_repos": glob.glob("/etc/yum.repos.d/*.repo"),        # la cadena de confianza de dnf, como sources.list
-        "rpm_keys": glob.glob("/etc/pki/rpm-gpg/*"),              # una llave nueva hace «firmado» lo que firme
+        # la cadena de confianza de dnf, como sources.list
+        "rpm_repos": [p for d in ("/etc/yum.repos.d", "/etc/distro.repos.d", "/usr/share/dnf5/repos.d",
+                                  "/etc/dnf/repos.override.d", "/usr/share/dnf5/repos.override.d") for p in _glob(d + "/*.repo")],
+        "rpm_keys": _glob("/etc/pki/rpm-gpg/*"),              # una llave nueva hace «firmado» lo que firme
         "dnf_conf": ["/etc/dnf/dnf.conf", "/etc/yum.conf"],
         # código de dnf: corre como root en cada dnf (las órdenes de actions.d de libdnf5, también)
-        "dnf_plugins": [*glob.glob("/etc/dnf/plugins/*"), *glob.glob("/etc/dnf/libdnf5-plugins/*.conf"),
-                        *glob.glob("/etc/dnf/libdnf5-plugins/actions.d/*"),
-                        *glob.glob("/usr/lib/python3*/site-packages/dnf-plugins/*.py")],
-        "cron_spool": [p for p in glob.glob("/var/spool/cron/*") if os.path.isfile(p)],   # crontabs de RHEL
+        "dnf_plugins": [*_glob("/etc/dnf/plugins/*"), *_glob("/etc/dnf/libdnf5-plugins/*.conf"),
+                        *_glob("/etc/dnf/libdnf5-plugins/actions.d/*"),
+                        *_glob("/usr/lib/python3*/site-packages/dnf-plugins/*.py")],
+        "cron_spool": [p for p in _glob("/var/spool/cron/*") if os.path.isfile(p)],   # crontabs de RHEL
         "rc_local_rhel": ["/etc/rc.d/rc.local"],
         "shell_init_rhel": ["/etc/bashrc", "/etc/csh.cshrc", "/etc/csh.login"],
         # W12: lo que decide qué ve auditd y qué corre con cada evento. Una regla `-a never` delante de las de Arx, un
         # `-e 0`, log_file a otra parte o un plugin activo (corre como root con cada evento) ciegan o persisten. No
         # /etc/audit/audit.rules: augenrules lo regenera desde rules.d en cada arranque de auditd. Las reglas que
         # escribe Arx (50-arx.rules) están en su registro de piezas propias.
-        "audit_conf": ["/etc/audit/auditd.conf", *glob.glob("/etc/audit/rules.d/*"),
-                       *glob.glob("/etc/audit/plugins.d/*"), "/etc/audisp/audispd.conf",
-                       *glob.glob("/etc/audisp/plugins.d/*")],
+        "audit_conf": ["/etc/audit/auditd.conf", *_glob("/etc/audit/rules.d/*"),
+                       *_glob("/etc/audit/plugins.d/*"), "/etc/audisp/audispd.conf",
+                       *_glob("/etc/audisp/plugins.d/*")],
         **_groups_0_1_2(),
     }
 
@@ -357,7 +418,7 @@ _PY_SITE_GLOBS = ("/usr/lib/python3/dist-packages", "/usr/lib/python3*/site-pack
 def _py_site_dirs() -> list[str]:
     out = []
     for pattern in _PY_SITE_GLOBS:
-        out += [d for d in sorted(glob.glob(pattern)) if os.path.isdir(d) and not os.path.islink(d)]
+        out += [d for d in sorted(_glob(pattern)) if os.path.isdir(d) and not os.path.islink(d)]
     return list(dict.fromkeys(out))
 
 
@@ -468,7 +529,7 @@ def _groups_0_1_2() -> dict[str, list[str]]:
     homes = [h for _u, h in _account_homes()]
     service = _service_homes()
     py = _py_site_dirs()
-    user_py = [d for h in homes + service for d in glob.glob(f"{h}/.local/lib/python3*/site-packages")]
+    user_py = [d for h in homes + service for d in _glob(f"{h}/.local/lib/python3*/site-packages")]
     user_py += [d for d in _venv_site_dirs(homes + service) if d not in py and d not in user_py]
     git = ["/etc/gitconfig", *(f"{h}/.gitconfig" for h in homes + service),
            *(f"{h}/.config/git/config" for h in homes + service)]
@@ -477,48 +538,104 @@ def _groups_0_1_2() -> dict[str, list[str]]:
         # sshd ejecuta /etc/ssh/sshrc (o ~/.ssh/rc) en cada inicio de sesión SSH, antes de la shell (T1546.004)
         "sshrc": ["/etc/ssh/sshrc", *(f"{h}/.ssh/rc" for h in homes)],
         # Python ejecuta las líneas «import» de cada .pth y sitecustomize/usercustomize en CADA arranque (T1546.018)
-        "python_startup": [*(p for d in py + user_py for p in glob.glob(f"{d}/*.pth")),
+        "python_startup": [*(p for d in py + user_py for p in _glob(f"{d}/*.pth")),
                            *(f"{d}/{n}" for d in py + user_py for n in ("sitecustomize.py", "usercustomize.py")),
-                           *glob.glob("/etc/python3*/sitecustomize.py")],
+                           *_glob("/etc/python3*/sitecustomize.py")],
         # postrotate/prerotate corren como root cada día
-        "logrotate": ["/etc/logrotate.conf", *glob.glob("/etc/logrotate.d/*")],
+        "logrotate": ["/etc/logrotate.conf", *_glob("/etc/logrotate.d/*")],
         # scripts que corren como root con cada evento de red: NetworkManager, dhclient, networkd-dispatcher, ifupdown
-        "net_hooks": [*glob.glob("/etc/NetworkManager/dispatcher.d/*"), *glob.glob("/etc/NetworkManager/dispatcher.d/*/*"),
-                      *glob.glob("/etc/dhcp/dhclient-enter-hooks.d/*"), *glob.glob("/etc/dhcp/dhclient-exit-hooks.d/*"),
-                      *glob.glob("/etc/dhcp/dhclient.d/*"), "/etc/dhclient-enter-hooks", "/etc/dhclient-exit-hooks",
-                      *glob.glob("/etc/networkd-dispatcher/*.d/*"),
+        "net_hooks": [*_glob("/etc/NetworkManager/dispatcher.d/*"), *_glob("/etc/NetworkManager/dispatcher.d/*/*"),
+                      *_glob("/etc/dhcp/dhclient-enter-hooks.d/*"), *_glob("/etc/dhcp/dhclient-exit-hooks.d/*"),
+                      *_glob("/etc/dhcp/dhclient.d/*"), "/etc/dhclient-enter-hooks", "/etc/dhclient-exit-hooks",
+                      *_glob("/etc/networkd-dispatcher/*.d/*"),
                       *(p for d in ("if-up.d", "if-down.d", "if-pre-up.d", "if-post-down.d")
-                        for p in glob.glob(f"/etc/network/{d}/*")),
+                        for p in _glob(f"/etc/network/{d}/*")),
                       # revisión S12: dhcpcd y ppp
                       "/etc/dhcpcd.enter-hook", "/etc/dhcpcd.exit-hook", "/etc/ppp/ip-up", "/etc/ppp/ip-down",
                       *(p for d in ("ip-up.d", "ip-down.d", "ipv6-up.d", "ipv6-down.d")
-                        for p in glob.glob(f"/etc/ppp/{d}/*"))],
+                        for p in _glob(f"/etc/ppp/{d}/*"))],
         # revisión S12: up/post-up… de ifupdown, en /etc/network/interfaces y sus interfaces.d
-        "net_ifupdown": ["/etc/network/interfaces", *glob.glob("/etc/network/interfaces.d/*")],
+        "net_ifupdown": ["/etc/network/interfaces", *_glob("/etc/network/interfaces.d/*")],
         # variables de entorno de cada inicio de sesión (LD_PRELOAD en pam_env.conf es una puerta trasera)
         "pam_env": ["/etc/security/pam_env.conf", *(f"{h}/.pam_environment" for h in homes),
                     # revisión S12: el entorno de las unidades de usuario de systemd (environment.d)
-                    *glob.glob("/etc/environment.d/*.conf"),
-                    *(p for h in homes for p in glob.glob(f"{h}/.config/environment.d/*.conf"))],
+                    *_glob("/etc/environment.d/*.conf"),
+                    *(p for h in homes for p in _glob(f"{h}/.config/environment.d/*.conf"))],
         # una regla de polkit que devuelve YES da privilegios sin contraseña
         # /usr/share/polkit-1/rules.d es de los paquetes: lo ve verify-disk (revisión O5: `apt install fwupd` era crítico)
-        "polkit": [*glob.glob("/etc/polkit-1/rules.d/*"),
-                   *glob.glob("/etc/polkit-1/localauthority/*/*.pkla"),
-                   *glob.glob("/var/lib/polkit-1/localauthority/*/*.pkla")],
+        "polkit": [*_glob("/etc/polkit-1/rules.d/*"),
+                   *_glob("/etc/polkit-1/localauthority/*/*.pkla"),
+                   *_glob("/var/lib/polkit-1/localauthority/*/*.pkla")],
         # el arranque: init=, apagar AppArmor/SELinux o la firma de módulos; y la línea con la que arrancó este kernel
-        "boot": ["/etc/default/grub", *glob.glob("/etc/default/grub.d/*"), *glob.glob("/etc/grub.d/*"), "/proc/cmdline",
+        "boot": ["/etc/default/grub", *_glob("/etc/default/grub.d/*"), *_glob("/etc/grub.d/*"), "/proc/cmdline",
                  "/etc/kernel/cmdline"],   # revisión S12: la línea de los BLS (RHEL, Fedora, systemd-boot)
         # el menú que genera update-grub: solo cuenta una opción peligrosa (cambia con cada kernel). Revisión S12: las
         # entradas BLS (`grubby --args`) y grubenv (kernelopts en RHEL 8)
-        "boot_menu": ["/boot/grub/grub.cfg", "/boot/grub2/grub.cfg", *glob.glob("/boot/loader/entries/*.conf"),
-                      "/boot/grub/grubenv", "/boot/grub2/grubenv", *glob.glob("/boot/efi/EFI/*/grubenv")],
+        "boot_menu": ["/boot/grub/grub.cfg", "/boot/grub2/grub.cfg", *_glob("/boot/loader/entries/*.conf"),
+                      "/boot/grub/grubenv", "/boot/grub2/grubenv", *_glob("/boot/efi/EFI/*/grubenv")],
         # los parámetros del núcleo en el próximo arranque: cuenta lo que deje más débil una clave que protege o que Arx necesita
-        "sysctl_conf": [*(p for d in sysctls.CONF_DIRS if os.path.realpath(d) == d for p in glob.glob(f"{d}/*.conf")), sysctls.CONF_LAST],
+        "sysctl_conf": [*(p for d in sysctls.CONF_DIRS if os.path.realpath(d) == d for p in _glob(f"{d}/*.conf")), sysctls.CONF_LAST],
         # montajes: quitar noexec/nosuid de /tmp, o tapar /proc/<pid> con un bind (T1564.013)
         "fstab": ["/etc/fstab"],
         # core.hooksPath o core.fsmonitor: código que corre en cada git de quien lo usa (root incluido)
         "gitconfig": [*git, *_git_includes(git)],
+        "unit_files": _unit_file_paths(),
     }
+
+
+# Las carpetas de unidades de los paquetes y las de los servicios portables; y lo que enlaza /etc/systemd/system desde fuera
+UNIT_LIB_DIRS = ("/usr/lib/systemd/system", "/lib/systemd/system")
+UNIT_ATTACHED_DIRS = ("/etc/systemd/system.attached", "/etc/systemd/system.control")
+_unit_files_cache: dict = {}
+
+
+def is_unit_file(path: str) -> bool:
+    """¿Es una unidad (o un drop-in) en una de esas carpetas, o lo que enlaza /etc/systemd/system?"""
+    d = os.path.dirname(path)
+    d = os.path.dirname(d) if d.endswith(".d") and path.endswith(".conf") else d
+    return path.endswith((*_UNIT_EXT, ".swap", ".conf")) and \
+        (d in {os.path.realpath(x) for x in (*UNIT_LIB_DIRS, *UNIT_ATTACHED_DIRS)} or path in _linked_units())
+
+
+def _linked_units() -> set[str]:
+    """Lo que enlaza /etc/systemd/system y no está en ninguna carpeta de unidades (`systemctl link`)."""
+    inside = tuple(os.path.realpath(d) + "/" for d in (*_SYSTEMD_DIRS, *UNIT_LIB_DIRS, *UNIT_ATTACHED_DIRS))
+    out = set()
+    for p in _systemd_paths():
+        if os.path.islink(p):
+            real = os.path.realpath(p)
+            if real.endswith((*_UNIT_EXT, ".swap", ".conf")) and not real.startswith(inside):
+                out.add(real)
+    return out
+
+
+def _unit_file_paths() -> list[str]:
+    """Las unidades y los drop-ins de esas carpetas que no son de ningún paquete, y los de la base mientras sigan ahí
+    (watch_units). Si el gestor de paquetes no contesta, lo de la última vez."""
+    from arx.modules import pkgdb, provenance
+    _systemd_paths()
+    listed, gen = (_systemd_cache.get("v") or {}).get("at"), pkgdb.generation()
+    hit = _unit_files_cache.get("v")
+    if hit is None or gen is None or hit["of"] != (listed, gen) or _dirs_signature(hit["dirs"]) != hit["sig"]:
+        tops = list(dict.fromkeys(os.path.realpath(d) for d in (*UNIT_LIB_DIRS, *UNIT_ATTACHED_DIRS)))
+        subs = [d for top in tops for d in sorted(glob.glob(f"{top}/*.d"))]
+        sig = _dirs_signature([*tops, *subs])
+        there = [p for d in tops for ext in (*_UNIT_EXT, ".swap") for p in glob.glob(f"{d}/*{ext}")]
+        there = [p for p in [*there, *(p for d in subs for p in glob.glob(f"{d}/*.conf")), *sorted(_linked_units())]
+                 if os.path.isfile(p) and not os.path.islink(p)]
+        try:
+            owners = pkgdb.owners(there)
+            hit = {"of": (listed, gen), "dirs": [*tops, *subs], "sig": sig, "paths": [p for p in there if owners.get(p) is None]}
+            _unit_files_cache["v"] = hit
+        except provenance.NoAnswer:
+            pass
+    return list(dict.fromkeys([*(hit["paths"] if hit else []),
+                               *(p for p in _unit_files_cache.get("sealed", ()) if os.path.lexists(p))]))
+
+
+def watch_units(sealed: dict[str, dict]) -> None:
+    """Las de «unit_files» que hay en la base: se siguen mirando aunque un paquete se quede con ellas."""
+    _unit_files_cache["sealed"] = tuple(p for p, s in sealed.items() if s.get("g") == "unit_files")
 
 
 def _read_safely(path: str) -> tuple[dict | None, bytes | None]:
@@ -641,7 +758,7 @@ def _last_writer(writers, path: str) -> str | None:
 def _stat_key(path: str) -> tuple | None:
     try:
         st = os.lstat(path)
-    except OSError:
+    except (OSError, ValueError):     # ValueError: un NUL en la ruta
         return None
     return (statsig.sig(st), st.st_mode, st.st_uid, st.st_gid)
 
@@ -649,12 +766,15 @@ def _stat_key(path: str) -> tuple | None:
 def clear_cache() -> None:
     _cache.clear()
     _systemd_cache.clear()
+    _globs.clear()
+    _unit_files_cache.clear()
 
 
-def cached_state(path: str, group: str, writers=None, now: float | None = None) -> dict | None:
-    """Como `state`, pero sin releer lo que no cambió. `writers(path, since)` invalida si auditd vio una escritura."""
+def cached_state(path: str, group: str, writers=None, now: float | None = None, key: tuple | None = None) -> dict | None:
+    """Como `state`, pero sin releer lo que no cambió. `writers(path, since)` invalida si auditd vio una escritura.
+    `key`: su `_stat_key` de ahora mismo, si quien llama ya la tiene."""
     now = time.monotonic() if now is None else now
-    key = _stat_key(path)
+    key = _stat_key(path) if key is None else key
     if key is None:
         _cache.pop(path, None)
         return None
@@ -676,17 +796,21 @@ def snapshot(cached: bool = False, writers=None) -> tuple[dict[str, dict], list[
     aceptar se lee todo de nuevo."""
     out, overflow = {}, []
     for group, paths in groups().items():
-        existing = sorted({p for p in paths if os.path.lexists(p)})
+        keys = {p: k for p in paths if (k := _stat_key(p)) is not None}
+        existing = sorted(keys)
         if len(existing) > MAX_FILES_PER_GROUP:
             overflow.append(group)
             existing = existing[:MAX_FILES_PER_GROUP]
         for p in existing:
-            s = cached_state(p, group, writers) if cached else state(p, group)
+            s = cached_state(p, group, writers, key=keys[p]) if cached else state(p, group)
             if s is not None:
                 out[p] = s
     if cached:
         for p in [p for p in _cache if p not in out]:
             _cache.pop(p, None)  # lo que ya no se vigila no ocupa memoria
+        prev = _last_snap[1]
+        if prev is not None and len(prev) == len(out) and all(prev.get(p) is s for p, s in out.items()):
+            out = prev      # 0.1.3: nothing changed: the same dictionary, so who compares it knows by looking at which one
         _last_snap[:] = [time.monotonic(), out]
     return out, overflow
 
@@ -994,7 +1118,7 @@ def drift(sealed: dict[str, dict], now: dict[str, dict], own: dict[str, str] | N
             if a is None:
                 sev, msg = "low", tr("link removed: {path}", path=fsname.shown(path))
             else:
-                sev = "high" if group == "systemd" else "med"
+                sev = "high" if group in ("systemd", "unit_files") else "med"
                 msg = tr("link {path} → {target}", path=fsname.shown(path), target=fsname.shown(a.get("link") or ""))
             findings.append(_finding(sev, group, path, a, msg, tr("a link here enables or redirects configuration")))
             continue

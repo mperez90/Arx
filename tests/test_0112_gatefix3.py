@@ -252,7 +252,7 @@ class SeccompProgram(unittest.TestCase):
     def test_programs_jump_only_forward_and_end_in_returns(self):
         import struct as st
         from arx.modules import gate
-        for abi in ("x86_64", "aarch64", "i386", "arm"):
+        for abi in ("x86_64", "aarch64", "i386", "arm", "ppc64le", "s390x", "riscv64"):
             prog = gate.seccomp_program(abi)
             ins = [st.unpack_from("=HBBI", prog, i) for i in range(0, len(prog), 8)]
             for i, (code, jt, jf, _k) in enumerate(ins):

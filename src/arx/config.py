@@ -595,6 +595,41 @@ def _file_sig(path: Path) -> tuple | None:
     return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns, st.st_mode, st.st_uid, st.st_gid)
 
 
+# Un latido («sigo aquí, y lo último que guardé sigue valiendo») no necesita escribir otra vez el fichero entero y llevarlo
+# al disco: basta con su fecha. Va en milisegundos enteros, que es lo que la distingue de la que deja una escritura, una
+# copia o una restauración (los relojes del núcleo dan nanosegundos).
+_BEAT_NS = 1_000_000
+
+
+def beat(path, at: float) -> bool:
+    """La fecha de `path` pasa a ser `at`, si sigue siendo lo último que este proceso escribió ahí. False: hay que
+    escribirlo entero."""
+    path = Path(path)
+    prev = _last_written.get(str(path))
+    if prev is None or prev[1] is None or prev[1] != _file_sig(path) or _rests(path):
+        return False
+    ms = int(at * 1000)
+    ns = (ms if ms % 1000 else ms - 1) * _BEAT_NS   # nunca un segundo justo: es lo que da un disco que no guarda más
+    try:
+        os.utime(path, ns=(ns, ns), follow_symlinks=False)
+    except OSError:
+        return False
+    sig = _file_sig(path)
+    if sig is None or sig[:2] != prev[1][:2] or sig[3] != ns:
+        return False   # otro lo cambió por medio, o este disco no guarda la fecha tan fina
+    _last_written[str(path)] = (prev[0], sig)
+    return True
+
+
+def beaten(path) -> float | None:
+    """Cuándo fue el último latido de `path` (beat), o None si lo último fue una escritura."""
+    try:
+        ns = os.lstat(path).st_mtime_ns
+    except OSError:
+        return None
+    return ns / 1e9 if ns % _BEAT_NS == 0 and ns % 1_000_000_000 else None
+
+
 # `arx profile` (rc12): quién escribe qué fichero de estado (cada escritura real despierta al gate y hace fsync)
 _write_observers: list = []
 
@@ -1058,12 +1093,15 @@ class _MountWatch:
 
 
 _own_mounts = _MountWatch(MOUNTINFO)
+_host_mounts = _MountWatch(HOST_MOUNTINFO)
 
 
 def mount_table(info: str | None = None) -> list[dict] | None:
     """Los montajes que ve este proceso (o los de `info`, p. ej. /proc/1/mountinfo). None si no se puede leer."""
     if info is None or info == MOUNTINFO:
         return _own_mounts.get()
+    if info == _host_mounts.path:
+        return _host_mounts.get()
     try:
         with open(info, encoding="utf-8", errors="replace", newline="\n") as f:
             return parse_mountinfo(f.read())
@@ -1096,6 +1134,22 @@ def mount_at(path, host: bool = False, info: str | None = None) -> tuple[dict | 
     if real.endswith(" (deleted)"):
         real = real[:-len(" (deleted)")]
     return next((m for m in table if m["id"] == mid), None), real
+
+
+def lock_devs(st_dev: int, where) -> set[int]:
+    """Los dispositivos con los que /proc/locks puede nombrar un fichero: el que da stat y el de su sistema de ficheros
+    (el que escribe el núcleo). En btrfs son distintos, porque cada subvolumen da el suyo en stat. `where`: la ruta o un
+    descriptor. Un dispositivo de bloques (mayor distinto de 0) es siempre el mismo en los dos y no se pregunta más."""
+    devs = {st_dev}
+    if os.major(st_dev) == 0:
+        if isinstance(where, int):
+            mid = mnt_id(where)
+            m = next((t for t in mount_table() or () if t["id"] == mid), None) if mid is not None else None
+        else:
+            m = mount_at(where)[0]
+        if m is not None:
+            devs.add(m["dev"])
+    return devs
 
 
 def place_src(path, host: bool = False, info: str | None = None) -> str | None:
@@ -1233,8 +1287,46 @@ def _raw_away() -> list[str]:
     if not ref:
         return []
     table = mount_table()
-    return [path for path, want in ref.items() if isinstance(want, dict) and
-            (not _same_place(_fs_id(path), want) or inner_foreign(path, table))]
+    away, stood = [], {}   # (los directorios de Arx comparten casi todo el camino: cada uno se mira una vez por llamada)
+    for path, want in ref.items():
+        if not isinstance(want, dict):
+            continue
+        route = _route(path, stood) if table is not None else None   # (después de la tabla: lo que cambie entre medias se ve luego)
+        seen = _in_place.get(path)
+        if route is not None and seen is not None and seen[0] is table and seen[1] is want and seen[2] == route:
+            continue
+        _in_place.pop(path, None)
+        if not _same_place(_fs_id(path), want) or inner_foreign(path, table):
+            away.append(path)
+        elif route is not None:
+            _in_place[path] = (table, want, route)
+    return away
+
+
+# lo que ya se juzgó «en su sitio»: por directorio, la tabla de montajes con la que se miró, lo que se recordaba de él y
+# los directorios por los que se llega. Con los tres iguales, la respuesta es la misma; con cualquiera distinto (o que no
+# se pueda leer) se juzga entero. «Fuera de su sitio» no se guarda nunca.
+_in_place: dict = {}
+
+
+def _route(path, stood: dict | None = None) -> tuple | None:
+    """Los directorios por los que se llega a `path`, de él a la raíz: (dispositivo, inodo) de cada uno. None si alguno
+    falta, es un enlace o no se puede mirar. `stood`: lo que ya se miró en esta misma llamada."""
+    p = os.path.normpath(os.path.abspath(str(path)))
+    if stood is not None and p in stood:
+        return stood[p]
+    got = None
+    try:
+        st = os.lstat(p)
+    except (OSError, ValueError):
+        st = None
+    if st is not None and stat.S_ISDIR(st.st_mode):
+        parent = os.path.dirname(p)
+        rest = () if parent == p else _route(parent, stood)
+        got = None if rest is None else ((st.st_dev, st.st_ino), *rest)
+    if stood is not None:
+        stood[p] = got
+    return got
 
 
 # lo montado dentro de un directorio de Arx que /etc/fstab declara ahí (fstab_matches: su origen y su tipo): es de este
@@ -2576,12 +2668,13 @@ def _holder(fd: int) -> dict | None:
     """Quién tiene el `flock` de este fichero según /proc/locks: {"pid", "comm", "state", "start"}; None si no se sabe."""
     try:
         st = os.fstat(fd)
-        want = f"{os.major(st.st_dev):02x}:{os.minor(st.st_dev):02x}:{st.st_ino}"
+        want = {f"{os.major(d):02x}:{os.minor(d):02x}:{st.st_ino}" for d in lock_devs(st.st_dev, fd)}
         with open("/proc/locks", encoding="ascii", errors="replace", newline="\n") as f:
             for line in f:
                 parts = line.split()
-                if "FLOCK" in parts and want in parts:
-                    pid = parts[parts.index(want) - 1]
+                at = next((i for i, p in enumerate(parts) if p in want), None)
+                if "FLOCK" in parts and at:
+                    pid = parts[at - 1]
                     info = _proc_state(pid)
                     return {"pid": pid, **(info or {})}
     except (OSError, ValueError):

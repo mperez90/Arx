@@ -47,6 +47,7 @@ import hmac
 import collections
 import io
 import json
+import marshal
 import os
 import pwd
 import re
@@ -1108,9 +1109,18 @@ def load_state() -> dict:
     return st
 
 
+def _print_of(st: dict):
+    """What tells one state from another. Binary, without references: the text form of a whole state costs thirty times
+    more, and here it is only compared. What it cannot hold (it is not plain data) goes by the text."""
+    try:
+        return marshal.dumps(st, 2)
+    except ValueError:
+        return json.dumps(st, sort_keys=True, ensure_ascii=False, default=str)
+
+
 def _save_state(st: dict) -> None:
     """Written only when it changed (a sweep with nothing new writes nothing)."""
-    raw = json.dumps(st, sort_keys=True, ensure_ascii=False, default=str)
+    raw = _print_of(st)
     path = _state_path()
     if raw == _st_cache.get("raw") and _file_sig(path) == _st_cache["sig"] and _st_cache["sig"] is not None:
         return
@@ -1951,18 +1961,28 @@ def _own() -> dict:
         return {}
 
 
+# 0.1.3: (snapshot, what is noted of its files, when) of the last comparison that ended. `integrity.snapshot` gives the
+# same dictionary while no file changed, and the state is read again (another dictionary) if anybody else wrote it.
+FILES_AGAIN_S = 270.0
+_files_done: list = [None]
+
+
 def _from_files(st: dict, now: float, out: list, now_files: dict | None = None, own: dict | None = None) -> None:
     now_files = _now_files() if now_files is None else now_files
-    own = _own() if own is None else own
     seen: dict = st.setdefault("files", {})
     init = bool(st.get("files_init"))
+    was, _files_done[0] = _files_done[0], None
+    if init and was is not None and was[0] is now_files and was[1] is seen and 0 <= time.monotonic() - was[2] < FILES_AGAIN_S:
+        _files_done[0] = was        # the snapshot and what was noted from it are the ones already compared
+        return
+    own = _own() if own is None else own
     for path in sorted(set(seen) | set(now_files)):
         s = now_files.get(path)
         b = seen.get(path)
         group = (s or b or {}).get("g") or "?"
         if group in SKIP_GROUPS and init:
-            if s is not None:
-                seen[path] = {**_seen_of(s, path), "t": now}
+            if s is not None and (b is None or any(b.get(k) != s.get(k) for k in _SAME)):
+                seen[path] = {**_seen_of(s, path), "t": now}   # (igual que estaba: el estado no cambia por mirarlo)
             continue
         if b is not None and s is not None and all(b.get(k) == s.get(k) for k in _SAME):
             continue
@@ -1994,6 +2014,7 @@ def _from_files(st: dict, now: float, out: list, now_files: dict | None = None, 
         else:
             seen[path] = a
     st["files_init"] = True
+    _files_done[0] = (now_files, seen, time.monotonic())
 
 
 # ── accounts, groups and passwords, by their meaning ─────────────────────────

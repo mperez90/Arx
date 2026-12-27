@@ -25,6 +25,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 from arx import cgroupfs, config, textio  # noqa: E402
 from arx.modules import auditwake, fusefence, kguard, pkgdb, safepath, selfprotect, sensors, smbprobe  # noqa: E402
 import _settled  # noqa: E402
+from _nohost import next_tick  # noqa: E402
 
 PID = 4242
 
@@ -117,6 +118,7 @@ class ProcTrust(Base):
                 self.tracer, self.start, self.gen, self.own, self.extra = "0", 1, 1, [], b""
                 self.ask()
                 self.assertEqual(self.ask(), 0)
+                next_tick(self.d)
                 change()
                 self.assertEqual(self.ask(), 1)
 

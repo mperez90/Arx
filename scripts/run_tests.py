@@ -181,7 +181,8 @@ RETIRED_MAX = 1            # raíces de cgroup2 que un proceso retira: la primer
 def _close_caches() -> int:
     """Lo que Arx deja abierto a propósito mientras vive su proceso: los ficheros donde anota el gate, los trabajadores de
     fsworker en reposo, la tabla de montajes que vigila fusefence, la base de paquetes de rpmdb, su propio /proc
-    (procsys), su copia del árbol de cgroup2 y su conexión con systemd. En las pruebas cada módulo es un Arx distinto:
+    (procsys), su copia del árbol de cgroup2, su conexión con systemd, lo que oye de la red del núcleo (boxnet) y el
+    timbre de quien escucha los nombres (dnsowner). En las pruebas cada módulo es un Arx distinto:
     se cierran al acabar el módulo, y quien los necesite después los abre otra vez. Da cuántas raíces de cgroup2 retiró
     de más: se cierran igual, pero en un Arx de verdad seguirían abiertas, y cuentan como dejadas."""
     over = 0
@@ -222,6 +223,12 @@ def _close_caches() -> int:
             r.close()
     if (sdbus := sys.modules.get("arx.sdbus")) is not None and sdbus._live["pid"] == os.getpid():
         sdbus.forget_connection()
+    if (boxnet := sys.modules.get("arx.modules.boxnet")) is not None:
+        boxnet.reset()
+    if (dnsowner := sys.modules.get("arx.modules.dnsowner")) is not None:
+        while dnsowner._bell:
+            with contextlib.suppress(OSError):
+                os.close(dnsowner._bell.pop())
     return over
 
 

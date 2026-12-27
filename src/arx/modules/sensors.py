@@ -50,6 +50,7 @@ IDENT_WATCH = ["/etc/passwd", "/etc/shadow", "/etc/group", "/etc/sudoers", "/etc
 # B77: quién escribe la configuración crítica (solo autoría: estos eventos no son hallazgos por sí mismos)
 CFG_KEY = "arx_cfg"
 CFG_WATCH = ["/etc/apt", "/etc/yum.repos.d", "/etc/dnf", "/etc/pki/rpm-gpg",   # W9: la cadena de confianza de dnf
+             "/etc/distro.repos.d", "/usr/share/dnf5",
              "/etc/systemd/system", "/usr/local/lib/systemd", "/etc/crontab", "/etc/cron.d",
              "/etc/cron.hourly", "/etc/cron.daily", "/etc/cron.weekly", "/etc/cron.monthly", "/var/spool/cron",
              # persistencias fuera de systemd y cron; en /root, ficheros sueltos (no el historial de la shell)
@@ -3234,7 +3235,9 @@ _SSHD_COMM = ["_COMM=sshd", "_COMM=sshd-session", "_COMM=sshd-auth"]  # OpenSSH 
 _SSHD_COMM_ALL = ["_COMM=sshd", "+", "_COMM=sshd-session", "+", "_COMM=sshd-auth"]   # en OR para journalctl
 # W7 (0.1.0): sudo y su van por el mismo seguidor (un solo journalctl). `_COMM` se imita: solo cuenta lo que lleva el
 # `_EXE` del binario de verdad; sin journald (auth.log, que escribe cualquiera con `logger`) no se leen.
-_LOCAL_AUTH_COMM = ["_COMM=sudo", "_COMM=su"]
+# los programas de sudo y su, por su nombre: también sudo-rs (en Ubuntu es el sudo de serie, y el de siempre, sudo.ws)
+_LOCAL_AUTH_KIND = {"sudo": "sudo", "sudo-rs": "sudo", "sudo.ws": "sudo", "su": "su", "su-rs": "su"}
+_LOCAL_AUTH_COMM = [f"_COMM={n}" for n in _LOCAL_AUTH_KIND]
 # B100 (ATT&CK): con el disco lleno, auditd deja de escribir y lo dice una vez («suspending logging»); Arx
 # seguía viendo el proceso y sus reglas, y la autoría quedaba ciega 45 min.
 _AUDITD_COMM = ["_COMM=auditd"]
@@ -3244,7 +3247,13 @@ _AUDITD_SUSPEND_RE = re.compile(r"suspending logging|no space left on logging pa
 _auditd_alarm: list[str] = []
 AUDIT_LOG_DIR = "/var/log/audit"
 AUDIT_SPACE_MIN_BYTES = 100 << 20   # por debajo de esto auditd (admin_space_left de serie: 50 MB) está a punto de parar
-_LOCAL_AUTH_EXES = {"/usr/bin/sudo", "/bin/sudo", "/usr/bin/su", "/bin/su", "/usr/sbin/su"}
+# dónde está cada uno → cuál es. En /usr/lib/cargo/bin pone Ubuntu los de sudo-rs, con el nombre de los de siempre
+_LOCAL_AUTH_EXES = {**{f"{d}/{n}": kind for d in ("/usr/bin", "/bin") for n, kind in _LOCAL_AUTH_KIND.items()},
+                    "/usr/sbin/su": "su", "/usr/lib/cargo/bin/sudo": "sudo", "/usr/lib/cargo/bin/su": "su"}
+# Un sudo o un su que termina antes de que journald mire su /proc llega sin `_EXE`, y a menudo sin `_COMM` (4 de 20
+# medidos en Debian 13): se pide también por el nombre que lleva el mensaje, y el programa lo dice `_name_local_auth`.
+_LOCAL_AUTH_NAMES = tuple(_LOCAL_AUTH_KIND)
+_LOCAL_AUTH_MATCH = [*(f"SYSLOG_IDENTIFIER={n}" for n in _LOCAL_AUTH_NAMES), "+"]
 _LOCAL_AUTH_MAX = 2000
 _local_auth: list[tuple[str, str]] = []   # (comm, mensaje) pendientes para el barrido
 # H4 (campo 0.1.2rc3): con `logging = systemd`, Samba escribe sus «Auth:» en el journal y no en /var/log/samba. Van por
@@ -3375,9 +3384,45 @@ def _sshd_entries(out: str, stamped: bool = False) -> list:
             e = json.loads(raw)
         except ValueError:
             continue
-        if isinstance(e, dict):
+        if isinstance(e, dict) and _name_local_auth(e):
             entries.append(e)
     return _sshd_entries_from(entries, stamped)
+
+
+def _name_local_auth(e: dict) -> bool:
+    """¿Sigue adelante esta entrada del journal? Las que se llaman sudo o su, solo si las escribió ese programa: lo dice
+    `_EXE` y, si no lo trae, lo que vio el núcleo (qué corría ese número de proceso a la hora del mensaje), que se
+    apunta en ella. Si no consta, no."""
+    tag = e.get("SYSLOG_IDENTIFIER")   # si quien escribe lo repite, journald da una lista
+    if not any(n in _LOCAL_AUTH_NAMES for n in (e.get("_COMM"), *(tag if isinstance(tag, list) else (tag,)))):
+        return True
+    exe = _exe(e) or _exe_when_sent(e)
+    if exe not in _LOCAL_AUTH_EXES:
+        return False
+    e["_EXE"], e["_COMM"] = exe, _LOCAL_AUTH_EXES[exe]
+    return True
+
+
+def _exe(e: dict) -> str | None:
+    """El programa que dice esa entrada del journal, si es una ruta: con octetos que no son UTF-8, journald da una lista."""
+    exe = e.get("_EXE")
+    return exe if isinstance(exe, str) else None
+
+
+def _exe_when_sent(e: dict) -> str | None:
+    """El programa que escribió esa entrada, por su `_PID` y su hora. La hora es la que puso el núcleo al enviarla
+    (`_SOURCE_REALTIME_TIMESTAMP`), pasada al reloj monotónico con las dos de cuando journald la recibió."""
+    from arx.modules import origin
+    try:
+        if e.get("_BOOT_ID") != _boot_id().replace("-", ""):     # journald lo escribe sin guiones
+            return None
+        sent = int(e["_SOURCE_REALTIME_TIMESTAMP"]) - int(e["__REALTIME_TIMESTAMP"]) + int(e["__MONOTONIC_TIMESTAMP"])
+        return origin.ran_by(int(e["_PID"]), sent * 1000)
+    except (KeyError, TypeError, ValueError, OSError):
+        return None
+    except Exception as _err:  # noqa: BLE001  quien lee el journal sigue con la entrada siguiente
+        vitals.swallowed("sensors._exe_when_sent", _err)
+        return None
 
 
 # Revisión 0.1.2, 04-B7: el seguidor guardaba cada línea JSON entera del journal (~1 KB con todos sus campos): 20.000
@@ -3404,7 +3449,7 @@ def _sshd_entries_from(entries: list[dict], stamped: bool = False) -> list:
             msg = bytes(b & 0xFF for b in msg if isinstance(b, int)).decode("utf-8", "replace")
         if not isinstance(msg, str):
             continue
-        exe = e.get("_EXE")
+        exe = _exe(e)
         if exe in SMBD_EXES:   # H4: Samba en el journal, nunca como línea de sshd
             if str(e.get("_UID")) == "0":
                 _smb_journal(str(e.get("_PID") or ""), msg)
@@ -3490,8 +3535,8 @@ _follow: dict = {"proc": None, "lines": [], "lost": 0, "cursor": None, "started"
 
 def _follow_cmd(cursor_text: str | None) -> list[str]:
     start = [f"--after-cursor={cursor_text}"] if cursor_text else ["-n", "0"]
-    return ["journalctl", "--no-pager", "-q", "-f", "-o", "json", *_svc_match(), *_smbd_match(), *_LOCAL_AUTH_COMM, *_AUDITD_COMM,
-            *start, *_SSHD_COMM]
+    return ["journalctl", "--no-pager", "-q", "-f", "-o", "json", *_LOCAL_AUTH_MATCH, *_svc_match(), *_smbd_match(),
+            *_LOCAL_AUTH_COMM, *_AUDITD_COMM, *start, *_SSHD_COMM]
 
 
 # P0-2 (plan definitivo de 0.1.0): un acceso aceptado o un sudo/su fallido despiertan al guardián en el acto. Antes,
@@ -3538,6 +3583,7 @@ def _follow_reader(proc) -> None:
                 continue
             if not isinstance(e, dict):
                 continue
+            ours = _name_local_auth(e)
             with _follow["lock"]:
                 cur = _follow.get("proc")
                 if cur is not None and cur is not proc:
@@ -3546,9 +3592,9 @@ def _follow_reader(proc) -> None:
                 if len(_follow["lines"]) < FOLLOW_MAX_LINES:
                     # B51: de los demás servicios, solo las líneas de acceso y sin pasar de media cola: un correo con
                     # mucho tráfico no le quita el sitio a sshd
-                    if e.get("_EXE") not in authlogs.WRITER or (
+                    if ours and (_exe(e) not in authlogs.WRITER or (
                             len(_follow["lines"]) < FOLLOW_MAX_LINES // 2
-                            and authlogs.wanted(e["_EXE"], e.get("MESSAGE"))):
+                            and authlogs.wanted(e["_EXE"], e.get("MESSAGE")))):
                         _follow["lines"].append(_compact(e))
                     if isinstance(e.get("__CURSOR"), str):
                         _follow["cursor"] = e["__CURSOR"]
@@ -3557,7 +3603,7 @@ def _follow_reader(proc) -> None:
                 _follow["last_at"] = time.monotonic()
                 _follow["last_ts"] = _journal_time(e) or _follow["last_ts"]
             wake = _follow_wake[0]
-            if wake is not None and _wakes_entry(e):
+            if wake is not None and ours and _wakes_entry(e):
                 try:
                     wake("login")
                 except Exception as _err:  # noqa: BLE001 - despertar es un adelanto; el barrido llega igual
@@ -3637,8 +3683,8 @@ def follow_status() -> dict:
 
 def _journal_newest_ts() -> float | None:
     """La hora de la última línea que el journal tiene de los programas que sigue el seguidor."""
-    out = recon._run(["journalctl", "--no-pager", "-q", "-o", "json", "-n", "1", *_svc_match(), *_smbd_match(), *_LOCAL_AUTH_COMM,
-                      *_AUDITD_COMM, *_SSHD_COMM], timeout=10)
+    out = recon._run(["journalctl", "--no-pager", "-q", "-o", "json", "-n", "1", *_LOCAL_AUTH_MATCH, *_svc_match(),
+                      *_smbd_match(), *_LOCAL_AUTH_COMM, *_AUDITD_COMM, *_SSHD_COMM], timeout=10)
     newest = None
     for raw in textlines((out or "")):
         try:
@@ -3729,7 +3775,7 @@ def _journal_sshd_lines(follow: bool = True) -> list[str] | None:
     if _journal_hold["on"]:
         return None
     base = ["journalctl", "--no-pager", "-q", "-o", "cat"]
-    match = [*_svc_match(), *_smbd_match(), *_SSHD_COMM, *_LOCAL_AUTH_COMM]
+    match = [*_LOCAL_AUTH_MATCH, *_svc_match(), *_smbd_match(), *_SSHD_COMM, *_LOCAL_AUTH_COMM]
     where = _cursor_dir()
     if where is None:
         return None

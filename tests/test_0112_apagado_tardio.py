@@ -1468,9 +1468,11 @@ class TheDirectoriesOfThisBoot(t._Clean):
         for now, away in (({"dev": 7, "ino": 2, "fsid": 99}, []), ({"dev": 7, "ino": 3, "fsid": 99}, []),
                           ({"dev": 7, "ino": 2, "fsid": 98}, [s]), ({"dev": 1, "ino": 5, "fsid": 0}, []),
                           (None, [s])):
+            config._in_place.clear()                             # cada caso es otro montaje: se juzga entero
             with mock.patch.object(config, "_fs_id", lambda p, n=now: n):
                 self.assertEqual(config.places_away(), away, now)
         config.remember_places({s: {"dev": 1, "ino": 2, "fsid": 0}})
+        config._in_place.clear()
         with mock.patch.object(config, "_fs_id", lambda p: {"dev": 7, "ino": 2, "fsid": 0}):
             self.assertEqual(config.places_away(), [s])      # sin f_fsid, solo el mismo dispositivo
 

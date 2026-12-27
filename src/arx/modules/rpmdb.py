@@ -16,6 +16,7 @@ Sin `rpmdb.sqlite` (EL8: Berkeley DB; SUSE: ndb) no se adivina nada: quien pregu
 from __future__ import annotations
 
 import base64
+import contextlib
 import hashlib
 import os
 import sqlite3
@@ -542,10 +543,15 @@ def db() -> Db | None:
 
 
 # ── un fichero .rpm: su cabecera principal (la que firma el distribuidor) ─────
-def rpm_file_header(path: str, max_bytes: int = HEADER_MAX) -> Header:
-    """La cabecera principal de un .rpm: tras la «lead» (96 bytes) va la cabecera de firma, rellenada a 8 bytes, y
+def rpm_file_header(path, max_bytes: int = HEADER_MAX) -> Header:
+    """La cabecera principal de un .rpm (su ruta, o ya abierto)."""
+    return rpm_file_headers(path, max_bytes)[1]
+
+
+def rpm_file_headers(path, max_bytes: int = HEADER_MAX) -> tuple[Header, Header]:
+    """(la cabecera de firma, la principal) de un .rpm: tras la «lead» (96 bytes) va la cabecera de firma, rellenada a 8 bytes, y
     luego la principal. Con sus digests se compara lo instalado sin fiarse de la base local."""
-    with open(path, "rb") as f:
+    with (open(path, "rb") if isinstance(path, (str, os.PathLike)) else contextlib.nullcontext(path)) as f:
         lead = f.read(96)
         if len(lead) != 96 or lead[:4] != b"\xed\xab\xee\xdb":
             raise HeaderError("not an rpm file")
@@ -556,7 +562,8 @@ def rpm_file_header(path: str, max_bytes: int = HEADER_MAX) -> Header:
         size = il * 16 + dl
         if size < 0 or size > max_bytes:
             raise HeaderError("bad signature header size")
-        f.seek(size + (-(16 + size) % 8), os.SEEK_CUR)
+        signs = Header(sig[8:16] + f.read(size))
+        f.seek(-(16 + size) % 8, os.SEEK_CUR)
         head = f.read(16)
         if head[:3] != b"\x8e\xad\xe8":
             raise HeaderError("bad main header")
@@ -567,7 +574,7 @@ def rpm_file_header(path: str, max_bytes: int = HEADER_MAX) -> Header:
         body = f.read(size)
         if len(body) != size:
             raise HeaderError("short main header")
-    return Header(head[8:16] + body)
+    return signs, Header(head[8:16] + body)
 
 
 # ── verificar ficheros contra la cabecera (lo que hace `rpm -V`, en proceso) ─
