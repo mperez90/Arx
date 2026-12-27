@@ -213,6 +213,7 @@ _ENTRIES = (
     StateFile("guard_mode.json", "guard", run_overlay=True),
     StateFile("hardening.json", "hardening", lock="hardening"),
     StateFile("human_cleared.json", "response"),
+    StateFile("decided_marks.json", "response"),   # 0.1.3: what was accepted or forgotten, in order
     # 0.1.3 (B48): the sealed book of steps of 90 days and its key
     StateFile("riskbook.json", "riskbook", run_overlay=True, lock="riskbook"),
     StateFile("riskbook.key", "riskbook", shape="bin"),

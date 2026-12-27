@@ -395,10 +395,12 @@ class AcceptFlowTests(unittest.TestCase):
     def test_guard_notices_an_accept_without_restarting(self):
         base = {**self.b.new_baseline(), "sets": {"login_users": {}}, "meta": {**self.b.new_baseline()["meta"], "sealed": True}}
         self.b.save(base)
-        seen = []
+        seen, steps = [], []
+        reload_, mark = self.g._reload_base, self.r.decided_mark
 
         def fake_sweep(b, **k):
             seen.append(dict(b["sets"]["login_users"]))
+            steps.append(k["looked"])
             if len(seen) == 1:
                 self.b.accept("login_users", "ana@1.2.3.4")
             if len(seen) == 2:
@@ -423,9 +425,12 @@ class AcceptFlowTests(unittest.TestCase):
              mock.patch.object(self.g.lic, "validate", lambda: None), mock.patch("sys.stdout"), \
              mock.patch("arx.modules.vaccines.update_safely", lambda: None), \
              mock.patch.object(self.r, "_is_linux_root", lambda: False), \
+             mock.patch.object(self.r, "decided_mark", lambda: steps.append("mark") or mark()), \
+             mock.patch.object(self.g, "_reload_base", lambda b: steps.append("base") or reload_(b)), \
              self.assertRaises(KeyboardInterrupt):   # las vacunas: sin salir a internet desde una prueba
             self.g.run(interval=0)
         self.assertEqual(seen[1], {"ana@1.2.3.4": 1})
+        self.assertEqual(steps, ["mark", "base", 0] * 2)   # 0.1.3: la marca, antes de leer la base
 
 
 class ProposalTests(unittest.TestCase):

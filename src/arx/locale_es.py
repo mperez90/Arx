@@ -3366,6 +3366,10 @@ ES = {
         'la ruta pasa por un enlace que controla otro: no se restauró',
     'the path goes through a link someone else controls':
         'la ruta pasa por un enlace que controla otro',
+    "already accepted while this sweep was under way: nothing to do":
+        "ya aceptado mientras este barrido estaba en marcha: nada que hacer",
+    "accepted while Arx was containing it: the containment was lifted":
+        "aceptado mientras Arx lo contenía: la contención se levantó",
     ' · it had been stopped on the spot: released, it goes on': ' · se había parado en el acto: suelto, sigue',
     ' · it stays stopped: Arx writes it down as soon as it can, with what releases it':
         ' · sigue parado: Arx lo apunta en cuanto pueda, con lo que lo suelta',

@@ -1832,9 +1832,12 @@ def _gate_findings() -> list[dict]:
 
 def sweep(base: dict, enforce: bool = False, include_suid: bool = True,
           cfg: dict | None = None, full: bool = True, learning: bool = False,
-          protect: bool = True) -> tuple[list[dict], list[dict]]:
+          protect: bool = True, looked: int | None = None) -> tuple[list[dict], list[dict]]:
     """Un barrido. `full=False` (M5.3) salta lo que vigilan los eventos (integridad de ficheros y SUID, que ya era
-    horario): solo cuando `events` está sano; guard decide."""
+    horario): solo cuando `events` está sano; guard decide. `looked` = `response.decided_mark()` de antes de leer `base`:
+    lo que alguien acepte desde entonces no se contiene en este barrido."""
+    if looked is None:
+        looked = _quietly(response.decided_mark, None)
     sweepcache.begin_sweep()  # lo que se lee de fuera (nft, ss) se lee una vez por barrido
     reset = _quietly(response.restore_kernel_blocks, None)  # antes de nada: lo que se creía contenido, lo esté
     remind = _quietly(response.remind_decisions, None)      # lo bloqueado sin plazo que espera tu decisión (semanal)
@@ -1990,7 +1993,7 @@ def sweep(base: dict, enforce: bool = False, include_suid: bool = True,
     sweepcache.end_sweep()  # las respuestas (bloquear, cerrar una sesión) preguntan de nuevo, no leen lo del barrido
     _quietly(lambda: intel.prefetch(findings), None)  # W11: la reputación de las IP, ya, en otro hilo
     outcomes, failed = [], set()
-    with response.findings_batch():   # 04-M3: findings.json se escribe una vez por barrido, no una por hallazgo
+    with response.findings_batch(), response.seen_since(looked):   # 04-M3: findings.json, una vez por barrido
         for f in findings:
             try:
                 with selfprofile.section("guard:response.handle (each finding)"):
@@ -3993,6 +3996,7 @@ def run(once: bool = False, interval: int = 30, chat: bool = False, enforce: boo
             _quietly(response.refresh_sshslow_ok, None)   # Y1: con un /64 frenado, lo legítimo de ahora sigue entrando
             if expired:
                 print(tr("  ⏱ {n} Tier 1 block(s) expired and were reverted.", n=len(expired)))
+            looked = _quietly(response.decided_mark, None)   # antes de leer la base: ver sweep()
             base = _quietly(lambda: _reload_base(base), None) or base  # `arx accept` vale sin reiniciar el servicio
             if learning:
                 learning, base = _quietly(lambda: _learning_step(base, cfg, once), (learning, base))
@@ -4021,7 +4025,7 @@ def run(once: bool = False, interval: int = 30, chat: bool = False, enforce: boo
                 _quietly(selfprofile.maybe_start, False)  # `arx profile`: se mide dentro del servicio, sin reiniciarlo
             with selfprofile.section("guard:sweep (total)"):
                 findings, outcomes = sweep(base, enforce=enforce, include_suid=include_suid, cfg=cfg, full=full,
-                                           learning=learning, protect=protect)
+                                           learning=learning, protect=protect, looked=looked)
             if not once:   # CrowdSec activado después de arrancar (arx intel crowdsec --key): sin reiniciar Arx
                 from arx.modules import crowdsec
                 _quietly(crowdsec.start, False)

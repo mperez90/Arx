@@ -620,6 +620,8 @@ def forget(fp: str) -> dict | None:
         # hallazgo no tenía otra salida y dejaba el servicio sin red para siempre (piloto B, u24, 39 h)
         blocks = blocking._load_blocks()
         lifted = [b for b in blocks if b.get("fp") == fp and not blocking._is_account_lock(b)]
+        if entry is not None or lifted:
+            findings_store.note_decided(fp)   # 0.1.3: a sweep that had already looked does not contain it again
         for b in lifted:
             if _base._is_linux_root():
                 actuators._apply_revert(b.get("revert"))

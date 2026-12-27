@@ -180,7 +180,7 @@ class ResponseFilesGoThroughTheRegistry(unittest.TestCase):
                "FINDINGS_FILE": "findings.json", "PENDING_FILE": "pending_tier2.json",
                "STRIKES_FILE": "net_strikes.json", "NETMEM_FILE": "netmemory.json",
                "LLM_LOCKS_FILE": "llm_locks.json", "CLEARED_FILE": "human_cleared.json",
-               "OWN_WRITES_FILE": "own-identity-writes.json"}
+               "OWN_WRITES_FILE": "own-identity-writes.json", "DECIDED_FILE": "decided_marks.json"}
     PATH_FUNCS = ("_blocks_path", "_permanent_path", "_actions_path", "_findings_path", "_pending_path",
                   "_strikes_path", "_net_memory_path", "_llm_locks_path", "_cleared_path")
 

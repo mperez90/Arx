@@ -271,6 +271,13 @@ def _handle(finding: dict, enforce: bool = False, authorized: bool = False,
     from arx.modules.selfprofile import section
     batch = findings_store._batch_state()
     with config.locked():
+        if findings_store.decided_since(fp):   # 0.1.3: accepted between this sweep's look and now: that decides
+            status = tr("already accepted while this sweep was under way: nothing to do")
+            if not authorized and actuators.stopped_unheld(finding):
+                with _acting(fp):
+                    if actuators.let_go(finding):
+                        status += tr(" · it had been stopped on the spot: released, it goes on")
+            return {**outcome, "tier": 0, "new": False, "status": status}
         with section("handle.read_findings"):
             st = findings_store._read_findings()  # lo de disco; lo pendiente se suma al guardar (`_merge_pending`)
         if batch["depth"] and batch["entries"]:   # 04-M3: lo de este barrido que aún no está en disco
@@ -512,6 +519,17 @@ def _handle(finding: dict, enforce: bool = False, authorized: bool = False,
                         status += tr(" · it stays stopped: Arx writes it down as soon as it can, with what releases it")
                 elif actuators.let_go(finding):
                     status += tr(" · it had been stopped on the spot: released, it goes on")
+        if outcome.get("revert") and findings_store.decided_since(fp):
+            # 0.1.3: accepted while Arx was acting, with the lock released: what was just registered is lifted. From here
+            # to the end the lock is kept, so an acceptance that comes later finds the block and lifts it itself
+            tier2.forget(fp)
+            if not blocking._active_block(fp, now):   # an account lock is not lifted here: that is `arx unlock`
+                if outcome.pop("revert").get("existing"):   # what another finding contained is not touched
+                    status = tr("already accepted while this sweep was under way: nothing to do")
+                else:
+                    _base.record({"kind": "block_lifted", "detail": finding.get("detail"), "by": "accepted", "fp": fp})
+                    status = tr("accepted while Arx was containing it: the containment was lifted")
+                return {**outcome, "tier": 0, "new": False, "status": status}
         outcome["status"] = status
         if outcome["new"] or "_actor" in finding:   # quién lo provocó: el gasto de la IA y los avisos se reparten por él
             outcome["actor"] = actors.actor_spender(finding)

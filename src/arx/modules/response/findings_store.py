@@ -214,6 +214,53 @@ def findings_batch():
                     st["entries"].setdefault(fp, v)
 
 
+# 0.1.3: a sweep decides with what it read when it began, and a person may accept one of its findings before the sweep
+# gets to it. Each finding accepted or forgotten takes the next number of a counter; the sweep notes the counter when it
+# begins, and what took a higher number since then is already decided. A counter, and not the time: no clock takes part.
+DECIDED_FILE = statefile.lookup("decided_marks.json")
+DECIDED_MAX = 500
+_since = threading.local()
+
+
+def _read_decided() -> tuple[int, dict]:
+    data = DECIDED_FILE.read({})
+    data = data if isinstance(data, dict) else {}
+    n, fps = data.get("n"), data.get("fps")
+    fps = {k: v for k, v in fps.items() if type(v) is int} if isinstance(fps, dict) else {}
+    return n if type(n) is int else 0, fps
+
+
+def decided_mark() -> int:
+    """The number of the last finding accepted or forgotten."""
+    return _read_decided()[0]
+
+
+def note_decided(fp: str) -> None:
+    """This finding was just accepted or forgotten (with the state lock taken, before lifting what contained it)."""
+    with config.locked():
+        n, fps = _read_decided()
+        fps.pop(fp, None)
+        fps[fp] = n + 1
+        DECIDED_FILE.write({"n": n + 1, "fps": dict(sorted(fps.items(), key=lambda kv: kv[1])[-DECIDED_MAX:])})
+
+
+@contextlib.contextmanager
+def seen_since(mark: int | None):
+    """What this thread decides inside was looked at when the counter was at `mark`."""
+    prev = getattr(_since, "mark", None)
+    _since.mark = mark
+    try:
+        yield
+    finally:
+        _since.mark = prev
+
+
+def decided_since(fp: str) -> bool:
+    """Was this finding accepted or forgotten after this sweep looked? Outside a sweep, no."""
+    mark = getattr(_since, "mark", None)
+    return mark is not None and _read_decided()[1].get(fp, 0) > mark
+
+
 _KEEP_FLAGS = ("blocked_before", "human_cleared", "incident")
 _pending_marks: dict[str, str] = {}   # huella → marca de incidente que aún no está en disco (B2)
 _marks_lock = threading.Lock()
