@@ -63,9 +63,10 @@ class Base(unittest.TestCase):
 
     def rows(self, path=None):
         # 0.1.2 · lim-confianza (L3-2): los cierres de época del sello público (`log_epoch`) son líneas de la cadena que
-        # no son de estas pruebas (aparecen cuando el reloj de la prueba salta más de una hora)
+        # no son de estas pruebas (aparecen cuando el reloj de la prueba salta más de una hora). 0.1.3: ni la que cuenta
+        # los sellos hechos que no llegaron al registro (test_013_registro_cadena mira que haya una por episodio)
         with open(path or self.log, "rb") as f:
-            return [r for r in (json.loads(x) for x in f.read().splitlines()) if r.get("kind") != "log_epoch"]
+            return [r for r in (json.loads(x) for x in f.read().splitlines()) if r.get("kind") not in ("log_epoch", "log_seal_gap")]
 
     def add(self, detail, now=T0, **kw):
         return logchain.append(self.log, {"kind": "incident", "sev": "low", "detail": detail, **kw}, now=now)
@@ -174,7 +175,7 @@ class DiskFull(Base):
         """Corte 2: la línea escrita y su estado sin poner (un kill antes del rename): la siguiente escritura la adopta,
         porque encadena con el estado de antes; nada dice que alguien tocó el registro."""
         self.add("a")
-        with mock.patch.object(config.Prepared, "commit", lambda self: None):     # el proceso muere antes del rename
+        with mock.patch.object(config.Prepared, "commit", lambda self, sync=True: None):     # el proceso muere antes del rename
             logchain.append(self.log, {"kind": "incident", "sev": "low", "detail": "b"})
         info = logchain.append(self.log, {"kind": "incident", "sev": "low", "detail": "c"})
         self.assertFalse(info.get("tamper"), info)
@@ -315,7 +316,7 @@ class QueueFlood(_QueueOrderBase):
 class _RotationBase(Base):
     def setUp(self):
         super().setUp()
-        p = mock.patch.multiple(logchain, ROTATE_BYTES=1500, ROTATE_MIN_BYTES=600, ROTATE_KEEP=12)
+        p = mock.patch.multiple(logchain, ROTATE_BYTES=2100, ROTATE_MIN_BYTES=900, ROTATE_KEEP=12)
         p.start()
         self.addCleanup(p.stop)
 
@@ -366,7 +367,7 @@ class Rotation(_RotationBase):
         self.assertEqual(v.problems, [])
         self.assertEqual(v.mac_ok, 25)
 
-    @mock.patch.multiple(logchain, ROTATE_BYTES=100_000, ROTATE_MIN_BYTES=1000)
+    @mock.patch.multiple(logchain, ROTATE_BYTES=100_000, ROTATE_MIN_BYTES=1400)
     def test_the_month_sets_aside_only_a_log_that_weighs_something(self):
         later = T0 + 40 * 86400
         self.add("pequeño", now=T0)
@@ -374,13 +375,13 @@ class Rotation(_RotationBase):
         # (`log_epoch`); se cierra aquí, y el umbral cuenta esa línea, para que la prueba siga midiendo lo mismo
         size0 = os.path.getsize(self.log)
         logchain.tick(T0 + logchain.EPOCH_S + 1, self.log)
-        pt = mock.patch.object(logchain, "ROTATE_MIN_BYTES", 1000 + os.path.getsize(self.log) - size0)
+        pt = mock.patch.object(logchain, "ROTATE_MIN_BYTES", 1400 + os.path.getsize(self.log) - size0)
         pt.start()
         self.addCleanup(pt.stop)
         for i in range(3):      # otro mes, pero el fichero aún pesa menos que ROTATE_MIN_BYTES
             self.add(f"otro mes {i}", now=later + i)
         self.assertEqual(logchain.rotated_files(self.log), [])
-        self.assertGreaterEqual(os.path.getsize(self.log), 1000)
+        self.assertGreaterEqual(os.path.getsize(self.log), 1400)
         self.add("rota", now=later + 10)                      # ya pesa: el cambio de mes lo aparta
         self.assertEqual(len(logchain.rotated_files(self.log)), 1)
         for i in range(6):      # el mismo mes: aunque pese, no se vuelve a apartar

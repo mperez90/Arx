@@ -1434,7 +1434,7 @@ class AKeyThatReplacesAnotherGoesToANewFile(_Signed):
         self.assertNotEqual(os.fstat(fd).st_ino, os.stat(self.key).st_ino)
         self.assertEqual(set(os.pread(fd, 4096, 0)), {0})                  # lo de antes, a ceros
         self.assertEqual(logchain._read_key_file()[0], ep + 1)
-        self.assertEqual(sec.files, {self._ident(self.key)})                 # el nuevo dentro, el de antes fuera
+        self.assertEqual(sec.files, {self._ident(self.key), self._ident(logchain._tree_path())})   # los nuevos dentro
         self.assertNotIn(old_ident, sec.files)
 
     def test_a_key_put_back_does_not_go_into_a_file_someone_left_there(self):
@@ -1548,7 +1548,8 @@ class AFullSetFromBeforeTheUpgrade(_Signed):
         super().setUp()
         self.pid = GUARD
         self.state = Path(os.environ["ARX_STATE_DIR"])
-        logchain.append(self.state / "incidents.jsonl", {"kind": "incident", "sev": "low"})
+        with mock.patch.dict(logchain._KEY_HOOKS, room=lambda: False):   # 0.1.3: with this set, no logchain.tree
+            logchain.append(self.state / "incidents.jsonl", {"kind": "incident", "sev": "low"})
         for name in (gatesign.WITNESS, gatesign.NODE, gatesign.X25519):
             self.k.signer.seed(name)
         tpmseal.auth_path().write_bytes(b"x" * 32)
@@ -1585,6 +1586,13 @@ class AFullSetFromBeforeTheUpgrade(_Signed):
         self.g.add_file(*new)
         self.totp = new
         self.sync()
+
+    def test_the_per_line_keys_wait_for_a_set_with_room(self):
+        self.assertFalse(self.k.signer.tree_room())
+        self.assertNotIn("fs", logchain.gate_state())
+        self.assertFalse(logchain._tree_path().exists())
+        self.g.files_cap = 16
+        self.assertEqual(logchain.gate_state()["fs"], {})
 
     def test_the_secrets_file_is_rewritten_with_the_set_full(self):
         self.rewrite_totp()

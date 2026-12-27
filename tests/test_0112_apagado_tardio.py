@@ -700,6 +700,7 @@ class ADirectoryDeletedOrReplacedInPlace(_Places):
             clock[0] += 2
             self.k._watch_own_view()
             self.assertTrue(self.k.restart_needed)            # el gate vuelve a arrancar (gate.py: RESTART_EXIT)
+            self.assertFalse(self.k.restart_plain)            # sin motivo suyo que dar al testigo
             self.assertEqual([e["path"] for e in self.events("self_state_view")], [self.s])
         f = [x for x in selfprotect.findings(self.k.events) if "state_view" in x["fp_key"]]
         self.assertEqual([x["sev"] for x in f], ["crit"])
@@ -783,6 +784,7 @@ class AViewFromBeforeTheMountCameBack(_Places):
         self.assertTrue(config.disk_resting())
         self.k._rest_back()
         self.assertTrue(self.k.restart_needed)                # el gate vuelve a arrancar (gate.py: RESTART_EXIT)
+        self.assertTrue(self.k.restart_plain)                 # y al testigo se le dice que es cosa suya
         self.assertEqual(self.events("self_state_view"), [])
         self.assertEqual(self.events("self_place_covered"), [])
 
