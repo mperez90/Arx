@@ -48,6 +48,6 @@ def join() -> list[str]:
         try:
             if _enter(name, flag):
                 got.append(name)
-        except (OSError, AttributeError):
+        except (OSError, AttributeError, ImportError):   # un Python sin ctypes: se queda en los suyos
             continue
     return got

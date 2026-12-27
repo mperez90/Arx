@@ -363,6 +363,25 @@ T=""; command -v timeout >/dev/null 2>&1 && T="timeout -k 5 20"
 governed() { grep -qs '"accounts_since"' /etc/arx/config.json || grep -qs '"accounts": *{ *"' /etc/arx/accounts.json ||
   grep -qsE '"governs": *true|"accounts_since": *[0-9]' /var/lib/arx/gate-auth.json; }   # también lo que selló el gate
 @ARX_PKG_STOP@
+# Antes de que ninguna orden de Arx abra nada: ¿queda algo suyo o ajeno en sus carpetas? Solo no cuentan los candados y
+# la marca de versión, que abre hasta la consulta del permiso. Lo lee %postun
+rm -f /run/arx-nothing-kept
+nothing_kept() {
+  for d in /etc/arx /var/lib/arx; do
+    [ ! -L "\$d" ] || return 1
+    for f in "\$d"/* "\$d"/.[!.]* "\$d"/..?*; do
+      [ -e "\$f" ] || [ -L "\$f" ] || continue
+      [ ! -L "\$f" ] || return 1
+      case "\${f##*/}" in
+        .arx-tmp) [ -d "\$f" ] && [ -z "\$(ls -A "\$f")" ] || return 1 ;;
+        .*.lock) [ -f "\$f" ] && [ ! -s "\$f" ] || return 1 ;;
+        .state-migrated) [ -f "\$f" ] || return 1 ;;
+        *) return 1 ;;
+      esac
+    done
+  done
+}
+if [ "\$1" -eq 0 ] && nothing_kept; then : > /run/arx-nothing-kept; fi
 if [ "\$1" -eq 0 ]; then
   rc=0; \$T /usr/bin/arx authorize-upgrade --check remove || rc=\$?
   if { [ "\$rc" = 124 ] || [ "\$rc" = 137 ]; } && governed; then
@@ -481,22 +500,11 @@ if [ "\$1" -eq 0 ] && [ -e /var/lib/arx/uninstall-unfinished ]; then
   echo "arx: an uninstall of Arx did not finish: /etc/arx and /var/lib/arx are kept. To finish it, install Arx again and run:  sudo arx uninstall  then  sudo dnf remove arx" >&2
 elif [ "\$1" -eq 0 ]; then
   rm -rf /run/arx
-  # Después de un arx uninstall ya no había nada: lo que vuelven a abrir las órdenes de esta retirada (candados y
-  # listas vacías) se va con el paquete. Con una configuración, una cuenta, un registro o algo guardado, todo se queda
-  nothing_kept() {
-    for d in /etc/arx /var/lib/arx; do
-      [ ! -L "\$d" ] || return 1
-      for f in "\$d"/* "\$d"/.[!.]*; do
-        [ -e "\$f" ] || [ -L "\$f" ] || continue
-        [ ! -L "\$f" ] || return 1
-        if [ -d "\$f" ]; then [ -z "\$(ls -A "\$f")" ] || return 1; continue; fi
-        case "\${f##*/}" in config*|accounts*|secrets*|incidents*|gate*|*.tpmkey*) return 1 ;; esac
-        [ -f "\$f" ] && [ "\$(wc -c < "\$f")" -le 64 ] || return 1
-      done
-    done
-  }
-  if nothing_kept; then rm -rf /etc/arx /var/lib/arx; fi
+  # Lo que %preun encontró sin nada guardado (después de un arx uninstall) lo han vuelto a abrir las órdenes de esta
+  # retirada: se va con el paquete
+  if [ -f /run/arx-nothing-kept ]; then rm -rf /etc/arx /var/lib/arx; fi
 fi
+rm -f /run/arx-nothing-kept
 if [ "\$1" -eq 0 ] && head -n 1 /etc/yum.repos.d/arx.repo 2>/dev/null | grep -q '^# Arx: signed repository'; then
   rm -f /etc/yum.repos.d/arx.repo /etc/pki/rpm-gpg/RPM-GPG-KEY-arx
 fi
