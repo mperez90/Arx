@@ -38,6 +38,12 @@ def event(what, pid, uid=0):
     return struct.pack("=IHHII", 16 + len(body), 3, 0, 0, 0) + body
 
 
+def fork(parent, child):
+    body = struct.pack("=IIIIHH", 1, 1, 0, 0, 40, 0) + struct.pack("=IIQ", book.EV_FORK, 0, 0)
+    body += struct.pack("=IIII", parent, parent, child, child).ljust(24, b"\0")
+    return struct.pack("=IHHII", 16 + len(body), 3, 0, 0, 0) + body
+
+
 class World(unittest.TestCase):
     """Un servidor de mentira: procesos {pid: {comm, ppid, start, ses, uid, title, sshd, box}} y un registro."""
 
@@ -256,6 +262,70 @@ class CoreTests(World):
         book.feed(event(book.EV_UID, 601, 1000))
         self.assertEqual(self.sweeps(), [])
         self.assertEqual(book._st["conns"], {})
+
+    def brief(self, pid=500, ses=7, top_lives=True, login=True, orphan=False):
+        """Una sesión que acaba antes de que se llegue a mirar el proceso de la cuenta."""
+        book._in_use(self.now)
+        self.connect(pid=pid, ses=ses, tell=False)
+        for a, b in ((LISTENER, pid), (pid, pid + 1), (pid + 1, pid + 2)):
+            book.feed(fork(a, b))
+        if orphan:                    # acabando: su programa ya no se lee y su padre es init
+            self.procs[pid + 1].update(comm="", title="", ppid=1, sshd=False)
+        else:
+            del self.procs[pid + 1]
+        if not top_lives:
+            del self.procs[pid]
+        book.feed(event(book.EV_UID, pid + 1, 1000))
+        book.feed(event(book.EV_SID, pid + 2))
+        for gone in (pid + 2, pid + 1):
+            book.feed(event(book.EV_EXIT, gone))
+        if login:
+            self.accepted(pid=pid)
+
+    def test_a_session_that_ends_during_the_look(self):
+        self.authorize(f"ssh-ed25519 {BLOB}\n")
+        for n, lives in enumerate((True, False)):
+            with self.subTest(lives):
+                self.brief(pid=500 + 10 * n, ses=7 + n, top_lives=lives, orphan=True)
+                self.assertEqual(self.sweeps(), [])
+                self.assertEqual((self.counts("core")["ok"], self.counts("core")["skipped"]), (n + 1, {}))
+
+    def test_a_session_shorter_than_the_look(self):
+        self.authorize(f"ssh-ed25519 {BLOB}\n")
+        for n, lives in enumerate((True, False)):
+            with self.subTest(lives):
+                self.brief(pid=500 + 10 * n, ses=7 + n, top_lives=lives)
+                self.assertEqual(self.sweeps(), [])
+                self.assertEqual((self.counts("core")["ok"], self.counts("core")["skipped"]), (n + 1, {}))
+        self.assertNotIn(501, book._kin)
+
+    def test_a_short_session_without_a_login(self):
+        self.brief(login=False)
+        self.assertEqual([f["kind"] for f in self.sweeps(6)], ["access_unlogged"])
+
+    def test_a_gone_connection_that_may_not_have_been_a_login(self):
+        self.brief(login=False, top_lives=False)
+        self.assertEqual(self.sweeps(6), [])
+        self.assertEqual(self.counts("core")["skipped"], {"unread": 1})
+
+    def test_what_an_account_runs_is_not_followed(self):
+        book._in_use(self.now)
+        self.connect(tell=False)
+        for a, b in ((LISTENER, 500), (500, 501), (501, 502), (502, 503), (503, 504), (1, 505)):
+            book.feed(fork(a, b))
+        self.assertEqual(set(book._kin), {500, 501, 502})
+        book.feed(fork(1, 500))                    # el número de otro que ya acabó
+        self.assertNotIn(500, book._kin)
+
+    def test_a_login_whose_session_was_not_seen_is_counted(self):
+        self.authorize(f"ssh-ed25519 {BLOB}\n")
+        self.accepted(pid=900)
+        self.assertEqual(self.sweeps(), [])
+        self.assertEqual(self.counts("core")["skipped"], {"deaf": 1})
+        book.feed(fork(1, 2))
+        self.accepted(pid=901, port=4001)
+        self.assertEqual(self.sweeps(), [])
+        self.assertEqual(self.counts("core")["skipped"], {"deaf": 1, "unread": 1})
 
     def test_unauthenticated_connections_are_not_sessions(self):
         for pid in range(800, 860, 2):

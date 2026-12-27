@@ -34,7 +34,7 @@ from arx.textio import textlines
 
 STATE = "access-book.json"
 CN_IDX_PROC = 1
-EV_UID, EV_SID = 0x4, 0x80
+EV_FORK, EV_UID, EV_SID, EV_EXIT = 0x1, 0x4, 0x80, 0x80000000
 NO_SESSION = 4294967295
 WAIT_S = 5.0               # lo que se le da al registro para contar un acceso
 MARK_S = 120.0             # y a la línea de prueba para aparecer en él
@@ -58,6 +58,7 @@ WHY = {
     "older": lambda: tr("the connection was already open when Arx started"),
     "other": lambda: tr("not a session of this server's sshd"),
     "unread": lambda: tr("the process was gone before it could be looked at"),
+    "deaf": lambda: tr("the kernel's process notices are not arriving"),
     "clock": lambda: tr("the clock was changed at that moment"),
     "nofp": lambda: tr("the log does not carry the key's SHA256 fingerprint"),
     "notlocal": lambda: tr("the account is not one of this server's own"),
@@ -83,11 +84,16 @@ WHY = {
 RULES = ("keys", "core", "crypt")
 
 INBOX_MAX = 8192
+KIN_STEPS = 2              # el de la conexión → el de la cuenta → lo que esa cuenta ejecuta
 
 _lock = threading.Lock()                    # un barrido a la vez
 _inbox: deque = deque(maxlen=INBOX_MAX)     # lo que dejan los lectores: (qué, …)
 _seen: OrderedDict = OrderedDict()          # sesiones del núcleo ya miradas (solo el lector del conector)
 _sshd_user: dict = {"at": None, "uid": None}
+# de quién desciende cada proceso de sshd, según nace: pid → (el de su conexión, el nacimiento de este en tics, quién
+# escucha, a cuántos pasos). Una sesión puede acabar antes de que se llegue a mirar su /proc; así no deja de verse
+_kin: OrderedDict = OrderedDict()
+_kin_st: dict = {"ears": frozenset(), "heard": False}
 
 
 def _fresh() -> dict:
@@ -108,6 +114,8 @@ def reset() -> None:
         _inbox.clear()
         _seen.clear()
         _sshd_user.update(at=None, uid=None)
+        _kin.clear()
+        _kin_st.update(ears=frozenset(), heard=False)
     accesskeys.reset()
 
 
@@ -295,9 +303,14 @@ def _built(own: list, listener) -> dict | str:
     top, ticks = own[-1]
     if _uid(top) != 0 or _apart(top):
         return "other"                # el sshd de una cuenta, o el de un contenedor: escriben en su propio registro
+    return _conn(top, ticks, {p for p, _t in own}, listener)
+
+
+def _conn(top: int, ticks: int, pids: set, listener, sure: bool = True) -> dict:
+    """`sure`: si es seguro que alguien entró por ella; si no, puede ser una orden que sshd lanza antes de eso."""
     opts, letters = accesskeys.options(listener[1]) if listener else ((), set())
-    return {"pid": top, "ticks": ticks, "start": ticks / CLK, "pids": {p for p, _t in own}, "opts": opts,
-            "letters": letters, "listener": listener[0] if listener else None, "files": _log_sizes()}
+    return {"pid": top, "ticks": ticks, "start": ticks / CLK, "pids": pids, "opts": opts, "letters": letters,
+            "listener": listener[0] if listener else None, "files": _log_sizes(), "sure": sure}
 
 
 def _session_born(pid: int, uid: int, at: float, conn: dict) -> None:
@@ -307,6 +320,7 @@ def _session_born(pid: int, uid: int, at: float, conn: dict) -> None:
     if have is not None:
         have["pids"] |= conn["pids"]
         have["uid"] = have["uid"] or uid
+        have["sure"] = have["sure"] or conn["sure"]
         return
     conn.update(uid=uid, at=at, done=False)
     if conn["start"] < _start():
@@ -318,40 +332,90 @@ def _session_born(pid: int, uid: int, at: float, conn: dict) -> None:
 
 def _look(pid: int, uid: int | None, at: float) -> None:
     st = _stat(pid)
-    if st is None:
-        return
-    ses = _session(pid)
+    ses = _session(pid) if st else None
     if ses is not None and ses not in _seen:
         conn = _connection(pid)
-        if conn == "unread":
-            return _drop("unread")
+        if conn == "unread" or conn == "other" and pid in _kin:   # acababa mientras se miraba: ya es de init
+            return _look_gone(pid, uid, at)
         _put(_seen, ses, None, SEEN_MAX)
         if isinstance(conn, str):
             return None               # cron, systemd, una consola, un gestor gráfico: no son de sshd
         if conn["listener"] is None or _session(conn["listener"]) != ses:
-            return _drop("session", pid, _uid(pid) or 0, at, conn)
+            if conn["listener"] is not None:
+                _kin_st["ears"] |= {conn["listener"]}
+            return _drop("session", pid, _uid(pid) or uid or 0, at, conn)
+    if st is None or ses is None and _stat(pid) is None:
+        return _look_gone(pid, uid, at)
     if st[0].startswith("sshd") and (uid is None or uid != _privsep_uid()):
         _drop("weak", (pid, st[2]), {"uid": uid, "at": at})
     return None
 
 
+def _look_gone(pid: int, uid: int | None, at: float) -> None:
+    """Un proceso que ya acabó: si venía de una conexión de sshd, se mira el de la conexión, que vive más."""
+    top, ticks, ear, _steps = _kin.get(pid) or (None, 0, None, 0)
+    if top is None or top == pid or uid is not None and uid == _privsep_uid():
+        return
+    st = _stat(top)
+    if st is not None and st[2] == ticks:
+        ses = _session(top)
+        if ses is None or ses in _seen or ses == _session(ear):
+            return                    # aún no ha entrado nadie, o ya se miró
+        _put(_seen, ses, None, SEEN_MAX)
+        sure = True
+    elif uid is None:
+        return
+    else:
+        sure = False
+    _drop("session", pid, uid or 0, at, _conn(top, ticks, {top, pid}, (ear, _title(ear)), sure))
+
+
+def _relate(data: bytes, body: int, what: int) -> None:
+    """Un nacimiento o un final: se apuntan solo los que vienen de quien escucha en sshd."""
+    if what == EV_EXIT:
+        pid, tgid = struct.unpack_from("=II", data, body + 36)
+        if pid == tgid and tgid in _kin:
+            del _kin[tgid]
+        return
+    parent, child, tgid = struct.unpack_from("=III", data, body + 40)
+    if child != tgid:
+        return                        # un hilo
+    known = _kin.get(parent)
+    if known is not None and known[3] < KIN_STEPS:
+        _put(_kin, tgid, (*known[:3], known[3] + 1), SEEN_MAX)
+    elif parent in _kin_st["ears"]:
+        st = _stat(tgid)
+        _put(_kin, tgid, (tgid, st[2] if st else int(cryptprobe.boot_s() * CLK), parent, 0), SEEN_MAX)
+    elif tgid in _kin:
+        del _kin[tgid]
+
+
 def feed(data: bytes) -> None:
     """Un datagrama del conector de procesos. Nunca lanza."""
     try:
-        if len(data) < 60 or (struct.unpack_from("=I", data, 0)[0] + 3) & ~3 >= len(data) and \
-                struct.unpack_from("=I", data, 36)[0] not in (EV_UID, EV_SID):
+        if len(data) < 68:
             return
+        _kin_st["heard"] = True
+        if (struct.unpack_from("=I", data, 0)[0] + 3) & ~3 >= len(data):      # uno solo, lo normal
+            what = struct.unpack_from("=I", data, 36)[0]
+            if what in (EV_FORK, EV_EXIT):
+                return _relate(data, 16, what)
+            if what not in (EV_UID, EV_SID):
+                return
         off = 0
         while off + 16 <= len(data):
             length = struct.unpack_from("=I", data, off)[0]
             if length < 16 or off + length > len(data):
                 return
-            body = data[off + 16:off + length]
+            body, base = data[off + 16:off + length], off + 16
             off += (length + 3) & ~3
             if len(body) < 44 or struct.unpack_from("=I", body, 0)[0] != CN_IDX_PROC:
                 continue
             what = struct.unpack_from("=I", body, 20)[0]
             uid = None
+            if what in (EV_FORK, EV_EXIT) and len(body) >= 52:
+                _relate(data, base, what)
+                continue
             if what == EV_UID and len(body) >= 52:
                 ruid, euid = struct.unpack_from("=II", body, 44)
                 if ruid == 0 or ruid != euid:
@@ -558,7 +622,18 @@ def _explained(conn: dict) -> bool:
     return False
 
 
+def _unseen(now: float) -> None:
+    """Los accesos que contó el journal y de los que no se vio nacer ninguna sesión: también se cuentan."""
+    for a in _st["recent"]:
+        if a.get("paired") or a["pid"] is None or now - a["at"] < 2 * WAIT_S:
+            continue
+        a["paired"] = True
+        if a["at"] >= _start() and not any(a["pid"] in c["pids"] for c in _st["conns"].values()):
+            _count("core", "unread" if _kin_st["heard"] else "deaf")
+
+
 def _judge_core(now: float) -> list[dict]:
+    _unseen(now)
     waiting = []
     for key, conn in list(_st["conns"].items()):
         if conn["done"]:
@@ -623,6 +698,8 @@ def _compare(batch: list[dict], mark: dict, now: float) -> list[dict]:
             else:
                 old = _oldest() if old is None else old
                 verdict = "rotated" if old is None or old > since else "limited" if _crowded(since, limits) else "bad"
+        if verdict == "bad" and not conn["sure"]:
+            verdict = "unread"
         conn["done"] = True
         _count("core", verdict)
         if verdict == "bad":
@@ -915,6 +992,7 @@ def _in_use(now: float) -> list[tuple]:
             ears = None
     if ears is None:
         ears = _st["ears"] = (now, _listeners())
+        _kin_st["ears"] = frozenset(p for p, _s, _t in ears[1])
     return list(dict.fromkeys(accesskeys.options(t)[0] for _p, _s, t in ears[1])) or [()]
 
 

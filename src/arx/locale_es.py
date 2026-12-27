@@ -17411,6 +17411,7 @@ ES = {
     "the connection was already open when Arx started": "la conexión ya estaba abierta cuando arrancó Arx",
     "not a session of this server's sshd": "no es una sesión del sshd de este servidor",
     "the process was gone before it could be looked at": "el proceso acabó antes de poder mirarlo",
+    "the kernel's process notices are not arriving": "no están llegando los avisos de procesos del núcleo",
     "the clock was changed at that moment": "el reloj cambió en ese momento",
     "the log does not carry the key's SHA256 fingerprint": "el registro no trae la huella SHA256 de la llave",
     "the account is not one of this server's own": "la cuenta no es de este servidor",
