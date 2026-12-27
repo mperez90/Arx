@@ -369,6 +369,9 @@ class NoAnswerIsNeverAVerdictTests(unittest.TestCase):
         self.g, self.m, self.p, self.v, self.t = guard, maintenance, profile, provenance, trust
         self.v.clear_cache()
         self.addCleanup(self.v.clear_cache)
+        here = mock.patch.object(self.v.pkgdb, "_search_here", return_value=None)   # las listas no contestan: a dpkg
+        here.start()
+        self.addCleanup(here.stop)
         busy = mock.patch.object(maintenance, "run", side_effect=maintenance.SlotBusy("slot busy"))
         self.busy = busy
 
