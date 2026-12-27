@@ -989,5 +989,72 @@ class TheKubelet(Tmp):
             self.assertEqual(vitals._kubelet_pids("/proc"), ["1", "77"])
 
 
+class TheListsAnswerForDpkg(unittest.TestCase):
+    """El dueño de una ruta sale de las listas de dpkg, sin lanzar `dpkg-query -S`; ante cualquier duda, se lanza."""
+
+    def setUp(self):
+        from arx.modules import pkgdb
+        from dpkgfake import fake_world
+        import _settled
+        self.db = pkgdb
+        self.fake = fake_world(self)
+        self.info = os.path.join(self.fake.dir, "info")
+        os.mkdir(self.info)
+        p = mock.patch.object(pkgdb, "INFO_DIR", self.info)
+        p.start()
+        self.addCleanup(p.stop)
+        self.package("cron", "/usr/sbin/cron", "/usr/share/doc/cron")
+        self.package("nginx", "/usr/sbin/nginx")
+        _settled.start(self)
+
+    def package(self, name, *owns):
+        self.fake.install(name, "1", owns=owns)
+        self.write(name, *owns)
+
+    def write(self, name, *owns):
+        with open(os.path.join(self.info, name + ".list"), "w") as f:
+            f.write("".join(p + "\n" for p in ("/.", *owns)))
+
+    def searches(self):
+        return self.fake.count("search")
+
+    def test_owners_without_asking_dpkg(self):
+        self.assertEqual(self.db.owners(["/usr/sbin/cron", "/usr/sbin/nginx", "/usr/sbin/cro", "/opt/x"]),
+                         {"/usr/sbin/cron": "cron", "/usr/sbin/nginx": "nginx", "/usr/sbin/cro": None, "/opt/x": None})
+        self.assertEqual(self.searches(), 0)
+
+    def test_many_paths_get_the_same_answer(self):
+        paths = [f"/opt/{i}" for i in range(self.db.FEW_PATHS + 5)]
+        got = self.db.owners([*paths, "/usr/sbin/cron"])
+        self.assertEqual({p: o for p, o in got.items() if o}, {"/usr/sbin/cron": "cron"})
+        self.assertEqual(self.searches(), 0)
+
+    def test_the_first_and_the_last_line_count(self):
+        with open(os.path.join(self.info, "cron.list"), "w") as f:
+            f.write("/first\n/usr/sbin/cron\n/last")
+        self.assertEqual(self.db.owners(["/first", "/last"]), {"/first": "cron", "/last": "cron"})
+
+    def test_a_list_of_no_installed_package_makes_nobody_an_owner(self):
+        self.write("ghost", "/opt/ghost")
+        self.assertEqual(self.db.owners(["/opt/ghost"]), {"/opt/ghost": None})
+        self.assertEqual(self.searches(), 1)
+
+    def test_a_list_that_cannot_be_read_asks_dpkg(self):
+        os.mkdir(os.path.join(self.info, "broken.list"))
+        self.assertEqual(self.db.owners(["/usr/sbin/cron"]), {"/usr/sbin/cron": "cron"})
+        self.assertEqual(self.searches(), 1)
+
+    def test_the_lists_of_another_base_do_not_answer(self):
+        self.write("cron", "/opt/other")
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(self.db, "INFO_DIR", d):
+            self.assertEqual(self.db.owners(["/usr/sbin/cron"]), {"/usr/sbin/cron": "cron"})
+        self.assertEqual(self.searches(), 1)
+
+    def test_there_is_no_limit_of_scans_for_who_can_ask_dpkg(self):
+        for i in range(self.db.LIST_SCANS_PER_MIN * 2):
+            self.db.owners([f"/opt/{i}"])
+        self.assertEqual(self.searches(), 0)
+
+
 if __name__ == "__main__":
     unittest.main()
