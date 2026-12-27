@@ -1003,7 +1003,7 @@ def _tells(env, short: str, args: tuple) -> bool:
     if short != "winbind":
         return True
     try:
-        with open(env.path(WINBIND_CONF), encoding="utf-8", errors="replace") as f:
+        with open(env.path(WINBIND_CONF), encoding="utf-8", errors="replace", newline="\n") as f:
             return not re.search(r"^\s*silent\s*=(?!\s*[nNfF0])", f.read(1 << 20), re.M)
     except FileNotFoundError:
         return True
