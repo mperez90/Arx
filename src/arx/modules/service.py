@@ -2199,8 +2199,9 @@ def _taken(path, left: list[str], rmdir: bool = False) -> None:
 
 
 def _in_package_script() -> bool:
-    """¿Lo lanza el script del paquete? dpkg exporta DPKG_MAINTSCRIPT_NAME; el scriptlet rpm pone ARX_PKG_SCRIPT."""
-    return bool(os.environ.get("DPKG_MAINTSCRIPT_NAME") or os.environ.get("ARX_PKG_SCRIPT"))
+    """¿Lo lanza el script del paquete?"""
+    from arx import hostns
+    return hostns.from_package()
 
 
 def _nothing_to_hold() -> bool:
