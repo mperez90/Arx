@@ -380,51 +380,53 @@ def index_files(rel: Release) -> list[tuple[str, str]]:
     return out
 
 
+INDEX_BLOCK = 1 << 20
+_FIELDS = frozenset({"architecture", "version", "sha256", "size", "filename"})
+
+
 def _open_index(path: str):
-    if path.endswith(".gz"):
-        return gzip.open(path, "rt", encoding="utf-8", errors="replace")
-    if path.endswith(".xz"):
-        return lzma.open(path, "rt", encoding="utf-8", errors="replace")
-    return open(path, encoding="utf-8", errors="replace", newline="\n")
+    return (gzip.open if path.endswith(".gz") else lzma.open if path.endswith(".xz") else open)(path, "rb")
+
+
+def _index_entries(fh, names: set[bytes]):
+    """(nombre, sus demás líneas) de cada paquete de `names`. Del resto solo se busca dónde empieza el siguiente: un índice
+    de una distribución son 50 MB."""
+    rest, more = b"\n", True
+    while more:
+        block = fh.read(INDEX_BLOCK)
+        data, more = rest + block, bool(block)
+        cut = data.rfind(b"\n\n") + 1 if more else len(data)       # por una línea vacía: ninguna entrada queda partida
+        data, rest = data[:cut + 1], data[cut:]
+        if not cut:
+            continue
+        for m in _PACKAGE.finditer(data):
+            if (name := m[1].strip()) not in names:
+                continue
+            end = min((e for sep in (b"\n\n", b"\nPackage: ") if (e := data.find(sep, m.end())) >= 0), default=len(data))
+            yield name.decode("utf-8", "replace"), data[m.end() + 1:end].decode("utf-8", "replace")
+
+
+_PACKAGE = re.compile(rb"\nPackage: ([^\n]*)")
 
 
 def deb_records(index_path: str, wanted: set[tuple[str, str, str]], known: set | None = None) -> dict:
     """{(paquete, arq, versión): {sha256, size, filename}} de un índice Packages, solo de lo que se busca. `known`: se le
     añaden los nombres buscados que el índice trae (en cualquier versión)."""
-    names = {w[0] for w in wanted}
     out: dict = {}
-    cur: dict = {}
-    keep = False
-
-    def close():
-        if keep and cur.get("sha256") and cur.get("filename"):
-            k = (cur.get("package"), cur.get("architecture"), cur.get("version"))
-            if k in wanted and _HEX64.match(cur["sha256"]):
-                out[k] = {"sha256": cur["sha256"], "size": int(cur.get("size") or 0), "filename": cur["filename"]}
-
     try:
         with _open_index(index_path) as fh:
-            for line in fh:
-                if line == "\n":
-                    close()
-                    cur, keep = {}, False
-                    continue
-                if line.startswith("Package: "):
-                    close()
-                    name = line[9:].strip()
-                    cur, keep = {"package": name}, name in names
-                    if keep and known is not None:
-                        known.add(name)
-                    continue
-                if not keep or line[:1] in (" ", "\t"):
-                    continue
-                k, sep, v = line.partition(": ")
-                if sep:
-                    kl = k.lower()
-                    if kl in ("architecture", "version", "sha256", "size", "filename"):
+            for name, text in _index_entries(fh, {str(w[0]).encode("utf-8", "replace") for w in wanted}):
+                if known is not None:
+                    known.add(name)
+                cur = {}
+                for line in text.split("\n"):
+                    k, sep, v = line.partition(": ")
+                    if sep and (kl := k.lower()) in _FIELDS:         # las que siguen a otra empiezan por un espacio
                         cur[kl] = v.strip()
-            close()
-    except (OSError, EOFError, lzma.LZMAError, ValueError):
+                k = (name, cur.get("architecture"), cur.get("version"))
+                if k in wanted and cur.get("filename") and _HEX64.match(cur.get("sha256") or ""):
+                    out[k] = {"sha256": cur["sha256"], "size": int(cur.get("size") or 0), "filename": cur["filename"]}
+    except (OSError, EOFError, lzma.LZMAError, zlib.error, ValueError):
         return {}
     return out
 

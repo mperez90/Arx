@@ -821,6 +821,9 @@ def sealed_now() -> dict:
     return {aid: _sealer["sealed"].get(aid, "?") for (kind, a, aid) in have if kind == ANCHOR_PROG_SEALED and a == aux}
 
 
+loaded: set[int] = set()     # los ids de los programas que cargó este proceso (el núcleo no los repite)
+
+
 def prog_load(insns: bytes, attach_btf_id: int, name: bytes = b"arx_gate_tmpfs", flags: int = 0,
               prog_type: int | None = None, attach_type: int | None = None,
               lic: bytes = b"Dual BSD/GPL") -> tuple[int, str]:
@@ -828,6 +831,7 @@ def prog_load(insns: bytes, attach_btf_id: int, name: bytes = b"arx_gate_tmpfs",
     `prog_type`/`attach_type`: otro tipo que un LSM (BPF_PROG_TYPE_TRACING + BPF_TRACE_FENTRY para un fentry).
     gate-vuelve (2), con el conjunto del gate (seal_with): uno sellado no se carga (BpfError); antes de cargar, se apunta
     que se está cargando; si el verificador lo rechaza (con su registro), queda sellado."""
+    from arx.modules import ownprogs
     sec, key = _sealer["sec"], None
     if sec is not None:
         key = prog_key(name, prog_type, attach_type, attach_btf_id, flags)
@@ -846,7 +850,9 @@ def prog_load(insns: bytes, attach_btf_id: int, name: bytes = b"arx_gate_tmpfs",
         except OSError:
             key = None
     try:
-        got = _prog_load(insns, attach_btf_id, name, flags, prog_type, attach_type, lic)
+        with ownprogs.loading() as seen:
+            got = _prog_load(insns, attach_btf_id, name, flags, prog_type, attach_type, lic)
+            seen(got[0])
         if key is not None:
             with _quiet():
                 sec.prog_drop(ANCHOR_PROG_DIED, seal_aux(), _prog_id(key))   # cargó: lo de antes ya no es seguido

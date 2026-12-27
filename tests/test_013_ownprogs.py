@@ -1,0 +1,198 @@
+"""Los programas BPF de Arx se reconocen por su identidad (id, instante de carga y arranque) entre todos sus procesos."""
+import errno
+import os
+import struct
+import subprocess
+import sys
+import tempfile
+import threading
+import unittest
+from pathlib import Path
+from unittest import mock
+
+os.environ["ARX_LANG"] = "es"
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
+
+from arx import config, obstime
+from arx.modules import bpflsm, ownprogs, pkgdb, selfprotect
+
+GET = ownprogs.BPF_PROG_GET_FD_BY_ID
+
+
+class Programs(unittest.TestCase):
+    """Un núcleo de mentira: {id: instante de carga}. El «descriptor» que da es uno de verdad, para poder cerrarlo."""
+
+    def setUp(self):
+        d = tempfile.TemporaryDirectory()
+        self.addCleanup(d.cleanup)
+        self.kernel, self.denied, self.asked, self.open, self.boot = {}, set(), [], {}, "a"
+        self.next = 100
+        self.gate = False
+        for obj, name, new in (
+                (config, "state_dir", lambda: Path(d.name)), (bpflsm, "loaded", set()), (ownprogs, "_checked", set()),
+                (bpflsm, "_sys", self.sys), (bpflsm, "obj_info", self.info), (bpflsm, "_prog_load", self.load),
+                (obstime, "_readings", lambda: (0.0, 0.0, self.boot)), (pkgdb, "NO_PROCESSES", False)):
+            p = mock.patch.object(obj, name, new)
+            p.start()
+            self.addCleanup(p.stop)
+
+    def fd(self, prog):
+        fd = os.open(os.devnull, os.O_RDONLY)
+        self.open[fd] = prog
+        return fd
+
+    def sys(self, cmd, attr):
+        self.assertEqual(cmd, GET)
+        prog = struct.unpack_from("<I", attr)[0]
+        self.asked.append(prog)
+        if prog in self.denied:
+            raise OSError(errno.EPERM, "")
+        if prog not in self.kernel:
+            raise OSError(errno.ENOENT, "")
+        return self.fd(prog)
+
+    def info(self, fd, *_a):
+        prog = self.open[fd]
+        return struct.pack("<II32xQ", 24, prog, self.kernel[prog]) + bytes(40)
+
+    def load(self, *_a):
+        self.next += 1
+        self.kernel[self.next] = self.next * 1000
+        return self.fd(self.next), ""
+
+    def arx(self, n=1):
+        for _ in range(n):
+            os.close(bpflsm.prog_load(b"", 0, b"arx_cg2_watch")[0])
+        return self.next
+
+    def other(self):
+        """Lo que ve otro proceso de Arx: nada en su memoria."""
+        with mock.patch.object(bpflsm, "loaded", set()), mock.patch.object(ownprogs, "_checked", set()):
+            return selfprotect.arx_bpf_ids()
+
+    def test_another_process_knows_them_after_the_one_that_loaded_them_is_gone(self):
+        self.arx(2)
+        self.assertEqual(self.other(), {101, 102})
+
+    def test_the_name_does_not_count(self):
+        self.arx()
+        self.kernel[500] = 7                                # otro programa, llámese como se llame
+        self.assertEqual(self.other(), {101})
+
+    def test_the_same_id_with_another_program(self):
+        self.arx()
+        self.kernel[101] += 1
+        self.assertEqual(self.other(), set())
+
+    def test_the_ones_that_left_the_kernel(self):
+        self.arx(2)
+        del self.kernel[101]
+        self.assertEqual(self.other(), {102})
+        self.arx()
+        d = config.read_json(config.state_dir() / ownprogs.FILE)
+        self.assertEqual(sorted(d["programs"]), ["102", "103"])
+
+    def test_the_ones_of_another_boot(self):
+        self.arx()
+        selfprotect._published.update(ids=None, at=0.0)
+        selfprotect._publish_ids({7}, now=1.0)
+        self.assertEqual(self.other(), {7, 101})
+        self.boot = "b"
+        self.assertEqual(self.other(), set())
+
+    def test_the_kernel_does_not_let_them_be_asked_for(self):
+        """Con el gate en marcha el núcleo no da los de Arx a quien no es el servicio: siguen siendo suyos."""
+        self.arx()
+        self.denied.add(101)
+        self.assertEqual(self.other(), {101})
+
+    def test_each_one_is_checked_once_per_process(self):
+        self.arx(3)
+        self.asked.clear()
+        for _ in range(4):
+            ownprogs.known()
+        self.assertEqual(sorted(self.asked), [101, 102, 103])
+
+    def test_the_gate_publishes_its_own(self):
+        with mock.patch.object(pkgdb, "NO_PROCESSES", True):
+            self.arx()
+        self.assertEqual(bpflsm.loaded, {101})
+        self.assertFalse((config.state_dir() / ownprogs.FILE).exists())
+
+    def test_a_file_that_is_not_what_arx_writes(self):
+        for d in ([], [1, 2], {"boot": "a"}, {"boot": "a", "programs": [1]}, {"boot": "a", "programs": {"x": 1}},
+                  {"boot": "a", "programs": {"1": None}}):
+            config.write_json(config.state_dir() / ownprogs.FILE, d)
+            config.write_json(config.state_dir() / selfprotect.IDS_FILE, d)
+            self.assertEqual(self.other(), set(), d)
+
+    def test_a_program_that_was_not_loaded_is_not_noted(self):
+        with mock.patch.object(bpflsm, "_prog_load", side_effect=bpflsm.BpfError(22, "no")), \
+                self.assertRaises(bpflsm.BpfError):
+            bpflsm.prog_load(b"", 0)
+        self.assertEqual(self.other(), set())
+
+    def test_who_asks_waits_for_the_one_being_loaded(self):
+        """Ya está en el núcleo y aún no apuntado: quien pregunta espera al que carga."""
+        inside, go, got = threading.Event(), threading.Event(), []
+
+        def slow(*a):
+            fd = self.load(*a)
+            inside.set()
+            go.wait(5)
+            return fd
+
+        with mock.patch.object(bpflsm, "_prog_load", slow):
+            loads = threading.Thread(target=self.arx)
+            loads.start()
+            self.assertTrue(inside.wait(5))
+            asks = threading.Thread(target=lambda: got.append(ownprogs.known()))
+            asks.start()
+            asks.join(0.2)
+            self.assertEqual(got, [])
+            go.set()
+            asks.join(5)
+            loads.join(5)
+        self.assertEqual(got, [{101}])
+
+    def test_a_lock_that_nobody_lets_go_stops_nothing(self):
+        with mock.patch.object(config, "locked", side_effect=config.LockTimeout("x")):
+            self.arx()
+            self.assertEqual(self.other(), {101})
+
+
+@unittest.skipUnless(sys.platform == "linux" and hasattr(os, "geteuid") and os.geteuid() == 0, "root en Linux")
+class ARealKernel(unittest.TestCase):
+    def test_a_program_of_another_process(self):
+        """Otro proceso carga dos y acaba; uno se conserva abierto aquí: se reconoce ese y solo ese."""
+        code = ("import os, sys, struct\nfrom arx.modules import bpflsm as b\n"
+                "insns = struct.pack('<BBhi', 0xb7, 0, 0, 0) + struct.pack('<BBhi', 0x95, 0, 0, 0)\n"
+                "load = lambda: b.prog_load(insns, 0, b'arx_cg2_watch', prog_type=1)[0]\n"
+                "try:\n    a, c = load(), load()\nexcept OSError as e:\n    print('no', e); sys.exit()\n"
+                "print(*(struct.unpack_from('<I', b.obj_info(f), 4)[0] for f in (a, c)), flush=True)\nsys.stdin.read()\n")
+        with tempfile.TemporaryDirectory() as d:
+            env = {**os.environ, "ARX_STATE_DIR": d, "ARX_CONFIG_DIR": d,
+                   "PYTHONPATH": str(Path(__file__).resolve().parent.parent / "src")}
+            p = subprocess.Popen([sys.executable, "-c", code], env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+            first = p.stdout.readline().split()
+            if first[:1] == ["no"]:
+                p.communicate("")
+                self.skipTest("este equipo no deja cargar programas: " + " ".join(first))
+            one, two = map(int, first)
+            fd = bpflsm._sys(GET, bpflsm._attr([(0, "I", one)]))
+            self.addCleanup(os.close, fd)
+            with mock.patch.dict(os.environ, {"ARX_STATE_DIR": d, "ARX_CONFIG_DIR": d}), \
+                    mock.patch.object(bpflsm, "loaded", set()), mock.patch.object(ownprogs, "_checked", set()):
+                self.assertEqual(selfprotect.arx_bpf_ids(), {one, two})
+                p.communicate("")
+                ownprogs._checked.clear()
+                for _ in range(100):
+                    if selfprotect.arx_bpf_ids() == {one}:
+                        break
+                    ownprogs._checked.clear()
+                    threading.Event().wait(0.05)
+                self.assertEqual(selfprotect.arx_bpf_ids(), {one})
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -19,10 +19,11 @@ import threading  # noqa: E402
 import time  # noqa: E402
 import types  # noqa: E402
 import unittest  # noqa: E402
+from unittest import mock  # noqa: E402
 
 sys.path[:0] = [os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "src")]
 
-from arx.modules import bpflsm, corevouch, kshield, rawdisk  # noqa: E402
+from arx.modules import bpflsm, corevouch, kshield, pkgdb, pkgseal, provenance, rawdisk  # noqa: E402
 from arx.modules import coreguard as cg  # noqa: E402
 
 PYTHON = os.path.realpath("/usr/bin/python3")
@@ -182,6 +183,29 @@ class AnInstallationAfterTheWeek(WithTheSet):
                            env={**os.environ, "DEBIAN_FRONTEND": "noninteractive", "LC_ALL": "C"})
         return r.returncode, (r.stdout + r.stderr)[-1500:]
 
+    def sealed(self):
+        """Lo que hay en un servidor con Arx antes de instalar nada: las llaves de los repositorios, fijadas, y el origen de
+        los gestores, dicho por el guardián al gate, que no lanza procesos."""
+        for p in (mock.patch.dict(os.environ, ARX_STATE_DIR=f"{self.dir}/state", ARX_CONFIG_DIR=f"{self.dir}/etc"),
+                  mock.patch.dict(pkgseal._mem, sig=None, store=None), mock.patch.dict(provenance._told, pkgs={}),
+                  mock.patch.object(pkgdb, "NO_PROCESSES", False)):
+            p.start()
+            self.addCleanup(p.stop)
+        for d in ("state", "etc"):
+            os.mkdir(f"{self.dir}/{d}", 0o700)
+        began = time.monotonic()
+        pkgseal.update(record=lambda _e: None, download=False)
+        took = time.monotonic() - began
+        exes = {os.path.realpath(p) for p in (*corevouch.DPKG, *corevouch.RPMS, *corevouch.RPM_SCRIPTS, PYTHON,
+                                              "/usr/libexec/platform-python") if os.path.exists(p)}
+        packages = {o for o in pkgdb.owners(exes).values() if o}
+        told = {p.partition(":")[0]: provenance.signed_origin(p, installed_only=True)[0] for p in packages}
+        keys = len(pkgseal.anchor_certs(pkgseal.load()))
+        said(f"sellar los paquetes: {took:.1f} s; llaves: {keys}; gestores: {told}")
+        self.assertTrue(keys and told and all(told.values()), "sin sello: ¿lo impide un Arx en marcha en esta máquina?")
+        provenance.tell_origins(told)
+        pkgdb.NO_PROCESSES = True
+
     def test_nothing_of_it_is_refused(self):
         if shutil.which("apt-get"):
             put, again = ("apt-get", "install", "-y", "-q"), ("apt-get", "install", "-y", "-q", "--reinstall")
@@ -198,12 +222,13 @@ class AnInstallationAfterTheWeek(WithTheSet):
             if r.returncode == 0 and (has[0] == "rpm" or r.stdout.startswith("ii")):
                 packages.append(p)
         before = self.order(*again, *packages)                # como va en este servidor sin nada puesto
+        self.sealed()
         self.core.nodes = rawdisk.nodes(("/var/lib",), cg.swap_ids())
         disk = next(d for d, c in self.core.nodes.items() if c == cg.DISK)
         block = f"/dev/block/{disk >> 20}:{disk & 0xFFFFF}"
         self.rule(cg.DISK, week=False)
         self.told()
-        seen, events, spent, stop = set(), [], [], threading.Event()
+        seen, events, spent, later, stop = set(), [], [], set(), threading.Event()
 
         def write():
             seen.update(self.core.pids or ())
@@ -216,7 +241,8 @@ class AnInstallationAfterTheWeek(WithTheSet):
             try:
                 return step(now)
             finally:
-                spent.append((busy, time.thread_time() - began))
+                spent.append((busy or vouch.installs.busy, time.thread_time() - began))
+                later.update(w[1:] for w in vouch.installs.later.values())
         vouch.step = timed
         t = threading.Thread(target=vouch.run, args=(stop,), daemon=True)
         t.start()
@@ -235,9 +261,10 @@ class AnInstallationAfterTheWeek(WithTheSet):
         for busy in (False, True):
             if mine := [s for b, s in spent if b is busy]:
                 said(f"vigilar los gestores {'mientras instalan' if busy else 'en reposo'}: {len(mine)} vueltas, "
-                     f"{1000 * sum(mine) / len(mine):.2f} ms de procesador cada una")
+                     f"{1000 * sum(mine) / len(mine):.2f} ms de procesador cada una ({1000 * max(mine):.0f} la que más)")
         said(f"{' '.join(packages)}: {len(seen)} procesos de gestor; contado: "
-             f"{sorted({str(a.get('exe') or a['comm']) for a in got.values() if a.get('tx')})}; {events[:6]}")
+             f"{sorted({str(a.get('exe') or a['comm']) for a in got.values() if a.get('tx')})}; {events[:6]}; "
+             f"sin poder comprobarse a la primera: {sorted(later)}")
         self.assertEqual([(w, k["refused"]) for w, k in events if k.get("refused")], [])
         self.assertTrue(seen, "el gestor no se reconoció")
         self.assertEqual(refused, [], text)

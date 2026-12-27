@@ -12,7 +12,8 @@ from unittest import mock  # noqa: E402
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
-from arx.modules import baseline, bpflsm, exeid, fusefence, nethooks, rawsock, rootcheck, selfprotect, tracehooks as th  # noqa: E402
+from arx.modules import baseline, bpflsm, exeid, fusefence, nethooks, ownprogs, rawsock, rootcheck, selfprotect  # noqa: E402
+from arx.modules import tracehooks as th  # noqa: E402
 
 FUNCS = {11: "bpf_lsm_file_open", 12: "security_file_open", 13: "__x64_sys_openat", 14: "should_failslab", 15: "bpf_lsm_bprm_check_security",
          16: "hid_bpf_device_event", 900: ""}
@@ -34,6 +35,9 @@ def btf(functions, first=1):
         types += struct.pack("<III", len(strs), 12 << 24, 1)
         strs += name.encode() + b"\0"
     return struct.pack("<HBBIIIII", 0xEB9F, 1, 0, 24, 0, len(types), len(types), len(strs)) + types + strs
+
+
+ARX_BPF_IDS = selfprotect.arx_bpf_ids
 
 
 class Kernel(unittest.TestCase):
@@ -121,6 +125,18 @@ class WhatIsHooked(Kernel):
         self.hook(90, th.LSM_MAC, 11, "arx_open", kind="lsm")
         self.assertEqual(self.look(), [])
         self.assertEqual(th.items(), [])
+
+    def test_the_ones_this_process_loaded(self):
+        """El guardián también carga los suyos (los servicios de fuera, los avisos), haya gate que los publique o no."""
+        with mock.patch.object(bpflsm, "loaded", set()), mock.patch.object(bpflsm, "_prog_load", lambda *a: (5, "")), \
+                mock.patch.object(bpflsm, "obj_info", lambda fd, *a: struct.pack("<II32xQ", 24, 77, 5) + bytes(40)), \
+                mock.patch.object(ownprogs, "_still", lambda prog, when: True):
+            bpflsm.prog_load(b"", 0)
+            self.assertEqual(bpflsm.loaded, {77})
+            self.assertIn(77, ARX_BPF_IDS())
+            self.patch(selfprotect, "arx_bpf_ids", ARX_BPF_IDS)
+            self.hook(77, th.LSM_CGROUP, 11, "arx_cg2_watch", kind="lsm")
+            self.assertEqual((self.look(), th.items()), ([], []))
 
     def test_the_status_lists_them(self):
         self.owner(7, "unit:falco.service", "falco", packaged=True)

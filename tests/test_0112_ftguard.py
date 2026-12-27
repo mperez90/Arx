@@ -23,7 +23,7 @@ from unittest import mock  # noqa: E402
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
-from arx.modules import attack, bpflsm, doctor, ftguard, gate, guard, kshield, logchain, procsys, selfprotect  # noqa: E402
+from arx.modules import attack, bpflsm, doctor, ftguard, gate, guard, kshield, logchain, ownprogs, procsys, selfprotect  # noqa: E402
 
 SRC = os.path.join(os.path.dirname(__file__), "..", "src", "arx")
 JIT, FTRACE = ftguard.JIT_KEY, ftguard.FTRACE_KEY
@@ -151,7 +151,8 @@ class EveryLoadGoesThroughIt(Kernel):
             self.calls.append(cmd.value)
             return 7
         for p in (mock.patch.object(bpflsm, "_libc", types.SimpleNamespace(syscall=syscall)),
-                  mock.patch.object(bpflsm.platform, "machine", lambda: "x86_64")):
+                  mock.patch.object(bpflsm.platform, "machine", lambda: "x86_64"),
+                  mock.patch.object(ownprogs, "identity", side_effect=OSError(errno.EBADF, ""))):     # no hay programa
             p.start()
             self.addCleanup(p.stop)
 

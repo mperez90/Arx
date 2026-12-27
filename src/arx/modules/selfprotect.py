@@ -14977,17 +14977,25 @@ def _publish_ids(ids, now: float | None = None) -> None:
     if ids == _published["ids"] and 0 <= now - _published["at"] < PUBLISH_EVERY_S:
         return
     try:
-        config.write_json(config.state_dir() / IDS_FILE, sorted(ids))
+        from arx.modules import ownprogs
+        config.write_json(config.state_dir() / IDS_FILE, {"boot": ownprogs.boot_id(), "ids": sorted(ids)})
         _published.update(ids=ids, at=now)
     except OSError:
         pass
 
 
 def arx_bpf_ids() -> set[int]:
+    """Los que publicó el gate en este arranque, los que apuntó cualquier otro proceso de Arx al cargarlos (ownprogs) y
+    los de este mismo."""
+    from arx.modules import bpflsm, ownprogs
+    own = ownprogs.known() | bpflsm.loaded
+    d = config.read_json(config.state_dir() / IDS_FILE, {})
+    if not isinstance(d, dict) or d.get("boot") != ownprogs.boot_id():     # los de otro arranque son ya otros programas
+        return own
     try:
-        return {int(i) for i in config.read_json(config.state_dir() / IDS_FILE, []) or []}
+        return own | {int(i) for i in d.get("ids") or ()}
     except (TypeError, ValueError):
-        return set()
+        return own
 
 
 def _activated_by_gate(snap: dict, body: str | None, most: int = 8) -> frozenset | None:

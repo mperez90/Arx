@@ -14,6 +14,7 @@ Un hilo del gate mira tres cosas y se las da a CoreGuard, que las escribe en los
 Sin un gestor de paquetes en marcha, cada vuelta son unos `stat` y una lectura de /proc/locks."""
 from __future__ import annotations
 
+import contextlib
 import os
 import re
 import select
@@ -491,11 +492,14 @@ class Files:
         self.signed: dict[tuple, dict] = {}     # {(paquete, arquitectura, versión): lo que trae} de los .deb firmados: apt los borra
 
     def debs(self, paths) -> None:
+        """Unknown mientras Arx no haya fijado las llaves de los repositorios."""
         from arx.modules import aptchain, pkgseal
         new = {p: sig for p in paths if not _same(self.seen.get(p, (None,))[0], sig := _sig(p))}
-        got = {p: m for p in new if (m := aptchain.deb_manifest(p)) is not None}
+        if new and not (certs := pkgseal.anchor_certs(pkgseal.load())):
+            raise Unknown("no repository keys yet")
+        got = {p: m for p in new if (m := aptchain.deb_manifest(p, False)) is not None}
         key = {p: (m.get("package"), m.get("architecture"), m.get("version")) for p, m in got.items()}
-        signed = aptchain.signed_records(pkgseal.anchor_certs(pkgseal.load()), set(key.values())) if got else {}
+        signed = aptchain.signed_records(certs, set(key.values())) if got else {}
         for p, sig in new.items():
             good = p in got and any(r.get("sha256") == got[p]["sha256"] for r in signed.get(key[p], ()))
             self.keep(p, sig, got[p] if good else None)
@@ -509,7 +513,9 @@ class Files:
         for p in paths:
             sig = _sig(p)
             if not _same(self.seen.get(p, (None,))[0], sig):
-                h = rpmtrust.file_verified(p)
+                if not (certs := rpmtrust.repo_certs()):
+                    raise Unknown("no repository keys yet")
+                h = rpmtrust.file_verified(p, certs)
                 self.keep(p, sig, None if h is None else {f.path: f.digest for f in h.files() if f.digest})
 
     def keep(self, path: str, sig, what) -> None:
@@ -529,6 +535,12 @@ class Files:
 def deb_contents(m: dict) -> dict[str, str]:
     from arx.modules import knownunits
     return {knownunits._placed(f): md5 for f, md5 in {**m["md5sums"], **m["conffiles"]}.items()}
+
+
+def again(began: float) -> float:
+    """Cuándo repetir lo que se empezó en `began`: lo que cuesta no pasa de una parte de cada veinte."""
+    now = time.monotonic()
+    return now + max(TICK_S, 19 * (now - began))
 
 
 class Install:
@@ -555,6 +567,9 @@ class Installs:
         self.manager: tuple[str, int] | None = None
         self.contents: dict[str, str] = {}      # {ruta: su digest} de lo que ponen los paquetes de esta instalación
         self.warmed: list[str] = []
+        self.warm_at = 0.0                      # no antes, según lo que costó la última vez
+        self.later: dict[tuple[int, int], tuple[float, str, str]] = {}  # {gestor: (cuándo otra vez, su nombre, por qué)}
+        self.unsure: set[tuple[str, str]] = set()
         self.lock = threading.Lock()            # `steps`: los apunta el que lee los avisos, y los cierra este hilo
         self.vouched = lambda _path: False      # ¿es un fichero que esta misma instalación acaba de poner?
 
@@ -677,13 +692,17 @@ class Installs:
     def find(self) -> None:
         """Los gestores nuevos."""
         for pid in self.candidates():
-            if (st := _stat(self.proc, pid)) is None or (pid, st[1]) in self.now or (what := self.kind(pid)) is None:
+            if (st := _stat(self.proc, pid)) is None or (pid, st[1]) in self.now:
+                continue
+            began = time.monotonic()
+            if began < self.later.get((pid, st[1]), (0.0,))[0] or (what := self.kind(pid)) is None:
                 continue
             i = Install(pid, st[1], what[1])
             try:
                 self.check(i, what[0])
-            except Unknown:
+            except Unknown as e:
                 if (pid, st[1]) not in self.adopted:
+                    self.later[pid, st[1]] = again(began), i.name, str(e)
                     continue
             except (Refused, OSError, ValueError) as e:
                 # el que ya comprobó el gate anterior sigue: a mitad de su instalación, el estado de dpkg ya es otro
@@ -697,9 +716,15 @@ class Installs:
 
     def look(self, now: float) -> None:
         """Los que siguen, con sus paquetes; y si ya no hay ninguno, el informe."""
-        for at in [at for at in {*self.now, *self.adopted} if (st := _stat(self.proc, at[0])) is None or st[1] != at[1]]:
-            self.now.pop(at, None)
+        for at in [at for at in {*self.now, *self.adopted, *self.later} if (st := _stat(self.proc, at[0])) is None or st[1] != at[1]]:
+            was = self.now.pop(at, None)
             self.adopted.discard(at)
+            _when, name, why = self.later.pop(at, (0.0, "", ""))
+            if why and was is None and (name, why) not in self.unsure:      # acabó sin que se pudiera comprobar
+                self.unsure.add((name, why))
+                self.tell("self_host_step", manager=name, pid=at[0], refused=f"not checked: {why}"[:200])
+        if not (self.busy or self.later):
+            self.unsure.clear()
         for i in self.now.values():
             if i.why:
                 continue
@@ -709,6 +734,8 @@ class Installs:
                 for p in i.files:
                     if os.path.exists(p):       # apt y dnf borran los suyos al acabar
                         self.files.get(p)
+            except Unknown:
+                continue
             except Refused as e:
                 i.why = str(e)
                 self.tell("self_host_step", manager=i.name, pid=i.pid, refused=i.why[:200])
@@ -741,9 +768,11 @@ class Installs:
             self.warmed = []
             return
         paths = [p for p in fresh((aptchain.CACHE,), ".deb") if not _same(self.files.seen.get(p, (None,))[0], _sig(p))]
-        if paths and self.warmed != paths:
+        if paths and self.warmed != paths and (began := time.monotonic()) >= self.warm_at:
             self.warmed = paths                 # los que siguen cambiando, una vez por lista
-            self.files.debs(paths)
+            with contextlib.suppress(Unknown):
+                self.files.debs(paths)
+            self.warm_at = again(began)
 
     def count(self, a: dict) -> None:
         """Algo que se le dejó pasar a un gestor de paquetes."""
@@ -955,7 +984,7 @@ class Vouch:
     def pending(self) -> bool:
         """¿Hay una instalación en marcha o algo sin comprobar?"""
         i = self.installs
-        return bool(i.now or i.adopted or i.manager or self.during) or self.core.left() > 0 and (
+        return bool(i.now or i.adopted or i.later or i.manager or self.during) or self.core.left() > 0 and (
             not self.programs.done or bool(self.programs.todo))
 
     def tick(self, now: float) -> None:

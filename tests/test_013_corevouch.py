@@ -163,13 +163,14 @@ class TheProgramsOfThisServer(Tree):
         lines = "\n".join(f"{'0' * 32}  {p}" for p in ("usr/sbin/lvm", "usr/lib/x/helper", "usr/lib/x/a.so.1", "usr/share/doc/a",
                                                        "etc/lvm/lvm.conf", "usr/lib/systemd/system/a.service"))
         self.patch(provenance, "_md5sums_files", lambda pkg: [self.file(f"{pkg}.md5sums", lines.encode())])
-        self.assertEqual(cv.package_programs("lvm2"), ["/usr/sbin/lvm", "/usr/lib/x/helper"])
+        placed = [knownunits._placed(p) for p in ("usr/sbin/lvm", "usr/lib/x/helper", "usr/sbin/a")]     # /usr/sbin → bin en Fedora
+        self.assertEqual(cv.package_programs("lvm2"), placed[:2])
         self.patch(pkgdb, "backend", lambda: "rpm")
         entry = lambda p, mode=0o100755, state=0: types.SimpleNamespace(path=p, mode=mode, state=state)  # noqa: E731
         head = types.SimpleNamespace(files=lambda: [entry("/usr/sbin/a"), entry("/usr/sbin/b", state=1),
                                                     entry("/usr/sbin/c", 0o100644), entry("/usr/sbin/d", 0o120777)])
         self.patch(rpmtrust, "_headers", lambda pkg: [head])
-        self.assertEqual(cv.package_programs("x"), ["/usr/sbin/a"])
+        self.assertEqual(cv.package_programs("x"), placed[2:])
 
     def test_after_an_installation_it_looks_again(self):
         a, b_ = self.file("a"), self.file("b")
@@ -329,7 +330,8 @@ class TheInstallations(Tree):
         self.patch(aptchain, "deb_manifest", lambda p, *a: dict(manifest))
         self.patch(aptchain, "signed_records", lambda certs, keys: {k: [{"sha256": "f" * 64}] for k in keys} if self.signed else {})
         self.patch(aptchain, "CACHE", str(self.d / "archives"))
-        self.patch(pkgseal, "anchor_certs", lambda seal: [])
+        self.certs = ["llave"]
+        self.patch(pkgseal, "anchor_certs", lambda seal: self.certs)
         self.patch(pkgseal, "load", dict)
         self.patch(pkgseal, "spool_dir", lambda: self.d / "spool")
         self.half, self.scripts = {}, []
@@ -408,6 +410,45 @@ class TheInstallations(Tree):
                 self.assertEqual(self.keys(), set())
                 self.assertTrue(self.i.refused(80 + n))
                 self.assertTrue(self.told[-1][1]["refused"])
+
+    def test_what_cannot_be_checked_yet(self):
+        """Ni se deja pasar entero ni se niega: se vuelve a mirar, y si acaba sin saberse, se dice una vez."""
+        self.certs = []
+        asked = []
+        self.patch(tpmusers, "verdict", lambda p: asked.append(p) or True)
+        self.start()
+        for _ in range(3):
+            self.i.find()
+        self.assertEqual((self.keys(), self.i.refused(70), self.told), (set(), False, []))
+        self.assertEqual((len(asked), list(self.i.later)), (2, [(70, 500)]), "no en cada vuelta")
+        self.certs = ["llave"]
+        self.i.later[70, 500] = (0.0, *self.i.later[70, 500][1:])
+        self.i.find()
+        self.assertEqual(self.keys(), {cg.PROC.pack(70, MANAGER, 500)}, "lo de antes no quedó por no firmado")
+        self.end()
+        self.i.look(1)
+        self.assertEqual((self.told, self.i.later), ([], {}))
+        self.i.files, self.certs = cv.Files(), []
+        for pid in (71, 72):
+            self.start(pid)
+            self.i.find()
+            self.end(pid)
+            self.i.look(2)
+        self.assertEqual([k["refused"] for _a, k in self.told], ["not checked: no repository keys yet"])
+        self.i.find()
+        self.i.look(3)
+        self.assertEqual((self.i.later, self.i.unsure), ({}, set()))
+
+    def test_the_wait_grows_with_what_it_cost(self):
+        for spent, wait in ((0.0, cv.TICK_S), (2.0, 38.0)):
+            with mock.patch.object(time, "monotonic", lambda: 100.0):
+                self.assertEqual(cv.again(100.0 - spent), 100.0 + wait)
+
+    def test_the_contents_of_a_package_are_not_unpacked(self):
+        asked = []
+        self.patch(aptchain, "deb_manifest", lambda p, need_conffiles=True: asked.append(need_conffiles))
+        cv.Files().debs([self.deb])
+        self.assertEqual(asked, [False])
 
     def test_another_program_with_the_lock(self):
         self.process(70, self.file("otro"), ("dpkg", "-i", self.deb))
@@ -559,6 +600,7 @@ class TheThread(Tree):
         self.keeper = types.SimpleNamespace(_event=lambda *a, **k: None, _core_window=lambda: self.applied.append(
             (dict(self.core.vouched), dict(self.core.pids))))
         self.v = cv.Vouch(self.keeper, self.core, str(self.proc))
+        self.addCleanup(self.v.wake.close)
         self.v.installs.locks = ()
         self.v.programs.relist = self.v.programs.look = lambda *a: None
         self.v.scripts.look = set
@@ -645,7 +687,6 @@ class TheThread(Tree):
         self.v.step = mock.Mock(side_effect=ValueError)
         self.v.wake.wait = lambda s: (waits.append(s), len(waits) > 2 and stop.set())
         self.v.run(stop)
-        self.addCleanup(self.v.wake.close)
         self.assertEqual(waits, [cv.TICK_S] * 3)
 
 
@@ -751,6 +792,17 @@ class WhatWakesIt(unittest.TestCase):
 
 
 class ASignedRpm(unittest.TestCase):
+    def test_before_there_are_keys(self):
+        with tempfile.NamedTemporaryFile(suffix=".rpm") as f:
+            files = cv.Files()
+            with mock.patch.object(rpmtrust, "repo_certs", lambda: []), self.assertRaises(cv.Unknown):
+                files.rpms([f.name])
+            self.assertEqual(files.seen, {})
+            with mock.patch.object(rpmtrust, "repo_certs", lambda: ["llave"]):
+                files.rpms([f.name])
+            with self.assertRaises(cv.Refused):
+                files.get(f.name)
+
     def test_a_file_that_is_not_one(self):
         with tempfile.NamedTemporaryFile(suffix=".rpm") as f:
             f.write(b"nada")

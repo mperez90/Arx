@@ -1,0 +1,112 @@
+"""Los programas BPF que cargó Arx, reconocidos por su identidad entre todos sus procesos.
+
+El gate publica los suyos (selfprotect.IDS_FILE). Los demás procesos de Arx también cargan: el guardián, un
+`arx guard` en marcha en otro servicio, una orden suelta. Cada uno apunta aquí lo que carga, al cargarlo: el id, el
+instante en que lo cargó el núcleo (bpf_prog_info.load_time) y el arranque. Los tres juntos no los repite ningún otro
+programa; el nombre no cuenta, porque lo elige quien carga. El fichero vive en el estado de Arx, donde solo escribe Arx.
+
+Quien carga retiene el cerrojo mientras carga y apunta, y quien pregunta lo toma para leer: un programa que ya se ve
+en el núcleo, o está apuntado, o quien pregunta espera a que lo esté.
+"""
+from __future__ import annotations
+
+import contextlib
+import errno
+import os
+import struct
+
+from arx import config
+
+FILE = "arx-own-programs.json"
+LOCK = "own_programs"
+WAIT_S = 2.0                 # al cerrojo, como mucho: cargar una protección no espera más por apuntarla
+BPF_PROG_GET_FD_BY_ID = 13
+_checked: set[tuple[str, int, int]] = set()     # (arranque, id, instante) que este proceso ya comprobó
+
+
+def boot_id() -> str:
+    from arx import obstime
+    return obstime._readings()[2]
+
+
+def identity(fd: int) -> tuple[int, int]:
+    """(id, instante de carga) del programa abierto en `fd`."""
+    from arx.modules import bpflsm
+    raw = bpflsm.obj_info(fd)
+    return struct.unpack_from("<I", raw, 4)[0], struct.unpack_from("<Q", raw, 40)[0]
+
+
+def _still(prog: int, when: int) -> bool | None:
+    """¿El programa `prog` de ahora es el que se cargó en `when`? None: el núcleo no deja pedirlo (los de Arx, con el
+    gate en marcha)."""
+    from arx.modules import bpflsm
+    try:
+        fd = bpflsm._sys(BPF_PROG_GET_FD_BY_ID, bpflsm._attr([(0, "I", prog)]))
+    except OSError as e:
+        return None if e.errno in (errno.EPERM, errno.EACCES) else False
+    except AttributeError:                       # un sistema sin bpf(2)
+        return False
+    try:
+        return identity(fd) == (prog, when)
+    except OSError:
+        return False
+    finally:
+        os.close(fd)
+
+
+def _read(boot: str) -> dict[int, int]:
+    d = config.read_json(config.state_dir() / FILE, {})
+    if not isinstance(d, dict) or d.get("boot") != boot or not isinstance(d.get("programs"), dict):
+        return {}
+    try:
+        return {int(p): int(w) for p, w in d["programs"].items()}
+    except (TypeError, ValueError):
+        return {}
+
+
+@contextlib.contextmanager
+def _held():
+    """El cerrojo, si se puede en WAIT_S; si no, se sigue sin él."""
+    with contextlib.ExitStack() as stack:
+        with contextlib.suppress(OSError, config.LockTimeout):
+            stack.enter_context(config.locked(LOCK, timeout=WAIT_S))
+        yield
+
+
+@contextlib.contextmanager
+def loading():
+    """Mientras un proceso de Arx carga un programa: da la función que apunta el que quedó en un descriptor. En el gate
+    no apunta nada: los suyos los publica él."""
+    from arx.modules import bpflsm, pkgdb
+
+    def seen(fd: int) -> None:
+        with contextlib.suppress(OSError, AttributeError, struct.error):
+            prog, when = identity(fd)
+            bpflsm.loaded.add(prog)
+            if not pkgdb.NO_PROCESSES:
+                _write(prog, when)
+
+    with contextlib.nullcontext() if pkgdb.NO_PROCESSES else _held():
+        yield seen
+
+
+def _write(prog: int, when: int) -> None:
+    boot = boot_id()
+    mine = {p: w for p, w in _read(boot).items() if _still(p, w) is not False}
+    mine[prog] = when
+    config.write_json(config.state_dir() / FILE, {"boot": boot, "programs": {str(p): w for p, w in sorted(mine.items())}})
+
+
+def known() -> set[int]:
+    """Los que siguen en el núcleo de los que apuntó cualquier proceso de Arx en este arranque, siga vivo o no."""
+    boot = boot_id()
+    with _held():
+        wrote = _read(boot)
+    out = set()
+    for prog, when in wrote.items():
+        if (boot, prog, when) not in _checked:
+            if _still(prog, when) is False:
+                continue
+            _checked.add((boot, prog, when))
+        out.add(prog)
+    return out

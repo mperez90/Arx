@@ -69,7 +69,7 @@ _PCP = re.compile(r"/pmdas/bpftrace/pmdabpftrace\.python$")      # da a bpftrace
 
 
 def _env_files(path: str) -> list[str]:
-    """Los ficheros de un EnvironmentFile=, que admite comodines (systemd.exec): los lee en ese orden."""
+    """Los ficheros de variables de una unidad, que admiten comodines (systemd.exec): los lee en ese orden."""
     return sorted(glob.glob(path)) if glob.has_magic(path) else [path]
 
 

@@ -144,6 +144,7 @@ _ENTRIES = (
     StateFile("ai_verdicts.json", "ai.operator", lock="ai_operator"),
     StateFile("arx-bpf-ids.json", "selfprotect"),
     StateFile("arx-maintenance.slice", "service", shape="text"),
+    StateFile("arx-own-programs.json", "ownprogs", lock="own_programs"),
     StateFile("arx.service", "service", shape="text"),
     StateFile("arx.slice", "service", shape="text"),
     StateFile("audit-deferred.json", "pkgtx", run_overlay=True),

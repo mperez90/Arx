@@ -273,6 +273,8 @@ class TheReport(unittest.TestCase):
         levels = []
 
         def ask(cmd, attr):
+            if cmd != bpflsm.BPF_PROG_LOAD:                  # qué programa es: aquí no hay ninguno
+                raise bpflsm.BpfError(9, "")
             level, size, ptr = struct.unpack_from("<IIQ", attr, 24)
             levels.append(level)
             said = f"{'back-edge' + chr(10) if refused else ''}processed {cost} insns (limit 1000000) max_states 3\n".encode()
