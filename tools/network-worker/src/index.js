@@ -11,7 +11,7 @@ import { canaryHit, canaryLabel, dnsEcho, exportEchoes, myTickets, postTickets, 
 import { dayOf, takeAll } from "./counters.js";
 import { alerts, life, purgeLife, sweep, telegramHook, view, offers } from "./life.js";
 import { copy, restore } from "./backup.js";
-import { LOG_FILE, beatDays, cosign, isCosigned, logPage, prepare, purgeCosign, relayDelegation, signedHead, today,
+import { FEED_PAGE, LOG_FILE, beatDays, cosign, isCosigned, logPage, prepare, purgeCosign, relayDelegation, signedHead, today,
   withoutDays } from "./cosign.js";
 
 const MAX_BODY = 16 * 1024;
@@ -489,13 +489,14 @@ async function exportRows({ env, e }) {
 // el NAS no acepta conexiones de nadie. El Worker no lo interpreta ni lo firma: cada receptor verifica la firma de
 // dentro. `at` creciente por nombre: un sobre viejo repetido (dentro de los 300 s) no vuelve a una versión anterior.
 // Los tres nombres son índices firmados; los paneles y la piscina van además en páginas network-<familia>-<1..256>.json
-// (sin firmar: el índice firma el sha256 de cada una). Nombre estricto: sin ceros a la izquierda ni nada más.
+// (sin firmar: el índice firma el sha256 de cada una) y el feed sigue en network-<2..256>.json, firmadas. Nombre
+// estricto: sin ceros a la izquierda ni nada más.
 // 0.1.2 · canarios: el canal de los ecos (`canary.json`, índice firmado, y `canary-<k>.json`, sus páginas)
 const INDEXES = new Set(["network.json", "network-panels.json", "network-pool.json", "canary.json"]);
 const MASTER_FILES = new Set(["network-revocations.json"]);   // L3-3: solo los sube la maestra (otra ruta)
 const PAGE = /^(?:network-(?:panels|pool)|canary)-(?:[1-9]|[1-9][0-9]|1[0-9][0-9]|2[0-4][0-9]|25[0-6])\.json$/;
 const PAGE_TTL_S = 7 * DAY; // la autoridad resube cada pocas horas lo que sigue citando: lo que pasa de 7 días, sobra
-const isPublished = (name) => typeof name === "string" && (INDEXES.has(name) || PAGE.test(name));
+const isPublished = (name) => typeof name === "string" && (INDEXES.has(name) || FEED_PAGE.test(name) || PAGE.test(name));
 const isServed = (name) => isPublished(name) || MASTER_FILES.has(name) || LOG_FILE.test(name);
 const MAX_PUBLISHED = 1_900_000; // bytes; una fila de D1 admite 2 000 000
 const MAX_ROW = 1_990_000;
@@ -703,7 +704,7 @@ export async function purge(env, now) {
     env.DB.prepare("DELETE FROM nodes WHERE rx_at < ?1").bind(now - 90 * DAY),
     // solo páginas (un índice viejo no se borra nunca); GLOB distingue mayúsculas y no tiene comodines en «-» ni «_»
     env.DB.prepare("DELETE FROM published WHERE at < ?1 AND (name GLOB 'network-panels-[1-9]*.json' " +
-      "OR name GLOB 'network-pool-[1-9]*.json')").bind(now - PAGE_TTL_S),
+      "OR name GLOB 'network-pool-[1-9]*.json' OR name GLOB 'network-[1-9]*.json')").bind(now - PAGE_TTL_S),
   ]);
   try {
     // L3-2: los puntos de control viejos se van (las cadenas, su pk0 y su hora, se quedan siempre). En su lote: sin la

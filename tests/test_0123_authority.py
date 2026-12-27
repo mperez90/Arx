@@ -37,7 +37,7 @@ from arx import consensus, ed25519, jury  # noqa: E402
 DAY, HOUR = 86400, 3600
 # lo que el relevo publica: los tres de siempre y las páginas 1…256 de los paneles y de la piscina, sin ceros a la izquierda
 PUBLISHED_NAME = re.compile(r"network\.json|network-panels\.json|network-pool\.json|"
-                            r"network-(?:panels|pool)-(?:[1-9]|[1-9][0-9]|1[0-9][0-9]|2[0-4][0-9]|25[0-6])\.json")
+                            r"network-(?:panels-|pool-|(?!1\.))(?:[1-9]|[1-9][0-9]|1[0-9][0-9]|2[0-4][0-9]|25[0-6])\.json")
 T0 = 1_766_000_000 - 1_766_000_000 % DAY + 12 * HOUR      # mediodía UTC
 NOWHERE = lambda *a, **k: []  # noqa: E731 - las pruebas no resuelven nombres
 
@@ -1298,7 +1298,7 @@ class Publishing(unittest.TestCase):
         for name, field in (("network.json", "feed"), ("network-panels.json", "panels"), ("network-pool.json", "pool")):
             self.assertLessEqual(epoch(self.w.published(name, field)["issued"]), self.w.t, name)   # ISO en UTC
 
-    def test_the_channel_carries_only_the_newest_items_the_hosts_will_read(self):
+    def test_each_page_carries_the_items_the_hosts_will_read(self):
         from arx.modules import vaccines
         self.assertEqual(authority.MAX_ITEMS, getattr(vaccines, "NETWORK_MAX_ITEMS", authority.MAX_ITEMS))
         self.w.ready_for_a_report()
@@ -1314,7 +1314,8 @@ class Publishing(unittest.TestCase):
             self.w.ready_for_a_report()
         with mock.patch.object(authority, "MAX_ITEMS", 2):
             self.w.cycle()
-        self.assertEqual(sorted(i["case_id"] for i in self.w.items()), sorted(cases[1:]))
+        self.assertEqual(sorted(i["case_id"] for i in self.w.items()), sorted(cases[:2]))
+        self.assertEqual([i["case_id"] for i in self.w.published("network-2.json", "feed")["items"]], cases[2:])
 
 
 # ── delegación, llave, modos y CLI ───────────────────────────────────────────

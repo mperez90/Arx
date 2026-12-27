@@ -24,7 +24,11 @@ const enc = new TextEncoder();
 export const RELAY_DELEGATION = "relay-delegation.json";   // guardada en `published`; se sirve dentro de cada índice
 const DELEGATION_MAX_S = 30 * DAY;
 const DOCS = { "network.json": "feed", "network-panels.json": "panels", "network-pool.json": "pool" };
-export const isCosigned = (name) => Object.hasOwn(DOCS, name);
+// el feed sigue en network-2.json…, cada página con sus dos firmas
+export const FEED_PAGE = /^network-([2-9]|[1-9][0-9]|1[0-9][0-9]|2[0-4][0-9]|25[0-6])\.json$/;
+const partOf = (name) => (typeof name !== "string" ? null
+  : Object.hasOwn(DOCS, name) ? DOCS[name] : FEED_PAGE.test(name) ? "feed" : null);
+export const isCosigned = (name) => partOf(name) !== null;
 
 // Las reglas de antigüedad de jury/authority, con los datos del relevo: cuenta los días por la llegada de cada latido.
 const RULES = { prod: { age: 14 * DAY, days: 9 }, lab: { age: 600, days: 1 } };
@@ -429,8 +433,10 @@ async function reviewer(env, overruled, now) {
   return rev && Array.isArray(rev.reviewer_revoked) && rev.reviewer_revoked.includes(d.reviewer_key) ? null : d.reviewer_key;
 }
 
-async function checkFeed(env, feed, now) {
-  if (feed.kind !== "network-feed" || !Array.isArray(feed.items)) return { ok: false, why: "feed" };
+async function checkFeed(env, feed, now, _step, name) {
+  const page = FEED_PAGE.exec(name);
+  if (feed.kind !== (page ? "network-feed-page" : "network-feed") || (page && feed.page !== Number(page[1])) ||
+      !Array.isArray(feed.items)) return { ok: false, why: "feed" };
   const items = feed.items.filter((i) => isObj(i) && HEX64.test(i.case_id || ""));
   if (items.length !== feed.items.length) return { ok: false, why: "feed items" };
   const who = await reviewer(env, feed.overruled, now);
@@ -563,7 +569,7 @@ async function tail(env) {
 async function opened(env, name, body, authority, now) {
   const s = await signer(env);
   const delegation = s ? await delegationFor(env, s, now) : null;
-  const sealed = body[DOCS[name]];
+  const sealed = body[partOf(name)];
   const more = {};
   const inner = delegation && authority ? await unsealWith(sealed, authority, more) : null;
   return inner && inner.net === env.NET ? { s, delegation, bytes: more.bytes, inner } : null;
@@ -575,7 +581,7 @@ export async function prepare(env, name, body, authority, now) {
   try {
     const o = await opened(env, name, body, authority, now);
     if (!o) return null;
-    const { ok, why, pending = 0, out = [], kept = [] } = await CHECKS[DOCS[name]](env, o.inner, now, true);
+    const { ok, why, pending = 0, out = [], kept = [] } = await CHECKS[partOf(name)](env, o.inner, now, true, name);
     return { ok, pending, out: out.length, kept: kept.slice(0, ENTRIES_PER_CALL), ...(ok ? {} : { why }) };
   } catch (err) {
     if (missing(err)) return null;
@@ -590,7 +596,7 @@ export async function cosign(env, name, body, authority, now) {
     const { s, delegation, bytes, inner } = o;
     const doc = hex(await sha256(bytes));
     let rows = await tail(env);
-    const res = await CHECKS[DOCS[name]](env, inner, now, false);
+    const res = await CHECKS[partOf(name)](env, inner, now, false, name);
     const last = rows[rows.length - 1] || { n: 0, h: await genesis(env.NET) };
     let entry = [...rows].reverse().find((r) => r.name === name && r.doc === doc);
     let add = null;

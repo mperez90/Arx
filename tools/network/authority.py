@@ -59,7 +59,7 @@ import attest_roots  # noqa: E402
 import overrule  # noqa: E402
 import publiclog  # noqa: E402
 import relaycopy  # noqa: E402
-from arx import attest, attest_aws, attest_x509, consensus, ed25519, jury, sealbox, tpmek, x509min  # noqa: E402
+from arx import attest, attest_aws, attest_x509, consensus, ed25519, jury, relaylog, sealbox, tpmek, x509min  # noqa: E402
 
 HOUR, DAY = 3600, 86400
 CYCLE_S = 600
@@ -69,8 +69,12 @@ PUT_PATH, PREPARE_PATH = "/network/v1/put", "/network/v1/prepare"   # 0.1.3: el 
 PREPARE_CASES = 8                    # los casos de cada trozo que el relevo comprueba antes de publicar un índice
 PREPARE_AGAIN, PREPARE_CALLS = 12, 120   # peticiones por trozo y por índice; lo que quede, en el ciclo siguiente
 PUBLISH_REFRESH_S = 6 * 3600          # aunque nada cambie: si el relevo pierde lo guardado, vuelve en horas
-MAX_FEED_BYTES = 1_200_000            # lo que ocupa el feed publicado: los resultados más recientes que quepan
-MAX_ITEMS = 200                       # los hosts leen como mucho estos (vaccines.NETWORK_MAX_ITEMS): los más recientes
+MAX_FEED_BYTES = 800_000              # lo que ocupa cada página del feed: el relevo comprueba una llena en una petición
+MAX_ITEMS = 200                       # y sus resultados: los hosts leen como mucho estos (vaccines.NETWORK_MAX_ITEMS)
+FEED_PAGES = 128                      # páginas del feed (vaccines.NETWORK_MAX_PAGES)
+FEED_WAIT_S = 14 * DAY                # lo que un resultado aprobado espera a publicarse
+FEED_FAILS = 3                        # páginas que pueden fallar en un ciclo antes de dejar el resto para el siguiente
+URGENCY = {"c2": 0, "beacon": 1, "origin": 2, "repeat": 3}
 OVERRULE_ROOM = 1024                  # lo que ocupa, como mucho, la firma de quien revisó un caso con vetos
 PAGE = 500
 MAX_PAGES = 200                      # por ciclo: lo que no quepa, al siguiente (el cursor no se pierde)
@@ -89,7 +93,7 @@ MAX_DELEGATION = timedelta(days=30)
 # la pública maestra que lleva cada Arx (vaccines.ASL_PUBKEY): la delegación tiene que estar firmada con su privada
 PAGE_MAX = 1_500_000                  # toda página pesa menos que esto (estricto); el relevo admite 1,9 MB por fichero
 PANELS_PAGE, POOL_PAGE = "network-panels-{}.json", "network-pool-{}.json"
-_PAGE_FILE = re.compile(r"(?:network-(panels|pool)|(canary))-([1-9][0-9]*)\.json")
+_PAGE_FILE = re.compile(r"(?:network-(panels|pool)|(canary)|network)-([1-9][0-9]*)\.json")
 # 0.1.2 · canarios con eco externo (DevelopDocs/coord/0.1.2-canarios-diseno.md): el relevo sella cada eco para la caja de
 # su canario; aquí se exporta (sin poder abrir nada), se firma el índice y se publica por cubos del tid
 CANARY_EXPORT_PATH = "/canary/v1/export"
@@ -147,7 +151,7 @@ CREATE TABLE IF NOT EXISTS cases(case_id TEXT PRIMARY KEY, node TEXT NOT NULL, r
   at INTEGER NOT NULL, seen_at INTEGER NOT NULL, target TEXT, kind TEXT, reporter TEXT, status TEXT NOT NULL,
   report TEXT, reason TEXT, drawn_at INTEGER, round INTEGER, randomness TEXT, pool_h INTEGER, pool_root TEXT, pool_size INTEGER,
   pool_asns INTEGER, n INTEGER, panel TEXT, recused TEXT, deadline INTEGER, approved_at INTEGER, drand_failed_at INTEGER,
-  corroboration TEXT);
+  corroboration TEXT, published_at INTEGER, feed_page INTEGER, item TEXT);
 CREATE INDEX IF NOT EXISTS cases_status ON cases(status);
 CREATE INDEX IF NOT EXISTS cases_target ON cases(target);
 CREATE TABLE IF NOT EXISTS votes(case_id TEXT NOT NULL, juror TEXT NOT NULL, verdict TEXT NOT NULL, body TEXT NOT NULL,
@@ -172,6 +176,10 @@ CREATE TABLE IF NOT EXISTS ek_challenges(node TEXT NOT NULL, id TEXT NOT NULL, e
 # que la autoridad viera el caso (inventarla después ya no vale). Se guardan 4 días.
 OBS_KEEP_S = 4 * DAY
 # estados de un caso: waiting (esperando su sorteo) → drawn (jurado votando) → approved | escalated | rejected
+
+
+def _item_ttl(kind: str) -> int:
+    return jury.BEACON_ITEM_TTL_S if kind == "beacon" else jury.ITEM_MAX_TTL_S
 
 
 def _iso(t: int) -> str:
@@ -490,6 +498,11 @@ class Store:
         if not any(c["name"] == "corroboration" for c in self.db.execute("PRAGMA table_info(cases)")):
             # 0.1.2 · el jurado de latidos: los informes que corroboran un caso «beacon» (case_id y hash)
             self.db.execute("ALTER TABLE cases ADD COLUMN corroboration TEXT")
+        if not any(c["name"] == "item" for c in self.db.execute("PRAGMA table_info(cases)")):
+            # 0.1.3 · las páginas del feed: lo ya aprobado cuenta como publicado entonces, y conserva su caducidad
+            for column, kind in (("published_at", "INTEGER"), ("feed_page", "INTEGER"), ("item", "TEXT")):
+                self.db.execute(f"ALTER TABLE cases ADD COLUMN {column} {kind}")
+            self.db.execute("UPDATE cases SET published_at = approved_at WHERE status = 'approved'")
         have = {c["name"] for c in self.db.execute("PRAGMA table_info(nodes)")}
         for column, kind in (("att_state", "TEXT NOT NULL DEFAULT 'unverified'"), ("att_provider", "TEXT"),
                              ("att_country", "TEXT"), ("att_inst", "TEXT"), ("att_why", "TEXT")):
@@ -1253,7 +1266,8 @@ class Authority:
         return {r["juror"]: json.loads(r["body"]) for r in self.store.all("SELECT * FROM votes WHERE case_id = ?", case_id)}
 
     def _close(self, case_id: str, status: str, reason: str | None) -> None:
-        self.store.db.execute("UPDATE cases SET status = ?, reason = ?, approved_at = ? WHERE case_id = ?",
+        self.store.db.execute("UPDATE cases SET status = ?, reason = ?, approved_at = ?, published_at = NULL, "
+                              "feed_page = NULL, item = NULL WHERE case_id = ?",
                               (status, reason, int(self.clock()) if status == "approved" else None, case_id))
         self.log(f"case {case_id[:12]}: {status}{f' ({reason})' if reason else ''}")
 
@@ -1585,13 +1599,13 @@ class Authority:
             some = cases[i:i + PREPARE_CASES]
             mine = {c["case_id"]: by[c["case_id"]] for c in some if c["case_id"] in by}
             part = {**body, field: some, **({"overruled": {"delegation": extra, "cases": mine}} if mine else {})}
-            out.append(({"delegation": delegation, publiclog.PARTS[name]: consensus.seal(part, self.secret)},
+            out.append(({"delegation": delegation, publiclog.part_of(name): consensus.seal(part, self.secret)},
                         {c["case_id"]: hashlib.sha256(_canonical([c, mine.get(c["case_id"])])).hexdigest() for c in some}))
         return out
 
     def _send(self, name: str, data: bytes, parts) -> dict:
         """Al relevo, en crudo si ya se sabe que lo entiende (lo dijo al firmar un índice); si no, dentro del sobre."""
-        index, canary = name in publiclog.PARTS, name.startswith("canary-")
+        index, canary = publiclog.part_of(name) is not None, name.startswith("canary-")
         if self.store.meta("relay:raw") and not canary:
             if index:
                 self._prepare(name, parts() if parts else [])
@@ -1677,46 +1691,121 @@ class Authority:
         return out
 
     def items(self) -> list[dict]:
+        """Lo que se publica, entero y sin sus páginas."""
+        return sorted((i for page in self.feed_pages() for i in page), key=lambda i: i["case_id"])
+
+    def _item(self, c) -> dict | None:
+        """Lo que se publica de un caso aprobado, sin su caducidad. Se decide una vez, con los datos de su aprobación; None
+        si los nodos no lo aceptarían."""
+        if c["item"]:
+            return json.loads(c["item"])
+        drawn = json.loads(c["panel"])
+        keys = [p["node"] for p in drawn]
+        verified = sorted(p["node"] for p in drawn if p.get("v") in jury.VERIFIED)
+        votes = {r["juror"]: r for r in self.store.all("SELECT * FROM votes WHERE case_id = ?", c["case_id"])}
+        obs_ok = self._obs_ok(c, {k: json.loads(r["body"]) for k, r in votes.items()}, strict=not self._review_relaxed(c))
+        item = {"ctx": "arx-network-item-v1", "net": self.net, "case_id": c["case_id"],
+                "target": {"type": "ip", "value": c["target"]}, "kind": c["kind"],
+                "reporter": {"node": c["node"], "report_hash": c["report_hash"]},
+                "draw": {"chain": jury.DRAND_CHAIN, "round": c["round"], "randomness": c["randomness"],
+                         "pool_root": c["pool_root"], "pool_size": c["pool_size"], "n": c["n"],
+                         "need": jury.need(c["n"], self.net),
+                         # rc12: qué jurados eran nodos verificados (solo si alguno: lo de antes no cambia)
+                         **({"verified": verified} if verified else {}),
+                         # L3-3: en un «beacon», qué beacon_here estaban comprometidos antes del caso (cada Arx
+                         # que recibe el ítem solo cuenta esos)
+                         **({"obs_ok": sorted(obs_ok)} if obs_ok is not None else {})},
+                "panel": keys,
+                # un veto descartado por la revisión humana no viaja: quien lo dio cuenta como «no confirmó»
+                "votes": [json.loads(votes[k]["sealed"]) for k in keys
+                          if k in votes and votes[k]["verdict"] != "veto"]}
         now = int(self.clock())
-        out, room = [], MAX_FEED_BYTES * 3 // 4                  # dentro del sobre va en base64
-        newest = self.store.all("SELECT * FROM cases WHERE status = 'approved' AND approved_at > ? "
-                                "ORDER BY approved_at DESC, case_id LIMIT ?", now - jury.ITEM_MAX_TTL_S, MAX_ITEMS)
-        for c in newest:
-            if c["target"] in self.never:
+        ip, why = jury.verify_item({**item, "expires": now + _item_ttl(c["kind"])}, self.net, now, consensus.unseal)
+        if not ip:  # nunca se publica lo que los propios nodos rechazarían
+            self.log(f"case {c['case_id'][:12]} not published: {why}")
+            return None
+        with self.store.tx():
+            self.store.db.execute("UPDATE cases SET item = ? WHERE case_id = ?",
+                                  (json.dumps(item, sort_keys=True), c["case_id"]))
+        return item
+
+    def _feed_rows(self, never=()) -> tuple[list, list]:
+        """Los casos aprobados que cuentan hoy (salvo los de `never`): los publicados que no han caducado y los que
+        esperan sitio, en su orden."""
+        now = int(self.clock())
+        rows = [c for c in self.store.all("SELECT * FROM cases WHERE status = 'approved' AND "
+                                          "COALESCE(published_at, approved_at) > ?", now - FEED_WAIT_S)
+                if c["target"] not in never
+                and (c["published_at"] is None or c["published_at"] + _item_ttl(c["kind"]) > now)]
+        # los que ya tienen página, primero: conservan la suya
+        return (sorted((c for c in rows if c["published_at"] is not None),
+                       key=lambda c: (c["feed_page"] is None, c["published_at"], c["case_id"])),
+                sorted((c for c in rows if c["published_at"] is None),
+                       key=lambda c: (URGENCY.get(c["kind"], len(URGENCY)), c["approved_at"], c["case_id"])))
+
+    def feed_pages(self) -> list[list[dict]]:
+        """Lo que se publica, repartido en páginas. Un resultado publicado sigue en su página hasta que caduca, y su
+        caducidad cuenta desde que se publicó; uno nuevo entra en la primera con sitio, los más urgentes antes. La
+        primera página existe siempre."""
+        now, limit = int(self.clock()), MAX_FEED_BYTES * 3 // 4  # dentro del sobre va en base64
+        room = [[limit, MAX_ITEMS] for _ in range(FEED_PAGES)]
+        pages: list[list[dict]] = [[] for _ in range(FEED_PAGES)]
+        published, waiting = self._feed_rows(self.never)
+        placed = []
+        for c in published + waiting:
+            item = self._item(c)
+            if item is None:
                 continue
-            drawn = json.loads(c["panel"])
-            keys = [p["node"] for p in drawn]
-            verified = sorted(p["node"] for p in drawn if p.get("v") in jury.VERIFIED)
-            votes = {r["juror"]: r for r in self.store.all("SELECT * FROM votes WHERE case_id = ?", c["case_id"])}
-            obs_ok = self._obs_ok(c, {k: json.loads(r["body"]) for k, r in votes.items()},
-                                  strict=not self._review_relaxed(c))
-            item = {"ctx": "arx-network-item-v1", "net": self.net, "case_id": c["case_id"],
-                    "target": {"type": "ip", "value": c["target"]}, "kind": c["kind"],
-                    "expires": c["approved_at"] + (jury.BEACON_ITEM_TTL_S if c["kind"] == "beacon"
-                                                   else jury.ITEM_MAX_TTL_S),
-                    "reporter": {"node": c["node"], "report_hash": c["report_hash"]},
-                    "draw": {"chain": jury.DRAND_CHAIN, "round": c["round"], "randomness": c["randomness"],
-                             "pool_root": c["pool_root"], "pool_size": c["pool_size"], "n": c["n"],
-                             "need": jury.need(c["n"], self.net),
-                             # rc12: qué jurados eran nodos verificados (solo si alguno: lo de antes no cambia)
-                             **({"verified": verified} if verified else {}),
-                             # L3-3: en un «beacon», qué beacon_here estaban comprometidos antes del caso (cada Arx
-                             # que recibe el ítem solo cuenta esos)
-                             **({"obs_ok": sorted(obs_ok)} if obs_ok is not None else {})},
-                    "panel": keys,
-                    # un veto descartado por la revisión humana no viaja: quien lo dio cuenta como «no confirmó»
-                    "votes": [json.loads(votes[k]["sealed"]) for k in keys
-                              if k in votes and votes[k]["verdict"] != "veto"]}
-            ip, why = jury.verify_item(item, self.net, now, consensus.unseal)
-            if not ip:  # nunca se publica lo que los propios nodos rechazarían
-                self.log(f"case {c['case_id'][:12]} not published: {why}")
+            since = c["published_at"] if c["published_at"] is not None else now
+            item["expires"] = since + _item_ttl(c["kind"])
+            size = len(_canonical(item)) + OVERRULE_ROOM
+            if size > limit:
+                self.log(f"case {c['case_id'][:12]} not published: {size} bytes")
                 continue
-            room -= len(_canonical(item)) + OVERRULE_ROOM
-            if room < 0:                                        # los más recientes, hasta donde quepa
-                self.log(f"feed full: {len(out)} of {len(newest)} results published, the most recent ones")
+            own = [c["feed_page"]] if c["feed_page"] is not None and c["feed_page"] <= FEED_PAGES else []
+            k = next((k for k in (*own, *range(1, FEED_PAGES + 1)) if room[k - 1][0] >= size and room[k - 1][1]), None)
+            if k is None:
+                self.log(f"feed full: {len(waiting)} result(s) waiting for a place")
                 break
-            out.append(item)
-        return sorted(out, key=lambda i: i["case_id"])
+            room[k - 1][0] -= size
+            room[k - 1][1] -= 1
+            pages[k - 1].append(item)
+            if (since, k) != (c["published_at"], c["feed_page"]):
+                placed.append((since, k, c["case_id"]))
+        with self.store.tx():
+            self.store.db.executemany("UPDATE cases SET published_at = ?, feed_page = ? WHERE case_id = ? "
+                                      "AND status = 'approved'", placed)
+            self.store.db.execute("UPDATE cases SET item = NULL WHERE item IS NOT NULL AND "
+                                  "COALESCE(published_at, approved_at) <= ?", (now - FEED_WAIT_S,))
+        while len(pages) > 1 and not pages[-1]:
+            pages.pop()
+        return [sorted(page, key=lambda i: i["case_id"]) for page in pages]
+
+    def _publish_feed(self, delegation: dict) -> None:
+        """Las páginas del feed, cada una con sus dos firmas. La primera (`network.json`) lleva además el serial de las
+        otras, si las hay, y va la última y siempre: cada Arx baja solo las páginas que cambiaron, y una que no subió se
+        repite en el ciclo siguiente."""
+        docs, serials = [], []
+        for k, items in reversed(list(enumerate(self.feed_pages(), 1))):
+            signed = self._overruled(items)
+            kind = {"ctx": "arx-network-feed-v1", "net": self.net,
+                    **({"kind": "network-feed"} if k == 1 else {"kind": "network-feed-page", "page": k})}
+            feed = self._sealed("feed" if k == 1 else f"feed-{k}", {
+                **kind, "items": items, **({"overruled": signed} if signed else {}),
+                **({"pages": serials[::-1]} if k == 1 and serials else {})})
+            serials.append(self.store.meta(f"signed:feed-{k}")["serial"] if k > 1 else 0)
+            rev = self.revocations() if k == 1 else None
+            docs.append((relaylog.feed_name(k), {"delegation": delegation, "feed": feed,
+                                                 **({"revocations": rev} if rev else {})}, kind, items, signed))
+        failed = 0
+        for name, doc, kind, items, signed in docs:
+            data = self._json(doc)
+            self._write(name, data)
+            if name != "network.json" and failed >= FEED_FAILS:  # un relevo caído: el resto, al ciclo siguiente
+                continue
+            failed += not self._relay(name, data, lambda n=name, k=kind, i=items, s=signed: self._parts(
+                delegation, n, k, "items", i, s))
+        self._drop_pages("feed", len(docs))
 
     def _overruled(self, items: list[dict]) -> dict:
         """Lo que firmó quien revisó los casos con vetos que se publican, con su delegación; vacío si no hay ninguno."""
@@ -1726,7 +1815,7 @@ class Authority:
         return {"delegation": who[0], "cases": cases} if who else {}
 
     def publish(self) -> None:
-        """Lo publicado, por familias y en este orden: el feed (acotado por MAX_ITEMS, por su cuenta); las páginas de los
+        """Lo publicado, por familias y en este orden: el feed (sus páginas y, después, la primera); las páginas de los
         paneles y, solo si subieron todas, su índice; las de la piscina y, solo si subieron todas, su índice. Si una
         familia falla se dice y se repite en el ciclo siguiente, sin detener a las demás.
 
@@ -1745,14 +1834,7 @@ class Authority:
             if self.store.meta(key) != value:
                 with self.store.tx():
                     self.store.set_meta(key, value)
-        items = self.items()
-        signed = self._overruled(items)
-        kind = {"ctx": "arx-network-feed-v1", "kind": "network-feed", "net": self.net}
-        feed = self._sealed("feed", {**kind, "items": items, **({"overruled": signed} if signed else {})})
-        rev = self.revocations()
-        data = self._json({"delegation": delegation, "feed": feed, **({"revocations": rev} if rev else {})})
-        self._write("network.json", data)
-        self._relay("network.json", data, lambda: self._parts(delegation, "network.json", kind, "items", items, signed))
+        self._publish_feed(delegation)
         if self.canary_zone:   # 0.1.2 · canarios: el canal de los ecos, su propia familia
             self.publish_canary(delegation)
         sealed, pages, held = self._panels()
@@ -1830,13 +1912,17 @@ class Authority:
         for name, data in pages.items():
             self._write(name, data)
         self._write(index_name, index_data)
-        for name in os.listdir(self.out):                       # las páginas que sobran de un reparto mayor
-            found = _PAGE_FILE.fullmatch(name)
-            if found and (found.group(1) or found.group(2)) == family and int(found.group(3)) > len(pages):
-                with contextlib.suppress(FileNotFoundError):
-                    os.unlink(os.path.join(self.out, name))
+        self._drop_pages(family, len(pages))
         if all(self._relay(name, data) for name, data in pages.items()):
             self._relay(index_name, index_data, parts)
+
+    def _drop_pages(self, family: str, last: int) -> None:
+        """Las páginas que sobran de un reparto mayor."""
+        for name in os.listdir(self.out):
+            found = _PAGE_FILE.fullmatch(name)
+            if found and (found.group(1) or found.group(2) or "feed") == family and int(found.group(3)) > last:
+                with contextlib.suppress(FileNotFoundError):
+                    os.unlink(os.path.join(self.out, name))
 
     # ── limpieza ─────────────────────────────────────────────────────────────
     def purge(self) -> None:
@@ -2085,12 +2171,15 @@ class Authority:
                      for r in self.store.all("SELECT * FROM cases WHERE status = 'escalated' ORDER BY seen_at")]
         attested = {f"{r['att_state']}:{r['att_provider'] or '-'}": r["n"] for r in self.store.all(
             "SELECT att_state, att_provider, COUNT(*) AS n FROM nodes GROUP BY att_state, att_provider")}
+        published, waiting = self._feed_rows()
+        feed = {"published": len(published), "waiting": len(waiting),
+                "oldest_waiting": min((c["approved_at"] for c in waiting), default=None)}
         return {"net": self.net, "last_cycle": self.store.meta("last_cycle"),
                 "nodes": self.store.one("SELECT COUNT(*) FROM nodes")[0], "attest": attested,
                 "versions": {r["version"]: r["n"] for r in self.store.all(
                     "SELECT version, COUNT(*) AS n FROM nodes WHERE last_seen > ? GROUP BY version ORDER BY version",
                     int(self.clock()) - 7 * DAY)},
-                "pool": dict(pool) if pool else None, "cases": counts, "escalated": escalated,
+                "pool": dict(pool) if pool else None, "cases": counts, "feed": feed, "escalated": escalated,
                 "public_log": self.public_log.status(), "relay_copy": self.copies.status()}
 
 

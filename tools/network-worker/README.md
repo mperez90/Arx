@@ -39,7 +39,7 @@ Bodies are limited to 16 KB (2 MiB for `/samples`).
 | `POST /network/v1/case` | `arx-req-v1` | Returns the signed report and its samples, each with the caller's key wrap or `null`. The caller must have sent a heartbeat. |
 | `POST /network/v1/vote` | `arx-vote-v1` | Stores a signed vote if the case exists, the juror sent a heartbeat in the last 2 days (otherwise `403 unknown node` / `403 stale node`) and is on that case's panel as the authority published it in `network-panels*.json` (otherwise `403 not on the panel`). One per (case, juror); at most 50 per juror and 100 per caller prefix per day, spent only by panel members. |
 | `POST /network/v1/export` | `arx-req-v1` | Only for `NAS_PUBKEY`: rows with `seq` above a cursor, per table, up to 500 each, without sample blobs. |
-| `POST /network/v1/publish` | `arx-publish-v1` | Only for `NAS_PUBKEY` (checked before the signature): stores `network.json`, `network-panels.json` or `network-pool.json` (signed indexes), or a page `network-panels-<k>.json` / `network-pool-<k>.json` with `k` in 1–256 and no leading zeros (each ≤ 1.9 MB, `sha256` checked, valid JSON). An older signed `at` than the stored one → 409, so a replayed envelope cannot roll a file back. |
+| `POST /network/v1/publish` | `arx-publish-v1` | Only for `NAS_PUBKEY` (checked before the signature): stores `network.json`, `network-panels.json` or `network-pool.json` (signed indexes), `network-<k>.json` with `k` in 2–256 (more pages of the feed, signed like an index), or a page `network-panels-<k>.json` / `network-pool-<k>.json` with `k` in 1–256 and no leading zeros (each ≤ 1.9 MB, `sha256` checked, valid JSON). An older signed `at` than the stored one → 409, so a replayed envelope cannot roll a file back. |
 | `POST /network/v1/anchor` | `arx-anchor-v1` | 0.1.2 (L3-2): the external anchor of each Arx's incident log. `kind: "genesis"` stores the public key the log's public seal starts with (`pk`, with `chain`, `seq`, `head`) the first time and never another one for that chain (`409 conflict`); at most 10 new chains per node, 40 per prefix and `MAX_ANCHORS_DAY` (5000) a day. `kind: "checkpoint"` stores `(seq, head)`: only from the node that registered the chain (`403`), only forwards (`409 stale`), at most one per 10 minutes (`429`). The Worker's arrival time is what counts. |
 | `GET /network/v1/anchor/<chain>` | – | That chain's genesis (`node`, `pk0`, `seq0`, `head0`, `rx_at`) and its last 500 checkpoints, or 404. No credentials (only hashes and a pseudonymous key). |
 | `GET /network/v1/anchor/node/<key>` | – | The chains a node registered (a log that started over shows up as a second chain). |
@@ -98,7 +98,9 @@ after 7 days, expired canaries (day granularity), expired counters and picked-up
 ## Second signature (0.1.3)
 
 An index (`network.json`, `network-panels.json`, `network-pool.json`) needs two signatures: the authority's and this
-relay's. The master key delegates each one separately, so neither is enough alone.
+relay's. The master key delegates each one separately, so neither is enough alone. The feed goes on in `network-<k>.json`
+when it takes more than one page: each page has both signatures and its own entry in the log, and its signed text says
+which page it is.
 
 - **What it checks.** The pool snapshot lists nodes it has heard, from the network it saw, on enough different days, and
   there is one snapshot per hour. For each case it repeats the draw (`src/jury.js`, the same rules as

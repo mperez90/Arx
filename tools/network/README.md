@@ -163,13 +163,19 @@ ni el VPS aceptan conexiones. `--no-publish` solo los deja en `--out`.
 - **Qué se publica:** tres índices firmados (`network.json`, `network-panels.json`, `network-pool.json`) y las páginas
   de los dos últimos (`network-panels-<b>.json`, `network-pool-<k>.json`). Las páginas no van firmadas: el índice firma
   el sha256 de sus bytes exactos. El relevo guarda cada fichero en una fila de ≤ 1,9 MB; las páginas, de menos de 1,5 MB.
+  - **Páginas del feed:** cuando los resultados vigentes no caben en `network.json`, siguen en `network-<k>.json`
+    (`k` de 2 a 128, 800 KB cada una), cada una con sus dos firmas. `network.json` conserva su formato y, si hay más,
+    trae en `pages` el serial de cada una: cada Arx baja solo las que cambiaron. Un resultado publicado conserva su
+    página hasta que caduca, y caduca a contar desde que se publicó. Con 1.000 nodos hay sitio para unos 5.000
+    resultados a la vez, el doble de los que su cupo de sorteos deja vigentes. `status` lo enseña en `feed`:
+    `published`, `waiting` y `oldest_waiting`; los que esperan entran por urgencia y por hora de aprobación.
   - **Paneles:** `B` cubos (potencia de 2 de 1 a 256, la menor con la que todas las páginas caben). Cada caso va a la
     página de cada uno de sus jurados y a la de su `case_id` (`jury.bucket`): cada Arx baja la de su llave y las de sus
     informes. Si ni con 256 caben, se retienen los casos de plazo más lejano y el registro dice `panels overflow: N
     case(s) held`; la publicación nunca se salta.
-  - **Orden:** primero el feed; luego las páginas de los paneles y, solo si subieron todas, su índice; luego lo mismo
-    con la piscina. Un fallo en una familia se registra (`publish … failed`), se repite en el ciclo siguiente y no
-    detiene a las demás.
+  - **Orden:** primero el feed (sus páginas y al final `network.json`); luego las páginas de los paneles y, solo si
+    subieron todas, su índice; luego lo mismo con la piscina. Un fallo en una familia se registra (`publish … failed`),
+    se repite en el ciclo siguiente y no detiene a las demás.
   - **Si un índice no sube:** el relevo se queda con páginas nuevas bajo el índice viejo. Cada página se comprueba
     contra el hash que firma el índice, así que el cliente que lo baje en ese hueco ve que no cuadra, lo trata como
     «no disponible este ciclo» y reintenta en el siguiente: es un hueco de disponibilidad, nunca una mezcla de

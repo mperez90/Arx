@@ -81,6 +81,8 @@ export async function setup(over = {}, size = V.pool.length) {
   };
   s.feed = (items, now, more = {}) => s.index("network.json", "feed", { ctx: "arx-network-feed-v1", kind: "network-feed",
     items, ...more }, now);
+  s.feedPage = (page, items, now, more = {}, k = page) => s.index(`network-${k}.json`, "feed", {
+    ctx: "arx-network-feed-v1", kind: "network-feed-page", page, items, ...more }, now);
   // la copia del relevo, página a página, y ponerla: lo que hace la autoridad
   s.copy = async (now) => {
     const pages = [];

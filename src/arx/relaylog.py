@@ -18,6 +18,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+import re
 import time
 import urllib.error
 from dataclasses import dataclass, field
@@ -38,6 +39,15 @@ GAP_RETRY_S = 3600
 FORGET_S = 390 * 86400        # el relevo guarda 400 días: con más tiempo apagado, no hay con qué comparar
 MAX_PAGE_BYTES = 512 * 1024
 NAMES = ("network.json", "network-panels.json", "network-pool.json")
+FEED_PAGE = re.compile(r"network-([2-9]|[1-9][0-9]|1[0-9][0-9]|2[0-4][0-9]|25[0-6])\.json")   # las páginas del feed
+
+
+def feed_name(k: int) -> str:
+    return "network.json" if k == 1 else f"network-{k}.json"
+
+
+def known_name(name) -> bool:
+    return isinstance(name, str) and (name in NAMES or FEED_PAGE.fullmatch(name) is not None)
 
 
 @dataclass
@@ -82,7 +92,7 @@ def walk(start_n: int, start_h: str, entries) -> dict[int, str] | None:
         return None
     heads, n, h = {start_n: start_h}, start_n, start_h
     for e in entries:
-        if not isinstance(e, list) or len(e) != 4 or e[0] != n + 1 or not _num(e[0]) or e[1] not in NAMES \
+        if not isinstance(e, list) or len(e) != 4 or e[0] != n + 1 or not _num(e[0]) or not known_name(e[1]) \
                 or not _hex64(e[2]) or not _num(e[3]):
             return None
         n, h = n + 1, link(h, n + 1, e[1], e[2], e[3])
@@ -313,6 +323,11 @@ def note_head(sealed, net: str, now: float) -> None:
 
 
 # ── los tramos que faltan ────────────────────────────────────────────────────
+def feed_url(url: str, k: int) -> str:
+    """…/network.json → …/network-<k>.json, en el mismo sitio que el índice configurado."""
+    return f"{url.rsplit('/', 1)[0]}/{feed_name(k)}"
+
+
 def page_url(url: str, k: int) -> str:
     """…/network.json → …/network-log-<k>.json, en el mismo sitio que el índice configurado."""
     return f"{url.rsplit('/', 1)[0]}/network-log-{k}.json"

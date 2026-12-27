@@ -97,16 +97,17 @@ test("cron: pages with at older than 7 days go; recent pages and the indexes (ho
   const env = makeEnv({ NAS_PUBKEY: nas.pub });
   const t8 = NOW - 8 * D;
   for (const name of ["network.json", "network-panels.json", "network-pool.json", "network-panels-1.json",
-    "network-panels-2.json", "network-pool-1.json", "network-pool-256.json"]) {
+    "network-panels-2.json", "network-pool-1.json", "network-pool-256.json", "network-2.json", "network-64.json"]) {
     assert.equal((await publish(env, name, `{"n": "${name}"}`, nas, t8)).status, 200, name);
   }
   // refreshed within the week: stays (the authority republishes every page it still references every few hours)
   assert.equal((await publish(env, "network-panels-1.json", '{"n": "fresh"}', nas, NOW - 7 * D + 1)).status, 200);
   assert.equal((await publish(env, "network-pool-2.json", '{"n": "edge"}', nas, NOW - 7 * D)).status, 200);
+  assert.equal((await publish(env, "network-64.json", '{"n": "fresh"}', nas, NOW - D)).status, 200);
 
   await worker.scheduled({ scheduledTime: NOW * 1000 }, env, {});
 
-  assert.deepEqual(names(env), ["network-panels-1.json", "network-panels.json", "network-pool-2.json",
+  assert.deepEqual(names(env), ["network-64.json", "network-panels-1.json", "network-panels.json", "network-pool-2.json",
     "network-pool.json", "network.json"]);
   const gone = await served(isolate(env), "network-panels-2.json");
   assert.equal(gone.status, 404);

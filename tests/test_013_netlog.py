@@ -354,13 +354,13 @@ class AuthorityAudit(unittest.TestCase):
             out = post(url, raw)
             if path == authority.PREPARE_PATH:
                 cases = self.w.relay.prepared[-1][1]
-                part = json.loads(base64.b64decode(cases[publiclog.PARTS[req["name"]]]["payload"]))
+                part = json.loads(base64.b64decode(cases[publiclog.part_of(req["name"])]["payload"]))
                 kept = [c["case_id"] for c in part.get("items", part.get("entries", []))]
                 return json.dumps({"ok": True, "relay": {"ok": True, "pending": 0, "out": 0, "kept": kept,
                                                          **(self.said or {})}}).encode()
-            if req.get("name") in relaylog.NAMES and path in (authority.PUT_PATH, authority.PUBLISH_PATH):
+            if relaylog.known_name(req.get("name")) and path in (authority.PUT_PATH, authority.PUBLISH_PATH):
                 index = json.loads(tail or req["body"])
-                doc = hashlib.sha256(base64.b64decode(index[publiclog.PARTS[req["name"]]]["payload"])).hexdigest()
+                doc = hashlib.sha256(base64.b64decode(index[publiclog.part_of(req["name"])]["payload"])).hexdigest()
                 self.relay.add(req["name"], doc, int(self.w.t))
                 n = len(self.relay.entries)
                 relay = {"ok": True, "out": 0, "pending": 0, "n": n, "head": self.relay.heads[n], **self.answer}
@@ -602,6 +602,25 @@ class RealRelay(unittest.TestCase):
             a.store.set_meta("log_audit", 0)
         a.public_log.audit()                                                   # y el repaso la lee entera
         self.assertEqual(a.status()["public_log"]["other_histories"], [])
+
+    def test_every_page_of_the_feed_has_both_signatures(self):
+        a = self.one_relay()
+        time.sleep(1.1)
+        a.feed_pages = lambda: [[], [], []]
+        a.cycle()
+        got = self.update()
+        self.assertTrue(got["ok"], (got, self.logs))
+        self.assertNotIn("pending", got)
+        self.assertEqual(set(vaccines._load()["network_pages"]), {"2", "3"})
+        for k in (2, 3):
+            with urllib.request.urlopen(f"{self.url}/vaccines/network-{k}.json", timeout=10) as r:  # noqa: S310 - 127.0.0.1
+                outer = json.loads(r.read())
+            d = consensus.unseal(outer["delegation"], MASTER_PUB)
+            now = datetime.now(timezone.utc)
+            seen = relaylog.check(outer, f"network-{k}.json", "feed", d, MASTER_PUB, "lab", {}, now)
+            self.assertEqual((seen.ok, seen.required, seen.why), (True, True, ""))
+            self.assertFalse(relaylog.check(outer, "network.json", "feed", d, MASTER_PUB, "lab", {}, now).ok)
+        self.assertEqual(a.status()["public_log"]["not_ours"], [])
 
     def test_with_a_new_key_the_master_orders_it(self):
         a = self.one_relay()

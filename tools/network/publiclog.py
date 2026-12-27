@@ -25,6 +25,12 @@ KEPT = 1000                   # y las últimas entradas que él conserva siempre
 SAID_MAX = 512
 PARTS = {"network.json": "feed", "network-panels.json": "panels", "network-pool.json": "pool"}
 
+
+def part_of(name: str) -> str | None:
+    """La parte firmada de un índice o de una página del feed (`network-2.json`…); None en lo demás."""
+    return PARTS.get(name) or ("feed" if relaylog.FEED_PAGE.fullmatch(name) else None)
+
+
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS log_mine(doc TEXT PRIMARY KEY, name TEXT NOT NULL, at INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS log_entries(n INTEGER PRIMARY KEY, name TEXT NOT NULL, doc TEXT NOT NULL, at INTEGER NOT NULL,
@@ -46,7 +52,7 @@ class PublicLog:
     # ── lo que sale de aquí ──────────────────────────────────────────────────
     def published(self, name: str, data: bytes) -> None:
         """Antes de subir un índice: su resumen, el mismo que apuntará el relevo."""
-        part = PARTS.get(name)
+        part = part_of(name)
         if part:
             doc = hashlib.sha256(base64.b64decode(json.loads(data)[part]["payload"])).hexdigest()
             with self.store.tx():
@@ -57,7 +63,7 @@ class PublicLog:
         """Lo que el relevo dijo de un índice. False si aún no lo sostiene entero: se vuelve a subir al ciclo siguiente
         (sus datos se completan solos: una ronda de drand que no pudo bajar, un voto que está entrando). Un índice sin
         esa respuesta vale mientras este relevo no haya firmado nunca y las dos firmas no se pidan (`required`)."""
-        if name not in PARTS:
+        if part_of(name) is None:
             return True
         if not isinstance(said, dict):
             if not required and not self.store.one("SELECT 1 FROM log_heads WHERE src = 'relay'"):

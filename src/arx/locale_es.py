@@ -7073,6 +7073,8 @@ ES = {
         'llave de la red retirada por ASL',
     '  Arx network    package {serial}  ·  last check {v}':
         '  red de Arx     paquete {serial}  ·  última comprobación {v}',
+    '                 still to arrive: page(s) {pages} (what they brought before stays in force)':
+        '                 por llegar: página(s) {pages} (lo que trajeron antes sigue en vigor)',
     'signed object that is not a vaccine package: discarded':
         'objeto firmado que no es un paquete de vacunas: descartado',
     'network channel package rejected: {why}':

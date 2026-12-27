@@ -167,7 +167,7 @@ class Parts(Case):
             if not url.endswith(authority.PREPARE_PATH):
                 return out
             name, doc = self.w.relay.prepared[-1]
-            part = consensus.unseal(doc[authority.publiclog.PARTS[name]], self.w.authority.pub)
+            part = consensus.unseal(doc[authority.publiclog.part_of(name)], self.w.authority.pub)
             cases = [c["case_id"] for c in part.get("items", part.get("entries", []))]
             self.sent.append((name, cases))
             return json.dumps({"ok": True, "relay": {"ok": True, "pending": 0, "out": 0,
@@ -195,21 +195,6 @@ class Parts(Case):
         self.kept = False                                       # si no avanza, para y sigue en el ciclo siguiente
         self.w.authority._prepare("network.json", parts)
         self.assertEqual(len(self.sent), 3)
-
-
-class Room(Case):
-    def test_the_feed_carries_the_most_recent_results_that_fit(self):
-        first, _ = self.judged(veto=False)
-        self.w.authority.approve(first)
-        self.w.t += 60
-        second, _ = self.judged(target="45.9.148.100", veto=False)
-        self.w.authority.approve(second)
-        self.assertEqual({i["case_id"] for i in self.w.authority.items()}, {first, second})
-        size = max(len(json.dumps(i)) for i in self.w.authority.items())
-        old, authority.MAX_FEED_BYTES = authority.MAX_FEED_BYTES, (size + authority.OVERRULE_ROOM) * 4 // 3 + 64
-        self.addCleanup(setattr, authority, "MAX_FEED_BYTES", old)
-        self.assertEqual([i["case_id"] for i in self.w.authority.items()], [second])
-        self.assertTrue(any("feed full: 1 of 2" in x for x in self.w.logs))
 
 
 if __name__ == "__main__":

@@ -121,6 +121,34 @@ test("foto, panel y resultado: lo que sus datos confirman sale firmado y encaden
   }
 });
 
+test("feed en varias páginas: cada una con su firma y su entrada, y cada documento en su nombre", async () => {
+  const s = await setup();
+  await s.delegate();
+  const drand = withDrand();
+  try {
+    await s.poolAt(H - 1, s.pool, T0 + 60);
+    const [a, b] = [await makeCase(s, 0), await makeCase(s, 1)];
+    await s.panels([a.entry, b.entry], drawTime(a.at) + 30);
+    const end = a.entry.deadline + 60;
+    const items = [a, b].map((c) => itemOf(c, castVotes(s, c, Array(5).fill("confirm")), end));
+    let r = await s.feedPage(2, [items[1]], end);
+    assert.deepEqual([r.status, r.body.relay.ok, r.body.relay.out], [200, true, 0]);
+    r = await s.feed([items[0]], end + 1, { pages: [end] });
+    assert.deepEqual([r.body.relay.ok, r.body.relay.out], [true, 0]);
+    const doc = await s.served("network-2.json");
+    const sign = inner(doc.relay.sign);
+    assert.deepEqual([sign.name, sign.doc, sign.ok, sign.out], ["network-2.json",
+      sha(Buffer.from(doc.feed.payload, "base64")), true, []]);
+    assert.deepEqual(doc.relay.log.entries.at(-1).slice(0, 2), [sign.entry, "network-2.json"]);
+    // la página 3 no se guarda como la 2, ni una página como la primera
+    assert.equal((await s.feedPage(3, [items[1]], end + 2, {}, 2)).body.relay.ok, false);
+    assert.equal((await s.feedPage(2, [], end + 3, { kind: "network-feed" })).body.relay.ok, false);
+    assert.equal((await s.feed([], end + 4, { kind: "network-feed-page", page: 1 })).body.relay.ok, false);
+  } finally {
+    drand.restore();
+  }
+});
+
 test("lo que sus datos no confirman queda fuera por su nombre, sin afectar a los demás", async () => {
   const s = await setup();
   await s.delegate();
