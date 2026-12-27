@@ -728,10 +728,10 @@ class TheGateStopsAfterTheGuard(unittest.TestCase):
 
 
 class TheWitnessScannerThread(unittest.TestCase):
-    """El hilo de la red del testigo: en cada vuelta, los apagados sin arranque y la vista desde fuera; un fallo en
-    una no deja sin la otra."""
+    """El hilo de la red del testigo: en cada vuelta, los apagados sin arranque, las auditorías del disco y la
+    vista desde fuera; un fallo en una no deja sin las otras."""
 
-    def test_each_round_does_both(self):
+    def test_each_round_does_all(self):
         import threading
         from arx.modules import witness_server as ws
         stop, calls = threading.Event(), []
@@ -741,12 +741,16 @@ class TheWitnessScannerThread(unittest.TestCase):
                 calls.append("apagados")
                 raise RuntimeError("una vuelta rota")
 
+            def audit_round(self):
+                calls.append("disco")
+                raise RuntimeError("otra")
+
             def scan_round(self):
                 calls.append("fuera")
                 if calls.count("fuera") == 2:
                     stop.set()
         ws.scanner_loop(W(), stop, every=0)
-        self.assertEqual(calls, ["apagados", "fuera", "apagados", "fuera"])
+        self.assertEqual(calls, ["apagados", "disco", "fuera"] * 2)
 
 
 class LookingWithoutReadingUnderHeld(t._Clean):
