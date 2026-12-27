@@ -3214,7 +3214,7 @@ configurar, y avisa cuando dos se contradicen.
 | Contraseñas | Cada acceso con contraseña, con el resultado que dio la `libcrypt` del sistema entre el principio de esa conexión y el acceso | `access_password_unmatched` |
 
 Los tres avisos son críticos y llegan por los canales de siempre; Arx no cierra nada por su cuenta. Las contraseñas se
-comparan dentro de la puerta del núcleo de Arx: ni la contraseña ni su resultado guardado se escriben, se imprimen ni se
+comparan dentro del gate de Arx: ni la contraseña ni su resultado guardado se escriben, se imprimen ni se
 envían.
 
 Un acceso solo se juzga con datos sanos por los dos lados. Los usuarios de un directorio (sssd, winbind), los códigos de
