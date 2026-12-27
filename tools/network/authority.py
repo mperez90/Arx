@@ -1416,8 +1416,8 @@ class Authority:
     def review(self, case_id: str) -> dict:
         """Un caso con vetos, para quien lo revisa: lo que dijo cada jurado y sus vetos firmados. No cambia nada."""
         case = self.store.one("SELECT * FROM cases WHERE case_id = ?", case_id)
-        if not case or case["status"] != "escalated":
-            raise ValueError("no escalated case with that id")
+        if not case or case["status"] not in ("escalated", "approved"):
+            raise ValueError("no escalated or published case with that id")
         keys = [p["node"] for p in json.loads(case["panel"])]
         against = [k for k, v in self._votes(case_id).items() if k in keys and v["verdict"] == "veto"]
         if not against:
@@ -1427,12 +1427,14 @@ class Authority:
 
     def approve(self, case_id: str, signed: dict | None = None) -> None:
         """La revisión humana aprueba un caso escalado. Si tiene vetos, con la firma de quien revisa sobre esos mismos
-        vetos (`signed`): viaja con lo publicado. Un veto descartado por la revisión cuesta un castigo."""
+        vetos (`signed`): viaja con lo publicado. Un veto descartado por la revisión cuesta un castigo. Uno ya publicado con
+        vetos se vuelve a firmar igual (otra llave de revisión): cambia la firma y nada más."""
         who = self.reviewer() if signed is not None else None
         with self.store.tx():
             case = self.store.one("SELECT * FROM cases WHERE case_id = ?", case_id)
-            if not case or case["status"] != "escalated":
-                raise ValueError("no escalated case with that id")
+            if not case or case["status"] not in ("escalated", "approved"):
+                raise ValueError("no escalated or published case with that id")
+            again = case["status"] == "approved"
             keys = [p["node"] for p in json.loads(case["panel"])]
             votes = {k: v for k, v in self._votes(case_id).items() if k in keys}
             result = jury.tally(keys, votes, case["n"], self.net, case["kind"], self._period(case),
@@ -1451,6 +1453,11 @@ class Authority:
                     raise ValueError(f"the review does not match this case: {why}")
                 self.store.db.execute("INSERT OR REPLACE INTO overruled(case_id, sealed, at) VALUES(?, ?, ?)",
                                       (case_id, json.dumps(signed, sort_keys=True), int(self.clock())))
+            elif again:
+                raise ValueError("that case is already published and has no vetoes to sign")
+            if again:
+                self._escalation_log({"case_id": case_id, "decision": "sign again"})
+                return
             self._close(case_id, "approved", f"review: {case['reason']}")
             for juror in result["vetoes"]:
                 self._strike(juror, case_id, "vote")

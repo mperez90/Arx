@@ -7,10 +7,12 @@ import hashlib
 import io
 import json
 import shutil
+import stat
 import sys
 import tempfile
 import unittest
 import urllib.error
+from unittest import mock
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path[:0] = [os.path.join(ROOT, "src"), os.path.join(ROOT, "tools", "network"), os.path.join(ROOT, "tests")]
@@ -35,7 +37,7 @@ class Copier:
 
     def __init__(self, clock):
         self.clock, self.key, self.log, self.asked, self.got, self.fail = clock, RELAY, [], [], [], None
-        self.prev, self.id, self.alter = "", "", lambda head: head
+        self.prev, self.id, self.alter, self.nodes = "", "", lambda head: head, 2
 
     def post(self, url, body):
         head, _, page = body.partition(b"\n")
@@ -55,7 +57,7 @@ class Copier:
         rows = json.dumps(self.log if k else ["node", "rows"]).encode()
         line = json.dumps(consensus.seal(self.alter(
             {"ctx": relaycopy.CTX, "net": "lab", "key": ed25519.public_key(self.key).hex(), "id": self.id, "at": self.at,
-             "k": k, "part": "log" if k else "nodes", "n": len(self.log) if k else 2, "prev": self.prev, "last": k == 1,
+             "k": k, "part": "log" if k else "nodes", "n": len(self.log) if k else self.nodes, "prev": self.prev, "last": k == 1,
              "sha256": sha(rows)}), self.key)).encode()
         self.prev = sha(line)
         return line + b"\n" + rows
@@ -124,10 +126,47 @@ class Daily(unittest.TestCase):
             self.copies.take()
         self.assertEqual(self.copies.names(), [])
 
+    def test_a_copy_that_knows_less_than_the_last_one_does_not_come_in(self):
+        self.told(3)
+        self.relay.log = [[3, "network.json", "x", T0, "h"]]
+        self.copies.daily()
+        kept = self.copies.names()
+        for nodes, log, why in ((0, self.relay.log, "no nodes"), (2, [[2, "network.json", "x", T0, "h"]], "behind the 3"),
+                                (2, [], "behind the 3")):
+            with self.subTest(why=why, log=log):
+                self.relay.nodes, self.relay.log = nodes, log
+                self.logs.clear()
+                for _ in range(5):                              # se intenta cada hora y se dice una vez
+                    self.now += DAY
+                    self.copies.daily()
+                self.assertLessEqual(len(self.logs), 1)
+                self.assertIn(why, self.copies.status()["refused"])
+                self.assertEqual(self.copies.names(), kept)
+                self.assertNotIn("next.part", os.listdir(self.copies.directory))
+        self.relay.nodes, self.relay.log = 1, [[4, "network.json", "x", T0, "h"]]
+        self.now += HOUR
+        self.copies.daily()
+        self.assertEqual(len(self.copies.names()), 2)
+        self.assertNotIn("refused", self.copies.status())
+
+    def test_a_new_network_starts_with_no_nodes(self):
+        self.relay.nodes = 0
+        for _ in range(3):
+            self.copies.daily()
+            self.now += DAY
+        self.assertEqual((len(self.copies.names()), self.logs), (3, []))
+
+    def test_the_folder_is_synced_after_the_copy(self):
+        synced = []
+        real = os.fsync
+        with mock.patch.object(relaycopy.os, "fsync", lambda fd: (synced.append(os.fstat(fd).st_mode), real(fd))[1]):
+            self.copies.take()
+        self.assertEqual([stat.S_ISDIR(m) for m in synced], [False, True])
+
     def test_restore_takes_what_the_log_says_after_the_copy(self):
-        self.told(2)
         self.relay.log = [[1, "network.json", "x", T0, "h"]]
         self.copies.take()
+        self.told(2)
         done = self.copies.restore()
         self.assertEqual(done["key"], RELAY_PUB)
         (first, _), (last, page) = self.relay.got
@@ -145,8 +184,8 @@ class Daily(unittest.TestCase):
             self.copies.restore()
 
     def test_with_another_key_the_log_starts_again(self):
-        self.told(3)
         self.copies.take()
+        self.told(3)
         self.relay.key = secret("relay-two")
         self.copies.restore(order={"payload": "", "sig": ""})
         self.assertEqual(self.relay.got[-1][0]["entries"], [])

@@ -1,14 +1,15 @@
 // 0.1.3 · La copia diaria del relevo. Lo que sabe por su cuenta (quién late y desde cuándo, los casos que ya comprobó, las
-// fotos de los que se están votando y el final del registro público) sale por páginas firmadas con su propia llave. La
-// autoridad las guarda sin poder escribirlas, y una base nueva las vuelve a poner.
+// fotos de los que se están votando, a quién avisa si un servidor calla, los canarios con eco y el final del registro
+// público) sale por páginas firmadas con su propia llave. La autoridad las guarda sin poder escribirlas, y una base nueva
+// las vuelve a poner. Los canales de aviso salen como están en D1, cifrados con ALERT_KEY, que solo tiene el relevo.
 //
 // Una página son dos líneas: la cabecera firmada {ctx, net, key, id, at, k, part, n, prev, last, sha256} y las filas, un JSON que
 // sale de D1 y vuelve a D1 tal cual. `sha256` es el de las filas y `prev` el de la cabecera anterior, así que una copia
 // se pone entera, en orden y sin mezclarla con otra.
 //
 // Se pone una copia firmada por la llave de hoy, de 48 horas como mucho, en una base cuyo registro público está vacío y
-// nunca más vieja que otra ya puesta. Con una orden de la maestra, que nombra la copia cabecera a cabecera, vale también
-// la que firmó la llave anterior.
+// nunca más vieja que otra ya puesta. Con una orden de la maestra, que nombra la copia cabecera a cabecera, vale la que
+// ella diga: la que firmó la llave anterior, o una más vieja que la última puesta.
 
 import { genesis, isCosigned, link, sealWith, signer } from "./cosign.js";
 import { CLOCK_SKEW_S, HEX64, HttpError, hex, isObj, sha256, unsealWith, utf8 } from "./envelope.js";
@@ -57,6 +58,19 @@ const PARTS = [
       `ORDER BY h DESC LIMIT ${POOLS_KEPT})) ORDER BY h LIMIT ?2)`,
     write: () => "INSERT OR IGNORE INTO pools (h, root, entries, bad, why, tried, rx_at) " +
       `SELECT ${columns(7).join(", ")} FROM json_each(?1)` },
+  // `owner` y `box`, tal cual: sin ALERT_KEY no dicen nada. El primer contacto de cada servidor vuelve a unirlo con su
+  // canal (src/life.js).
+  { name: "alerts", size: 400, first: "",
+    read: "SELECT json_group_array(json_array(node, owner, box, at)) AS rows, MAX(node) AS last, COUNT(*) AS n FROM " +
+      "(SELECT * FROM life_alerts WHERE node > ?1 ORDER BY node LIMIT ?2)",
+    write: () => `INSERT OR IGNORE INTO life_alerts (node, owner, box, at) SELECT ${columns(4).join(", ")} FROM json_each(?1)` },
+  // resúmenes y la pública de cada caja: ni el token ni con qué se abre un eco
+  { name: "canaries", size: 800, first: "",
+    read: "SELECT json_group_array(json_array(tid, pubid, box, exp_day, born_day)) AS rows, MAX(tid) AS last, " +
+      "COUNT(*) AS n FROM (SELECT * FROM canary_tokens WHERE tid > ?1 ORDER BY tid LIMIT ?2)",
+    write: () => "INSERT OR IGNORE INTO canary_tokens (tid, pubid, box, exp_day, born_day) " +
+      `SELECT ${columns(5).join(", ")} FROM json_each(?1)` },
+  // la última siempre: cierra la copia
   { name: "log", size: LOG_KEPT, first: 0,
     read: "SELECT json_group_array(json_array(n, name, doc, at, h)) AS rows, MAX(n) AS last, COUNT(*) AS n FROM " +
       "(SELECT * FROM (SELECT * FROM netlog WHERE n > ?1 ORDER BY n DESC LIMIT ?2) ORDER BY n)",
@@ -160,7 +174,7 @@ export const restore = ({ env, now, e, bad }) => ready(env, async (s) => {
   const st = await kept(env, "restore");
   const signs = s.pub.slice(0, 16);
   if (st && st.done === p.id) return Response.json({ ok: true, done: true, key: signs });
-  if (st && p.at < st.at) throw new HttpError(409, { error: "older than the last one" });
+  if (!order && st && p.at < st.at) throw new HttpError(409, { error: "older than the last one" });
   if (!order && await env.DB.prepare("SELECT 1 AS x FROM netlog LIMIT 1").first()) {
     throw new HttpError(409, { error: "this database has its own log" });
   }
@@ -180,7 +194,7 @@ export const restore = ({ env, now, e, bad }) => ready(env, async (s) => {
       todo.push(put(`UPDATE ${t} SET seq = seq + ?1 WHERE seq > 0 AND (SELECT MAX(seq) FROM ${t}) <= ?1`, floor),
         put("INSERT INTO floors (t, v) VALUES (?1, ?2) ON CONFLICT(t) DO UPDATE SET v = MAX(floors.v, excluded.v)", t, floor));
     }
-    todo.push(keep(env, "restore", { done: p.id, at: p.at }));
+    todo.push(keep(env, "restore", { done: p.id, at: Math.max(p.at, st ? st.at : 0) }));
   } else {
     // `at`: el de la última copia puesta entera, hasta que esta lo esté
     todo.push(put(part.write(), rows), keep(env, "restore", { id: p.id, k: p.k + 1, prev: mine, at: st ? st.at : 0 }));

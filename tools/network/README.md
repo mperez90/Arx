@@ -37,9 +37,12 @@ Mac y que la maestra delega igual que las otras. El relevo la acepta si nombra e
 2. La autoridad: copiar `src/` y `tools/` (ficheros nuevos en `tools/network/`: `publiclog.py`, `overrule.py`,
    `relaycopy.py` y `attest_roots.py`; en el arranque, `--reviewer-delegation`) y reiniciar. Tiene que poder salir a
    `cacerts.digicert.com`, a los servidores de certificados de los fabricantes de TPM y a `auth.<región>.oraclecloud.com`.
+   Hasta el paso 4 es normal que su registro diga cada hora `relay copy not taken`: el relevo aún no tiene llave con que
+   firmar la copia.
 3. Las llaves, en el Mac y de una vez: `python3 tools/vaccines/feed.py network-keys --out /ruta/segura`. Crea la del
    relevo (un fichero 0600) y la de revisión (en el Llavero), e imprime las líneas de `renew.conf`. Después, desde
-   `tools/network-worker`, `wrangler secret put RELAY_SIGN_KEY < /ruta/segura/arx-relay.key`.
+   `tools/network-worker`, `wrangler secret put RELAY_SIGN_KEY < /ruta/segura/arx-relay.key`, y borrar ese fichero (si se
+   quiere conservar, fuera de línea): su sitio es el secreto del relevo, y si se pierde se crea otra.
 4. Sus delegaciones: `RELAY_PUB`, `REVIEWER_PUB` y `REVIEWER_PATH` en `renew.conf` y una renovación
    (`renew-delegation.sh`), que entrega la primera al relevo y deja la segunda junto a la de la autoridad. Comprobar que
    `status` enseña `public_log.entry`, que `/vaccines/network.json` trae `relay` y que en `relay_copy` hay una copia.
@@ -68,8 +71,16 @@ Mac y que la maestra delega igual que las otras. El relevo la acepta si nombra e
 
 **Rehacer la base del relevo.** La autoridad guarda cada día en `<estado>/copies/` la copia que el relevo saca y firma
 (las siete últimas; `relay_copy` en `status`). Con ella la base nueva sigue el mismo día: antigüedad de los nodos, casos
-con su jurado, fotos y registro. Lo votado después de la copia llega otra vez con los latidos siguientes o caduca con su
-plazo.
+con su jurado, fotos, canales de aviso, canarios con eco y registro. Lo votado después de la copia llega otra vez con los latidos siguientes o caduca con su
+plazo. Una copia que sabe menos que la última guardada (sin nodos, o con el registro más corto) no entra: la autoridad lo
+dice una vez (`relay copy not kept`) y `relay_copy.refused` lo repite en `status`.
+
+Los canales de aviso van en la copia cifrados con `ALERT_KEY`, que solo tiene el relevo: el Worker que la reciba tiene que
+conservar ese secreto. Con otro, cada servidor tiene que dar su canal otra vez (`arx witness alerts`).
+
+**Primero, para la autoridad**: `docker compose stop` (en Docker, los `authority.py` de abajo van con
+`docker compose run --rm arx-red python3 -I /app/tools/network/authority.py …`) o
+`systemctl stop arx-authority.timer arx-authority.service`. Se arranca otra vez al terminar el último paso.
 
 1. `wrangler d1 create`, su id en `wrangler.toml`, `wrangler d1 migrations apply` (todas) y `wrangler deploy`.
 2. Antes de entregar ninguna delegación del relevo:
@@ -77,21 +88,23 @@ plazo.
        authority.py restore --state DIR --worker https://… --key /ruta/arx-network.key --net prod
 
    Lleva la última copia (o la de `--copy NOMBRE`), de 48 horas como mucho, y la parte del registro que vino después.
-3. `renew-delegation.sh`, para que el relevo tenga otra vez su delegación. En el ciclo siguiente la autoridad vuelve a
-   publicar todo y el registro continúa donde iba.
+3. `renew-delegation.sh`, para que el relevo tenga otra vez su delegación, y arrancar la autoridad. En su primer ciclo
+   vuelve a publicar todo y el registro continúa donde iba.
 
 **Con otra llave del relevo.** Hace falta si se perdió la llave, si `restore` dice que el registro no está completo aquí o
 si la base se recupera desde una copia de Cloudflare (Time Travel o un volcado). En ese último caso, **cambia la llave
 antes de abrir el tráfico**: detén la autoridad, pon el secreto nuevo y solo entonces recupera la base.
 
-1. La llave nueva, su secreto y el paso 1 de arriba.
+1. Con la autoridad parada, la llave nueva, su secreto y el paso 1 de arriba.
 2. La orden de la maestra, en el Mac, con el fichero de la copia y la pública de la llave **anterior**. Enseña de cuándo es
    y qué trae antes de firmar, y vale 24 horas (`--hours`):
 
        feed.py restore-order FICHERO.copy -o orden.json --net prod --relay-pub PUBLICA_ANTERIOR --keychain
 
-3. `authority.py restore … --copy FICHERO.copy --order orden.json`. El registro empieza otra vez con la llave nueva.
-4. `RELAY_PUB` con la pública nueva, `renew-delegation.sh`, y `feed.py revocations --revoke-relay-key` con la anterior.
+3. `authority.py restore … --copy FICHERO.copy --order orden.json`. El registro empieza otra vez con la llave nueva. La
+   orden sirve también para volver a una copia más vieja que la última puesta.
+4. `RELAY_PUB` con la pública nueva, `renew-delegation.sh`, `feed.py revocations --revoke-relay-key` con la anterior, y
+   arrancar la autoridad.
 
 ## La identidad de los servidores (0.1.3)
 
@@ -140,6 +153,7 @@ ni el VPS aceptan conexiones. `--no-publish` solo los deja en `--out`.
     authority.py review CASO --state DIR --file caso.json   # un caso con vetos: sacarlo para firmarlo en el Mac
     feed.py review caso.json -o firmado.json --keychain     # en el Mac: enseña el caso y sus vetos, pregunta y firma
     authority.py approve CASO --state DIR --review firmado.json
+                                                  # vale también para volver a firmar uno publicado (otra llave de revisión)
     authority.py reject CASO --reason "…" --state DIR   # también retira uno ya publicado
     authority.py pool --state DIR [--source DIR|URL]   # resumen de la foto y auditoría de lo publicado (ver abajo)
     authority.py rewind --state DIR               # si se reconstruye el relevo: volver a tirar de todo

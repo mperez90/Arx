@@ -64,6 +64,26 @@ class TwoSteps(Case):
         self.assertNotIn("overruled", self.feed())
         self.assertIsNone(self.w.authority.store.one("SELECT 1 FROM overruled"))
 
+    def test_a_published_case_can_be_signed_again(self):
+        cid, members = self.judged()
+        self.w.authority.approve(cid, self.w.reviewed(cid))
+        self.w.cycle()
+        row = "SELECT approved_at, status FROM cases WHERE case_id = ?"
+        strikes = "SELECT COUNT(*) AS n FROM penalties"
+        was = (dict(self.w.authority.store.one(row, cid)), self.w.authority.store.one(strikes)["n"])
+        self.w.t += 3600
+        again = self.w.reviewed(cid)
+        self.w.authority.approve(cid, again)
+        self.w.cycle()
+        self.assertEqual(self.feed()["overruled"]["cases"], {cid: again})
+        self.assertEqual((dict(self.w.authority.store.one(row, cid)), self.w.authority.store.one(strikes)["n"]), was)
+        with self.assertRaisesRegex(ValueError, "review " + cid):
+            self.w.authority.approve(cid)
+        clean, _ = self.judged(target="45.9.148.100", veto=False)
+        self.w.authority.approve(clean)
+        with self.assertRaisesRegex(ValueError, "no vetoes to sign"):
+            self.w.authority.approve(clean)
+
     def test_only_that_key_and_those_vetoes(self):
         cid, _ = self.judged()
         good = self.w.reviewed(cid)

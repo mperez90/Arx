@@ -1,9 +1,11 @@
 """Arx · la copia diaria del relevo (0.1.3 · B69).
 
 El relevo saca una vez al día lo que sabe por su cuenta (los nodos con su antigüedad, los casos que comprobó, las fotos
-que se están votando y el final del registro público) en páginas que firma con su propia llave. La autoridad las pide y
-las guarda en `<estado>/copies/`; no las escribe ni las interpreta. `authority.py restore` las lleva a una base nueva, y
-el relevo comprueba su firma, su fecha y su orden antes de ponerlas.
+que se están votando, los canales de aviso cifrados, los canarios con eco y el final del registro público) en páginas que
+firma con su propia llave. La autoridad las pide y las guarda en `<estado>/copies/`; no las escribe. `authority.py restore`
+las lleva a una base nueva, y el relevo comprueba su firma, su fecha y su orden antes de ponerlas.
+
+Una copia que sabe menos que lo que ya hay aquí (la de una base que acaba de empezar) no entra: las guardadas se quedan.
 
 Un fichero por copia, con dos líneas por página: la cabecera firmada y las filas.
 """
@@ -26,6 +28,10 @@ CTX, ORDER_CTX = "arx-relay-copy-v1", "arx-relay-restore-v1"
 COPY_PATH, RESTORE_PATH = "/network/v1/copy", "/network/v1/restore"
 SUFFIX = ".copy"
 CURSORS = ("nodes", "reports", "votes", "samples")
+
+
+class Shorter(ValueError):
+    """La copia de un relevo que sabe menos que la última guardada."""
 
 
 def _sha(line: bytes) -> str:
@@ -118,26 +124,51 @@ class Copies:
             return
         with self.store.tx():
             self.store.set_meta("copy", {**last, "tried": now})
-        self.take()
+        try:
+            self.take()
+        except Shorter as e:
+            if str(e) != last.get("refused"):
+                self.log(f"relay copy not kept: {e}. The {len(self.names())} copies here stay. If its database is new, "
+                         "stop the authority and restore the last one (tools/network/README.md)")
+                with self.store.tx():
+                    self.store.set_meta("copy", {**last, "tried": now, "refused": str(e)})
+
+    def _knows_less(self, reader: Reader, top: int) -> str:
+        """Qué le falta al relevo de lo que ya se sabe aquí, o "". `top`: la última entrada de su registro."""
+        had = ((self.store.meta("copy") or {}).get("rows") or {}).get("nodes", 0)
+        if had and not reader.rows.get("nodes"):
+            return f"the relay has no nodes and the last copy has {had}"
+        known = (self.store.one("SELECT MAX(n) AS n FROM log_entries") or {"n": 0})["n"] or 0
+        return f"the relay's public log is behind the {known} entries known here" if top < known else ""
 
     def take(self) -> str:
         os.makedirs(self.directory, mode=0o700, exist_ok=True)
         part = os.path.join(self.directory, "next.part")
         reader = Reader(self.net)
+        top = 0
         with open(part, "wb") as f:
             while not reader.last:
                 if reader.k >= MAX_PAGES:
                     raise ValueError("copy with too many pages")
                 line, _, rows = self._ask(COPY_PATH, "arx-copy-v1", {"id": reader.id, "k": reader.k}).partition(b"\n")
-                reader.page(line, rows)
+                if reader.page(line, rows)["part"] == "log":
+                    top = max([top, *(r[0] for r in json.loads(rows))])
                 f.write(line + b"\n" + rows + b"\n")
             f.flush()
             os.fsync(f.fileno())
         known = self.store.meta("log_key")
         if known and not str(reader.key).startswith(known):
             raise ValueError("copy signed with another key than the published indexes")
+        if (less := self._knows_less(reader, top)):
+            os.unlink(part)
+            raise Shorter(less)
         name = f"{time.strftime('%Y%m%dT%H%M%SZ', time.gmtime(reader.at))}-{reader.id[:8]}{SUFFIX}"
         os.replace(part, os.path.join(self.directory, name))
+        folder = os.open(self.directory, os.O_RDONLY)
+        try:
+            os.fsync(folder)
+        finally:
+            os.close(folder)
         with self.store.tx():
             self.store.set_meta("copy", {"at": int(self.clock()), "tried": 0, "name": name, "rows": reader.rows})
         for old in self.names()[:-KEPT]:
@@ -187,4 +218,5 @@ class Copies:
 
     def status(self) -> dict:
         last = self.store.meta("copy") or {}
-        return {"last": last.get("name"), "at": last.get("at"), "rows": last.get("rows"), "kept": len(self.names())}
+        return {"last": last.get("name"), "at": last.get("at"), "rows": last.get("rows"), "kept": len(self.names()),
+                **({"refused": last["refused"]} if last.get("refused") else {})}

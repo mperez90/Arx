@@ -1,6 +1,7 @@
 // 0.1.3 · La copia diaria del relevo y cómo se pone en una base nueva, de principio a fin sobre node:sqlite.
 
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import { link, sealWith, signer } from "../src/cosign.js";
 import { D1 } from "./lib/d1.mjs";
@@ -39,7 +40,7 @@ test("una base nueva recupera lo que el relevo sabía: la foto del mismo día y 
   try {
     beating(s, t + HOUR);
     const pages = await s.copy(t + HOUR);
-    assert.deepEqual(pages.map((p) => headOf(p).part).filter((x, i, l) => x !== l[i - 1]), ["nodes", "held", "pools", "log"]);
+    assert.deepEqual(pages.map((p) => headOf(p).part).filter((x, i, l) => x !== l[i - 1]), ["nodes", "held", "pools", "alerts", "canaries", "log"]);
     // después de la copia el relevo apunta algo más en su registro: lo guarda quien publica, con la cabeza firmada
     const before = said.length;
     keep(await s.feed([item], t + 2 * HOUR, { note: "x" }));
@@ -124,6 +125,44 @@ test("un nodo que latió antes en la base nueva conserva su latido y recupera an
   assert.equal((await beat(at + 30 * HOUR)).status, 200);
   assert.ok(row().seq > cursor + 1);
   assert.equal(row().days & 1, 1);
+});
+
+test("los canales de aviso y los canarios con eco van en la copia, tal como los guarda", async () => {
+  const s = await setup();
+  const put = (sql, ...a) => s.env.DB.db.prepare(sql).run(...a);
+  for (let i = 0; i < 401; i += 1) {
+    put("INSERT INTO life_alerts (node, owner, box, at) VALUES (?, ?, ?, ?)", sha(`n${i}`), "ab".repeat(16), `box${i}`, T0 + i);
+  }
+  for (let i = 0; i < 801; i += 1) {
+    put("INSERT INTO canary_tokens (tid, pubid, box, exp_day, born_day) VALUES (?, ?, ?, ?, ?)", sha(`t${i}`), sha(`p${i}`),
+      sha(`b${i}`), 20900 + i, 20800);
+  }
+  const was = ["life_alerts ORDER BY node", "canary_tokens ORDER BY tid"].map((x) => all(s, `SELECT * FROM ${x}`));
+  const pages = await s.copy(T0 + 60);
+  assert.deepEqual(pages.map((p) => headOf(p)).filter((h) => ["alerts", "canaries"].includes(h.part)).map((h) => h.n),
+    [400, 1, 800, 1]);
+  await rise(s);
+  assert.equal((await s.restore(pages, T0 + 90)).body.done, true);
+  assert.deepEqual(["life_alerts ORDER BY node", "canary_tokens ORDER BY tid"].map((x) => all(s, `SELECT * FROM ${x}`)), was);
+});
+
+test("con una orden de la maestra se puede volver a una copia más vieja que la última puesta", async () => {
+  const s = await setup();
+  const [older, newer] = [await s.copy(T0 + 30), await s.copy(T0 + 60)];
+  await rise(s);
+  assert.equal((await s.restore(newer, T0 + 90)).body.done, true);
+  const order = await seal({ ctx: "arx-relay-restore-v1", kind: "relay-restore", net: "prod", id: headOf(older[0]).id,
+    key: headOf(older[0]).key, at: T0 + 90, not_after: T0 + DAY, pages: older.map((p) => sha(p.split("\n")[0])) }, s.asl);
+  assert.equal((await s.restorePage(older[0], T0 + 91)).body.error, "older than the last one");
+  assert.equal((await s.restore(older, T0 + 92, { order })).body.done, true);
+});
+
+test("la migración de la copia se puede repetir", async () => {
+  const s = await setup();
+  await s.copy(T0 + 60);
+  const was = all(s, "SELECT * FROM copies");
+  s.env.DB.db.exec(readFileSync(new URL("../migrations/0008_copies.sql", import.meta.url), "utf8"));
+  assert.deepEqual(all(s, "SELECT * FROM copies"), was);
 });
 
 test("se ponen las páginas enteras, en orden, de este relevo y de hace 48 horas como mucho", async () => {

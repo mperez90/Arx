@@ -115,15 +115,17 @@ relay's. The master key delegates each one separately, so neither is enough alon
   remembers it, and publishing only compares digests. Every request stays within the 50 D1 queries of the free plan (the
   tests count them); `node bench/cpu.mjs` measures the CPU of each one.
 - **The daily copy.** `/network/v1/copy` gives the authority what this relay knows by itself (nodes with their days, the
-  cases it checked, the snapshots in use, the end of the public log) in pages signed with the relay's key. A new database
+  cases it checked, the snapshots in use, the alert channels, the canaries with an echo, the end of the public log) in pages signed with the relay's key. A new database
   takes it back through `/network/v1/restore`: the pages of one copy, in order, signed by this relay, at most 48 hours old
-  and never older than one already restored. For a copy of a previous key, the master signs an order that names every page
-  (`feed.py restore-order`).
+  and never older than one already restored. For a copy of a previous key, or an older one, the master signs an order that
+  names every page (`feed.py restore-order`). Alert channels are copied as they are stored, encrypted with `ALERT_KEY`:
+  the Worker that takes the copy back needs the same secret.
 - It starts to sign when it has the secret, its delegation and migration `0007_cosign.sql`; copies need `0008_copies.sql`.
 
 ```sh
 python3 tools/vaccines/feed.py network-keys --out DIR          # on the Mac: the relay's key and the reviewer's
-cd tools/network-worker && wrangler secret put RELAY_SIGN_KEY < DIR/arx-relay.key
+(cd tools/network-worker && wrangler secret put RELAY_SIGN_KEY < DIR/arx-relay.key)   # DIR: an absolute path
+rm DIR/arx-relay.key                                           # its place is the secret; or keep it offline
 ```
 
 `MASTER_PUBKEY` must be set. The order of the whole deployment, the date from which both signatures are required, how
