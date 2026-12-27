@@ -246,7 +246,7 @@ def shield_health(now: float) -> list[dict]:
     if not _due("shield_at", SHIELD_EVERY_S, now):
         return []
     from arx.modules import selfprotect
-    st = selfprotect.ask_gate({"op": "status"}, timeout=2.0) or {}
+    st = selfprotect.gate_status(2.0) or {}
     if not st or (st.get("kcover") is None and not st.get("kcover_failed")):
         _state["shield"] = None          # apagado o sin LSM bpf: no aplica (lo dice `arx protect`)
         return []
@@ -762,7 +762,7 @@ def ptrace_lsm() -> bool:
         return hit[1]
     from arx.modules import selfprotect
     try:
-        yes = "ptrace" in ((selfprotect.ask_gate({"op": "status"}, timeout=1.0) or {}).get("kcover") or ())
+        yes = "ptrace" in ((selfprotect.gate_status(1.0) or {}).get("kcover") or ())
     except Exception:  # noqa: BLE001
         yes = False
     _state["ptrace_lsm"] = (now, yes)

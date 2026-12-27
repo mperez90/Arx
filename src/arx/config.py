@@ -595,6 +595,41 @@ def _file_sig(path: Path) -> tuple | None:
     return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns, st.st_mode, st.st_uid, st.st_gid)
 
 
+# Un latido («sigo aquí, y lo último que guardé sigue valiendo») no necesita escribir otra vez el fichero entero y llevarlo
+# al disco: basta con su fecha. Va en milisegundos enteros, que es lo que la distingue de la que deja una escritura, una
+# copia o una restauración (los relojes del núcleo dan nanosegundos).
+_BEAT_NS = 1_000_000
+
+
+def beat(path, at: float) -> bool:
+    """La fecha de `path` pasa a ser `at`, si sigue siendo lo último que este proceso escribió ahí. False: hay que
+    escribirlo entero."""
+    path = Path(path)
+    prev = _last_written.get(str(path))
+    if prev is None or prev[1] is None or prev[1] != _file_sig(path) or _rests(path):
+        return False
+    ms = int(at * 1000)
+    ns = (ms if ms % 1000 else ms - 1) * _BEAT_NS   # nunca un segundo justo: es lo que da un disco que no guarda más
+    try:
+        os.utime(path, ns=(ns, ns), follow_symlinks=False)
+    except OSError:
+        return False
+    sig = _file_sig(path)
+    if sig is None or sig[:2] != prev[1][:2] or sig[3] != ns:
+        return False   # otro lo cambió por medio, o este disco no guarda la fecha tan fina
+    _last_written[str(path)] = (prev[0], sig)
+    return True
+
+
+def beaten(path) -> float | None:
+    """Cuándo fue el último latido de `path` (beat), o None si lo último fue una escritura."""
+    try:
+        ns = os.lstat(path).st_mtime_ns
+    except OSError:
+        return None
+    return ns / 1e9 if ns % _BEAT_NS == 0 and ns % 1_000_000_000 else None
+
+
 # `arx profile` (rc12): quién escribe qué fichero de estado (cada escritura real despierta al gate y hace fsync)
 _write_observers: list = []
 

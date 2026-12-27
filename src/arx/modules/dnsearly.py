@@ -607,7 +607,10 @@ def _packages_moving() -> bool:
 def guard_watching(now: float | None = None) -> bool:
     """¿El guardián está mirando el DNS ahora (su último tramo guardado llega hasta hace poco)?"""
     now = time.time() if now is None else now
-    data = config.read_json(config.state_dir() / "dns_seen.json", {}) or {}
+    from arx.modules import dnstunnel
+    path = config.state_dir() / "dns_seen.json"
+    beaten = config.beaten(path)
+    data = dnstunnel.stretch(config.read_json(path, {}) or {}, beaten)
     cov = data.get("coverage") if isinstance(data.get("coverage"), list) else []
     if not cov or not (isinstance(cov[-1], list) and len(cov[-1]) == 2):
         return False
@@ -660,6 +663,7 @@ class Watch:
         self.started = now()
         self.saved = float("-inf")
         self.dirty = True
+        self.said, self.whole = None, float("-inf")   # lo último que se escribió entero, y cuándo
         self.answers = 0
         self.refused = 0
         self.refused_at: float | None = None
@@ -672,7 +676,8 @@ class Watch:
     # lo de antes: respuestas en plazo (de cualquier arranque) y, del mismo arranque, tramos y conexiones de entonces
     def _load(self) -> None:
         from arx.modules import dnstunnel, selfnet
-        data = config.read_json(self.path, {}) or {}
+        beaten = config.beaten(self.path)
+        data = stretch(config.read_json(self.path, {}) or {}, beaten)
         now = self.now()
         res = data.get("resolved") if isinstance(data.get("resolved"), dict) else {}
         rows = []
@@ -888,20 +893,29 @@ class Watch:
                 "silenced": vitals.silenced_status(5)}   # 05-B R7: lo que este proceso apartó sin decir nada
 
     def persist(self, force: bool = False) -> bool:
+        from arx.modules import dnstunnel
         now = self.now()
         due = now - self.saved >= (PERSIST_MIN_S if self.dirty else PERSIST_EVERY_S)
         if not (force or due):
             return False
-        self.saved = now
+        self.saved, forced = now, force or self.dirty
         # su directorio no va después de los montajes (ver unit_text): uno que se desmonta con el vigía en marcha (un
         # montaje de red, en un apagado) se ve aquí, antes de escribir, y lo que queda en su lugar no se toca
         if config.places_differ() and _away_now():
             config.disk_rest(True)
             return False
+        snap = self.snapshot()
+        cov = snap["coverage"]
+        said = {**snap, "at": None, "coverage": cov[:-1], "from": cov[-1][0] if cov else None}
+        if not forced and snap["listening"] and cov and now - cov[-1][1] < PERSIST_EVERY_S and said == self.said \
+                and 0 <= now - self.whole < dnstunnel.PERSIST_WHOLE_S and config.beat(self.path, cov[-1][1]):
+            return True   # solo se alargó el tramo de ahora: basta con la fecha del fichero (stretch, al leerlo)
+        self.said = None
         try:
-            config.write_json(self.path, self.snapshot())
+            config.write_json(self.path, snap)
         except (OSError, TypeError, ValueError):
             return False
+        self.said, self.whole = said, now
         self.dirty = False
         return True
 
@@ -1181,6 +1195,16 @@ def _path():
     return config.state_dir() / STORE
 
 
+def stretch(raw: dict, beaten: float | None) -> dict:
+    """Lo guardado por el vigía, al día con su último latido (config.beat): si escuchaba, seguía escuchando entonces."""
+    from arx.modules import dnstunnel
+    if beaten is None or not isinstance(raw, dict) or raw.get("listening") is not True:
+        return raw
+    if isinstance(raw.get("at"), (int, float)):
+        raw["at"] = max(raw["at"], beaten)
+    return dnstunnel.stretch(raw, beaten)
+
+
 def store(force: bool = False) -> dict | None:
     """Lo último que guardó el vigía (validado), releído si cambió y como mucho cada READ_EVERY_S. None si no hay."""
     mono = time.monotonic()
@@ -1198,7 +1222,8 @@ def store(force: bool = False) -> dict | None:
     if sig == c["sig"]:
         return c["data"]
     c["sig"] = sig
-    c["data"] = parse(config.read_json(path, {}) or {})
+    beaten = config.beaten(path)
+    c["data"] = parse(stretch(config.read_json(path, {}) or {}, beaten))
     return c["data"]
 
 

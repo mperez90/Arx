@@ -15199,6 +15199,14 @@ def ask_gate(req: dict, timeout: float = 3.0, path: str = SOCK, limit: int = REP
     return r
 
 
+def gate_status(timeout: float = 3.0) -> dict | None:
+    """Cómo está el gate, para quien solo lo lee. En un barrido, una pregunta para todos (sweepcache: una respuesta que
+    no llegó no se guarda); fuera de él, y en otro hilo, siempre se pregunta. Antes de actuar (quitar un fichero, abrir o
+    cerrar una ventana) se pregunta con ask_gate."""
+    from arx.modules import sweepcache
+    return sweepcache.memo(("gate", "status"), lambda: ask_gate({"op": "status"}, timeout=timeout))
+
+
 KNOWN_WAIT_S = 3.0     # lo que el guardián espera, como mucho, a que el gate lo dé por comprobado
 
 
@@ -15383,7 +15391,7 @@ def held_notice_cfg(disk: dict) -> dict:
 
 def unvouched_text(st: dict | None = None) -> str | None:
     """Para `arx status` y `arx protect status`: si config.json dice otra cosa que lo que el gate tiene avalado."""
-    st = st if st is not None else (ask_gate({"op": "status"}, timeout=3.0) or {})
+    st = st if st is not None else (gate_status(3.0) or {})
     keys = [str(k) for k in st.get("config_unvouched") or []]
     if not keys:
         return None
@@ -15397,7 +15405,7 @@ def gate_without_accounts() -> bool:
     from arx import accounts
     if not accounts.exist():
         return False
-    st = ask_gate({"op": "status"})
+    st = gate_status()
     return bool(st) and not st.get("accounts") and bool(st.get("word"))
 
 
@@ -17310,7 +17318,7 @@ def status(cfg: dict | None) -> dict:
     """Para `arx protect` y `arx doctor`. `stop_refused`: lo que systemd tiene en vigor para arx.service (True, False o
     None si no contestó); `dropin`, que su fichero esté."""
     from arx.modules import bpflsm
-    st = ask_gate({"op": "status"}) or {}
+    st = gate_status() or {}
     ok, why = bpflsm.available()
     return {"enabled": settings(cfg)["enabled"], "dropin": os.path.exists(DROPIN),
             "stop_refused": stop_refused(["arx.service"])[0], "kernel": bool(st.get("loaded")),
@@ -17515,7 +17523,7 @@ def _kdump_event_finding(e: dict) -> dict:
                 "detail": tr("the window closed and a kernel for kexec stays loaded, as you asked (--keep-kexec)"),
                 "why": tr("systemctl kexec restarts the server with it; to drop it:  kexec -u"),
                 "fp_key": f"kernel_code_window|kept|{at}"}
-    fresh = time.time() - at < KEXEC_LEFT_S and not (ask_gate({"op": "status"}) or {}).get("mod_unlocked_until")
+    fresh = time.time() - at < KEXEC_LEFT_S and not (gate_status() or {}).get("mod_unlocked_until")
     gone = fresh and kdumpid.unload_kexec()
     if not gone and modguard._first_line(modguard.KEXEC_LOADED) != "1":
         gone = True
@@ -19677,7 +19685,7 @@ def gate_beat(ask: bool = False) -> dict:
     de la configuración, el modo y la pausa, el resumen de su verificador y si sus programas del núcleo corren. Verificación S-N5: al arrancar (el
     guardián aún no ha barrido) se le pregunta al gate; antes el latido «starting» iba sin nada."""
     if ask or not _gate_seen.get("started"):
-        st = ask_gate({"op": "status"}) or {}
+        st = gate_status() or {}
         if st.get("started"):
             return {k: st.get(k) for k in GATE_BEAT}
     return {k: _gate_seen.get(k) for k in GATE_BEAT}
@@ -21766,11 +21774,13 @@ def keep_dropin(cfg_at_start: dict | None) -> list[dict]:
     """En cada barrido del guardián: con la protección puesta (según la configuración con la que ARRANCÓ: cambiarla en
     disco no la quita) y sin ventana abierta, el drop-in está; si alguien lo quitó, vuelve y se avisa. 0.1.2: y si el
     gate se reinició con otras cuentas, también se avisa."""
+    from arx.modules import sweepcache
     early: list = []
     try:     # con o sin autoprotección: el gate es quien comprueba las cuentas
         with _seen_lock:
             early, _seen_early[:] = list(_seen_early), []
-            st = ask_gate({"op": "status"})
+            sweepcache.forget(("gate", "status"))   # aquí se decide con ella: recién preguntada
+            st = gate_status()
             extra = gate_restart_findings(st)
         extra += gate_health_findings(st)
     except Exception:  # noqa: BLE001 - mirar al gate nunca rompe el barrido
@@ -22016,7 +22026,7 @@ def keep_units(cfg_at_start: dict | None, st: dict | None = None, wait: bool | N
     if not settings(cfg_at_start)["enabled"] or not _in_guard_unit():
         return []
     if not isinstance(st, dict):
-        st = ask_gate({"op": "status"})
+        st = gate_status()
         wait = _window_unknown(st) if wait is None else wait
     if not isinstance(st, dict) and wait:
         return []   # el gate vivo no contesta: puede haber una ventana abierta; el barrido siguiente

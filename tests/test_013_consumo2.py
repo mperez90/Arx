@@ -18,7 +18,8 @@ from unittest import mock  # noqa: E402
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
 from arx import cgroupfs, config  # noqa: E402
-from arx.modules import actionlog, events, gatecalm, kdumpid, modguard, peerid, pkgstory, pkgtx  # noqa: E402
+from arx.modules import actionlog, canaryops, dnsearly, dnstunnel, events, gatecalm, kdumpid, modguard, peerid  # noqa: E402
+from arx.modules import pkgstory, pkgtx, sweepcache  # noqa: E402
 from arx.modules import selfprotect, statsig, sweepwatch, tpmusers, users, vitals  # noqa: E402
 from arx.modules.response import blocking  # noqa: E402
 
@@ -581,6 +582,194 @@ class TheDeadlinesFollowTheClock(Tmp):
         with mock.patch.object(blocking, "_reanchor_strikes", side_effect=OSError), self.assertRaises(OSError):
             self.turn()
         self.assertEqual(self.turn(), ["findings", "strikes"])
+
+
+class OneQuestionToTheGate(Tmp):
+    """En un barrido, el estado del gate se pregunta una vez para todos los que solo lo leen."""
+
+    def setUp(self):
+        super().setUp()
+        self.addCleanup(sweepcache.end_sweep)
+        self.answers = [{"n": i} for i in range(9)]
+        self.ask = self.patch(selfprotect, "ask_gate", lambda req, timeout=3.0: self.answers.pop(0))
+
+    def test_one_question_in_a_sweep_and_another_in_the_next(self):
+        sweepcache.begin_sweep()
+        self.assertEqual([selfprotect.gate_status()["n"], selfprotect.gate_status(1.0)["n"]], [0, 0])
+        sweepcache.begin_sweep()
+        self.assertEqual(selfprotect.gate_status()["n"], 1)
+
+    def test_out_of_the_sweep_it_always_asks(self):
+        self.assertEqual([selfprotect.gate_status()["n"], selfprotect.gate_status()["n"]], [0, 1])
+
+    def test_no_answer_is_not_kept(self):
+        self.answers = [None, {"n": 7}]
+        sweepcache.begin_sweep()
+        self.assertEqual([selfprotect.gate_status(), selfprotect.gate_status()], [None, {"n": 7}])
+
+    def test_what_decides_about_the_drop_in_asks_again(self):
+        sweepcache.begin_sweep()
+        selfprotect.gate_status()
+        self.patch(selfprotect, "gate_health_findings", lambda st: self.assertEqual(st["n"], 1) or [])
+        self.patch(selfprotect, "gate_restart_findings", lambda st: [])
+        self.patch(selfprotect, "settings", lambda cfg: {"enabled": False})
+        selfprotect.keep_dropin({})
+        self.assertEqual(selfprotect.gate_status()["n"], 1)   # y es la que ven los demás
+
+
+class ABeatIsTheDateOfTheFile(Tmp):
+    """«Sigo aquí» no escribe otra vez el fichero: le pone la fecha."""
+
+    def setUp(self):
+        super().setUp()
+        old = {k: os.environ.get(k) for k in ("ARX_STATE_DIR", "ARX_CONFIG_DIR")}
+        self.addCleanup(lambda: [os.environ.pop(k, None) if v is None else os.environ.__setitem__(k, v)
+                                 for k, v in old.items()])
+        os.environ.update(ARX_STATE_DIR=self.d, ARX_CONFIG_DIR=self.d)
+        self.p = os.path.join(self.d, "x.json")
+        self.writes = []
+        real = config.write_json
+        self.patch(config, "write_json", lambda path, *a, **k: (self.writes.append(os.path.basename(str(path))),
+                                                                real(path, *a, **k))[1])
+
+    def test_only_what_this_process_wrote_last(self):
+        self.assertFalse(config.beat(self.p, 1000.5))
+        config.write_json(self.p, {"a": 1})
+        self.assertTrue(config.beat(self.p, 1000.5))
+        self.assertTrue(config.beat(self.p, 1001.25))
+        self.assertEqual(config.beaten(self.p), 1001.25)
+        self.assertEqual(config.read_json(self.p, {}), {"a": 1})
+        with open(self.p, "w", encoding="utf-8", newline="\n") as f:
+            f.write('{"a": 2}')
+        self.assertFalse(config.beat(self.p, 1002.5))
+
+    def test_never_a_whole_second_nor_the_date_of_a_write(self):
+        config.write_json(self.p, {"a": 1})
+        self.assertTrue(config.beat(self.p, 1000.0))
+        self.assertEqual(config.beaten(self.p), 999.999)
+        os.utime(self.p, ns=(1000 * 10**9, 1000 * 10**9))
+        self.assertIsNone(config.beaten(self.p))
+        os.utime(self.p, ns=(1000 * 10**9 + 1234567, 1000 * 10**9 + 1234567))
+        self.assertIsNone(config.beaten(self.p))
+        self.assertIsNone(config.beaten(self.p + ".no"))
+
+    def test_a_file_put_in_its_place_meanwhile_is_written_whole(self):
+        config.write_json(self.p, {"a": 1})
+        real = os.utime
+
+        def swapped(path, **k):
+            os.replace(self.put("other", '{"a": 1}'), self.p)
+            return real(path, **k)
+        self.patch(os, "utime", swapped)
+        self.assertFalse(config.beat(self.p, 1000.5))
+
+    def test_a_disk_with_whole_seconds_does_not_count(self):
+        config.write_json(self.p, {"a": 1})
+        real = os.utime
+        self.patch(os, "utime", lambda path, ns, **k: real(path, ns=tuple(n // 10**9 * 10**9 for n in ns), **k))
+        self.assertFalse(config.beat(self.p, 1000.5))
+
+    def _dns(self):
+        self.patch(dnstunnel, "_resolved", {})
+        self.patch(dnstunnel, "_coverage", [[1000.0, 1000.0]])
+        self.patch(dnstunnel, "_persist", {"at": 0.0, "loaded": True, "said": None, "whole": 0.0})
+
+    def _seen(self, t):
+        dnstunnel._coverage[-1][1] = t
+        dnstunnel.persist(t)
+
+    def test_the_dns_of_the_guard_writes_only_what_is_new(self):
+        self._dns()
+        for t in (1000.0, 1010.0, 1020.0):
+            self._seen(t)
+        self.assertEqual(self.writes, ["dns_seen.json"])
+        dnstunnel._resolved["192.0.2.1"] = ("a.example.net", 1025.0)
+        self._seen(1030.0)
+        self.assertEqual(len(self.writes), 2)   # una respuesta nueva, entero
+        self._seen(1040.0)
+        dnstunnel._coverage.append([1045.0, 1050.0])
+        dnstunnel.persist(1050.0)
+        self.assertEqual(len(self.writes), 3)   # otro tramo, entero
+        self._seen(1349.0)
+        self.assertEqual(len(self.writes), 3)
+        self._seen(1360.0)
+        self.assertEqual(len(self.writes), 4)   # y a los 5 min
+        self._seen(1100.0)
+        self.assertEqual(len(self.writes), 5)   # el reloj volvió atrás
+
+    def test_another_guard_goes_on_from_the_last_beat(self):
+        self._dns()
+        for t in (1000.0, 1010.0, 1020.5):
+            self._seen(t)
+        self.assertTrue(dnsearly.guard_watching(1021.0))
+        self.assertFalse(dnsearly.guard_watching(1020.5 + 3600))
+        self.patch(dnstunnel, "_coverage", [[1030.0, 1030.0]])
+        dnstunnel._persist["loaded"] = False
+        dnstunnel.load(1030.0)
+        self.assertEqual(dnstunnel._coverage[0], [1000.0, 1020.5])
+
+    def _watch(self, clock):
+        self.patch(dnsearly, "boot_id", lambda: "b1")
+        w = dnsearly.Watch(now=lambda: clock[0])
+        self.patch(w, "snapshot", lambda: {
+            "v": dnsearly.FORMAT, "boot": "b1", "at": clock[0], "resolved": dict(w.resolved), "coverage":
+            [list(s) for s in w.spans], "listening": self.listening, "bound": True, "error": None, "before_at": None,
+            "before": []})
+        w.spans = [[1000.0, 1000.0]]
+        return w
+
+    def test_the_watch_from_the_start_beats_only_while_it_listens(self):
+        self.listening, clock = True, [1000.0]
+        w = self._watch(clock)
+        w.persist()
+        for t in (1060.5, 1120.5):
+            clock[0] = w.spans[-1][1] = t
+            self.assertTrue(w.persist())
+        self.assertEqual(self.writes, ["dns_early.json"])
+        raw = dnsearly.stretch(config.read_json(w.path, {}), config.beaten(w.path))
+        self.assertEqual((raw["at"], raw["coverage"]), (1120.5, [[1000.0, 1120.5]]))
+        clock[0] = 1181.0   # el tramo no llega hasta ahora: no se late
+        w.persist()
+        self.assertEqual(len(self.writes), 2)
+        self.listening = False
+        clock[0] = w.spans[-1][1] = 1242.0
+        w.persist()
+        clock[0] = w.spans[-1][1] = 1303.0
+        w.persist()
+        self.assertEqual(len(self.writes), 4)   # sin escuchar, siempre entero
+        self.assertEqual(dnsearly.stretch({"listening": False, "at": 1.0, "coverage": [[0.0, 1.0]]}, 9.5)["at"], 1.0)
+
+    def test_the_watch_writes_whole_when_forced_and_every_five_minutes(self):
+        self.listening, clock = True, [1000.0]
+        w = self._watch(clock)
+        for t, force in ((1000.0, False), (1001.0, True), (1062.0, False), (1290.0, False), (1351.0, False)):
+            clock[0] = w.spans[-1][1] = t
+            w.persist(force=force)
+        self.assertEqual(len(self.writes), 3)   # el primero, el forzado y el de los 5 min
+
+    def test_the_guard_beats_in_its_window_and_the_cli_sees_it(self):
+        self.addCleanup(canaryops._reset_for_tests)
+        me, now = os.getpid(), time.time()
+        canaryops._write({"windows": [{"pid": 7, "from": 1.0, "to": 5.0, "guard": True, "beat": 5.0},
+                                      {"pid": me, "from": now - 900, "to": None, "guard": True, "beat": now - 900}]})
+        self.assertFalse(canaryops._guardian_alive())
+        n = len(self.writes)
+        canaryops._beat_window(me, now)
+        self.assertEqual(len(self.writes), n)
+        self.assertTrue(canaryops._guardian_alive())
+        ws = canaryops._read()["windows"]
+        self.assertEqual(ws[0]["beat"], 5.0)            # la de otro que ya se cerró no cambia
+        self.assertAlmostEqual(ws[1]["beat"], now, 1)
+        canaryops._beat_window(me, now - 1000)          # el reloj volvió atrás: manda lo último
+        self.assertAlmostEqual(canaryops._read()["windows"][1]["beat"], now - 1000, 1)
+        other = config.read_json(canaryops._path(), {})  # la CLI escribe en medio: el latido, dentro
+        with open(canaryops._path(), "w", encoding="utf-8", newline="\n") as f:
+            f.write(config.json.dumps(dict(other, requests=[{"id": "r"}])))
+        canaryops._beat_window(me, now + 0.5)
+        self.assertEqual(len(self.writes), n + 1)
+        self.assertEqual(canaryops._read()["requests"], [{"id": "r"}])
+        canaryops._beat_window(me + 1, now)             # el pid de otro: nunca por la fecha
+        self.assertEqual(len(self.writes), n + 2)
 
 
 class TheCalmOfTheGate(Tmp):

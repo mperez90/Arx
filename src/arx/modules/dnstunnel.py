@@ -1015,8 +1015,9 @@ def _early(fn, default):
 # reinicio del servicio, una conexión abierta mientras el Arx de antes miraba se juzga con lo que él vio.
 COVERAGE_KEEP_S = RESOLVED_TTL_S + 3600
 PERSIST_EVERY_S = 10.0
+PERSIST_WHOLE_S = 300.0   # sin nada nuevo, el fichero entero; entre medias, solo su fecha
 _coverage: list[list[float]] = []   # [[desde, hasta], …] en que se miraban las respuestas (el último, el de ahora)
-_persist = {"at": 0.0, "loaded": False}
+_persist: dict = {"at": 0.0, "loaded": False, "said": None, "whole": 0.0}   # y lo último que se escribió entero
 
 
 def _store_path():
@@ -1032,7 +1033,8 @@ def load(now: float | None = None) -> None:
     from arx import config
     from arx.modules import selfnet
     now = time.time() if now is None else now
-    data = config.read_json(_store_path(), {}) or {}
+    beaten = config.beaten(_store_path())
+    data = stretch(config.read_json(_store_path(), {}) or {}, beaten)
     res = data.get("resolved") if isinstance(data.get("resolved"), dict) else {}
     cov = data.get("coverage") if isinstance(data.get("coverage"), list) else []
     rows = []
@@ -1051,18 +1053,35 @@ def load(now: float | None = None) -> None:
         _coverage[:0] = sorted(old)[-64:]
 
 
+def stretch(data: dict, beaten: float | None) -> dict:
+    """Lo guardado, con el tramo de ahora hasta el último latido (config.beaten, tomado ANTES de leer el fichero: así
+    nunca es de uno más nuevo que lo leído)."""
+    cov = data.get("coverage") if isinstance(data, dict) else None
+    last = cov[-1] if isinstance(cov, list) and cov else None
+    if beaten is not None and isinstance(last, list) and len(last) == 2 and isinstance(last[1], (int, float)):
+        last[1] = max(last[1], beaten)
+    return data
+
+
 def persist(now: float | None = None, force: bool = False) -> None:
-    """Guarda (como mucho cada PERSIST_EVERY_S, o ya con `force`) lo visto y los tramos; un fallo no para nada."""
+    """Guarda (como mucho cada PERSIST_EVERY_S, o ya con `force`) lo visto y los tramos; un fallo no para nada. Si solo
+    se alargó el tramo de ahora, basta con la fecha del fichero (config.beat); entero, cada PERSIST_WHOLE_S."""
     now = time.time() if now is None else now
-    if not force and now - _persist["at"] < PERSIST_EVERY_S:
+    if not force and 0 <= now - _persist["at"] < PERSIST_EVERY_S:
         return
     _persist["at"] = now
     from arx import config
     with _lock:
         res = {ip: [dom, round(t, 3)] for ip, (dom, t) in _resolved.items() if now - t <= RESOLVED_TTL_S}
         cov = [[round(a, 3), round(b, 3)] for a, b in _coverage if now - b <= COVERAGE_KEEP_S]
+    said = (res, cov[:-1], cov[-1][0] if cov else None)
+    if not force and cov and said == _persist["said"] and 0 <= now - _persist["whole"] < PERSIST_WHOLE_S \
+            and config.beat(_store_path(), cov[-1][1]):
+        return
+    _persist["said"] = None
     try:
         config.write_json(_store_path(), {"resolved": res, "coverage": cov}, soft=True)
+        _persist.update(said=said, whole=now)
     except Exception:  # noqa: BLE001 - sin disco, sigue lo de memoria
         pass
 

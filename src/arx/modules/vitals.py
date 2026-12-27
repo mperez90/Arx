@@ -1420,7 +1420,7 @@ def effective_slice_writer(now: float | None = None) -> str | None:
     try:
         from arx import accounts
         from arx.modules import selfprotect
-        st = selfprotect.ask_gate({"op": "status"})
+        st = selfprotect.gate_status()
         if isinstance(st, dict) and "slice_writer" in st:
             who, said = st.get("slice_writer") or None, st.get("slice_seal")
         elif st is None and (accounts.gate_was_ruling() or accounts.governed()):   # R2b: con cuentas, nunca el disco

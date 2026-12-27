@@ -2199,7 +2199,7 @@ def findings(events: list[dict]) -> list[dict]:
 
 def status() -> dict:
     from arx.modules import selfprotect
-    st = selfprotect.ask_gate({"op": "status"}) or {}
+    st = selfprotect.gate_status() or {}
     return {"loaded": st.get("kcover"), "why": st.get("kcover_why"), "modes": st.get("kcover_modes") or {},
             "enforcing": st.get("kcover_enforcing") or []}
 

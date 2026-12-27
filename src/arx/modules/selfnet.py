@@ -244,7 +244,7 @@ def sealed_egress() -> set[str]:
     La primera vez, el guardián le pide al gate la siembra (los de ahora) y la dice. Con el gate callado, solo los que
     ya tenía en memoria este guardián, y se dice una vez."""
     from arx.modules import selfprotect
-    st = selfprotect.ask_gate({"op": "status"}, timeout=5.0)
+    st = selfprotect.gate_status(5.0)
     if isinstance(st, dict) and isinstance(st.get("egress_hosts"), list):
         if st.get("egress_seeded") is None:
             r = selfprotect.ask_gate({"op": "egress_seed"}, timeout=5.0)
@@ -287,7 +287,7 @@ def accept_egress(host: str | None) -> tuple[bool, str]:
 def seeded_text() -> str | None:
     """La línea de arx status de la siembra única, hasta que una cuenta la dé por vista (arx accept --egress-seen)."""
     from arx.modules import selfprotect
-    st = selfprotect.ask_gate({"op": "status"}, timeout=3.0)
+    st = selfprotect.gate_status(3.0)
     seeded = st.get("egress_seeded") if isinstance(st, dict) else None
     if not isinstance(seeded, dict) or seeded.get("seen") or not seeded.get("hosts"):
         return None

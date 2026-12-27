@@ -1946,7 +1946,7 @@ def _off_by_an_account() -> bool:
     que no contesta, no: la parada queda crítica."""
     from arx.modules import selfprotect
     try:
-        st = selfprotect.ask_gate({"op": "status"})
+        st = selfprotect.gate_status()
         return isinstance(st, dict) and st.get("off_vouched") is True and bool(selfprotect.gate_trusted(st))
     except Exception:  # noqa: BLE001 - la parada se dice igual, en crítico
         return False
@@ -2106,7 +2106,7 @@ def own_dropin_text(path: str, text: str, unknown_plausible: bool = False) -> bo
     from arx.modules import selfprotect
     if os.path.basename(path) == selfprotect.LIMITS_DROPIN_NAME:
         unit = os.path.basename(os.path.dirname(path))[:-2]
-        accepted = selfprotect.accepted_limits(selfprotect.ask_gate({"op": "status"}))
+        accepted = selfprotect.accepted_limits(selfprotect.gate_status())
         if accepted is None:   # F1-b: sin respuesta del gate ni nada recordado
             if not unknown_plausible:
                 return None

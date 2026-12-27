@@ -283,7 +283,7 @@ def gate_word() -> str | None:
     from arx.modules import selfprotect
     now = time.monotonic()
     if _gate_word["at"] is None or not 0 <= now - _gate_word["at"] < GATE_WORD_S:
-        st = selfprotect.ask_gate({"op": "status"}, timeout=2.0)
+        st = selfprotect.gate_status(2.0)
         opens = st.get("opens") if isinstance(st, dict) else None
         _gate_word.update(at=now, mode=None if not isinstance(st, dict) else
                           str(opens.get("mode") or "") if isinstance(opens, dict) else "")

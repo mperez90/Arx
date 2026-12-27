@@ -51,8 +51,14 @@ def _path():
 
 
 def _read() -> dict:
+    beaten = config.beaten(_path())   # antes de leer: nunca de un fichero más nuevo que lo leído
     d = config.read_json(_path(), {})
-    return d if isinstance(d, dict) else {}
+    d = d if isinstance(d, dict) else {}
+    if beaten is not None:   # el guardián siguió latiendo después de escribirlo (_beat_window)
+        for w in d.get("windows") if isinstance(d.get("windows"), list) else ():
+            if isinstance(w, dict) and w.get("guard") and w.get("to") is None:
+                w["beat"] = beaten   # siempre posterior a lo escrito, también si el reloj volvió atrás
+    return d
 
 
 def _write(d: dict) -> None:
@@ -122,8 +128,11 @@ def _prune(ws, now: float) -> list[dict]:
 
 
 def _beat_window(pid: int, at: float) -> None:
-    """Y2: el latido del guardián `pid`, en su ventana."""
+    """Y2: el latido del guardián `pid`, en su ventana: la fecha del fichero si lo último que hay en él lo escribió este
+    guardián (_read la pone en la ventana), y si no, escrito."""
     with config.locked(LOCK):
+        if pid == os.getpid() and config.beat(_path(), at):
+            return
         st = _read()
         for w in st.get("windows") or []:
             if isinstance(w, dict) and w.get("guard") and w.get("pid") == pid and w.get("to") is None:
