@@ -252,6 +252,13 @@ class ItsKeysAreReplacedWithTheEpochOne(base._Signed):
         self.assertEqual(rows, ["incident"] * 3 + ["log_rekey"])
         self.assertEqual(self.goes_on(True).count("log_rekey"), 1)
 
+    def test_the_name_of_the_state_is_on_disk_before_the_change(self):
+        order, sync, ask = [], logchain.config._fsync_dir, gatesign.ask
+        with mock.patch.object(logchain.config, "_fsync_dir", side_effect=lambda d: (order.append(Path(d)), sync(d))[1]), \
+                mock.patch.object(gatesign, "ask", side_effect=lambda op, **k: (order.append(op), ask(op, **k))[1]):
+            logchain.append(self.path, None)
+        self.assertEqual(order[order.index("lc_rekey") - 1], logchain._state_path().parent)
+
     def test_the_line_and_its_state_are_on_disk_before_the_change(self):
         seen, real = [], logchain._rekey
 

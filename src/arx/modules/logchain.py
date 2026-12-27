@@ -1640,6 +1640,7 @@ def _foreign(fd: int, st: dict, k: tuple[int, bytes], size: int, path=None) -> t
             except OSError as e:
                 if e.errno in (errno.ENOSPC, errno.EDQUOT, errno.EBUSY):
                     raise                # sin sitio (o alguien escribe a la vez): nada cambió, y se repite después
+                _left_to_guardian(e, path)
         return [_tamper(tr("lines were added to the incident log by something other than Arx"), st,
                         {"size": size, "line": raw[:200].decode("utf-8", "replace")})], None, upto
     own = _own_of(path) if path is not None else []
@@ -1948,7 +1949,15 @@ def _save_state_or_raise(st: dict) -> bool:
         raise
 
 
-def _whole_tail(fd: int) -> bool:
+def _left_to_guardian(e: OSError, path) -> None:
+    """Fuera del servicio, con los árboles de Arx guardados, quitar el trozo del final solo puede el guardián, que lo hace en
+    su vuelta de cada minuto. Una orden no escribe detrás de él: lanza (como con el cerrojo ocupado) y se repite."""
+    if e.errno in (errno.EPERM, errno.EACCES) and not config.in_service():
+        raise config.NotYet(e.errno, tr("the incident log ends in the middle of a line, and Arx's guardian puts it in "
+                                        "order within a minute: repeat the command then"), str(path or "")) from e
+
+
+def _whole_tail(fd: int, path=None) -> bool:
     """¿Acaba el registro en una línea entera? Un trozo (un corte a media escritura) se aparta: la línea que se añade ahora
     no puede ir pegada a él, y la sellada siguiente dice qué era. False si no se pudo apartar."""
     if not _needs_nl(fd, os.fstat(fd).st_size):
@@ -1960,7 +1969,8 @@ def _whole_tail(fd: int) -> bool:
             if start < size:
                 _set_aside(fd, start)
             return not _needs_nl(fd, start)
-    except OSError:                           # ni sitio ni permiso, o el cerrojo no llega: empieza en una línea nueva
+    except OSError as e:                      # ni sitio ni permiso, o el cerrojo no llega: empieza en una línea nueva
+        _left_to_guardian(e, path)
         return not _needs_nl(fd, os.fstat(fd).st_size)
 
 
@@ -1971,7 +1981,7 @@ def append_unsealed(path: Path, entry: dict, error: str) -> None:
     line = _line_bytes(entry)
     fd = os.open(path, os.O_RDWR | os.O_APPEND | os.O_CREAT | NOFOLLOW | CLOEXEC, 0o600)
     try:
-        _write_all(fd, (b"" if _whole_tail(fd) else b"\n") + line)
+        _write_all(fd, (b"" if _whole_tail(fd, path) else b"\n") + line)
     finally:
         os.close(fd)
     if config.in_service() and len(_own_unsealed) < OWN_UNSEALED_MAX:

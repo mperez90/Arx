@@ -356,6 +356,7 @@ class TestCuts(Base):
     def test_an_unsealed_line_does_not_join_the_piece(self):
         for can in (True, False):
             with self.subTest(can):
+                config.degrade_when_unwritable(not can)       # con el permiso negado, el guardián
                 raw = self.piece(lambda d: 40)
                 deny = {} if can else {"side_effect": PermissionError(errno.EPERM, "x")}
                 with mock.patch.object(logchain, "_set_aside", **({"wraps": logchain._set_aside} | deny)):
@@ -369,6 +370,25 @@ class TestCuts(Base):
                     self.check(self.a)
                 else:
                     self.assertIn("log_tamper", self.kinds())       # no se pudo apartar: como cualquier trozo ajeno
+
+    def test_a_command_leaves_the_piece_to_the_guardian(self):
+        """A command that may not shorten the log writes nothing after the piece, by any of its ways, and says so."""
+        entry = {"kind": "incident", "detail": "alone"}
+        for write in (lambda: logchain.append_unsealed(self.log, dict(entry), "x"),
+                      lambda: logchain.append(self.log, dict(entry)), lambda: logchain.record(self.log, dict(entry))):
+            raw = self.piece(lambda d: 40)
+            was, n = self.log.read_bytes(), len(self.said())
+            with mock.patch.object(logchain.os, "ftruncate", side_effect=PermissionError(errno.EPERM, "x")), \
+                    self.assertRaises(config.NotYet):
+                write()
+            self.assertEqual(self.log.read_bytes(), was)
+            logchain.append(self.log, None)                         # la vuelta del guardián
+            self.assertEqual([x[1] for x in self.said()[n:]], [self.named(raw)])
+            write()
+            self.add(1)
+            self.assertNotIn("log_tamper", self.kinds())
+            self.check(self.a)
+        self.assertEqual([r["detail"] for r in self.rows()].count("alone"), 3)
 
     def test_an_unsealed_line_after_a_piece_that_was_not_sealed(self):
         with open(self.log, "ab") as f:

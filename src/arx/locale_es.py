@@ -12908,6 +12908,8 @@ ES = {
         " (con protect.tpm_strict)",
     '⚠ incident log: a line that is only written sealed waits for the next time ({e})':
         '⚠ registro de incidentes: una línea que solo se escribe sellada espera a la próxima vez ({e})',
+    "the incident log ends in the middle of a line, and Arx's guardian puts it in order within a minute: repeat the command then":
+        "el registro de incidentes acaba a mitad de una línea, y el guardián de Arx lo ordena antes de un minuto: repite entonces la orden",
     '⚠ incident log: the gate is not sealing it now; new lines wait (at most {s} s, then unsealed)':
         '⚠ registro de incidentes: el gate no lo sella ahora; las líneas nuevas esperan (como mucho {s} s, después sin sellar)',
     'the gate did not seal the incident log for {s} s: {w} line(s) waited and {u} were written unsealed (the next sealed line binds them)':
