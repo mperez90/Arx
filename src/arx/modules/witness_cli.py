@@ -340,6 +340,13 @@ def _print_verify(rep: dict) -> int:
              s=rep.get("sealed", 0), l=rep.get("legacy", 0), u=rep.get("unsealed", 0)))
     print(tr("  seals checked {ok} · not checkable without an earlier key {un}", ok=rep.get("mac_ok", 0),
              un=rep.get("mac_unverifiable", 0)))
+    line = rep.get("per_line") or {}
+    if line.get("from_seq") is not None:   # 0.1.3 (fsseal)
+        print(tr("  lines with their own seal: from {seq} on · checked with the anchor {ok}", seq=line["from_seq"],
+                 ok=line.get("checked", 0)))
+    for note in [x for x in line.get("notes") or [] if x.get("lost")][-5:]:
+        print(tr("  ⓘ line {seq} says that {n} line(s) before it were sealed and never written (a write that was cut)",
+                 seq=note["seq"], n=note["lost"]))
     files = rep.get("files") or []
     if len(files) > 1:
         print(tr("  files {n}: {first} … {last}", n=len(files), first=files[0], last=files[-1]))
@@ -387,7 +394,11 @@ def run_log(args: argparse.Namespace) -> int:
             print(tr("The incident log is not sealed yet (it starts with the next incident)."))
             return 1
         print(tr("Anchor of the incident log (epoch {ep}, line {seq}):", ep=a["ep"], seq=a["seq"]))
-        print(f"  {logchain.format_anchor(a)}")
+        print(f"  {logchain.format_anchor({**a, 'fs': None})}")
+        if a.get("fs"):   # 0.1.3 (fsseal)
+            print(tr("The same anchor with the key of every line (long: for a password manager). It also checks each "
+                     "line on its own:"))
+            print(f"  {logchain.format_anchor(a)}")
         print(tr("Keep it OFF this server (a password manager, paper). With it, arx log verify --anchor checks every "
                  "seal written from now on; whoever takes this server later cannot forge them. Anyone who reads it "
                  "can forge the current hour's lines: do not paste it in a chat."))

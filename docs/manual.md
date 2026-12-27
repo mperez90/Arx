@@ -1733,6 +1733,7 @@ The keys:
 | `load_balancers` | CIDR, CIDR… | — | load balancer or proxy networks: a scan from them is only reported |
 | `log.public_anchor` | true / false | true | anchor the public key of the incident log's seal at the Arx network relay (only hashes leave; 11.10) |
 | `log_keep_compact_mb` | 0–65536 | 256 | MiB of compacted incident log files kept (their serious incidents); 0 removes old files whole |
+| `log_keep_days` | 0–3650 | 0 | days a set-aside incident log file is kept; 0 removes none because of its age |
 | `log_keep_files` | 1–240 | 12 | set-aside incident log files kept whole |
 | `network.attest` | auto / off | auto | send the cloud's signed proof of this instance (verified node) when there is one |
 | `network.max_reviews_day` | 0–100 | 10 | at most this many reviews a day for the Arx network (as a juror) |
@@ -3802,6 +3803,22 @@ sudo arx log verify --public <ID:KEY>        # everything certified since the fi
 keeps its serious incidents (high, critical) and the log's own records, and drops the rest; a sealed `log_compacted`
 line says so, with the SHA-256 of the original and of the result, and `arx log verify` checks both. Only when the
 compacted files pass `log_keep_compact_mb` (256) is the oldest removed, as above (0 = remove whole files, as before).
+
+**Every line has its own key** (since 0.1.3). Besides the seal of the hour, each line carries a seal (`fs`) made with a
+key used once: Arx moves on to the next key, on disk, before it writes the line. `arx log anchor` also prints a longer
+anchor with which `arx log verify --anchor` checks each line on its own, and a paired witness receives what it needs to
+do the same. If a write is cut (a power failure, a full disk), the next line says how many sealed lines never reached the
+file (`log_seal_gap`, informational) and the log goes on. If one was left half written, that piece moves to
+`logchain-pieces.json`, in the state directory (90 days, up to 64 KiB of each of the last four), and the line carries its
+size in bytes and its SHA-256. Lines written by an earlier Arx, before the upgrade or after
+going back, stay valid; the first new one binds them (`log_seal_bound`).
+
+**The retention rule is sealed too** (since 0.1.3). The log says which rule it follows (`log_keep_rule`: files, MiB and
+days) and writes a line whenever it changes. The first line after a rotation carries the size, SHA-256, first and last
+line number, time and hash of the file set aside, and each `log_rotated` says why every file was removed (count, space,
+age or a full disk). `arx log verify` and the witness check that the rule was followed. With `log_keep_days` (0, no age
+limit) the set-aside files older than those days are removed. If the rule is lowered, what is less than 30 days old stays
+under the rule before.
 
 **What `arx log verify` proves.** On the server, it proves that the lines it still has are chained, in order, and
 sealed; with an anchor kept off the server it also proves that nobody rewrote them. `arx log verify` always says which line numbers are no longer on the server

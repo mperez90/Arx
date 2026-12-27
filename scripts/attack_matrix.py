@@ -63,7 +63,8 @@ NO_TECHNIQUE: dict[str, str] = {k: why for why, names in (
         "egress_seeded egress_unconfirmed export_test gate_dirs_capped gate_events_dropped gate_gave_up "
         "gate_rounds_stuck gate_thread_late gate_writer_stuck gate_zone_deep kernel_shield_degraded "
         "landlock_healed landlock_reverted landlock_stale landlock_suspect log_chain_restart log_compacted log_epoch "
-        "log_gate_late log_queue_overflow log_rotated log_unsealed_bound own_memory pkg_manifest_sealed pkg_seal_unconfirmed "
+        "log_gate_late log_keep_rule log_queue_overflow log_rotated log_seal_bound log_seal_gap log_unsealed_bound "
+        "own_memory pkg_manifest_sealed pkg_seal_unconfirmed "
         "pkg_seal_tampered profile_extended self_check_unavailable self_guard_incomplete self_state_unsaved "
         "self_unsigned_build self_writes_untaken sensor_hung sensor_loss valuable_btrfs_blind valuable_budget_fixed "
         "valuable_budget_sealed valuable_learning_peak valuable_tree_unresolved"),
