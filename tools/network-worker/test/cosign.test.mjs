@@ -1,10 +1,11 @@
 // 0.1.3 · La segunda firma: el relevo repite el sorteo con sus datos, firma lo que sostiene, nombra lo que no, y apunta
 // cada documento en un registro encadenado. Con red "prod" y llaves de prueba; drand, simulado.
 
+import { createHash, randomBytes } from "node:crypto";
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { genesis, link } from "../src/cosign.js";
-import { draw, drandRound, drawTime, jurySize, need, poolHour, poolRoot } from "../src/jury.js";
+import { digests64, draw, drandRound, drawTime, jurySize, need, poolHour, poolRoot } from "../src/jury.js";
 import { NOW, call, keypair, post, request, seal } from "./lib/helpers.mjs";
 import { D1 } from "./lib/d1.mjs";
 import { DAY, H, HOUR, T0, castVotes, inner, iso, sha, itemOf, load, makeCase, setup, withDrand } from "./lib/network.mjs";
@@ -364,4 +365,14 @@ test("el registro dice de qué entrada parte cada página", async () => {
   const page = await s.served("network-log-1.json");
   assert.deepEqual(page.first, [2, s.env.DB.db.prepare("SELECT h FROM netlog WHERE n = 2").get().h]);
   assert.equal(page.entries[0][0], 2);
+});
+
+test("los resúmenes del sorteo son el SHA-256 de la semilla y cada llave", () => {
+  const seed = randomBytes(32);
+  const nodes = Array.from({ length: 64 }, () => randomBytes(32).toString("hex"));
+  const got = digests64(Int32Array.from({ length: 8 }, (_, i) => seed.readInt32BE(i * 4)), nodes);
+  nodes.forEach((node, k) => {
+    const want = createHash("sha256").update(seed).update(Buffer.from(node, "hex")).digest();
+    assert.deepEqual([...got.subarray(k * 8, k * 8 + 8)], Array.from({ length: 8 }, (_, i) => want.readUInt32BE(i * 4)));
+  });
 });

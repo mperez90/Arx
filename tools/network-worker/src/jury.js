@@ -55,7 +55,6 @@ function expand(w) {
     w[i] = (w[i - 16] + w[i - 7] + (((a >>> 7) | (a << 25)) ^ ((a >>> 18) | (a << 14)) ^ (a >>> 3)) +
       (((b >>> 17) | (b << 15)) ^ ((b >>> 19) | (b << 13)) ^ (b >>> 10))) | 0;
   }
-  return w;
 }
 
 const PAD = new Int32Array(64);
@@ -63,12 +62,20 @@ PAD[0] = 0x80000000 | 0;
 PAD[15] = 512;
 expand(PAD);
 
-function rounds(s, w) {
-  let [a, b, c, d, e, f, g, h] = s;
+// Añade a `s`, desde `o`, un bloque ya extendido
+function rounds(s, o, w) {
+  let a = s[o];
+  let b = s[o + 1];
+  let c = s[o + 2];
+  let d = s[o + 3];
+  let e = s[o + 4];
+  let f = s[o + 5];
+  let g = s[o + 6];
+  let h = s[o + 7];
   for (let i = 0; i < 64; i += 1) {
-    const t = (h + (((e >>> 6) | (e << 26)) ^ ((e >>> 11) | (e << 21)) ^ ((e >>> 25) | (e << 7))) + ((e & f) ^ (~e & g)) +
+    const t = (h + (((e >>> 6) | (e << 26)) ^ ((e >>> 11) | (e << 21)) ^ ((e >>> 25) | (e << 7))) + (g ^ (e & (f ^ g))) +
       K[i] + w[i]) | 0;
-    const u = ((((a >>> 2) | (a << 30)) ^ ((a >>> 13) | (a << 19)) ^ ((a >>> 22) | (a << 10))) + ((a & b) ^ (a & c) ^ (b & c))) | 0;
+    const u = ((((a >>> 2) | (a << 30)) ^ ((a >>> 13) | (a << 19)) ^ ((a >>> 22) | (a << 10))) + ((a & b) | (c & (a | b)))) | 0;
     h = g;
     g = f;
     f = e;
@@ -78,35 +85,46 @@ function rounds(s, w) {
     b = a;
     a = (t + u) | 0;
   }
-  s[0] += a;
-  s[1] += b;
-  s[2] += c;
-  s[3] += d;
-  s[4] += e;
-  s[5] += f;
-  s[6] += g;
-  s[7] += h;
+  s[o] += a;
+  s[o + 1] += b;
+  s[o + 2] += c;
+  s[o + 3] += d;
+  s[o + 4] += e;
+  s[o + 5] += f;
+  s[o + 6] += g;
+  s[o + 7] += h;
 }
 
-// Los ocho números del resumen de `seed` (ocho enteros) y `node` (64 cifras en hexadecimal)
-export function digest64(seed, node) {
-  W.set(seed);
-  for (let i = 0; i < 8; i += 1) W[8 + i] = parseInt(node.slice(i * 8, i * 8 + 8), 16);
-  const s = Int32Array.from(IV);
-  rounds(s, expand(W));
-  rounds(s, PAD);
+const nibble = (c) => (c & 15) + (c >> 6) * 9;   // una cifra en hexadecimal, por su código
+
+// Los ocho números del resumen de `seed` (ocho enteros) y de cada llave (64 cifras en hexadecimal), seguidos
+export function digests64(seed, nodes) {
+  const s = new Int32Array(nodes.length * 8);
+  for (let k = 0; k < nodes.length; k += 1) {
+    const node = nodes[k];
+    for (let i = 0; i < 8; i += 1) W[i] = seed[i];
+    for (let i = 0; i < 8; i += 1) {
+      let v = 0;
+      for (let j = i * 8; j < i * 8 + 8; j += 1) v = (v << 4) | nibble(node.charCodeAt(j));
+      W[8 + i] = v;
+    }
+    s.set(IV, k * 8);
+    expand(W);
+    rounds(s, k * 8, W);
+    rounds(s, k * 8, PAD);
+  }
   return new Uint32Array(s.buffer);
 }
 
 function order(pool, seed) {
   const view = new DataView(seed.buffer, seed.byteOffset, 32);
-  const words = Int32Array.from({ length: 8 }, (_, i) => view.getInt32(i * 4));
-  const keyed = pool.map((p) => ({ p, h: digest64(words, p.node) }));
-  keyed.sort((a, b) => {
-    for (let i = 0; i < 8; i += 1) if (a.h[i] !== b.h[i]) return a.h[i] - b.h[i];
-    return 0;
+  const h = digests64(Int32Array.from({ length: 8 }, (_, i) => view.getInt32(i * 4)), pool.map((p) => p.node));
+  const at = Uint32Array.from(pool, (_, i) => i);
+  at.sort((a, b) => {
+    for (let i = 0; i < 8; i += 1) if (h[a * 8 + i] !== h[b * 8 + i]) return h[a * 8 + i] - h[b * 8 + i];
+    return a - b;
   });
-  return keyed.map((k) => k.p);
+  return Array.from(at, (i) => pool[i]);
 }
 
 const NETWORK = ["asn", "country", "prefix_h"];
