@@ -44,6 +44,26 @@ test("ratelimit: un limitador que falla no tumba la red (los topes diarios sigue
   assert.equal((await post(env, "/network/v1/beat", bodies.beat(kp), kp)).status, 200);
 });
 
+test("ratelimit caído: las altas conservan su tope exacto, y sin contadores no entra ninguna", async () => {
+  const RL = { limit: async () => { throw new Error("binding caído"); } };
+  const env = makeEnv({ RL });
+  const got = [];
+  for (let i = 0; i < 21; i++) {
+    const kp = await keypair();
+    got.push((await post(env, "/network/v1/beat", bodies.beat(kp), kp, { ip: "203.0.113.5" })).status);
+  }
+  assert.deepEqual(got, [...Array(20).fill(200), 429]);
+  const DB = env.DB;
+  const down = { prepare: (sql) => {
+    if (/INTO counters/.test(sql)) throw new Error("D1 caída");
+    return DB.prepare(sql);
+  } };
+  const kp = await keypair();
+  const r = await post({ ...env, DB: down }, "/network/v1/beat", bodies.beat(kp), kp, { ip: "198.18.0.1" });
+  assert.equal(r.status, 500);
+  assert.equal((await DB.prepare("SELECT COUNT(*) AS n FROM nodes").first()).n, 20);
+});
+
 test("altas: 20 nodos nuevos por prefijo y día; un nodo conocido sigue latiendo; otro prefijo sí entra", async () => {
   const env = makeEnv();
   const keys = [];
