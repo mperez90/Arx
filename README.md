@@ -302,11 +302,12 @@ sudo arx canaries list       # note any decoys you planted, then delete them
 sudo arx unlock              # unlock any account you left locked
 sudo arx proposals           # undo any applied change: arx proposals revert <id>
 sudo arx authorize-upgrade --remove   # an account with «configure» allows the removal for 15 minutes
-sudo apt purge arx           # or: sudo dnf remove arx. Also deletes /etc/arx and /var/lib/arx (its evidence and vault)
+sudo apt purge arx           # also deletes /etc/arx and /var/lib/arx (its evidence and vault)
+sudo arx uninstall && sudo dnf remove arx   # the same on RHEL, Rocky, Alma, Fedora and Amazon Linux
 ```
 
 Removing the package gives the network back to everything Arx confined and takes its units, drop-ins
-and nftables table with it (`apt remove` keeps the configuration and state).
+and nftables table with it (`apt remove`, and `dnf remove` on its own, keep the configuration and state).
 
 Its auditd watch rules disappear on reboot. auditd itself stays installed; `sudo apt autoremove`
 takes it away if nothing else needs it.

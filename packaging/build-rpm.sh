@@ -481,6 +481,21 @@ if [ "\$1" -eq 0 ] && [ -e /var/lib/arx/uninstall-unfinished ]; then
   echo "arx: an uninstall of Arx did not finish: /etc/arx and /var/lib/arx are kept. To finish it, install Arx again and run:  sudo arx uninstall  then  sudo dnf remove arx" >&2
 elif [ "\$1" -eq 0 ]; then
   rm -rf /run/arx
+  # Después de un arx uninstall ya no había nada: lo que vuelven a abrir las órdenes de esta retirada (candados y
+  # listas vacías) se va con el paquete. Con una configuración, una cuenta, un registro o algo guardado, todo se queda
+  nothing_kept() {
+    for d in /etc/arx /var/lib/arx; do
+      [ ! -L "\$d" ] || return 1
+      for f in "\$d"/* "\$d"/.[!.]*; do
+        [ -e "\$f" ] || [ -L "\$f" ] || continue
+        [ ! -L "\$f" ] || return 1
+        if [ -d "\$f" ]; then [ -z "\$(ls -A "\$f")" ] || return 1; continue; fi
+        case "\${f##*/}" in config*|accounts*|secrets*|incidents*|gate*|*.tpmkey*) return 1 ;; esac
+        [ -f "\$f" ] && [ "\$(wc -c < "\$f")" -le 64 ] || return 1
+      done
+    done
+  }
+  if nothing_kept; then rm -rf /etc/arx /var/lib/arx; fi
 fi
 if [ "\$1" -eq 0 ] && head -n 1 /etc/yum.repos.d/arx.repo 2>/dev/null | grep -q '^# Arx: signed repository'; then
   rm -f /etc/yum.repos.d/arx.repo /etc/pki/rpm-gpg/RPM-GPG-KEY-arx

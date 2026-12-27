@@ -63,5 +63,5 @@ did without marking it as normal. Account locks are the exception: they only lif
 
 ## Removing Arx
 
-`sudo apt purge arx` (or `sudo dnf remove arx`) gives the network back to everything Arx confined and leaves nothing of its own
+`sudo apt purge arx` (or `sudo arx uninstall` and then `sudo dnf remove arx`) gives the network back to everything Arx confined and leaves nothing of its own
 behind. See "Removing it" in the README for decoys, locked accounts and applied proposals.

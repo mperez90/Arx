@@ -2,6 +2,7 @@
 ni de los complementos de dnf que trae ni de lo que se le niega al guardián que se va."""
 import hashlib
 import os
+import subprocess
 import sys
 import tempfile
 import time
@@ -192,6 +193,44 @@ class ElGuardianQueSeVa(unittest.TestCase):
 
     def test_lo_de_otros_en_la_misma_tanda_sigue(self):
         self.assertEqual(self.sevs(self.event(), self.event(sender=4242)), ["crit", "info"])
+
+
+class LoQueDejaElPaqueteRpm(unittest.TestCase):
+    """%postun: tras un arx uninstall no queda ni lo que volvieron a abrir las órdenes de la retirada."""
+
+    def left(self, files, arg="0"):
+        """Las carpetas de Arx que quedan después del guion, con esos ficheros {ruta: contenido} antes."""
+        text = (ROOT / "packaging" / "build-rpm.sh").read_text(encoding="utf-8")
+        body = text.split("\n%postun\n", 1)[1].split("\nEOF\n", 1)[0].replace("\\$", "$")
+        with tempfile.TemporaryDirectory() as d:
+            for name in ("etc/arx", "var/lib/arx/.arx-tmp", "run/arx"):
+                os.makedirs(os.path.join(d, name))
+            for name, content in files.items():
+                path = os.path.join(d, name)
+                os.makedirs(os.path.dirname(path), exist_ok=True)
+                Path(path).write_text(content, encoding="utf-8")
+            for top in ("/etc/", "/var/lib/", "/run/"):
+                body = body.replace(top + "arx", d + top + "arx")
+            body = body.replace("/etc/yum.repos.d", d + "/yum").replace("/etc/pki", d + "/pki")
+            r = subprocess.run(["sh", "-c", body, "sh", arg], capture_output=True, text=True, timeout=30)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            return [n for n in ("etc/arx", "var/lib/arx") if os.path.isdir(os.path.join(d, n))]
+
+    EMPTIES = {"var/lib/arx/.state.lock": "", "var/lib/arx/self.json": "{}", "var/lib/arx/.state-migrated": "0.1.3rc7\n"}
+
+    def test_lo_vacio_se_va(self):
+        self.assertEqual(self.left(self.EMPTIES), [])
+        self.assertEqual(self.left({}), [])
+
+    def test_lo_guardado_se_queda(self):
+        both = ["etc/arx", "var/lib/arx"]
+        for kept in ({"etc/arx/config.json": "{}"}, {"etc/arx/accounts.json.bak": "{}"}, {"var/lib/arx/incidents.jsonl": ""},
+                     {"var/lib/arx/vault/a": "x"}, {"var/lib/arx/doors.tpmkey": "k"}, {"var/lib/arx/baseline.json": "x" * 65}):
+            self.assertEqual(self.left({**self.EMPTIES, **kept}), both, kept)
+
+    def test_en_una_subida_y_a_medias_no_se_toca(self):
+        self.assertEqual(len(self.left(self.EMPTIES, "1")), 2)
+        self.assertEqual(len(self.left({**self.EMPTIES, "var/lib/arx/uninstall-unfinished": "root 1\n"})), 2)
 
 
 if __name__ == "__main__":

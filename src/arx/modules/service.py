@@ -2348,7 +2348,8 @@ def uninstall() -> int:
     sensors.remove_audit_rules_file()
     systemctl("daemon-reload", check=False)
     # ninguna unidad de Arx queda «not-found failed», y sus slices, vacías, se paran (de dentro afuera)
-    systemctl("reset-failed", *UNIT_PATTERNS, *(() if keep_gate else ("arx-gate.service",)), check=False)
+    systemctl("reset-failed", *UNIT_PATTERNS, *(() if keep_gate else ("arx-gate.service",)), check=False,
+              capture_output=True)   # la que systemd ya no conoce no es un fallo que decir
     if not keep_gate:
         _stop_empty_slices()
     left = list(dict.fromkeys(left))
