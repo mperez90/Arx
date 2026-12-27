@@ -458,22 +458,26 @@ class Limits(Own):
 
 
 class Notices(Own):
-    def test_a_name_that_stops_working_is_said_after_an_hour_and_louder_after_a_day(self):
+    def test_a_name_that_stops_working_is_said_after_six_hours_and_louder_after_a_day(self):
         self.plant()
         self.switch(False)
         t0 = self.now + 10
-        self.sync(now=t0)
 
-        def said(after):
-            return [(f["sev"], f["target"]["zone"]) for f in ce.findings(now=t0 + after) if f["kind"] == "canary_echo_stale"]
-        self.assertEqual(said(600), [])
-        self.assertEqual(said(2 * 3600), [("med", OWN)])
-        self.assertEqual(said(30 * 3600), [("high", OWN)])
-        f = next(f for f in ce.findings(now=t0 + 7200) if f["kind"] == "canary_echo_stale")
+        def said(at):
+            return [(f["sev"], f["target"]["zone"]) for f in ce.findings(now=at) if f["kind"] == "canary_echo_stale"]
+        self.sync(now=t0)
+        self.assertEqual(said(t0 + 600), [])
+        for hours, expected in ((2, []), (5.9, []), (6.5, [("med", OWN)]), (23, [("med", OWN)]), (30, [("high", OWN)])):
+            with self.subTest(hours):
+                self.sync(now=t0 + hours * 3600)
+                self.assertEqual(said(t0 + hours * 3600 + 60), expected)
+        end = t0 + 30 * 3600
+        f = next(f for f in ce.findings(now=end + 60) if f["kind"] == "canary_echo_stale")
         self.assertIn("arx witness echo on", f["why"])
+        self.assertEqual(said(end + 5 * 3600), [])     # la última prueba es de hace horas: se dice con una nueva
         self.switch(True)
-        self.sync(now=t0 + 7200)
-        self.assertEqual(said(7300), [])
+        self.sync(now=end + 5 * 3600)
+        self.assertEqual(said(end + 5 * 3600 + 60), [])
 
     def test_a_port_nobody_from_outside_reaches_is_said_after_a_week(self):
         self.plant()

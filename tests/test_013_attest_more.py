@@ -166,6 +166,21 @@ class Oracle(unittest.TestCase):
             self.assertEqual(Q.oracle_requests([bad]), [])
 
 
+class Certificates(unittest.TestCase):
+    def test_any_changed_byte_is_read_or_refused(self):
+        key = X.Key()
+        der = X.cert([("2.5.4.3", "a")], key.public, [("2.5.4.3", "a")], key, at=NOW, dns=("a.example",))
+        i = der.index(X.stamp(NOW - 86400)) + 2
+        with self.assertRaises(x509min.DerError):
+            x509min.Cert(der[:i] + b"20261332999999Z" + der[i + 15:])
+        for i in range(len(der)):
+            for v in (0, 0x7F, 0xFF, der[i] ^ 1):
+                try:
+                    x509min.Cert(der[:i] + bytes([v]) + der[i + 1:])
+                except x509min.DerError:
+                    pass
+
+
 class TheTpm(unittest.TestCase):
     def test_a_challenge_only_that_chip_opens(self):
         c, memo = C.Tpm(NOW), {}
@@ -252,6 +267,39 @@ class TheNode(unittest.TestCase):
         text = peers._sealed_proof(self.public.hex(), big, b"x")
         self.assertNotIn("q", Q.unpack(sealbox.open_from(self.secret, base64.b64decode(text), b"x")))
         self.assertIsNone(peers._sealed_proof(self.public.hex(), {**att, "c": C.b64(os.urandom(9500))}, b"x"))
+
+    def test_a_beat_leaves_for_the_next_one_what_does_not_fit(self):
+        tip = {"n": 2**47, "head": "f" * 64, "key": "f" * 16}
+
+        def sent(tickets, attest_):
+            out = []
+            with mock.patch.object(peers, "_attestation", return_value=attest_), \
+                    mock.patch.object(peers.relaylog, "tip", return_value=tip), mock.patch.object(peers, "__version__", "9" * 40), \
+                    mock.patch("arx.modules.beacon.obs_commit", return_value="f" * 64), \
+                    mock.patch("arx.modules.canaryecho.ticket_requests", return_value=tickets):
+                peers.beat({"network": {"net": "lab"}}, post=lambda url, body: out.append(body) or (200, {}), now=NOW)
+            return len(json.dumps(out[0])), sorted({"tickets", "attest"} & json.loads(base64.b64decode(out[0]["payload"])).keys())
+        ticket = ["f" * 512]
+        proof = "A" * peers.ATTEST_B64_MAX
+        self.assertEqual(sent(ticket, proof[:4000])[1], ["attest", "tickets"])
+        size, parts = sent(ticket * 4, proof)
+        self.assertEqual(parts, ["attest"])
+        self.assertLessEqual(size, peers.MAX_ENVELOPE)
+        size, parts = sent(ticket, "A" * 13_000)
+        self.assertEqual(parts, [])
+        self.assertLessEqual(size, peers.MAX_ENVELOPE)
+
+    def test_the_size_of_a_beat_is_the_one_sent(self):
+        ident, sent = peers.identity(), []
+        for n in range(0, 7):
+            obj = {"ctx": "arx-beat-v1", "x": "a" * n}
+            peers._send(peers.settings({}), ident, "beat", obj, lambda url, body: sent.append(len(json.dumps(body))) or (200, {}))
+            more = {**obj, "attest": "x" * 40}
+            peers._send(peers.settings({}), ident, "beat", more, lambda url, body: sent.append(len(json.dumps(body))) or (200, {}))
+            with mock.patch.object(peers, "MAX_ENVELOPE", sent[-1]):
+                self.assertEqual(peers._fits(ident, more), more)
+            with mock.patch.object(peers, "MAX_ENVELOPE", sent[-1] - 1):
+                self.assertEqual(peers._fits(ident, more), obj)
 
     def test_what_is_unpacked_has_a_limit(self):
         import zlib

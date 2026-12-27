@@ -47,6 +47,10 @@ class Verdict:
     required: bool = False                     # la segunda firma ya hace falta
     signed: bool = False                       # la trae y vale
     out: frozenset = field(default_factory=frozenset)   # casos que el relevo no sostiene (solo con la exigencia)
+    only: frozenset | None = None              # si el relevo dice los que sí sostiene, esos y ninguno más
+
+    def leaves_out(self, case_id) -> bool:
+        return case_id in self.out or (self.only is not None and case_id not in self.only)
 
 
 # ── la cadena ────────────────────────────────────────────────────────────────
@@ -57,6 +61,10 @@ def genesis(net: str) -> str:
 def link(prev: str, n: int, name: str, doc: str, at: int) -> str:
     return hashlib.sha256(b"arx-netlog-v1" + bytes.fromhex(prev)
                           + consensus.canonical({"at": at, "doc": doc, "n": n, "name": name})).hexdigest()
+
+
+def _cases(rows: list) -> frozenset:
+    return frozenset(x for x in rows if _hex64(x))
 
 
 def _hex64(v) -> bool:
@@ -90,11 +98,30 @@ def _path():
 def load() -> dict:
     st = config.read_json(_path(), {})
     st = st if isinstance(st, dict) else {}
-    if not isinstance(st.get("heads"), dict):
-        st["heads"] = {}
-    if not isinstance(st.get("gaps"), list):
-        st["gaps"] = []
+    heads, gaps = st.get("heads"), st.get("gaps")
+    st["heads"] = {k: h for k, h in heads.items() if k.isascii() and k.isdigit() and len(k) <= 15 and _hex64(h)} \
+        if isinstance(heads, dict) else {}
+    st["gaps"] = [g for g in gaps if _gap_ok(g)] if isinstance(gaps, list) else []
+    t = st.get("tip")
+    if "tip" in st and not (isinstance(t, list) and len(t) == 3 and _point(t[:2]) and _num(t[2])):
+        del st["tip"]
+    if not isinstance(st.get("fork"), (dict, type(None))):
+        del st["fork"]
+    if not _num(st.get("delegation_serial", 0)):
+        del st["delegation_serial"]
+    for k in ("relay_key", "relay_from"):
+        if k in st and not (_hex64(st[k]) if k == "relay_key" else _earliest(st[k])):
+            del st[k]
     return st
+
+
+def _point(v) -> bool:
+    return isinstance(v, list) and len(v) == 2 and _num(v[0]) and _hex64(v[1])
+
+
+def _gap_ok(g) -> bool:
+    return isinstance(g, dict) and _point(g.get("from")) and _point(g.get("to")) and g["from"][0] < g["to"][0] \
+        and _num(g.get("at")) and _num(g.get("tried", 0)) and _num(g.get("tries", 0))
 
 
 def _save(st: dict) -> None:
@@ -211,8 +238,9 @@ def check(outer: dict, name: str, part: str, delegation: dict, master: str, net:
         return Verdict(False, tr("the network's public log shows two histories"), True, True)
     if sign.get("ok") is not True:
         return Verdict(False, tr("the relay's own data does not back it"), True, True)
-    out = sign.get("out")
-    return Verdict(True, "", True, True, frozenset(x for x in out if _hex64(x)) if isinstance(out, list) else frozenset())
+    out, only = sign.get("out"), sign.get("only")
+    return Verdict(True, "", True, True, _cases(out) if isinstance(out, list) else frozenset(),
+                   None if only is None else _cases(only) if isinstance(only, list) else frozenset())
 
 
 def _signed(relay, outer: dict, name: str, part: str, master: str, net: str, st: dict, vst: dict,

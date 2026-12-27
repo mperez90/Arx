@@ -10,6 +10,7 @@ os.environ["ARX_LANG"] = "es"
 
 import base64
 import hashlib
+import io
 import json
 import shutil
 import subprocess
@@ -29,6 +30,8 @@ for part in ("src", os.path.join("tools", "vaccines"), os.path.join("tools", "ne
 
 import authority  # noqa: E402
 import feed  # noqa: E402
+import publiclog  # noqa: E402
+import test_0123_authority as base  # noqa: E402
 from test_0112_canarios_e2e import SERVE, _node_ok  # noqa: E402
 from test_0123_authority import HOUR, MASTER, MASTER_PUB, NAS, NAS_PUB, Node, World, secret  # noqa: E402
 
@@ -82,7 +85,7 @@ class Cosigner:
 
     def __init__(self, key=RELAY, serial=1, net="prod", tail=64):
         self.key, self.serial, self.net, self.tail = key, serial, net, tail
-        self.entries, self.heads = [], [relaylog.genesis(net)]
+        self.entries, self.heads, self.purged = [], [relaylog.genesis(net)], 0
 
     def delegation(self, now=NOW, **over):
         return consensus.seal({"kind": "relay-delegation", "ctx": "arx-delegation-v1", "net": self.net, "serial": self.serial,
@@ -117,8 +120,12 @@ class Cosigner:
         k = int(url.rsplit("-", 1)[1][:-5])
         rows = self.entries[(k - 1) * relaylog.PAGE:k * relaylog.PAGE]
         if not rows:
-            raise urllib.error.HTTPError(url, 404, "no", {}, None)
-        return json.dumps({"ctx": "arx-netlog-page-v1", "net": self.net, "page": k, "entries": rows}).encode()
+            raise urllib.error.HTTPError(url, 404, "no", {}, io.BytesIO())
+        rows = [r for r in rows if r[0] > self.purged]
+        if not rows:
+            raise urllib.error.HTTPError(url, 404, "no", {}, io.BytesIO())
+        return json.dumps({"ctx": "arx-netlog-page-v1", "net": self.net, "page": k, "entries": rows,
+                           "first": [rows[0][0], self.heads[rows[0][0]]]}).encode()
 
 
 class Host(unittest.TestCase):
@@ -196,6 +203,36 @@ class Host(unittest.TestCase):
         self.assertTrue(self.update(self.relay.sign(self.outer(), "feed", ok=False))["ok"])
         self.assertFalse(self.update(self.relay.sign(self.outer(relay_from=NOW - DAY), "feed", ok=False))["ok"])
 
+    def test_the_cases_the_relay_backs_can_come_by_name(self):
+        a, b, c = ("%064x" % i for i in range(3))
+
+        def cases(**over):
+            outer = self.relay.sign(self.outer(relay_from=NOW - DAY), "feed", **over)
+            v = relaylog.check(outer, "network.json", "feed", consensus.unseal(outer["delegation"], MASTER_PUB), MASTER_PUB,
+                               "prod", {}, NOW)
+            return [v.ok] + [v.leaves_out(x) for x in (a, b, c, None)]
+        self.assertEqual(cases(), [True, False, False, False, False])
+        self.assertEqual(cases(out=[b]), [True, False, True, False, False])
+        self.assertEqual(cases(only=[a, "x"]), [True, False, True, True, True])
+        self.assertEqual(cases(only=[]), [True, True, True, True, True])
+        self.assertEqual(cases(only="all"), [True, True, True, True, True])
+
+    def test_the_state_keeps_only_what_has_its_form(self):
+        h = "ab" * 32
+        good = {"heads": {"7": h}, "gaps": [{"from": [7, h], "to": [9, h], "at": 5, "tries": 1, "tried": 6}],
+                "tip": [9, h, 5], "relay_key": RELAY_PUB, "relay_from": NOW.isoformat(), "delegation_serial": 3}
+        config.write_json(relaylog._path(), good)
+        self.assertEqual(relaylog.load(), good)
+        bad = {"heads": {"7": h, "x": h, "-1": h, "8": 5, "٣": h}, "tip": ["9", h, 5], "relay_key": 4, "relay_from": "soon",
+               "delegation_serial": "3", "fork": "yes",
+               "gaps": [5, {}, {"from": [7, h]}, {"from": [9, h], "to": [7, h], "at": 5}, {"from": "a", "to": [7, h], "at": 1},
+                        {"from": [1, h], "to": [7, h], "at": 5, "tried": "x"}]}
+        config.write_json(relaylog._path(), bad)
+        self.assertEqual(relaylog.load(), {"heads": {"7": h}, "gaps": []})
+        self.assertTrue(self.update(self.relay.sign(self.outer(), "feed"))["ok"])
+        self.assertEqual(relaylog.tip()["n"], 1)
+        self.assertIsInstance(relaylog.status_line(NOW), str)
+
     def test_a_revoked_relay_key_does_not_sign(self):
         out = self.relay.sign(self.outer(relay_from=NOW - DAY), "feed")
         out["revocations"] = feed.revocations(MASTER, relay_revoked=[RELAY_PUB], now=NOW)
@@ -244,7 +281,7 @@ class Host(unittest.TestCase):
         self.assertTrue(self.update(self.relay.sign(self.outer(), "feed"))["ok"])
 
         def nothing(url):
-            raise urllib.error.HTTPError(url, 404, "no", {}, None)
+            raise urllib.error.HTTPError(url, 404, "no", {}, io.BytesIO())
         relaylog.catch_up(URL, "prod", nothing, now=NOW.timestamp())
         self.assertEqual(self.events, [])
         relaylog.catch_up(URL, "prod", nothing, now=NOW.timestamp() + 3 * 86400)
@@ -297,18 +334,32 @@ class AuthorityAudit(unittest.TestCase):
     def setUp(self):
         self.d = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, self.d, True)
+        self.addCleanup(base.tearDownModule)          # cierra las autoridades que abre World
         self.w = World(self.d, [Node(i) for i in range(3)])
         self.relay, self.answer = Cosigner(), {}
+        self.raw, self.refuse, self.urls, self.said = True, None, [], None
         post = self.w.relay.post
 
-        def cosigned(url, raw, *a, **k):
-            out = post(url, raw, *a, **k)
-            env = raw if isinstance(raw, dict) else json.loads(raw)
-            req = json.loads(base64.b64decode(env["payload"]))
-            if req.get("ctx") == "arx-publish-v1" and req["name"] in relaylog.NAMES:
-                doc = hashlib.sha256(base64.b64decode(json.loads(req["body"])[{
-                    "network.json": "feed", "network-panels.json": "panels", "network-pool.json": "pool"}[req["name"]]][
-                        "payload"])).hexdigest()
+        def cosigned(url, raw):
+            path = url.split("relay.test", 1)[1]
+            self.urls.append(path)
+            head, _, tail = raw.partition(b"\n")
+            req = json.loads(base64.b64decode(json.loads(head)["payload"]))
+            if not self.raw and path in (authority.PUT_PATH, authority.PREPARE_PATH):
+                raise urllib.error.HTTPError(url, 404, "no", {}, io.BytesIO())
+            if req.get("signed") and self.refuse:
+                raise urllib.error.HTTPError(url, 503, "no", {}, io.BytesIO(json.dumps(
+                    {"error": "second signature", "relay": self.refuse}).encode()))
+            out = post(url, raw)
+            if path == authority.PREPARE_PATH:
+                cases = self.w.relay.prepared[-1][1]
+                part = json.loads(base64.b64decode(cases[publiclog.PARTS[req["name"]]]["payload"]))
+                kept = [c["case_id"] for c in part.get("items", part.get("entries", []))]
+                return json.dumps({"ok": True, "relay": {"ok": True, "pending": 0, "out": 0, "kept": kept,
+                                                         **(self.said or {})}}).encode()
+            if req.get("name") in relaylog.NAMES and path in (authority.PUT_PATH, authority.PUBLISH_PATH):
+                index = json.loads(tail or req["body"])
+                doc = hashlib.sha256(base64.b64decode(index[publiclog.PARTS[req["name"]]]["payload"])).hexdigest()
                 self.relay.add(req["name"], doc, int(self.w.t))
                 n = len(self.relay.entries)
                 relay = {"ok": True, "out": 0, "pending": 0, "n": n, "head": self.relay.heads[n], **self.answer}
@@ -358,6 +409,62 @@ class AuthorityAudit(unittest.TestCase):
         n = len(self.relay.entries)
         self.w.cycle()
         self.assertEqual(len(self.relay.entries), n)
+
+    def test_the_documents_go_raw_once_the_relay_has_signed_and_the_old_way_if_it_stops_knowing(self):
+        self.w.ready_for_a_report()
+        self.assertEqual([u for u in self.urls if u in (authority.PUBLISH_PATH, authority.PUT_PATH)][0],
+                         authority.PUBLISH_PATH)          # el primero, por la ruta de siempre
+        self.assertIn(authority.PUT_PATH, self.urls)
+        self.raw, self.urls[:] = False, []
+        self.w.t += HOUR
+        self.w.beat_all()
+        self.w.cycle()
+        self.assertIn(authority.PUBLISH_PATH, self.urls)
+        self.assertEqual(json.loads(self.w.relay.published["network-pool.json"]["body"]), json.loads(
+            self.w.read("network-pool.json")))
+
+    def test_an_index_without_its_second_signature_is_not_replaced_once_both_are_required(self):
+        self.w.ready_for_a_report()
+        before = self.w.relay.published["network-pool.json"]
+        self.w.authority._two_signatures = lambda: True
+        self.refuse = {"ok": False, "why": "not from this pool"}
+        self.w.t += HOUR
+        self.w.beat_all()
+        self.w.cycle()
+        self.assertEqual(self.w.relay.published["network-pool.json"], before)
+        self.assertTrue(any("no second signature: not from this pool" in x for x in self.w.logs))
+        self.refuse = None
+        self.w.cycle()                                                  # y se vuelve a intentar solo
+        self.assertNotEqual(self.w.relay.published["network-pool.json"]["sha256"], before["sha256"])
+
+    def test_an_answer_without_a_signature_does_not_count_when_there_was_one_before(self):
+        log = self.w.authority.public_log
+        self.assertTrue(log.answered("network.json", None))
+        self.assertFalse(log.answered("network.json", None, required=True))
+        self.assertTrue(log.answered("network-feed-1.json", None, required=True))
+        log.answered("network.json", {"ok": True, "n": 1, "head": "ab" * 32, "key": "a" * 16})
+        self.assertFalse(log.answered("network.json", None))
+
+    def test_the_heads_of_the_nodes_count_for_the_key_that_signs_today(self):
+        log, heads = self.w.authority.public_log, lambda: {r["src"] for r in self.w.authority.store.all(
+            "SELECT src FROM log_heads")}
+        good = {"ok": True, "n": 3, "head": "ab" * 32}
+        log.answered("network.json", {**good, "key": "a" * 16})
+        log.head("n1", 2, "cd" * 32, "a" * 16)
+        log.head("n2", 2, "cd" * 32, "b" * 16)
+        self.assertEqual(heads(), {"relay", "n1"})
+        log.answered("network.json", {**good, "key": "b" * 16})
+        self.assertEqual(heads(), {"relay"})
+        self.assertTrue(any("signs with another key" in x for x in self.w.logs))
+
+    def test_a_log_whose_old_entries_are_gone_is_read_from_the_oldest_one_served(self):
+        self.relay.fill(1700)
+        self.relay.purged = 700
+        self.w.ready_for_a_report()
+        st = self.w.authority.status()["public_log"]
+        self.assertEqual((st["entry"], st["head"]), (len(self.relay.entries), self.relay.heads[-1]))
+        self.assertEqual(self.alerts(), [])
+        self.assertTrue(any("the oldest one the relay serves" in x for x in self.w.logs))
 
     def test_forgetting_reads_the_log_from_the_start(self):
         self.w.ready_for_a_report()

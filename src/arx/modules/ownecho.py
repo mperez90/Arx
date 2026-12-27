@@ -35,7 +35,8 @@ SERVICES = {"env": ("pg", "es"), "s3": ("s3",), "kube": ("kube",), "npm": ("npm"
 PREFIX = {"env": "db", "s3": "s3", "kube": "k8s", "npm": "npm", "git": "git"}
 PATH = "/v1/echo"
 CHECK_EVERY_S = 6 * 3600
-FAIL_MED_S, FAIL_HIGH_S = 3600, 24 * 3600
+FAIL_MED_S, FAIL_HIGH_S = 6 * 3600, 24 * 3600
+FAIL_RECENT_S = 3600             # se vuelve a mirar en cada ciclo: un fallo más viejo ya no dice cómo está ahora
 OUTSIDE_S = 7 * 86400            # un puerto habitual abierto a internet recibe visitas en horas; sin ninguna, se dice
 CONNECT_S = 6.0
 MAX_ADDRS = 4
@@ -311,7 +312,7 @@ def turn(cfg: dict, s: dict, now: float, force: bool = False, zone: str | None =
         else:
             own["why"] = "no_witness"
     if own.get("why"):
-        own["fail_since"] = own.get("fail_since") or now
+        own["fail_since"], own["failed_at"] = own.get("fail_since") or now, now
     else:
         own["ok_at"], own["fail_since"], own["since"] = now, None, own.get("since") or now
     with config.locked(canaries.LOCK):
@@ -402,7 +403,7 @@ def findings(st: dict, tracked: dict, now: float) -> list[dict]:
     if own.get("why") and own.get("fail_since"):
         since = float(own["fail_since"])
         age = now - since
-        if age <= FAIL_MED_S:
+        if age <= FAIL_MED_S or now - float(own.get("failed_at") or 0) > FAIL_RECENT_S:
             return []
         sev = "high" if age > FAIL_HIGH_S else "med"
         return [{"sev": sev, "kind": "canary_echo_stale", "target": {"zone": zone, "since": int(since)},

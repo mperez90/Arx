@@ -172,11 +172,27 @@ def _send(s: dict, ident: dict, path: str, obj: dict, post=None) -> tuple[int, d
     return (post or _http_post)(f"{s['worker']}/{path}", body)
 
 
+MAX_ENVELOPE = 16 * 1024   # lo que el Worker lee de una petición
+
+
+def _fits(ident: dict, obj: dict) -> dict:
+    """El latido, dentro de lo que el Worker lee: si con todo no cabe, los tickets esperan al siguiente y, si aún no
+    basta, también la prueba de identidad."""
+    def size() -> int:   # {node, payload en base64, sig}, como sale de `_send`
+        return len(json.dumps({"node": ident["node"], "payload": "", "sig": "0" * 128})) \
+            + 4 * -(-len(consensus.canonical(obj)) // 3)
+    for part in ("tickets", "attest"):
+        if size() <= MAX_ENVELOPE:
+            break
+        obj = {k: v for k, v in obj.items() if k != part}
+    return obj
+
+
 # ── nodo verificado (rc12) ───────────────────────────────────────────────────
 ATTEST_PROBE_S = 86400   # sin proveedor que firme (Hetzner, un servidor propio): se vuelve a mirar una vez al día
 
 
-ATTEST_B64_MAX = 11_996  # lo que cabe en un latido (el Worker no admite más)
+ATTEST_B64_MAX = 11_500  # lo que cabe en un latido con todo lo demás menos los tickets (`_fits`)
 
 
 def _note_attest_key(st: dict, doc: dict, node: str = "") -> None:
@@ -283,7 +299,7 @@ def beat(cfg: dict | None, post=None, now: float | None = None, ai: bool | None 
             obj["log"] = tip
     except Exception:  # noqa: BLE001 - el latido sale igual
         pass
-    status, out = _send(s, ident, "beat", obj, post)
+    status, out = _send(s, ident, "beat", _fits(ident, obj), post)
     if 200 <= status < 300:
         try:
             relaylog.note_head(out.get("log"), s["net"], now)
@@ -329,7 +345,7 @@ def open_panels(raw: bytes, s: dict, master: str, now: datetime) -> tuple[dict |
     second = relaylog.check(outer, "network-panels.json", "panels", d, master, s["net"], vst, now)   # la del relevo
     if not second.ok:
         return None, second.why
-    return {**doc, "_delegation_serial": d["serial"], "_unbacked": second.out}, ""
+    return {**doc, "_delegation_serial": d["serial"], "_left_out": second.leaves_out}, ""
 
 
 # ── las páginas de los paneles (rc11b) ───────────────────────────────────────
@@ -878,7 +894,7 @@ def participate(cfg: dict | None, post=None, fetch=None, now: float | None = Non
             _note_attest_key(st, doc, ident["node"])
             voted = st.setdefault("voted", {})
             for p in panels:
-                if not _panel_ok(p) or now > p["deadline"] or p["case_id"] in doc["_unbacked"]:
+                if not _panel_ok(p) or now > p["deadline"] or doc["_left_out"](p["case_id"]):
                     continue
                 if p["case_id"] in mine and mine[p["case_id"]].get("samples"):
                     out["samples"] += _upload_samples(s, ident, mine[p["case_id"]], p, post)

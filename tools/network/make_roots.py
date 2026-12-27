@@ -21,6 +21,7 @@ import html
 import os
 import re
 import sys
+import time
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "src"))
 
@@ -85,7 +86,7 @@ def main(argv=None) -> int:
             cert = x509min.Cert(der)
             organization = (cert.attributes("2.5.4.10") or [""])[0]
             name = f"{path.split(os.sep)[-3]}: {cert.common_name or organization}"
-            if cert.issuer_raw == cert.subject_raw and cert.ca is not None:
+            if cert.issuer_raw == cert.subject_raw and cert.ca is not None and cert.not_after > time.time():
                 tpm[der] = (name, der)
     if len(tpm) < 30:
         print(f"TPM: only {len(tpm)} roots: the package changed?", file=sys.stderr)

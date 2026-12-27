@@ -223,7 +223,9 @@ class Cert:
         self.der = der
         try:
             self._parse(der)
-        except (IndexError, UnicodeError, OverflowError) as e:
+        except DerError:
+            raise
+        except (IndexError, ValueError, OverflowError) as e:
             raise DerError("certificate") from e
 
     def _parse(self, der: bytes) -> None:

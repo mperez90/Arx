@@ -1080,7 +1080,7 @@ def update_network(fetch=None, pubkey: str | None = None, cfg: dict | None = Non
         if st.pop("network_second_noted", None):
             _save(st)
         out = {"ok": True, "serial": serial, "applied": [], "rejected": [], "skipped_ips": [], "withdrawn": []}
-        unbacked = sorted(second.out)
+        unbacked = sorted(second.out) + ([] if second.only is None else ["only", *sorted(second.only)])
         if serial == st.get("network_serial") and st.get("network_delegation_serial") == d["serial"] \
                 and unbacked == (st.get("network_unbacked") or []):
             return out
@@ -1090,7 +1090,7 @@ def update_network(fetch=None, pubkey: str | None = None, cfg: dict | None = Non
         fresh, keep = {}, set()
         items = feed.get("items") if isinstance(feed.get("items"), list) else []
         for item in items[:NETWORK_MAX_ITEMS]:
-            if isinstance(item, dict) and item.get("case_id") in second.out:   # sus datos no están en el relevo
+            if isinstance(item, dict) and second.leaves_out(item.get("case_id")):   # sus datos no están en el relevo
                 out["rejected"].append({"id": printable(str(item["case_id"]))[:16], "status": "unbacked",
                                         "reason": tr("the relay's own data does not back it")})
                 continue
