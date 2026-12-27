@@ -9337,7 +9337,11 @@ class Keeper:
 
     def _session_maps(self):
         """Los mapas de quién administra (kguard.SessionMaps), compartidos por kguard y por la carga de BPF de modguard;
-        los mantiene el hilo arx-kcover. None si no hay LSM bpf."""
+        los mantiene el hilo arx-kcover. None si no hay LSM bpf. Unos para todos: los piden dos hilos."""
+        with self.__dict__.setdefault("_maps_lock", threading.RLock()):
+            return self._session_maps_locked()
+
+    def _session_maps_locked(self):
         if getattr(self, "maps", None) is not None:
             return self.maps
         from arx.modules import bpflsm, kguard
@@ -10574,7 +10578,14 @@ class Keeper:
 
     def _sync_modules(self, ids: set[tuple[int, int]] | None = None) -> None:
         """El guardián de módulos: nadie mete código en el kernel desde una sesión sin tu palabra, y nadie fuera de Arx
-        pide los programas de Arx por su id. Independiente de `protect` (es defensa, no autoprotección)."""
+        pide los programas de Arx por su id. Independiente de `protect` (es defensa, no autoprotección).
+
+        De uno en uno: lo piden el repaso, quien contesta al guardián y las ventanas, y dos a la vez creaban dos, uno de
+        ellos enganchado hasta el final del proceso sin que nadie lo tuviera por suyo."""
+        with self.__dict__.setdefault("_mg_sync_lock", threading.RLock()):
+            self._sync_modules_locked(ids)
+
+    def _sync_modules_locked(self, ids: set[tuple[int, int]] | None = None) -> None:
         from arx.modules import bpflsm, modguard
         self._sync_memlock()
         self._core_window()
@@ -10656,14 +10667,15 @@ class Keeper:
                 self._announce(_modguard_loaded_text(self.mg))
         except OSError as e:
             self.mg_why = f"{type(e).__name__}: {str(e)[:200]}"
-        if old is not None:
-            try:
-                left = old.attempts()
-            except OSError:
-                left = []
-            with self.lock:
-                self.held_attempts = list(getattr(self, "held_attempts", None) or []) + left
-            old.close()
+        finally:
+            if old is not None:
+                try:
+                    left = old.attempts()
+                except OSError:
+                    left = []
+                with self.lock:
+                    self.held_attempts = list(getattr(self, "held_attempts", None) or []) + left
+                old.close()
 
     # ── la memoria del núcleo, con la autoprotección puesta: con la ventana de módulos, para cualquier sesión ──
     def memlock(self) -> bool:
@@ -10990,11 +11002,17 @@ class Keeper:
             mg = modguard.ModGuard(maps=self._session_maps(), homes=homes.lsm_fds() if homes is not None else None)
             mg.tell = _publish_ids
             with lock:
-                self.mg = mg
-                mg.protect(arx)
-                mg.protect_ids(self._arx_fds(), extra=self._guardian_objects)
-                if getattr(self, "_holds", 0):
-                    mg.hold()                     # una creación en curso (Keeper.creating) sigue guardada
+                before, self.mg = getattr(self, "mg", None), mg
+                try:
+                    mg.protect(arx)
+                    mg.protect_ids(self._arx_fds(), extra=self._guardian_objects)
+                    if getattr(self, "_holds", 0):
+                        mg.hold()                 # una creación en curso (Keeper.creating) sigue guardada
+                except (OSError, ValueError):
+                    if before is not None:        # sigue el que había, entero; el nuevo no se queda enganchado sin dueño
+                        self.mg = before
+                        mg.close()
+                    raise
         finally:
             if boot is not None:
                 if self.mg is not None:
@@ -15352,6 +15370,7 @@ _publishing = threading.Lock()
 PUBLISH_LOADING_S = 0.25     # mientras carga: cada escritura llega al disco
 GATE_LOADING_S = 5.0         # entre dos escrituras de un gate que está cargando
 GATE_LOAD_MAX_S = 60.0       # lo que vale, desde que se escribió, que la lista diga que faltan
+GATE_UNLISTED_MAX_S = 120.0  # desde que arrancó un gate, lo que puede tardar en poder escribir la suya
 
 
 def _zfs_dev_ok(d) -> bool:
@@ -15377,6 +15396,7 @@ def _publish_ids(ids, now: float | None = None, more: bool = False) -> None:
     try:
         from arx.modules import ownprogs
         config.write_json(config.state_dir() / IDS_FILE, {"boot": ownprogs.boot_id(), "ids": sorted(ids),
+                                                            "gate": [os.getpid(), (_stat(os.getpid()) or (0, 0))[1]],
                                                             **({"more": True} if more else {})})
         _published.update(ids=ids, at=now, more=more)
     except OSError:
@@ -15422,16 +15442,28 @@ def gate_publishing() -> bool:
 
 
 def gate_loading() -> bool:
-    """¿Dice la lista del gate que aún le faltan programas por apuntar? Con el disco cargado, escribir cada una puede
-    tardar segundos."""
+    """¿Le faltan al gate programas por apuntar? Lo dice su lista (con el disco cargado, escribir cada una puede tardar
+    segundos), o la que hay es de otro gate: el que arranca carga los suyos antes de que el conjunto le deje escribirla."""
     from arx.modules import ownprogs
     path = config.state_dir() / IDS_FILE
     try:
         d, age = config.read_json(path, {}), time.time() - os.stat(path).st_mtime
     except OSError:
-        return False
-    return isinstance(d, dict) and d.get("more") is True and d.get("boot") == ownprogs.boot_id() \
-        and 0 <= age < GATE_LOAD_MAX_S
+        d, age = {}, 0.0
+    if not isinstance(d, dict) or d.get("boot") != ownprogs.boot_id():
+        d = {}
+    return d.get("more") is True and 0 <= age < GATE_LOAD_MAX_S or _gate_unlisted(d.get("gate"))
+
+
+def _gate_unlisted(wrote) -> bool:
+    """¿Hay un gate recién arrancado (el del servicio, o el que lo releva) que no es el que escribió la lista, `wrote`?
+    Se cuenta desde que arrancó: uno que no llega a escribirla no aplaza nada pasado ese tiempo."""
+    for unit in ("arx-gate.service", RELAY_UNIT):
+        pid = _systemd_main(unit)
+        st = _stat(pid) if pid else None
+        if st and wrote != [pid, st[1]] and _age(pid) < GATE_UNLISTED_MAX_S:
+            return True
+    return False
 
 
 def arx_bpf_ids() -> set[int]:

@@ -225,6 +225,18 @@ class Told(Kernel):
         (f,) = self.look()
         self.assertEqual((f["sev"], f["set"], f["item"]), ("med", "net_hooks_rules", "notrack ip raw OUTPUT"))
 
+    def test_until_the_gate_lists_its_programs_they_are_neither_learned_nor_told(self):
+        mine, other = (2, "eth0", 11, "suyo"), (7, "veth1", 12, "ajeno")
+        with mock.patch.object(rootcheck, "_gate_loading", return_value=True), mock.patch.object(rootcheck, "_settled", return_value=set()):
+            self.assertEqual(self.look(mine), [])
+            self.assertEqual(baseline.load()["sets"], {})
+            baseline.save({"sets": {"net_hooks_programs": {}}, "meta": {}})
+            self.assertEqual(self.look(mine, other), [])
+        self.assertEqual(baseline.load()["sets"], {"net_hooks_programs": {}})
+        with mock.patch.object(selfprotect, "arx_bpf_ids", lambda: {90, 11}):
+            (f,) = self.look(mine, other)
+        self.assertEqual((f["sev"], f["item"]), ("high", "xdp veth* ajeno"))
+
     def test_while_it_learns_it_is_normal(self):
         self.look()
         self.assertEqual([f["sev"] for f in self.look((2, "eth0", 11, "x"), learning=True)], ["info"])

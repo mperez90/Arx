@@ -11,6 +11,7 @@ import lzma  # noqa: E402
 import shutil  # noqa: E402
 import sys  # noqa: E402
 import tempfile  # noqa: E402
+import threading  # noqa: E402
 import time  # noqa: E402
 import unittest  # noqa: E402
 from pathlib import Path  # noqa: E402
@@ -152,6 +153,72 @@ class Loosening(unittest.TestCase):
             self.assertEqual(k.mg_mode, "off")
         f = selfprotect.findings([{"action": "self_modules_config_refused", "want": "off", "at": 1}])
         self.assertEqual(f[0]["sev"], "high")
+
+
+class OnlyOne(unittest.TestCase):
+    """El repaso y quien contesta al guardián lo piden a la vez: se crea uno, y el que se sustituye se cierra siempre."""
+
+    def setUp(self):
+        self.made, self.fails, case = [], False, self
+
+        class Guard:
+            def __init__(self, maps=None, provisional=None, homes=None):
+                self.homes, self.maps, self.open, self.ids = homes, maps, True, set()
+                self.prog_ids, self.frozen = {len(case.made) + 1}, provisional is not None
+                case.made.append(self)
+                time.sleep(0.02)
+
+            def protect_ids(self, _fds, extra=()):
+                if case.fails and self is case.made[-1]:
+                    raise OSError(12, "")
+
+            def own_fds(self):
+                return []
+
+            def close(self):
+                self.open = False
+
+            protect = set = known_tools = hold = forget_extra = lambda self, *_a, **_k: None
+            attempts = hold_attempts = lambda self: []
+
+        self.k = selfprotect.Keeper({"modules": {"guard": "enforce"}})
+        self.k.mg = None
+        for p in (mock.patch.object(modguard, "ModGuard", Guard), mock.patch("arx.modules.bpflsm.available", return_value=(True, "")),
+                  mock.patch.multiple(selfprotect, _publish_ids=mock.DEFAULT, _modguard_loaded_text=lambda _m: ""),
+                  mock.patch.multiple(self.k, _sync_memlock=mock.DEFAULT, _core_window=mock.DEFAULT, _sync_kdump=mock.DEFAULT,
+                                      _sync_lineage=mock.DEFAULT, _session_maps=mock.DEFAULT, _announce=mock.DEFAULT)):
+            p.start()
+            self.addCleanup(p.stop)
+
+    def left(self):
+        return [m for m in self.made if m.open]
+
+    def both(self):
+        ts = [threading.Thread(target=self.k._sync_modules, args=(set(),)) for _ in range(4)]
+        for t in ts:
+            t.start()
+        for t in ts:
+            t.join(10)
+
+    def test_when_there_is_none(self):
+        self.both()
+        self.assertEqual(self.left(), [self.k.mg])
+
+    def test_when_it_is_made_again_with_the_lineage(self):
+        self.k._sync_modules(set())
+        first = self.k.mg
+        self.k.lin = mock.Mock(own_fds=lambda: [])
+        self.both()
+        self.assertIsNot(self.k.mg, first)
+        self.assertEqual(self.left(), [self.k.mg])
+
+    def test_when_the_new_one_does_not_take_its_place(self):
+        self.k._sync_modules(set())
+        first = self.k.mg
+        self.k.lin, self.fails = mock.Mock(own_fds=lambda: []), True
+        self.k._sync_modules(set())
+        self.assertEqual((self.k.mg, self.left()), (first, [first]))
+
 
 class ProtectIdsCost(unittest.TestCase):
     """rc12 (CPU en reposo): cada 2 s el gate leía el fdinfo de sus 31 descriptores BPF para saber sus ids (1,8 ms; el

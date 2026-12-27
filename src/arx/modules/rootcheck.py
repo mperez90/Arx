@@ -549,6 +549,16 @@ def _settled(unknown: set[int]) -> set[int]:
         return set()
 
 
+def of_arx(unknown: set[int]) -> tuple[set[int], set[int]]:
+    """De esos programas que no están en la lista de Arx: los que resultan ser suyos al volver a leerla (el gate los
+    publica según los carga), y los que aún no se pueden juzgar porque el gate no los apuntó todos."""
+    if not unknown:
+        return set(), set()
+    loading = _gate_loading()
+    ours = _settled(unknown)
+    return ours, unknown - ours if loading or _gate_loading() else set()
+
+
 def check_bpf(own_pids: set[int] | None = None, held: bool = True) -> list[dict]:
     """Cada programa BPF nuevo, a fondo (sus helpers); con `held`, además los que tienen abiertos los procesos frente
     a los que enumera el kernel (cada 5 minutos: recorre los descriptores de todos)."""
@@ -575,10 +585,8 @@ def check_bpf(own_pids: set[int] | None = None, held: bool = True) -> list[dict]
         seen[i] = info
         if bad := helper_names(info["calls"], syms) if syms else []:
             found[i] = (info, bad)
-    loading = _gate_loading() if found else False
-    ours = _settled(set(found))                  # el gate los publica según los carga: puede que justo ahora
-    late = set(found) - ours if loading or found and _gate_loading() else set()
-    for i in late:                               # aún no los apuntó todos: se juzga en la pasada siguiente
+    ours, late = of_arx(set(found))
+    for i in late:                               # se juzga en la pasada siguiente
         seen.pop(i, None)
     for i, (info, bad) in found.items():
         if i not in ours and i not in late:

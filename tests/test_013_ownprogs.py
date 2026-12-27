@@ -221,6 +221,25 @@ class Programs(unittest.TestCase):
             self.assertEqual(look(), [900])
             self.assertEqual(look(), [])
 
+    def test_the_list_of_another_gate_says_nothing_of_the_new_one(self):
+        """El que arranca carga los suyos antes de poder escribir su lista: hasta entonces, la que hay es del anterior."""
+        gate, up = {"arx-gate.service": 50}, {"age": 5.0}
+        with mock.patch.multiple(selfprotect, _systemd_main=gate.get, _age=lambda _p: up["age"],
+                                 _stat=lambda p: ("S", {50: 700, 60: 900, os.getpid(): 5}[p])):
+            self.assertTrue(selfprotect.gate_loading())            # recién instalado: aún no hay ninguna
+            selfprotect._publish_ids({101})
+            self.assertEqual(config.read_json(config.state_dir() / selfprotect.IDS_FILE)["gate"], [os.getpid(), 5])
+            self.assertTrue(selfprotect.gate_loading())            # la de otro proceso
+            gate["arx-gate.service"] = os.getpid()
+            self.assertFalse(selfprotect.gate_loading())           # la suya
+            gate[selfprotect.RELAY_UNIT] = 60                      # y el que lo releva
+            self.assertTrue(selfprotect.gate_loading())
+            up["age"] = selfprotect.GATE_UNLISTED_MAX_S + 1        # uno que no llega a escribirla no aplaza nada
+            self.assertFalse(selfprotect.gate_loading())
+            up["age"] = 5.0
+            gate.clear()
+            self.assertFalse(selfprotect.gate_loading())           # sin gate no hay nada que esperar
+
     def test_a_file_that_is_not_what_arx_writes(self):
         for d in ([], [1, 2], {"boot": "a"}, {"boot": "a", "programs": [1]}, {"boot": "a", "programs": {"x": 1}},
                   {"boot": "a", "programs": {"1": None}}):

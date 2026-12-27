@@ -49,6 +49,7 @@ ORCHESTRATORS = {"cil_": ("cilium-agent",), "cali": ("calico-node",)}
 
 _now: dict = {"programs": None, "rules": None}     # {lo que hay: gravedad} de cada origen, o None si aún no se miró
 _ids: dict = {}                                    # {lo que hay: ids de sus programas}
+_late: set = set()                                 # lo que solo tiene programas aún sin juzgar: el gate no había apuntado los suyos
 _by: dict = {}                                     # {lo que hay: quién lo cargó, y si es de un paquete}
 
 
@@ -210,7 +211,8 @@ def scan(told=(), infos=None) -> None:
         return
     found += [(what, i, prog, "") for what, i, prog in (links() if infos is None else links(infos))]
     mine = selfprotect.arx_bpf_ids()
-    mine |= rootcheck._settled({prog for _w, _i, prog, _n in found if prog and prog not in told} - mine)
+    ours, late = rootcheck.of_arx({prog for _w, _i, prog, _n in found if prog and prog not in told} - mine)
+    mine |= ours
     known, now, ids = rootcheck._state["bpf_seen"], {}, {}
     for what, index, prog, name in found:
         if prog and (prog in mine or prog in told):
@@ -220,6 +222,8 @@ def scan(told=(), infos=None) -> None:
         now[item] = "med" if what.endswith("-copy") else "high"
         ids.setdefault(item, set()).add(prog)
     _now["programs"] = now
+    _late.clear()
+    _late.update(i for i, progs in ids.items() if progs <= late)
     _ids.clear()
     _by.clear()
     _ids.update(ids)
@@ -298,6 +302,10 @@ def findings(sets: dict, learning: bool = False) -> list[dict]:
         if now is None:
             continue
         fresh = {i: s for i, s in now.items() if i not in (known or ())}
+        if source == "programs" and _late & fresh.keys():
+            if known is None:                        # lo que ya estaba se apunta de una vez, sabiendo cuáles son de Arx
+                continue
+            fresh = {i: s for i, s in fresh.items() if i not in _late}
         if known is None or learning:
             (baseline.adopt_items if known is None else baseline.update_items)(f"{SET}_{source}", fresh)
             if fresh:
