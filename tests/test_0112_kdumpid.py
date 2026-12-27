@@ -1435,7 +1435,7 @@ class Keeper(Case):
         ran = []
         with mock.patch.object(kd, "unload_kexec", lambda: ran.append(1) or unload), \
                 mock.patch.object(m, "_first_line", lambda p: still), \
-                mock.patch.object(selfprotect, "ask_gate", lambda req: {"mod_unlocked_until": window}):
+                mock.patch.object(selfprotect, "ask_gate", lambda req, timeout=3.0: {"mod_unlocked_until": window}):
             f, = selfprotect.findings([{"action": "self_kexec_left", "at": at or time.time(), **kw}])
         return f, bool(ran)
 
