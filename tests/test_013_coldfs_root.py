@@ -33,6 +33,15 @@ def sh(*argv, **kw):
     return subprocess.run(argv, check=True, capture_output=True, text=True, **kw).stdout.strip()
 
 
+def unmount(at):
+    """Lo recién montado lo puede estar mirando otro (udev, el escritorio) un instante: se espera a que lo suelte."""
+    end = time.monotonic() + 20
+    while (r := subprocess.run(["umount", at], capture_output=True, text=True)).returncode:
+        if "busy" not in r.stderr or time.monotonic() > end:
+            raise AssertionError(r.stderr)
+        time.sleep(0.2)
+
+
 def digest(path):
     h = hashlib.sha256()
     with open(path, "rb") as f:
@@ -145,23 +154,23 @@ class Xfs(Disks):
         self.fill(at, f"UUID={ONE} / xfs defaults 0 0\nLABEL=arranque /boot xfs defaults 0 0\n"
                       "UUID=1234-ABCD /boot/efi vfat umask=0077 0 2\n")
         if dirty:                                                # se cortó: queda un diario por repasar
-            sh("umount", at)
+            unmount(at)
             at = self.mounted(root)
             with open(at + "/etc/despues", "wb") as f:
                 f.write(b"x")
                 os.fsync(f.fileno())
             sh("xfs_io", "-x", "-c", "shutdown -f", at)
-        sh("umount", at)
+        unmount(at)
         at = self.mounted(boot)
         os.mkdir(at + "/efi")
         with open(at + "/vmlinuz-1", "wb") as f:
             f.write(b"nucleo")
-        sh("umount", at)
+        unmount(at)
         at = self.mounted(esp)
         os.makedirs(at + "/EFI/BOOT")
         with open(at + "/EFI/BOOT/nota.txt", "wb") as f:
             f.write(b"efi")
-        sh("umount", at)
+        unmount(at)
         return self.disk([(coldfs.ESP_GUID, ONE, "EFI", esp), (LINUX, TWO, "boot", boot), (LINUX, ONE, "root", root)])
 
     def test_an_image_with_its_boot_and_its_esp(self):
@@ -237,7 +246,7 @@ class Btrfs(Disks):
                 f.write(b"x")
                 os.fsync(f.fileno())
             shutil.copyfile(path, path + ".copia")
-        sh("umount", at)
+        unmount(at)
         return path + ".copia" if copy else path
 
     def test_the_root_and_the_home_are_subvolumes(self):
@@ -255,7 +264,7 @@ class Btrfs(Disks):
         sh("mkfs.btrfs", "-q", "-d", "raid1", "-m", "raid1", *devs)
         at = self.mounted(devs[0])
         self.fill(at, "/dev/sda / btrfs defaults 0 0\n")
-        sh("umount", at)
+        unmount(at)
         subprocess.run(["btrfs", "device", "scan", "--forget"], capture_output=True)
         with self.subTest("los dos en un disco"):
             both = self.disk([(LINUX, u, "", os.path.join(self.tmp, n)) for u, n in ((ONE, "a"), (TWO, "b"))])
@@ -267,7 +276,7 @@ class Volumes(Disks):
         sh(f"mkfs.{kind}", "-q", dev)
         at = self.mounted(dev)
         self.fill(at, "/dev/mapper/arxprueba-raiz / auto defaults 0 0\n")
-        sh("umount", at)
+        unmount(at)
 
 
 class Lvm(Volumes):
@@ -284,7 +293,7 @@ class Lvm(Volumes):
                 sh(f"mkfs.{kind}", "-q", *how, "/dev/arxprueba/raiz")
                 at = self.mounted("/dev/arxprueba/raiz")
                 self.fill(at, "/dev/mapper/arxprueba-raiz / auto defaults 0 0\n")
-                sh("umount", at)
+                unmount(at)
                 self.check(dev, img)
                 self.check("/dev/mapper/arxprueba-raiz", img)
         sh("vgchange", "-q", "-an", "arxprueba")
