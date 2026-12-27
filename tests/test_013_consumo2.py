@@ -223,6 +223,7 @@ class TheWatchOfTheKernel(Tmp):
         with contextlib.closing(mmap.mmap(fd, 4)) as m:      # proyectado en memoria: se escribe sin aviso
             w = sweepwatch.Watched(["L" + self.f], lambda keys: [os.stat(k[1:]).st_ctime_ns for k in keys])
             self.addCleanup(w.close)
+            time.sleep(0.03)                                 # la hora de un fichero va a saltos de unos ms
             os.utime(self.f, ns=(0, 0))
             m[0:1] = b"z"
             m.flush()
@@ -432,6 +433,170 @@ class TheWayToThePlaces(Tmp):
             os.makedirs(h)
         same[0] = False
         self.assertEqual(config._raw_away(), homes)
+
+
+class TheListsOfWatchedFiles(Tmp):
+    """integrity._glob: lo que casa con un patrón se vuelve a listar solo si cambió una carpeta por la que pasa."""
+
+    PATTERNS = ("etc/a.d/*", "etc/*.d/*.conf", "etc/py3*/site/*.pth", "etc/py3*/one.py", "etc/none/*", "etc/py3*/none/x*")
+
+    def setUp(self):
+        super().setUp()
+        from arx.modules import integrity
+        self.i = integrity
+        integrity.clear_cache()
+        self.addCleanup(integrity.clear_cache)
+        self.root = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.root, True)
+        for f in ("a.d/1", "a.d/.hidden", "a.d/2.conf", "b.d/3.conf", "py3.1/site/x.pth", "py3.2/one.py", "py3.2/site/y"):
+            self.put(f)
+        self.later = [0]
+        real = statsig._clock
+        for obj, name, value in ((statsig, "_clock", lambda: real() + self.later[0]),
+                                 (integrity.os, "scandir", self.counting(integrity.os.scandir))):
+            m = mock.patch.object(obj, name, value)
+            m.start()
+            self.addCleanup(m.stop)
+        self.later[0] = 10 ** 10            # lo escrito lleva tiempo quieto
+
+    def counting(self, real):
+        self.listed = 0
+
+        def scandir(*a):
+            self.listed += 1
+            return real(*a)
+        return scandir
+
+    def put(self, name):
+        path = os.path.join(self.root, "etc", name)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w") as f:
+            f.write("x")
+        return path
+
+    def all(self):
+        import glob
+        got = [self.i._glob(os.path.join(self.root, p)) for p in self.PATTERNS]
+        n = self.listed
+        self.assertEqual([sorted(g) for g in got], [sorted(glob.glob(os.path.join(self.root, p))) for p in self.PATTERNS])
+        self.listed = n
+        return got
+
+    def test_a_tree_that_does_not_change_is_not_listed_again(self):
+        first = self.all()
+        self.listed = 0
+        self.assertEqual(self.all(), first)
+        self.assertEqual(self.listed, 0)
+        first[0].clear()                    # quien recibe la lista puede tocarla
+        self.assertTrue(self.all()[0])
+
+    def test_every_change_of_names_is_seen_in_the_next_look(self):
+        for change in (lambda: self.put("a.d/9"), lambda: self.put("c.d/9.conf"), lambda: self.put("py3.3/site/z.pth"),
+                       lambda: self.put("py3.1/one.py"), lambda: self.put("none/x"), lambda: self.put("py3.1/none/x"),
+                       lambda: os.unlink(os.path.join(self.root, "etc/a.d/1")),
+                       lambda: os.rename(os.path.join(self.root, "etc/b.d"), os.path.join(self.root, "etc/e.d")),
+                       lambda: os.symlink("py3.1", os.path.join(self.root, "etc/py3.7"))):
+            self.all()
+            time.sleep(0.03)                # las horas del disco van a saltos de unos ms
+            change()
+            self.all()
+
+    def test_a_directory_that_just_changed_is_listed_every_time(self):
+        self.later[0] = 0
+        self.put("a.d/5")
+        self.all()
+        self.listed = 0
+        self.all()
+        self.assertGreater(self.listed, 0)
+
+    def test_it_is_listed_again_within_five_minutes(self):
+        self.assertLessEqual(self.i.GLOB_AGAIN_S, 300)
+        self.all()
+        self.listed = 0
+        with mock.patch.object(self.i.time, "monotonic", lambda t=time.monotonic(): t + self.i.GLOB_AGAIN_S):
+            self.all()
+        self.assertGreater(self.listed, 0)
+
+    def test_a_directory_served_by_a_process_is_listed_every_time(self):
+        from arx.modules import fusefence
+        with mock.patch.object(fusefence, "devs", return_value=frozenset({os.stat(self.root).st_dev})):
+            self.all()
+            self.listed = 0
+            self.all()
+        self.assertGreater(self.listed, 0)
+
+    def test_the_snapshot_is_the_same_object_while_nothing_changed(self):
+        f = self.put("a.d/1")
+        with mock.patch.object(self.i, "groups", lambda: {"cron": self.i._glob(os.path.join(self.root, "etc/a.d/*"))}):
+            one = self.i.snapshot(cached=True)[0]
+            self.assertIs(self.i.snapshot(cached=True)[0], one)
+            self.assertIsNot(self.i.snapshot()[0], one)
+            time.sleep(0.03)
+            with open(f, "w") as out:
+                out.write("yy")
+            two = self.i.snapshot(cached=True)[0]
+            self.assertIsNot(two, one)
+            self.assertNotEqual(two[f]["sha"], one[f]["sha"])
+            os.unlink(f)
+            self.assertNotIn(f, self.i.snapshot(cached=True)[0])
+
+
+class TheFilesOfTheActions(Tmp):
+    """actionlog._from_files: con la misma foto y lo mismo anotado no se compara otra vez."""
+
+    def setUp(self):
+        super().setUp()
+        m = mock.patch.object(actionlog, "_files_done", [None])
+        m.start()
+        self.addCleanup(m.stop)
+        self.snap = {"/etc/cron.d/a": {"g": "cron", "sha": "1", "mode": 0o644, "uid": 0, "gid": 0, "size": 1}}
+        self.st, self.looks = {}, 0
+
+        class Seen(dict):
+            def __iter__(d):
+                self.looks += 1
+                return dict.__iter__(d)
+        self.st["files"] = Seen()
+        for name, value in (("_content", lambda p: b"x"), ("keep_blob", lambda d: None), ("blob", lambda h: None),
+                            ("_file_who", lambda *a: ({"user": "root"}, "sure", "", 1.0))):
+            m = mock.patch.object(actionlog, name, value)
+            m.start()
+            self.addCleanup(m.stop)
+
+    def go(self, snap=None):
+        out = []
+        self.looks = 0
+        actionlog._from_files(self.st, 5.0, out, snap or self.snap, {})
+        return len(out), self.looks
+
+    def test_the_same_view_is_compared_once(self):
+        self.assertEqual(self.go(), (0, 1))
+        self.assertEqual(self.go(), (0, 0))
+
+    def test_another_view_is_compared(self):
+        self.go()
+        other = {**self.snap, "/etc/cron.d/b": {**self.snap["/etc/cron.d/a"], "sha": "2"}}
+        self.assertGreater(self.go(other)[0], 0)
+        self.assertGreater(self.go()[0], 0)             # y de vuelta, también
+
+    def test_a_state_that_somebody_else_wrote_is_compared(self):
+        self.go()
+        self.st = {"files": {}, "files_init": True}
+        self.assertGreater(self.go()[0], 0)
+
+    def test_one_that_did_not_end_is_done_again(self):
+        self.go()
+        other = {**self.snap, "/etc/cron.d/b": {**self.snap["/etc/cron.d/a"], "sha": "2"}}
+        with mock.patch.object(actionlog, "_file_who", side_effect=OSError), self.assertRaises(OSError):
+            self.go(other)
+        self.assertEqual(self.go()[1], 1)               # y la de antes, también: pudo quedar algo a medias
+        self.assertGreater(self.go(other)[0], 0)
+
+    def test_it_is_compared_again_within_five_minutes(self):
+        self.assertLessEqual(actionlog.FILES_AGAIN_S, 300)
+        self.go()
+        with mock.patch.object(actionlog.time, "monotonic", lambda t=time.monotonic(): t + actionlog.FILES_AGAIN_S):
+            self.assertEqual(self.go(), (0, 1))
 
 
 class TheThreadsThatWaitForAFile(Tmp):
