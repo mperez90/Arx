@@ -2122,7 +2122,10 @@ def hold_writes(closed) -> None:
 
 
 def _may_replace(path: Path) -> None:
+    from arx.modules import treeops
     closed = _hold[0]
+    if treeops.left_to_the_next(path) and os.path.lexists(path):
+        raise NotYet(errno.EPERM, "this guardian is already leaving", str(path))
     if closed is None or not os.path.lexists(path):
         return
     p = os.path.abspath(path)
@@ -2493,6 +2496,16 @@ def clean_orphan_temps(dirs=None) -> int:
                 treeops.remove(os.path.join(d, name), missing_ok=False)
                 n += 1
     return n
+
+
+def settle_writes(budget: float, stripes=None) -> None:
+    """Espera (como mucho `budget` segundos) a que termine cada escritura de este proceso que ya estaba en curso, sin parar las
+    siguientes."""
+    end = time.monotonic() + max(0.0, budget)
+    for lock in _WRITE_STRIPES if stripes is None else stripes:
+        if not lock.acquire(timeout=max(0.0, end - time.monotonic())):
+            return
+        lock.release()
 
 
 def quiesce_writes(budget: float, stripes=None) -> None:

@@ -20789,18 +20789,29 @@ def _last_seen_record() -> dict | None:
 
 def _save_seen() -> None:
     """gate-seen.json, y su sello en el registro encadenado (verificación de 7db36d6): el guardián coteja el fichero
-    al arrancar con el último sello, y el testigo tiene copia del registro."""
+    al arrancar con el último sello, y el testigo tiene copia del registro. Lo que no se pudo escribir no se sella como
+    escrito: queda pendiente («unsaved») y vale el sello de antes; solo que ya no se fía del gate se apunta igual."""
     d = {"started": _gate_seen.get("started"), "accounts": _gate_seen.get("accounts"),
          "tainted": bool(_gate_seen.get("tainted")), "boot": _boot_id()}
     try:
         config.write_json(config.state_dir() / GATE_SEEN, d)
+        written = True
+    except config.NotDurable:
+        written = True                         # el fichero ya es el nuevo
     except OSError:
-        pass
+        written = False
+    _gate_seen["unsaved"] = not written
+    seal = _seen_seal(d)
+    if not written:
+        rec = _last_seen_record() or {}
+        if not d["tainted"] or (rec.get("tainted") is True and rec.get("boot") == d["boot"]):
+            return
+        seal = rec.get("seal", seal)
     try:
         from arx.modules import response
         response.record({"kind": "self_gate_seen", "sev": "info",
                          "detail": tr("what Arx's guardian knows of its gate (gate-seen.json), sealed"),
-                         "seal": _seen_seal(d), "tainted": d["tainted"], "boot": d["boot"], "started": d["started"]})
+                         "seal": seal, "tainted": d["tainted"], "boot": d["boot"], "started": d["started"]})
     except Exception as _err:  # noqa: BLE001 - el sello suma; el estado ya está
         vitals.swallowed("selfprotect._save_seen", _err)
         pass
@@ -21000,6 +21011,8 @@ def gate_restart_findings(st: dict | None) -> list[dict]:
     if (prev_started, prev_accounts) != (st.get("started"), st.get("accounts")):
         _gate_seen.update(started=st.get("started"), accounts=st.get("accounts"))
         _save_seen()
+    elif _gate_seen.get("unsaved"):
+        _save_seen()                               # la vez anterior no se pudo escribir
     _tell_followed(st)
     if not _gate_seen.get("tainted"):
         _gate_seen["vouchers"] = vouchers_now      # de quién se fía mientras se fía del gate (N2)

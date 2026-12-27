@@ -437,6 +437,62 @@ class VF2_TaintSurvivesBothRestarting(_RootsGate):
         self.assertFalse(selfprotect._gate_seen["tainted"])
         self.assertFalse(any("gate-seen.json" in x["detail"] for x in f))
 
+    def unwritable(self):
+        real = config.write_json
+
+        def write(path, *a, **k):
+            if str(path).endswith(selfprotect.GATE_SEEN):
+                raise config.NotYet(1, "leaving", str(path))
+            return real(path, *a, **k)
+        return mock.patch.object(config, "write_json", write)
+
+    def test_what_could_not_be_written_is_not_sealed_as_written(self):
+        with self.as_guardian():
+            self.sweep()
+        self.restart_gate()
+        with self.as_guardian():
+            self.sweep()
+        self.restart_gate()
+        with self.unwritable(), self.as_guardian():
+            self.sweep()
+        self.assertTrue(selfprotect._gate_seen["unsaved"])
+        self.guardian_restarts()
+        with self.as_guardian():
+            f = self.sweep()
+        self.assertFalse(any("gate-seen.json" in x["detail"] for x in f), f)
+
+    def test_and_it_is_written_in_the_next_round(self):
+        with self.as_guardian():
+            self.sweep()
+        self.restart_gate()
+        with self.unwritable(), self.as_guardian():
+            self.sweep()
+        with self.as_guardian():
+            self.sweep()
+        self.assertFalse(selfprotect._gate_seen["unsaved"])
+        saved = config.read_json(config.state_dir() / selfprotect.GATE_SEEN, {})
+        self.assertEqual(saved["started"], selfprotect._gate_seen["started"])
+        self.assertEqual(selfprotect._last_seen_record()["seal"], selfprotect._seen_seal(saved))
+
+    def test_no_longer_trusting_the_gate_is_sealed_even_if_not_written(self):
+        with self.as_guardian():
+            self.sweep()
+        self.restart_gate()
+        with self.as_guardian():
+            self.sweep()
+        before = selfprotect._last_seen_record()["seal"]
+        with self.unwritable(), self.as_guardian():
+            selfprotect._gate_seen["tainted"] = True
+            selfprotect._save_seen()
+            selfprotect._save_seen()
+        rec = selfprotect._last_seen_record()
+        self.assertEqual((rec["seal"], rec["tainted"]), (before, True))
+        self.guardian_restarts()
+        with self.as_guardian():
+            f = self.sweep()
+        self.assertTrue(selfprotect._gate_seen["tainted"])
+        self.assertFalse(any("gate-seen.json" in x["detail"] for x in f), f)
+
 class N5_TheWitnessKeepsWhatItSaw(_Restart):
     """Verificación S-N5 y S-N9/O-N8: root escribe cuentas suyas y su huella en gate-seen.json y lanza un reinstall
     (reinicia guardián y gate): el guardián no ve nada, y el testigo tampoco (el latido «starting» iba sin gate y
