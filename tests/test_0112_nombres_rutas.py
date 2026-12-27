@@ -78,6 +78,10 @@ NOT_PATHS = {
     ("modules/witness.py", 'f"arx-witness-pair|{str(code).strip().upper()}|{pub}"'): "un código y una llave",
     ("modules/witness.py", 'f"arx-witness-pair-node|{str(code).strip().upper()}|{pub}|{chain_id}|{pk0}"'):
         "un código y llaves",
+    ("attest_x509.py", 'f"arx-{name}-v1|"'): "el nombre de un proveedor, del código",
+    ("attest_x509.py", 'f\'{body[:-1].rstrip()},"audience":"{said}"}}\''):
+        "el documento de identidad que manda un nodo: uno que no se puede codificar es un ValueError, como otro mal hecho",
+    ("relaylog.py", 'f"arx-netlog-v1:{net}"'): "el nombre de la red (prod o lab)",
     ("sdbus.py", "unit"): "un nombre de unidad de systemd (escapado por systemd)",
     ("sshsig.py", "namespace"): "el espacio de nombres de una firma SSH",
     ("tpmseal.py", "name"): "el nombre de un objeto del TPM, del código",

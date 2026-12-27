@@ -269,7 +269,7 @@ jobs:
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -q nftables libcap2-bin util-linux openssh-client qemu-system-x86 qemu-utils \
-            cloud-image-utils systemd-container >/dev/null
+            cloud-image-utils systemd-container swtpm >/dev/null   # swtpm: test_013_tpmek
           sudo apt-get install -y -q --no-install-recommends xfsprogs btrfs-progs dosfstools lvm2 mdadm >/dev/null   # test_013_coldfs_root
           sudo useradd -m arxlimk
           sudo useradd -m arxcobk

@@ -206,6 +206,8 @@ test_013_resumeguard.WithRealProcesses.test_its_service_stops_at_once  # corre e
 test_013_resumeguard.WithRealProcesses.test_nobody_attaches_to_it  # corre en el trabajo root, en la VM Debian 13 (núcleo de Debian al día)
 test_013_resumeguard.WithRealProcesses.test_nobody_resumes_it_and_it_can_be_ended  # corre en el trabajo root, en la VM Debian 13 (núcleo de Debian al día)
 test_013_resumeguard.WithRealProcesses.test_what_a_person_stopped_is_resumed_as_always  # corre en el trabajo root, en la VM Debian 13 (núcleo de Debian al día)
+test_013_tpmek.RealTpm.test_answers  # corre en el trabajo root
+test_013_tpmek.RealTpm.test_answers_with_the_template_of_the_maker  # corre en el trabajo root
 test_040_vault_selinux.RealSelinux.test_replace_file_sets_the_label_it_was_given  # SELinux en enforcing: corre en kernels.yml (Fedora y Rocky)
 test_040_vault_selinux.RealSelinux.test_the_policy_default_for_etc_shadow  # SELinux en enforcing: corre en kernels.yml (Fedora y Rocky)
 test_nftnl.AgainstARealKernel.test_a_big_set_is_read_whole  # corre en el trabajo root

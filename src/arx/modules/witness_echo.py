@@ -27,7 +27,7 @@ from pathlib import Path
 
 from arx import config, consensus, runcmd
 from arx.i18n import tr
-from arx.modules import ownecho, selfnet
+from arx.modules import ownecho, selfnet, treeops, vitals
 from arx.redact import printable
 
 CONF, STATE_NAME, DIR = "echo.json", "echo_state.json", "echo"
@@ -246,7 +246,7 @@ class _Listener:
         self.sock.settimeout(1.0)   # cerrar un socket no despierta a quien espera en él en todos los sistemas
         self.port = self.sock.getsockname()[1]
         self.open = True
-        threading.Thread(target=self._accept, name=f"arx-echo-{svc}", daemon=True).start()
+        threading.Thread(target=vitals.keep, args=(self._accept,), name=f"arx-echo-{svc}", daemon=True).start()
 
     def _accept(self) -> None:
         while self.open:
@@ -480,7 +480,7 @@ class Echo:
                 if aid not in self.w.agents:   # un servidor que ya no está
                     self.state.pop(aid)
                     self.dirty.discard(aid)
-                    self._path(aid).unlink(missing_ok=True)
+                    treeops.remove(self._path(aid))
             for aid in list(self.dirty):
                 self._write(aid)
 
@@ -620,6 +620,21 @@ def _answers(port: int) -> bool:
     return False
 
 
+def _save_conf(base: Path, action: str, ports: dict) -> bool:
+    """Guarda lo pedido sobre lo que ya había; False (y nada cambia) si dos servicios quedarían en el mismo puerto."""
+    from arx.modules import witness_server as ws
+    with ws._flock(base, "echo"):
+        raw = config.read_json(base / CONF, {})
+        raw = raw if isinstance(raw, dict) else {}
+        kept = {**(raw.get("ports") if isinstance(raw.get("ports"), dict) else {}), **ports}
+        used = [p for p in {**ownecho.PORTS, **kept}.values() if p]
+        if len(used) != len(set(used)):
+            return False
+        on = action == "on" if action in ("on", "off") else raw.get("on") is True
+        ws._json_write(base / CONF, {"on": on, "ports": kept, "rev": secrets.token_hex(8)})
+    return True
+
+
 def run_cli(base: Path, action: str, given: list[str], wait_s: float = 8.0) -> int:
     ports = parse_ports(given)
     if ports is None:
@@ -629,16 +644,9 @@ def run_cli(base: Path, action: str, given: list[str], wait_s: float = 8.0) -> i
     if not (base / "tls" / "cert.pem").exists():
         print(tr("There is no witness here yet: arx witness install (or arx witness serve)."))
         return 1
-    if action in ("on", "off") or ports:
-        raw = config.read_json(base / CONF, {})
-        raw = raw if isinstance(raw, dict) else {}
-        kept = {**(raw.get("ports") if isinstance(raw.get("ports"), dict) else {}), **ports}
-        used = [p for p in {**ownecho.PORTS, **kept}.values() if p]
-        if len(used) != len(set(used)):
-            print(tr("Two services cannot share a port. Nothing changed."))
-            return 1
-        on = action == "on" if action in ("on", "off") else raw.get("on") is True
-        config.write_json(base / CONF, {"on": on, "ports": kept, "rev": secrets.token_hex(8)})
+    if (action in ("on", "off") or ports) and not _save_conf(base, action, ports):
+        print(tr("Two services cannot share a port. Nothing changed."))
+        return 1
     c = conf(base)
     st = _wait_state(base, c["rev"], wait_s if c["rev"] else 0)
     if not c["on"]:

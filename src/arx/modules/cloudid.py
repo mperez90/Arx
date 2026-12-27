@@ -269,7 +269,7 @@ def _brand() -> str | None:
     said = {}
     for name in ("chassis_asset_tag", "sys_vendor"):
         try:
-            with open(os.path.join(DMI, name), encoding="utf-8", errors="replace") as f:
+            with open(os.path.join(DMI, name), encoding="utf-8", errors="replace", newline="\n") as f:
                 said[name] = f.read(200).strip()
         except OSError:
             continue
