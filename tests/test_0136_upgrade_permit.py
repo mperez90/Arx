@@ -17,6 +17,7 @@ from unittest import mock  # noqa: E402
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
+import _nohost  # noqa: E402
 from arx import accounts, config  # noqa: E402
 from arx.modules import selfprotect  # noqa: E402
 from arx.modules import upgrade_permit as up  # noqa: E402
@@ -139,6 +140,7 @@ class Permits(unittest.TestCase):
         os.environ["ARX_STATE_DIR"] = os.path.join(self.tmp, "s")
         os.environ["ARX_CONFIG_DIR"] = os.path.join(self.tmp, "c")
         self.records, self.sent = [], []
+        _nohost.no_installed_arx(self)      # ni el gate ni los permisos del Arx de este equipo
         for p in (mock.patch.object(up, "_record", lambda kind, sev, detail, **e: self.records.append((kind, sev))),
                   mock.patch.object(up, "_notify", lambda text: self.sent.append(text)),
                   mock.patch.object(up, "__version__", "0.1.0rc14"),

@@ -14,6 +14,7 @@ from unittest import mock  # noqa: E402
 
 from _core_fixture import _isolate, setUpModule, system_binaries, tearDownModule  # noqa: E402,F401
 from arx import runcmd  # noqa: E402
+import _nohost  # noqa: E402
 import _fakeproc  # noqa: E402  (pids inventados: su /proc, simulado)
 
 
@@ -308,6 +309,8 @@ class SelfProtectionTests(unittest.TestCase):
         from arx import i18n
         from arx.modules import service
         self.s = service
+        _nohost.no_installed_arx(self)
+        _nohost.own_units(self, self.d)
         i18n.set_lang("en")
         self.addCleanup(i18n.set_lang, "es")
         self.unit, self.early = os.path.join(self.d, "arx.service"), os.path.join(self.d, "arx-firewall.service")
@@ -851,12 +854,15 @@ class HostileHostDataTests(unittest.TestCase):
             if f["detail"] == "mal":
                 raise RuntimeError("boom")
             return real(f, **kw)
-        from arx.modules import baseline, canaries, pressure, sensors
+        from arx.modules import baseline, canaries, pressure, sensors, users
         # ni la carga del host (su PSI y las cuentas de eventos perdidos, que son de todo el proceso) ni sus programas de red
-        # entran: en un runner de GitHub el PSI de disco pasa a menudo del 30 %, y algunos llevan dos programas en su interfaz
+        # ni sus cuentas entran: en un runner de GitHub el PSI de disco pasa a menudo del 30 %, y algunos llevan dos programas
+        # en su interfaz
         with mock.patch.object(self.r, "ensure_nft_tracking", lambda: False), \
              mock.patch.object(pressure, "check", lambda *a, **k: []), \
              mock.patch("arx.modules.nethooks.findings", lambda *a: []), \
+             mock.patch.object(users, "account_findings", lambda **k: []), \
+             mock.patch.object(users, "suspicious_findings", lambda: []), \
              mock.patch.object(baseline, "snapshot", lambda: {}), \
              mock.patch.object(baseline, "compare", lambda b, s: [good, bad]), \
              mock.patch.object(self.g, "_integrity_drift", lambda b, i: []), \

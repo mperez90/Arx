@@ -76,7 +76,7 @@ class TheState(unittest.TestCase):
         self.assertEqual(self.state(exe="/var/tmp/x"), "writable")
         self.assertEqual(self.state(exe="/memfd:x"), "memory")
         self.assertEqual(self.state(deleted=True), "deleted")
-        self.assertEqual(self.state(exe=os.path.abspath(__file__), deleted=True), "changed")
+        self.assertEqual(self.state(exe="/bin/sh", deleted=True), "changed")
 
     def test_not_the_copy_of_its_package(self):
         self.assertEqual(self.state(package="dash", package_copy=False, state="not_package_copy"), "modified")
