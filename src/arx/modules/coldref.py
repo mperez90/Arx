@@ -26,7 +26,7 @@ import zlib
 
 from arx import config
 from arx.i18n import tr
-from arx.modules import verifydisk
+from arx.modules import rpmdb, verifydisk
 from arx.textio import textread
 
 CAP = "audit1"
@@ -69,7 +69,10 @@ TREES = (("/", 1), ("/usr", 1), ("/usr/bin", 2), ("/usr/sbin", 2), ("/bin", 2), 
          *((d, 1) for d in PAM_DIRS), ("/var", 1), ("/var/spool", 1), ("/var/spool/cron", 3), ("/boot", 5),
          ("/usr/lib/x86_64-linux-gnu", 1), ("/usr/lib/aarch64-linux-gnu", 1), ("/usr/lib64", 1),
          ("/usr/lib/modules", 12), ("/lib/modules", 12), ("/opt", 2), ("/tmp", 2), ("/var/tmp", 2))
-VOLATILE = ("/tmp/", "/var/tmp/")
+HOMES_MAX = 2000
+# lo que escribe el gestor de paquetes al terminar (o mientras trabaja): su fecha es la de la última actualización
+PKG_DB = ("/var/lib/dpkg/status", "/var/lib/dpkg/updates", "/var/lib/dpkg/info",
+          *(f"{d}/{n}" for d in rpmdb.DB_DIRS for n in (rpmdb.DB_NAME, f"{rpmdb.DB_NAME}-wal")))
 _KINDS = {stat.S_IFREG: "f", stat.S_IFDIR: "d", stat.S_IFLNK: "l", stat.S_IFCHR: "c", stat.S_IFBLK: "b",
           stat.S_IFIFO: "p", stat.S_IFSOCK: "s"}
 
@@ -247,7 +250,10 @@ class _View:
         return fs if fs is not None and fs not in DISK_FS else None
 
     def one(self, path: str) -> None:
-        if path in self.files or path in self.over:
+        if path in self.files:
+            return
+        if path in self.over:
+            self.bad[path] = f"mount:{self.over[path]}"
             return
         if (fs := self._covered(path)) is not None:
             self.bad[path] = f"mount:{fs}"
@@ -334,7 +340,10 @@ def collect(src, cache: dict | None = None, trees=TREES) -> dict:
     homes = ["/root"]
     if v._covered("/home") is None:
         try:
-            homes += [f"/home/{n}" for n in sorted(src.names("/home"))][:200]
+            there = sorted(src.names("/home"))
+            homes += [f"/home/{n}" for n in there[:HOMES_MAX]]
+            if len(there) > HOMES_MAX:
+                v.bad["/home"] = tr("more than {n} names", n=HOMES_MAX)
         except FileNotFoundError:
             pass
         except DAMAGED as e:
@@ -354,9 +363,20 @@ def collect(src, cache: dict | None = None, trees=TREES) -> dict:
         mid = src.hash("/etc/machine-id", st) if st and stat.S_ISREG(st["mode"]) and st["size"] < 4096 else None
     except DAMAGED:
         mid = None
-    return {"v": 1, "arx": __version__, "mid": mid, "at": round(at, 3), "end": round(time.time(), 3), "files": v.files, "dirs": v.dirs,
+    return {"v": 1, "arx": __version__, "mid": mid, "pkg": _packages_at(src), "at": round(at, 3), "end": round(time.time(), 3), "files": v.files, "dirs": v.dirs,
             "bad": v.bad, "absent": sorted(set(v.absent)),
-            "mounts": {m: f for m, f in sorted(v.over.items()) if under(m, [t for t, _d in trees if t != "/"])}}
+            "mounts": {m: f for m, f in sorted(v.over.items()) if under(m, ["/home", "/root", *(t for t, _d in trees if t != "/")])}}
+
+
+def _packages_at(src) -> int:
+    """Cuándo escribió por última vez el gestor de paquetes (ns), o 0."""
+    out = 0
+    for p in PKG_DB:
+        try:
+            out = max(out, (src.stat(p) or {}).get("ctime_ns") or 0)
+        except DAMAGED:
+            continue
+    return out
 
 
 # ── cómo viaja ───────────────────────────────────────────────────────────────
@@ -508,7 +528,9 @@ def judge(v1: dict, v2: dict, cold: dict, marked: bool, before=()) -> dict:
         for p in sorted({*off.get(base, ()), *on1.get(base, ()), *on2.get(base, ())}):
             c, x, y = cold["files"].get(p), v1["files"].get(p), v2["files"].get(p)
             if "m" in {r[0] for r in (x, y) if r}:
-                continue                 # se dice al llegar a esa carpeta
+                if c is None or c[0] != "d":
+                    out["skipped"][p] = "mount"
+                continue                 # una carpeta se dice al llegar a ella
             if "?" in {r[0] for r in (c, x, y) if r}:
                 out["skipped"][p] = bad.get(p) or "unread"
                 continue
@@ -549,6 +571,8 @@ def judge(v1: dict, v2: dict, cold: dict, marked: bool, before=()) -> dict:
         elif x is None and y is None:
             if p in v1["absent"] and p in v2["absent"]:
                 say("pending" if c[3] < settled else "moving", "hidden", p, c, None)
+            else:
+                out["skipped"][p] = "unseen"
         elif x is not None and x == y:
             out["compared"] += 1
             if not (_equal(c, x) and c[3] <= x[3]):
@@ -556,28 +580,72 @@ def judge(v1: dict, v2: dict, cold: dict, marked: bool, before=()) -> dict:
                 say("lies" if sure else "pending" if max(c[3], x[3]) < settled else "moving", "content", p, c, x)
         else:
             say("moving", "changed", p, c, x or y)
+    for p in sorted(set(v1["files"]) & set(v2["files"]) - set(cold["files"]) - set(bad)):
+        x, up = v1["files"][p], os.path.dirname(p)
+        if up in v1["dirs"] or up in v2["dirs"] or x[0] in "?m" or _elsewhere(p, v1):
+            continue
+        if gone(cold, p):
+            say("pending" if x == v2["files"][p] and x[3] < settled else "moving", "ghost", p, None, x)
+        else:
+            out["skipped"][p] = "unseen"
     for where, v in (("live", v1), ("disk", cold)):
         if "/" in v["bad"]:
             out["skipped"][f"/ ({where})"] = v["bad"]["/"]
     return out
 
 
-def since_ref(ref: dict, cold: dict) -> list[dict]:
-    """Lo que cambió desde la referencia en lo que lleva resumen: [{path, what: added|removed|changed, was, disk}]."""
-    out = []
+def _elsewhere(path: str, view: dict) -> bool:
+    """¿Está en otro sistema de ficheros, montado encima de una de sus carpetas?"""
+    while (up := os.path.dirname(path)) != path:
+        if up in view.get("mounts", {}) or (view["files"].get(up) or "-")[0] == "m":
+            return True
+        path = up
+    return False
+
+
+def gone(view: dict, path: str) -> bool:
+    """¿Dice esa vista que ahí no había nada? No es lo mismo que no haberlo mirado."""
+    absent, files = view["absent"], view["files"]
+    while path != "/":
+        if path in absent:
+            return True
+        up = os.path.dirname(path)
+        if up in view["dirs"]:
+            return path not in files or files[path][0] not in "d?m"
+        if up == "/home":                # de una cuenta que se miró queda siempre algo dicho
+            top = path + "/"
+            return "/home" not in view["bad"] and "/home" not in absent and not any(
+                x.startswith(top) for part in (files, absent, view["bad"], view["dirs"]) for x in part)
+        path = up
+    return False
+
+
+def since_ref(ref: dict, cold: dict, blind: list | None = None) -> list[dict]:
+    """Lo que cambió desde la referencia en lo que lleva resumen: [{path, what: added|removed|changed, was, disk}]. En
+    `blind`, lo que no se pudo comparar con ella."""
+    out, blind = [], [] if blind is None else blind
+    if "/" in ref["bad"]:
+        blind.append("/")
     for p in sorted(set(ref["files"]) | set(cold["files"])):
         if not hashed(p):
             continue
         a, b = ref["files"].get(p), cold["files"].get(p)
         if (a or b)[0] in "?m" or b and b[0] in "?m" or p in cold["bad"]:
+            if not (a and a[0] == "m" and (b is None or b[0] == "d")):    # montado encima: no es de este disco
+                blind.append(p)
             continue
-        up = os.path.dirname(p)
         if a is None:
-            if b[0] != "d" and (up in ref["dirs"] or p in ref["absent"]):
-                out.append({"path": p, "what": "added", "was": None, "disk": b})
+            if b[0] != "d":
+                if gone(ref, p):
+                    out.append({"path": p, "what": "added", "was": None, "disk": b})
+                else:
+                    blind.append(p)
         elif b is None:
-            if a[0] != "d" and (up in cold["dirs"] or p in cold["absent"]):
-                out.append({"path": p, "what": "removed", "was": a, "disk": None})
+            if a[0] != "d" and not _elsewhere(p, ref):
+                if gone(cold, p):
+                    out.append({"path": p, "what": "removed", "was": a, "disk": None})
+                else:
+                    blind.append(p)
         elif a[0] != b[0] or a[5] != b[5] or None not in (a[1], b[1]) and a[1] != b[1] or \
                 None in (a[1], b[1]) and a[0] == "f" and a[2:4] != b[2:4]:
             out.append({"path": p, "what": "changed", "was": a, "disk": b})
@@ -789,6 +857,9 @@ def heard(url: str, resp: dict) -> dict:
     a = resp.get("audit") if isinstance(resp.get("audit"), dict) else {}
     out: dict = {"aud_have": [d for d in (a.get("have") or [])[:16] if _hex(d, 64)] if isinstance(a.get("have"), list) else [],
                  "aud_got": None}
+    if "ask" in a:                       # lo que pide ahora, o None: una vista que ya no se pide no se manda más
+        q = a["ask"] if isinstance(a["ask"], dict) else {}
+        out["aud_ask"] = [q.get("id"), q.get("step")]
     got = a.get("got")
     if isinstance(got, dict) and _hex(got.get("d"), 64) and _int(got.get("i")):
         g = out["aud_got"] = {"d": got["d"], "b": got.get("b") if _hex(got.get("b"), 64) else None, "i": got["i"]}
@@ -862,11 +933,12 @@ def block(url: str, tst: dict, room: bool = True) -> dict | None:
     if not room:
         return {}
     cur, st = _read(SERVED).get("cur") or {}, _read(STATE)
-    have, got = tst.get("aud_have") or [], tst.get("aud_got") or {}
+    have, got, off = tst.get("aud_have") or [], tst.get("aud_got") or {}, tst.get("aud_vwait") or ["", 0]
     for what in ("v1", "v2"):
         if cur.get("url") == url and what in cur and time.time() - float(cur.get("at") or 0) < 6 * 3600:
             v = cur[what]
-            if v["digest"] not in (tst.get("aud_done") or []):
+            waits = off[0] == v["digest"] and 0 <= float(off[1]) - time.time() < WAIT_S
+            if v["digest"] not in (tst.get("aud_done") or []) and not waits:
                 return _page(what, cur["id"], v["digest"], None, v["z"], got)
     d = st.get("digest")
     if not d or d in have or 0 <= float(tst.get("aud_wait") or 0) - time.time() < WAIT_S:
@@ -891,13 +963,18 @@ def _page(what: str, rid: str | None, d: str, base: str | None, z: str, got: dic
 def moved_on(sent: dict | None, tst: dict, new: dict) -> tuple[dict, bool]:
     """(lo que hay que recordar, ¿queda otra página por mandar y el testigo avanza?) tras la respuesta a `sent`."""
     got = new.get("aud_got") or {}
-    if not sent or not sent.get("n") or got.get("d") != sent["digest"] or got.get("b") != sent["base"]:
+    if not sent or not sent.get("n"):
         return new, False
+    view, step = sent["what"] != "ref", sent["what"][1:]
+    done = {**new, "aud_done": [*(tst.get("aud_done") or []), sent["digest"]][-8:]}
+    over = view and "aud_ask" in new and new["aud_ask"] != [sent["id"], int(step)]
+    if got.get("d") != sent["digest"] or got.get("b") != sent["base"]:
+        return (done if over else new), False
     if got["i"] >= sent["n"]:
-        if sent["what"] == "ref":
-            return new, False
-        new = {**new, "aud_done": [*(tst.get("aud_done") or []), sent["digest"]][-8:]}
-        return new, True
-    if sent["what"] == "ref" and 0 <= got["i"] <= sent["i"]:
-        new = {**new, "aud_wait": time.time() + WAIT_S - 1}
+        return (done, True) if view else (new, False)
+    if view and (over or got["i"] < 0):  # nadie la espera ya, o no sirve: otra auditoría pedirá la suya
+        return done, False
+    if got["i"] <= sent["i"] and got["i"] >= 0 and (not view or got["i"] == sent["i"]):
+        until = time.time() + WAIT_S - 1
+        new = {**new, "aud_vwait": [sent["digest"], until]} if view else {**new, "aud_wait": until}
     return new, got["i"] > sent["i"]

@@ -35,12 +35,13 @@ def register(s) -> None:
                                                                        "temporary server (it costs money: it says how much)"))
     p.add_argument("--from", dest="frm", action="append", default=[], metavar="CIDR",
                    help=tr("the address this witness reaches the internet from"))
-    p.add_argument("--yes", action="store_true", help=tr("accept that cost"))
+    p.add_argument("--yes", action="store_true", help=tr("accept what the order says before doing it: the cost, the "
+                                                              "restart"))
     p.add_argument("--weekly", action="store_true", help=tr("audit it every week"))
     p.add_argument("--auto", action="store_true", help=tr("audit it when it warns about its kernel (default: only the order)"))
     p.add_argument("--now", action="store_true", help=tr("audit it now, the way it is set up"))
     p.add_argument("--off", action="store_true", help=tr("forget how to reach its disk"))
-    p.add_argument("--reboot", action="store_true", help=tr("restart it from outside after a clean audit"))
+    p.add_argument("--reboot", action="store_true", help=tr("restart it from outside after an audit (it asks for --yes)"))
     p.add_argument("--hard", action="store_true", help=tr("with --reboot: a reset, if it ignores the orderly one"))
     p.add_argument("--reboot-with", dest="reboot_with", metavar="ORDER", help=tr("the order of this machine that restarts it"))
     p.add_argument("--json", action="store_true")
@@ -99,17 +100,52 @@ def way(row: dict) -> str:
         if row.get("fetch") else ""
 
 
+def _agree(args, text: str) -> bool:
+    """Dice lo que va a pasar (lo que cuesta, un reinicio) y no sigue sin `--yes`. El único sitio donde se acepta algo."""
+    print(text)
+    if not args.yes:
+        print(tr("Nothing changed. To accept it, the same order with --yes"))
+    return bool(args.yes)
+
+
+def _spending(row: dict) -> list | None:
+    """Lo que cuesta dinero de esa configuración: [servidor del proveedor, cada semana, con cada aviso]."""
+    return [row["hetzner"], bool(row.get("weekly")), bool(row.get("auto"))] if row.get("hetzner") else None
+
+
+def _covered(row: dict) -> bool:
+    """¿Se aceptó ya un gasto que incluye el de esa configuración?"""
+    want, had = _spending(row), row.get("agreed")
+    return want is None or isinstance(had, list) and len(had) == 3 and had[0] == want[0] and \
+        all(b or not a for a, b in zip(want[1:], had[1:]))
+
+
+def _save(args, aid: str, new: dict) -> dict | None:
+    """Guarda la configuración de un servidor. Todas las opciones pasan por aquí: si gastan más de lo aceptado, se dice cuánto
+    y no se guarda sin aceptarlo (None)."""
+    row = {**coldsource.settings(aid), **new}
+    if not _covered(row):
+        from arx.modules import coldcloud
+        if not _agree(args, _as_witness(coldcloud.estimate, *_spending(row))):
+            return None
+    row = coldsource.configure(aid, **new, agreed=_spending(row))
+    _as_witness(_plan, aid, row)
+    _refresh_timer()
+    return row
+
+
 def _plan(base: Path, aid: str, row: dict) -> None:
     """El servicio no lee la configuración de root: lo que necesita para redactar un aviso."""
     with coldaudit.edit(base, aid) as st:
         st["plan"] = {"ready": bool(way(row)), "auto": bool(row.get("auto")), "weekly": bool(row.get("weekly"))}
 
 
-def _audit(base: Path, aid: str, row: dict, helper, how: str, loud: bool) -> dict:
+def _audit(base: Path, aid: str, row: dict, helper, how: str, loud: bool, repeats: bool) -> dict:
     if helper is None:
         from arx.modules import coldcloud
         helper = coldcloud.Cloud(base, aid, row["hetzner"], row["from"])
-    return coldaudit.perform(base, aid, helper, how, say=(lambda t: print(t, flush=True)) if loud else lambda _t: None)
+    return coldaudit.perform(base, aid, helper, how, say=(lambda t: print(t, flush=True)) if loud else lambda _t: None,
+                             repeats=repeats)
 
 
 def audit(aid: str, host: str, row: dict, how: str, disk: str | None = None, loud: bool = True) -> dict:
@@ -117,9 +153,12 @@ def audit(aid: str, host: str, row: dict, how: str, disk: str | None = None, lou
     src = coldsource.Disk(disk) if disk else coldsource.Fetch(aid, host, row["fetch"], row.get("undo")) if row.get("fetch") else None
     if src is None and not row.get("hetzner"):
         raise AuditError(tr("say where its disk is: --disk PATH, --fetch ORDER or --hetzner SERVER_ID"))
+    if src is None and not _covered(row):
+        raise AuditError(tr("what it costs has not been accepted yet: arx witness audit {h} --hetzner {n} --yes", h=host,
+                            n=row["hetzner"]))
     helper = coldsource.Helper(src) if src else None
     try:
-        return _as_witness(_audit, aid, row, helper, how, loud)
+        return _as_witness(_audit, aid, row, helper, how, loud, not disk)
     finally:
         if helper:
             helper.close()
@@ -159,7 +198,7 @@ def due() -> int:
             code = 1
     for aid in coldsource.servers():
         row = coldsource.settings(aid)
-        if not (row.get("weekly") or row.get("auto")):
+        if not way(row):
             continue
         try:
             how = _as_witness(coldaudit.due, aid, bool(row.get("weekly")), bool(row.get("auto")))
@@ -173,11 +212,17 @@ def due() -> int:
 
 
 # ── reiniciar desde fuera ────────────────────────────────────────────────────
-def _may_restart(base: Path, aid: str) -> None:
+def _may_restart(base: Path, aid: str) -> dict:
+    """La auditoría en la que se apoya un reinicio: {verdict, at, n (cosas que revisar)}."""
     last = coldaudit.load(base, aid).get("last") or {}
-    if last.get("verdict") not in ("clean", "incomplete") or time.time() - float(last.get("at") or 0) > coldaudit.RECENT_S:
-        raise AuditError(tr("a restart leaves it in a known state only if its disk was checked first and nothing is left to "
-                            "review: audit it now, then restart it"))
+    if last.get("verdict") == "lies":
+        raise AuditError(tr("its last audit found it lying: a restart does not fix that. Take it off the network and reinstall it "
+                            "from a copy you trust"))
+    if last.get("verdict") not in ("clean", "incomplete", "review") or \
+            time.time() - float(last.get("at") or 0) > coldaudit.RECENT_S:
+        raise AuditError(tr("a restart leaves it in a known state only if its disk was checked first: audit it now, then "
+                            "restart it"))
+    return {"verdict": last["verdict"], "at": last["at"], "n": len(last.get("found") or []) + len(last.get("changes") or [])}
 
 
 def _restart(base: Path, aid: str, boot: str | None, sid: int | None, hard: bool, helper, text: str | None) -> str:
@@ -204,12 +249,22 @@ def _restart(base: Path, aid: str, boot: str | None, sid: int | None, hard: bool
     return tr("no beat from a new start yet: this witness tells you when it comes, or if it does not")
 
 
-def restart(who: dict, row: dict, hard: bool) -> str:
-    _as_witness(_may_restart, who["id"])
+def restart(who: dict, row: dict, args) -> str | None:
+    """Reinicia el servidor desde fuera. None si falta aceptarlo."""
+    last, hard = _as_witness(_may_restart, who["id"]), args.hard
     text = row.get("reboot")
     if not text and not row.get("hetzner"):
         raise AuditError(tr("say how to restart it: arx witness audit {h} --reboot-with ORDER (or --hetzner SERVER_ID)",
                             h=who["host"]))
+    said = [tr("{h} is going to be restarted now, with {w}", h=who["host"], w=tr("the order {o}", o=printable(text)[:80]) if text
+               else tr("Hetzner server {n}", n=row["hetzner"])),
+            tr("its last audit, on {d}: {v}", d=coldaudit.day(last["at"]), v=coldaudit.words(last["verdict"]))]
+    if last["n"]:
+        said.append(tr("⚠ {n} things of that audit are to be checked: what starts with the server starts again", n=last["n"]))
+    if hard and not text:
+        said.append(tr("⚠ a reset cuts it off as if the power went: what is not yet written to its disk is lost"))
+    if not _agree(args, "\n".join(said)):
+        return None
     helper = coldsource.Helper(coldsource.Disk("")) if text else None
     try:
         return _as_witness(_restart, who["id"], who["boot"], row.get("hetzner"), hard, helper, text)
@@ -235,10 +290,6 @@ def _setup(who: dict, args) -> bool:
             [x for x in (_as_witness(_known_address, aid) or coldcloud.own_address(),) if x]
         if not frm:
             raise AuditError(tr("say from which address this witness reaches the internet: --from CIDR"))
-        print(_as_witness(coldcloud.estimate, args.hetzner))
-        if not args.yes:
-            print(tr("Nothing changed. To accept it, the same order with --yes"))
-            return False
         new = {"hetzner": args.hetzner, "from": frm, "fetch": None, "undo": None}
     elif args.fetch:
         if not args.undo:
@@ -250,15 +301,15 @@ def _setup(who: dict, args) -> bool:
         new["reboot"] = args.reboot_with
     if (args.weekly or args.auto) and not way({**coldsource.settings(aid), **new}):
         raise AuditError(tr("to do it on its own, say where its disk is: --fetch ORDER or --hetzner SERVER_ID"))
-    row = coldsource.configure(aid, **new)
-    _as_witness(_plan, aid, row)
-    _refresh_timer()
+    row = _save(args, aid, new)
+    if row is None:
+        return False
     print(_settings(who["host"], row))
     return True
 
 
 def _refresh_timer() -> None:
-    _timer(any(r.get("weekly") or r.get("auto") or r.get("fetch") for r in map(coldsource.settings, coldsource.servers())))
+    _timer(any(way(r) for r in map(coldsource.settings, coldsource.servers())))
 
 
 def _known_address(base: Path, aid: str) -> str | None:
@@ -275,6 +326,10 @@ def _settings(host: str, row: dict) -> str:
 
 def _last(base: Path, aid: str) -> dict | None:
     return coldaudit.load(base, aid).get("last")
+
+
+def _image(base: Path, aid: str) -> dict | None:
+    return coldaudit.load(base, aid).get("image")
 
 
 def run(args) -> int:
@@ -299,16 +354,23 @@ def _run(args) -> int:
         _as_witness(_plan, aid, {})
         _refresh_timer()
         print(tr("✓ {h}: its disk is no longer audited from here", h=host))
+        if img := _as_witness(_image, aid):
+            print(tr("  ⚠ the snapshot {n} of its disk is still kept at the provider and is paid for until you delete it",
+                     n=img.get("id")))
         return 0
-    if args.hetzner or args.fetch or args.weekly or args.auto or args.reboot_with:
+    setup = args.hetzner or args.fetch or args.weekly or args.auto or args.reboot_with
+    if args.reboot:
+        if setup or args.now or args.disk:       # un --yes acepta una sola cosa
+            raise AuditError(tr("--reboot goes in an order of its own"))
+        said = restart(who, coldsource.settings(aid), args)
+        print(said or "", end="\n" if said else "")
+        return 0 if said else 1
+    if setup:
         if not _setup(who, args):
             return 1
-        if not (args.now or args.disk or args.reboot):
+        if not (args.now or args.disk):
             return 0
     row = coldsource.settings(aid)
-    if args.reboot:
-        print(restart(who, row, args.hard))
-        return 0
     if args.disk or args.now:
         res = audit(aid, host, row, tr("by hand"), disk=args.disk, loud=not args.json)
     elif not (res := _as_witness(_last, aid)):

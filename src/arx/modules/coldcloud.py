@@ -29,6 +29,7 @@ ASKED_S = 900                            # lo que se espera a que aparezca lo qu
 POLL_S = 10.0
 TRIES = 6
 TYPES_MAX = 4
+HOURS = -(-(READ_S + 4 * ACTION_S) // 3600)      # lo más que dura el servidor temporal: se cobra por horas empezadas
 OUT_MAX = 32 << 20
 KINDS = (("server", "servers"), ("ssh_key", "ssh_keys"), ("firewall", "firewalls"), ("image", "images"))
 # en el rescate la raíz es del proveedor (en memoria o por red); si no lo es, arrancó el disco que se quería mirar
@@ -101,8 +102,17 @@ def clean(api: Api, base: Path, aid: str) -> list[str]:
     if not run:
         return []
     left = []
+    if j.get("kept"):                    # el que se conserva: uno por servidor, y el nuevo sustituye al de antes
+        with coldaudit.edit(base, aid) as st:
+            st["image"] = j["kept"]
+        if j.get("old"):
+            try:
+                api.wait(api("DELETE", f"/images/{int(j['old'])}"))
+            except (IsolateError, AuditError) as e:
+                if not str(e).startswith("HTTP 404") and "protected" not in str(e):
+                    left.append(f"image {j['old']}: {printable(str(e))[:120]}")
     for one, many in KINDS:
-        if one == "image" and j.get("keep"):
+        if one == "image" and j.get("kept"):
             continue
         ids = {int(j[one])} if j.get(one) else set()
         try:
@@ -165,8 +175,8 @@ def sizes(api: Api, arch: str, disk: float, where: str) -> list[tuple[float, str
     return sorted(out)
 
 
-def estimate(base: Path, sid: int, request=None, sleep=time.sleep) -> str:
-    """Lo que cuesta, dicho antes: con los precios de ahora del proveedor. No crea nada."""
+def estimate(base: Path, sid: int, weekly: bool = False, auto: bool = False, request=None, sleep=time.sleep) -> str:
+    """Lo que cuesta como mucho, dicho antes: con los precios de ahora del proveedor. No crea nada."""
     api = Api(client(base, request), sleep)
     try:
         server = api("GET", f"/servers/{int(sid)}").get("server") or {}
@@ -177,11 +187,34 @@ def estimate(base: Path, sid: int, request=None, sleep=time.sleep) -> str:
         raise AuditError(printable(str(e))[:300]) from None
     if not server or not fits:
         raise AuditError(tr("the provider has no server of that kind for a disk of {n} GB there", n=int(disk)))
-    gb = _price(pricing.get("image") or {}, "price_per_gb_month")
-    return tr("each audit: at most {a:.2f} {c} (one hour of a {t} and the snapshot for a day). If it finds something, the "
-              "snapshot of the disk (at most {n} GB) is kept until you delete it: at most {m:.2f} {c} a month",
-              a=fits[0][0] * 1.0 + gb * disk / 30 + 0.01, c=str(pricing.get("currency") or "EUR")[:4], t=fits[0][1],
-              n=int(disk), m=gb * disk)
+    gb, (hour, kind) = _price(pricing.get("image") or {}, "price_per_gb_month"), max(fits[:TYPES_MAX])
+    each, cur = hour * HOURS + gb * disk / 30 + 0.01, str(pricing.get("currency") or "EUR")[:4]
+    said = [tr("each audit: at most {a:.2f} {c} ({h} hours of a {t} and the snapshot for a day). One that is cut short because "
+               "something was changing is repeated on its own, {r} times at most, with the same cost",
+               a=each, c=cur, h=HOURS, t=kind, r=coldaudit.REPEATS_MAX)]
+    if weekly:
+        said.append(tr("every week: at most {m:.2f} {c} a month if none has to be repeated", m=each * 5, c=cur))
+    if auto:
+        said.append(tr("when it warns about its kernel: the cost of an audit each time, once a day at most; one that fails is "
+                       "tried again, {n} times at most", n=coldaudit.TRIES_MAX))
+    said.append(tr("if it finds something, the snapshot of the disk (at most {n} GB) is kept until you delete it: at most "
+                   "{m:.2f} {c} a month. Only one is kept for each server", n=int(disk), m=gb * disk, c=cur))
+    return "\n".join(said)
+
+
+def _kept(api: Api, row: dict) -> tuple[bool, bool, str]:
+    """(¿sigue ahí?, ¿lo protege su dueño?, lo que cuesta al mes) de un snapshot guardado."""
+    try:
+        img = api("GET", f"/images/{int(row['id'])}").get("image") or {}
+    except (IsolateError, KeyError, TypeError, ValueError) as e:
+        return not str(e).startswith("HTTP 404"), False, ""
+    try:
+        pricing = api("GET", "/pricing").get("pricing") or {}
+        month = _price(pricing.get("image") or {}, "price_per_gb_month") * float(img.get("image_size") or img.get("disk_size") or 0)
+        cost = tr("{m:.2f} {c} a month", m=month, c=str(pricing.get("currency") or "EUR")[:4]) if month else ""
+    except (IsolateError, TypeError, ValueError):
+        cost = ""
+    return True, bool((img.get("protection") or {}).get("delete")), cost
 
 
 def own_address() -> str | None:
@@ -301,8 +334,11 @@ class Cloud:
 
     def _read(self, keydir: Path, ip: str, wall: int) -> dict:
         from arx.modules import coldsource
-        body, waited = coldsource.program(), 0.0
-        while (out := self.ssh(keydir, ip, REMOTE.replace("@", lang()), body, READ_S)) in ("", "arx:no-python"):
+        body, waited, until = coldsource.program(), 0.0, time.monotonic() + READ_S
+        while (out := self.ssh(keydir, ip, REMOTE.replace("@", lang()), body, max(1.0, until - time.monotonic()))) in (
+                "", "arx:no-python"):
+            if time.monotonic() >= until:            # el plazo es de todos los intentos: es lo que se dijo que costaría
+                raise AuditError(tr("the temporary server did not finish reading the disk in time"))
             if out:
                 self.api.wait(self.api("POST", f"/firewalls/{wall}/actions/set_rules", {"rules": self._rules(out=True)}))
                 got = self.ssh(keydir, ip, PYTHON, b"", ACTION_S)
@@ -335,16 +371,30 @@ class Cloud:
         return r.stdout.decode("utf-8", "replace").strip()
 
     def done(self, verdict: str) -> str:
-        keep = verdict in ("lies", "review") and self.j.get("image")
-        if self.j:
-            self._note(keep=bool(keep))
-        left = clean(self.api, self.base, self.aid)
-        said = tr("the snapshot {n} of the disk is kept at the provider (it is paid for until you delete it)",
-                  n=self.j["image"]) if keep else ""
-        if left:
-            said = "; ".join(x for x in (said, tr("not deleted yet at the provider, it is tried again on its own: {e}",
-                                                  e=", ".join(left))) if x)
-        return said
+        return self._do(lambda: self._done(verdict))
+
+    def _done(self, verdict: str) -> str:
+        said, was, mine = [], coldaudit.load(self.base, self.aid).get("image") or {}, self.j.get("image")
+        there, fixed, cost = _kept(self.api, was) if was else (False, False, "")
+        if was and not there:            # lo borró su dueño
+            with coldaudit.edit(self.base, self.aid) as st:
+                st.pop("image", None)
+        # el que se hizo cuando el servidor mentía vale más que uno posterior que ya no lo muestra
+        if mine and verdict in ("lies", "review") and not (there and was.get("verdict") == "lies" != verdict):
+            row = {"id": mine, "verdict": verdict, "at": time.time()}
+            self._note(kept=row, old=was["id"] if there and not fixed else None)
+            if there and fixed:
+                said.append(tr("the snapshot {n} of an earlier audit is protected at the provider: it stays there and is paid "
+                               "for ({m})", n=was["id"], m=cost or "?"))
+            cost = _kept(self.api, row)[2]
+            said.append(tr("the snapshot {n} of the disk is kept at the provider and is paid for until you delete it ({m}); the "
+                           "next one that is kept replaces it", n=mine, m=cost or "?"))
+        elif there:
+            said.append(tr("the snapshot {n} of the audit of {d} is still kept at the provider and is paid for until you delete "
+                           "it ({m})", n=was["id"], d=coldaudit.day(float(was.get("at") or 0)), m=cost or "?"))
+        if left := clean(self.api, self.base, self.aid):
+            said.append(tr("not deleted yet at the provider, it is tried again on its own: {e}", e=", ".join(left)))
+        return "; ".join(said)
 
 
 def _keypair(where: Path) -> str:

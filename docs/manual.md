@@ -4552,10 +4552,10 @@ disk with what the running server says of itself:
 ```bash
 sudo arx witness audit <server> --disk /dev/vg0/web1-copy          # on the witness: an image, a device or a volume of that server
 sudo arx witness audit <server> --fetch '/root/copy.sh web1' --undo /root/remove-copy.sh [--weekly] [--auto]
-sudo arx witness audit <server> --hetzner <server-id> [--weekly] [--auto]   # says what it costs; the same with --yes accepts it
+sudo arx witness audit <server> --hetzner <server-id> [--weekly] [--auto]   # says what it costs; with --yes, accepts it
 sudo arx witness audit <server> --now      # audit it now, the way it was set up
 sudo arx witness audit <server>            # the last result
-sudo arx witness audit <server> --reboot   # after a clean audit: restart it from outside and wait for its new start
+sudo arx witness audit <server> --reboot   # after an audit: says what it will do; with --yes, restarts it from outside
 ```
 
 The witness asks the server, with a one-time challenge, for the list of its programs and startup files (paths, sizes,
@@ -4564,13 +4564,17 @@ dates and hashes, never their contents), gets a copy of the disk without countin
 
 - **The disk with the running server.** A file that is on the disk and the server says does not exist, or one whose
   contents are not what it says, is critical. What changed while the copy was being made is not reported as a lie: it is
-  listed as changed, and the audit does not say "clean".
+  listed as changed, and the audit does not say "clean". The same goes for an update the server has not sealed in its list
+  yet: the audit stays incomplete.
 - **The disk with an earlier reference.** The server renews that list after each start, each change of packages and each
   `arx accept`; its hash goes into the sealed log and the witness keeps the history, up to the last one before the first
   warning. For each difference it says since when.
 - **The packages and the persistence** of the disk, as above.
 
-It only says "clean" if everything was looked at; if not, it lists what is missing. The result also reaches you through
+It only says "clean" if everything was compared and nothing differs; if not, it lists what is missing. A finding still to be
+checked keeps the audit in "changes to check" each time, even though the warning is sent only once. An audit left incomplete
+because something was changing is repeated on its own 20 minutes later, twice at most (with `--disk`, repeat it yourself with
+a new copy). The result also reaches you through
 the witness's alerts. The order of `--fetch` runs on the witness as root: it receives the server's name in
 `ARX_AUDIT_SERVER`, prints the path of the copy on its last line, and the order of `--undo` receives that path at the end.
 `--weekly` audits every week and `--auto` when the server warns about its kernel; without them, the warning carries the
@@ -4579,10 +4583,13 @@ exact command. One audit at a time per server.
 With `--hetzner`, the witness takes a snapshot, creates from it a temporary server that starts in the provider's rescue
 system and only accepts SSH from the witness with a key used once, reads the disk there and deletes the server, the key,
 the firewall and the snapshot, also if something fails or the witness restarts halfway. The snapshot is kept only if there
-is something to review. It uses the provider token of `arx witness isolate`.
+is something to review: one for each server (a new one replaces it, unless the kept one is from an audit that found the
+server lying and the new one is not), and each audit says which one it is and what it costs a month. Before anything that
+costs money is set up (`--hetzner`, and `--weekly` or `--auto` on top of it), the order says the most it can cost and changes
+nothing without `--yes`. It uses the provider token of `arx witness isolate`.
 
-What only lives in memory is not on the disk. After an audit with nothing left to review, `--reboot` restarts the server
-from outside (at the provider, or with the order given in `--reboot-with`; `--hard` if it ignores the orderly one), and the
+What only lives in memory is not on the disk. After an audit from the last three days, `--reboot` restarts the server
+from outside; it first says which server, how, and the date and result of that audit, and does nothing without `--yes` (at the provider, or with the order given in `--reboot-with`; `--hard` if it ignores the orderly one), and the
 witness confirms by its next beat that it is a new start.
 
 ### 11.19 `arx remote`: manage Arx from another terminal, safely

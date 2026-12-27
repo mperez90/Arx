@@ -230,6 +230,31 @@ class Challenge(Views):
         self.assertFalse(coldref.take(URL, a, 1, now + 2 * coldref.ASK_GAP_S + 9))    # una vieja
 
 
+class Pages(unittest.TestCase):
+    """Una vista de varias páginas y un testigo que no avanza: se deja de mandar."""
+
+    def beats(self, i, **more):
+        z = "x" * (coldref.PAGE + 10)
+        cur = {"cur": {"url": "u", "id": "r", "at": time.time(), "v1": {"digest": "dd", "z": z}}}
+        with mock.patch.object(coldref, "_read", lambda n: cur if n == coldref.SERVED else {}):
+            tst, out = {coldref.CAP: True}, []
+            sent = coldref.block("u", tst)
+            for _ in range(4):
+                new, _more = coldref.moved_on(sent, tst, {"aud_got": {"d": "dd", "b": None, "i": i}, **more})
+                tst = {**tst, **new, coldref.CAP: True}
+                sent = coldref.block("u", tst)
+                out.append(len(sent.get("z", "")))
+        return out
+
+    def test_a_view_that_does_not_advance_is_not_sent_again(self):
+        self.assertEqual(self.beats(0), [0, 0, 0, 0])                       # aunque el testigo no diga qué pide
+        self.assertEqual(self.beats(-1), [0, 0, 0, 0])
+        self.assertEqual(self.beats(0, aud_ask=[None, None]), [0, 0, 0, 0])
+
+    def test_one_that_advances_goes_on(self):
+        self.assertTrue(self.beats(1, aud_ask=["r", 1])[0])
+
+
 class Settled(unittest.TestCase):
     def test_xfs_is_given_its_turn(self):
         for xfs, want in ((True, [35.0]), (False, [])):

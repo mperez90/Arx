@@ -9,6 +9,7 @@ dice un origen con tres órdenes: `take` (la copia), `look` (leerla) y `done` (d
 from __future__ import annotations
 
 import base64
+import hashlib
 import json
 import secrets
 import threading
@@ -28,12 +29,16 @@ PAGES_MAX = 64
 VIEW_WAIT_S = 1200.0
 POLL_S = 3.0
 SPOKE_S = 900.0             # si no habló de esto en su último cuarto de hora, no se le espera
-RECENT_S = 3 * 86400.0      # una auditoría limpia vale esto para proponer el reinicio
+RECENT_S = 3 * 86400.0      # lo que vale una auditoría para apoyar en ella un reinicio
 LIST_MAX = 200
 WEEK_S = 7 * 86400.0
 AGAIN_S = 86400.0             # tras una auditoría, los avisos que repite ese servidor no piden otra en un día
 RETRY_S, TRIES_MAX = 6 * 3600.0, 3
 RESTART_S = 1800.0
+# una que quedó a medias porque algo cambiaba se repite sola, y estas veces como mucho
+REPEAT_S, REPEATS_MAX = 1200.0, 2
+RENEW_S = 1800.0            # lo que tarda en llegar la referencia nueva tras una actualización, con margen
+UPGRADE_S, AFTER_S = 3600.0, 120.0      # lo que dura una actualización, y lo que escribe después de su base
 _finishing: set[str] = set()
 
 
@@ -100,6 +105,11 @@ def due(base: Path, aid: str, weekly: bool, auto: bool) -> str | None:
     """¿Toca auditarlo? Por qué, o None. El intento queda contado: si falla se repite, espaciado y pocas veces."""
     with edit(base, aid) as st:
         now = time.time()
+        again = st.get("again") or {}
+        if again.get("at") and now >= float(again["at"]):
+            tried = int(again.get("tried") or 0) + 1
+            st["again"] = {**again, "tried": tried, "at": now + RETRY_S if tried < TRIES_MAX else None}
+            return tr("to finish the one before")
         tries, tried = int(st.get("tries") or 0), float(st.get("tried") or 0)
         if now - tried < (RETRY_S if tries < TRIES_MAX else WEEK_S):
             return None
@@ -123,13 +133,18 @@ def news(base: Path, aid: str, host: str, boot: str | None, now: float) -> list[
         again = st.get("restart") or {}
         if again and boot and boot != again.get("from"):
             last["restart"] = tr("memory           it started again on {d}, asked for from outside: what only lived in the "
-                                 "memory of the previous start is gone", d=_day(now))
+                                 "memory of the previous start is gone", d=day(now))
             out.append(("info", tr("it started again, asked for from outside, after its disk was checked: what only lived in "
                                    "memory is gone")))
             st.pop("restart")
         elif again and now - float(again.get("at") or 0) > RESTART_S:
-            out.append(("med", tr("the restart asked for from outside was not seen: it still says it is in the same start. If "
-                                  "it ignores the orderly one: arx witness audit {host} --reboot --hard", host=host)))
+            if now - float(st.get("spoke") or 0) < SPOKE_S:
+                text = tr("the restart asked for from outside was not seen: it still says it is in the same start. If it "
+                          "ignores the orderly one: arx witness audit {host} --reboot --hard", host=host)
+            else:
+                text = tr("the restart asked for from outside was not seen: the server has not spoken since. It may be off or "
+                          "stopped while starting: look at its console")
+            out.append(("med", text))
             st.pop("restart")
     return out
 
@@ -171,7 +186,7 @@ def _page(st: dict, base: Path, aid: str, b: dict, ask: dict | None) -> int:
         if b["base"] and not any(r["d"] == b["base"] for r in st.get("refs") or []):
             return 0
     elif not ask or ask.get("id") != b.get("id") or ask.get("step") != int(b["what"][1]):
-        return b["n"] if (st.get("run") or {}).get(b["what"]) == d else 0    # ni la que se pidió ni a su hora
+        return b["n"] if (st.get("run") or {}).get(b["what"]) == d else -1   # ya no se pide: que no la mande más
     part = st.get("part") or {}
     if part.get("key") != key or part.get("n") != b["n"]:
         part = {"key": key, "n": b["n"], "i": 0}
@@ -227,7 +242,9 @@ def finish(base: Path, aid: str) -> bool:
             st["no"] = [*(st.get("no") or []), [d, old]][-8:]
         elif what == "ref":
             at = float((st.get("sealed") or {}).get(d) or time.time())
-            st["refs"] = sorted([*(st.get("refs") or []), {"d": d, "at": at}], key=lambda r: r["at"])[-REFS_MAX:]
+            rows = sorted([*(st.get("refs") or []), {"d": d, "at": at}], key=lambda r: r["at"])
+            first = _reference({**st, "refs": rows})[0] if st.get("doubt") else None
+            st["refs"] = [r for r in rows if r in rows[-REFS_MAX:] or r is first]     # la de antes de la duda no se suelta
         elif st.get("run"):
             st["run"][what], st["run"]["ask"] = d, None
         run = st.get("run") or {}
@@ -261,8 +278,10 @@ def _wait(base: Path, aid: str, step: int, limit: float, sleep=time.sleep) -> bo
     return False
 
 
-def perform(base: Path, aid: str, source, how: str, say=lambda _t: None, wait: float = VIEW_WAIT_S, sleep=time.sleep) -> dict:
-    """Una auditoría entera. Una a la vez por servidor. Devuelve el resultado, que también queda guardado."""
+def perform(base: Path, aid: str, source, how: str, say=lambda _t: None, wait: float = VIEW_WAIT_S, sleep=time.sleep,
+            repeats: bool = False) -> dict:
+    """Una auditoría entera. Una a la vez por servidor. Devuelve el resultado, que también queda guardado. `repeats`: ¿puede
+    repetirse sola, si queda a medias porque algo cambiaba?"""
     from arx.modules import coldsource
     try:
         lock = config.locked(f"audit-run-{aid[:32]}", timeout=0.2, where=base)
@@ -274,6 +293,8 @@ def perform(base: Path, aid: str, source, how: str, say=lambda _t: None, wait: f
         with edit(base, aid) as st:
             st["run"] = {"rid": rid, "at": time.time(), "how": how}
             speaks = time.time() - float(st.get("spoke") or 0) < SPOKE_S
+            if ((st.get("part") or {}).get("key") or [""])[0] in ("v1", "v2"):       # lo que quedara de otra auditoría
+                st.pop("part")
         got, err = {}, None
         try:
             live = False
@@ -294,7 +315,7 @@ def perform(base: Path, aid: str, source, how: str, say=lambda _t: None, wait: f
                 _wait(base, aid, 2, wait, sleep)
         except (AuditError, OSError, ValueError) as e:
             err = str(e) or type(e).__name__
-        res = conclude(base, aid, rid, got, how, err)
+        res = conclude(base, aid, rid, got, how, err, repeats)
         try:
             kept = source.done(res["verdict"])
         except (AuditError, OSError, ValueError) as e:
@@ -333,7 +354,7 @@ def _dates(base: Path, aid: str, refs: list[dict], rows: list[dict]) -> None:
             r["since"] = ref["at"]
 
 
-def _found(rep: dict) -> list[dict]:
+def found(rep: dict) -> list[dict]:
     p = rep["persistence"]
     out = [{"what": "package", "path": c["path"], "note": c.get("package")} for c in rep["packages"]["changed"]]
     out += [{"what": "boot", "path": c["image"], "note": c["text"]} for c in rep["boot"]["changed"]]
@@ -342,12 +363,38 @@ def _found(rep: dict) -> list[dict]:
 
 
 def _short(r: dict) -> dict:
-    return {k: r.get(k) for k in ("path", "what", "key", "since", "note") if r.get(k) is not None}
+    return {k: r.get(k) for k in ("path", "what", "key", "since", "note", "now") if r.get(k) is not None}
 
 
-def conclude(base: Path, aid: str, rid: str, got: dict, how: str, err: str | None = None) -> dict:
+def _now(path: str, view: dict, more: dict) -> str:
+    """Un resumen corto de lo que hay ahora en esa ruta del disco."""
+    row = view["files"].get(path)
+    if row is None and path not in more:
+        return "gone"
+    row = row or [None] * 6
+    what = [row[0], row[1] or (more.get(path) or [None])[0] or row[2:4], row[5]]
+    return hashlib.sha256(json.dumps(what).encode("ascii", "backslashreplace")).hexdigest()[:16]
+
+
+def _renewing(old: dict, v1: dict, cold: dict, more: dict):
+    """Tras una actualización, el servidor tarda unos minutos en sellar su lista nueva. Si el disco trae una más reciente que
+    `old`, dice de una ruta si cambió con ella: con esa lista aún no se puede comparar."""
+    pkg, since, start = cold.get("pkg"), old["at"], v1["at"]
+    if not coldref._int(pkg) or not max(since, start - RENEW_S) * 1e9 < pkg:
+        return lambda _p: False
+    lo, hi = max(since * 1e9, pkg - UPGRADE_S * 1e9), pkg + AFTER_S * 1e9
+
+    def during(path: str) -> bool:
+        row, up = cold["files"].get(path), cold["dirs"].get(path.rpartition("/")[0] or "/")
+        when = row[3] if row else more[path][1] if path in more else up[0] if up else 0
+        return lo < when < hi
+    return during
+
+
+def conclude(base: Path, aid: str, rid: str, got: dict, how: str, err: str | None = None,
+             repeats: bool = False) -> dict:
     """El resultado: `lies` (el servidor oculta o falsea), `review` (hay cambios que mirar), `incomplete` (algo quedó sin
-    mirar: no se dice limpio), `clean` o `failed`."""
+    mirar: no se dice limpio), `clean` (todo se comparó y nada difiere) o `failed`."""
     st, now = load(base, aid), time.time()
     run, refs = st.get("run") or {}, st.get("refs") or []
     res: dict = {"rid": rid, "at": now, "how": how, "error": err, "lies": [], "changes": [], "found": [], "pending": 0,
@@ -356,6 +403,17 @@ def conclude(base: Path, aid: str, rid: str, got: dict, how: str, err: str | Non
     if err or not got:
         res.update(verdict="failed", error=err or "?")
         return _keep(base, aid, res, [], st)
+    ref, sure = _reference(st)
+    old = None
+    if ref is None:
+        left.append(tr("there is no earlier list of this server to compare with"))
+    else:
+        try:
+            old = read(base, aid, ref["d"])
+        except (OSError, ValueError, zlib.error):
+            left.append(tr("the earlier list of this server cannot be read"))
+        if not sure:
+            left.append(tr("the oldest list of this server is later than the first warning"))
     cold, rep = coldref._sane(got["view"]), got["rep"]
     v1 = v2 = None
     try:
@@ -363,11 +421,13 @@ def conclude(base: Path, aid: str, rid: str, got: dict, how: str, err: str | Non
     except (KeyError, OSError, ValueError, zlib.error):
         left.append(tr("the running server did not say what it sees: whether it hides something was not checked"))
     pending: list[str] = []
+    skipped: dict[str, str] = {}
     moving: dict[str, dict] = {}
+    known = [v["mid"] for v in ([v1] if v1 and v2 else []) + ([old] if old else []) if v.get("mid")]
+    if known and cold.get("mid") and known[0] != cold["mid"]:
+        res.update(verdict="failed", error=tr("this disk is not the one of that server (its machine-id is another)"))
+        return _keep(base, aid, res, [], st)
     if v1 and v2:
-        if None not in (v1.get("mid"), cold.get("mid")) and v1["mid"] != cold["mid"]:
-            res.update(verdict="failed", error=tr("this disk is not the one of that server (its machine-id is another)"))
-            return _keep(base, aid, res, [], st)
         res["marked"] = marked = (got.get("mark") or {}).get("id") == rid
         out = coldref.judge(v1, v2, cold, marked, st.get("pending") or ())
         res.update(live=True, compared=out["compared"], pending=len(out["pending"]), moving=len(out["moving"]))
@@ -375,7 +435,8 @@ def conclude(base: Path, aid: str, rid: str, got: dict, how: str, err: str | Non
         res["lies"] = [_short(r) for r in out["lies"][:LIST_MAX]]
         pending = [r["key"] for r in out["pending"]][:2000] if marked else []
         if abs(v1["at"] - float(run.get("at") or 0)) > VIEW_WAIT_S + 600:
-            left.append(tr("the clock of the server is not the one of this witness: the dates were not compared"))
+            left.append(tr("the clock of the server is not the one of this witness: its dates cannot be relied on. Set it "
+                           "right and repeat the audit"))
         if not marked:
             left.append(tr("the copy is older than the question to the server: only what had not changed for an hour was "
                            "compared"))
@@ -383,30 +444,35 @@ def conclude(base: Path, aid: str, rid: str, got: dict, how: str, err: str | Non
             left.append(tr("{n} files the disk may not have received yet ({some}): repeat the audit in a quarter of an hour",
                            n=len(out["pending"]), some=_some([r["path"] for r in out["pending"]])))
         moving = {r["path"]: r for r in out["moving"]}
-        moved = [r["path"] for r in out["moving"] if coldref.hashed(r["path"])]
-        if moved:
-            left.append(tr("{n} files changed while the disk was copied: {some}", n=len(moved), some=_some(moved)))
-        if out["skipped"]:
+        if moving:
+            left.append(tr("{n} files changed while the disk was copied: {some}", n=len(moving), some=_some(sorted(
+                moving, key=lambda p: (not coldref.hashed(p), p)))))
+        if skipped := out["skipped"]:
             left.append(tr("not compared with what the server says: {some}", some=_some(
-                [f"{p} ({w})" for p, w in sorted(out["skipped"].items())])))
+                [f"{p} ({w})" for p, w in sorted(skipped.items())])))
     else:
         for p, why in sorted(cold["bad"].items())[:3]:
             left.append(f"{p}: {why}")
-    ref, sure = _reference(st)
-    if ref is None:
-        left.append(tr("there is no earlier list of this server to compare with"))
-    else:
-        try:
-            old = read(base, aid, ref["d"])
-            changes = [r for r in coldref.since_ref(old, cold)
-                       if not (r["path"] in moving and coldref.during(r["path"], old, v1, cold))]
-            _dates(base, aid, refs, changes[:LIST_MAX])
-            res.update(ref=ref["at"], changes=[_short(r) for r in changes[:LIST_MAX]])
-        except (OSError, ValueError, zlib.error):
-            left.append(tr("the earlier list of this server cannot be read"))
-        if not sure:
-            left.append(tr("the oldest list of this server is later than the first warning"))
-    res["found"] = _found(rep)[:LIST_MAX]
+    rows, changes, blind, renewed, more = found(rep), [], [], [], got.get("now") or {}
+    if old:
+        changes = coldref.since_ref(old, cold, blind)
+        if v1 and v2:
+            rows, changes = ([r for r in part if not (r["path"] in moving and coldref.during(r["path"], old, v1, cold))]
+                             for part in (rows, changes))      # ya está dicho entre lo que cambiaba
+            if not st.get("doubt") and int((st.get("again") or {}).get("n") or 0) < REPEATS_MAX:
+                new = _renewing(old, v1, cold, more)
+                renewed = sorted({r["path"] for r in rows + changes if r["what"] != "preload" and new(r["path"])})
+                rows, changes = ([r for r in part if r["path"] not in renewed] for part in (rows, changes))
+        _dates(base, aid, refs, changes[:LIST_MAX])
+        res["ref"] = ref["at"]
+    if renewed:
+        left.append(tr("{n} files of an update that is not yet in the list the server seals: {some}", n=len(renewed),
+                       some=_some(renewed)))
+    if blind := [p for p in blind if p not in skipped]:
+        left.append(tr("not compared with the earlier list: {some}", some=_some(blind)))
+    for r in rows + changes:
+        r["now"] = _now(r["path"], cold, more)
+    res["found"], res["changes"] = ([_short(r) for r in part[:LIST_MAX]] for part in (rows, changes))
     res["os"], res["packages"] = rep.get("os"), rep["packages"].get("checked")
     left += [tr("cannot be read on the disk: {some}", some=_some([_text(u) for u in rep["unread"]]))] if rep["unread"] else []
     left += [tr("cannot be read inside: {some}", some=_some([_text(u) for u in rep["boot"]["unread"]]))] \
@@ -418,10 +484,9 @@ def conclude(base: Path, aid: str, rid: str, got: dict, how: str, err: str | Non
         left.append(tr("no dpkg or rpm database found"))
     res["left"] = [printable(x)[:400] for x in left]
     told = set(st.get("told") or ())
-    news = [r for r in res["found"] + res["changes"] if _key(r) not in told]
-    res["news"] = len(news)
-    res["verdict"] = "lies" if res["lies"] else "review" if news else "incomplete" if left else "clean"
-    return _keep(base, aid, res, pending, st)
+    res["news"] = sum(_key(r) not in told for r in res["found"] + res["changes"])       # solo decide si se avisa otra vez
+    res["verdict"] = "lies" if res["lies"] else "review" if rows or changes else "incomplete" if left else "clean"
+    return _keep(base, aid, res, pending, st, bool(moving or renewed or res["pending"]), repeats)
 
 
 def _text(u) -> str:
@@ -434,12 +499,17 @@ def _some(rows: list[str], n: int = 5) -> str:
 
 
 def _key(r: dict) -> str:
-    return f"{r['what']}|{r['path']}|{r.get('note') or r.get('key') or ''}"[:300]
+    return f"{r['what']}|{r.get('now') or ''}|{r['path']}|{r.get('note') or r.get('key') or ''}"[:300]
 
 
-def _keep(base: Path, aid: str, res: dict, pending: list[str], was: dict) -> dict:
+def _keep(base: Path, aid: str, res: dict, pending: list[str], was: dict, moved: bool = False, repeats: bool = False) -> dict:
     with edit(base, aid) as st:
         st.pop("run", None)
+        if res["verdict"] != "failed":
+            n = int((st.pop("again", None) or {}).get("n") or 0)
+            if moved and n < REPEATS_MAX:
+                res["again"] = res["at"] + REPEAT_S if repeats else 0
+                st["again"] = {"n": n + 1, "at": res["again"] or None}
         st["last"] = res
         if res["verdict"] != "failed":
             st["pending"] = pending
@@ -448,12 +518,13 @@ def _keep(base: Path, aid: str, res: dict, pending: list[str], was: dict) -> dic
             st["told"] = [*dict.fromkeys([*(was.get("told") or []), *map(_key, res["found"] + res["changes"])])][-2000:]
         if res["verdict"] == "clean":
             st.pop("doubt", None)
-        st["tell"] = [*(st.get("tell") or []), res["rid"]][-4:]
+        if res["verdict"] != "review" or res["news"]:
+            st["tell"] = [*(st.get("tell") or []), res["rid"]][-4:]
     return res
 
 
 # ── cómo se cuenta ───────────────────────────────────────────────────────────
-def _day(t: float) -> str:
+def day(t: float) -> str:
     return time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime(t))
 
 
@@ -479,13 +550,25 @@ def line(r: dict) -> str:
         s = tr("{p}: loads this into every program: {n}", p=p, n=printable(r.get("note") or "?")[:200])
     else:
         s = tr("{p}: no package installed it", p=p)
-    return s + (tr(" (already so on {d})", d=_day(r["since"])) if r.get("since") else "")
+    return s + (tr(" (already so on {d})", d=day(r["since"])) if r.get("since") else "")
+
+
+def _again(res: dict) -> str:
+    if res.get("again") is None:
+        return ""
+    return tr("it is repeated on its own on {d}", d=day(res["again"])) if res["again"] else \
+        tr("repeat it in half an hour to finish it")
+
+
+def words(verdict: str) -> str:
+    return {"lies": tr("THE SERVER IS LYING"), "review": tr("changes to check"), "failed": tr("not done"),
+            "incomplete": tr("nothing found, but not everything was looked at"), "clean": tr("clean")}[verdict]
 
 
 def message(res: dict, host: str) -> tuple[str, str]:
     """(gravedad, aviso) para el dueño."""
-    v, copy = res["verdict"], res.get("copy") or ""
-    copy = f" {copy}." if copy else ""
+    v = res["verdict"]
+    copy = "".join(f" {x[:1].upper()}{x[1:]}." for x in (_again(res), res.get("copy")) if x)
     if v == "lies":
         return "crit", tr("THE SERVER IS LYING: a copy of its disk does not match what it says of itself. {some}. Something "
                           "in its kernel hides it: do not trust any check made from inside. Isolate it (arx witness isolate "
@@ -499,19 +582,17 @@ def message(res: dict, host: str) -> tuple[str, str]:
             "server as broken into. Everything: arx witness audit {host}{copy}", some=_some([line(r) for r in rows], 4),
             host=host, copy=copy)
     if v == "failed":
-        return "med", tr("the audit of its disk could not be done: {e}", e=printable(res.get("error") or "?")[:300]) + copy
+        return "med", tr("the audit of its disk could not be done: {e}", e=printable(res.get("error") or "?")[:300].rstrip(".")) + ("." + copy if copy else "")
     if v == "incomplete":
         return "info", tr("the audit of its disk found nothing, but it could not look at everything: {some}",
-                          some=_some(res["left"], 3)) + copy
+                          some=_some(res["left"], 3)) + ("." + copy if copy else "")
     return "info", tr("the audit of its disk is clean: {n} files say the same on the disk and in the running server. What only "
                       "lives in memory is not on the disk: arx witness audit {host} --reboot", n=res["compared"],
                       host=host) + copy
 
 
 def report(res: dict, host: str) -> str:
-    words = {"lies": tr("THE SERVER IS LYING"), "review": tr("changes to check"), "failed": tr("not done"),
-             "incomplete": tr("nothing found, but not everything was looked at"), "clean": tr("clean")}
-    out = [tr("▸ audit of the disk of {h} · {t} ({how}): {v}", h=host, t=_day(res["at"]), how=res["how"], v=words[res["verdict"]])]
+    out = [tr("▸ audit of the disk of {h} · {t} ({how}): {v}", h=host, t=day(res["at"]), how=res["how"], v=words(res["verdict"]))]
     if res.get("error"):
         return "\n".join([*out, "  " + printable(res["error"])[:400]])
     out.append(tr("  compared         {n} files with what the running server says", n=res["compared"]) if res["live"]
@@ -519,7 +600,7 @@ def report(res: dict, host: str) -> str:
     if res.get("packages") is not None:
         out.append(tr("  packages         {n} files against their database ({os})", n=res["packages"], os=res.get("os") or "?"))
     if res.get("ref"):
-        out.append(tr("  reference        the list the server sealed on {d}", d=_day(res["ref"])))
+        out.append(tr("  reference        the list the server sealed on {d}", d=day(res["ref"])))
     for title, rows, mark in ((tr("it does not match what the server says:"), res["lies"], "✗"),
                               (tr("on the disk:"), res["found"], "✗"),
                               (tr("changed since the reference (check each one is yours):"), res["changes"], "·")):
@@ -529,8 +610,7 @@ def report(res: dict, host: str) -> str:
                 out.append(f"    … +{len(rows) - 40}")
     if res["left"]:
         out += [tr("  not looked at:"), *(f"    · {x}" for x in res["left"])]
-    if res.get("copy"):
-        out.append("  " + res["copy"])
+    out += [f"  {x}" for x in (_again(res), res.get("copy")) if x]
     if res.get("restart"):
         out.append("  " + res["restart"])
     elif res["verdict"] != "lies":

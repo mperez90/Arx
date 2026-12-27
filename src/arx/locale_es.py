@@ -17413,8 +17413,6 @@ ES = {
         'la auditoría de su disco no encontró nada, pero no pudo mirarlo todo: {some}',
     'the audit of its disk is clean: {n} files say the same on the disk and in the running server. What only lives in memory is not on the disk: arx witness audit {host} --reboot':
         'la auditoría de su disco salió limpia: {n} ficheros dicen lo mismo en el disco y en el servidor en marcha. Lo que solo vive en memoria no está en el disco: arx witness audit {host} --reboot',
-    'the clock of the server is not the one of this witness: the dates were not compared':
-        'el reloj del servidor no es el de este testigo: no se compararon las fechas',
     'the copy could not be removed: {e}':
         'la copia no se pudo borrar: {e}',
     'the copy is older than the question to the server: only what had not changed for an hour was compared':
@@ -17465,12 +17463,64 @@ ES = {
         'servidor {n} de Hetzner',
     'No audit of the disk of {h} yet. Now, with an image or volume of it: arx witness audit {h} --disk PATH':
         'Aún no hay ninguna auditoría del disco de {h}. Ahora, con una imagen o un volumen suyo: arx witness audit {h} --disk RUTA',
+    '  ⚠ the snapshot {n} of its disk is still kept at the provider and is paid for until you delete it':
+        '  ⚠ el snapshot {n} de su disco sigue guardado en el proveedor y se paga hasta que lo borres',
+    '--reboot goes in an order of its own':
+        '--reboot va en su propia orden',
+    'a restart leaves it in a known state only if its disk was checked first: audit it now, then restart it':
+        'un reinicio solo lo deja en un estado conocido si antes se comprobó su disco: audítalo ahora y reinícialo después',
+    'accept what the order says before doing it: the cost, the restart':
+        'acepta lo que la orden dice antes de hacerlo: el coste, el reinicio',
+    'each audit: at most {a:.2f} {c} ({h} hours of a {t} and the snapshot for a day). One that is cut short because something was changing is repeated on its own, {r} times at most, with the same cost':
+        'cada auditoría: {a:.2f} {c} como mucho ({h} horas de un {t} y el snapshot un día). Una que queda a medias porque algo cambiaba se repite sola, {r} veces como mucho, con el mismo coste',
+    'every week: at most {m:.2f} {c} a month if none has to be repeated':
+        'cada semana: {m:.2f} {c} al mes como mucho si no hay que repetir ninguna',
+    'if it finds something, the snapshot of the disk (at most {n} GB) is kept until you delete it: at most {m:.2f} {c} a month. Only one is kept for each server':
+        'si encuentra algo, el snapshot del disco ({n} GB como mucho) se guarda hasta que lo borres: {m:.2f} {c} al mes como mucho. Solo se guarda uno por servidor',
+    'it is repeated on its own on {d}':
+        'se repite sola el {d}',
+    'its last audit found it lying: a restart does not fix that. Take it off the network and reinstall it from a copy you trust':
+        'su última auditoría encontró que miente: eso no lo arregla un reinicio. Sácalo de la red y vuelve a instalarlo desde una copia de confianza',
+    'its last audit, on {d}: {v}':
+        'su última auditoría, del {d}: {v}',
+    'not compared with the earlier list: {some}':
+        'sin comparar con la lista anterior: {some}',
+    'repeat it in half an hour to finish it':
+        'repítela dentro de media hora para terminarla',
+    'restart it from outside after an audit (it asks for --yes)':
+        'reinícialo desde fuera tras una auditoría (pide --yes)',
+    'the clock of the server is not the one of this witness: its dates cannot be relied on. Set it right and repeat the audit':
+        'el reloj del servidor no es el de este testigo: sus fechas no sirven para comparar. Ponlo en hora y repite la auditoría',
+    'the order that makes the copy was cut or failed before it said where it is: look whether one is left':
+        'la orden que hace la copia se cortó o falló antes de decir dónde está: mira si quedó una',
+    'the restart asked for from outside was not seen: the server has not spoken since. It may be off or stopped while starting: look at its console':
+        'no se ha visto el reinicio pedido desde fuera: el servidor no ha vuelto a hablar desde entonces. Puede estar apagado o parado al arrancar: mira su consola',
+    'the snapshot {n} of an earlier audit is protected at the provider: it stays there and is paid for ({m})':
+        'el snapshot {n} de una auditoría anterior está protegido en el proveedor: sigue allí y se paga ({m})',
+    'the snapshot {n} of the audit of {d} is still kept at the provider and is paid for until you delete it ({m})':
+        'el snapshot {n} de la auditoría del {d} sigue guardado en el proveedor y se paga hasta que lo borres ({m})',
+    'the snapshot {n} of the disk is kept at the provider and is paid for until you delete it ({m}); the next one that is kept replaces it':
+        'el snapshot {n} del disco se guarda en el proveedor y se paga hasta que lo borres ({m}); el próximo que se guarde lo sustituye',
+    'the temporary server did not finish reading the disk in time':
+        'el servidor temporal no terminó de leer el disco a tiempo',
+    'to finish the one before':
+        'para terminar la anterior',
+    'what it costs has not been accepted yet: arx witness audit {h} --hetzner {n} --yes':
+        'aún no se ha aceptado lo que cuesta: arx witness audit {h} --hetzner {n} --yes',
+    'when it warns about its kernel: the cost of an audit each time, once a day at most; one that fails is tried again, {n} times at most':
+        'cuando avise sobre su núcleo: el coste de una auditoría cada vez, una al día como mucho; una que falla se vuelve a intentar, {n} veces como mucho',
+    '{h} is going to be restarted now, with {w}':
+        'se va a reiniciar {h} ahora, con {w}',
+    '{m:.2f} {c} a month':
+        '{m:.2f} {c} al mes',
+    '{n} files of an update that is not yet in the list the server seals: {some}':
+        '{n} ficheros de una actualización que aún no está en la lista que sella el servidor: {some}',
+    '⚠ a reset cuts it off as if the power went: what is not yet written to its disk is lost':
+        '⚠ un reset lo corta como si se fuera la luz: se pierde lo que aún no esté escrito en su disco',
+    '⚠ {n} things of that audit are to be checked: what starts with the server starts again':
+        '⚠ quedan {n} cosas por comprobar de esa auditoría: lo que arranca con el servidor vuelve a arrancar',
     'Nothing changed. To accept it, the same order with --yes':
         'No se ha cambiado nada. Para aceptarlo, la misma orden con --yes',
-    'a restart leaves it in a known state only if its disk was checked first and nothing is left to review: audit it now, then restart it':
-        'un reinicio solo lo deja en un estado conocido si antes se comprobó su disco y no queda nada por revisar: audítalo ahora y reinícialo después',
-    'accept that cost':
-        'acepta ese coste',
     'an order of this machine that makes a copy of its disk and prints the path (kept for the next times)':
         'una orden de este equipo que saca una copia de su disco y escribe la ruta (se guarda para las próximas veces)',
     'audit it every week':
@@ -17491,8 +17541,6 @@ ES = {
         'aún no hay latido de un arranque nuevo: este testigo te avisa cuando llegue, o si no llega',
     'only when you ask for it':
         'solo cuando lo pidas',
-    'restart it from outside after a clean audit':
-        'reinícialo desde fuera tras una auditoría limpia',
     'say from which address this witness reaches the internet: --from CIDR':
         'di desde qué dirección sale este testigo a internet: --from CIDR',
     'say how to restart it: arx witness audit {h} --reboot-with ORDER (or --hetzner SERVER_ID)':
@@ -17531,8 +17579,6 @@ ES = {
         '✓ {h}: disco de {w}; {t}',
     '✓ {h}: its disk is no longer audited from here':
         '✓ {h}: su disco ya no se audita desde aquí',
-    'each audit: at most {a:.2f} {c} (one hour of a {t} and the snapshot for a day). If it finds something, the snapshot of the disk (at most {n} GB) is kept until you delete it: at most {m:.2f} {c} a month':
-        'cada auditoría: como mucho {a:.2f} {c} (una hora de un {t} y el snapshot un día). Si encuentra algo, el snapshot del disco (como mucho {n} GB) se guarda hasta que lo borres: como mucho {m:.2f} {c} al mes',
     'no provider token: arx witness isolate SERVER --token-stdin < token':
         'no hay token del proveedor: arx witness isolate SERVIDOR --token-stdin < token',
     'not deleted yet at the provider, it is tried again on its own: {e}':
@@ -17559,8 +17605,6 @@ ES = {
         'el sistema de rescate no trae python3 y no se pudo instalar',
     'the snapshot is not ready':
         'el snapshot no está listo',
-    'the snapshot {n} of the disk is kept at the provider (it is paid for until you delete it)':
-        'el snapshot {n} del disco se guarda en el proveedor (se paga hasta que lo borres)',
     'the temporary server did not start in rescue mode: nothing it says counts':
         'el servidor temporal no arrancó en modo rescate: nada de lo que diga cuenta',
     'the temporary server does not answer over SSH':
@@ -17581,8 +17625,6 @@ ES = {
         'no se puede leer {p}: {e}',
     'the copy {p} is still there: {e}':
         'la copia {p} sigue ahí: {e}',
-    'the order that makes the copy was cut before it said where: look whether one is left':
-        'la orden que saca la copia se cortó antes de decir dónde: mira si quedó alguna',
     'the order {o} could not run: {e}':
         'la orden {o} no se pudo ejecutar: {e}',
     'the order {o} failed ({n}): {e}':

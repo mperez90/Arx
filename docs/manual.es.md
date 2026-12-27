@@ -4625,10 +4625,10 @@ disco con lo que el servidor en marcha dice de sí mismo:
 ```bash
 sudo arx witness audit <servidor> --disk /dev/vg0/web1-copia       # en el testigo: una imagen, un dispositivo o un volumen suyo
 sudo arx witness audit <servidor> --fetch '/root/copia.sh web1' --undo /root/quita-copia.sh [--weekly] [--auto]
-sudo arx witness audit <servidor> --hetzner <id-servidor> [--weekly] [--auto]   # dice lo que cuesta; la misma con --yes lo acepta
+sudo arx witness audit <servidor> --hetzner <id-servidor> [--weekly] [--auto]   # dice lo que cuesta; con --yes, lo acepta
 sudo arx witness audit <servidor> --now      # audítalo ahora, como quedó configurado
 sudo arx witness audit <servidor>            # el último resultado
-sudo arx witness audit <servidor> --reboot   # tras una auditoría limpia: reinícialo desde fuera y espera a su arranque nuevo
+sudo arx witness audit <servidor> --reboot   # tras una auditoría: dice lo que va a hacer; con --yes, lo reinicia desde fuera
 ```
 
 El testigo le pide al servidor, con un reto de un solo uso, la lista de sus programas y ficheros de arranque (rutas,
@@ -4637,13 +4637,17 @@ tamaños, fechas y hashes, nunca su contenido), consigue una copia del disco sin
 
 - **El disco con el servidor en marcha.** Un fichero que está en el disco y el servidor dice que no existe, o cuyo
   contenido no es el que dice, es crítico. Lo que cambió mientras se sacaba la copia no se da por mentira: se lista como
-  cambiado, y la auditoría no dice «limpio».
+  cambiado, y la auditoría no dice «limpio». Lo mismo con una actualización que el servidor aún no ha sellado en su lista:
+  la auditoría queda incompleta.
 - **El disco con una referencia anterior.** El servidor rehace esa lista tras cada arranque, cada cambio de paquetes y cada
   `arx accept`; su hash va al registro sellado y el testigo guarda la historia, hasta la última anterior al primer aviso.
   De cada diferencia dice desde cuándo.
 - **Los paquetes y la persistencia** del disco, como arriba.
 
-Solo dice «limpio» si se miró todo; si no, lista lo que falta. El resultado te llega también por los avisos del testigo. La
+Solo dice «limpio» si se comparó todo y nada difiere; si no, lista lo que falta. Lo que sigue por comprobar mantiene la
+auditoría en «cambios por comprobar» cada vez, aunque el aviso se mande una sola vez. Una auditoría que quedó incompleta porque
+algo estaba cambiando se repite sola a los 20 minutos, dos veces como mucho (con `--disk`, repítela tú con una copia nueva). El
+resultado te llega también por los avisos del testigo. La
 orden de `--fetch` corre en el testigo como root: recibe el nombre del servidor en `ARX_AUDIT_SERVER`, escribe la ruta de
 la copia en su última línea, y la de `--undo` recibe esa ruta al final. `--weekly` audita cada semana y `--auto` cuando el
 servidor avisa sobre su núcleo; sin ellas, el aviso trae la orden exacta. Una auditoría a la vez por servidor.
@@ -4651,10 +4655,13 @@ servidor avisa sobre su núcleo; sin ellas, el aviso trae la orden exacta. Una a
 Con `--hetzner`, el testigo hace un snapshot, crea con él un servidor temporal que arranca en el sistema de rescate del
 proveedor y solo acepta SSH del testigo con una llave de un solo uso, lee allí el disco y borra el servidor, la llave, el
 cortafuegos y el snapshot, también si algo falla o el testigo se reinicia a medias. El snapshot solo se guarda si hay algo
-que revisar. Usa el token del proveedor de `arx witness isolate`.
+que revisar: uno por servidor (el nuevo sustituye al anterior, salvo que el guardado sea de una auditoría que encontró que el
+servidor mentía y el nuevo no), y cada auditoría dice cuál es y lo que cuesta al mes. Antes de configurar algo que cueste dinero
+(`--hetzner`, y `--weekly` o `--auto` sobre él), la orden dice lo máximo que puede costar y no cambia nada sin `--yes`. Usa el
+token del proveedor de `arx witness isolate`.
 
-Lo que solo vive en memoria no está en el disco. Tras una auditoría sin nada por revisar, `--reboot` reinicia el servidor
-desde fuera (en el proveedor, o con la orden dada en `--reboot-with`; `--hard` si no hace caso del ordenado), y el testigo
+Lo que solo vive en memoria no está en el disco. Tras una auditoría de los últimos tres días, `--reboot` reinicia el servidor
+desde fuera; antes dice qué servidor, cómo, y la fecha y el resultado de esa auditoría, y no hace nada sin `--yes` (en el proveedor, o con la orden dada en `--reboot-with`; `--hard` si no hace caso del ordenado), y el testigo
 confirma con su siguiente latido que el arranque es otro.
 
 ### 11.19 `arx remote`: administrar Arx desde otra terminal, con seguridad

@@ -12,6 +12,7 @@ import os
 import shlex
 import signal
 import socket
+import stat
 from pathlib import Path
 
 from arx import config
@@ -39,12 +40,30 @@ def look(path: str) -> dict:
             mark = json.loads(raw) if raw else {}
         except (*coldref.DAMAGED, RecursionError):
             mark = {}
+        rep = verifydisk.verify(path, None)
+        now = _contents(disk, rep, view)
     finally:
         disk.close()
-    rep = verifydisk.verify(path, None)
     rid = mark.get("id") if isinstance(mark, dict) and coldref._hex(mark.get("id"), 32) else ""
-    body = json.dumps({"view": view, "rep": rep}, default=sorted)
+    body = json.dumps({"view": view, "rep": rep, "now": now}, default=sorted)
     return {"body": body, "tag": _tag(rid, body)}
+
+
+def _contents(disk, rep: dict, view: dict) -> dict[str, list]:
+    """[resumen, fecha] de cada fichero que se señala y no está ya resumido en la vista: el mismo aviso con otro contenido es
+    otro aviso."""
+    from arx.modules.coldaudit import found
+    src, out = coldref.Cold(disk), {}
+    for p in dict.fromkeys(r["path"] for r in found(rep)):
+        if p in out or (view["files"].get(p) or [None, None])[1]:
+            continue
+        try:
+            st = src.stat(p)
+            if st and stat.S_ISREG(st["mode"]) and st["size"] <= coldref.HASH_MAX:
+                out[p] = [src.hash(p, st), st["ctime_ns"]]
+        except coldref.DAMAGED:
+            continue
+    return out
 
 
 def _tag(rid: str, body: str) -> str:
@@ -61,10 +80,13 @@ def opened(out, rid: str) -> dict:
                            (rep["persistence"], ("preload", "modules", "suid", "pam")), (rep["boot"], ("changed", "unread"))):
             if not all(k in part for k in keys):
                 raise ValueError("report")
+        now = got.get("now") if isinstance(got.get("now"), dict) else {}
         marked = hmac.compare_digest(str(out["tag"]).encode("utf-8", "replace"), _tag(rid, body).encode())
     except (KeyError, TypeError, ValueError, AttributeError, RecursionError):
         raise AuditError(tr("the reading of the disk is not complete")) from None
-    return {"view": got["view"], "rep": rep, "mark": {"id": rid} if marked else {}}
+    return {"view": got["view"], "rep": rep, "mark": {"id": rid} if marked else {},
+            "now": {p: x for p, x in now.items() if isinstance(x, list) and len(x) == 2
+                    and isinstance(x[0], str) and coldref._int(x[1])}}
 
 
 # ── los orígenes ─────────────────────────────────────────────────────────────
@@ -108,11 +130,12 @@ class Fetch(Disk):
         note(self.aid, {"undo": self.undo, "path": "", "host": self.host, "cut": True})
         try:
             out = order(self.order, self.host, FETCH_S)
-        except AuditError:
-            note(self.aid, None)        # falló y lo dijo: no hay copia que deshacer
-            raise
+        except AuditError as e:
+            if not getattr(e, "began", False):
+                note(self.aid, None)    # no llegó a empezar: no hay copia que buscar
+            raise                       # si empezó, puede que sí la hiciera: `done` lo dice
         self.path = out.strip().rpartition("\n")[2].strip()
-        note(self.aid, {"undo": self.undo, "path": self.path, "host": self.host})
+        note(self.aid, {"undo": self.undo, "path": self.path, "host": self.host, "cut": not self.path})
         super().take()
 
     def done(self, _verdict: str) -> str:
@@ -149,10 +172,14 @@ def order(text: str, host: str, limit: float, *more: str) -> str:
         r = runcmd.run([*shlex.split(text), *more], capture_output=True, text=True, errors="replace", timeout=limit,
                        stdin=subprocess.DEVNULL, env={**runcmd.system_env(), "ARX_AUDIT_SERVER": host})
     except (OSError, ValueError, subprocess.SubprocessError) as e:
-        raise AuditError(tr("the order {o} could not run: {e}", o=printable(text)[:120], e=printable(str(e))[:200])) from None
+        err = AuditError(tr("the order {o} could not run: {e}", o=printable(text)[:120], e=printable(str(e))[:200]))
+        err.began = isinstance(e, subprocess.SubprocessError)      # venció su plazo: lo que hiciera, hecho está
+        raise err from None
     if r.returncode:
-        raise AuditError(tr("the order {o} failed ({n}): {e}", o=printable(text)[:120], n=r.returncode,
+        err = AuditError(tr("the order {o} failed ({n}): {e}", o=printable(text)[:120], n=r.returncode,
                             e=printable((r.stderr or r.stdout or "").strip()[-200:])))
+        err.began = True
+        raise err
     return r.stdout
 
 
@@ -177,7 +204,8 @@ def undo(aid: str) -> str:
         return ""
     if not row.get("path"):
         note(aid, None)
-        return tr("the order that makes the copy was cut before it said where: look whether one is left") if row.get("cut") else ""
+        return tr("the order that makes the copy was cut or failed before it said where it is: look whether one is left") \
+            if row.get("cut") else ""
     if row.get("undo"):
         try:
             order(row["undo"], str(row.get("host") or ""), UNDO_S, row["path"])

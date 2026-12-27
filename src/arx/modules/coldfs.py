@@ -16,12 +16,14 @@ from __future__ import annotations
 
 import ctypes
 import errno
+import fcntl
 import os
 import platform
 import re
 import stat
 import struct
 import tempfile
+import time
 
 from arx.i18n import tr
 from arx.modules import ext4raw
@@ -37,6 +39,7 @@ EXT, KERNEL_READ = ("ext2", "ext3", "ext4"), ("xfs", "btrfs", "vfat")
 OPTIONS = {"xfs": ("norecovery,nouuid",), "vfat": ("",),
            "btrfs": ("rescue=nologreplay", "nologreplay", "rescue=nologreplay,degraded")}
 MAX_MOUNTS = 64
+WORK, WORK_S = "arx-cold-", 60.0         # la carpeta donde se monta, y lo que se espera antes de darla por abandonada
 
 
 class ColdError(Exception):
@@ -304,6 +307,38 @@ def busy(path: str, mine=()) -> bool:
     return False
 
 
+def _own_folder(fd: int) -> bool:
+    """Marca como en uso una carpeta de trabajo mientras viva quien la abrió. False si ya lo está."""
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return True
+    except OSError:
+        return False
+
+
+def _sweep() -> None:
+    """Quita las carpetas de trabajo de una lectura cortada. Solo carpetas vacías (`rmdir`): los montajes se fueron con ella."""
+    top = tempfile.gettempdir()
+    for name in os.listdir(top):
+        if not name.startswith(WORK):
+            continue
+        path = os.path.join(top, name)
+        try:
+            fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        except OSError:
+            continue
+        try:
+            st = os.fstat(fd)
+            if st.st_uid == os.geteuid() and abs(time.time() - st.st_mtime) > WORK_S and _own_folder(fd):
+                for sub in os.listdir(fd):
+                    os.rmdir(sub, dir_fd=fd)
+                os.rmdir(path)
+        except OSError:
+            pass                         # algo que no es una carpeta vacía: no es nuestro resto, no se toca
+        finally:
+            os.close(fd)
+
+
 class Mounts:
     """Los montajes de una comprobación. `close()` los deshace todos y vuelve al espacio de montajes de antes."""
 
@@ -311,7 +346,7 @@ class Mounts:
         self.libc = None
         self.dirs: list[str] = []
         self.fds: list[int] = []
-        self.old = self.base = None
+        self.old = self.base = self.lock = None
         self.loops: dict[tuple, str] = {}
 
     def _check(self, rc: int) -> None:
@@ -337,7 +372,10 @@ class Mounts:
         except OSError:
             self.cwd = "/"
         self._check(self.libc.mount(None, b"/", None, MS_REC | MS_PRIVATE, None))
-        self.base = tempfile.mkdtemp(prefix="arx-cold-")
+        _sweep()
+        self.base = tempfile.mkdtemp(prefix=WORK)
+        self.lock = os.open(self.base, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+        _own_folder(self.lock)
 
     def mount(self, devices: list[tuple[int, int, int]], fstype: str, extra: str = "") -> str:
         """Monta el sistema de ficheros de esos (fd, desplazamiento, tamaño) y da la carpeta. Más de uno: btrfs sobre
@@ -383,7 +421,9 @@ class Mounts:
             self.libc.setns(self.old, CLONE_NEWNS)
             os.close(self.old)
             os.chdir(self.cwd)
-        self.old = self.base = None
+        if self.lock is not None:
+            os.close(self.lock)
+        self.old = self.base = self.lock = None
 
 
 # ── todo lo de un servidor ────────────────────────────────────────────────────────────────────────────────────────────

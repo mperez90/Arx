@@ -137,9 +137,38 @@ class Cloud(unittest.TestCase):
     def test_the_snapshot_is_kept_only_if_there_is_something_in_it(self):
         for verdict, left in (("lies", 1), ("review", 1), ("incomplete", 0), ("failed", 0)):
             self.api = Provider()
+            with coldaudit.edit(self.base, AID) as st:
+                st.clear()
             text, _err = self.whole(verdict)
             self.assertEqual((sum(map(len, self.api.left().values())), "101" in text), (left, bool(left)), verdict)
             self.assertFalse(coldcloud._journal(self.base, AID).exists())
+
+    def test_one_snapshot_is_kept_for_each_server_and_its_cost_told(self):
+        kept = lambda: sorted(self.api.have["images"])  # noqa: E731
+        text, _err = self.whole("review")
+        first = kept()
+        self.assertIn("0.57 EUR", text)
+        self.whole("review")
+        self.assertEqual((len(kept()), kept() == first), (1, False))     # el nuevo sustituye al anterior
+        second = kept()
+        text, _err = self.whole("clean")
+        self.assertEqual(kept(), second)
+        self.assertIn(str(second[0]), text)                              # sigue guardado, y se dice lo que cuesta
+        self.assertIn("0.57 EUR", text)
+        self.whole("lies")
+        third = kept()
+        self.whole("review")
+        self.assertEqual(kept(), third)                                  # el de entonces no lo sustituye uno que ya no lo muestra
+        self.api.have["images"].clear()
+        self.assertEqual(self.whole("clean")[0], "")
+        self.assertNotIn("image", coldaudit.load(self.base, AID))
+
+    def test_a_snapshot_the_owner_protects_stays(self):
+        self.whole("review")
+        [n] = self.api.have["images"]
+        self.api.have["images"][n]["protection"] = {"delete": True}
+        text, _err = self.whole("review")
+        self.assertEqual((n in self.api.have["images"], len(self.api.have["images"]), str(n) in text), (True, 2, True))
 
     def test_whatever_fails_nothing_is_left(self):
         whole = Provider()
@@ -246,12 +275,17 @@ class Cloud(unittest.TestCase):
         self.assertEqual(self.api.left(), {})
 
     def test_the_price_is_told_without_creating_anything(self):
-        text = coldcloud.estimate(self.base, 42, self.api)
-        self.assertIn("0.57 EUR", text)
+        text = coldcloud.estimate(self.base, 42, request=self.api)
+        # el más caro de los que se intentan (cx32), las horas que puede durar y un día de snapshot
+        most = 0.02 * coldcloud.HOURS + 0.0143 * 40 / 30 + 0.01
+        self.assertGreaterEqual(coldcloud.HOURS * 3600, coldcloud.READ_S)
+        for told in (f"{most:.2f} EUR", "cx32", "0.57 EUR"):
+            self.assertIn(told, text)
+        self.assertGreater(len(coldcloud.estimate(self.base, 42, True, True, request=self.api).split("\n")), len(text.split("\n")))
         self.assertFalse([m for m, _p, _b in self.api.calls if m != "GET"])
         self.api.have["servers"][42]["primary_disk_size"] = 900
         with self.assertRaises(coldaudit.AuditError):
-            coldcloud.estimate(self.base, 42, self.api)
+            coldcloud.estimate(self.base, 42, request=self.api)
 
     def test_the_restart(self):
         coldcloud.restart(self.base, 42, request=self.api)
