@@ -284,6 +284,45 @@ class TelegramLanguageTests(unittest.TestCase):
         self.assertFalse(self.t.effective_enforce(True))
 
 
+class OnlyItsCommandTests(unittest.TestCase):
+    """Una orden carga solo el módulo que añade su comando; la ayuda y los errores siguen nombrando todos."""
+
+    def setUp(self):
+        from arx import cli, term
+        self.cli = cli
+        self.full = term.grammar(cli.build_parser())
+        p = mock.patch.object(term, "enabled", lambda stream=None: False)
+        p.start()
+        self.addCleanup(p.stop)
+
+    def test_the_table_says_what_each_module_adds(self):
+        import argparse
+        import importlib
+        for module, names in self.cli.COMMANDS_OF.items():
+            sub = argparse.ArgumentParser().add_subparsers()
+            importlib.import_module(module).register(sub)
+            self.assertEqual(tuple(sub.choices), names, module)
+
+    def test_each_command_alone_is_the_same_as_with_the_others(self):
+        from arx import term
+        theirs = {n for names in self.cli.COMMANDS_OF.values() for n in names}
+        for cmd, spec in self.full.items():
+            alone = term.grammar(self.cli.build_parser(cmd))
+            self.assertEqual(alone[cmd], spec, cmd)
+            self.assertEqual({n for n in alone if n in theirs} - {cmd}, {"witness", "log"} - {cmd}
+                             if cmd in ("witness", "log") else set(), cmd)
+
+    def test_the_whole_one_answers_help_errors_and_what_does_not_exist(self):
+        for argv, code in ((["--help"], 0), (["nope"], 2), (["status", "--nope"], 2), ([], 2)):
+            with mock.patch("sys.stdout", io.StringIO()) as out, mock.patch("sys.stderr", io.StringIO()) as err, \
+                    self.assertRaises(SystemExit) as end:
+                self.cli._parse(argv)
+            self.assertEqual(end.exception.code, code, argv)
+            for name in ("gate", "console", "undo"):
+                self.assertIn(name, out.getvalue() + err.getvalue(), argv)
+        self.assertEqual(self.cli._parse(["gate", "status"])[1].cmd, "gate")
+
+
 class TerminalColorTests(unittest.TestCase):
     """Usuarios en azul, comandos en amarillo, rutas en verde: solo hacia una terminal, nunca en los datos."""
 
