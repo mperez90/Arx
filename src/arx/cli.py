@@ -702,6 +702,7 @@ def cmd_status(args: argparse.Namespace) -> int:
 # de pruebas, el sello de los paquetes, las vacunas) llenaba «incidentes recientes»: va aparte, contado
 INTERNAL_KINDS = {"log_epoch": N_("public seal of the log"), "pkg_manifest_sealed": N_("package seal"),
                   "boot_sealed": N_("what starts this server"),
+                  "coldref_sealed": N_("list for the witness"),
                   "maintainers_pinned": N_("maintainer keys"), "maintainers_rotated": N_("maintainer keys"),
                   "log_rotated": N_("log rotation"), "log_compacted": N_("log compaction"),
                   "log_keep_rule": N_("log retention rule"), "log_seal_bound": N_("log seal"),
@@ -1235,7 +1236,7 @@ def cmd_profile(args: argparse.Namespace) -> int:
 
 def cmd_verify_disk(args: argparse.Namespace) -> int:
     from arx.modules import verifydisk
-    return verifydisk.run(args.device, args.manifest, args.make_manifest, args.json)
+    return verifydisk.run(args.device, args.manifest, args.make_manifest, args.json, args.view)
 
 
 def cmd_doctor(args: argparse.Namespace) -> int:
@@ -1595,6 +1596,7 @@ def build_parser(only: str | None = None) -> argparse.ArgumentParser:
                       help=tr("on the healthy server: write the hashes of what a rootkit usually touches, to keep "
                               "off the server"))
     p_vd.add_argument("--json", action="store_true")
+    p_vd.add_argument("--view", action="store_true", help=tr("print the reading a witness asks for (arx witness audit)"))
     p_doc = sub.add_parser("doctor", help=tr("is Arx really protecting this server? what fails and how to fix it (it "
                                                   "creates a short-lived test scope to check the maintenance isolation)"))
     p_doc.add_argument("--json", action="store_true", help=tr("the same for machines (exit code: 0 ok, 1 warnings, "

@@ -18,6 +18,8 @@ En el testigo:
   arx witness port-ok SERVIDOR PUERTO [--remove]   un puerto que contesta desde fuera y es tuyo (un reenvío)
   arx witness isolate SERVIDOR --hetzner ID --keep RED [--witness-ip IP] [--auto] --token-stdin
                                                    aislarlo desde el proveedor ante un rootkit (--now, --undo, --off)
+  arx witness audit SERVIDOR [--disk RUTA]         su disco, leído desde aquí, contra lo que dice de sí mismo (--fetch,
+                                                   --hetzner, --weekly, --auto, --now, --reboot, --off)
 El registro:
   arx log verify [--anchor ID:ÉPOCA:LLAVE] [--file F]
   arx log anchor                                   la llave de ahora, para guardarla fuera del servidor
@@ -98,6 +100,8 @@ def register(sub) -> None:
     pz.add_argument("--now", action="store_true")
     pz.add_argument("--undo", action="store_true")
     pz.add_argument("--off", action="store_true")
+    from arx.modules import coldcli
+    coldcli.register(s)
 
     lg = sub.add_parser("log", help=tr("the sealed incident log: verify it, or keep its anchor off the server"))
     ls = lg.add_subparsers(dest="log_cmd")
@@ -299,8 +303,11 @@ def run(args: argparse.Namespace) -> int:
     from arx.modules import witness
     witness.set_source("cli")   # los latidos de la CLI llevan su cuenta y el testigo no los toma por el servicio
     cmd = getattr(args, "witness_cmd", None) or "status"
-    if cmd in ("install", "serve", "pair", "agents", "verify", "port-ok", "nat-ok", "isolate"):
+    if cmd in ("install", "serve", "pair", "agents", "verify", "port-ok", "nat-ok", "isolate", "audit"):
         from arx.modules import witness_server as ws
+        if cmd == "audit":               # reparte los permisos ella misma: leer un disco pide los de root
+            from arx.modules import coldcli
+            return coldcli.run(args)
         if cmd in ("pair", "agents", "verify", "port-ok", "nat-ok", "isolate"):
             ws.drop_privileges()   # root nunca toca el directorio de otro usuario (revisión de seguridad, fase 3)
         if cmd == "isolate":

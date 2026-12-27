@@ -3837,6 +3837,9 @@ Medido en un servidor de laboratorio: aislado en 13 s (el SSH desde la red conse
 entraba y nada salía), deshecho en 10 s con su cortafuegos de vuelta. Cada acción del proveedor se espera antes de
 la siguiente: el servidor nunca se queda sin cortafuegos.
 
+**Su disco, comprobado desde el testigo.** `arx witness audit <servidor>` compara una copia del disco del servidor con lo
+que él dice de sí mismo, sin contar con él (sección 11.18).
+
 ### 11.10 `arx log`: el registro de incidentes sellado
 
 ```bash
@@ -4624,6 +4627,62 @@ el sistema de rescate, `apt-get install -y python3` si falta, copia Arx (`arx.py
 ejecuta `python3 arx.pyz verify-disk /dev/sda --manifest arx-manifest.json`. Al terminar, reinicia normal. Otros
 proveedores tienen lo mismo (arrancar en rescate, o conectar el disco a otro servidor).
 
+**Desde el testigo, sin que hagas nada más.** Con un testigo externo (sección 11.9), él puede hacer esto por ti y comparar el
+disco con lo que el servidor en marcha dice de sí mismo:
+
+```bash
+sudo arx witness audit <servidor> --disk /dev/vg0/web1-copia       # en el testigo: una imagen, un dispositivo o un volumen suyo
+sudo arx witness audit <servidor> --fetch '/root/copia.sh web1' --undo /root/quita-copia.sh [--weekly] [--auto]
+sudo arx witness audit <servidor> --hetzner <id-servidor> [--weekly] [--auto]   # dice lo que cuesta; con --yes, lo acepta
+sudo arx witness audit <servidor> --now      # audítalo ahora, como quedó configurado
+sudo arx witness audit <servidor>            # el último resultado
+sudo arx witness audit <servidor> --accept <auditoría> [--path <fichero>]   # esos cambios son tuyos: los enseña; con --yes, los acepta
+sudo arx witness audit <servidor> --withdraw <fichero>                      # deja de estar aceptado (con --yes)
+sudo arx witness audit <servidor> --reboot   # tras una auditoría: dice lo que va a hacer; con --yes, lo reinicia desde fuera
+```
+
+El testigo le pide al servidor, con un reto de un solo uso, la lista de sus programas y ficheros de arranque (rutas,
+tamaños, fechas y hashes, nunca su contenido), consigue una copia del disco sin contar con él, la lee en frío con
+`verify-disk` y vuelve a preguntar. Después compara:
+
+- **El disco con el servidor en marcha.** Un fichero que está en el disco y el servidor dice que no existe, o cuyo
+  contenido no es el que dice, es crítico. Lo que cambió mientras se sacaba la copia no se da por mentira: se lista como
+  cambiado, y la auditoría no dice «limpio». Lo mismo con una actualización que el servidor aún no ha sellado en su lista:
+  la auditoría queda incompleta.
+- **El disco con una referencia anterior.** El servidor rehace esa lista tras cada arranque, cada cambio de paquetes y cada
+  `arx accept`; su hash va al registro sellado y el testigo guarda la historia, hasta la última anterior al primer aviso.
+  De cada diferencia dice desde cuándo.
+- **Los paquetes y la persistencia** del disco, como arriba.
+
+Solo dice «limpio» si se comparó todo y nada difiere; si no, lista lo que falta. Lo que sigue por comprobar mantiene la
+auditoría en «cambios por comprobar» cada vez, aunque el aviso se mande una sola vez. Una auditoría que quedó incompleta porque
+algo estaba cambiando se repite sola a los 20 minutos, dos veces como mucho (con `--disk`, repítela tú con una copia nueva). El
+resultado te llega también por los avisos del testigo. La
+orden de `--fetch` corre en el testigo como root: recibe el nombre del servidor en `ARX_AUDIT_SERVER`, escribe la ruta de
+la copia en su última línea, y la de `--undo` recibe esa ruta al final. `--weekly` audita cada semana y `--auto` cuando el
+servidor avisa sobre su núcleo; sin ellas, el aviso trae la orden exacta. Una auditoría a la vez por servidor.
+
+**Si los cambios son tuyos, acéptalos en el testigo.** El resultado trae el identificador de la auditoría. `--accept` con él
+enseña el servidor, la fecha y, de cada fichero, por qué se pregunta y las dos huellas, la de la referencia y la del disco; con
+`--yes` los acepta (`--path`, que se puede repetir, solo algunos). Si el testigo tiene cuentas, pide la cuenta y el segundo
+factor, como sus otras decisiones. Lo aceptado vale para ese servidor, ese fichero y ese contenido, permisos y dueño exactos: si
+el fichero vuelve a cambiar, vuelve a «cambios por comprobar». Solo se acepta lo de una auditoría que acabó en «cambios por
+comprobar», y solo los ficheros que se leyeron y compararon del todo. Quién lo aceptó y cuándo queda en el registro del testigo
+y sale con el resultado. Cuando está todo aceptado, la siguiente auditoría dice «limpio» y cuántos cambios aceptados hay.
+`--withdraw` retira lo aceptado, y la siguiente auditoría vuelve a preguntar por ese fichero.
+
+Con `--hetzner`, el testigo hace un snapshot, crea con él un servidor temporal que arranca en el sistema de rescate del
+proveedor y solo acepta SSH del testigo con una llave de un solo uso, lee allí el disco y borra el servidor, la llave, el
+cortafuegos y el snapshot, también si algo falla o el testigo se reinicia a medias. El snapshot solo se guarda si hay algo
+que revisar: uno por servidor (el nuevo sustituye al anterior, salvo que el guardado sea de una auditoría que encontró que el
+servidor mentía y el nuevo no), y cada auditoría dice cuál es y lo que cuesta al mes. Antes de configurar algo que cueste dinero
+(`--hetzner`, y `--weekly` o `--auto` sobre él), la orden dice lo máximo que puede costar y no cambia nada sin `--yes`. Usa el
+token del proveedor de `arx witness isolate`.
+
+Lo que solo vive en memoria no está en el disco. Tras una auditoría de los últimos tres días, `--reboot` reinicia el servidor
+desde fuera; antes dice qué servidor, cómo, y la fecha y el resultado de esa auditoría, y no hace nada sin `--yes` (en el proveedor, o con la orden dada en `--reboot-with`; `--hard` si no hace caso del ordenado), y el testigo
+confirma con su siguiente latido que el arranque es otro.
+
 ### 11.19 `arx remote`: administrar Arx desde otra terminal, con seguridad
 
 Telegram es la forma fácil de actuar desde el teléfono, pero no todos pueden o quieren usarlo. `arx remote` permite al
@@ -4973,7 +5032,7 @@ superadmin. En un servidor todavía sin cuentas, `sudo arx setup` pone una palab
 | `arx account` | `list`, `init <nombre>`, `invite <nombre> --role admin\|subadmin\|operator [--perms …]`, `enroll <nombre>`, `remove <nombre>`, `perms <nombre> <permisos>`, `passwd`, `transfer <admin>`, `accept`, `claim`, `veto`, `recover <nombre>`, `reopen <nombre> [canal]`, `key [list\|add\|remove]`, `channel telegram\|console [<nombre>]`, `bind` | las cuentas de Arx: superadmin, admins, subadmins y operadores de sistemas (sección 7.12) |
 | `arx config` | `show [--all]`, `keys`, `get <clave>`, `set <clave> <valor>`, `unset <clave>`, `tree-budget <árbol> <n\|auto>`, `--json` | toda la configuración por consola (sección 7.11) |
 | `arx remote` | `status`, `init`, `add <nombre> --key\|--key-file … [--trusted] [--breakglass]`, `remove <id>`, `enable <id>`, `cancel <id>`, `queue`, `log`, `off` | administrar Arx desde otra terminal por SSH (sección 11.19) |
-| `arx verify-disk` | `[<disco>] [--manifest F] [--make-manifest F] [--json]` | el disco comprobado desde fuera del servidor (sección 11.18) |
+| `arx verify-disk` | `[<disco>] [--manifest F] [--make-manifest F] [--view] [--json]` | el disco comprobado desde fuera del servidor (sección 11.18) |
 | `arx canaries` | `plant [--in <dir>]…`, `list`, `check`, `echo`, `rotate [--new-key]`, `trust <AS\|CIDR>`, `known-reader <path>`, `baits [place\|remove]` | señuelos (con eco externo); cebos contra ransomware |
 | `arx scan` | `<ruta>` | análisis estático, nunca ejecuta el fichero |
 | `arx forensics` | `--since <iso>`, `--verify <ruta>`, `--indicators` | informe sellado |
@@ -4987,7 +5046,7 @@ superadmin. En un servidor todavía sin cuentas, `sudo arx setup` pone una palab
 | `arx telemetry` | `status`, `show`, `enable`, `disable`, `send`, `ask` | programa de mejora |
 | `arx license` | `activate [--key-stdin]`, `status`, `deactivate` | licencia |
 | `arx fleet` | `enroll --console <URL> [--token-stdin]`, `status`, `sync` | consola de flota (Business) |
-| `arx witness` | `add <URL> --pin <sha256> --key <llave> [--code-stdin] [--name N]`, `remove <url\|nombre>`, `status`, `test`, `deadman [<URL>] [--fail <URL>] [--off]`, `alerts [<URL>\|telegram\|test\|off] [--type webhook\|ntfy\|healthchecks]`, `life [<enlace>]`, `pause <30m\|2h> [--reason …] \| --end`, `install [--listen IP:PUERTO]`, `serve`, `pair [--url <URL>]`, `agents`, `verify <servidor>` | testigo externo (sección 11.9) |
+| `arx witness` | `add <URL> --pin <sha256> --key <llave> [--code-stdin] [--name N]`, `remove <url\|nombre>`, `status`, `test`, `deadman [<URL>] [--fail <URL>] [--off]`, `alerts [<URL>\|telegram\|test\|off] [--type webhook\|ntfy\|healthchecks]`, `life [<enlace>]`, `pause <30m\|2h> [--reason …] \| --end`, `install [--listen IP:PUERTO]`, `serve`, `pair [--url <URL>]`, `agents`, `verify <servidor>`, `audit <servidor> [--disk RUTA] [--fetch ORDEN] [--undo ORDEN] [--hetzner ID] [--from CIDR] [--yes] [--weekly] [--auto] [--now] [--off] [--reboot [--hard]] [--reboot-with ORDEN] [--json]` | testigo externo (secciones 11.9 y 11.18) |
 | `arx log` | `verify [--anchor <id:época:llave>] [--file <ruta>]`, `anchor` | el registro de incidentes sellado (sección 11.10) |
 | `arx vulns` | `list`, `on`, `off`, `update`, `review`, `apply`, `undo` | vulnerabilidades conocidas: explotadas, expuestas, instalables; una revisión de seguridad con tu modelo (sección 11.17) |
 | `arx protect` | `status`, `on`, `off`, `unlock [--minutes N]`, `lock`, `tree-accept <árbol>`, `hibernate allow\|ask` | autoprotección: nadie para Arx sin una cuenta (sección 11.16) |

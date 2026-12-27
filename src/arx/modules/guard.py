@@ -3956,6 +3956,9 @@ def run(once: bool = False, interval: int = 30, chat: bool = False, enforce: boo
                 from arx.modules import bootcheck   # 0.1.3 (A06): lo que arranca el servidor, tras cada cambio
                 if _quietly(bootcheck.due, False):
                     _spawn(bootcheck.update_safely, "arx-bootcheck", _wakeup)
+                from arx.modules import coldref     # 0.1.3 (A19): la referencia para auditar el disco en frío
+                if _quietly(coldref.due, False):
+                    _spawn(coldref.refresh_safely, "arx-coldref")
                 from arx.modules import secretbloom   # 0.1.3: las contraseñas que guarda el servidor, para taparlas
                 if _quietly(secretbloom.due, False):
                     _spawn(secretbloom.update_safely, "arx-secretbloom")

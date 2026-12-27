@@ -217,6 +217,24 @@ class SeveralAsOne(Files):
             disk.close()
 
 
+class Leftovers(unittest.TestCase):
+    def test_the_empty_folders_of_a_reading_that_was_cut_are_removed(self):
+        with tempfile.TemporaryDirectory() as top, mock.patch.object(coldfs.tempfile, "gettempdir", return_value=top):
+            for name in ("old", "new", "used", "full"):
+                os.makedirs(os.path.join(top, coldfs.WORK + name, "0"))
+            open(os.path.join(top, coldfs.WORK + "full", "0", "x"), "w").close()
+            os.mkdir(os.path.join(top, "otra"))
+            os.symlink(os.path.join(top, "otra"), os.path.join(top, coldfs.WORK + "link"))
+            fd = os.open(os.path.join(top, coldfs.WORK + "used"), os.O_RDONLY)
+            self.assertTrue(coldfs._own_folder(fd))
+            for name in (coldfs.WORK + "old", coldfs.WORK + "used", coldfs.WORK + "full", "otra"):
+                os.utime(os.path.join(top, name), (1, 1))
+            coldfs._sweep()
+            os.close(fd)
+            self.assertEqual(sorted(os.listdir(top)), sorted([coldfs.WORK + n for n in ("full", "link", "new", "used")] + ["otra"]))
+            self.assertTrue(os.path.exists(os.path.join(top, coldfs.WORK + "full", "0", "x")))
+
+
 class WithoutTheMeans(Files):
     def test_it_says_why_it_cannot(self):
         path = self.image([(0, xfs(ONE))])

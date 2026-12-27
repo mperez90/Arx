@@ -734,7 +734,8 @@ def print_report(rep: dict) -> None:
     print(tr("\n  {n} thing(s) to look at.", n=n) if n else tr("\n  Nothing out of place."))
 
 
-def run(device: str | None, manifest_path: str | None = None, make: str | None = None, as_json: bool = False) -> int:
+def run(device: str | None, manifest_path: str | None = None, make: str | None = None, as_json: bool = False,
+        view: bool = False) -> int:
     if make:
         from arx.modules import rpmdb
         try:
@@ -751,6 +752,14 @@ def run(device: str | None, manifest_path: str | None = None, make: str | None =
     if not device:
         print(tr("Use: arx verify-disk <disk|partition|image> [--manifest FILE]  ·  arx verify-disk --make-manifest FILE"))
         return 2
+    if view:
+        from arx.modules import coldaudit, coldsource
+        try:
+            print(json.dumps(coldsource.Disk(device).look()))
+        except coldaudit.AuditError as e:
+            print(e)
+            return 2
+        return 0
     man = None
     if manifest_path:
         try:

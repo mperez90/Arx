@@ -543,6 +543,9 @@ def _send(target: dict, sec: bytes, state: str, why: str | None, timeout: float)
             extra["skel"] = {"from": nxt, "certs": logchain.cert_skeleton()[nxt:nxt + SKELETON_PAGE]}
         if batches == 0 and (ask := _life_ask(tst, state)):
             extra["life_ask"] = ask
+        audit = _audit_block(url, tst, lines)
+        if audit is not None:
+            extra["audit"] = audit
         beat = build(state, why, lines, {**extra, "chain": head, **(console or {})})
         if lines and _body_size(beat) > SEND_MAX_BODY and fits < 2 * MAX_BATCHES:
             # R-N2: no cabe. Se vuelve a leer solo lo que cabe (unidades enteras: una línea sellada con lo sin sellar
@@ -616,8 +619,15 @@ def _send(target: dict, sec: bytes, state: str, why: str | None, timeout: float)
                 sent_lines += len(lines)
             if ack.get("id") and not lines and cur.get("id") is None:
                 values.update(id=ack.get("id"), seq=ack.get("seq"))
+            more = False
+            if _SOURCE[0] == "service":
+                from arx.modules import coldref
+                values[coldref.CAP] = coldref.CAP in _caps(resp)   # 0.1.3 (A19): y si audita el disco en frío
+                if audit is not None:
+                    heard, more = coldref.moved_on(audit, tst, coldref.heard(url, resp))
+                    values.update(heard)
             _update_target(url, **values)
-            if not lines or new_off == cur["offset"]:
+            if (not lines or new_off == cur["offset"]) and not more:
                 break
             continue
         if resp.get("_status") == 413 and lines and fits < 2 * MAX_BATCHES:
@@ -648,6 +658,20 @@ def _send(target: dict, sec: bytes, state: str, why: str | None, timeout: float)
         return _update_target(url, last_error=str(resp.get("error") or f"HTTP {resp.get('_status')}")[:200],
                               last_try=now)
     return _update_target(url, shipped=int(_target_state(url).get("shipped") or 0) + sent_lines)
+
+
+def _audit_block(url: str, tst: dict, lines: list) -> dict | None:
+    """0.1.3 (A19): lo que le falta a ese testigo para auditar el disco. Solo en el latido del servicio, y en un lote que
+    deja sitio."""
+    if _SOURCE[0] != "service":
+        return None
+    from arx.modules import coldref
+    try:
+        return coldref.block(url, tst, room=sum(map(len, lines)) < 256 * 1024)
+    except Exception as err:  # noqa: BLE001 - el latido sale igual
+        from arx.modules import vitals
+        vitals.swallowed("coldref.block", err)
+        return None
 
 
 def rekey_anchor(url: str, head: dict) -> dict | None:
