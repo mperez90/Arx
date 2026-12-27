@@ -5171,6 +5171,7 @@ class Keeper:
         self.places_next = 0.0                 # cuándo se mira otra vez si sus directorios siguen en su sitio
         self.view_lost_since: float | None = None   # desde cuándo no puede escribir en su directorio de estado
         self.restart_needed = False
+        self.restart_plain = False    # ese reinicio no es nada que avisar (un montaje que volvió)
         self.timer_wait = False                # el temporizador de rearranque espera a local-fs.target (_timer_back)
         self.settle: dict | None = None        # tras una cancelación tardía: cuándo se repite el «replace»
         self.watch_path = watch_path
@@ -7840,6 +7841,7 @@ class Keeper:
         else:
             print(tr("Arx's gate: {path} was mounted again after it started; it starts again to see it", path=path),
                   flush=True)
+        self.restart_plain = not said
         self.restart_needed = True
 
     def _rest_back(self) -> None:

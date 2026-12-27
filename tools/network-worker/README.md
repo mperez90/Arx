@@ -101,7 +101,7 @@ Every 5 minutes a cron looks for servers past their time (`sweep`): medium 15 mi
 come, high 2 hours after it if others of the same owner, on the same network prefix, answer. The relay remembers when it
 ran itself (`life_run`): time it was not running never counts as a server's silence. Neither does time in which it heard
 nobody: when three or more servers of two or more prefixes were due and none called, or most of them go quiet in the
-same pass, the time of all of them starts again. One message per event, another on recovery, at most 12 a day per server;
+same pass, the time of all of them starts again, for up to one hour in all: after that they are told. One message per event, another on recovery, at most 12 a day per server;
 one that did not go out is tried again, the least tried first, and a silence that is over is dropped. The deadline a
 server announces is kept as time left, so its clock does not matter. A server that turns its calls off (`optout`) or is
 removed (`remove`) is told once and no longer waited for.

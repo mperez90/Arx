@@ -1946,13 +1946,15 @@ def goodbye(why: str) -> None:
         from arx.modules import vitals
         vitals.counted("service.goodbye", _err)
     told = _tell_relay(why)
-    if why == "memory":
-        _final_beat("memory")   # lo demás ya lo registró y avisó el guardián (guard._memory_restart)
-        _log_confirmed()
-    else:
-        stopped(in_guardian=True, left=why)
-    if told is not None:
-        told.join(LEAVE_JOIN_S)
+    try:
+        if why == "memory":
+            _final_beat("memory")   # lo demás ya lo registró y avisó el guardián (guard._memory_restart)
+            _log_confirmed()
+        else:
+            stopped(in_guardian=True, left=why)
+    finally:
+        if told is not None:        # el adiós al relevo se espera también si algo de lo anterior falló
+            told.join(LEAVE_JOIN_S)
 
 
 def _why_it_left(left: str) -> str:

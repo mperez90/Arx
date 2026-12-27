@@ -5029,6 +5029,8 @@ def _run_service(cfg: dict | None = None) -> int:
                     # su directorio de estado ya no es el del sistema (se borró y se volvió a crear, o volvió a montarse
                     # después de que arrancara): uno nuevo, arrancando otra vez (systemd: Restart=on-failure)
                     g.release()   # gatefix: el grupo de permiso primero, con lo pendiente contestado
+                    # un montaje que volvió es un reinicio suyo; un directorio borrado no lleva motivo: el testigo lo dice
+                    keeper.signer.stop(own=keeper.restart_plain)
                     # T3: lo del escritor (también lo que tenía en mano) y lo que quede, escrito antes de salir
                     writer.finish()
                     g.finished.set()
