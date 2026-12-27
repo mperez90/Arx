@@ -219,6 +219,7 @@ class TheLowOnes(t._Tracked):
         g.fd, g.dirwatch_fd, g.bait_fd, g.wake_fd, g.pid = r, -1, -1, -1, os.getpid()
         g.counts, g.pending_since, g.readers, g.stopped_pids = __import__("collections").Counter(), 0.0, {}, set()
         g.authorship = types.SimpleNamespace(busy=False, candidates={}, on_close=lambda *a, **k: None)
+        g.own = gate.gateown.Own(g, gate.parse, gate.PERM_EVENTS)
         with self.assertRaises(OSError):         # el descriptor del evento no existe: os.close falla
             g.loop_once()
         self.assertFalse(g.authorship.busy)

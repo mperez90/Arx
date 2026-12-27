@@ -62,7 +62,7 @@ import time
 
 from arx import cgroupfs, config, fswalk, obstime, runcmd, tpmseal
 from arx.i18n import tr
-from arx.modules import actorkey, fanfd, fusefence, gatebreak, procid, statsig, turns, unitpath, vitals, zonewalk
+from arx.modules import actorkey, fanfd, fusefence, gatebreak, gateown, procid, statsig, turns, unitpath, vitals, zonewalk
 from arx.modules.fusefence import Served as _Foreign
 from arx.textio import kernel_set, textlines, textread
 from arx.statelock import serialized
@@ -1310,6 +1310,7 @@ class Gate:
         self.file_marks: list[str] = []
         self.file_failed: list[str] = []
         self.sensitive: set[tuple[int, int]] = set()   # (dispositivo, inodo) de cada fichero sensible marcado
+        self.own = gateown.Own(self, parse, PERM_EVENTS)   # lo que abre el gate con su bucle ocupado (una ventana)
         self.authorship = None    # B101 (opwrites.Tracker): quién escribe los scripts de los servicios con una ventana
         self.root = ""
         self.rewalk_due = False
@@ -2634,7 +2635,8 @@ class Gate:
         self.release_begun.set()
         if self.privcheck is not None:
             self.privcheck.close()     # lo que espera un resumen, contestado antes de soltar el grupo
-        fd, self.fd = self.fd, -1
+        with self.own.lock:        # el hilo de gateown no lee un número que ya no es el grupo
+            fd, self.fd = self.fd, -1
         self.releasing = fd     # para el vigía (run_service): si esto no acaba, lo suelta él
         if fd >= 0:
             if self.libc is not None:
@@ -2858,7 +2860,11 @@ class Gate:
         rounds = getattr(self, "rounds", None)
         told = rounds.tell_r if rounds is not None else -1
         fds = [self.fd] + [f for f in (bait, self.wake_fd, told) if f >= 0]
-        r, _, _ = select.select(fds, [], [], POLL_MS / 1000)
+        late = self.own.enter()        # lo que se leyó con el bucle ocupado va antes que lo que quede en la cola
+        try:
+            r = [] if late else select.select(fds, [], [], POLL_MS / 1000)[0]
+        finally:
+            self.own.leave()
         if told >= 0 and told in r:    # el primer repaso, o zonas nuevas: lo recoge run_service
             rounds.drain(told)
         if self.wake_fd >= 0 and self.wake_fd in r:
@@ -2875,20 +2881,21 @@ class Gate:
                         pass
         drained_at = None
         tracker = self.authorship
-        if self.fd in r:
+        if late or self.fd in r:
             read_at = time.monotonic()
             if tracker is not None:
                 tracker.busy = True   # B101: eventos leídos sin atender (opwrites.Tracker.settled)
             try:   # R3: `busy` se quita aunque algo se escape del lote
-                try:
-                    data, emptied = fanfd.read(self.fd)
-                except OSError as e:
-                    if e.errno in (errno.EAGAIN, errno.EINTR):
-                        return
-                    raise
-                if emptied:
-                    drained_at = read_at
-                for mask, efd, pid in parse(data):
+                if not late:
+                    try:
+                        data, emptied = fanfd.read(self.fd)
+                    except OSError as e:
+                        if e.errno in (errno.EAGAIN, errno.EINTR):
+                            return
+                        raise
+                    if emptied:
+                        drained_at = read_at
+                for mask, efd, pid in late or parse(data):
                     if efd < 0:
                         if mask & FAN_Q_OVERFLOW:
                             self.counts["overflow"] += 1
@@ -2925,8 +2932,8 @@ class Gate:
                             os.close(efd)
             finally:
                 if tracker is not None:
-                    tracker.busy = False
-        if self.authorship is not None and self.authorship.candidates:
+                    self.own.settle(tracker)
+        if self.authorship is not None and self.authorship.candidates and not self.own.late:
             # B101: lo cerrado se confirma cuando la cola está leída hasta después de cerrarse (vacía ahora, o vaciada
             # por una lectura posterior a ese cierre)
             if not select.select([self.fd], [], [], 0)[0]:
@@ -4914,6 +4921,7 @@ def _run_service(cfg: dict | None = None) -> int:
         signal.signal(signal.SIGIO, signal.SIG_IGN)
         g.authorship = opwrites.Tracker(g.fd, g.libc, g.pid)
         g.authorship.keeper = keeper
+        g.authorship.marking = g.own.start
         keeper.on_window = g.authorship.sync
         keeper.authored = g.authorship.lookup
         if not keeper.serve() and getattr(keeper, "taken_by", None) is not None:

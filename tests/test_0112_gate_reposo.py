@@ -19,7 +19,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."
 sys.path.insert(0, os.path.dirname(__file__))
 
 from arx import sdbus  # noqa: E402
-from arx.modules import arxprog, bpflsm, coreguard, corevouch, gate, kbrake, kguard, kshield, pkgseal, procid, rootcheck, rpmdb, selfprotect, statsig, vitals  # noqa: E402
+from arx.modules import arxprog, bpflsm, coreguard, corevouch, gate, gateown, kbrake, kguard, kshield, pkgseal, procid, rootcheck, rpmdb, selfprotect, statsig, vitals  # noqa: E402
 from _nohost import next_tick, no_installed_arx  # noqa: E402
 from test_0112_cuentas_sdbus import FakeSystemd, _Fake  # noqa: E402
 
@@ -467,9 +467,10 @@ ROUNDS = {
     "arx-corevouch": (corevouch, "run", ("wait", "TICK_S"), corevouch.IDLE_S),      # TICK_S: si no pudo esperar un aviso
     "arx-gate-vigil": (gate, "threads_vigil", ("VIGIL_EVERY_S",), gate.VIGIL_EVERY_S),
 }
-# Los que esperan a que alguien llame, los de una sola vez y los que no son del gate.
+# Los que esperan a que alguien llame, los de una sola vez, los que solo están con una ventana de cuenta abierta (arx-gateown)
+# y los que no son del gate.
 NO_ROUNDS = {"arx-gate-protect", "arx-gate-client", "arx-gate-leave", "arx-close", "arx-close-", "arx-close-links", "arx-kbrake-load", "arx-canary",
-             "arx-cg2-options", "arx-gatewake", "arx-held", "arx-hibernated", "arx-kdump-accept",
+             "arx-cg2-options", "arx-gateown", "arx-gatewake", "arx-held", "arx-hibernated", "arx-kdump-accept",
              "arx-launched", "arx-secrets-relay", "arx-tpm-seal"}
 ROUNDS_PER_MIN = 870
 
@@ -480,7 +481,7 @@ class HowOftenTheGateWakes(unittest.TestCase):
 
     def test_every_thread_is_written_down(self):
         names = set()
-        for mod in (gate, selfprotect, kbrake, kshield, bpflsm, kguard, coreguard):
+        for mod in (gate, gateown, selfprotect, kbrake, kshield, bpflsm, kguard, coreguard):
             with open(mod.__file__, encoding="utf-8") as f:
                 tree = ast.parse(f.read())
             for call in ast.walk(tree):
