@@ -1670,6 +1670,8 @@ ES = {
         "observado y registrado",
     "protected ({reason}): observed only":
         "protegido ({reason}) — solo se observa",
+    "Arx is already containing this (pid {pid}): not repeated":
+        "Arx ya lo está conteniendo (pid {pid}): no se repite",
     "already contained (active block {blk})":
         "ya contenido (bloqueo activo {blk})",
     "{action}: REAPPEARED after the block expired":

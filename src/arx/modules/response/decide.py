@@ -8,10 +8,11 @@ import re
 import threading
 import time
 
-from arx import config
+from arx import config, obstime
 from arx.i18n import tr
-from arx.modules import vitals
-from arx.modules.response import _base, accounts_lock, actors, actuators, blocking, confinement, findings_store, netmem, policy, tier1, tier2
+from arx.modules import treeops, vitals
+from arx.modules.response import (_base, accounts_lock, actors, actuators, blocking, confinement, findings_store, intents,
+                                  netmem, policy, tier1, tier2)
 
 
 # Revisión independiente (baja): la hora de la decisión viaja a las acciones (lo que ya estaba bloqueado se mide con
@@ -88,6 +89,79 @@ def _reserve_fp(fp: str):
                 fcntl.flock(fd, fcntl.LOCK_UN)
             finally:
                 os.close(fd)
+
+
+# Lo que se está haciendo, a la vista de los demás: antes de soltar el cerrojo de estado para actuar se deja una marca con
+# la huella, el pid, su nacimiento y el arranque; se quita con el cerrojo ya retomado, cuando la contención está en el
+# registro. Otra decisión sobre la misma huella la ve y no la repite, haya esperado o no a la franja. Es un enlace
+# simbólico: se crea de una vez, falla si ya existe y, por corto, cabe en su propio inodo (vale con /run lleno).
+_doing: dict[str, int] = {}   # huella → hilo de este proceso que está actuando
+
+
+def _doing_path(fp: str):
+    name = hashlib.sha1(str(fp).encode("utf-8", "surrogateescape")).hexdigest()
+    return (config.run_dir() or config.state_dir()) / "act" / f"{name}.doing"
+
+
+def _doing_mine() -> str:
+    return f"{os.getpid()}:{intents._own_birth() or ''}:{obstime._readings()[2] or ''}"
+
+
+def _doing_set(fp: str) -> bool:
+    """Deja la marca de esta huella; la de otro que ya no actúa (muerto, o de otro arranque) se sustituye. False si este
+    hilo ya la tiene (una decisión dentro de otra): la quita quien la puso."""
+    if _doing.get(fp) == threading.get_ident():
+        return False
+    _doing[fp] = threading.get_ident()
+    path = _doing_path(fp)
+    try:
+        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        treeops.remove(path, missing_ok=True)
+        os.symlink(_doing_mine(), path)
+    except OSError as e:   # sin marca se actúa igual: la franja sigue siendo la primera barrera
+        vitals.swallowed("response._doing_set", e)
+    return True
+
+
+def _doing_clear(fp: str) -> None:
+    _doing.pop(fp, None)
+    path = _doing_path(fp)
+    with contextlib.suppress(OSError):
+        if os.readlink(path) == _doing_mine():
+            treeops.remove(path, missing_ok=True)
+
+
+def _doing_by(fp: str) -> int | None:
+    """El pid de quien está actuando ahora mismo sobre esta huella, o None. Uno parado (Ctrl+Z) no va a terminar: solo
+    cuenta si lo suyo ya está hecho en el sistema."""
+    try:
+        pid, birth, boot = os.readlink(_doing_path(fp)).split(":", 2)
+        who = {"intent_pid": int(pid), "intent_birth": int(birth) if birth else None, "intent_boot": boot}
+    except (OSError, ValueError):
+        who = {"intent_pid": os.getpid()} if fp in _doing else None
+    if who is None or not intents._intent_writer_alive(who):
+        return None
+    pid = who["intent_pid"]
+    if pid == os.getpid():
+        return pid if _doing.get(fp, threading.get_ident()) != threading.get_ident() else None
+    if (config._proc_state(pid) or {}).get("state") in ("T", "t") and not any(
+            it.get("fp") == fp and it.get("intent_pid") == pid and intents._intent_applied(it)[0] is True
+            for it in intents._load_intents()):
+        return None
+    return pid
+
+
+@contextlib.contextmanager
+def _acting(fp: str):
+    """Actuar sobre esta huella: la marca, con el cerrojo aún tomado; la acción, sin él (04-M2: ni la CLI ni Telegram
+    esperan detrás de un nft o un systemctl); y la marca fuera, con el cerrojo otra vez."""
+    mine = _doing_set(fp)
+    try:
+        with config.released():
+            yield
+    finally:
+        if mine:
+            _doing_clear(fp)
 
 
 ALREADY_BLOCKED_MED = frozenset({"auth_bruteforce", "port_scan"})
@@ -255,16 +329,23 @@ def _handle(finding: dict, enforce: bool = False, authorized: bool = False,
         elif tier == 1 and reason:
             outcome["tier"] = 0
             status = tr("protected ({reason}): observed only", reason=reason)
+        elif tier == 1 and enforce and (who := _doing_by(fp)):
+            # lo está haciendo otra decisión: ella lo registra y lo avisa. No se guarda nada de esta, para que el barrido
+            # siguiente lo vuelva a ver entero si aquella no llega a terminar
+            if actuators.stopped_unheld(finding):
+                actuators.owe(finding)
+            return {**outcome, "new": False, "under_way": who,
+                    "status": tr("Arx is already containing this (pid {pid}): not repeated", pid=who)}
         elif tier == 1 and (blk := blocking._active_block(fp, now)):
             status = tr("already contained (active block {blk})", blk=blocking._until(blk))
-            with config.released():   # 04-M2: la acción, sin retener el cerrojo (cada paso toma el suyo)
+            with _acting(fp):   # 04-M2: la acción, sin retener el cerrojo (cada paso toma el suyo)
                 n = confinement._extend_containment(blk) if enforce else 0
             if n:
                 status += tr(" · and {n} new process(es) of the same program", n=n)
             pid = (finding.get("target") or {}).get("pid")
             if enforce and (finding.get("kind") == "unexpected_exec" and pid not in actuators._contained_pids(fp)
                             or actuators.stopped_unheld(finding)):  # otro proceso del mismo hijo: también, bajo el mismo aviso
-                with config.released():
+                with _acting(fp):
                     more, revert = actuators._contain_process(finding.get("target") or {}, finding)
                 if revert:
                     status += f" · {more}"
@@ -302,7 +383,7 @@ def _handle(finding: dict, enforce: bool = False, authorized: bool = False,
             # de pruebas, 2026-12-10). Antes quedaba como Tier 2 pendiente y sin bloqueo.
             ttl = netmem.repeat_ttl((finding.get("target") or {})["ip"], now) if finding.get("kind") in _base.ESCALATE_KINDS \
                 else _base.DEFAULT_TTL_MIN
-            with config.released():   # 04-M2
+            with _acting(fp):   # 04-M2
                 status, revert = netmem._net_block(finding, cfg, now, ttl)
             if revert and revert.get("existing"):
                 # 07-#7: sigue bloqueada (el mismo ataque, con otra cuenta de fallos): ni ha vuelto ni es otra acción
@@ -327,7 +408,7 @@ def _handle(finding: dict, enforce: bool = False, authorized: bool = False,
                                                       action=plan['action'])})
             outcome["pending_id"] = pid
             full = (blocking.brake_state(now, finding.get("sev"), finding) or {}).get("quota") == "total"
-            with config.released():   # 04-M2: con el techo del servidor lleno, en la contención de su actor
+            with _acting(fp):   # 04-M2: con el techo del servidor lleno, en la contención de su actor
                 done, revert = (actors.contain_actor(finding, cfg, now) or ("", None)) if full else \
                     tier1._execute_tier1(finding, cfg)
             if revert:
@@ -368,7 +449,7 @@ def _handle(finding: dict, enforce: bool = False, authorized: bool = False,
             # igual, pero solo con señales inequívocas de ataque: los que ya lo gastaron no dejan suelto al siguiente
             over = None
             if brk["quota"] in ("actor", "origin", "unknown") or (brk["quota"] == "total" and actors.clear_harm(finding)):
-                with config.released():   # 04-M2
+                with _acting(fp):   # 04-M2
                     over = actors.contain_actor(finding, cfg, now)
             if over:
                 status, revert = over
@@ -380,7 +461,7 @@ def _handle(finding: dict, enforce: bool = False, authorized: bool = False,
                 status = tr("SAFETY BRAKE: the hourly quota of {quota} is used up ({n} of {limit}) → observing only",
                             quota=blocking.quota_text(brk), n=brk["n"], limit=brk["limit"])
         elif tier == 1:
-            with config.released():   # 04-M2: nft, systemctl o usermod, sin que la CLI y Telegram esperen detrás
+            with _acting(fp):   # 04-M2: nft, systemctl o usermod, sin que la CLI y Telegram esperen detrás
                 if finding.get("kind") in _base.NET_ORIGIN_KINDS and (finding.get("target") or {}).get("ip"):
                     status, revert = netmem._net_block(finding, cfg, now, _base.DEFAULT_TTL_MIN)
                 else:
@@ -418,7 +499,7 @@ def _handle(finding: dict, enforce: bool = False, authorized: bool = False,
         if not outcome.get("revert") and not authorized and actuators.stopped_unheld(finding):
             # lo paró un vigilante en el acto: o queda apuntado con lo que lo suelta (se contiene o espera tu decisión), o sigue
             acting = outcome["tier"] == 1 and not outcome.get("would_act")
-            with config.released():
+            with _acting(fp):
                 if outcome.get("pending_id") or acting and not actuators._spared(finding["target"].get("pid")):
                     more, revert = actuators._contain_process(finding["target"], finding)
                     if revert:
