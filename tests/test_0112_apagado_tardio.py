@@ -1197,8 +1197,7 @@ class SshWhileTheDiskRests(t._Clean):
         config.disk_rest(True)
         got, calls = self.run_journal()
         self.assertEqual(got, [])
-        cursor = [a for a in calls[0] if a.startswith("--cursor-file=")][0]
-        self.assertEqual(cursor, "--cursor-file=" + os.path.join(self.run, "journal-sshd.cursor"))
+        self.assertIn("--after-cursor=s=antes", calls[0])
         with open(os.path.join(self.run, "journal-sshd.cursor")) as f:
             self.assertEqual(f.read(), "s=antes")              # empieza donde iba
         with open(os.path.join(self.run, "journal-sshd.cursor"), "w") as f:
@@ -1208,7 +1207,7 @@ class SshWhileTheDiskRests(t._Clean):
         with open(os.path.join(self.state, "journal-sshd.cursor")) as f:
             self.assertEqual(f.read(), "s=durante")            # al volver, desde ahí
         self.assertFalse(os.path.exists(os.path.join(self.run, "journal-sshd.cursor")))
-        self.assertIn("--cursor-file=" + os.path.join(self.state, "journal-sshd.cursor"), calls[0])
+        self.assertIn("--after-cursor=s=durante", calls[0])
 
     def test_with_a_shutdown_pending_it_is_not_read(self):
         self.sensors.hold_journal(True)

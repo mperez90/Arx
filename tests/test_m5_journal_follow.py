@@ -90,7 +90,7 @@ class JournalFollower(unittest.TestCase):
             returncode, stdout, stderr = 0, "", ""
         with mock.patch.object(sensors.subprocess, "run", return_value=R()) as run:
             self.assertEqual(sensors._journal_sshd_lines(), [])
-        self.assertTrue(any("--cursor-file=" in " ".join(c.args[0]) for c in run.call_args_list),
+        self.assertTrue(any("--after-cursor=s=1;i=0" in " ".join(c.args[0]) for c in run.call_args_list),
                         "sin seguidor vivo, ese barrido lee por cursor como antes")
 
     def test_a_full_queue_falls_back_once_and_restarts(self):

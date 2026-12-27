@@ -472,6 +472,33 @@ class JournalSourceTests(unittest.TestCase):
         self.assertIn("_COMM=sshd-session", self.seen[-1])
         self.assertIn("_COMM=sshd-auth", self.seen[-1])  # OpenSSH 10
 
+    def test_arx_writes_how_far_it_read(self):
+        """El cursor lo escribe Arx con lo que leyó; journalctl no escribe en el estado de Arx."""
+        cursor = self.s.config.state_dir() / "journal-sshd.cursor"
+        fresh = self.s.config.state_dir() / "journal-sshd.fresh"
+        line = json.dumps({"MESSAGE": "Failed password for x from 1.2.3.4 port 1 ssh2", "_COMM": "sshd",
+                           "_EXE": "/usr/sbin/sshd", "__CURSOR": "s=abc;i=9"}) + "\n"
+        self.answers = [self._r(""), self._r(line), self._r("")]
+        self._lines()
+        self.assertTrue(fresh.exists())
+        self.assertEqual(len(self._lines()), 1)
+        self.assertEqual((cursor.read_text(), fresh.exists()), ("s=abc;i=9", False))
+        self.assertFalse(any("cursor" in str(a) for a in self.seen[1]), "sin cursor aún, desde el principio")
+        self.assertEqual(self._lines(), [])
+        self.assertIn("--after-cursor=s=abc;i=9", self.seen[2])
+        self.assertEqual(cursor.read_text(), "s=abc;i=9", "sin entradas nuevas, el cursor es el de antes")
+        self.assertFalse(any("--cursor-file" in str(a) for argv in self.seen for a in argv))
+
+    def test_what_could_not_be_noted_as_read_is_read_again(self):
+        line = json.dumps({"MESSAGE": "Failed password for x from 1.2.3.4 port 1 ssh2", "_COMM": "sshd",
+                           "_EXE": "/usr/sbin/sshd", "__CURSOR": "s=abc;i=9"}) + "\n"
+        self.answers = [self._r("-- cursor: s=abc\n"), self._r(line), self._r(line)]
+        self._lines()
+        with mock.patch.object(self.s, "_write_text_atomic", side_effect=PermissionError(1, "no")):
+            self.assertIsNone(self._lines())
+        self.assertEqual(len(self._lines()), 1)
+        self.assertIn("--after-cursor=s=abc", self.seen[2])
+
     def test_the_first_cursor_uses_the_same_filter(self):
         """Con un cursor sin filtro, journalctl se come la primera línea que casa: el `Accepted`."""
         self.answers = [self._r("-- cursor: s=abc\n")]

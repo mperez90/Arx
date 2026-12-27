@@ -3515,7 +3515,7 @@ def first_accepted_login(ip: str, since: str = "-90d") -> float | None:
 
 
 # ── M5.4b: un solo `journalctl -f` en vez de uno por barrido ──────────────────
-# Cada barrido lanzaba un `journalctl --cursor-file` (u24 0,023 %, d13 0,038 % de un núcleo). En el daemon, un seguidor
+# Cada barrido lanzaba un `journalctl` (u24 0,023 %, d13 0,038 % de un núcleo). En el daemon, un seguidor
 # persistente deja lo nuevo en una cola; el barrido la vacía y solo entonces avanza el cursor, así que una caída no pierde
 # nada (como mucho relee lo que no se llegó a consumir). Si el seguidor falta o muere, se vuelve a la lectura por barrido.
 # Revisión 0.1.2, 04-A2: si moría el HILO lector con `journalctl -f` vivo (o se atascaba), `_follow_drain` devolvía []
@@ -3790,7 +3790,9 @@ def _journal_sshd_lines(follow: bool = True) -> list[str] | None:
             m = re.search(r"^-- cursor: (.+)$", r.stdout or "", re.M)
             config.write_file(cursor if m else fresh, m.group(1) if m else "")
             return []
-        r = runcmd.run(["journalctl", "--no-pager", "-q", "-o", "json", f"--cursor-file={cursor}", *match],
+        # el cursor lo escribe Arx, no journalctl (--cursor-file): en los directorios de Arx no escribe otro programa
+        last = textread(cursor, encoding="utf-8", errors="replace").strip() if cursor.exists() else ""
+        r = runcmd.run(["journalctl", "--no-pager", "-q", "-o", "json", *([f"--after-cursor={last}"] if last else []), *match],
                            capture_output=True, text=True, errors="replace", timeout=15)
     except (OSError, subprocess.TimeoutExpired):
         return None
@@ -3798,7 +3800,26 @@ def _journal_sshd_lines(follow: bool = True) -> list[str] | None:
         treeops.remove(cursor)  # cursor inválido, journal rotado o systemd < 242
         treeops.remove(fresh)
         return None
+    if at := _last_cursor(r.stdout or ""):
+        try:
+            _write_text_atomic(cursor, at)
+        except OSError as err:   # sin apuntar hasta dónde se leyó, no se da por leído: la vuelta siguiente lo trae
+            vitals.swallowed("sensors._journal_sshd_lines", err)
+            return None
+        treeops.remove(fresh)
     return _sshd_entries(r.stdout or "")
+
+
+def _last_cursor(out: str) -> str | None:
+    """El cursor de la última entrada de `journalctl -o json`."""
+    for raw in reversed(textlines(out)):
+        try:
+            at = json.loads(raw).get("__CURSOR")
+        except (ValueError, AttributeError):
+            continue
+        if isinstance(at, str) and at.strip():
+            return at.strip()
+    return None
 
 
 _journal_hold = {"on": False}
@@ -3810,7 +3831,7 @@ def hold_journal(on: bool) -> None:
 
 
 def _cursor_dir():
-    """Dónde va el cursor de journalctl (--cursor-file lo escribe el propio journalctl, un proceso aparte): en el
+    """Dónde va el cursor de journalctl (hasta dónde leyó Arx): en el
     directorio de estado; con el disco en reposo, en /run/arx, empezando por el del directorio de estado (solo se lee).
     Al volver el disco, el de /run pasa al directorio de estado, y se sigue desde él: nada se lee dos veces ni se
     pierde."""
