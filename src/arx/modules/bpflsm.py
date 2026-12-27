@@ -1534,7 +1534,7 @@ def self_offsets(btf: BTF) -> dict | None:
 
 
 # La clave de `tries` lleva el tgid en los 22 bits de abajo (PID_MAX_LIMIT es 2^22), encima la clase del intento (los 7
-# bits de abajo de r7: la señal, 1-64, o la marca, 234-255) y en los 3 de arriba el hueco: un proceso tiene, por clase,
+# bits de abajo de r7: la señal, 1-64, o la marca, 233-255) y en los 3 de arriba el hueco: un proceso tiene, por clase,
 # TRY_TARGETS huecos con un destino distinto cada uno, y el último para los destinos que no cupieron en ellos. La señal o
 # la marca enteras van en el valor. La clave 0 (ningún intento la da: la señal 0 no se niega) cuenta los que no cupieron:
 # la pone quien crea o adopta el mapa. Hasta el esquema 3 la clave era el tgid solo, y hasta el 11 la clase tenía 8 bits y
@@ -1834,13 +1834,24 @@ SEC_HOOKS = {"open": "bpf_lsm_file_open", "unlink": "bpf_lsm_inode_unlink", "ren
              "sigio": "bpf_lsm_file_send_sigiotask", "limit": "bpf_lsm_task_setrlimit",
              "switch": "bpf_lsm_file_open", "core": "bpf_lsm_locked_down", "kread": "bpf_lsm_kernel_read_file",
              "kload": "bpf_lsm_kernel_load_data", "swap": "bpf_lsm_file_open", "trace": "bpf_lsm_bpf",
-             "probe": "bpf_lsm_perf_event_alloc"}
+             "probe": "bpf_lsm_perf_event_alloc",
+             # las versiones de recuperación (keepguard)
+             "keep_unlink": "bpf_lsm_inode_unlink", "keep_rmdir": "bpf_lsm_inode_rmdir",
+             "keep_create": "bpf_lsm_inode_create", "keep_mkdir": "bpf_lsm_inode_mkdir",
+             "keep_mknod": "bpf_lsm_inode_mknod", "keep_symln": "bpf_lsm_inode_symlink",
+             "keep_rename": "bpf_lsm_inode_rename", "keep_link": "bpf_lsm_inode_link",
+             "keep_open": "bpf_lsm_file_open", "keep_attr": "bpf_lsm_inode_setattr",
+             "keep_ioctl": "bpf_lsm_file_ioctl", "keep_ioctl32": "bpf_lsm_file_ioctl_compat",
+             "keep_mount": "bpf_lsm_sb_mount", "keep_mvmnt": "bpf_lsm_move_mount",
+             "keep_perm": "bpf_lsm_inode_permission"}
+KEEP_HOOKS = tuple(h for h in SEC_HOOKS if h.startswith("keep_"))
 SEC_MAPS = ("who", "files", "pins", "ids", "occupied", "tries")
 SEC_LINKS = ("l_open", "l_unlink", "l_rename", "l_umount", "l_map", "l_kill", "l_ptrace", "l_ioctl", "l_lock",
              "l_ioctl32", "l_bpf", "l_prog", "l_rmdir", "l_mkdir", "l_symlink", "l_create", "l_link", "l_renin",
              "l_mount", "l_mvmount", "l_free", "l_tree_free", "l_tree_unlink", "l_tree_rmdir", "l_tree_rename",
              "l_tree_ptrunc", "l_tree_ftrunc", "l_tree_link", "l_tree_open", "l_tree_setattr",
-             "l_sigio", "l_limit", "l_switch", "l_core", "l_kread", "l_kload", "l_swap", "l_trace", "l_probe")
+             "l_sigio", "l_limit", "l_switch", "l_core", "l_kread", "l_kload", "l_swap", "l_trace", "l_probe",
+             *(f"l_{h}" for h in KEEP_HOOKS))
 SEC_SYSCTL = "c_sysctl"     # el programa de sysctl del gate (sysctlguard), fijado en el conjunto: no tiene enlace
 # revisión gatepin (rev-gatepin7): un descriptor de un fichero de `files` que alguien no registrado llegue a tener (el
 # reto del relevo pasa uno sin acceso por SCM_RIGHTS) no sirve para ioctl (FS_IOC_SETFLAGS: inmutable) ni para flock,
@@ -1864,7 +1875,8 @@ SEC_OPTIONAL_HOOKS = ("kill", "ptrace", "ioctl", "lock", "ioctl32", "bpf", "prog
                       "rmdir", "mkdir", "symlink", "create", "link", "renin", "mount", "mvmount", "free",
                       "tree_free", "tree_unlink", "tree_rmdir", "tree_rename", "tree_ptrunc",
                       "tree_ftrunc", "tree_link", "tree_open", "tree_setattr",
-                      "sigio", "limit", "switch", "core", "kread", "kload", "swap", "trace", "probe")   # los de los árboles:
+                      "sigio", "limit", "switch", "core", "kread", "kload", "swap", "trace", "probe",
+                      *KEEP_HOOKS)                       # los de los árboles:
                                                                              # file_truncate, desde Linux 6.2)
 RELAY_OK_SIGNALS = (0, 17, 18, 23, 28, 15, 2)   # las inofensivas, y SIGTERM y SIGINT (decide él: StopPolicy)
 PIN_MARK = 250             # 250 = quitar, mover o desmontar lo fijado de los secretos (252 es el TPM, L3)
@@ -1901,7 +1913,8 @@ TREE_WHO_SCHEMA = 9        # los mismos árboles; sus programas miran a los regi
 CORE_SCHEMA = 10
 VOUCH_SCHEMA = 11          # los mismos de coreguard, con los paquetes comprobados: el mapa `corepid`, y `coreok` más grande
 TRY_SCHEMA = 12            # los intentos en `tries`, uno por destino distinto (note_in_slot): el mapa es el mismo
-SET_SCHEMA = TRY_SCHEMA
+KEEP_SCHEMA = 13           # las versiones de recuperación: el mapa `keep` y los programas de keepguard
+SET_SCHEMA = KEEP_SCHEMA
 ROOT_MARK = 246            # 246 = crear en bpffs algo con el nombre de un conjunto de los secretos (247 es EXEW_MARK)
 LEAD_GATE, LEAD_RELAY = 0, 1
 MAX_GONE = 64
@@ -1955,14 +1968,23 @@ def sec_offsets(btf: BTF) -> dict | None:
     switch = {"f_mode": btf.member("file", "f_mode"), "s_magic": btf.member("super_block", "s_magic"),
               "sysctl_entry": None if entry is None or inode is None else entry - inode,
               "procname": btf.member("ctl_table", "procname")}
-    from arx.modules import coreguard
+    from arx.modules import coreguard, keepguard, kshield
     guarded, more = coreguard.needs(btf)
+    kept = keepguard.needs(btf)
+    if None in (*kept.values(), *(out[k] for k in ("p_dentry", "d_parent", "real_parent", "f_path", "f_mode"))):
+        out.update(dict.fromkeys(KEEP_HOOKS))
+    if out["setattr_dentry"] is None:
+        out["keep_attr"] = None
+    bt = kshield.btrfs_offsets(btf.data) if getattr(btf, "data", None) else {}
+    more["btrfs"] = bt if kshield._vt_subvol_ready(bt) else None
+    if more["btrfs"] is None:
+        out[keepguard.LAZY] = None
     if any(v is None for k, v in out.items() if k not in SEC_OPTIONAL_HOOKS and k not in extra and k not in mount):
         return None
     for hook, needs in (("prog", prog), ("switch", switch), *guarded.items()):
         if None in needs.values():
             out[hook] = None
-    return {**more, **guarded["core"], **guarded["swap"], **guarded["probe"], **out, **prog, **switch}
+    return {**more, **kept, **guarded["core"], **guarded["swap"], **guarded["probe"], **out, **prog, **switch}
 
 
 def _sec_who(off: dict, who_fd: int, roles: tuple, yes: str) -> list:
@@ -3277,6 +3299,7 @@ def _tree_allowed_once(off: dict, m: dict, at: int, yes: str, op: int = ALLOW_RE
 
 # ── los árboles de Arx: quitar lo que hay dentro ──────────────────────────────────────────────────────────────────────
 TREE_DEPTH = 16              # niveles de directorio que se suben buscando una raíz (lo de Arx está a menos)
+KEEP_MARK = 233              # 233 = cambiar una versión de recuperación (keepguard)
 TREE_MARK = 234              # 234 = quitar, vaciar o mover lo de los árboles de Arx (235-243: ftguard, tpm y cgroup2)
 # «arx.» y «arx-»: los cuatro primeros bytes de un nombre, leídos como u32 (little-endian)
 TREE_UNIT_PREFIXES = tuple(int.from_bytes(x, "little") for x in (b"arx.", b"arx-"))
@@ -3629,6 +3652,23 @@ def _core(name: str):
     return build
 
 
+def _keep(hook: str):
+    """El programa de keepguard (que importa este módulo) para ese gancho."""
+    def build(off: dict, m: dict) -> bytes:
+        from arx.modules import keepguard
+        return getattr(keepguard, keepguard.PROGRAMS[hook])(off, m)
+    build.__name__ = hook
+    return build
+
+
+def _fits(hook: str, fds: dict) -> bool:
+    """¿Lleva ese programa un conjunto con estos mapas? Los de los árboles y los de keepguard, solo con los suyos."""
+    if hook.startswith("keep_"):
+        from arx.modules import keepguard
+        return keepguard.ready(hook, fds)
+    return not hook.startswith("tree_") or tree_ready(fds)
+
+
 SEC_PROGRAMS = (("open", "l_open", sec_open_program, b"arx_sec_open"),
                 ("unlink", "l_unlink", sec_pin_program, b"arx_sec_unlink"),
                 ("rename", "l_rename", sec_rename_program, b"arx_sec_rename2"),
@@ -3669,7 +3709,8 @@ SEC_PROGRAMS = (("open", "l_open", sec_open_program, b"arx_sec_open"),
                 ("kload", "l_kload", _core("load_program"), b"arx_sec_kload"),
                 ("swap", "l_swap", _core("swap_program"), b"arx_sec_swap"),
                 ("trace", "l_trace", _core("trace_program"), b"arx_sec_trace"),
-                ("probe", "l_probe", _core("probe_program"), b"arx_sec_probe"))
+                ("probe", "l_probe", _core("probe_program"), b"arx_sec_probe"),
+                *((h, f"l_{h}", _keep(h), f"arx_{h}"[:15].encode()) for h in KEEP_HOOKS))
 
 
 def old_builds(link: str) -> tuple:
@@ -4166,11 +4207,12 @@ SEC_MAP_SPECS = {"who": (16, 4, MAX_WHO, b"arx_sec_who"), "files": (16, 4, MAX_S
                  "store": (4 + TREE_NAME_MAX // 2, 4, TREE_MAX_STORE, b"arx_sec_store"),
                  "tx": (16, 4, TREE_MAX_TX, b"arx_sec_tx"),
                  "allow": (16 + TREE_NAME_KEY, 16, TREE_MAX_ALLOW, b"arx_sec_allow"),
-                 "code": (16, 4, TREE_MAX_CODE, b"arx_sec_code")}
+                 "code": (16, 4, TREE_MAX_CODE, b"arx_sec_code"),
+                 "keep": (16, 4, 128, b"arx_sec_keep")}
 # el tipo y los flags de los que no son HASH (las 4-tuplas de arriba se desempaquetan en muchos sitios)
 SEC_MAP_KINDS = {"roots": (BPF_MAP_TYPE_ARRAY, 0), "store": (BPF_MAP_TYPE_LPM_TRIE, BPF_F_NO_PREALLOC)}
 SEC_RDONLY_PROG = ("who", "files", "pins", "ids", "occupied", "episode", "anchors", "knobs", "lead", "progs",
-                   "roots", "store", "tx", "code", "core", "coreok", "swaps", "corepid")
+                   "roots", "store", "tx", "code", "core", "coreok", "swaps", "corepid", "keep")
 # ni para leer a quien no esté registrado (IDS_ANY_FD): `gone` lo escribe un programa (sec_free); `left` (los árboles), el
 # programa de task_free y el gate: con un descriptor, root se daría «se fue con permiso» y abriría los árboles
 SEC_ANY_FD = ("gone", "left")
@@ -4191,12 +4233,13 @@ TREE_MAPS = ("roots", "left", "store", "tx", "allow", "code")
 # paquetes con una transacción comprobada y los servicios que son un guion de un paquete comprobado. `progs` (gate-vuelve) no lo usa ningún
 # programa: el gate registrado lo crea en un conjunto que no lo tenga (SecretGuard.ensure_map)
 SEC_OPTIONAL = ("episode", "anchors", "knobs", "judged", "lead", "gone", "killed", "core", "coreok", "swaps",
-                "corepid", "progs") + TREE_MAPS
+                "corepid", "progs", "keep") + TREE_MAPS
 SEC_NEW_MAPS = {SYSCTL_SCHEMA: ("knobs", "judged"),   # los que trae cada esquema: al subir, nacen vacíos (upgrade_programs)
                 ROOT_SCHEMA: ("lead", "gone"),
                 TREE_SCHEMA: TREE_MAPS,
                 CORE_SCHEMA: ("killed", "core", "coreok", "swaps"),
-                VOUCH_SCHEMA: ("coreok", "corepid")}
+                VOUCH_SCHEMA: ("coreok", "corepid"),
+                KEEP_SCHEMA: ("keep",)}
 KNOB_SYSRQ, KNOB_OPEN, KNOB_NEW_VALUE, KNOB_OPEN_TO_ALL = 0, 1, 2, 3
 
 
@@ -5067,7 +5110,7 @@ class SecretGuard:
                 try:
                     fds[key] = sec_map_create(key)
                 except OSError:
-                    if key in TREE_MAPS:
+                    if key in TREE_MAPS or key == "keep":
                         continue          # sin los árboles (tree_ready), el conjunto guarda lo de siempre
                     raise
             ids = {key: map_info(fd)["id"] for key, fd in fds.items()}
@@ -5081,7 +5124,7 @@ class SecretGuard:
             for hook, link, build, kname in SEC_PROGRAMS:
                 if off.get(hook) is None and hook in SEC_OPTIONAL_HOOKS:
                     continue
-                if hook.startswith("tree_") and not tree_ready(fds):
+                if not _fits(hook, fds):
                     continue
                 try:
                     pfd, _log = prog_load(build(off, fds), off[hook], kname)
@@ -5312,6 +5355,9 @@ class SecretGuard:
                 ks, vs, n, _k = SEC_MAP_SPECS[name]
                 for k, v in map_items(theirs[name], ks, vs, n).items():
                     map_update(self.fds[name], k, v)
+        if "keep" in self.fds and "keep" in theirs:
+            from arx.modules import keepguard
+            self.set_keep([k for k in keepguard.entries(theirs["keep"]) if k[0]])
         if "left" in self.fds and "left" in theirs:
             got = map_items(theirs["left"], 4, 8, SEC_MAP_SPECS["left"][2]).get(struct.pack("<I", LEFT_WINDOW))
             if got is not None:
@@ -5346,6 +5392,27 @@ class SecretGuard:
         """`store`: exactamente {(nombre, ¿prefijo?): clase}; lo de más se quita, lo que falta se pone."""
         return self._set_exactly("store", {self.store_key(n, p): struct.pack("<I", int(c))
                                             for (n, p), c in dict(entries).items()}, TREE_MAX_STORE)
+
+    def set_keep(self, roots, btf_path: str = BTF_PATH) -> bool:
+        """Las raíces de las versiones de recuperación: exactamente [(inodo, dispositivo, subvolumen de btrfs o 0)] (root_key).
+        Con la primera de btrfs se pone también keepguard.LAZY. False sin el mapa."""
+        from arx.modules import keepguard
+        if "keep" not in self.fds:
+            return False
+        self._set_exactly("keep", keepguard.wanted(roots), SEC_MAP_SPECS["keep"][2])
+        link = f"l_{keepguard.LAZY}"
+        if link not in self.fds and _fits(keepguard.LAZY, self.fds):
+            if self.path:
+                self.mend((link,), btf_path)
+            else:                                  # sin bpffs, vive con el gate
+                with open(btf_path, "rb") as f:
+                    off = sec_offsets(BTF(f.read()))
+                hook, _link, build, kname = next(p for p in SEC_PROGRAMS if p[1] == link)
+                if off is not None and off.get(hook) is not None:
+                    pfd, _log = prog_load(build(off, self.fds), off[hook], kname)
+                    self.fds["p_" + hook] = pfd
+                    self.fds[link] = attach(pfd)
+        return True
 
     @staticmethod
     def name_key(dir_ino: int, kdev: int, name: str | bytes) -> bytes:
@@ -5536,6 +5603,8 @@ class SecretGuard:
             try:
                 lfd = obj_get(os.path.join(self.path, link))
             except OSError:
+                if hook in KEEP_HOOKS and not old_schema and not _fits(hook, self.fds):
+                    continue          # el conjunto va sin él a propósito
                 out[link] = "old" if old_schema and hook in SEC_OPTIONAL_HOOKS else "missing"
                 continue
             pfd = kind = None
@@ -5577,8 +5646,7 @@ class SecretGuard:
         skipped = []
         try:
             for hook, link, build, kname in want:
-                if off.get(hook) is None and hook in SEC_OPTIONAL_HOOKS or \
-                        hook.startswith("tree_") and not tree_ready(self.fds):
+                if off.get(hook) is None and hook in SEC_OPTIONAL_HOOKS or not _fits(hook, self.fds):
                     skipped.append(link)      # este núcleo no lo tiene: el conjunto sigue sin él, como al crearlo
                     continue
                 try:
