@@ -16,7 +16,7 @@ os.environ["ARX_LANG"] = "es"
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, "..", "src"))
 
-from arx.modules import auditnl, landlock  # noqa: E402
+from arx.modules import auditnl, landlock, landtrace  # noqa: E402
 
 W = landlock.WRITE_RIGHTS
 
@@ -306,6 +306,7 @@ class AuditNetlink(unittest.TestCase):
         with mock.patch.object(auditnl, "status", lambda: {"enabled": 1, "failure": 2}), \
                 mock.patch.object(auditnl, "available", lambda: True), \
                 mock.patch.object(auditnl, "rule", lambda add, d: calls.append(add) or True), \
+                mock.patch.object(landtrace, "start", lambda unit: None), \
                 mock.patch.object(landlock, "_auditctl", lambda *a, **k: calls.append("auditctl") or True):
             self.assertIsNone(landlock._trial("x.service", {"User": "root"}))
         self.assertEqual(calls, [])

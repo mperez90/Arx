@@ -731,7 +731,7 @@ def _release_confinement(revert: dict) -> str:
     done += _release_ssh_instances(revert.get("templates"))
     if freed_ssh:  # si otro bloqueo sigue teniendo ssh confinado, el próximo barrido la repone
         _unpin_ssh_live()
-    _brake_thaw(revert.get("stopped") or [])   # fuera del freno del núcleo antes de reanudar nada
+    _brake_thaw(revert.get("stopped") or [], revert.get("births") if isinstance(revert.get("births"), dict) else None)   # fuera del freno del núcleo antes de reanudar nada
     for path in revert.get("frozen_cgroups") or []:  # primero descongelar el scope, luego SIGCONT
         if isinstance(path, str):
             freezer._freeze_cgroup(path, False)
@@ -745,11 +745,11 @@ def _release_confinement(revert: dict) -> str:
     return tr("network restored to: {what}", what=", ".join(done) or "—")
 
 
-def _brake_thaw(pids) -> None:
+def _brake_thaw(pids, births: dict | None = None) -> None:
     """Lo que Arx reanuda tampoco queda frenado en el núcleo (rc9, kbrake): lo suelta el gate en un par de segundos."""
     try:
         from arx.modules import kbrake
-        kbrake.request_thaw(list(pids or []))
+        kbrake.request_thaw(list(pids or []), births)
     except Exception as _err:  # noqa: BLE001
         vitals.swallowed("response._brake_thaw", _err)
         pass

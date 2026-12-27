@@ -33,6 +33,21 @@ def note(e: dict) -> None:
         _tries.append((float(e.get("at") or time.time()), str(e.get("comm") or "?"), int(e["sender"]), e.get("exe")))
 
 
+def spread(finding: dict, e: dict) -> dict:
+    """El hallazgo de un intento, con contra cuántos destinos distintos fue si fueron varios. Los que ya no cabían por
+    separado en lo que apunta el núcleo (`more`) van contados aparte; de esos, el último sí se sabe cuál fue."""
+    from arx.modules import bpflsm
+    k, more = len({repr(t) for t in e.get("targets") or ()}), int(e.get("more") or 0)
+    if more:
+        said = tr("on more than {k} different targets ({n} of those times on the ones that came after them)",
+                  k=max(k - 1, bpflsm.TRY_TARGETS), n=more)
+    elif k > 1:
+        said = tr("on {k} different targets", k=k)
+    else:
+        return finding
+    return {**finding, "detail": f"{finding['detail']}; {said}"}
+
+
 def last_exit(since: float, until: float) -> dict | None:
     """{code, status, result} del último final del proceso principal del gate entre esas horas; None si no se sabe."""
     if runcmd.tool("journalctl") is None:

@@ -32,6 +32,7 @@ REVIEWED = {
     "modules.uprobes:_cache": "la lista de ahora, rehecha cada TTL_S; con una fuente sin leer se rehace al poco",
     "ai.fingerprint:_hash_cache": KEYED,
     "ai.operator:_crit_seen": STATE,
+    "config:_only_memory": STATE,
     "config:_run_seen": STATE,
     "modules.actionlog:_chains_seen": STATE,
     "modules.actionlog:_hash_cache": KEYED,

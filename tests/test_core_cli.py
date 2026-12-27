@@ -323,6 +323,63 @@ class OnlyItsCommandTests(unittest.TestCase):
         self.assertEqual(self.cli._parse(["gate", "status"])[1].cmd, "gate")
 
 
+class OrdinaryAccountTests(unittest.TestCase):
+    """Sin root y con las carpetas del sistema cerradas: se dice con qué orden sí, y no se contesta con un estado que no se
+    ha leído."""
+
+    def _run(self, argv, closed="/etc/arx"):
+        from arx import cli, config
+        _isolate(self)
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch.object(config, "closed_to_us", return_value=closed), \
+                mock.patch("sys.stdout", out), mock.patch("sys.stderr", err):
+            return cli.main(argv), out.getvalue(), err.getvalue()
+
+    def test_it_names_the_same_command_with_sudo(self):
+        for argv in (["blocks"], ["status", "--json"], ["protect", "status"], ["account", "list"], ["doctor"],
+                     ["authorize", "a b"]):
+            with self.subTest(argv):
+                rc, out, err = self._run(argv)
+                import shlex
+                self.assertEqual((rc, out, err), (1, "", f"Esto necesita root:  sudo arx {shlex.join(argv)}\n"))
+
+    def test_what_does_not_read_the_state_still_runs(self):
+        from arx import cli
+        for argv, name in ((["sigma", "test", "r.yml", "e.json"], "cmd_sigma"), (["witness", "serve"], "cmd_witness"),
+                           (["shell"], "cmd_shell")):
+            with self.subTest(argv), mock.patch.object(cli, name, return_value=0) as cmd:
+                self.assertEqual(self._run(argv), (0, "", ""))
+                cmd.assert_called_once()
+        self.assertEqual(self._run(["sigma", "list"])[0], 1)
+        for cmd, actions in cli.ANY_ACCOUNT.items():     # lo que nombra existe
+            for a in actions or ():
+                with self.subTest(cmd=cmd, action=a), mock.patch("sys.stdout"), self.assertRaises(SystemExit) as r:
+                    cli.build_parser().parse_args([cmd, a, "--help"])
+                self.assertEqual(r.exception.code, 0)
+
+    def test_one_of_those_that_did_need_it(self):
+        from arx import cli
+        with mock.patch.object(cli, "cmd_shell", side_effect=PermissionError(13, "x", "/var/lib/arx/a")):
+            self.assertEqual(self._run(["shell"])[0], 1)
+            with self.assertRaises(PermissionError):      # con las carpetas a la vista es otra cosa: no se tapa
+                self._run(["shell"], closed=None)
+
+    def test_which_folders_count(self):
+        from arx import config
+        with mock.patch.dict(os.environ), mock.patch.object(config.os.path, "isdir", return_value=True), \
+                mock.patch.object(config.os, "access", return_value=False), \
+                mock.patch.object(config.os, "geteuid", return_value=1000):
+            os.environ.pop("ARX_CONFIG_DIR", None)
+            os.environ["ARX_STATE_DIR"] = "/x"
+            self.assertEqual(config.closed_to_us(), "/etc/arx")
+            os.environ["ARX_CONFIG_DIR"] = "/y"
+            self.assertIsNone(config.closed_to_us())
+            del os.environ["ARX_STATE_DIR"]
+            self.assertEqual(config.closed_to_us(), "/var/lib/arx")
+            with mock.patch.object(config.os, "geteuid", return_value=0):
+                self.assertIsNone(config.closed_to_us())
+
+
 class TerminalColorTests(unittest.TestCase):
     """Usuarios en azul, comandos en amarillo, rutas en verde: solo hacia una terminal, nunca en los datos."""
 

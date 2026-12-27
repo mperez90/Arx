@@ -63,6 +63,7 @@ class Base(unittest.TestCase):
             mock.patch.object(response, "_execute_tier2", lambda f: self.tier2.append(f) or "a la cuarentena"),
             mock.patch.object(response, "_kill_and_quarantine", lambda f: self.fail("nunca por programa")),
             mock.patch.object(response, "_signal", lambda pid, sig, **k: self.killed.append((pid, k)) or True),
+            mock.patch.object(response, "end", lambda who: self.killed.extend(who.items()) or sorted(who)),
             mock.patch.object(response, "_is_own_process", lambda pid: False),
             mock.patch.object(intrusion.os.path, "isfile", lambda p: True),
             mock.patch.object(response, "quarantine_file",

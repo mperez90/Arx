@@ -70,8 +70,8 @@ class Programs(unittest.TestCase):
         for k, v in vm.items(TRIES).items():
             who = struct.unpack("<I", k)[0]
             n, sig, target = struct.unpack_from("<QQQ", v)
-            self.assertEqual(who >> bpflsm.TRY_CLASS_SHIFT, sig)
-            out[(who & ((1 << bpflsm.TRY_CLASS_SHIFT) - 1), sig)] = (n, target)
+            self.assertEqual(who >> bpflsm.TRY_CLASS_SHIFT & bpflsm.TRY_CLASS_MASK, sig & bpflsm.TRY_CLASS_MASK)
+            out[(who & bpflsm.TRY_PID_MASK, sig)] = (n, target)
         return out
 
 
@@ -779,6 +779,7 @@ class Kept(unittest.TestCase):
         with mock.patch.object(selfprotect.Keeper, "_sync_host", side_effect=Done), \
                 mock.patch.object(selfprotect, "arx_procs", dict), \
                 mock.patch.object(selfprotect.Keeper, "_sync_cgfiles", lambda s, p: None), \
+                mock.patch.object(selfprotect.Keeper, "_sync_modules", lambda s, ids: None), \
                 mock.patch.object(selfprotect.Keeper, "_sync_arx_files", lambda s: None), self.assertRaises(Done):
             k.sync()
 

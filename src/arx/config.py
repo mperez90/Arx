@@ -119,6 +119,17 @@ def config_dir() -> Path:
     return _resolved("config", "ARX_CONFIG_DIR", "/etc/arx", (".arx",))
 
 
+def closed_to_us() -> str | None:
+    """La carpeta del Arx de este servidor (/etc/arx, /var/lib/arx) que esta cuenta no puede leer, o None. Con las
+    variables de entorno, la de Arx es otra y no se mira."""
+    if not hasattr(os, "geteuid") or os.geteuid() == 0:
+        return None
+    for env, system in (("ARX_CONFIG_DIR", "/etc/arx"), ("ARX_STATE_DIR", "/var/lib/arx")):
+        if not os.environ.get(env) and os.path.isdir(system) and not os.access(system, os.R_OK | os.X_OK):
+            return system
+    return None
+
+
 def config_path() -> Path:
     return config_dir() / "config.json"
 
@@ -1813,6 +1824,14 @@ def forget_failures() -> None:
         _write_failures.clear()
 
 
+_only_memory: set[str] = set()   # lo que espera sin copia en ningún sitio: si este proceso muere, se pierde
+
+
+def only_in_memory(path) -> bool:
+    """¿Lo último de este fichero está solo en la memoria de este proceso (ni en el disco ni su copia en /run)?"""
+    return str(path) in _only_memory and _overlaid(Path(path)) is not None
+
+
 def _remember_unwritten(key: str, raw: bytes, path: Path) -> None:
     sig = _file_sig(path)
     evicted = []
@@ -1820,12 +1839,17 @@ def _remember_unwritten(key: str, raw: bytes, path: Path) -> None:
         _overlay.pop(key, None)
         _overlay[key] = (raw, sig)
         while sum(len(v[0]) for v in _overlay.values()) > OVERLAY_MAX_BYTES and len(_overlay) > 1:
-            old = next(iter(_overlay))
+            # lo que Arx tiene contenido (sin ello no sabría deshacerlo) sale el último
+            old = next((k for k in _overlay if os.path.basename(k) != "active_blocks.json"), next(iter(_overlay)))
             _overlay.pop(old)
+            _only_memory.discard(old)
             evicted.append(old)
     for old in evicted:
         _run_forget(old)
-    _run_mirror(key, raw, sig)
+    if _run_mirror(key, raw, sig):
+        _only_memory.discard(key)
+    else:
+        _only_memory.add(key)
 
 
 def write_json_or_run(path: Path, data) -> bool:
@@ -1846,6 +1870,7 @@ def write_json_or_run(path: Path, data) -> bool:
         with _events_lock:
             _overlay.pop(key, None)
             _overlay[key] = (raw, sig)
+            _only_memory.discard(key)
         return False
 
 
@@ -1853,6 +1878,7 @@ def _forget_overlay(key: str) -> None:
     """Lo del disco vuelve a mandar: fuera de la capa en memoria y de su copia en /run."""
     with _events_lock:
         had = _overlay.pop(key, None)
+        _only_memory.discard(key)
     if had is not None:
         _run_forget(key)
 

@@ -202,7 +202,7 @@ class Tier2ExecutorGapTests(unittest.TestCase):
              mock.patch.object(self.r, "_running_exe", lambda pid, birth: os.stat(exe) if pid == 4242 else None), \
              mock.patch.object(self.r.os, "kill", lambda pid, sig: killed.append((pid, sig))):
             out = self.r._execute_tier2(self._exe(exe))
-        self.assertEqual(killed, [(4242, self.r.signal.SIGKILL)])
+        self.assertEqual(killed, [(4242, self.r.signal.SIGSTOP), (4242, self.r.signal.SIGKILL)])
         self.assertFalse(os.path.exists(exe))
         self.assertIn("1 proceso(s) terminado(s)", out)
         self.assertIn("arx restore", out)
@@ -214,7 +214,7 @@ class Tier2ExecutorGapTests(unittest.TestCase):
         f["target"] = {**f["target"], "pids": [4242], "births": {"4242": 77}}
         killed = []
         with mock.patch.object(self.r, "_pids_for_exe", side_effect=AssertionError("por su nombre")), \
-             mock.patch.object(self.r, "_signal", lambda pid, sig, **k: killed.append((pid, sig)) or True), \
+             mock.patch.object(self.r, "end", lambda who: [killed.append((p, self.r.signal.SIGKILL)) or p for p in who]), \
              mock.patch.object(self.r, "quarantine_file") as q:
             out = self.r._execute_tier2(f)
         q.assert_not_called()

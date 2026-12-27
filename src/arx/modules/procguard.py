@@ -139,25 +139,15 @@ def sigio_program(off: dict, protect_fd: int, tries_fd: int, owners_fd: int) -> 
         ("jeq_reg", 1, 8, "deny"),
         b.stx_w(10, 1, -12),
         "note",
-        b.ldx_w(1, 10, -12), b.mov_imm(2, SIGIO_MARK << b.TRY_CLASS_SHIFT), b.or_reg(1, 2), b.stx_w(10, 1, -12),
-        b.ld_map_fd(1, tries_fd), b.mov_reg(2, 10), b.add_imm(2, -12), b.call(b.HELPER_MAP_LOOKUP),
-        ("jeq_imm", 0, 0, "new"),
-        b.mov_imm(1, 1), b.atomic_add_dw(0, 1, 0), ("ja", "deny"),
-        "new",
-        b.st_dw(10, -88, 1), b.st_dw(10, -80, SIGIO_MARK),
-        b.lsh_imm(7, 32), b.or_reg(8, 7), b.stx_dw(10, 8, -72),      # el destino y, arriba, la señal
-        *[b.st_dw(10, at, 0) for at in (-64, -56, -48)],
-        ("jeq_imm", 9, 0, "put"),
-        *[i for at in (8, 16, 24) for i in (b.ldx_dw(1, 9, at), b.stx_dw(10, 1, -72 + at))],
-        "put",
-        b.ld_map_fd(1, tries_fd), b.mov_reg(2, 10), b.add_imm(2, -12), b.mov_reg(3, 10), b.add_imm(3, -88),
-        b.mov_imm(4, b.BPF_ANY), b.call(b.HELPER_MAP_UPDATE),
-        ("jeq_imm", 0, 0, "deny"),
-        b.st_w(10, -12, b.TRIES_LOST),          # no cupo: se cuenta aparte
-        b.ld_map_fd(1, tries_fd), b.mov_reg(2, 10), b.add_imm(2, -12), b.call(b.HELPER_MAP_LOOKUP),
-        ("jeq_imm", 0, 0, "deny"),
-        b.mov_imm(1, 1), b.atomic_add_dw(0, 1, 0),
-        "deny", b.mov_imm(0, -b.EPERM), b.exit_(),
+        b.lsh_imm(7, 32), b.or_reg(8, 7),       # el destino y, arriba, la señal
+        b.mov_imm(7, SIGIO_MARK),
+        *b.note_in_slot(tries_fd, -12, [
+            b.st_dw(10, -88, 1), b.stx_dw(10, 7, -80), b.stx_dw(10, 8, -72),
+            *[b.st_dw(10, at, 0) for at in (-64, -56, -48)],
+            ("jeq_imm", 9, 0, "put"),
+            *[i for at in (8, 16, 24) for i in (b.ldx_dw(1, 9, at), b.stx_dw(10, 1, -72 + at))],
+            "put"], [b.stx_dw(6, 8, 16)]),
+        b.mov_imm(0, -b.EPERM), b.exit_(),
         "allow", b.mov_imm(0, 0), b.exit_()])
 
 

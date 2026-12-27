@@ -67,6 +67,8 @@ class VM(ByteVM):
         if n == bpflsm.HELPER_MAP_UPDATE:
             t = self.tables.setdefault(self._name(r[1]), {})
             key = bytes(self.mem.get(r[2] + i, 0) for i in range(4))
+            if r[4] == bpflsm.BPF_NOEXIST and key in t:
+                return self.M64 - errno.EEXIST + 1
             if key not in t and len(t) >= self.size:
                 return self.M64 - errno.E2BIG + 1
             t[key] = bytes(self.mem.get(r[3] + i, 0) for i in range(bpflsm.TRIES_VALUE))
@@ -131,6 +133,55 @@ class WhatTheProgramNotes(unittest.TestCase):
         self.assertEqual(self.signal(OUT, 9, size=1), "deny")
         self.assertEqual(set(self.tables["tries"]), {bpflsm.try_key(1, 1)})
 
+    def ptrace(self, pid, target, size=bpflsm.MAX_DENIED):
+        """La cola de verdad con ese destino, sin lo que decide si se niega."""
+        vm = VM(MAPS, self.tables, KEYS, pid, size=size)
+        return vm.run(bpflsm.assemble([
+            bpflsm.call(bpflsm.HELPER_PID_TGID), bpflsm.rsh_imm(0, 32), bpflsm.stx_w(10, 0, -12),
+            bpflsm.mov_imm(8, target), bpflsm.mov_imm(7, bpflsm.PTRACE_MARK), *bpflsm._note_try(5, -12),
+            bpflsm.mov_imm(0, -bpflsm.EPERM), bpflsm.exit_()]), 0x5000)
+
+    def test_each_target_has_its_own_entry(self):
+        for target in (77, 78, 77, 79, 78, 77):
+            self.assertEqual(self.ptrace(OUT, target), "deny")
+        self.ptrace(OUT2, 78)
+        got = self.noted()
+        self.assertEqual(got.pop(LOST)[0], 0)
+        key = lambda pid, slot: bpflsm.try_key(pid, bpflsm.PTRACE_MARK, slot)       # noqa: E731
+        self.assertEqual(got, {key(OUT, 0): (3, 255, 77), key(OUT, 1): (2, 255, 78), key(OUT, 2): (1, 255, 79),
+                               key(OUT2, 0): (1, 255, 78)})
+
+    def test_the_ones_after_the_last_slot_are_counted_together(self):
+        for target in range(100, 100 + bpflsm.TRY_TARGETS + 5):
+            self.ptrace(OUT, target)
+        self.ptrace(OUT, 100)
+        got = self.noted()
+        self.assertEqual(got.pop(LOST)[0], 0)
+        self.assertEqual(len(got), bpflsm.TRY_TARGETS + 1)
+        self.assertEqual(got[bpflsm.try_key(OUT, 255)], (2, 255, 100))
+        self.assertEqual(got[bpflsm.try_key(OUT, 255, bpflsm.TRY_TARGETS)], (5, 255, 100 + bpflsm.TRY_TARGETS + 4))
+        k = Kernel().patched(self)
+        k.table = dict(self.tables["tries"])
+        read, lost = bpflsm.drain_tries(5, {})
+        self.assertEqual((lost, sum(a["n"] for a in read)), (0, bpflsm.TRY_TARGETS + 6))
+        self.assertEqual({a["sender"] for a in read}, {OUT})
+        self.assertEqual([a["more"] for a in read if "more" in a], [5])
+
+    def test_another_target_with_no_room_is_counted_apart(self):
+        for target in (77, 78, 79, 77):
+            self.assertEqual(self.ptrace(OUT, target, size=2), "deny")
+        got = self.noted()
+        self.assertEqual((got[LOST][0], got[bpflsm.try_key(OUT, 255)]), (2, (2, 255, 77)))
+        self.assertEqual(len(got), 2)
+
+    def test_the_classes_do_not_meet(self):
+        from arx.modules import coreguard, procguard
+        marks = {v for m in (bpflsm, coreguard, procguard) for n, v in vars(m).items()
+                 if n.endswith("_MARK") and isinstance(v, int) and v > 64}
+        self.assertGreater(len(marks), 15)
+        self.assertEqual(len({m & bpflsm.TRY_CLASS_MASK for m in marks}), len(marks))
+        self.assertTrue(all(m & bpflsm.TRY_CLASS_MASK > 64 for m in marks), "ni con las señales")
+
     def test_the_set_notes_the_same_way(self):
         """La cola de los programas del conjunto fijado: la misma, con el tgid en su sitio de la pila."""
         off = {"group_leader": 1, "start": 2, "tgid": 24}
@@ -145,6 +196,40 @@ class WhatTheProgramNotes(unittest.TestCase):
         got = {k: struct.unpack_from("<QQQ", v) for k, v in tables["tries"].items() if k != LOST}
         self.assertEqual(got, {bpflsm.try_key(OUT, bpflsm.PIN_MARK): (1, bpflsm.PIN_MARK, 77),
                                bpflsm.try_key(OUT, bpflsm.SECRET_MARK): (2, bpflsm.SECRET_MARK, 77)})
+
+
+class HowManyTargetsAreSaid(unittest.TestCase):
+    def event(self, target, n=1, **k):
+        return {"at": 1.0, "action": "self_denied", "sender": OUT, "comm": "uno", "exe": "/opt/uno", "uid": 0,
+                "sig": bpflsm.PTRACE_MARK, "n": n, "target": target, **k}
+
+    def said(self, *events):
+        from arx.modules import selfprotect
+        return [f["detail"] for f in selfprotect.findings(list(events))]
+
+    def test_one_finding_with_how_many_targets(self):
+        [text] = self.said(self.event(77, 2), self.event(78), self.event(79, 4))
+        self.assertIn("(7 ", text)
+        self.assertTrue(text.endswith("; en 3 destinos distintos"), text)
+        [text] = self.said(self.event(77, 2))
+        self.assertNotIn("destinos", text)
+
+    def test_the_ones_that_did_not_fit_are_said(self):
+        [text] = self.said(*[self.event(70 + i) for i in range(bpflsm.TRY_TARGETS)], self.event(90, 12, more=12))
+        self.assertIn("(19 ", text)
+        self.assertIn(f"en más de {bpflsm.TRY_TARGETS} destinos distintos (12 de esas veces", text)
+
+    def test_two_programs_are_two(self):
+        self.assertEqual(len(self.said(self.event(77), {**self.event(78), "sender": OUT2, "comm": "dos"})), 2)
+
+    def test_in_the_ones_that_say_which_target(self):
+        """Un sysctl, un límite o memoria del núcleo: uno por destino, y en el último cuántos iban con él."""
+        from arx.modules import coreguard, procguard
+        for sig, target in ((bpflsm.SWITCH_MARK, 0), (procguard.LIMIT_MARK, 1 << 32 | W), (coreguard.CORE_MARK, coreguard.KCORE)):
+            texts = self.said({**self.event(target), "sig": sig}, {**self.event(target, 3, more=3), "sig": sig})
+            self.assertEqual(len(texts), 2, sig)
+            self.assertNotIn("destinos", texts[0])
+            self.assertIn("(3 de esas veces", texts[1])
 
 
 class WhatIsRead(unittest.TestCase):

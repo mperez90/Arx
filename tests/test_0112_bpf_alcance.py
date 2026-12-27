@@ -21,7 +21,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 sys.path.insert(0, os.path.dirname(__file__))
 
 from arx.modules import (bindtrace, bpfgrant, bpflsm, bpflsm_hist, coreguard, dnsasked, doctor, execscript,  # noqa: E402
-                         kbrake, kguard, kshield, modguard, origin, ownmark, piprun, procguard, readerlog,
+                         kbrake, kguard, kshield, landtrace, modguard, origin, ownmark, piprun, procguard, readerlog, resumeguard,
                          sealedcopy, selfprotect, smbprobe, sysctlguard, unitchain, unithome, webopen)
 from test_0112_lim_kernel import OFF  # noqa: E402
 
@@ -415,6 +415,13 @@ def sweep(check=None, extra: dict | None = None) -> tuple[list, list]:
                     run(f"procguard {what} {machine} {owner_file} sin {lost}", lambda b_=build, o=poff: b_(o))
     run("sysctlguard", lambda: sysctlguard.program(aoff, AnyFds()))
     run("sysctlguard reference", sysctlguard.reference)
+    for kind in resumeguard.HOOKS:
+        run(f"resumeguard {kind}", lambda k=kind: resumeguard.deny_program(k, aoff, 3))
+    run("resumeguard told", lambda: resumeguard.told_program(aoff, 3, 4, 5))
+    for hook, (_op, what) in landtrace.HOOKS.items():
+        for group in (None, b"nginx.service"):
+            run(f"landtrace {hook} {group}", lambda h=hook, w=what, g=group: landtrace.program(
+                h, [p for p, _how in w] or ["x"], aoff, {"ctl": 3, "seen": 4, "records": 5}, group=g))
     run("webopen", lambda: webopen.program(aoff, 3, 4))
     dfds = {"ring": 3, "lost": 4, "rate": 5, "scratch": 6, "paths": 7}
     run("dnsasked", lambda: dnsasked.asked_program(aoff, dfds))
