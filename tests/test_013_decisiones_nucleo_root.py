@@ -7,6 +7,7 @@ import os
 
 os.environ["ARX_LANG"] = "es"
 
+import contextlib  # noqa: E402
 import platform  # noqa: E402
 import sys  # noqa: E402
 import time  # noqa: E402
@@ -16,7 +17,7 @@ from unittest import mock  # noqa: E402
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path[:0] = [os.path.join(HERE, "..", "src"), HERE]
 
-from arx.modules import baseline, bpflsm as b, nethooks, rootcheck, tracehooks as th  # noqa: E402
+from arx.modules import baseline, bpflsm as b, nethooks, ownprogs, rootcheck, tracehooks as th  # noqa: E402
 
 YES = b.insn(0xB7) + b.insn(0x95)                  # r0 = 0; exit
 TRACING = 26
@@ -44,7 +45,9 @@ class OnThisKernel(unittest.TestCase):
         self.addCleanup(lambda: b.close_fds(self.fds))
 
     def put(self, btf, func, name, kind=None, attach=None):
-        fd, _log = b.prog_load(YES, btf.find(btf.KIND_FUNC, func), name=name, prog_type=kind, attach_type=attach)
+        """Los de esta prueba hacen de ajenos: no se apuntan como cargados por Arx."""
+        with mock.patch.object(ownprogs, "loading", lambda: contextlib.nullcontext(lambda fd: None)):
+            fd, _log = b.prog_load(YES, btf.find(btf.KIND_FUNC, func), name=name, prog_type=kind, attach_type=attach)
         self.fds.append(fd)
         self.fds.append(b.attach(fd))
         return self.fds[-1]

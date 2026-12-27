@@ -11437,6 +11437,10 @@ class Keeper:
             # cola hasta el cierre de ese fichero)
             lookup = getattr(self, "authored", None)
             reply = {"ok": True, "authored": lookup(req.get("dev"), req.get("ino")) if lookup else None}
+        elif op == "package_step":
+            # el gestor de paquetes que lo lanzó va a empezar (packaging/dpkg-guard): fuera del cerrojo del estado, que espera a que
+            # su hilo lo haya mirado
+            reply = {"ok": True, "met": self._vouch().meet(pid)}
         else:
             if op in ("wrote", "tree_remove", "tree_replace"):
                 # un guardián recién arrancado que el gate aún no reconoce: lo de systemd se relee aquí, antes del

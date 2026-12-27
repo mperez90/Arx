@@ -18,7 +18,7 @@ sys.path.insert(0, os.path.dirname(__file__))
 
 from _bpfvm import CTX, TASK, VM, HashMap  # noqa: E402
 
-from arx import runcmd  # noqa: E402
+from arx import accounts, runcmd  # noqa: E402
 from arx.modules import bpflsm, gateexit, selfprotect  # noqa: E402
 
 T = 1_000_000.0             # el gate anterior arrancó en T; el de ahora, en T + 100
@@ -36,6 +36,7 @@ class Journal(unittest.TestCase):
     def setUp(self):
         gateexit._tries.clear()
         self.addCleanup(gateexit._tries.clear)
+        self.addCleanup(accounts._forget_gate)          # el estado con cuentas que se le da a gate_restart_findings
         self.lines, self.argv = [], None
 
         def run(argv, **kw):

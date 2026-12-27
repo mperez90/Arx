@@ -194,6 +194,7 @@ test_013_origen_root.WhoWroteIt.test_too_many_changes_are_counted_and_nothing_wa
 test_013_origen_root.WhoWroteIt.test_what_arx_writes_is_not_told  # corre en el trabajo root, en la VM Debian 13 (núcleo de Debian al día)
 test_013_origen_root.WhoWroteIt.test_who_of_each_way_of_changing_a_file  # corre en el trabajo root, en la VM Debian 13 (núcleo de Debian al día)
 test_013_origen_root.WhoWroteIt.test_who_without_the_clock_of_the_dates  # corre en el trabajo root, en la VM Debian 13 (núcleo de Debian al día)
+test_013_ownprogs.ARealKernel.test_a_program_of_another_process  # corre en el trabajo root, en la VM Debian 13 (núcleo de Debian al día)
 test_040_vault_selinux.RealSelinux.test_replace_file_sets_the_label_it_was_given  # SELinux en enforcing: corre en kernels.yml (Fedora y Rocky)
 test_040_vault_selinux.RealSelinux.test_the_policy_default_for_etc_shadow  # SELinux en enforcing: corre en kernels.yml (Fedora y Rocky)
 test_nftnl.AgainstARealKernel.test_a_big_set_is_read_whole  # corre en el trabajo root

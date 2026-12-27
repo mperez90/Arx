@@ -268,6 +268,11 @@ def cmd_authorize_upgrade(args: argparse.Namespace) -> int:
         return 1
     if getattr(args, "mark_refused", False):
         return 0 if up.mark_refused() else 1   # B1: que el gate anote la transacción cuya bajada no apartó a Arx
+    if args.check == "step":
+        # el gancho de dpkg, antes de cada operación: el gate comprueba a ese dpkg antes de que empiece (corevouch). No decide
+        from arx.modules import corevouch, selfprotect
+        selfprotect.ask_gate({"op": "package_step"}, timeout=corevouch.ASKED_S + 1)
+        return 0
     if args.check == "scripts":
         # 0.1.3: el gancho de dpkg, cuando hay guiones de paquetes posteriores a la última mirada. Avisa y no decide
         import sys
@@ -1379,7 +1384,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_aup.add_argument("--to", default=None, help=tr("the exact older version to go back to, or the installed one to "
                                                       "install it again"))
     p_aup.add_argument("--remove", action="store_true", help=tr("allow removing Arx"))
-    p_aup.add_argument("--check", choices=["upgrade", "remove", "stop", "scripts", "opened", "after"], default=None,
+    p_aup.add_argument("--check", choices=["upgrade", "remove", "stop", "scripts", "step", "opened", "after"], default=None,
                        help=tr("for the package scripts: exit 0 if it is allowed"))
     p_aup.add_argument("--file", default=None, help=argparse.SUPPRESS)   # L3-5: el paquete que se va a instalar
     p_aup.add_argument("--mark-refused", action="store_true", help=argparse.SUPPRESS)   # B1: el prerm de una bajada

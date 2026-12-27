@@ -252,22 +252,25 @@ def _mount_ids(path: str) -> list[tuple[int, int]]:
 
 
 def origins() -> dict[str, bool]:
-    """En el guardián (que puede preguntar a apt): de los dueños de los ejecutables de EXES que hay aquí, si la versión
-    instalada la sirve un repositorio firmado. Se lo manda al gate, que no lanza procesos (provenance.tell_origins)."""
-    from arx.modules import provenance
+    """En el guardián (que puede preguntar a apt): de los dueños de los ejecutables de EXES que hay aquí, de dpkg y de lo
+    que su configuración lanza (corevouch), si la versión instalada la sirve un repositorio firmado. Se lo manda al gate, que no lanza
+    procesos (provenance.tell_origins)."""
+    from arx.modules import corevouch, pkgdb, provenance
     if not provenance.available():
         return {}
     out = {}
-    for _name, paths in EXES:
-        for p in paths:
-            if not os.path.exists(p):
-                continue
-            try:
-                pkg = owner_of(p)
-                if pkg and pkg.partition(":")[0] not in out:
-                    out[pkg.partition(":")[0]] = bool(provenance.signed_origin(pkg, installed_only=True)[0])
-            except provenance.NoAnswer:   # dpkg o apt no contestan ahora: de ese, nada (no un «no»)
-                continue
+    paths = [p for _name, paths in EXES for p in paths]
+    if pkgdb.backend() == "dpkg":
+        paths += [*corevouch.DPKG, *corevouch.deb_hooks()]
+    for p in paths:
+        if not os.path.exists(p):
+            continue
+        try:
+            pkg = owner_of(p)
+            if pkg and pkg.partition(":")[0] not in out:
+                out[pkg.partition(":")[0]] = bool(provenance.signed_origin(pkg, installed_only=True)[0])
+        except provenance.NoAnswer:   # dpkg o apt no contestan ahora: de ese, nada (no un «no»)
+            continue
     return out
 
 

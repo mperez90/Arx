@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import base64
 import configparser
+import fnmatch
 import glob
 import hashlib
 import os
@@ -22,7 +23,9 @@ from arx.modules import rpmdb
 from arx.textio import textlines
 from arx.statelock import serialized
 
-REPO_DIRS = ("/etc/yum.repos.d",)
+# dnf4 y dnf5; el segundo trae los de la distribución en /usr/share y aplica encima los cambios de repos.override.d
+REPO_DIRS = ("/etc/yum.repos.d", "/etc/distro.repos.d", "/usr/share/dnf5/repos.d")
+OVERRIDE_DIRS = ("/etc/dnf/repos.override.d", "/usr/share/dnf5/repos.override.d")
 DNF_CONF = ("/etc/dnf/dnf.conf", "/etc/yum.conf")
 KEY_MAX = 1024 * 1024
 
@@ -86,7 +89,7 @@ def keyids(blob: bytes) -> set[str]:
 _BASEARCH = {"i386": "i386", "i486": "i386", "i586": "i386", "i686": "i386", "armv7l": "armhfp", "armv7hl": "armhfp",
              "armv6l": "armhfp", "ppc64le": "ppc64le", "ppc64": "ppc64", "s390x": "s390x", "x86_64": "x86_64",
              "aarch64": "aarch64", "riscv64": "riscv64"}
-DNF_VAR_DIRS = ("/etc/dnf/vars", "/etc/yum/vars")
+DNF_VAR_DIRS = ("/usr/share/dnf5/vars.d", "/etc/dnf/vars", "/etc/yum/vars")
 OS_RELEASE = "/etc/os-release"
 
 
@@ -148,100 +151,84 @@ def _key_files(spec: str, variables: dict[str, str] | None = None) -> list[str]:
     return out
 
 
-def repo_keys() -> dict[str, list[str]]:
-    """{id de llave: [repositorios habilitados con gpgcheck=1 que la usan]}."""
-    default_gpgcheck = "1"
+def _ini(path: str) -> configparser.ConfigParser | None:
+    cp = configparser.ConfigParser(interpolation=None, strict=False)
+    try:
+        cp.read(path, encoding="utf-8")
+    except (configparser.Error, OSError, UnicodeDecodeError):
+        return None
+    return cp
+
+
+def _on(value: str) -> bool:
+    return value.strip().lower() in ("1", "true", "yes", "on")
+
+
+def _by_name(dirs) -> list[str]:
+    """Los `*.repo` de esas carpetas, por orden de nombre; de los que se llaman igual, el de la primera."""
+    found: dict[str, str] = {}
+    for d in dirs:
+        for path in glob.glob(os.path.join(d, "*.repo")):
+            found.setdefault(os.path.basename(path), path)
+    return [found[n] for n in sorted(found)]
+
+
+def enabled_repos(variables: dict[str, str] | None = None) -> list[dict]:
+    """Los repositorios habilitados como los ve dnf: {"id", "path", "gpgcheck", "checked", "gpgkey"}. De un id repetido vale el
+    primero, y al final se le aplican los cambios de OVERRIDE_DIRS (cada sección es un patrón de id)."""
+    variables = dnf_vars() if variables is None else variables
+    default = None
+    sources = []
     for conf in DNF_CONF:
-        cp = configparser.ConfigParser(interpolation=None, strict=False)
-        try:
-            cp.read(conf)
-        except configparser.Error:
+        if (cp := _ini(conf)) is None:
             continue
-        if cp.has_section("main") and cp.has_option("main", "gpgcheck"):
-            default_gpgcheck = cp.get("main", "gpgcheck").strip()
-            break
-    out: dict[str, list[str]] = {}
-    variables = dnf_vars()
+        if default is None and cp.has_option("main", "gpgcheck"):
+            default = cp.get("main", "gpgcheck")
+        sources += [(conf, s, cp) for s in cp.sections() if s != "main"]
     for d in REPO_DIRS:
         for path in sorted(glob.glob(os.path.join(d, "*.repo"))):
-            cp = configparser.ConfigParser(interpolation=None, strict=False)
+            sources += [(path, s, cp) for cp in (_ini(path),) if cp for s in cp.sections()]
+    repos: dict[str, tuple[str, dict]] = {}
+    for path, section, cp in sources:
+        repos.setdefault(_expand(section, variables), (path, dict(cp.items(section))))
+    for path in _by_name(OVERRIDE_DIRS):
+        for section in (cp := _ini(path)) and cp.sections() or ():
+            for name in fnmatch.filter(repos, _expand(section, variables)):
+                repos[name][1].update(cp.items(section))
+    out = []
+    for name, (path, o) in repos.items():
+        if _on(o.get("enabled", "1")):
+            check = o.get("gpgcheck", default or "1").strip()
+            out.append({"id": name, "path": path, "gpgcheck": check, "checked": _on(check), "gpgkey": o.get("gpgkey", "")})
+    return out
+
+
+def repo_keys() -> dict[str, list[str]]:
+    """{id de llave: [repositorios habilitados con gpgcheck=1 que la usan]}."""
+    out: dict[str, list[str]] = {}
+    variables = dnf_vars()
+    for r in enabled_repos(variables):
+        for kf in _key_files(r["gpgkey"], variables) if r["checked"] else ():
             try:
-                cp.read(path)
-            except configparser.Error:
+                with open(kf, encoding="ascii", errors="replace", newline="\n") as f:
+                    text = f.read(KEY_MAX)
+            except OSError:
                 continue
-            for section in cp.sections():
-                enabled = cp.get(section, "enabled", fallback="1").strip()
-                gpgcheck = cp.get(section, "gpgcheck", fallback=default_gpgcheck).strip()
-                if enabled not in ("1", "true", "yes") or gpgcheck not in ("1", "true", "yes"):
-                    continue
-                for kf in _key_files(cp.get(section, "gpgkey", fallback=""), variables):
-                    try:
-                        with open(kf, encoding="ascii", errors="replace", newline="\n") as f:
-                            text = f.read(KEY_MAX)
-                    except OSError:
-                        continue
-                    blob = _dearmor(text)
-                    for kid in keyids(blob or b""):
-                        out.setdefault(kid, []).append(section)
+            for kid in keyids(_dearmor(text) or b""):
+                out.setdefault(kid, []).append(r["id"])
     return out
 
 
 def repo_key_files() -> list[str]:
     """Los ficheros de llave (`gpgkey=file://…`) de los repositorios habilitados con gpgcheck=1."""
-    default_gpgcheck = "1"
-    for conf in DNF_CONF:
-        cp = configparser.ConfigParser(interpolation=None, strict=False)
-        try:
-            cp.read(conf)
-        except configparser.Error:
-            continue
-        if cp.has_section("main") and cp.has_option("main", "gpgcheck"):
-            default_gpgcheck = cp.get("main", "gpgcheck").strip()
-            break
-    out: list[str] = []
     variables = dnf_vars()
-    for d in REPO_DIRS:
-        for path in sorted(glob.glob(os.path.join(d, "*.repo"))):
-            cp = configparser.ConfigParser(interpolation=None, strict=False)
-            try:
-                cp.read(path)
-            except configparser.Error:
-                continue
-            for section in cp.sections():
-                enabled = cp.get(section, "enabled", fallback="1").strip()
-                gpgcheck = cp.get(section, "gpgcheck", fallback=default_gpgcheck).strip()
-                if enabled in ("1", "true", "yes") and gpgcheck in ("1", "true", "yes"):
-                    out += [f for f in _key_files(cp.get(section, "gpgkey", fallback=""), variables)
-                            if f not in out and os.path.isfile(f)]
-    return out
+    return [f for f in dict.fromkeys(f for r in enabled_repos(variables) if r["checked"] for f in _key_files(r["gpgkey"], variables))
+            if os.path.isfile(f)]
 
 
 def unsigned_repos() -> list[dict]:
     """Los repositorios habilitados sin gpgcheck (L3-4): lo que venga de ellos se instala sin comprobar firma."""
-    default_gpgcheck = "1"
-    for conf in DNF_CONF:
-        cp = configparser.ConfigParser(interpolation=None, strict=False)
-        try:
-            cp.read(conf)
-        except configparser.Error:
-            continue
-        if cp.has_section("main") and cp.has_option("main", "gpgcheck"):
-            default_gpgcheck = cp.get("main", "gpgcheck").strip()
-            break
-    out = []
-    for d in REPO_DIRS:
-        for path in sorted(glob.glob(os.path.join(d, "*.repo"))):
-            cp = configparser.ConfigParser(interpolation=None, strict=False)
-            try:
-                cp.read(path)
-            except configparser.Error:
-                continue
-            for section in cp.sections():
-                enabled = cp.get(section, "enabled", fallback="1").strip()
-                gpgcheck = cp.get(section, "gpgcheck", fallback=default_gpgcheck).strip()
-                if enabled in ("1", "true", "yes") and gpgcheck not in ("1", "true", "yes"):
-                    out.append({"what": f"[{section}] gpgcheck={gpgcheck}", "where": path})
-    return out
+    return [{"what": f"[{r['id']}] gpgcheck={r['gpgcheck']}", "where": r["path"]} for r in enabled_repos() if not r["checked"]]
 
 
 def imported_keys(db: rpmdb.Db | None = None) -> set[str]:

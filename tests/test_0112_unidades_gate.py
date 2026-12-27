@@ -1055,7 +1055,7 @@ class Keeper(_Gate):
         self.start()
         self.where = {}
         self.homes = types.SimpleNamespace(of=self.where.get, lsm_fds=lambda: {"homes": 3, "units": 4})
-        self.k.lin = types.SimpleNamespace(homes=self.homes, why={}, own_fds=lambda: [])
+        self.k.lin = types.SimpleNamespace(homes=self.homes, why={}, loaded={}, own_fds=lambda: [])
         self.addCleanup(setattr, self.k, "lin", None)
         self.addCleanup(self.k.__dict__.pop, "known", None)
 
@@ -1180,13 +1180,20 @@ class Keeper(_Gate):
         self.known()
         req = {"op": "units_state", "accepted": {"/a": "1"}, "coming": {}}
         with mock.patch.object(selfprotect, "is_service", lambda pid: False):
-            self.assertNotEqual((self.ask_op(req) or {}).get("ok"), True)
+            self.assertIn("own_sockets", self.ask_op(req))       # como cualquier otra petición: solo el estado
         self.assertEqual(self.asked, [])
         with mock.patch.object(selfprotect, "is_service", lambda pid: True):
             self.assertTrue(self.ask_op(req)["ok"])
             self.assertEqual(self.asked, [({"/a": "1"}, {})])
             self.k.__dict__.pop("known")
             self.assertFalse(self.ask_op(req)["ok"])           # aún no hay quien lo tome: el guardián lo repite
+
+    def test_a_package_operation_is_looked_at_when_it_says_so(self):
+        met = []
+        self.k.__dict__["_vouch"] = lambda: types.SimpleNamespace(meet=lambda pid: met.append(pid) or True)
+        self.addCleanup(self.k.__dict__.pop, "_vouch")
+        self.assertEqual(self.ask({"op": "package_step"}), {"ok": True, "met": True})
+        self.assertEqual(met, [self.pid])
 
     def ask_op(self, req):
         return self.ask(req)

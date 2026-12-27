@@ -3,6 +3,7 @@ gancho de dpkg espera una sola vez, y dnf5 recibe las acciones que su versión e
 import hashlib
 import os
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
@@ -148,7 +149,8 @@ class TheDpkgHook(_Sh):
         text = read("packaging/dpkg-guard")
         for a, b in (("/usr/bin/arx", self.path("bin/arx")), ("/run/arx", self.path("run/arx")),
                      ("/proc/", self.path("proc/")), ("/var/lib/dpkg/info", self.path("info")),
-                     ("/etc/arx", self.path("etc")), ("/var/lib/arx", self.path("var"))):
+                     ("/etc/arx", self.path("etc")), ("/var/lib/arx", self.path("var")),
+                     ("/sys/kernel/security/lsm", self.path("lsm"))):
             text = text.replace(a, b)
         r = self.sh(text, DPKG_HOOK_ACTION="configure", **env)
         self.assertEqual(r.returncode, 0, r.stderr)
@@ -159,6 +161,30 @@ class TheDpkgHook(_Sh):
         self.assertIn("timeout -k 1 5 ", self.read("timeouts"))
         self.stat(900, comm="apt-get", born=6)           # otra orden: se le vuelve a preguntar
         self.assertEqual(self.guard(RC="124"), 2)
+
+    def test_the_gate_looks_at_each_dpkg_before_it_starts(self):
+        def steps():
+            return self.read("calls").split("\n").count("authorize-upgrade --check step")
+        self.write("lsm", "lockdown,capability,bpf")
+        self.guard()
+        self.assertEqual(steps(), 0)                     # sin el gate no se pregunta
+        d = tempfile.mkdtemp(dir="/tmp")                 # una ruta corta: la de un socket tiene un tope
+        self.addCleanup(shutil.rmtree, d, True)
+        s = socket.socket(socket.AF_UNIX)
+        self.addCleanup(s.close)
+        s.bind(d + "/s")
+        os.rename(d + "/s", self.path("run/arx/gate.sock"))
+        for n in (1, 2):                                 # también en un `dpkg --configure`
+            self.guard()
+            self.assertEqual(steps(), n)
+        self.write("lsm", "lockdown,capability")
+        self.guard()
+        self.assertEqual(steps(), 2)
+        self.write("lsm", "lockdown,capability,bpf")
+        self.guard(RC="124")                             # no contestó: en esta transacción, no más
+        asked = steps()
+        self.guard(RC="124")
+        self.assertEqual(steps(), asked)
 
     def test_an_answer_does_not_stop_the_next_question(self):
         self.assertEqual([self.guard() for _ in range(2)], [1, 2])

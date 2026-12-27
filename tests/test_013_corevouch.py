@@ -1,6 +1,9 @@
 """corevouch: qué programas, guiones e instalaciones son de un paquete comprobado, y lo que se les da a los programas de coreguard."""
+import contextlib
+import hashlib
 import os
 import re
+import shutil
 import struct
 import sys
 import tempfile
@@ -273,6 +276,10 @@ class TheOrder(Tree):
         for a in ("--nogpgcheck", "--setopt=gpgcheck=0", "--installroot=/x", "https://x/a.rpm", "--root", "-D", "-Dx y"):
             with self.assertRaises(cv.Refused, msg=a):
                 cv.rpm_order(["dnf", "install", a], str(self.d))
+        dnf = self.file("dnf-3")
+        self.patch(cv, "RPM_SCRIPTS", (dnf,))
+        for argv in (["/usr/bin/python3", dnf], ["/usr/bin/python3", "-sP", dnf]):      # el guion del gestor no es un paquete
+            self.assertEqual(cv.rpm_order([*argv, "install", "-y", "./a.rpm"], str(self.d)), [f"{self.d}/a.rpm"])
 
 
 class TheConfiguration(Tree):
@@ -302,6 +309,38 @@ class TheConfiguration(Tree):
             Path(conf).write_text("\n".join((*cv.OWN_LINES, "pre-invoke=/x")))
             with self.assertRaises(cv.Refused):
                 cv.deb_conf((conf,))
+
+    def test_what_this_installation_brings_and_the_names_dpkg_reads(self):
+        d = str(self.d / "dpkg.cfg.d")
+        conf = self.file("dpkg.cfg.d/x", b"pre-invoke=/x\n")
+        self.file("dpkg.cfg.d/x.dpkg-new", b"pre-invoke=/x\n")
+        self.patch(cv, "_of_package", lambda p: False)
+        self.assertEqual(cv.deb_hooks((d,)), [conf])
+        cv.deb_conf((d,), {conf: hashlib.md5(b"pre-invoke=/x\n").hexdigest()})
+        with self.assertRaises(cv.Refused):
+            cv.deb_conf((d,), {conf: "0" * 32})
+
+    def test_the_origin_of_its_package_not_known_yet(self):
+        conf = self.file("dpkg.cfg.d/x", b"pre-invoke=/x\n")
+        self.patch(pkgdb, "backend", lambda: "dpkg")
+        self.patch(pkgdb, "owners", lambda paths: dict.fromkeys(paths, "x"))
+        self.patch(provenance, "conffile_intact", lambda p, pkg: True)
+        for signed, unknown, want in ((True, False, None), (False, True, cv.Unknown), (False, False, cv.Refused)):
+            with self.subTest(want), mock.patch.object(provenance, "signed_origin", lambda *a, **k: (signed, "")), \
+                    mock.patch.object(provenance, "origin_unknown", lambda pkg: unknown):
+                with self.assertRaises(want) if want else contextlib.nullcontext():
+                    cv.deb_conf((os.path.dirname(conf),))
+
+    def test_the_guardian_tells_the_origin_of_what_dpkg_runs(self):
+        self.patch(pkgdb, "backend", lambda: "dpkg")
+        self.patch(provenance, "available", lambda: True)
+        self.patch(provenance, "signed_origin", lambda pkg, **k: (pkg != "suelto", ""))
+        self.patch(tpmusers, "EXES", ())
+        conf = self.file("x", b"pre-invoke=/x\n")
+        self.patch(cv, "DPKG", (dpkg := self.file("dpkg"),))
+        self.patch(cv, "deb_hooks", lambda: [conf])
+        self.patch(tpmusers, "owner_of", {dpkg: "dpkg", conf: "suelto"}.get)
+        self.assertEqual(tpmusers.origins(), {"dpkg": True, "suelto": False})
 
     def test_of_rpm(self):
         self.file("rpm/macros.x", b"%x 1\n")
@@ -337,7 +376,7 @@ class TheInstallations(Tree):
         self.half, self.scripts = {}, []
         self.patch(pkgseal, "read_status", lambda *a, **k: self.half)
         self.patch(pkgseal, "scripts_before_transaction", lambda *a: self.scripts)
-        self.patch(cv, "deb_conf", lambda *a: None)
+        self.patch(cv, "deb_conf", lambda *a, **k: None)
         self.told = []
         self.i = cv.Installs(lambda action, **k: self.told.append((action, k)), str(self.proc), (self.lock,))
 
@@ -605,6 +644,41 @@ class TheThread(Tree):
         self.v.programs.relist = self.v.programs.look = lambda *a: None
         self.v.scripts.look = set
 
+    def test_a_manager_that_tells_waits_until_it_is_looked_at(self):
+        dpkg = self.file("dpkg")
+        self.patch(cv, "DPKG", (dpkg,))
+        self.process(70, dpkg, ("dpkg", "--configure", "-a"), at=500)
+        self.process(80, self.file("sh"), ("sh",), ppid=70, at=510)
+        self.process(90, self.file("arx"), ("arx",), ppid=80, at=520)
+        self.assertFalse(self.v.meet(90, 5))                    # sin mapas, no espera
+        self.v.step(0)
+        self.patch(self.v.installs, "check", lambda *a: None)
+        got = []
+        t = threading.Thread(target=lambda: got.append(self.v.meet(90, 20)))
+        t.start()
+        for _ in range(400):
+            if self.v.installs.asked:
+                break
+            time.sleep(0.01)
+        self.assertEqual((self.v.installs.asked, got), ({(70, 500)}, []))
+        self.v.step(1)
+        t.join(20)
+        self.assertEqual((got, list(self.v.installs.now)), ([True], [(70, 500)]))
+        self.assertIn(cg.PROC.pack(70, cg.MANAGER, 500), self.v.installs.pids())
+        self.assertTrue(self.v.meet(80, 0))
+        shutil.rmtree(self.proc / "70")
+        self.v.step(2)
+        self.assertEqual((self.v.installs.asked, self.v.meet(90, 0)), (set(), False))
+
+    def test_only_a_manager_of_root_is_waited_for(self):
+        dpkg = self.file("dpkg")
+        self.patch(cv, "DPKG", (dpkg,))
+        self.process(70, dpkg, ("dpkg", "-l"), at=500, uid=1000)
+        self.process(80, self.file("sh"), ("sh",), ppid=70)
+        self.process(81, self.file("sh"), ("sh",), ppid=1)
+        self.v.step(0)
+        self.assertEqual(([self.v.meet(80, 5), self.v.meet(81, 5)], self.v.installs.asked), ([False, False], set()))
+
     def test_nothing_until_the_maps_are_there(self):
         self.core.sec = None
         self.assertEqual(self.v.step(0), cv.IDLE_S)
@@ -770,14 +844,30 @@ class WhatWakesIt(unittest.TestCase):
             self.assertLess(time.monotonic() - t0, 10)
             self.assertFalse(self.w.wait(cv.TICK_S + 0.01), "un aviso se atiende una vez")
 
+    def test_a_call_ends_the_short_waits_too(self):
+        self.fake()
+        self.w.watch({})
+        for deaf in (False, True):
+            with self.subTest(deaf=deaf), mock.patch.object(cv, "TICK_S", 30):
+                self.w.deaf = deaf
+                self.w.call()
+                t0 = time.monotonic()
+                self.assertFalse(self.w.wait(30), "no es un aviso de los ficheros")
+                self.assertLess(time.monotonic() - t0, 10)
+
+    def test_without_its_pipe_it_only_sleeps(self):
+        with mock.patch.object(time, "sleep") as sleep:
+            self.assertFalse(self.w.wait(cv.IDLE_S))
+        sleep.assert_called_once_with(cv.TICK_S)
+
     def test_what_cannot_be_watched_is_looked_at_often(self):
         self.fake()
         (self.dir / "no").write_text("")
         self.w.watch(self.files(self.dir / "no"))
         self.assertTrue(self.w.deaf)
-        with mock.patch.object(time, "sleep") as sleep:
+        with mock.patch.object(cv.select, "select", return_value=([], [], [])) as wait:
             self.assertFalse(self.w.wait(cv.IDLE_S))
-        sleep.assert_called_once_with(cv.TICK_S)
+        wait.assert_called_once_with([self.w.ends[0]], [], [], cv.TICK_S)
         self.w.watch({})
         self.assertFalse(self.w.deaf)
 

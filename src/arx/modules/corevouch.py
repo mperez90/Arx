@@ -29,6 +29,7 @@ from arx.modules import coreguard as cg, vitals
 IDLE_S = 15                     # en reposo, cada cuánto se mira por si se perdió algún aviso (Wake)
 TICK_S, FAST_S = 0.5, 0.05      # con algo entre manos, cada cuánto se da una vuelta; y al que coge el cerrojo de los paquetes, cada
 SOON_S = 1                      # cuánto se le busca: mientras lo tiene y este rato tras un aviso
+ASKED_S = 8                     # lo que se hace esperar, como mucho, a un gestor que avisa antes de empezar
 ROUND_S = 10                    # cada cuánto se miran los procesos de los servicios
 LIST_S = 600                    # cada cuánto se rehace la lista de ejecutables
 AGAIN_S = 60                    # lo que aún no se sabía de un fichero, cuándo se vuelve a mirar
@@ -39,6 +40,7 @@ REST_S = 3                      # sin gestor ni cerrojo este tiempo: la instalac
 CARRY_S = 3600
 FRESH_S = 3600                  # los .deb descargados hace menos se comprueban antes de que dpkg los pida
 MAX_DEBS = 400
+MAX_ASKED = 64
 ONE = struct.pack("<I", 1)
 
 TOOLS = ("dmidecode", "lvm", "dmsetup", "dmeventd", "grub-probe", "grub-install", "grub-bios-setup", "grub-mount", "grub2-probe",
@@ -51,6 +53,7 @@ LOADS = ("LD_PRELOAD", "LD_LIBRARY_PATH", "LD_AUDIT", "PYTHONPATH", "PYTHONHOME"
          "BASH_ENV", "ENV", "RUBYOPT", "RUBYLIB", "NODE_OPTIONS")       # con lo que un intérprete o el cargador ejecuta algo más
 _PLAIN = frozenset({"-u", "-s", "-E", "-I", "-B", "-Es", "-sE", "-sP", "-P", "-O", "-OO", "-T", "-w"})
 _SHELLS = ("sh", "bash", "dash")        # ahí -e solo dice que se pare en el primer error
+_CONF_NAME = re.compile(r"[A-Za-z0-9_-]+")
 SYSTEM_PATH = ("/usr/local/sbin", "/usr/local/bin", "/usr/sbin", "/usr/bin", "/sbin", "/bin", "/snap/bin")
 
 DPKG = ("/usr/bin/dpkg",)
@@ -218,7 +221,7 @@ def package_programs(pkg: str) -> list[str]:
     """Los ejecutables que trae un paquete instalado."""
     from arx.modules import knownunits, pkgdb, provenance, rpmtrust
     if pkgdb.backend() == "rpm":
-        names = [f.path for h in rpmtrust._headers(pkg) for f in h.files()
+        names = [knownunits._placed(f.path.lstrip("/")) for h in rpmtrust._headers(pkg) for f in h.files()
                  if f.mode & 0o170000 == 0o100000 and f.mode & 0o111 and f.state == 0]
     else:
         names = [knownunits._placed(ln[34:]) for path in provenance._md5sums_files(pkg) for ln in cg._text(path).split("\n")
@@ -416,19 +419,33 @@ def _of_package(path: str) -> bool:
         if not pkg:
             return False
         if pkgdb.backend() != "rpm" and provenance.conffile_intact(path, pkg):
-            return provenance.signed_origin(pkg, installed_only=True)[0]
+            if not (good := provenance.signed_origin(pkg, installed_only=True)[0]) and provenance.origin_unknown(pkg):
+                raise Unknown(path)             # todavía no lo ha dicho el guardián (tpmusers.origins)
+            return good
         return tpmusers.verdict(path) is True
     except pkgdb.NoAnswer:
         raise Unknown(path) from None
 
 
-def deb_conf(paths=DEB_CONF) -> None:
-    """Refused si la configuración de dpkg lanza algo que no puso un paquete."""
+def deb_hooks(paths=DEB_CONF) -> list[str]:
+    """Los ficheros de configuración que lee dpkg (en su carpeta, los que se llaman como él quiere) que lanzan algo o cambian
+    dónde se instala, menos el de Arx."""
     home = [os.path.expanduser("~root/.dpkg.cfg")] if paths is DEB_CONF else []
-    for p in (*(f"{p}/{n}" if n else p for p in paths for n in (_names(p) if os.path.isdir(p) else [""])), *home):
+    out = []
+    for p in (*(f"{p}/{n}" if n else p for p in paths for n in (filter(_CONF_NAME.fullmatch, _names(p)) if os.path.isdir(p) else [""])),
+              *home):
         lines = [ln.strip() for ln in cg._text(p).split("\n")]
         odd = [ln for ln in lines if re.split(r"[=\s]", ln, maxsplit=1)[0].removeprefix("--") in DEB_OPTIONS]
-        if odd and not (p == OWN_CONF and set(odd) <= set(OWN_LINES)) and not _of_package(p):
+        if odd and not (p == OWN_CONF and set(odd) <= set(OWN_LINES)):
+            out.append(p)
+    return out
+
+
+def deb_conf(paths=DEB_CONF, brought=None) -> None:
+    """Refused si la configuración de dpkg lanza algo que no puso un paquete. `brought`: {ruta: digest} de lo que pone esta misma
+    instalación, ya comprobado."""
+    for p in deb_hooks(paths):
+        if not _is(p, (brought or {}).get(p, "")) and not _of_package(p):
             raise Refused(f"configuration: {p}")
 
 
@@ -469,10 +486,18 @@ def deb_order(argv: list[str], cwd: str) -> tuple[str, list[str]]:
     return kind, [os.path.realpath(f) for f in dict.fromkeys(out)]
 
 
+def _script_at(argv: list[str]) -> int | None:
+    """En la orden de un intérprete, dónde está el guion, si es uno de los gestores del sistema."""
+    at = next((n for n, a in enumerate(argv[1:4], 1) if a not in _PLAIN), None)
+    if at is None or not argv[at].startswith("/") or (me := _ident(argv[at])) is None:
+        return None
+    return at if any(_ident(p) == me for p in RPM_SCRIPTS) else None
+
+
 def rpm_order(argv: list[str], cwd: str) -> list[str]:
     """Los .rpm que nombra una orden de rpm o de dnf."""
     out = []
-    for a in argv[1:]:
+    for a in argv[1 if (at := _script_at(argv)) is None else at + 1:]:
         if a.partition("=")[0] in RPM_OPTIONS or a.startswith(("-D", "-E")) and len(a) > 2:
             raise Refused(f"option: {a}")
         if "://" in a:
@@ -560,6 +585,7 @@ class Installs:
         self.files = Files()
         self.now: dict[tuple[int, int], Install] = {}
         self.adopted: set[tuple[int, int]] = set()      # los que ya estaban apuntados al arrancar este gate
+        self.asked: set[tuple[int, int]] = set()        # los que avisaron de que van a empezar (Vouch.meet)
         self.busy = False                       # ¿tiene alguien uno de los cerrojos?
         self.ended: float | None = None
         self.steps: dict[tuple[str, str | None], bool | None] = {}
@@ -570,7 +596,7 @@ class Installs:
         self.warm_at = 0.0                      # no antes, según lo que costó la última vez
         self.later: dict[tuple[int, int], tuple[float, str, str]] = {}  # {gestor: (cuándo otra vez, su nombre, por qué)}
         self.unsure: set[tuple[str, str]] = set()
-        self.lock = threading.Lock()            # `steps`: los apunta el que lee los avisos, y los cierra este hilo
+        self.lock = threading.Lock()            # `steps` y `asked`: los apunta otro hilo, y los cierra este
         self.vouched = lambda _path: False      # ¿es un fichero que esta misma instalación acaba de poner?
 
     def adopt(self, pids) -> None:
@@ -582,10 +608,12 @@ class Installs:
 
     # -- quién es
     def candidates(self) -> list[int]:
-        """Quien tiene un cerrojo, y lo que lanza el que tiene el de apt: dpkg, desde antes de que coja el suyo."""
+        """Quien tiene un cerrojo, lo que lanza el que tiene el de apt (dpkg, desde antes de que coja el suyo) y los que avisaron."""
         held = holders(self.locks, self.proc)
         self.busy = bool(held)
-        return list(dict.fromkeys([*held, *(c for pid in held for c in children(pid, self.proc))]))
+        with self.lock:
+            asked = [pid for pid, _at in self.asked]
+        return list(dict.fromkeys([*held, *(c for pid in held for c in children(pid, self.proc)), *asked]))
 
     def kind(self, pid: int) -> tuple[str, str] | None:
         """(«deb» o «rpm», su nombre) si es uno de los gestores del sistema."""
@@ -601,9 +629,9 @@ class Installs:
         if not os.path.basename(_exe(self.proc, pid) or "").startswith(("python", "platform-python")):
             return None
         words = _words(f"{self.proc}/{pid}/cmdline")
-        script = next((a for a in words[1:4] if a not in _PLAIN), "")
-        found = next((p for p in RPM_SCRIPTS if script.startswith("/") and _ident(p) == _ident(script) is not None), None)
-        return ("rpm", os.path.basename(found)) if found else None
+        if (at := _script_at(words)) is None:
+            return None
+        return "rpm", next(os.path.basename(p) for p in RPM_SCRIPTS if _ident(p) == _ident(words[at]))
 
     def genuine(self, pid: int, name: str) -> None:
         from arx.modules import tpmusers
@@ -628,7 +656,7 @@ class Installs:
     def check_deb(self, i: Install, argv: list[str], cwd: str) -> None:
         from arx.modules import pkgseal
         kind, files = deb_order(argv, cwd)
-        deb_conf()
+        deb_conf(brought=self.contents)
         self.files.debs(files)
         for p in files:
             self.adds(i, p, deb_contents(self.files.get(p)))
@@ -716,7 +744,12 @@ class Installs:
 
     def look(self, now: float) -> None:
         """Los que siguen, con sus paquetes; y si ya no hay ninguno, el informe."""
-        for at in [at for at in {*self.now, *self.adopted, *self.later} if (st := _stat(self.proc, at[0])) is None or st[1] != at[1]]:
+        with self.lock:
+            asked = set(self.asked)
+        for at in [at for at in {*self.now, *self.adopted, *self.later, *asked} if (st := _stat(self.proc, at[0])) is None or
+                   st[1] != at[1]]:
+            with self.lock:
+                self.asked.discard(at)
             was = self.now.pop(at, None)
             self.adopted.discard(at)
             _when, name, why = self.later.pop(at, (0.0, "", ""))
@@ -927,18 +960,20 @@ class Wake:
         self.deaf = len(self.marks) < len(want)
 
     def wait(self, seconds: float) -> bool:
-        """¿Hubo algún aviso? Solo se atienden en reposo: con algo entre manos ya se mira cada poco."""
-        if self.deaf or seconds <= TICK_S:
+        """¿Hubo algún aviso? Los de los ficheros solo se atienden en reposo: con algo entre manos ya se mira cada poco. Si se le
+        llama, vuelve ya."""
+        if self.ends is None:
             time.sleep(min(seconds, TICK_S))
             return False
-        got = select.select([self.fd, self.ends[0]], [], [], seconds)[0]
+        short = self.deaf or seconds <= TICK_S
+        got = select.select([self.ends[0], *(() if short else (self.fd,))], [], [], min(seconds, TICK_S) if short else seconds)[0]
         for fd in got:
             try:
                 while os.read(fd, 65536):
                     pass
             except BlockingIOError:
                 pass
-        return bool(got)
+        return bool(got) and not short
 
 
 # ── el hilo ──────────────────────────────────────────────────────────────────
@@ -955,6 +990,8 @@ class Vouch:
         self.have: dict[bytes, int] | None = None       # lo que llevaba el mapa, hasta que se mire todo una vez
         self.started = False
         self.wake, self.soon = Wake(), float("-inf")
+        self.met: set[tuple[int, int]] | None = None    # los gestores ya mirados, con su respuesta en los mapas; None: no hay mapas
+        self.turn = threading.Condition()
 
     def ready(self) -> bool:
         """¿Hay mapas que llenar? La primera vez, lo que ya llevan."""
@@ -971,20 +1008,42 @@ class Vouch:
     def step(self, now: float) -> float:
         """Una vuelta; cuánto se espera hasta la siguiente."""
         if not self.ready():
+            self.answer(None)
             return IDLE_S
         self.installs.find()
         if now - self.ticked >= TICK_S:
             self.ticked = now
             self.tick(now)
         self.give()
+        self.answer({*self.installs.now, *self.installs.later})
         if self.installs.busy or now < self.soon:
             return FAST_S
         return TICK_S if self.pending() else IDLE_S
 
+    def meet(self, pid: int, limit: float = ASKED_S) -> bool:
+        """Desde otro hilo: el gestor de paquetes que lanzó a ese proceso va a empezar. Vuelve cuando se le haya mirado y conste
+        en los mapas, y dice si se hizo a tiempo."""
+        who = next((at for at in climb(pid, self.proc) if self.installs.kind(at[0])), None)
+        if who is None or self.met is None or not _root(self.proc, who[0]):
+            return False
+        with self.installs.lock:
+            if len(self.installs.asked) >= MAX_ASKED:
+                return False
+            self.installs.asked.add(who)
+        self.wake.call()
+        with self.turn:
+            self.turn.wait_for(lambda: self.met is None or who in self.met, limit)
+            return who in (self.met or ())
+
+    def answer(self, met) -> None:
+        with self.turn:
+            self.met = met
+            self.turn.notify_all()
+
     def pending(self) -> bool:
         """¿Hay una instalación en marcha o algo sin comprobar?"""
         i = self.installs
-        return bool(i.now or i.adopted or i.later or i.manager or self.during) or self.core.left() > 0 and (
+        return bool(i.now or i.asked or i.adopted or i.later or i.manager or self.during) or self.core.left() > 0 and (
             not self.programs.done or bool(self.programs.todo))
 
     def tick(self, now: float) -> None:

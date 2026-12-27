@@ -327,7 +327,9 @@ def groups() -> dict[str, list[str]]:
         "user_shell_init": [f"{h}/{n}" for h in sorted(glob.glob("/home/*")) for n in _USER_SHELL_FILES],
         "hosts": ["/etc/hosts"],
         # ── W9 (0.1.0): RHEL, Fedora, Amazon Linux ──
-        "rpm_repos": glob.glob("/etc/yum.repos.d/*.repo"),        # la cadena de confianza de dnf, como sources.list
+        # la cadena de confianza de dnf, como sources.list
+        "rpm_repos": [p for d in ("/etc/yum.repos.d", "/etc/distro.repos.d", "/usr/share/dnf5/repos.d",
+                                  "/etc/dnf/repos.override.d", "/usr/share/dnf5/repos.override.d") for p in glob.glob(d + "/*.repo")],
         "rpm_keys": glob.glob("/etc/pki/rpm-gpg/*"),              # una llave nueva hace «firmado» lo que firme
         "dnf_conf": ["/etc/dnf/dnf.conf", "/etc/yum.conf"],
         # código de dnf: corre como root en cada dnf (las órdenes de actions.d de libdnf5, también)

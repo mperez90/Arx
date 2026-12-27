@@ -372,7 +372,7 @@ class Kernel:
             return
         changes, known = self.progs[i]["changes"], any(self.maps[s["knobs"]].get(knob(bpflsm.KNOB_NEW_VALUE), b"")[:4])
         self.maps[s["judged"]][bytes(4)] = struct.pack("<IIII", self.NUMBER if changes else 0x111, int(changes or not known),
-                                                       i, 0)
+                                                       abs(i), 0)
 
     def all_progs(self):
         return [i for i in self.progs if i > 0]
@@ -409,6 +409,10 @@ class Kernel:
         return (self.flags.get(cg, 2) if self.at.get(cg) else 0), list(self.at.get(cg, []))
 
     def prog_fd(self, i):
+        if -i in self.progs:                 # el de `reference`, que sigue abierto
+            self.fds[fd := self.fd()] = -i
+            self.judge(-i)
+            return fd
         if i not in self.progs:
             raise bpflsm.BpfError(errno.ENOENT, "prog")
         fd = self.fd()
@@ -683,6 +687,20 @@ class InTheRoot(Fake):
         with mock.patch.object(self.k, "judge", side_effect=AssertionError):       # hecho: nada más que mirar
             self.clock += 10 * sysctlguard.JUDGE_EVERY_S
             self.g.round(True, s)
+
+    def test_another_program_asked_for_meanwhile(self):
+        other, load, turns = self.k.prog("otro", kind=23), self.k.prog_load, []
+
+        def and_another(*a, **kw):
+            got = load(*a, **kw)
+            self.k.judge(other)                     # otro hilo pide el suyo entre la carga y la lectura
+            turns.append(got[0])
+            return got
+        s = self.set_()
+        with mock.patch.object(bpflsm, "prog_load", and_another):
+            self.g.round(True, s)
+        self.assertEqual(len(turns), 1)
+        self.assertEqual((self.says(s, bpflsm.KNOB_NEW_VALUE), self.says(s, bpflsm.KNOB_OPEN_TO_ALL)), (self.k.NUMBER, 1))
 
     def test_the_next_gate_looks_again_before_letting_others_be_put(self):
         s = self.set_()

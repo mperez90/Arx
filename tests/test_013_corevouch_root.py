@@ -23,7 +23,7 @@ from unittest import mock  # noqa: E402
 
 sys.path[:0] = [os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "src")]
 
-from arx.modules import bpflsm, corevouch, kshield, pkgdb, pkgseal, provenance, rawdisk  # noqa: E402
+from arx.modules import bpflsm, corevouch, kshield, pkgdb, pkgseal, provenance, rawdisk, tpmusers  # noqa: E402
 from arx.modules import coreguard as cg  # noqa: E402
 
 PYTHON = os.path.realpath("/usr/bin/python3")
@@ -179,13 +179,14 @@ class AnInstallationAfterTheWeek(WithTheSet):
     """Reinstalar lo que mira los discos (lvm2 y el arranque), con los discos cerrados a todos."""
 
     def order(self, *argv):
+        env = {k: v for k, v in os.environ.items() if k not in corevouch.LOADS}     # sin el PYTHONPATH de estas pruebas
         r = subprocess.run(argv, capture_output=True, text=True, timeout=900, preexec_fn=logged_in, stdin=subprocess.DEVNULL,
-                           env={**os.environ, "DEBIAN_FRONTEND": "noninteractive", "LC_ALL": "C"})
+                           env={**env, "DEBIAN_FRONTEND": "noninteractive", "LC_ALL": "C"})
         return r.returncode, (r.stdout + r.stderr)[-1500:]
 
     def sealed(self):
-        """Lo que hay en un servidor con Arx antes de instalar nada: las llaves de los repositorios, fijadas, y el origen de
-        los gestores, dicho por el guardián al gate, que no lanza procesos."""
+        """Lo que hay en un servidor con Arx antes de instalar nada: las llaves de los repositorios, fijadas, y el origen de lo
+        que ejecuta dpkg, dicho por el guardián al gate, que no lanza procesos."""
         for p in (mock.patch.dict(os.environ, ARX_STATE_DIR=f"{self.dir}/state", ARX_CONFIG_DIR=f"{self.dir}/etc"),
                   mock.patch.dict(pkgseal._mem, sig=None, store=None), mock.patch.dict(provenance._told, pkgs={}),
                   mock.patch.object(pkgdb, "NO_PROCESSES", False)):
@@ -196,15 +197,42 @@ class AnInstallationAfterTheWeek(WithTheSet):
         began = time.monotonic()
         pkgseal.update(record=lambda _e: None, download=False)
         took = time.monotonic() - began
-        exes = {os.path.realpath(p) for p in (*corevouch.DPKG, *corevouch.RPMS, *corevouch.RPM_SCRIPTS, PYTHON,
-                                              "/usr/libexec/platform-python") if os.path.exists(p)}
-        packages = {o for o in pkgdb.owners(exes).values() if o}
-        told = {p.partition(":")[0]: provenance.signed_origin(p, installed_only=True)[0] for p in packages}
+        if pkgdb.backend() == "dpkg":
+            told = tpmusers.origins()
+            self.assertIn("dpkg", told)
+        else:
+            exes = {os.path.realpath(p) for p in (*corevouch.RPMS, *corevouch.RPM_SCRIPTS, PYTHON, "/usr/libexec/platform-python")
+                    if os.path.exists(p)}
+            told = {p: provenance.signed_origin(p, installed_only=True)[0] for p in pkgdb.owners(exes).values() if p}
         keys = len(pkgseal.anchor_certs(pkgseal.load()))
         said(f"sellar los paquetes: {took:.1f} s; llaves: {keys}; gestores: {told}")
         self.assertTrue(keys and told and all(told.values()), "sin sello: ¿lo impide un Arx en marcha en esta máquina?")
         provenance.tell_origins(told)
         pkgdb.NO_PROCESSES = True
+
+    def hook(self, vouch, stop):
+        """Donde manda dpkg, el gancho del paquete de Arx: antes de cada operación, espera a que se mire a ese dpkg."""
+        if not shutil.which("dpkg") or os.path.exists("/usr/lib/arx") or os.path.exists(corevouch.OWN_CONF):
+            return
+        asked = f"{self.dir}/asked"
+        for d in (asked, "/usr/lib/arx"):
+            os.mkdir(d, 0o755)
+        self.addCleanup(shutil.rmtree, "/usr/lib/arx", True)
+        self.addCleanup(lambda: os.path.exists(corevouch.OWN_CONF) and os.unlink(corevouch.OWN_CONF))
+        with open("/usr/lib/arx/dpkg-guard", "w", encoding="utf-8") as f:
+            f.write(f'#!/bin/sh\n: > "{asked}/$$"\nn=0\n'
+                    f'while [ -e "{asked}/$$" ] && [ $n -lt 100 ]; do sleep 0.1; n=$((n+1)); done\n')
+        os.chmod("/usr/lib/arx/dpkg-guard", 0o755)
+        with open(corevouch.OWN_CONF, "w", encoding="utf-8") as f:
+            f.write("\n".join(corevouch.OWN_LINES) + "\n")
+
+        def answer():
+            while not stop.wait(0.02):
+                for pid in os.listdir(asked):
+                    began = time.monotonic()
+                    self.met.append((vouch.meet(int(pid)), round(time.monotonic() - began, 2)))
+                    os.unlink(f"{asked}/{pid}")
+        threading.Thread(target=answer, daemon=True).start()
 
     def test_nothing_of_it_is_refused(self):
         if shutil.which("apt-get"):
@@ -246,6 +274,8 @@ class AnInstallationAfterTheWeek(WithTheSet):
         vouch.step = timed
         t = threading.Thread(target=vouch.run, args=(stop,), daemon=True)
         t.start()
+        self.met = []
+        self.hook(vouch, stop)
         try:
             time.sleep(3)
             self.assertNotEqual(self.order("dd", f"if={block}", "of=/dev/null", "count=1")[0], 0, "a los demás, cerrados")
@@ -264,7 +294,7 @@ class AnInstallationAfterTheWeek(WithTheSet):
                      f"{1000 * sum(mine) / len(mine):.2f} ms de procesador cada una ({1000 * max(mine):.0f} la que más)")
         said(f"{' '.join(packages)}: {len(seen)} procesos de gestor; contado: "
              f"{sorted({str(a.get('exe') or a['comm']) for a in got.values() if a.get('tx')})}; {events[:6]}; "
-             f"sin poder comprobarse a la primera: {sorted(later)}")
+             f"sin poder comprobarse a la primera: {sorted(later)}; el gancho de dpkg, (mirado, segundos): {self.met}")
         self.assertEqual([(w, k["refused"]) for w, k in events if k.get("refused")], [])
         self.assertTrue(seen, "el gestor no se reconoció")
         self.assertEqual(refused, [], text)

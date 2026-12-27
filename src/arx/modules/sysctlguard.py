@@ -578,7 +578,10 @@ class SysctlGuard:
                     fd = b.prog_load(reference(), 0, b"arx_reference", prog_type=PROG_TYPE,
                                      attach_type=b.BPF_CGROUP_SYSCTL)[0]
                 try:
-                    got = self._judge(fd)
+                    got, tries = self._judge(fd), JUDGE_TRIES
+                    while got is None and (tries := tries - 1):         # entre medias, alguien pidió otro: el suyo, otra vez
+                        b._close_quiet(prog_fd(describe(fd)["id"]))
+                        got = self._judge(fd)
                 finally:
                     b._close_quiet(fd)
                 if got is None or not got[0]:

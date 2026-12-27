@@ -534,7 +534,7 @@ class T3_Kd2IsNegotiatedWithTheWitnesses(unittest.TestCase):
         reply = {"ok": True, "agent": w.agent_id(pub), "witness": "viejo"}
         with mock.patch.object(w, "post", lambda *a, **k: dict(reply)):
             r = w.pair("https://viejo.test:8445", "ef" * 32, "123456")
-        self.assertTrue(r["ok"])
+        self.assertTrue(r["ok"], r)
         self.assertIn("0.1.2", r.get("warning", ""))
         with mock.patch.object(w, "post", lambda *a, **k: {**reply, "caps": ["kd2"]}):
             r = w.pair("https://nuevo.test:8445", "ef" * 32, "123456")
