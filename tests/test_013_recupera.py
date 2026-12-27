@@ -60,6 +60,8 @@ class ZfsHolds(unittest.TestCase):
         self.assertEqual(self.held, set())
 
     def test_the_guardian_lets_go_before_leaving(self):
+        for e in (recovery._go, recovery._wake, recovery._rush):         # las del proceso: que no lleguen a otra prueba
+            self.addCleanup(e.clear)
         with mock.patch.object(snapkeep, "let_go") as z, mock.patch("arx.modules.ransomware.let_go") as r:
             guard._leaving()
         self.assertEqual((z.call_count, r.call_count), (1, 1))
