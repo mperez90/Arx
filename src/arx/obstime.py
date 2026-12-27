@@ -231,7 +231,7 @@ class Own:
         if not isinstance(k.get("e"), str) or not k["e"] or o is None or b is None:
             self.epoch, self.base = secrets.token_hex(6), 0.0
         else:
-            self.epoch, self.base = k["e"][:32], o - b if boot >= b else o
+            self.epoch, self.base = k["e"][:32], o - b if boot >= b - ROUNDED else o
 
     def now(self) -> tuple[str, float]:
         return self.epoch, self.base + _readings()[1]

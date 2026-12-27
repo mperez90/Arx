@@ -5,6 +5,7 @@ import shutil
 os.environ["ARX_LANG"] = "es"
 
 import sys
+import tempfile
 import unittest
 import unittest.mock as mock
 from datetime import datetime, timedelta, timezone
@@ -100,6 +101,29 @@ class AutoTickFlow(unittest.TestCase):
             rm.assert_called_once()
             run.assert_not_called()  # cancelar NUNCA sella
         self.assertEqual(self.b.auto_state(), {})
+
+
+class TheTimerOfTheUnits(unittest.TestCase):
+    def removed(self, *there):
+        from arx.modules import service
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, True)
+        paths = {n: os.path.join(d, n) for n in ("AUTO_SERVICE_PATH", "AUTO_TIMER_PATH", "AUTO_TIMER_WANTS")}
+        for n in there:
+            with open(paths[n], "w", encoding="utf-8") as f:
+                f.write("[Unit]\n")
+        with mock.patch.multiple(service, **paths, _systemd_available=lambda: True, _is_root=lambda: True), \
+             mock.patch.object(service, "_seal_extra") as seal, mock.patch.object(service, "systemctl") as ctl:
+            service.remove_auto_timer()
+        self.assertEqual(seal.call_args.kwargs, {"add": False})
+        self.assertFalse(os.path.exists(paths["AUTO_SERVICE_PATH"]) or os.path.exists(paths["AUTO_TIMER_PATH"]))
+        return [c.args[0] for c in ctl.call_args_list]
+
+    def test_systemd_is_asked_only_about_a_timer_that_is_there(self):
+        self.assertEqual(self.removed(), [])
+        for n in ("AUTO_SERVICE_PATH", "AUTO_TIMER_PATH", "AUTO_TIMER_WANTS"):
+            with self.subTest(n):
+                self.assertEqual(self.removed(n), ["disable", "daemon-reload"])
 
 
 if __name__ == "__main__":

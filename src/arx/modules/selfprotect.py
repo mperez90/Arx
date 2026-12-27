@@ -11221,7 +11221,8 @@ class Keeper:
         if not isinstance(at, dict):
             return out
         epoch, now = self._seen_now()
-        gone = now - at["o"] if at.get("e") == epoch and type(at.get("o")) in (int, float) and at["o"] <= now else None
+        gone = now - at["o"] if at.get("e") == epoch and type(at.get("o")) in (int, float) else None
+        gone = max(0.0, gone) if gone is not None and gone >= -obstime.ROUNDED else None
         for name in ("apart", "breaks"):
             part = kept.get(name)
             if not isinstance(part, dict) or not part:
