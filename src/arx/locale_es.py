@@ -17280,4 +17280,8 @@ ES = {
         'muchas contraseñas malas desde una dirección de la que aún no se sabe si entra alguien: Arx todavía está aprendiendo quién usa este servidor, así que no se bloquea. Si es un programa tuyo, dale la contraseña nueva',
     'log and alert: Arx is still learning who logs in here, so the address is not blocked':
         'registrar y avisar: Arx todavía está aprendiendo quién entra aquí, así que la dirección no se bloquea',
+    'on more than {k} different targets ({n} of those times on the ones that came after them)':
+        'en más de {k} destinos distintos ({n} de esas veces, en los que vinieron después)',
+    'on {k} different targets':
+        'en {k} destinos distintos',
 }

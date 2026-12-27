@@ -6,6 +6,7 @@ funciones del núcleo que usan los programas de Arx.
     vm.put(CTX, struct.pack("<II", 1, 0))
     vm.run(codigo, CTX)      # lo que devuelve, con signo
 """
+import errno
 import struct
 
 M64 = (1 << 64) - 1
@@ -114,7 +115,10 @@ class VM:
             return self.live[(r[1], k)]
         if fn == 2:                                         # map_update_elem
             m = self.maps[r[1]]
-            m.items[self.get(r[2], m.key)] = self.get(r[3], m.value)
+            k = self.get(r[2], m.key)
+            if r[4] == 1 and k in m.items:                  # BPF_NOEXIST
+                return -errno.EEXIST
+            m.items[k] = self.get(r[3], m.value)
             return 0
         if fn == 5:
             return self.now

@@ -74,6 +74,8 @@ class ByteVM:
                 r[dst] = (r[dst] << imm) & self.M64
             elif op == 0x4F:
                 r[dst] |= r[src]
+            elif op == 0x57:
+                r[dst] &= imm & self.M64
             elif op == 0x37:
                 r[dst] //= imm
             elif op in (0x79, 0x61):
@@ -446,7 +448,7 @@ class TheExpectedTagsComeFromTheKernel(unittest.TestCase):
         g = bpflsm.SecretGuard(SET, {"who": 3, "files": 4, "pins": 5, "ids": 6, "occupied": 7, "tries": 8, "lead": 9,
                                      "gone": 10, **{n: 11 + i for i, n in enumerate(bpflsm.TREE_MAPS)}}, {}, False)
         loaded = {}
-        counter = iter(range(300, 400))
+        counter = iter(range(300, 550))
 
         def prog_load(insns, btf_id, name):
             fd = next(counter)

@@ -70,8 +70,8 @@ class Programs(unittest.TestCase):
         for k, v in vm.items(TRIES).items():
             who = struct.unpack("<I", k)[0]
             n, sig, target = struct.unpack_from("<QQQ", v)
-            self.assertEqual(who >> bpflsm.TRY_CLASS_SHIFT, sig)
-            out[(who & ((1 << bpflsm.TRY_CLASS_SHIFT) - 1), sig)] = (n, target)
+            self.assertEqual(who >> bpflsm.TRY_CLASS_SHIFT & bpflsm.TRY_CLASS_MASK, sig & bpflsm.TRY_CLASS_MASK)
+            out[(who & bpflsm.TRY_PID_MASK, sig)] = (n, target)
         return out
 
 

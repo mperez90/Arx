@@ -88,6 +88,8 @@ def _step(vm, insns, pc, r):
         r[dst] = (r[dst] << imm) & M64
     elif op == 0x4F:
         r[dst] |= r[src]
+    elif op == 0x57:
+        r[dst] &= imm & M64
     elif op == 0x37:
         r[dst] //= imm
     elif op in (0x79, 0x61):
