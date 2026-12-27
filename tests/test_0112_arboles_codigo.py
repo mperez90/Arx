@@ -222,7 +222,7 @@ class TheGateWritesThem(unittest.TestCase):
         self.k, self.now, self.alive, self.code, self.walks = k, 1000.0, {}, {b"k": 8}, 0
         self.dirs = k.__dict__["_code_dirs"] = mock.Mock(blind=False)
         self.dirs.changed.return_value = self.dirs.watch.return_value = False
-        for p in (mock.patch.object(selfprotect, "tree_roots", lambda: []),
+        for p in (mock.patch.object(selfprotect, "tree_roots", lambda make: []),
                   mock.patch.object(selfprotect, "tree_code", self.walk),
                   mock.patch.object(selfprotect, "_stat", lambda pid: self.alive.get(pid)),
                   mock.patch.object(selfprotect.time, "monotonic", lambda: self.now)):

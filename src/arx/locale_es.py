@@ -1056,6 +1056,10 @@ ES = {
     "against the baseline":
         "escrito dentro de la transacción del paquete firmado dueño de los ficheros; el contenido se sigue "
         "comparando con la línea base",
+    "{exe} opened {files} for writing and changed nothing":
+        "{exe} abrió {files} para escribir y no cambió nada",
+    "the files are as they were before it opened them, and nobody has them open for writing":
+        "los ficheros están como antes de que los abriera, y nadie los tiene abiertos para escribir",
     "auditd · identity: {line}":
         "auditd · identidad: {line}",
     "write/attribute change on an identity or privilege file":
@@ -13005,6 +13009,12 @@ ES = {
     "its incident log key was replaced from epoch {ep} on (by its gate)":
         "su llave del registro de incidentes se sustituyó desde la época {ep} (su gate)",
     # gatestop (3): los topes de las unidades de Arx y de los slices de encima, arx protect limits
+    "the DNS watch of the version of Arx before could not save its last state on the way out ({n} time(s)): it wrote it "
+    "in the way of that version":
+        "el vigía del DNS de la versión anterior de Arx no pudo guardar su último estado al irse ({n} vez/veces): lo "
+        "escribía como lo hacía esa versión",
+    "it is once, in an upgrade: the one of this version is already in its place and keeps its own":
+        "pasa una vez, en una actualización: el de esta versión ya está en su sitio y guarda el suyo",
     "systemd tried to apply limits to {file} outside a window of an Arx account; the kernel held it ({n} time(s)): Arx "
     "keeps the ones its unit declares":
         "systemd intentó aplicar topes a {file} fuera de una ventana de una cuenta de Arx; el núcleo lo retuvo ({n} "

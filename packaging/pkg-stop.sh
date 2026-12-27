@@ -80,6 +80,36 @@ arx_gate_settled() {
   done
 }
 
+# The gate of 0.1.3rc1 passes the set on only through the guardian that comes after it: from that version the gate stays
+# in its place until the new guardian is registered in the set, and only then does it leave for the new one. So the set
+# is never left without someone registered and alive, and each one is judged by the same checks as always
+ARX_GATE_FOLLOWS=/run/arx/package-gate-follows
+# arx_gate_waits VERSION: 0 if the gate that runs is one of those (deb or rpm spelling) and there is a set to pass on
+arx_gate_waits() {
+  case "$1" in 0.1.3~rc1|0.1.3~rc1[-+]*|0.1.3-0.rc1|0.1.3-0.rc1.*) ;; *) return 1 ;; esac
+  [ "$(systemctl show -p ActiveState --value arx-gate.service 2>/dev/null)" = active ] || return 1
+  for arx_set in /sys/fs/bpf/arx-sec-*; do
+    [ -d "$arx_set" ] && return 0
+  done
+  return 1
+}
+# arx_gate_follow: with the new guardian already started, the gate that stayed gives way to the new one. A gate that no
+# longer counts this transaction as its own (it began long before) hears it again from the guardian, which leaves for a
+# moment
+arx_gate_follow() {
+  arx_gate_settled
+  if ! arx_stop_unit arx-gate.service; then
+    : > /run/arx/planned-stop
+    arx_stop_unit arx.service && arx_stop_unit arx-gate.service || true
+    rm -f /run/arx/planned-stop
+  fi
+  arx_unit_gone arx-gate.service && arx_rc=0 || arx_rc=1
+  systemctl start arx-gate.service 2>/dev/null || arx_rc=1
+  systemctl start arx.service 2>/dev/null || arx_rc=1
+  [ "$arx_rc" = 0 ] || return 1
+  rm -f "$ARX_GATE_FOLLOWS"
+}
+
 # arx_stop_verdict: before stopping anything, what the running guardian will decide when this package asks
 # it to stop (the installed Arx works it out the same way it does). 0: it will leave; 3: it will refuse (the reason, with
 # the command that allows it, is already on stderr); anything else: it could not be told (the guardian decides)

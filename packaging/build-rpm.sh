@@ -243,6 +243,11 @@ if [ -d /run/systemd/system ] && { [ "\$1" -ge 2 ] || [ -f /etc/systemd/system/a
       refuse "arx: Arx's gate is under self-protection; open the window first:  sudo arx protect unlock"
     fi
   fi
+  if [ "\$guard_left" = 1 ] && arx_gate_waits "\${OLD:-}"; then
+    : > "\$ARX_GATE_FOLLOWS"     # lo releva el %%post, con el guardián nuevo ya en marcha
+    exit 0
+  fi
+  rm -f "\$ARX_GATE_FOLLOWS"
   arx_gate_settled
   TR=""; command -v timeout >/dev/null 2>&1 && TR="timeout -k 5 200"
   if [ -n "\$OLDGATE" ] && command -v python3 >/dev/null 2>&1 \\
@@ -296,6 +301,7 @@ if [ -n "\$CHANGED" ]; then
   done
 fi
 MARK=/run/arx/package-upgrade-active
+@ARX_PKG_STOP@
 # 0.1.2 (U1): los ficheros que vigila el gate, a la forma que lee el cargador estricto, ANTES de cualquier otra orden
 # de la versión nueva (refresh-maintenance ya lee config.json). Lo que no se pueda pasar se dice aquí.
 if [ -d /etc/arx ]; then
@@ -311,6 +317,9 @@ if [ -d /run/systemd/system ] && [ -f /etc/systemd/system/arx.service ]; then
     if systemctl start arx.service; then rm -f "\$MARK"; else
       echo "arx: arx.service did not start after the upgrade; fix it and start it" >&2
     fi
+  fi
+  if [ -f "\$ARX_GATE_FOLLOWS" ] && ! arx_gate_follow; then
+    echo "arx: Arx's gate is still the one of the version before; restart it with the window open:  sudo arx protect unlock && sudo systemctl restart arx-gate" >&2
   fi
 fi
 rm -f /run/arx/package-transaction
@@ -482,7 +491,7 @@ for t in (helpers, recovery):
     assert "%" not in t and "`" not in t
 with open(path, encoding="utf-8") as f:
     text = f.read()
-assert text.count("@ARX_PKG_STOP@\n") == 3 and text.count("@ARX_RECOVERY_CHECK@\n") == 1
+assert text.count("@ARX_PKG_STOP@\n") == 4 and text.count("@ARX_RECOVERY_CHECK@\n") == 1
 with open(path, "w", encoding="utf-8") as f:
     f.write(text.replace("@ARX_PKG_STOP@\n", helpers).replace("@ARX_RECOVERY_CHECK@\n", recovery))
 PY

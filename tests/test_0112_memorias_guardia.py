@@ -25,6 +25,7 @@ REVIEWED = {
     "modules.selfprotect:_in_force_cache": "lo avalado por el gate, por la firma de config.json y su generación; sin "
                                            "respuesta se reintenta con espera creciente y no se guarda nada",
     "modules.selfprotect:_unit_code_seen": KEYED,
+    "modules.selfprotect:_limits_seen": KEYED,
     "modules.doors:_cache": KEYED,
     "modules.profile:_kind_cache": "cómo está hecha una instancia, solo la que systemd contestó; la que no, falta",
     "modules.tablewatch:_seen": STATE,

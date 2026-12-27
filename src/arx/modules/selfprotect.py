@@ -615,11 +615,24 @@ TREE_PERMITTED_EXITS = ("off", "remove", "window", "package")   # las salidas de
 _ROOT_SEEN: dict = {}        # ruta → (st_dev, st_ino, dispositivo del núcleo): mientras sea la misma carpeta, no se abre
 
 
-def tree_roots() -> list[tuple[int, int, int]]:
+def _root_stat(p: str, make: bool):
+    """os.stat(p). Con `make`, el temporal de un árbol que aún no lo tiene se hace antes (0700): así el gate lo da a los
+    programas con los demás, y lo primero que una orden de Arx escribe en ese árbol ya sale de un sitio que conocen."""
+    try:
+        return os.stat(p)
+    except FileNotFoundError:
+        if not make:
+            raise
+    os.mkdir(p, 0o700)
+    return os.stat(p)
+
+
+def tree_roots(make: bool = False) -> list[tuple[int, int, int]]:
     """Las raíces que guardan los programas de los árboles de Arx, como (inodo, dispositivo del núcleo, clase): los árboles
     de Arx (/etc/arx, el directorio de estado, /usr/lib/arx), los directorios de unidades de systemd, el temporal de
     cada árbol (<raíz>/.arx-tmp) y, al final, el directorio de estado otra vez como TREE_STATE (donde vive lo que no
-    tiene copia sellada). Lo que no está, no va (un árbol que aún no existe no ocupa sitio)."""
+    tiene copia sellada). Lo que no está, no va (un árbol que aún no existe no ocupa sitio); con `make` (el gate), el
+    temporal de los dos árboles donde escriben las órdenes de Arx se hace si falta."""
     from arx.modules import bpflsm
     trees = [str(config.standing_config_dir()), str(config.standing_state_dir()), "/usr/lib/arx"]
     out: list[tuple[int, int, int]] = []
@@ -628,7 +641,7 @@ def tree_roots() -> list[tuple[int, int, int]]:
                         (bpflsm.TREE_STATE, [str(config.standing_state_dir())])):
         for p in paths:
             try:
-                st, seen = os.stat(p), _ROOT_SEEN.get(p)
+                st, seen = _root_stat(p, make and kind == bpflsm.TREE_TMP and p != "/usr/lib/arx/.arx-tmp"), _ROOT_SEEN.get(p)
                 if seen is not None and seen[:2] == (st.st_dev, st.st_ino):
                     out.append((st.st_ino, seen[2], kind))
                     continue
@@ -2708,6 +2721,44 @@ def _candidates(unit: str, times: tuple | None = None) -> list[int]:
     return [pid for _start, pid in sorted(strict or lenient)]
 
 
+def _not_this_launch(pid: int, times: tuple) -> bool:
+    """¿Consta que ese proceso no lo lanzó systemd en este arranque de la unidad? Las dos razones de `_candidates` que no
+    cambian mientras el proceso vive (su padre y su comienzo), leídas otra vez. Si ya no está, no consta."""
+    st = _stat(pid)
+    if not st:
+        return False
+    return st[0] != 1 or times[0] is not None and st[1] / _clk_tck() < times[0] - LAUNCH_SLACK_S
+
+
+def _seen_late(unit: str, claimed: int, times: tuple) -> bool:
+    """El que nombra systemd no salió en la lista de `_candidates`, pero ahora lleva la orden de la unidad y nada dice
+    que no sea de este lanzamiento: nació o hizo su exec mientras se miraba. La pregunta siguiente lo ve entero."""
+    return _stat(claimed) is not None and _looks_like_arx(claimed, unit) \
+        and claimed not in _refused.get(unit, {}) and not _not_this_launch(claimed, times)
+
+
+def _standing_by(unit: str, kept: int, claimed: int) -> bool:
+    """¿Es `claimed` el siguiente de verdad? systemd volvió a lanzar la unidad con el anterior (`kept`) aún en marcha: el
+    nuevo es Arx, nació con este lanzamiento y espera a que el otro se vaya. Si el aceptado es de este lanzamiento, o el
+    que nombra systemd no lo es o no es Arx, no."""
+    if _systemd_newborn(claimed):
+        return True                                    # aún sin exec: se sabe en la comprobación siguiente
+    times, anchor = _unit_times(unit), _launch_anchor(unit)
+    st = _stat(claimed)
+    if st is None:
+        return _gone(claimed)
+    if st[0] != 1 or _not_this_launch(claimed, times) or _born_early(claimed, times, anchor) \
+            or not _born_early(kept, times, anchor) or not _looks_like_arx(claimed, unit):
+        return False
+    why, refused = _refusal(claimed, unit), _refused.setdefault(unit, {})
+    if why == arxprog.PENDING:
+        refused[claimed] = why                         # sin respuesta mucho rato, se dice (_identity_events)
+        return True
+    if refused.get(claimed) == arxprog.PENDING:
+        del refused[claimed]
+    return why in (None, arxprog.GONE)
+
+
 def _untie(unit: str, cands: list[int], claimed: int) -> list[int]:
     """Con varios candidatos: fuera los que no están en el cgroup de la unidad, salvo el que nombra systemd y el que ya
     estaba comprobado. Si así no queda nadie, los de antes."""
@@ -2866,7 +2917,8 @@ def _main_pid(unit: str, now: float | None = None) -> int | None:
             if now - asked >= MAIN_RECHECK_S:
                 claimed = _systemd_main(unit)
                 _main_cache[unit] = (pid, start, now)
-                if claimed and claimed != pid and not _finishing(unit, claimed):
+                if claimed and claimed != pid and not _finishing(unit, claimed) \
+                        and not _standing_by(unit, pid, claimed):
                     _forged[unit] = claimed        # N1: systemd dice otro mientras el aceptado vive
                 else:
                     _forged.pop(unit, None)
@@ -2916,13 +2968,14 @@ def _main_pid(unit: str, now: float | None = None) -> int | None:
     if cands:
         _ambiguous[unit] = cands                   # dos que pueden ser Arx, o uno de antes del lanzamiento: la duda
         _doubt[unit] = "early" if early else "many"
-        forged = claimed not in cands
+        forged = claimed not in cands and not _seen_late(unit, claimed, times)
     else:
         _ambiguous.pop(unit, None)                 # nadie: rearrancando (aún sin exec), otro ExecStart o un falso de antes
         _doubt.pop(unit, None)
         refused = _refused.setdefault(unit, {})
         carries = _stat(claimed) is not None and _looks_like_arx(claimed, unit)
-        forged = carries and claimed not in refused                              # parece Arx, pero es de antes
+        # parece Arx y no se tomó: solo es un falso si consta por qué (es de antes, o no lo lanzó systemd)
+        forged = carries and claimed not in refused and not _seen_late(unit, claimed, times)
         if not carries and _stat(claimed) is not None and _age(claimed) >= NEWBORN_S and not _leaving(unit, claimed, now):
             got = _exe_argv(claimed)
             if got is not None and got[1] or not _leaving(unit, claimed, now):      # pudo empezar a irse mientras se miraba
@@ -3685,6 +3738,20 @@ def arx_cgfiles(root: str = CGROUP, now: float | None = None, writer_mode: str |
 _cgfiles_view: dict = {"units": (), "verified": False, "real": False, "why": None, "core": ()}
 
 
+# Los topes de las unidades de Arx y de su slice que este proceso ha recorrido: {inodo: «unidad/fichero»}. Lo que se le
+# negó a systemd sobre uno se lee después, cuando ese cgroup puede haberse ido ya (el relevo, el gate de antes); el
+# número de un cgroup no se vuelve a dar mientras la máquina está encendida.
+LIMITS_KEEP = 256
+_limits_seen: dict[int, str] = {}
+
+
+def _note_limit(ino: int, name: str) -> None:
+    if ino not in _limits_seen:
+        while len(_limits_seen) >= LIMITS_KEEP:
+            del _limits_seen[next(iter(_limits_seen))]
+        _limits_seen[ino] = name
+
+
 def _arx_cgfiles(root: str, writer_mode: str | None = None) -> dict[int, int]:
     """cgvista: desde la raíz del árbol, sin cruzar montajes; lo que se vio queda en _cgfiles_view (qué directorios de
     unidad, y si la vista se pudo comprobar con openat2) para que el gate no quite nada con una vista cambiada."""
@@ -3723,6 +3790,8 @@ def _arx_cgfiles(root: str, writer_mode: str | None = None) -> dict[int, int]:
                             except OSError:
                                 continue
                             out[ino] = bpflsm.ROLE_LIMITS if name in bpflsm.CG_ATTR_FILES else role
+                            if out[ino] == bpflsm.ROLE_LIMITS:
+                                _note_limit(ino, f"{unit}/{name}")
                             if top:
                                 core.add(ino)
             for name in ("cgroup.kill", "cgroup.freeze"):
@@ -3757,9 +3826,11 @@ def _cg_caps_above(r, base: str, out: dict, writer_mode: str | None, own: bool =
     if own and base:
         for name in bpflsm.CG_ATTR_FILES:
             try:
-                out.setdefault(r.stat(_rel(d, name)).st_ino, bpflsm.ROLE_LIMITS)
+                ino = r.stat(_rel(d, name)).st_ino
             except OSError:
                 continue
+            if out.setdefault(ino, bpflsm.ROLE_LIMITS) == bpflsm.ROLE_LIMITS:
+                _note_limit(ino, f"{os.path.basename(d)}/{name}")
         d = d.rpartition("/")[0]
         if not d:
             return
@@ -4258,6 +4329,7 @@ def arx_procs(root: str = CGROUP) -> dict[int, int]:
     return out
 
 
+WATCH_LEFT_S = 60.0    # lo que el gate recuerda a un vigía del DNS que ya no está (_watch_kept)
 PROCS_AGAIN_S = 10.0   # aunque no haya nacido ningún proceso, cada cuánto se recorren otra vez los descendientes de Arx
 
 
@@ -5533,7 +5605,7 @@ class Keeper:
                 put["store"] = sec.set_store(tree_store())
             if "tx" in fds:
                 self._sync_tx()
-            roots = tree_roots()
+            roots = tree_roots(make=True)
             if "code" in fds:
                 self._sync_code(put, roots)
             if roots != put.get("roots") and sec.set_roots(roots):
@@ -7271,12 +7343,15 @@ class Keeper:
     def _arx_procs(self) -> dict[int, int]:
         """arx_procs. Los descendientes se recorren (cada hilo de cada proceso, en /proc) solo si ha nacido alguien en el
         sistema desde la vez anterior, o si el proceso principal de una unidad es otro."""
-        from arx.modules import procid
+        from arx.modules import bpflsm, procid
         now, born = time.monotonic(), procid.births()     # antes de mirar: lo que nazca entre medias se ve la vez siguiente
         of = (born, [(_main_pid(unit), tuple(_ambiguous.get(unit) or ())) for unit, _role in PROTECTED_UNITS])
         seen = self.__dict__.setdefault("_procs_seen", {"of": None, "at": -1e18, "procs": {}})
         if born is None or of != seen["of"] or now - seen["at"] >= PROCS_AGAIN_S:
             seen.update(of=of, at=now, procs={p: (role, st[1]) for p, role in arx_procs().items() if (st := _stat(p))})
+            watch = {p: now for p, (role, _start) in seen["procs"].items() if role == bpflsm.ROLE_WATCH}
+            old = {p: t for p, t in self.__dict__.get("_watch_seen", {}).items() if now - t <= WATCH_LEFT_S}
+            self.__dict__["_watch_seen"] = dict(list({**old, **watch}.items())[-8:])
             return {p: role for p, (role, _start) in seen["procs"].items()}
         return {p: role for p, (role, start) in seen["procs"].items() if (st := _stat(p)) and st[1] == start}   # y no otro con su pid
 
@@ -9684,22 +9759,41 @@ class Keeper:
         for k in [k for k in there if k not in known][:READERS_MAX]:
             known.setdefault(k, (time.monotonic(), secretreads.look(there[k], getattr(rl, "scripts", None))))
 
+    def _guards_gone(self) -> set[tuple[int, int, int]]:
+        """Los guardianes que este gate aceptó, que ya no viven y de los que aún no se ha leído lo último."""
+        read = self.__dict__.setdefault("_guards_read", set())
+        read &= (seen := _guards_seen())
+        return {g for g in seen - read if (st := _stat(g[0])) is None or st[1] != g[1]}
+
+    def _tried_alive(self, lost: bool) -> set[int]:
+        """Los pid de los que lo que quede sin apuntar lo hizo un guardián de este gate, en vida. readerlog no apunta a
+        quien está registrado (el guardián lo está hasta que termina) y sí a cualquier otro: con el programa puesto desde
+        el repaso anterior y sin nada desalojado, lo que no apuntó es del guardián. Vale hasta el primer repaso tras su
+        final (_guards_gone): lo que llegue después con ese pid es de otro."""
+        rl, before = getattr(self, "rl", None), self.__dict__.get("_rl_read")
+        self._rl_read = None if lost or getattr(self, "rl_why", None) else rl
+        if self._rl_read is None or rl is not before:
+            return set()
+        return {g[0] for g in _guards_seen() - self.__dict__.get("_guards_read", set())}
+
     def _who_tried(self, tried: list[dict]) -> list[dict]:
         """Los intentos de abrir lo guardado, cada uno con quien lo hizo según el núcleo (readerlog). Un proceso que hizo
         exec entre dos intentos son dos programas: un evento por cada uno. Lo que el núcleo no apuntó va sin decir de
         quién es, aunque el proceso siga ahí."""
         from arx.modules import bpflsm, readerlog, secretreads
         now, wall = time.monotonic(), time.time()
+        lost = False
         try:
             got = self.rl.take() if getattr(self, "rl", None) is not None else {}
         except OSError:
-            got = {}
+            got, lost = {}, True
         # se apunta antes de negar: puede quedar algo cuyo intento sale en el repaso siguiente
         left = list(getattr(self, "_reads_left", None) or ()) + [(now, k, r) for k, r in got.items()]
         known = self.__dict__.setdefault("_readers", {})
         codes = tuple(getattr(self, "totp_inode", None) or ())[1:]
         names = getattr(self, "_key_names", None) or {}
         guards = _guards_seen() | self._guards_that_were() if left else set()
+        alive = self._tried_alive(lost or len(got) >= readerlog.KEEP // 8)
         out = []
         for a in tried:
             base = {"at": wall, "action": "self_denied", "sender": a["sender"], "uid": a.get("uid"), "sig": a["sig"]}
@@ -9719,7 +9813,9 @@ class Keeper:
                 out.append({**base, "comm": r["comm"], "exe": None, **known[k][1], "n": part, "target": r["ino"],
                             "codes": r["class"] == readerlog.CODES, "file": names.get(r["ino"]),
                             "tried": wall - max(0.0, now - r["ktime"] / 1e9)})
-            if n:
+            if n and a["sig"] == bpflsm.SECRET_MARK and a["sender"] in alive:
+                self.left_guard_tries = int(getattr(self, "left_guard_tries", 0) or 0) + n
+            elif n:
                 out.append({**base, "comm": a.get("comm") or _comm(a["sender"]), "exe": _exe(a["sender"]), "n": n,
                             "target": a["target"], "codes": (a["target"],) == codes, "file": names.get(a["target"])})
         self._reads_left = [x for x in left if x[2]["n"] and now - x[0] < READS_KEEP_S]
@@ -10416,6 +10512,36 @@ class Keeper:
                 return [mgr, born]
         return None
 
+    def _limit_tried(self, a: dict) -> str | None:
+        """El tope de Arx («unidad/fichero») que systemd no pudo poner, o None si ese intento no es eso. H2: "" si fue en el
+        daemon-reload de la transacción del paquete que avaló el gate: se cuenta, sin aviso. Se mira al leerlo, que
+        quien hace el aviso puede llegar cuando ese cgroup ya no está."""
+        if a["sig"] != 254 or a["sender"] != 1:
+            return None
+        limit = _unit_limit(a.get("target"))
+        if limit and self.vouched_package_tx():
+            self.pkg_limits_quiet = int(getattr(self, "pkg_limits_quiet", 0) or 0) + int(a.get("n") or 1)
+            return ""
+        return limit
+
+    def _watch_kept(self, a: dict) -> bool:
+        """¿Es el vigía del DNS de la versión de antes, que al irse guardaba su estado como lo hacía ella (un temporal
+        junto al fichero, no en el .arx-tmp)? Los dos a la vez: un proceso que el gate tuvo por el vigía hace menos de
+        WATCH_LEFT_S, y un fichero que es el estado de ese vigía o su temporal con el pid de ese proceso."""
+        if a["sig"] != _tree_mark() or not isinstance(a.get("target"), int):
+            return False
+        seen = self.__dict__.get("_watch_seen", {}).get(a["sender"])
+        if seen is None or time.monotonic() - seen > WATCH_LEFT_S:
+            return False
+        from arx.modules import dnsearly
+        d, own = str(config.standing_state_dir()), f".{dnsearly.STORE}.{a['sender']}."
+        try:
+            with os.scandir(d) as it:
+                return any(x.inode() == a["target"] for x in it if x.name == dnsearly.STORE
+                           or x.name.startswith(own) and x.name.endswith(".tmp"))
+        except OSError:
+            return False
+
     def vouched_package_tx(self) -> bool:
         """¿Sigue en marcha la transacción del paquete de Arx que avaló un gate (el de antes, o este)? El mismo gestor,
         con el mismo comienzo, que anotó en el conjunto. Ningún fichero de /run ni ningún tiempo lo dice."""
@@ -10464,12 +10590,16 @@ class Keeper:
                 got = []
             soft = not getattr(self.sg, "tpm_strict", True)
             for a in got:
+                limit = self._limit_tried(a)
+                if limit == "":
+                    continue
                 if a["sig"] in secretreads.MARKS:
                     tried.append(a)
                     continue
                 out.append({"at": time.time(), "action": "self_denied", "sender": a["sender"],
                             "comm": a.get("comm") or _comm(a["sender"]), "exe": _exe(a["sender"]), "uid": a.get("uid"),
                             "sig": a["sig"], "n": a["n"], "target": a["target"],
+                            **({"limit": limit} if limit else {}),
                             **({"soft": True} if a["sig"] == bpflsm_dev_mark() and soft else {}),
                             **({"shutdown": True} if a["sender"] == 1 and a["sig"] == bpflsm.CG_MARK
                                and self._in_shutdown() else {})})
@@ -10478,6 +10608,7 @@ class Keeper:
             out += [{"at": time.time(), "action": "self_denied", "sender": a["sender"],
                      "comm": a.get("comm") or _comm(a["sender"]), "exe": _exe(a["sender"]), "uid": a.get("uid"),
                      "sig": a["sig"], "n": a["n"], "target": a["target"]} for a in cg.attempts()]
+        gone = self._guards_gone()          # antes de leer: lo que hicieron en vida está ya apuntado
         if self.sec is not None:     # los del conjunto fijado: también los de mientras el gate estaba parado
             try:
                 got = self.__dict__.pop("_attempts_carry", []) + self.sec.attempts()
@@ -10488,15 +10619,10 @@ class Keeper:
             # revisión R3: las sondas del guardián antes de irse (las trae el relevo) se descuentan una vez, la primera
             # vez que se lee lo acumulado, y la lista se vacía: un pid que se vuelva a ocupar no queda sin aviso
             probes, self._probe_ok = set(getattr(self, "_probe_ok", ()) or ()), set()
-            pkg_tx = None
             for a in got:
-                if a["sig"] == 254 and a["sender"] == 1 and _unit_limit(a.get("target")):
-                    # H2: los topes de las unidades de Arx que systemd vuelve a poner en el daemon-reload de la
-                    # transacción del paquete que avaló el gate: se cuentan, sin aviso. Fuera de ella, el aviso de siempre
-                    pkg_tx = self.vouched_package_tx() if pkg_tx is None else pkg_tx
-                    if pkg_tx:
-                        self.pkg_limits_quiet = int(getattr(self, "pkg_limits_quiet", 0) or 0) + int(a.get("n") or 1)
-                        continue
+                limit = self._limit_tried(a)
+                if limit == "":
+                    continue
                 if a["sender"] in probes and a["sig"] == bpflsm.MAPW_MARK:
                     probes.discard(a["sender"])
                     a = {**a, "n": a["n"] - 1}
@@ -10531,10 +10657,13 @@ class Keeper:
                 out.append({"at": time.time(), "action": "self_denied", "sender": a["sender"],
                             "comm": a.get("comm") or _comm(a["sender"]), "exe": exe, "uid": a.get("uid"),
                             "sig": a["sig"], "n": a["n"], "target": a["target"],
+                            **({"limit": limit} if limit else {}),
+                            **({"watch_state": True} if self._watch_kept(a) else {}),
                             **({"relay_cg": True} if a.get("relay_cg") else {}),
                             **({"exe_id": _exe_ident(a["sender"], exe)} if a["sig"] == bpflsm.SECRET_MARK else {})})
             out += _tries_full(self.sec)
         out += self._who_tried(tried)
+        self.__dict__.setdefault("_guards_read", set()).update(gone)
         if self.mg is not None or self.kc is not None:
             try:
                 got = self.mg.attempts() if self.mg is not None else []
@@ -17411,7 +17540,7 @@ def _unit_limit(target, root: str | None = None) -> str | None:
                 return f"{os.path.basename(root.rstrip('/'))}/{name}"
         except OSError:
             continue
-    return None
+    return _limits_seen.get(target)            # su cgroup ya no está
 
 
 def _cgroup_inodes(files) -> set:
@@ -17612,14 +17741,22 @@ def findings(events: list[dict]) -> list[dict]:
                                      "«Failed to thaw slice»: it is expected", slice=_slice_thaw(e.get("target")),
                                      n=e.get("n")),
                         "fp_key": f"self_tamper|slice_thaw|{int(float(e.get('at') or 0)) // 86400}"})
-        elif a == "self_denied" and e.get("sig") == 254 and e.get("sender") == 1 and _unit_limit(e.get("target")):
+        elif a == "self_denied" and e.get("watch_state"):
+            out.append({"sev": "info", "kind": "self_tamper",
+                        "detail": tr("the DNS watch of the version of Arx before could not save its last state on the way "
+                                     "out ({n} time(s)): it wrote it in the way of that version", n=e.get("n")),
+                        "why": tr("it is once, in an upgrade: the one of this version is already in its place and keeps "
+                                  "its own"),
+                        "fp_key": f"self_tamper|watch_state|{int(float(e.get('at') or 0)) // 86400}"})
+        elif a == "self_denied" and e.get("sig") == 254 and e.get("sender") == 1 \
+                and (e.get("limit") or _unit_limit(e.get("target"))):
             # systemd vuelve a aplicar los topes de las unidades de Arx (daemon-reload, set-property): fuera de una
             # ventana el núcleo se lo niega y valen los que declara su unidad (un drop-in ajeno lo quita el guardián
             # y se dice en crítico, keep_units). Dicho una vez al día
             out.append({"sev": "info", "kind": "self_tamper",
                         "detail": tr("systemd tried to apply limits to {file} outside a window of an Arx account; the "
                                      "kernel held it ({n} time(s)): Arx keeps the ones its unit declares",
-                                     file=_unit_limit(e.get("target")), n=e.get("n")),
+                                     file=e.get("limit") or _unit_limit(e.get("target")), n=e.get("n")),
                         "why": tr("to change the limits of Arx's units: arx protect limits (with an Arx account)"),
                         "fp_key": f"self_tamper|unit_limits|{int(float(e.get('at') or 0)) // 86400}"})
         elif a == "self_denied" and e.get("shutdown") and e.get("sender") == 1:   # gate-vuelve (5)

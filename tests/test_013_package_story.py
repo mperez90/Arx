@@ -578,6 +578,9 @@ class Story(StoryBase):
         inside = [True]
         self.patch(pkgtx, "transaction", lambda n, ts: {} if inside[0] else None)
         self.assertEqual(pkgstory._program(link, {"redis-tools"}), "ok")
+        # la unidad de otro paquete lo ejecuta: vale como cualquier programa intacto de un paquete, si no se cambió después
+        self.assertEqual(pkgstory._program(link, {"other"}), "ok")
+        self.patch(pkgstory, "LINK_LAID_S", -1.0)
         self.assertEqual(pkgstory._program(link, {"other"}), "no")
         self.strict[real] = "no"
         self.assertEqual(pkgstory._program(link, {"redis-tools"}), "no")

@@ -34,6 +34,7 @@ PORT_AFTER_S = 600.0    # y un puerto: el servicio arranca al instalarse, o ense
 SETTLE_S = 45.0         # tras cerrar, lo que tardan en verse servicio y puerto
 HOLD_S = 300.0          # un aviso que sale una sola vez espera como mucho esto a que se decida
 MAX_RUNS, MAX_PORTS, MAX_HELD, MAX_NAMED = 32, 128, 64, 4
+MOVER_AGAIN_S = 3600.0   # lo que tarda en volver a preguntar de quién es un puerto que no pudo atribuir a un servicio
 KIND = "package_installed"
 KIND_GONE = "package_removed"
 _GONE = frozenset({"remove", "purge", "erase", "erased", "obsolete", "obsoleted"})   # las acciones que quitan
@@ -255,19 +256,29 @@ def _file(path: str, packages) -> str:
     return guard._pkg_file_strict(path)
 
 
+LINK_LAID_S = 600.0        # lo que tarda como mucho un paquete en poner un enlace después del fichero al que lleva
+
+
 def _program(path: str, packages) -> str:
     """Lo que ejecuta una unidad. Un enlace (redis-server → redis-check-rdb) vale si lo puso la instalación en su propia
     transacción y lleva a un fichero de ella."""
     from arx.modules import guard, pkgtx, provenance
     if not os.path.islink(path):
         return guard._pkg_file_strict(path)
+    real = os.path.realpath(path)
     try:
         pkg = provenance.package_of(path)
+        # el de otro paquete, que lleva a un fichero de ese mismo paquete y se puso a la vez que él: /sbin/modprobe → kmod
+        if pkg and pkg.partition(":")[0] not in packages and provenance.package_of(real) == pkg and \
+                os.lstat(path).st_ctime - os.stat(real).st_ctime <= LINK_LAID_S:
+            return guard._pkg_file_strict(real)
     except provenance.NoAnswer:
         return "pending"
+    except OSError:
+        return "no"
     if not pkg or pkg.partition(":")[0] not in packages or pkgtx.transaction(pkg, os.lstat(path).st_ctime) is None:
         return "no"
-    return _file(os.path.realpath(path), packages)
+    return _file(real, packages)
 
 
 def _worst(verdicts: list[str]) -> str:
@@ -404,10 +415,7 @@ def _item(f: dict, run: dict, now: float, base: dict) -> tuple[str, dict]:
         if v == "ok":
             learning = not (base.get("meta") or {}).get("sealed") or baseline.in_maturation(base)
             if not (learning and baseline.accept("listen_ports", item)):
-                ports = _load()["ports"]
-                ports[item] = {**by, "packages": sorted(packages), "at": now}
-                for old in sorted(ports, key=lambda p: ports[p]["at"])[:-MAX_PORTS]:
-                    del ports[old]
+                _keep_port(item, {**by, "packages": sorted(packages)}, now)
         return v, {"ports": [item], "services": by.get("units", [])}   # (el servicio, aunque ya se conociera)
     return "no", {}
 
@@ -438,6 +446,93 @@ def _known_port(f: dict) -> bool:
     if v == "ok" and set(by["exes"]) <= set(known["exes"]) and set(by["units"]) <= set(known["units"]):
         return True
     del _load()["ports"][str(f["item"])]
+    return False
+
+
+def _moving(item: str) -> bool:
+    """¿Es un puerto TCP solo local de los que reparte el núcleo? Un programa que pide «el que sea» (containerd) escucha en
+    otro cada vez que arranca."""
+    from arx.modules import baseline
+    m = re.fullmatch(r"tcp (\d+) local", item)
+    lo, hi = baseline._ephemeral_range()
+    return bool(m) and lo <= int(m[1]) <= hi
+
+
+def _births(item: str) -> list | None:
+    """Los procesos que escuchan en ese puerto: [arranque de la máquina, pid, comienzo]. None si alguno ya no está."""
+    from arx.modules import provenance, sensors
+    out = [[sensors._boot_id(), pid, sensors._start_ticks(pid)] for pid in provenance._listener_pids("tcp", int(item.split()[1]))]
+    return sorted(out) if out and all(b[2] is not None for b in out) else None
+
+
+def _mover(item: str) -> tuple[str, dict]:
+    """(veredicto, apunte) del servicio de paquete que escucha en un puerto de los que cambian de número."""
+    from arx.modules import exeid, provenance
+    target = {"proto": "tcp", "port": int(item.split()[1])}
+    born = _births(item)
+    packages = set()
+    for _boot, pid, _start in born or ():
+        try:
+            pkg = exeid.package(pid, os.readlink(f"/proc/{pid}/exe"))
+        except (OSError, provenance.NoAnswer):
+            return "pending", {}
+        if not pkg:
+            return "no", {}
+        packages.add(pkg.partition(":")[0])
+    if not packages:
+        return "no", {}
+    v, by = _port(target, packages)
+    # en un intérprete, el mismo ejecutable no dice qué se ejecuta
+    if v == "ok" and any(_INTERPRETER.match(os.path.basename(exe)) for exe in by["exes"]):
+        return "no", {}
+    return v, {**by, "packages": sorted(packages), "born": born} if v == "ok" else {}
+
+
+def _keep_port(item: str, rec: dict, now: float) -> None:
+    ports = _load()["ports"]
+    ports[item] = {**rec, "at": now}
+    for old in sorted(ports, key=lambda p: ports[p]["at"])[:-MAX_PORTS]:
+        del ports[old]
+
+
+def _note_movers(base: dict, now: float) -> None:
+    """De quién es cada puerto conocido de los que cambian de número: cuando su servicio vuelva a arrancar, el nuevo se
+    reconoce por el servicio y no por el número."""
+    ports, asked = _load()["ports"], _state.setdefault("movers", {})
+    known = {str(i) for i in (base.get("sets") or {}).get("listen_ports") or ()} | set(ports)
+    for item in sorted(i for i in known if (ports.get(i) or {}).get("born") is None and _moving(i))[:MAX_PORTS]:
+        if 0 <= now - asked.get(item, 0) < MOVER_AGAIN_S:
+            continue
+        v, rec = _mover(item)
+        if v != "pending":
+            asked[item] = now
+        if v == "ok" and rec["born"]:
+            _keep_port(item, rec, now)
+
+
+def _moved_port(f: dict, now: float) -> bool:
+    """El puerto de siempre de un servicio de paquete, con otro número porque el servicio volvió a arrancar: mismo
+    programa y misma unidad, intactos; procesos nuevos, y el número de antes ya no escucha. Se toma en su lugar. Sin
+    alguna de esas cosas, avisa como cualquier puerto nuevo."""
+    from arx.modules import provenance
+    item, ports = str(f.get("item")), _load()["ports"]
+    if (f.get("target") or {}).get("gone") or not _moving(item):
+        return False
+    before = {k: r for k, r in ports.items() if r.get("born") and k != item and _moving(k)}
+    if not before:
+        return False
+    v, rec = _mover(item)
+    if v == "pending":
+        f["postponed"] = True
+    if v != "ok" or not rec["born"]:
+        return False
+    for old, was in before.items():
+        if was["exes"] == rec["exes"] and was["units"] == rec["units"] and \
+                not any(b in was["born"] for b in rec["born"]) and \
+                not provenance._listener_pids("tcp", int(old.split()[1])) and not any(_harm(e, f) for e in rec["exes"]):
+            del ports[old]
+            _keep_port(item, rec, now)
+            return True
     return False
 
 
@@ -748,6 +843,7 @@ def absorb(findings: list[dict], base: dict) -> list[dict]:
     try:
         runs, gone = installs(now), removals(now)
         _note_owners(base, now)
+        _note_movers(base, now)
         blocked: dict[str, bool] = {}
         out: list[dict] = []
         for f in sorted(candidates, key=lambda f: f.get("kind") == "auditd"):   # lo de auditd, cuando ya se sabe el resto
@@ -806,7 +902,7 @@ def _place(f: dict, runs: list[dict], blocked: dict, now: float, base: dict, gon
     if kind == "auditd" and (f.get("target") or {}).get("accounts") and _quit_account(f, gone, blocked):
         return "ok"
     if kind == "listen_ports" and not runs:
-        return "ok" if _known_port(f) else "no"
+        return "ok" if _known_port(f) or _moved_port(f, now) else "no"
     if f.get("postponed") or not runs or kind not in ("services", "executables", "listen_ports", "account_new",
                                                       "integrity", "auditd"):
         return "no"
@@ -853,6 +949,6 @@ def _place(f: dict, runs: list[dict], blocked: dict, now: float, base: dict, gon
                     add(run, key, item)
             return "ok"
         verdicts.append(v)
-    if kind == "listen_ports" and _known_port(f):   # (lo último: un puerto que ya se conocía también cuenta en la nueva)
+    if kind == "listen_ports" and (_known_port(f) or _moved_port(f, now)):   # (lo último: un puerto que ya se conocía también cuenta en la nueva)
         return "ok"
     return "pending" if "pending" in verdicts else "no"
