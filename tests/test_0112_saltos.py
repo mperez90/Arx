@@ -260,6 +260,48 @@ class TheLists(unittest.TestCase):
             self.assertEqual(sorted(got), sorted(want), why)
 
 
+class NothingWaitsForEver(unittest.TestCase):
+    """Una prueba que no acaba dice cuál es y dónde está, en vez de ocupar el trabajo de la CI sin una línea."""
+
+    def test_a_test_that_does_not_end_is_named(self):
+        code = ("import sys, time, unittest\n"
+                f"sys.path.insert(0, {os.path.join(ROOT, 'scripts')!r})\n"
+                "import run_tests as rt\n"
+                "class T(unittest.TestCase):\n"
+                "    def test_waits(self): time.sleep(60)\n"
+                "rt._HANG['after'] = 1\n"
+                "unittest.main(testRunner=unittest.TextTestRunner(resultclass=rt._EnvResult))\n")
+        r = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=50)
+        self.assertEqual(r.returncode, 1, r.stderr)
+        self.assertIn("test_waits", r.stderr)
+
+    def test_only_the_launcher_sets_the_limit(self):
+        rt = _load("run_tests")
+        with mock.patch.object(rt.faulthandler, "dump_traceback_later") as later:
+            rt._watch_hang()
+            later.assert_not_called()
+            with mock.patch.dict(rt._HANG, after=rt.HANG_S):
+                rt._watch_hang()
+            later.assert_called_once()
+
+    def test_the_agents_of_gpg_are_stopped_with_a_limit(self):
+        import _chainkit as ck
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, True)
+        fake, pids = os.path.join(d, "gpgconf"), os.path.join(d, "pids")
+        with open(fake, "w", encoding="utf-8") as f:
+            f.write(f"#!/bin/sh\nsleep 60 &\necho $! >> {pids}\nwait\n")
+        os.chmod(fake, 0o755)
+        with mock.patch.dict(os.environ, PATH=d + os.pathsep + os.environ["PATH"]):
+            ck.kill_agents(d, wait=1)
+        with open(pids, encoding="utf-8") as f:
+            left = f.read().split()
+        self.assertEqual(len(left), 2)
+        for pid in left:              # el hijo también acabó: lo recoge init, que puede tardar un instante
+            out = subprocess.run(["ps", "-o", "stat=", "-p", pid], capture_output=True, text=True).stdout.strip()
+            self.assertTrue(not out or out.startswith("Z"), out)
+
+
 class EachFileRunsAlone(unittest.TestCase):
     """Cada fichero de pruebas que usa arx dice dónde está el código (él mismo o el módulo de apoyo que importa): así
     se puede pasar solo, sin depender de que otro fichero de la suite haya puesto antes la ruta."""
