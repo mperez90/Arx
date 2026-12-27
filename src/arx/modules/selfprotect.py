@@ -11716,7 +11716,7 @@ class Keeper:
         elif op == "units_state" and is_service(pid):   # 0.1.2: lo aceptado en la base y lo que trae un .deb comprobado
             known, progs = self.__dict__.get("known"), self.__dict__.get("programs")
             if known is not None:
-                known.told(req.get("accepted"), req.get("coming"))
+                known.told(req.get("accepted"), req.get("coming"), req.get("images"))
                 if isinstance(req.get("mature"), bool):
                     self._units_week(req["mature"])
             if progs is not None:

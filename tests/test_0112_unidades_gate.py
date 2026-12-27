@@ -1062,7 +1062,7 @@ class Keeper(_Gate):
     def known(self, ready=True):
         self.asked = []
         self.k.known = types.SimpleNamespace(
-            ready=ready, names={}, standing=lambda *a, **k: True, tools=frozenset({b"h"}), told=lambda a, c: self.asked.append((a, c)), stop=lambda: None,
+            ready=ready, names={}, standing=lambda *a, **k: True, tools=frozenset({b"h"}), told=lambda *a: self.asked.append(a), stop=lambda: None,
             status=lambda: {"known": 1, "unknown": []},
             denied=lambda cg, name="", launch=None: self.asked.append((cg, name, launch)) or {"unit": "x.service", "unit_why": "unpackaged",
                                                                          "unit_file": "/etc/x"})
@@ -1178,13 +1178,13 @@ class Keeper(_Gate):
 
     def test_only_the_guardian_says_what_is_accepted(self):
         self.known()
-        req = {"op": "units_state", "accepted": {"/a": "1"}, "coming": {}}
+        req = {"op": "units_state", "accepted": {"/a": "1"}, "coming": {}, "images": {"i": ["1"]}}
         with mock.patch.object(selfprotect, "is_service", lambda pid: False):
             self.assertIn("own_sockets", self.ask_op(req))       # como cualquier otra petición: solo el estado
         self.assertEqual(self.asked, [])
         with mock.patch.object(selfprotect, "is_service", lambda pid: True):
             self.assertTrue(self.ask_op(req)["ok"])
-            self.assertEqual(self.asked, [({"/a": "1"}, {})])
+            self.assertEqual(self.asked, [({"/a": "1"}, {}, {"i": ["1"]})])
             self.k.__dict__.pop("known")
             self.assertFalse(self.ask_op(req)["ok"])           # aún no hay quien lo tome: el guardián lo repite
 

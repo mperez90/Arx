@@ -34,7 +34,7 @@ from arx.modules import bpfring, snapseal, unitchain, unithome, vitals
 
 # por qué no vale. El número va al núcleo (`settled`): solo se añade por el final
 CODES = ("", "unpackaged", "changed", "unsigned", "replaced", "swapped", "inline", "stdin", "args", "lost", "touched", "edited",
-         "moved", "entered", "image", "drift", "unknown", "unit", "pending", "env")
+         "moved", "entered", "image", "drift", "unknown", "unit", "pending", "env", "publisher", "mounted")
 # de quién salen los argumentos de lo que lance: del propio programa, de un guion comprobado o del fichero de la unidad
 PROGRAM, SCRIPT, UNIT = 0, 1, 2
 Verdict = namedtuple("Verdict", "ok code path item by script", defaults=("", "", "", PROGRAM, None))
@@ -786,7 +786,7 @@ class Programs:
                     (site := self.snaps.program(fd, real, at, pid)) is not False:
                 if site is None:
                     return None
-                got = self._content(fd, site, None, sealed=True)
+                got = self._content(fd, site, None, snap=lambda: snapseal.seller(site) or False)
                 return got and got._replace(flags=unitchain.P_ARGS if _programmable(site) or _PCP.search(site) else 0)
             ct, seen = divmod(st.st_ctime_ns, 10 ** 9), self.homes.seen(key)
             if not (seen is not None and seen <= at + 1000) and (ct != fid["ct"] or at <= self.stepped):
@@ -794,6 +794,9 @@ class Programs:
             ver = time.monotonic_ns()
             self.homes.watch(key, ct, ver)                     # desde aquí, si alguien lo abre para escribir, el núcleo lo sabe
             got = File(False, "changed", real) if _written(fd) else self._content(fd, real, box)
+            if got and got.code == "unpackaged" and not box and self.snaps is not None and fid["dev"] >> 20 == snapseal.LOOP_MAJOR and \
+                    (site := self.snaps.mounted(fid["dev"] & 0xFFFFF)):
+                got = got._replace(code="mounted", path=site)
             if got is None or not got.ok or divmod(os.fstat(fd).st_ctime_ns, 10 ** 9) != ct:
                 self.homes.distrust(key)
                 return got if got is None or not got.ok else None
@@ -805,15 +808,15 @@ class Programs:
         finally:
             os.close(fd)
 
-    def _content(self, fd: int, real: str, box: dict | None, sealed: bool = False) -> File | None:
+    def _content(self, fd: int, real: str, box: dict | None, snap=None) -> File | None:
         """¿Es lo que tiene que ser, leído ahora? Con dpkg a medias, un no puede ser un aún no."""
         from arx.modules import containers, knownunits
         if box:
             drift = containers.drifted(real, box["upper"])
             return File(True, "", real) if drift is False else File(False, "drift", real)
         sums = functools.cache(lambda: _digests(fd))
-        one = knownunits.Piece((real,), sums, real, snap=(lambda: True) if sealed else None)
-        ok, why = knownunits.origin({real: one}, self.accepted, self.coming, fresh=True)[real]
+        one = knownunits.Piece((real,), sums, real, snap=snap)
+        ok, why = knownunits.origin({real: one}, self.accepted, self.coming, fresh=True, images=self.images)[real]
         if ok:
             return File(True, "", real)
         if ok is None:

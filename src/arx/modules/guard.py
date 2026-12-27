@@ -1056,8 +1056,9 @@ def _adopt_kernel_exempt(f: dict) -> bool:
 def _adopt_unit(f: dict) -> bool:
     """Mientras se aprende o madura la base: el programa sin paquete de un servicio que lee la memoria del núcleo, si es de root
     y está en un directorio del sistema que nadie más puede reescribir, y la imagen del contenedor que lo hace. Solo lo que
-    Arx dejó pasar mientras miraba."""
-    if f.get("set") not in ("unit_programs", "unit_images") or not f.get("item") or not (f.get("target") or {}).get("would"):
+    Arx dejó pasar mientras miraba. El editor de un snap lo acepta siempre una persona."""
+    if f.get("set") not in ("unit_programs", "unit_images") or not f.get("item") or not (f.get("target") or {}).get("would") or \
+            str(f["item"]).startswith("snap:"):
         return False
     from arx.modules import procid
     if f["set"] == "unit_programs":

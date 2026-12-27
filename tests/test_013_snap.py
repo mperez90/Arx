@@ -1,12 +1,13 @@
 """Un snap se conoce por lo que firma la tienda: su suma, su tamaño, su nombre y su revisión (snapseal).
 
-Las aserciones de tests/data/snap son las públicas de mosquitto y de canonical-livepatch, como las guarda snapd. Lo demás se
+Las aserciones de tests/data/snap son las públicas de mosquitto, canonical-livepatch y helm, como las guarda snapd. Lo demás se
 firma aquí con claves que se hacen en la propia prueba, y los discos son una carpeta como la de sysfs."""
 import base64
 import functools
 import hashlib
 import os
 import random
+import re
 import shutil
 import struct
 import sys
@@ -19,7 +20,7 @@ from unittest import mock
 os.environ["ARX_LANG"] = "es"
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
-from arx.modules import knownunits as ku, snapseal as s, unithome  # noqa: E402
+from arx.modules import guard, knownunits as ku, snapseal as s, unithome  # noqa: E402
 
 DATA = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data", "snap")
 MOSQUITTO = "x-PgGy0u7NCtbPfifSifHGKS-ocidUFqvG7PaAYvP-ItQBva6WGt8t0jfQNPCEbu"
@@ -116,13 +117,18 @@ class Store:
                 "since": "2016-04-01T00:00:00.0Z", **more}
         self.put(f"account-key/{self.key.id}/active", signer or self.root, self.key.text, **head)
 
-    def publish(self, name, rev, raw, snap_id="", file="active", **more):
+    def publish(self, name, rev, raw, snap_id="", file="active", publisher="canonical", **more):
         ident = snap_id or (name.replace("-", "") * 32)[:32]
         self.put(f"snap-declaration/16/{ident}/{file}", self.key, type="snap-declaration", authority_id="canonical",
-                 series=16, snap_id=ident, snap_name=name, timestamp="2024-01-01T00:00:00Z")
+                 series=16, snap_id=ident, snap_name=name, publisher_id=publisher, timestamp="2024-01-01T00:00:00Z")
         self.put(f"snap-revision/{digest(raw)}/active", self.key, **{
             "type": "snap-revision", "authority_id": "canonical", "snap_sha3_384": digest(raw), "snap_id": ident,
             "snap_revision": rev, "snap_size": len(raw), "timestamp": "2024-01-02T00:00:00.123456Z", **more})
+
+
+    def account(self, ident, validation, user="acme", file="active", **more):
+        self.put(f"account/{ident}/{file}", self.key, **{"type": "account", "authority_id": "canonical", "account_id": ident,
+                                                         "username": user, "validation": validation, "timestamp": "2024-01-01T00:00:00Z", **more})
 
 
 class Temp(unittest.TestCase):
@@ -159,6 +165,24 @@ class Real(Temp):
         self.assertTrue(s.published("mosquitto", 1388, 2490368))
         for other in (("mosquitto", 1389, 2490368), ("mosquitto", 1388, 2490369), ("helm", 1388, 2490368), ("mosquitto", 427, 14082048)):
             self.assertFalse(s.published(*other), other)
+
+    def test_who_publishes_it(self):
+        for name, rev, user, sure in (("mosquitto", 1388, "mosquitto", True), ("canonical-livepatch", 427, "canonical", True),
+                                      ("helm", 566, "snapcrafters", False)):
+            got = s.seller(f"{s.SITES[0]}/{name}/{rev}/bin/x")
+            self.assertEqual((got.name, got.user, got.sure), (name, user, sure))
+        self.assertEqual(got.item, "snap:VY12auPDSljUlac4CZaOdMExw7IASsgB eEoV9TnaNkCzfJBu9SRhr2678vzyYV43")
+
+    def test_an_account_that_is_not_as_signed_or_is_missing(self):
+        at, site = f"{s.ASSERTIONS}/account/3iCZBXH3BDuc5Rt2tnfi9GRmPqYjfwJy/active", f"{s.SITES[0]}/mosquitto/1388/x"
+        with open(at, "rb") as f:
+            raw = f.read()
+        write(at, raw.replace(b"username: mosquitto", b"username: mosquitta"))
+        self.assertEqual(s.seller(site)[2:], ("3iCZBXH3BDuc5Rt2tnfi9GRmPqYjfwJy",) * 2 + (False,))
+        shutil.copy(f"{DATA}/account/eEoV9TnaNkCzfJBu9SRhr2678vzyYV43/active", at)      # la de otro
+        self.assertFalse(s.seller(site).sure)
+        os.unlink(at)
+        self.assertFalse(s.seller(site).sure)
 
     def test_each_part_is_signed(self):
         key_at = f"account-key/{os.listdir(DATA + '/account-key')[0]}/active"
@@ -246,6 +270,123 @@ class Signed(Temp):
 
 
 # ── los discos ────────────────────────────────────────────────────────────────────────────────────────────────────────
+class Publisher(Temp):
+    """De quién es: de Canonical, de alguien a quien la tienda ha verificado, o de quien se aceptó."""
+    WHO = "Acme" * 8
+
+    def setUp(self):
+        super().setUp()
+        self.shop = self.store()
+        p = mock.patch.object(ku, "packages", lambda paths, fresh=False: {p: (False, "unpackaged") for p in paths})
+        p.start()
+        self.addCleanup(p.stop)
+
+    def sell(self, rev=7, publisher=WHO, **kw):
+        raw = f"demo {rev} {kw}".encode()
+        write(f"{s.SNAPS}/demo_{rev}.snap", raw)
+        self.shop.publish("demo", rev, raw, publisher=publisher, **kw)
+        return f"{s.SITES[0]}/demo/{rev}/bin/tool"
+
+    def known(self, site, *accepted, sums=("", "")):
+        images = ku._pairs(accepted, " ")
+        piece = ku.Piece((site,), lambda: sums, site, snap=lambda: s.seller(site) or False)
+        return ku.origin({site: piece}, {site: "a" * 64}, {}, images=images)[site]
+
+    def test_canonical_needs_no_account(self):
+        self.assertEqual(self.known(self.sell(publisher="canonical")), (True, ""))
+
+    def test_what_the_store_says_of_the_account(self):
+        site = self.sell()
+        self.assertEqual(self.known(site), (False, "publisher"))
+        for said, want in (("unproven", False), ("starred", False), ("verified", True)):
+            self.shop.account(self.WHO, said)
+            self.assertIs(self.known(site)[0], want, said)
+        self.shop.account(self.WHO, "unproven", file="active.1", revision=3)        # la más reciente
+        self.assertFalse(self.known(site)[0])
+
+    def test_accepted_once_for_the_next_revisions(self):
+        item = s.seller(self.sell()).item
+        self.assertEqual(self.known(self.sell(), item), (True, ""))
+        self.assertEqual(self.known(self.sell(8), item), (True, ""))
+        self.assertEqual(self.known(self.sell(8)), (False, "publisher"))            # se dejó de aceptar
+        self.assertEqual(self.known(self.sell(8), sums=("a" * 64, "")), (True, ""))   # se aceptó ese fichero
+
+    def test_another_publisher_or_another_snap(self):
+        item = s.seller(self.sell()).item
+        self.assertEqual(self.known(self.sell(8, publisher="Other123" * 4), item), (False, "publisher"))
+        self.assertEqual(self.known(self.sell(9, snap_id="Demo" * 8), item), (False, "publisher"))
+
+    def test_two_snaps_that_could_be_it(self):
+        site = self.sell(snap_id="Twin" * 8)
+        self.shop.publish("demo", 7, b"x" * os.path.getsize(f"{s.SNAPS}/demo_7.snap"), publisher="canonical")
+        self.assertIsNone(s.seller(site))
+
+    def test_when_the_file_is_gone(self):
+        site = self.sell()
+        os.unlink(f"{s.SNAPS}/demo_7.snap")
+        self.assertEqual(s.seller(site).publisher, self.WHO)
+        self.assertIsNone(s.seller(site.replace("/7/", "/8/")))
+
+    def of_program(self, site, unit="snap.demo.daemon.service", code="publisher", **more):
+        return ku.finding({"unit": unit, "unit_why": code, "unit_file": site, "unit_item": f"{site} sha256:{'b' * 64}", "unit_chain": True,
+                           "exe": "/x", **more}, "kernel_surface", "demo", "bpf", {})
+
+    def test_the_notice(self):
+        self.shop.account(self.WHO, "starred", user="acme-tools")
+        one, two = self.of_program(self.sell()), self.of_program(self.sell(8))
+        self.assertEqual((one["set"], one["item"]), ("unit_images", s.seller(self.sell()).item))
+        self.assertIn("demo es un snap que publica acme-tools, y la tienda no ha verificado quién es", one["detail"])
+        self.assertIn("sudo systemctl restart snap.demo.daemon.service", one["why"])
+        self.assertEqual(one["fp_key"], two["fp_key"])                              # la siguiente revisión es el mismo aviso
+
+    def test_the_same_item_for_its_unit(self):
+        site, unit = self.sell(), f"{self.tmp}/snap.demo.daemon.service"
+        write(unit, "[Service]\nWorkingDirectory=/var/snap/demo/7\n")
+        self.set(UNIT=re.compile(f"{self.tmp}/" + s.UNIT.pattern.split("/system/")[1]))
+        got = ku.finding({"unit": "snap.demo.daemon.service", "unit_why": "publisher", "unit_file": unit, "exe": "/x"},
+                         "kernel_surface", "demo", "bpf", {})
+        self.assertEqual((got["set"], got["item"]), ("unit_images", s.seller(site).item))
+
+    def test_a_person_accepts_it(self):
+        f = self.of_program(self.sell(), would=True)
+        self.assertTrue(f["target"]["would"])
+        with mock.patch.object(guard.baseline, "accept", lambda *a: self.fail("adopted")):
+            self.assertFalse(guard._adopt_unit(f))
+
+    def test_a_folder_mounted_while_arx_was_stopped(self):
+        got = self.of_program(f"{s.SITES[0]}/demo/7", code="mounted")
+        self.assertEqual(got["set"], "unit_programs")
+        self.assertIn(f"sudo systemctl restart {os.path.realpath(s.SITES[0])}/demo/7 ", got["why"])
+        self.assertIn("se montó con Arx parado", got["detail"])
+        self.assertIn("O acepta esta versión", got["why"])
+
+    def test_the_file_of_a_snap_changed_while_its_service_ran(self):
+        with mock.patch.object(s, "SITES", ("/snap", "/var/lib/snapd/snap")):
+            for site in ("/snap/demo/7", "/var/lib/snapd/snap/demo_two/7"):
+                got = self.of_program(f"{site}/usr/bin/tool", code="edited", unit_item="")
+                self.assertIn(f"sudo systemctl restart {os.path.realpath(site)} ", got["why"])
+                self.assertNotIn("O acepta", got["why"])
+            for other in ("/opt/snap/demo/7/tool", "/snap/demo/current/tool", "/snap/bin/tool"):
+                self.assertIn("sudo systemctl restart snap.demo.daemon.service", self.of_program(other, code="edited", unit_item="")["why"])
+
+    def test_code_from_the_command_line_in_a_snap(self):
+        for unit, there in (("snap.demo.daemon.service", False), ("demo.service", True)):
+            got = ku.finding({"unit": unit, "unit_why": "inline", "unit_chain": True, "exe": "/x"}, "kernel_surface", "demo", "bpf", {})
+            self.assertIs("ExecStart" in got["why"], there)
+            self.assertIs("unlock --minutes 10" in got["why"], not there)
+
+    def test_what_the_guardian_says_reaches_every_unit(self):
+        units = ku.Units(types.SimpleNamespace(ready=False, known_as=lambda cg: None, chain=False))
+        u = units.units["x.service"] = ku.Unit("x.service")
+        units.next_round, units.judge, seen = 1e18, lambda us: seen.append(units.images), []
+        def told(images):
+            u.ok, u.due = True, None
+            units.told({}, {}, images)
+            units.turn(0.0)
+        told({"snap:x": ["y"], "docker.io/x": ["z"]}), told({"snap:x": ["y"]}), told({})
+        self.assertEqual(seen, [{"snap:x": {"y"}}, {}])                             # al aceptarlo y al dejar de aceptarlo
+
+
 class Homes:
     """El mapa de programas de unithome.Homes, en un diccionario."""
     chain = True
@@ -270,7 +411,7 @@ class Homes:
         self.map.pop(k, None)
 
 
-class Disks(Temp):
+class Shown(Temp):
     """Un .snap, su disco loop y dónde se monta. El programa que se ejecuta de él es un fichero de esa carpeta."""
     RAW = b"hsqs" + bytes(range(256)) * 40
 
@@ -353,6 +494,8 @@ class Disks(Temp):
         self.snaps.observe()
         return tool
 
+
+class Disks(Shown):
     def test_a_signed_snap(self):
         tool = self.up()
         self.assertEqual(self.ran(tool), tool)
@@ -524,6 +667,16 @@ class Disks(Temp):
         tool = self.up(name="demo_two")
         self.assertEqual(self.ran(tool), tool)
 
+    def test_the_folder_a_disk_showed(self):
+        self.up()
+        minor = os.minor(self.dev)
+        self.assertEqual(self.snaps.mounted(minor), f"{s.SITES[0]}/demo/7")
+        with mock.patch.object(s.Snaps, "_attr", staticmethod(lambda n, what: f"{s.SNAPS}/demo_7.snap (deleted)")):
+            self.assertEqual(self.snaps.mounted(minor), f"{s.SITES[0]}/demo/7")
+        for other in (f"{s.SNAPS}/demo_8.snap", f"{self.tmp}/demo_7.snap", "/x"):    # lo que la tienda no publicó
+            with mock.patch.object(s.Snaps, "_attr", staticmethod(lambda n, what, o=other: o)):
+                self.assertEqual(self.snaps.mounted(minor), "")
+
     def test_without_the_map_nothing_is_noted(self):
         self.homes.chain = False
         tool = self.up()
@@ -533,6 +686,60 @@ class Disks(Temp):
         self.up()
         self.assertEqual(self.snaps.places(os.minor(self.dev), "/bin/tool"), [f"{s.SITES[0]}/demo/7/bin/tool"])
         self.assertEqual(self.snaps.places(os.minor(self.dev) + 1, "/bin/tool"), [])
+
+
+class ItsPrograms(Shown):
+    """Lo que se dice de un programa que está en un disco loop, según lo que se sepa de su .snap."""
+    WHO = "Acme" * 8
+
+    def setUp(self):
+        super().setUp()
+        from arx.modules import unitprogs
+        self.homes.__dict__.update(seen=lambda k: None, watch=lambda *a: None, trust=lambda *a: True)
+        for where, name, what in ((unitprogs.b, "kernel_dev_of", lambda fd, dev=None: s.LOOP_MAJOR << 20 | os.minor(self.dev)),
+                                  (ku, "packages", lambda paths, fresh=False: {p: (False, "unpackaged") for p in paths})):
+            p = mock.patch.object(where, name, what)
+            p.start()
+            self.addCleanup(p.stop)
+        self.p = unitprogs.Programs(self.homes, None, lambda *a, **k: None)
+        self.p.snaps, self.p.heard = self.snaps, True
+
+    def used(self, tool):
+        st = os.stat(tool)
+        fid = {"ino": st.st_ino, "dev": s.LOOP_MAJOR << 20 | os.minor(self.dev), "gen": 1, "ct": divmod(st.st_ctime_ns, 10 ** 9)}
+        for _ in range(20):
+            if (got := self.p._check("", tool, fid, b"k" * 16, None, time.monotonic_ns())) is not None:
+                return got
+
+    def of(self, publisher):
+        raw = self.RAW + publisher.encode()
+        self.shop.publish("demo", 7, raw, publisher=publisher)
+        write(f"{s.SNAPS}/demo_7.snap", raw)
+        tool = self.loop(f"{s.SNAPS}/demo_7.snap")
+        self.snaps.observe()
+        return tool
+
+    def test_of_canonical(self):
+        self.assertTrue(self.used(self.of("canonical")).ok)
+
+    def test_of_another_until_it_is_accepted(self):
+        tool = self.of(self.WHO)
+        got = self.used(tool)
+        self.assertEqual((got.ok, got.code, got.path), (False, "publisher", tool))
+        self.p.images = ku._pairs([s.seller(tool).item], " ")
+        self.assertTrue(self.used(tool).ok)
+        self.p.images = {}
+        self.assertEqual(self.used(tool).code, "publisher")
+
+    def test_its_disk_cannot_be_told(self):
+        tool = self.of("canonical")
+        self.snaps.loops.clear(), self.snaps.held.clear()
+        with mock.patch.object(s.Snaps, "program", lambda *a: False):
+            got = self.used(tool)
+            self.assertEqual((got.ok, got.code, got.path), (False, "mounted", f"{s.SITES[0]}/demo/7"))
+            self.assertIn(" sha256:", got.item)                                    # se puede aceptar ese fichero
+            with mock.patch.object(s.Snaps, "mounted", lambda *a: ""):
+                self.assertEqual(self.used(tool).code, "unpackaged")
 
 
 class Standing(unittest.TestCase):

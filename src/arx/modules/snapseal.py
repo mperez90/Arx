@@ -9,6 +9,9 @@ ejecuta de él se conoce si:
     cosa entre medias.
 Su unidad se conoce si no dice más que «ejecuta este servicio de este snap», como las que genera snapd.
 
+La firma dice quién publicó el snap, no quién es. Si es Canonical, o la tienda ha verificado su cuenta, vale. Si no, se acepta
+una vez ese editor para ese snap (`Seller.item`, en `unit_images` de la línea base) y valen sus revisiones.
+
 Lo que no llega a eso (un snap instalado de un fichero suelto, una carpeta con «snap try», un núcleo que no numera sus
 discos) sigue como cualquier otro programa: se acepta a mano.
 """
@@ -174,25 +177,58 @@ def assertion(path: str, kind: str) -> dict[str, str] | None:
         return None
 
 
-def name_of(snap_id: str) -> str | None:
-    """Cómo se llama ese snap, según su declaración firmada más reciente."""
+def _latest(folder: str, kind: str, **want: str) -> dict[str, str]:
+    """La más reciente de las aserciones firmadas de esa carpeta que dicen `want`. {}: no hay ninguna."""
+    got = [a for p in glob.glob(f"{ASSERTIONS}/{kind}/{folder}/active*")
+           if (a := assertion(p, kind)) and all(a.get(k.replace("_", "-")) == v for k, v in want.items())]
+    return max(got, key=lambda a: int(a["revision"]) if a.get("revision", "").isdecimal() else 0, default={})
+
+
+class Seller(namedtuple("Seller", "name snap_id publisher user sure")):
+    """De quién es un snap: cómo se llama, su identificador y el de su editor, la cuenta del editor, y si es de Canonical o la
+    tienda la ha verificado."""
+    __slots__ = ()
+
+    @property
+    def item(self) -> str:
+        """Lo que se acepta: ese editor para ese snap."""
+        return f"snap:{self.snap_id} {self.publisher}"
+
+    def known(self, images: dict | None) -> bool:
+        return self.sure or self.publisher in ((images or {}).get(f"snap:{self.snap_id}") or ())
+
+
+def _seller(snap_id: str) -> Seller | None:
+    """Quién publica ese snap, según su declaración firmada más reciente. snapd guarda la cuenta de cada editor, menos la de
+    Canonical, que lleva dentro: sin ella, o si no dice «verified», no está verificado."""
     if not re.fullmatch(r"[A-Za-z0-9]{32}", snap_id):
         return None
-    got = [a for p in glob.glob(f"{ASSERTIONS}/snap-declaration/{SERIES}/{snap_id}/active*")
-           if (a := assertion(p, "snap-declaration")) and (a.get("series"), a.get("snap-id")) == (SERIES, snap_id)]
-    return max(got, key=lambda a: int(a["revision"]) if a.get("revision", "").isdecimal() else 0).get("snap-name") if got else None
+    a = _latest(f"{SERIES}/{snap_id}", "snap-declaration", series=SERIES, snap_id=snap_id)
+    name, who = a.get("snap-name"), a.get("publisher-id", "")
+    if not name or not re.fullmatch(r"[A-Za-z0-9]{32}|[-a-z0-9]{2,28}", who):
+        return None
+    if who == STORE:
+        return Seller(name, snap_id, who, who, True)
+    b = _latest(who, "account", account_id=who)
+    user = b.get("username", "")
+    return Seller(name, snap_id, who, user if re.fullmatch(r"[a-z0-9][-a-z0-9]{0,63}", user) else who, b.get("validation") == "verified")
 
 
-def revision(digest: str) -> tuple[str, int, int] | None:
-    """(cómo se llama, qué revisión es, cuánto ocupa) el snap con esa suma, según lo que firma la tienda."""
+def _revision(digest: str) -> tuple[Seller, int, int] | None:
     a = assertion(f"{ASSERTIONS}/snap-revision/{digest}/active", "snap-revision")
     try:
         if not a or a["snap-sha3-384"] != digest or a.get("provenance", "global-upload") != "global-upload":
             return None
-        name = name_of(a["snap-id"])
-        return (name, int(a["snap-revision"]), int(a["snap-size"])) if name else None
+        who = _seller(a["snap-id"])
+        return (who, int(a["snap-revision"]), int(a["snap-size"])) if who else None
     except (KeyError, ValueError):
         return None
+
+
+def revision(digest: str) -> tuple[str, int, int] | None:
+    """(cómo se llama, qué revisión es, cuánto ocupa) el snap con esa suma, según lo que firma la tienda."""
+    got = _revision(digest)
+    return got and (got[0].name, *got[1:])
 
 
 @functools.lru_cache(maxsize=1)
@@ -208,13 +244,46 @@ def _index(_sig: tuple) -> dict[int, list[str]]:
     return out
 
 
-def published(name: str, rev: int, size: int) -> bool:
-    """¿Publicó la tienda esa revisión de ese snap, con ese tamaño?"""
+def published(name: str, rev: int, size: int | None) -> Seller | None:
+    """Quién publicó en la tienda esa revisión de ese snap, con ese tamaño (None: el que sea). Si pueden ser dos, no se sabe."""
     try:
         st = os.stat(f"{ASSERTIONS}/snap-revision")
     except OSError:
-        return False
-    return any(revision(d) == (name, rev, size) for d in _index((st.st_ino, st.st_mtime_ns, st.st_nlink)).get(rev, ()))
+        return None
+    all_ = [got for d in _index((st.st_ino, st.st_mtime_ns, st.st_nlink)).get(rev, ()) if (got := _revision(d))]
+    who = {one for one, n, big in all_ if (one.name, n) == (name, rev) and size in (None, big)}
+    return who.pop() if len(who) == 1 else None
+
+
+def folder(path: str) -> str:
+    """La carpeta donde está montado el snap de ese fichero, con el nombre que tiene su unidad .mount. Si no es de ninguno, vacío."""
+    site = next((s for s in SITES if path.startswith(s + "/")), None)
+    snap, rev = (path[len(site) + 1:].split("/") + [""])[:2] if site else ("", "")
+    return os.path.realpath(f"{site}/{snap}/{rev}") if _FILE.fullmatch(f"{snap}_{rev}.snap") else ""
+
+
+def seller(path: str) -> Seller | None:
+    """Quién publicó el snap de ese fichero: uno de su carpeta de /snap, o el de una unidad suya."""
+    if m := UNIT.fullmatch(path):
+        snap = m.group(1) + (m.group(2) or "")
+        try:
+            with open(path, encoding="utf-8", errors="replace", newline="\n") as fh:
+                text = fh.read(ASSERTION_MAX)
+        except OSError:
+            return None
+        got = re.search(rf"^WorkingDirectory=/var/snap/{re.escape(snap)}/([1-9][0-9]*)$", text, re.M)
+        rev = got and got.group(1)
+    else:
+        site = next((s for s in SITES if path.startswith(s + "/")), None)
+        snap, rev = (path[len(site) + 1:].split("/") + [""])[:2] if site else ("", "")
+    m = _FILE.fullmatch(f"{snap}_{rev}.snap")
+    if not m:
+        return None
+    try:
+        size = os.stat(f"{SNAPS}/{snap}_{rev}.snap").st_size
+    except OSError:
+        size = None
+    return published(m.group(2), int(m.group(3)), size)
 
 
 # ── su unidad ─────────────────────────────────────────────────────────────────────────────────────────────────────────
@@ -226,8 +295,8 @@ _FIXED = {("Service", "EnvironmentFile"): r"-/etc/environment", ("Service", "Rem
           ("Socket", "SocketMode"): r"[0-7]{3,4}", ("Socket", "FileDescriptorName"): r"[\w.-]+"}
 
 
-def unit(path: str, text: str) -> bool:
-    """¿No dice esa unidad más que «ejecuta este servicio de este snap», y es una revisión firmada?"""
+def unit(path: str, text: str) -> Seller | bool:
+    """Si esa unidad no dice más que «ejecuta este servicio de este snap» y es una revisión firmada, de quién. False: no."""
     from arx.modules import unitcheck
     m = UNIT.fullmatch(path)
     if not m or os.path.realpath(path) != path:
@@ -265,7 +334,7 @@ def unit(path: str, text: str) -> bool:
         size = os.stat(f"{SNAPS}/{snap}_{rev}.snap").st_size
     except OSError:
         return False
-    return published(name, rev, size)
+    return published(name, rev, size) or False
 
 
 # ── lo que se ejecuta de él ───────────────────────────────────────────────────────────────────────────────────────────
@@ -606,6 +675,14 @@ class Snaps:
         self.held[one.path], self.proved[sure.key] = sure, one.path
         self.sums.pop((held.key, held.ver), None)
         return True
+
+    def mounted(self, minor: int) -> str:
+        """La carpeta de /snap de la revisión firmada que enseñaba ese loop, según el nombre del fichero que se le puso. Solo para
+        decirlo: que siga siendo eso lo dice program()."""
+        name = os.path.basename(os.path.realpath(f"{SYS}/dev/block/{LOOP_MAJOR}:{minor}"))
+        back = self._attr(name, "loop/backing_file").removesuffix(" (deleted)")
+        m = _FILE.fullmatch(os.path.basename(back)) if os.path.dirname(back) == SNAPS else None
+        return f"{SITES[0]}/{m.group(1)}/{m.group(3)}" if m and published(m.group(2), int(m.group(3)), None) else ""
 
     def places(self, minor: int, path: str) -> list[str]:
         """Dónde puede estar en /snap lo que se usó con ese nombre y es de ese disco: el nombre es el de dentro del snap."""
