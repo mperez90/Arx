@@ -198,6 +198,13 @@ if [ "$image" = ubuntu-22.04-hybrid ]; then
   vm 'test "$(stat -f -c %T /sys/fs/cgroup /sys/fs/cgroup/unified | tr "\n" " ")" = "tmpfs cgroup2fs "'
 fi
 
+# Las imágenes de docker.io, primero de un espejo suyo sin cupo por dirección (la de un runner la comparten muchos) y, si
+# no la tiene, de docker.io. Antes de instalar nada: docker lo lee al arrancar
+vm 'sudo mkdir -p /etc/docker /etc/containers/registries.conf.d
+  echo "{\"registry-mirrors\": [\"https://mirror.gcr.io\"]}" | sudo tee /etc/docker/daemon.json >/dev/null
+  printf "[[registry]]\nprefix = \"docker.io\"\nlocation = \"docker.io\"\n[[registry.mirror]]\nlocation = \"mirror.gcr.io\"\n" |
+    sudo tee /etc/containers/registries.conf.d/50-espejo.conf >/dev/null'
+
 # setcap, los sistemas de ficheros que se prueban y un runtime de contenedores para arrancar uno de verdad (en el núcleo
 # más viejo, también con Docker); donde corre todo el trabajo root, además lo que piden sus pruebas
 case $image in
