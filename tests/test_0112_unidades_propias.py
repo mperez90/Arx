@@ -31,6 +31,7 @@ NOT_JUDGED = {
     "arx-learn.service": "learn --auto; its file is sealed and watched as a file",
     "arx-txwatch.service": "starts again what a dead package transaction left stopped; its file is sealed and watched as a file",
     "arx-witness.service": "the witness server, on the witness host, not under Arx's self-protection",
+    "arx-witness-audit.service": "the witness's disk audits, on the witness host; its file is registered and watched as a file",
 }
 
 
