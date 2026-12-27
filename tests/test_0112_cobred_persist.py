@@ -172,6 +172,32 @@ class Review(unittest.TestCase):
         found, adopt = integrity.drift({}, old, package_content=lambda p: True)
         self.assertEqual((len(found), adopt), (1, {}))
 
+    def test_a_pam_module_its_package_updated_is_adopted_and_any_other_change_is_critical(self):
+        path = os.path.join(self.tmp, "pam_x.so")
+        for group in integrity.PAM_MODULES:
+            st = {"g": group, "sha": "a", "ok": True, "canon": ["a"], "mode": 0o644, "uid": 0, "gid": 0, "size": 10}
+            now = {path: {**st, "sha": "b", "canon": ["b"]}}
+            for sealed in ({path: st}, {}):
+                found, adopt = integrity.drift(sealed, now, package_content=lambda p: True)
+                self.assertEqual((found, list(adopt)), ([], [path]), group)
+                for said in ("user", None, False):     # el registro coincide, pero no lo escribió su paquete: crítico
+                    found, adopt = integrity.drift(sealed, now, package_content=lambda p: said)
+                    self.assertEqual(([f["sev"] for f in found], adopt), (["crit"], {}), (group, said))
+
+    def test_a_local_pam_module_no_longer_named_is_not_removed_while_it_is_on_disk(self):
+        path = os.path.join(self.tmp, "pam_x.so")
+        st = {"g": "pam_modules_local", "sha": "a", "ok": True, "canon": ["a"], "mode": 0o644, "uid": 0, "gid": 0,
+              "size": 10}
+        with open(path, "wb") as f:
+            f.write(b"x")
+        self.assertEqual(integrity.drift({path: st}, {}), ([], {}))
+        self.assertEqual(integrity.drift({path: st}, {path: dict(st)}), ([], {}))     # se vuelve a nombrar, igual
+        found, _ = integrity.drift({path: st}, {path: {**st, "sha": "b", "canon": ["b"]}})   # o cambiado
+        self.assertEqual([f["sev"] for f in found], ["crit"])
+        os.unlink(path)
+        found, _ = integrity.drift({path: st}, {})
+        self.assertEqual([f["sev"] for f in found], ["med"])
+
     def test_startup_files_copied_from_the_account_template_are_adopted(self):
         from unittest import mock
 

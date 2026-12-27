@@ -149,6 +149,7 @@ GROUPS_0_1_2 = ("sshrc", "python_startup", "logrotate", "net_hooks", "pam_env", 
                 "unit_files")
 # 0.1.3: los módulos de PAM que se compilan aquí, fuera de las carpetas de los paquetes (_pam_modules_local)
 GROUPS_0_1_3 = ("pam_modules_local",)
+PAM_MODULES = ("pam_modules", *GROUPS_0_1_3)
 GROUP_NAMES = ("authorized_keys_root", "authorized_keys_users", "sudoers", "sudoers_d", "passwd", "ld_preload",
                "cron", "systemd", "apt_sources", "apt_conf", "apt_keys", "rc_local", "shell_init", "ld_conf", "ssh_ca",
                *GROUPS_0_1_0, *GROUPS_0_1_2, *GROUPS_0_1_3)
@@ -1103,9 +1104,12 @@ def drift(sealed: dict[str, dict], now: dict[str, dict], own: dict[str, str] | N
     (`package_enabled(path, meta)`).
     `vault_read(path) -> bytes|None` da la copia buena para el diff; `writers(path, since)` dice quién escribió
     el fichero según auditd, y eso viaja en la alerta.
-    Revisión O5: en los grupos de 0.1.2 (sin autoría de auditd en muchos hosts), `package_content(path)` dice si el
-    contenido es el que registró el paquete (md5sums, conffiles, rpm -V) o pip (RECORD): True se adopta; «user» (el
-    RECORD de un virtualenv de otra cuenta) se dice en bajo.
+    Revisión O5: en los grupos de 0.1.2 y en los módulos de PAM (sin autoría de auditd en muchos hosts),
+    `package_content(path)` dice si el contenido es el que registró el paquete (md5sums, conffiles, rpm -V) o pip
+    (RECORD): True se adopta; «user» (el RECORD de un virtualenv de otra cuenta) se dice en bajo, salvo un módulo de
+    PAM, que sin una transacción de su paquete sigue siendo crítico.
+    Un módulo de PAM que se compiló aquí y que pam.d ya no nombra no se ha eliminado mientras siga en disco: se guarda
+    lo sellado, y si se vuelve a nombrar se compara con ello.
     `expected(path, group, before, after, added, removed) -> bool` dice si el cambio es exactamente el que dejó una
     propuesta que aprobó el operador (decisión 0.1.2: `lockdown=integrity` en la línea de arranque, una sola vez); se
     adopta sin aviso.
@@ -1155,6 +1159,8 @@ def drift(sealed: dict[str, dict], now: dict[str, dict], own: dict[str, str] | N
                 msg = tr("link {path} → {target}", path=fsname.shown(path), target=fsname.shown(a.get("link") or ""))
             findings.append(_finding(sev, group, path, a, msg, tr("a link here enables or redirects configuration")))
             continue
+        if a is None and group in GROUPS_0_1_3 and os.path.lexists(path):
+            continue
         change = cfgsem.classify(group, _parsed(b), _parsed(a))
         if change is None:
             if b and a and not b.get("ok") and not a.get("ok"):
@@ -1176,10 +1182,12 @@ def drift(sealed: dict[str, dict], now: dict[str, dict], own: dict[str, str] | N
             adopt[path] = {**a, "by_package": True}  # una actualización de paquete firmada y verificada
             continue
         pc = None
-        if package_content is not None and a is not None and group in GROUPS_0_1_2:
+        if package_content is not None and a is not None and group in (*GROUPS_0_1_2, *PAM_MODULES):
             try:
                 pc = package_content(path)
             except Exception:  # noqa: BLE001 - sin respuesta, no se adopta
+                pc = None
+            if pc is not True and group in PAM_MODULES:
                 pc = None
             if pc is True:
                 adopt[path] = {**a, "by_package": True}   # lo que instaló apt, dnf o pip, tal cual
