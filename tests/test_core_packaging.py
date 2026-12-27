@@ -675,7 +675,7 @@ exit 0
         self.flag("start_fails")
         r = self.run_script("postinst", "configure", "0.0.8~rc5")
         self.assertNotEqual(r.returncode, 0)  # dpkg deja el paquete a medio configurar y lo dice
-        self.assertIn("dpkg --configure -a", r.stderr)
+        self.assertIn("dpkg --configure arx", r.stderr)
         self.assertTrue(os.path.exists(self.mark))
         self.flag("start_fails", on=False)
         self.assertEqual(self.run_script("postinst", "configure", "0.0.8~rc5").returncode, 0)

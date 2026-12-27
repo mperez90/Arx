@@ -4591,7 +4591,7 @@ The new package stops Arx before replacing its files and starts it again afterwa
 mode, with its baseline, findings and containment, only if it was running. Arx's systemd units are
 rewritten with new settings only if they are still exactly as Arx sealed them; if you edited one, Arx
 leaves it alone and says so (`sudo arx service install` rewrites it). If the start fails, the package
-stays half-configured; fix the cause and run `sudo dpkg --configure -a`. If the stop fails, the
+stays half-configured; fix the cause and run `sudo dpkg --configure arx`. If the stop fails, the
 upgrade is aborted and the old version keeps running.
 
 **Upgrading a sealed host to 0.1.2.** The network, container and web coverage of 0.1.2 has no baseline on a host

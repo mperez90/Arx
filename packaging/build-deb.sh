@@ -116,6 +116,11 @@ set -e
 # 0.1.2 (W3): la instalación de este paquete, para el paso de lo vigilado a la forma estricta (arx migrate-state): esta
 # versión, ahora. La quita el postinst
 mkdir -p /run/arx 2>/dev/null && printf '%s\n' "@ARX_PY_VERSION@" > /run/arx/package-transaction 2>/dev/null || true
+# 0.1.3: un relevo del gate que quedó a medias en otra transacción se lee y su marca se quita siempre aquí: más abajo se
+# decide si el gate de ahora espera. Si esto no sigue adelante, se queda como estaba
+arx_pending=""; [ ! -f /run/arx/package-gate-follows ] || arx_pending=1
+rm -f /run/arx/package-gate-follows
+trap 'arx_end=$?; [ "$arx_end" = 0 ] || [ -z "$arx_pending" ] || : > /run/arx/package-gate-follows; exit "$arx_end"' EXIT
 # rc14: bajar de versión solo con el permiso de una cuenta (sudo arx authorize-upgrade --to <versión>). Lo comprueba
 # el Arx instalado (aún el anterior); uno anterior a 0.1.0 no sabe de permisos. Solo «negado» (3) aborta.
 # 05-A10: con un tope de 20 s; si no contesta (124/137), no estorba, salvo con cuentas (S-H3): entonces es «negado».
@@ -210,11 +215,10 @@ if [ "$1" = "upgrade" ] && [ -d /run/systemd/system ]; then
       refuse "arx: Arx's gate is under self-protection; open the window first:  sudo arx protect unlock"
     fi
   fi
-  if [ "$guard_left" = 1 ] && arx_gate_waits "$2"; then
+  if { [ "$guard_left" = 1 ] && arx_gate_waits "$2"; } || { [ -n "$arx_pending" ] && arx_gate_has_set; }; then
     : > "$ARX_GATE_FOLLOWS"     # lo releva el postinst, con el guardián nuevo ya en marcha
     exit 0
   fi
-  rm -f "$ARX_GATE_FOLLOWS"
   arx_gate_settled
   TR=""; command -v timeout >/dev/null 2>&1 && TR="timeout -k 5 200"
   if [ -n "$2" ] && dpkg --compare-versions "$2" lt 0.1.2 2>/dev/null && command -v python3 >/dev/null 2>&1 \
@@ -296,16 +300,25 @@ if [ -d /run/systemd/system ] && [ -f /etc/systemd/system/arx.service ]; then
     echo "arx: refreshing Arx's units after the upgrade failed (they stay as they were; run  sudo arx service refresh-maintenance  again):" >&2
     printf '%s\n' "$ARXOUT" | tail -n 5 | sed 's/^/arx:   /' >&2
   fi
-  if [ -f "$MARK" ]; then
-    # Si no arranca, la marca se queda: `dpkg --configure -a` (o la siguiente actualización) lo reintenta.
+  if [ -f "$MARK" ] || [ -f "$ARX_GATE_FOLLOWS" ]; then
+    # Si no arranca, las marcas se quedan, y el gate de antes si estaba esperando: `dpkg --configure arx` (o la siguiente
+    # actualización) lo reintenta.
+    systemctl reset-failed arx.service 2>/dev/null || true
     if ! systemctl start arx.service; then
-      echo "arx: arx.service did not start after the upgrade; fix it and run: dpkg --configure -a" >&2
+      [ ! -f "$ARX_GATE_FOLLOWS" ] || echo "arx: Arx's gate of the version before keeps running, with its protection" >&2
+      echo "arx: arx.service did not start after the upgrade; fix it (journalctl -u arx) and run:  sudo dpkg --configure arx" >&2
       exit 1
     fi
-    rm -f "$MARK"
+    [ -f "$ARX_GATE_FOLLOWS" ] || rm -f "$MARK"
   fi
-  if [ -f "$ARX_GATE_FOLLOWS" ] && ! arx_gate_follow; then
-    echo "arx: Arx's gate is still the one of the version before; restart it with the window open:  sudo arx protect unlock && sudo systemctl restart arx-gate" >&2
+  if [ -f "$ARX_GATE_FOLLOWS" ]; then
+    rc=0; arx_gate_follow || rc=$?
+    case "$rc" in
+      0) ;;
+      2) echo "arx: to finish, with the window open:  sudo arx protect unlock && sudo systemctl restart arx-gate" >&2 ;;
+      *) echo "arx: the upgrade is not finished; fix it (journalctl -u arx) and run:  sudo dpkg --configure arx" >&2
+         exit 1 ;;
+    esac
   fi
 fi
 rm -f /run/arx/package-transaction

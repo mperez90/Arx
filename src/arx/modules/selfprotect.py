@@ -2917,6 +2917,103 @@ def _guards_seen() -> set[tuple[int, int, int]]:
             if len(img or ()) > 6 and str(img[6]).isdigit()}
 
 
+REGISTERED_WAIT_S = 90.0       # lo más que espera el guion del paquete a que uno de los dos conste en el conjunto
+REGISTERED_ROUNDS = 5          # vueltas seguidas (de un segundo) con el mismo proceso, y constando
+
+
+def _gate_in_sets() -> bool:
+    """¿Consta como gate el que systemd tiene ahora en marcha? Con un conjunto que no se pudo leer no se dice que no."""
+    from arx.modules import bpflsm
+    pid = str(_systemd_show("arx-gate.service", ("MainPID",)).get("MainPID") or "")
+    st = _stat(int(pid)) if pid.isdigit() and int(pid) > 0 else None
+    return bool(st and _registered_in_sets(int(pid), bpflsm.ROLE_GATE, st[1], unread=True))
+
+
+def _registered_in_sets(pid: int, role: int, start: int, unread: bool = False) -> bool | None:
+    """¿Consta ese proceso con ese papel en algún conjunto fijado? None si no hay ninguno. unread: lo que se responde si no
+    consta en los que se leyeron y hubo alguno que no se pudo leer."""
+    from arx.modules import bpflsm
+    sets, key, missed = bpflsm.secret_sets(), bpflsm.who_key(pid, role, start), False
+    for path in sets:
+        try:
+            fd = bpflsm.obj_get(os.path.join(path, "who"), bpflsm.BPF_F_RDONLY)
+        except OSError:
+            missed = True
+            continue
+        try:
+            if key in bpflsm.map_items(fd, 16, 4, bpflsm.MAX_WHO):
+                return True
+        except OSError:
+            missed = True
+        finally:
+            os.close(fd)
+    return (unread if missed else False) if sets else None
+
+
+NOT_HELD = "the gate that runs is not registered in the set"
+GATE_FOLLOWS = "/run/arx/package-gate-follows"     # el preinst: el guardián de antes se fue y el gate espera al nuevo
+GATE_LEAVES_MARGIN_S = 30.0    # lo que tiene que quedar de ese plazo para pedírselo: la parada tarda
+
+
+def gate_would_stay(mark: str = GATE_FOLLOWS) -> str | None:
+    """Para los guiones del paquete: ¿por qué se quedaría ahora el gate en marcha si se le pidiera parar? None si se iría.
+    Lo mismo que mira él (GateStopPolicy.decide): la autoprotección quitada (la que él tiene por buena: lo que dice el
+    disco, si no lo desmiente), la ventana abierta, o un gestor de paquetes que nombra o tiene abierto
+    el de Arx mientras vale lo que dijo el guardián al irse, que es de cuando el preinst dejó la marca."""
+    st = ask_gate({"op": "status"}) or {}
+    if float(st.get("unlocked_until") or 0) > time.time():
+        return None
+    from arx import config
+    try:
+        on = settings(config.load_config())["enabled"]
+    except Exception:  # noqa: BLE001 - sin poder leerla, como si estuviera puesta
+        on = True
+    if st and not on and not any(str(k).startswith("protect") for k in st.get("config_unvouched") or []):
+        return None
+    if not package_transaction():
+        return "the package manager that is running does not name the Arx package"
+    try:
+        age = time.time() - os.stat(mark).st_mtime
+    except OSError:
+        return "there is no record of when the guardian of the version before left"
+    if not -5.0 <= age <= PACKAGE_STOP_S - GATE_LEAVES_MARGIN_S:
+        return f"the guardian of the version before left more than {int((PACKAGE_STOP_S - GATE_LEAVES_MARGIN_S) // 60)} min ago"
+    return None
+
+
+def wait_registered(unit: str, limit: float = REGISTERED_WAIT_S, in_set: bool = True) -> str | None:
+    """Para los guiones del paquete: espera, con tope, a que la unidad esté en marcha con el mismo proceso principal
+    durante REGISTERED_ROUNDS vueltas y a que ese proceso conste en el conjunto fijado como lo que es (el guardián lo
+    apunta el gate, tras comprobarlo; el gate, él mismo). Sin conjunto (o sin in_set), la unidad estable. None si llegó; si
+    no, qué faltó. Una unidad que systemd ya no va a volver a lanzar no se espera. NOT_HELD: el guardián está estable y el
+    gate que hay no consta en ninguna de esas vueltas, así que no puede apuntarlo ni tiene nada que pasar."""
+    from arx.modules import bpflsm
+    role = bpflsm.ROLE_GATE if unit == "arx-gate.service" else bpflsm.ROLE_GUARD
+    end, last, good, out, loose = time.monotonic() + limit, None, 0, 0, 0
+    while True:
+        sh = _systemd_show(unit, ("ActiveState", "MainPID"))
+        state, pid = str(sh.get("ActiveState") or "?"), str(sh.get("MainPID") or "")
+        st = _stat(int(pid)) if pid.isdigit() and int(pid) > 0 else None
+        who = (int(pid), st[1]) if st and state == "active" else None
+        known = (_registered_in_sets(who[0], role, who[1]) if in_set else None) if who else False
+        if role == bpflsm.ROLE_GUARD and who and who == last and known is False and not _gate_in_sets():
+            loose += 1
+            if loose >= 2 * REGISTERED_ROUNDS:
+                return NOT_HELD
+        else:
+            loose = 0
+        good = (good + 1 if who == last else 1) if who and known is not False else 0
+        out = out + 1 if state in ("failed", "inactive") else 0
+        last = who
+        if good >= REGISTERED_ROUNDS:
+            return None
+        if out >= REGISTERED_ROUNDS or time.monotonic() >= end:
+            if who is None:
+                return f"{unit}: {state}"
+            return f"{unit}: active (pid {who[0]}), " + ("restarting" if known is not False else "not registered in the set")
+        time.sleep(1.0)
+
+
 def _was_guard(rec: dict, guards: set[tuple[int, int, int]]) -> bool:
     """¿Lo que apuntó el núcleo (readerlog) es de uno de esos guardianes, aunque ya no viva? El mismo proceso (tgid y
     nacimiento) con el mismo programa (dónde empiezan sus argumentos, que cambia con cada exec)."""

@@ -4666,7 +4666,7 @@ El paquete nuevo para Arx antes de sustituir sus ficheros y lo vuelve a arrancar
 modo, con su línea base, sus hallazgos y su contención, solo si estaba en marcha. Las unidades de
 systemd de Arx se reescriben con los ajustes nuevos solo si siguen exactamente como Arx las selló; si
 editaste una, Arx la deja como está y lo dice (`sudo arx service install` la reescribe). Si el arranque
-falla, el paquete queda a medio configurar; arregla la causa y ejecuta `sudo dpkg --configure -a`. Si la
+falla, el paquete queda a medio configurar; arregla la causa y ejecuta `sudo dpkg --configure arx`. Si la
 parada falla, la actualización se aborta y la versión anterior sigue funcionando.
 
 **Actualizar a 0.1.2 un host ya sellado.** La cobertura de red, contenedores y web de 0.1.2 no tiene base en un host

@@ -82,6 +82,52 @@ def write_state(st: dict, path: str = STATE) -> None:
         config.write_file(path, json.dumps(st))
 
 
+_held: dict = {}            # el archivo con el que arrancó este proceso, abierto: {ruta: descriptor}
+
+
+def _entries(files: dict) -> dict:
+    """El índice de un zip sin la ruta desde la que se leyó (el primer campo; una carpeta sin entrada propia no trae nada)."""
+    return {k: tuple(v)[1:] if v else None for k, v in files.items()}
+
+
+def hold_archive(loader=None) -> bool:
+    """El gate puede seguir en marcha con el paquete ya cambiado (hasta que el guardián nuevo esté registrado): lo que
+    importe entonces sale del archivo con el que arrancó, que queda abierto, y no del que ocupa su sitio, cuyo índice
+    es otro. False si Arx no corre desde un zipapp, o si el archivo ya no es el que se leyó al arrancar."""
+    import zipimport
+    loader = loader if loader is not None else globals().get("__loader__")
+    path = getattr(loader, "archive", None)
+    files = zipimport._zip_directory_cache.get(path) if isinstance(loader, zipimport.zipimporter) else None
+    if not files:
+        return False
+    if path in _held:
+        return True
+    read = zipimport._get_data
+    fd = os.open(path, os.O_RDONLY | os.O_CLOEXEC)
+    mine = f"/proc/self/fd/{fd}" if os.path.isdir("/proc/self/fd") else f"/dev/fd/{fd}"
+    try:
+        same = _entries(zipimport._read_directory(mine)) == _entries(files)
+    except (ImportError, OSError):
+        same = False
+    if not same:
+        os.close(fd)
+        return False
+    st = os.fstat(fd)
+    ours = (st.st_dev, st.st_ino)
+
+    def held(archive, entry):
+        if archive == path:
+            with contextlib.suppress(OSError):   # un hijo que cerró sus descriptores: el de la ruta, como siempre
+                st = os.fstat(fd)
+                if (st.st_dev, st.st_ino) == ours:
+                    return read(mine, entry)
+        return read(archive, entry)
+
+    zipimport._get_data = held
+    _held[path] = fd
+    return True
+
+
 def preload(cfg: dict | None = None) -> None:
     """Todo lo que usa el relevo, cargado ya: los módulos de Arx y lo que ellos importan al usarse por primera vez.
     Después, guard_imports() hace que un import de Arx que faltara falle (ImportError) en vez de leer el archivo nuevo

@@ -8706,6 +8706,10 @@ ES = {
         'puede que alguien lo parara, o que dejara de contestar. Arreglo:  {cmd}  (mientras, lo que afloja se niega)',
     "arx: {d}. Arx's gate is not answering, and it is the one that holds the permits: fix it ({cmd}) and ask for the permit again":
         'arx: {d}. El gate de Arx no contesta, y es él quien guarda los permisos: arréglalo ({cmd}) y vuelve a pedir el permiso',
+    "arx: {d}. The gate that is running is the one of the version before, and it cannot say whether there is a permit: "
+    "finish the update first ({cmd}) and ask for the permit again":
+        "arx: {d}. El gate que está en marcha es el de la versión anterior y no puede decir si hay permiso: acaba antes "
+        "la actualización ({cmd}) y vuelve a pedir el permiso",
     "arx: {d}. Arx's gate answers, but it has not taken this server's accounts, and without them nobody gives a permit: "
     "start it again (sudo systemctl restart arx-gate) and ask for the permit again":
         "arx: {d}. El gate de Arx contesta, pero no ha tomado las cuentas de este servidor, y sin ellas nadie da un "

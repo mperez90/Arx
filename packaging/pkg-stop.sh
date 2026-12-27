@@ -84,30 +84,59 @@ arx_gate_settled() {
 # in its place until the new guardian is registered in the set, and only then does it leave for the new one. So the set
 # is never left without someone registered and alive, and each one is judged by the same checks as always
 ARX_GATE_FOLLOWS=/run/arx/package-gate-follows
-# arx_gate_waits VERSION: 0 if the gate that runs is one of those (deb or rpm spelling) and there is a set to pass on
-arx_gate_waits() {
-  case "$1" in 0.1.3~rc1|0.1.3~rc1[-+]*|0.1.3-0.rc1|0.1.3-0.rc1.*) ;; *) return 1 ;; esac
+# arx_gate_has_set: 0 if a gate runs and there is a set to pass on
+arx_gate_has_set() {
   [ "$(systemctl show -p ActiveState --value arx-gate.service 2>/dev/null)" = active ] || return 1
   for arx_set in /sys/fs/bpf/arx-sec-* /sys/fs/bpf/progs/who; do
     [ -e "$arx_set" ] && return 0
   done
   return 1
 }
-# arx_gate_follow: with the new guardian already started, the gate that stayed gives way to the new one. A gate that no
-# longer counts this transaction as its own (it began long before) hears it again from the guardian, which leaves for a
-# moment
+# arx_gate_waits VERSION: 0 if the gate that runs is one of those (deb or rpm spelling) and there is a set to pass on
+arx_gate_waits() {
+  case "$1" in 0.1.3~rc1|0.1.3~rc1[-+]*|0.1.3-0.rc1|0.1.3-0.rc1.*) ;; *) return 1 ;; esac
+  arx_gate_has_set
+}
+# arx_registered guardian|gate|gate-runs: the installed Arx waits, with a limit, until that unit runs with one same main
+# process and is registered in the set (gate-runs: only that it runs). What is missing goes to stderr. For the guardian,
+# 4: it runs, and the gate that is there is not registered itself, so it has no set to pass on.
+# arx_registered gate-leaves: 0 if the gate that runs would accept to stop right now (it works it out as the gate does)
+arx_registered() {
+  arx_to=""; command -v timeout >/dev/null 2>&1 && arx_to="timeout -k 5 150"
+  ARX_PKG_SCRIPT=1 $arx_to /usr/bin/arx authorize-upgrade --check "$1"
+}
+# arx_gate_follow: the gate that stayed gives way to the new one, once the new guardian is registered. The marks go only
+# with the new gate registered too. 1: the guardian is not there, and the gate was not asked to leave; 2: the guardian is
+# there and the gate stays (it would not accept the stop now, so it was not asked; or it did not leave); 3: it left and the new one is not registered. Each one says on stderr what happened
 arx_gate_follow() {
-  arx_gate_settled
-  if ! arx_stop_unit arx-gate.service; then
-    : > /run/arx/planned-stop
-    arx_stop_unit arx.service && arx_stop_unit arx-gate.service || true
-    rm -f /run/arx/planned-stop
+  arx_what=gate
+  if [ "$(systemctl show -p ActiveState --value arx-gate.service 2>/dev/null)" = active ]; then
+    arx_rc=0; arx_registered guardian || arx_rc=$?
+    if [ "$arx_rc" = 4 ]; then
+      arx_what=gate-runs
+    elif [ "$arx_rc" != 0 ]; then
+      echo "arx: the new guardian is not in place yet (above, what is missing): Arx's gate of the version before keeps running, with its protection, until it is" >&2
+      return 1
+    fi
+    if ! arx_registered gate-leaves; then
+      echo "arx: the new guardian is running; Arx's gate of the version before stays for now (above, why), with its protection, until the next boot or until it is restarted" >&2
+      return 2
+    fi
+    if ! arx_stop_unit arx-gate.service; then
+      echo "arx: the new guardian is running; Arx's gate of the version before did not leave and keeps running" >&2
+      return 2
+    fi
   fi
-  arx_unit_gone arx-gate.service && arx_rc=0 || arx_rc=1
-  systemctl start arx-gate.service 2>/dev/null || arx_rc=1
-  systemctl start arx.service 2>/dev/null || arx_rc=1
-  [ "$arx_rc" = 0 ] || return 1
-  rm -f "$ARX_GATE_FOLLOWS"
+  systemctl start arx-gate.service 2>/dev/null || true
+  systemctl start arx.service 2>/dev/null || true
+  if ! arx_registered "$arx_what"; then
+    echo "arx: Arx's gate of the version before left, and the new one is not in place (above, what is missing):  journalctl -u arx-gate" >&2
+    return 3
+  fi
+  rm -f /run/arx/package-upgrade-active "$ARX_GATE_FOLLOWS"
+  if [ "$arx_what" != gate ]; then
+    echo "arx: the guardian and the gate are the new ones. The code secrets of the accounts were held for an earlier gate; what is left to do:  sudo arx protect status" >&2
+  fi
 }
 
 # arx_stop_verdict: before stopping anything, what the running guardian will decide when this package asks
