@@ -1285,6 +1285,27 @@ class TheCalmOfTheGate(Tmp):
         for op in gatecalm.ONLY_ASKS:
             self.calm.note(op)
         self.assertTrue(self.turn())
+        for op in ("kcover_state", "guard_says", "units_told", "accounts_followed", "returned_seen", "unlock"):
+            self.calm.note(op)
+            self.assertFalse(self.turn(), op)
+            self.assertTrue(self.turn(), op)
+
+    def test_what_the_guardian_asks_at_rest_leaves_the_turn_calm(self):
+        """La configuración avalada y lo que el núcleo marca como de contenedor: contestarlo no cambia nada del gate."""
+        k = mock.Mock(files={"config": {"sha256": "a" * 64, "content": "{}"}}, _strict_files={},
+                      lin=mock.Mock(loaded={"exec": 1}, why={}))
+        k.lin.contained.return_value = [7]
+        before = (dict(k.files), dict(k.lin.loaded))
+        with mock.patch.object(selfprotect, "_peer_is_root", lambda pid: True):
+            for op in ("config", "config_gen"):
+                self.assertTrue(selfprotect.Keeper._config_reply(k, op, 1, True)["ok"])
+        self.assertEqual(selfprotect.Keeper._lineage_reply(k), {"ok": True, "contained": [7]})
+        self.assertEqual((k.files, k.lin.loaded), before)
+        self.assertEqual([c[0] for c in k.mock_calls if c[0] != "lin.contained"], [])
+        self.settle()
+        for op in ("config", "config_gen", "lineage"):
+            self.calm.note(op)
+            self.assertTrue(self.turn(), op)
 
     def test_what_the_gate_does_in_each_turn(self):
         whole = {"_identity_events", "_sweep_foreign", "_sync_modules", "watch_files", "watch_auth_file", "_sync_totp",
