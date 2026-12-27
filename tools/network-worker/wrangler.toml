@@ -28,6 +28,12 @@ MASTER_PUBKEY = "27f571fdc377b08b6291f42997ce42f31c3686cfbff2aa17a44c9a812f1d4e0
 MAX_NEW_NODES_DAY = "500"
 MAX_REPORTS_DAY = "2000"
 MAX_SAMPLES_DAY = "300"
+# 0.1.3 · llave de vida: peticiones al día para los contactos (100 000 en total en el plan gratuito). Con más servidores
+# de los que caben a uno cada 15 min, el relevo les pide que llamen más espaciado
+LIFE_REQS_DAY = "60000"
+# El bot que avisa (opcional): su nombre aquí, y los secretos TG_BOT_TOKEN y TG_WEBHOOK_SECRET. Para cualquier aviso
+# hace falta el secreto ALERT_KEY (32 caracteres o más): wrangler secret put ALERT_KEY
+TG_BOT_NAME = ""
 # 0.1.2 · canarios: las zonas del eco (separadas por comas; vacías = el disparo no se atiende; al cambiar de zona se
 # AÑADE la nueva y se mantienen las viejas mientras queden cebos), la dificultad de las altas sin ticket, la pública de
 # los tickets ciegos (la imprime `authority.py canary-ticket-key --state DIR`; vacía = sin tickets) y los topes por día
@@ -57,7 +63,8 @@ database_id = "a14f6a33-52bd-44b0-9e3d-0587b3db865a"   # Europa occidental (wran
 migrations_dir = "migrations"
 
 [triggers]
-crons = ["17 3 * * *"]
+# el diario purga; el de cada 5 minutos mira qué servidores callan (0.1.3 · src/life.js)
+crons = ["17 3 * * *", "*/5 * * * *"]
 
 # Sin observabilidad ni registros: no se guardan cabeceras ni `cf` de nadie
 [observability]
@@ -74,6 +81,8 @@ routes = []
 
 [env.staging.vars]
 NET = "lab"
+LIFE_REQS_DAY = "60000"
+TG_BOT_NAME = ""          # el bot de avisos de staging, si se prueba (secretos aparte, con --env staging)
 NAS_PUBKEY = "9ada7e27371173e41e85b3a553ba494c92022b1f38e23344293793eda80099eb"   # llave de la autoridad del laboratorio (no es la de producción)
 # MASTER_PUBKEY = "<pública de la maestra del laboratorio>"   # L3-3: sin ella, como antes (solo la firma del índice)
 MAX_NEW_NODES_DAY = "500"
@@ -99,7 +108,7 @@ database_id = "6ad74a88-2e26-4164-9bb7-a9b9dd2c0b37"
 migrations_dir = "migrations"
 
 [env.staging.triggers]
-crons = ["17 3 * * *"]
+crons = ["17 3 * * *", "*/5 * * * *"]
 
 [env.staging.observability]
 enabled = false

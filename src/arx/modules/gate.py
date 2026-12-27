@@ -5029,12 +5029,15 @@ def _run_service(cfg: dict | None = None) -> int:
                     g.brake_poll(force=True)
             if time.monotonic() - last_self >= 2.0:   # B4: quién es Arx (un guardián reiniciado tiene otro pid)
                 last_self = time.monotonic()
+                keeper.signer.see_protection()
                 if _leave_if_final(g):
                     break
                 if getattr(keeper, "restart_needed", False):
                     # su directorio de estado ya no es el del sistema (se borró y se volvió a crear, o volvió a montarse
                     # después de que arrancara): uno nuevo, arrancando otra vez (systemd: Restart=on-failure)
                     g.release()   # gatefix: el grupo de permiso primero, con lo pendiente contestado
+                    # un montaje que volvió es un reinicio suyo; un directorio borrado no lleva motivo: el testigo lo dice
+                    keeper.signer.stop(own=keeper.restart_plain)
                     # T3: lo del escritor (también lo que tenía en mano) y lo que quede, escrito antes de salir
                     writer.finish()
                     g.finished.set()
@@ -5106,6 +5109,7 @@ def _run_service(cfg: dict | None = None) -> int:
                     # apagado el bloqueo previo: las marcas de zonas se quitan empezando de nuevo (solo ficheros)
                     g._bpf_drop()  # gatepin: lo fijado tampoco sigue negando (os._exit no pasa por el finally)
                     g.release()   # gatefix: el grupo de permiso primero, con lo pendiente contestado
+                    keeper.signer.stop(own=True)   # la vida de este gate acaba aquí, y lo dice
                     # T3: lo del escritor (también lo que tenía en mano) y lo que quede, escrito antes de salir
                     writer.finish()
                     g.finished.set()
@@ -5249,8 +5253,9 @@ def _leave_secrets_before_exit(g) -> None:
     gate siguiente lo esperaba hasta reiniciar el servidor). Aquí se deja como al salir en orden (Keeper.leave_secrets:
     según por qué se va), en otro hilo y hasta el tope de la parada más LEAVE_GRACE_S: si se cuelga, se sale igual."""
     keeper = getattr(g, "keeper", None)
-    if keeper is None or getattr(keeper, "sec", None) is None:
-        _decided_to_leave(g)             # sin conjunto que dejar (o ya dejado)
+    if keeper is None or getattr(keeper, "sec", None) is None and \
+            getattr(getattr(keeper, "signer", None), "leaving", True):
+        _decided_to_leave(g)             # sin conjunto que dejar (o ya dejado), y las llaves ya calladas
         return
     from arx.modules import selfprotect
     budget = max(0.0, _stop_deadline(g) - time.monotonic()) + LEAVE_GRACE_S

@@ -37,7 +37,7 @@ APPROVED = {
     "modules/logchain:_key_file_new": "abre la llave que sustituye para borrarla después; la nueva la pone keyfiles.Apart",
     "modules/keyfiles:Apart.__enter__": "una llave que el núcleo guarda desde que está vacía: O_EXCL, y quien la usa la sincroniza",
     "modules/gatesign:_drop_orphans": "una llave a medias de antes: se pone a ceros y se borra",
-    "modules/logchain:append": LOG, "modules/logchain:append_unsealed": LOG, "modules/logchain:_skeleton_add": LOG,
+    "modules/logchain:_append": LOG, "modules/logchain:append_unsealed": LOG, "modules/logchain:_skeleton_add": LOG,
     "modules/logchain:_rotate": "temporal, fsync, rename y fsync del directorio, con la huella por el camino",
     "modules/logchain:_compact_one": "temporal, fsync, rename y fsync del directorio, con la huella por el camino",
     "modules/gate:_event_fd": "la cola del gate: abierto una vez, añade sin esperar nunca y recorta la línea que no "

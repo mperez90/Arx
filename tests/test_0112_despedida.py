@@ -80,6 +80,14 @@ class TheGuardianSaysItAsItLeaves(unittest.TestCase):
         st.assert_not_called()
         self.assertTrue(os.path.exists(service.GOODBYE))
 
+    def test_the_relay_is_waited_for_even_if_the_rest_fails(self):
+        told = mock.Mock()
+        with mock.patch.object(service, "_tell_relay", lambda why: told), \
+                mock.patch.object(service, "stopped", mock.Mock(side_effect=OSError("disk"))):
+            with self.assertRaises(OSError):
+                service.goodbye("package")
+        told.join.assert_called_once_with(service.LEAVE_JOIN_S)
+
     def test_from_the_guardian_it_does_not_read_the_stop_posts_environment(self):
         with mock.patch.object(service, "_memory_restart", mock.Mock(side_effect=AssertionError("env"))), \
                 mock.patch.object(service, "PLANNED_STOP", os.path.join(self.d, "planned")), \

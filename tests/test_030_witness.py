@@ -163,9 +163,11 @@ class Silence(Base):
         witness.beat_once()
         self.clock.t += 60
         self.assertEqual(self.w.check_silence(), 0)
-        self.clock.t += 200
+        self.clock.t += 200                                    # 0.1.3: un corte corto no es noticia
+        self.assertEqual(self.w.check_silence(), 0)
+        self.clock.t += ws.MIN_SILENT_S
         self.assertEqual(self.w.check_silence(), 1)
-        self.assertEqual(self.w.check_silence(), 0)            # no se repite antes de una hora
+        self.assertEqual(self.w.check_silence(), 0)            # un silencio, un aviso
         self.assertIn("CALLADO", self.texts())
         self.clock.t += 600
         witness.beat_once()
@@ -187,7 +189,7 @@ class Silence(Base):
         witness.beat_once()
         witness.final("success (killed TERM)")
         witness.beat_once()                                   # vuelve
-        self.clock.t += 400
+        self.clock.t += ws.MIN_SILENT_S + 1
         self.assertEqual(self.w.check_silence(), 1)
 
     def test_an_upgrade_is_not_an_uninstall(self):
@@ -197,7 +199,7 @@ class Silence(Base):
         self.assertNotIn("desinstaló", self.texts())
         self.clock.t += 300
         self.assertEqual(self.w.check_silence(), 0)
-        self.clock.t += ws.UPGRADE_GRACE_S
+        self.clock.t += max(ws.UPGRADE_GRACE_S, ws.MIN_SILENT_S)
         self.assertEqual(self.w.check_silence(), 1)
 
     def test_a_restart_or_a_shutdown_is_expected(self):
