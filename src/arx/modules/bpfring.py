@@ -59,15 +59,19 @@ def emit(ring_fd: int, lost_fd: int, at: int, size: int) -> list:
 class Ring:
     """El ringbuf y su contador de perdidos."""
 
-    def __init__(self, size: int = RING_SIZE, name: bytes = b"arx_urgent"):
+    def __init__(self, size: int = RING_SIZE, name: bytes = b"arx_urgent", fds: tuple[int, int] | None = None):
+        """`fds`: (ringbuf, contador) que ya existen (los clavados de unitchain); se sigue por donde se iba."""
         self.fd = self.lost_fd = -1
         self.cons = self.prod = None
         self.page = mmap.PAGESIZE
         self.mask = size - 1
         self.reading = threading.Lock()          # lo vacían el hilo que espera y quien lo necesita al día
         try:
-            self.fd = b.map_create(0, 0, size, name, BPF_MAP_TYPE_RINGBUF)
-            self.lost_fd = b.map_create(4, 8, 1, name[:10] + b"_lost", b.BPF_MAP_TYPE_ARRAY)
+            if fds is not None:
+                self.fd, self.lost_fd = (os.dup(fd) for fd in fds)
+            else:
+                self.fd = b.map_create(0, 0, size, name, BPF_MAP_TYPE_RINGBUF)
+                self.lost_fd = b.map_create(4, 8, 1, name[:10] + b"_lost", b.BPF_MAP_TYPE_ARRAY)
             self.cons = mmap.mmap(self.fd, self.page, mmap.MAP_SHARED, mmap.PROT_READ | mmap.PROT_WRITE, offset=0)
             self.prod = mmap.mmap(self.fd, self.page + 2 * size, mmap.MAP_SHARED, mmap.PROT_READ, offset=self.page)
         except BaseException:

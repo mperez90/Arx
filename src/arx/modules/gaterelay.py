@@ -718,6 +718,7 @@ def run(paths, pyz_digest: str | None = None, probes: list | None = None) -> int
     term: list[float] = []
     signal.signal(signal.SIGTERM, lambda *_a: term.append(time.monotonic()))
     signal.signal(signal.SIGINT, lambda *_a: term.append(time.monotonic()))
+    signal.signal(signal.SIGIO, signal.SIG_IGN)      # nada suyo la usa: no lo termina
     gate._sd_notify("READY=1")
     relay = Relay(paths, key, state, parse_digest(pyz_digest))
     relay.cfg = cfg

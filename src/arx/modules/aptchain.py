@@ -380,51 +380,53 @@ def index_files(rel: Release) -> list[tuple[str, str]]:
     return out
 
 
+INDEX_BLOCK = 1 << 20
+_FIELDS = frozenset({"architecture", "version", "sha256", "size", "filename"})
+
+
 def _open_index(path: str):
-    if path.endswith(".gz"):
-        return gzip.open(path, "rt", encoding="utf-8", errors="replace")
-    if path.endswith(".xz"):
-        return lzma.open(path, "rt", encoding="utf-8", errors="replace")
-    return open(path, encoding="utf-8", errors="replace", newline="\n")
+    return (gzip.open if path.endswith(".gz") else lzma.open if path.endswith(".xz") else open)(path, "rb")
+
+
+def _index_entries(fh, names: set[bytes]):
+    """(nombre, sus demás líneas) de cada paquete de `names`. Del resto solo se busca dónde empieza el siguiente: un índice
+    de una distribución son 50 MB."""
+    rest, more = b"\n", True
+    while more:
+        block = fh.read(INDEX_BLOCK)
+        data, more = rest + block, bool(block)
+        cut = data.rfind(b"\n\n") + 1 if more else len(data)       # por una línea vacía: ninguna entrada queda partida
+        data, rest = data[:cut + 1], data[cut:]
+        if not cut:
+            continue
+        for m in _PACKAGE.finditer(data):
+            if (name := m[1].strip()) not in names:
+                continue
+            end = min((e for sep in (b"\n\n", b"\nPackage: ") if (e := data.find(sep, m.end())) >= 0), default=len(data))
+            yield name.decode("utf-8", "replace"), data[m.end() + 1:end].decode("utf-8", "replace")
+
+
+_PACKAGE = re.compile(rb"\nPackage: ([^\n]*)")
 
 
 def deb_records(index_path: str, wanted: set[tuple[str, str, str]], known: set | None = None) -> dict:
     """{(paquete, arq, versión): {sha256, size, filename}} de un índice Packages, solo de lo que se busca. `known`: se le
     añaden los nombres buscados que el índice trae (en cualquier versión)."""
-    names = {w[0] for w in wanted}
     out: dict = {}
-    cur: dict = {}
-    keep = False
-
-    def close():
-        if keep and cur.get("sha256") and cur.get("filename"):
-            k = (cur.get("package"), cur.get("architecture"), cur.get("version"))
-            if k in wanted and _HEX64.match(cur["sha256"]):
-                out[k] = {"sha256": cur["sha256"], "size": int(cur.get("size") or 0), "filename": cur["filename"]}
-
     try:
         with _open_index(index_path) as fh:
-            for line in fh:
-                if line == "\n":
-                    close()
-                    cur, keep = {}, False
-                    continue
-                if line.startswith("Package: "):
-                    close()
-                    name = line[9:].strip()
-                    cur, keep = {"package": name}, name in names
-                    if keep and known is not None:
-                        known.add(name)
-                    continue
-                if not keep or line[:1] in (" ", "\t"):
-                    continue
-                k, sep, v = line.partition(": ")
-                if sep:
-                    kl = k.lower()
-                    if kl in ("architecture", "version", "sha256", "size", "filename"):
+            for name, text in _index_entries(fh, {str(w[0]).encode("utf-8", "replace") for w in wanted}):
+                if known is not None:
+                    known.add(name)
+                cur = {}
+                for line in text.split("\n"):
+                    k, sep, v = line.partition(": ")
+                    if sep and (kl := k.lower()) in _FIELDS:         # las que siguen a otra empiezan por un espacio
                         cur[kl] = v.strip()
-            close()
-    except (OSError, EOFError, lzma.LZMAError, ValueError):
+                k = (name, cur.get("architecture"), cur.get("version"))
+                if k in wanted and cur.get("filename") and _HEX64.match(cur.get("sha256") or ""):
+                    out[k] = {"sha256": cur["sha256"], "size": int(cur.get("size") or 0), "filename": cur["filename"]}
+    except (OSError, EOFError, lzma.LZMAError, zlib.error, ValueError):
         return {}
     return out
 
@@ -644,6 +646,44 @@ class _Member(io.RawIOBase):
             self.left -= len(got)
 
 
+def _control_files(name: str, blob: bytes) -> dict[str, bytes] | None:
+    """control, md5sums, conffiles y los guiones de un control.tar. Puede lanzar TarError."""
+    from arx.modules import pkgscripts
+    raw = _decompress(name, blob, MAX_CONTROL)
+    if raw is None:
+        return None
+    out: dict[str, bytes] = {}
+    with tarfile.open(fileobj=io.BytesIO(raw), mode="r:") as t:
+        for m in t.getmembers():
+            nm = m.name.lstrip("./")
+            if m.isfile() and nm in ("control", "md5sums", "conffiles", *pkgscripts.NAMES):
+                f = t.extractfile(m)
+                out[nm] = f.read(MAX_CONTROL) if f else b""
+    return out
+
+
+def deb_files(path: str) -> set[str] | None:
+    """Los ficheros que dice traer un .deb, sin leer más que su control.tar: para saber si interesa comprobarlo
+    (deb_manifest). None si no se entiende o no trae md5sums."""
+    try:
+        with open(path, "rb") as fh:
+            if fh.read(8) != b"!<arch>\n":
+                return None
+            for _ in range(4):
+                hdr = fh.read(60)
+                name, size = hdr[:16].decode("ascii", "replace").strip().rstrip("/"), int(hdr[48:58].decode("ascii").strip())
+                if name.startswith("control.tar"):
+                    got = _control_files(name, fh.read(size)) if size <= MAX_CONTROL else None
+                    md5 = parse_md5sums(got["md5sums"].decode("utf-8", "replace")) if got and "md5sums" in got else None
+                    return None if md5 is None else \
+                        set(md5) | {ln.split()[-1].lstrip("/") for ln in textlines(got.get("conffiles", b"").decode("utf-8", "replace"))
+                                    if ln.strip()}
+                fh.seek(size + size % 2, 1)
+    except (OSError, EOFError, lzma.LZMAError, tarfile.TarError, ValueError):
+        pass
+    return None
+
+
 def deb_manifest(path: str, need_conffiles: bool = True) -> dict | None:
     """Lo que trae un .deb, leído UNA vez (revisión C3): {sha256, package, version, architecture, md5sums_raw (los bytes
     del md5sums de control.tar, o None), md5sums: {ruta: md5}, conffiles: {ruta: md5}, conffile_names, scripts: {guion: sha256}}. Todo lo
@@ -683,16 +723,11 @@ def deb_manifest(path: str, need_conffiles: bool = True) -> dict | None:
                 if name.startswith("control.tar"):
                     if size > MAX_CONTROL:
                         return None
-                    raw = _decompress(name, src.read(size), MAX_CONTROL)
+                    got = _control_files(name, src.read(size))
                     mem.left = 0
-                    if raw is None or len(raw) > MAX_CONTROL:
+                    if got is None:
                         return None
-                    with tarfile.open(fileobj=io.BytesIO(raw), mode="r:") as t:
-                        for m in t.getmembers():
-                            nm = m.name.lstrip("./")
-                            if m.isfile() and nm in ("control", "md5sums", "conffiles", *pkgscripts.NAMES):
-                                f = t.extractfile(m)
-                                files[nm] = f.read(MAX_CONTROL) if f else b""
+                    files.update(got)
                     if "md5sums" in files:
                         md5 = parse_md5sums(files["md5sums"].decode("utf-8", "replace"))
                         if md5 is None:

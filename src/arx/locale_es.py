@@ -3759,6 +3759,10 @@ ES = {
         'módulo cuya firma no se pudo comprobar: {p}',
     "the kernel stopped {who} when it asked for one of Arx's own BPF programs or maps by its id ({n} time(s))":
         'el kernel paró a {who} cuando pidió por su id uno de los programas o mapas BPF de Arx ({n} vez/veces)',
+    "{who} listed this server's BPF programs, maps or links; the list leaves out Arx's ({n} time(s))":
+        "{who} listó los programas, mapas o enlaces BPF de este servidor; los de Arx no salen ({n} vez/veces)",
+    "bpftool and perf go through the whole list; only Arx gets a descriptor of its own programs":
+        "bpftool y perf recorren la lista entera; un descriptor de los programas de Arx solo lo consigue Arx",
     "nothing outside Arx takes a descriptor of Arx's own programs":
         "nada fuera de Arx pide un descriptor de los programas de Arx",
     'the kernel refused {who} loading {what} from an interactive session without your word':
@@ -3835,10 +3839,50 @@ ES = {
     "with an open window for everyone, services too":
         "con una ventana abierta para todos, también los servicios",
     "with an open window from a session": "con una ventana abierta desde una sesión",
-    "✓ For {m} min this session can load kernel modules (signed ones) and a kernel for kexec (systemctl kexec); no other "
-    "session can. It closes by itself; to close it now: arx protect modules lock":
+    "✓ For {m} min this session can load kernel modules (signed ones) and a kernel for kexec (systemctl kexec) and read the "
+    "kernel's memory (bpftrace, crash); no other session can. While it is open the server can hibernate. It closes by itself; "
+    "to close it now: arx protect modules lock":
         "✓ Durante {m} min esta sesión puede cargar módulos del núcleo (los firmados) y un núcleo para kexec (systemctl "
-        "kexec); ninguna otra. Se cierra sola; para cerrarla ya: arx protect modules lock",
+        "kexec), y leer la memoria del núcleo (bpftrace, crash); ninguna otra. Mientras está abierta, el servidor puede "
+        "hibernar. Se cierra sola; para cerrarla ya: arx protect modules lock",
+    # 0.1.2: la memoria del núcleo, con la ventana si la autoprotección está puesta
+    "the kernel's memory holds the secrets of everything that runs, Arx's included, so with self-protection on no session "
+    "reads it without your word. If it was you, open the window from that session and repeat it:  sudo arx protect modules "
+    "unlock --minutes 10":
+        "la memoria del núcleo guarda los secretos de todo lo que corre, los de Arx incluidos: con la autoprotección puesta, "
+        "ninguna sesión la lee sin tu palabra. Si fuiste tú, abre la ventana desde esa sesión y repítelo:  sudo arx protect "
+        "modules unlock --minutes 10",
+    "{who} asked to load a BPF program that can read the kernel's memory ({type}) from a session of {user}: with "
+    "self-protection on that needs a window, and there was none":
+        "{who} pidió cargar un programa BPF que puede leer la memoria del núcleo ({type}) desde una sesión de {user}: con la "
+        "autoprotección puesta eso pide una ventana, y no la había",
+    "bpftool loads it to name the process that holds each program; what it lists does not depend on it":
+        "bpftool lo carga para nombrar al proceso que tiene cada programa; lo que enseña no depende de él",
+    "a probe on the kernel's code (kprobe), which can read its memory":
+        "una sonda en el código del núcleo (kprobe), que puede leer su memoria",
+    "the kernel's tracing files (tracefs), where probes that read memory are set":
+        "los ficheros de trazas del núcleo (tracefs), donde se ponen sondas que leen memoria",
+    "ftrace hooks: looked at by the running guard in every pass":
+        "ganchos de ftrace: los mira el guardián en marcha en cada barrido",
+    "with self-protection on, the kernel's tracing files need a window from a session":
+        "con la autoprotección puesta, los ficheros de trazas del núcleo piden una ventana desde una sesión",
+    "{who} asked the kernel to hibernate, or whether it can: with self-protection on, not without a window":
+        "{who} pidió al núcleo hibernar, o si puede: con la autoprotección puesta, sin una ventana no",
+    "hibernating leaves the server's whole memory on the disk, with the secrets of everything that runs. To do it:  sudo arx "
+    "protect modules unlock --minutes 10  and then systemctl hibernate. If this computer is to do it by itself:  sudo arx "
+    "protect hibernate allow":
+        "hibernar deja en el disco toda la memoria del servidor, con los secretos de todo lo que corre. Para hacerlo:  sudo "
+        "arx protect modules unlock --minutes 10  y luego systemctl hibernate. Si este equipo tiene que hacerlo solo:  sudo "
+        "arx protect hibernate allow",
+    "reading the kernel's memory and hibernating need a window":
+        "leer la memoria del núcleo e hibernar piden una ventana",
+    "  kernel memory  {v}": "  memoria        {v}",
+    "reading it from a session (bpftrace, crash, /dev/mem) and hibernating need a window":
+        "leer la del núcleo desde una sesión (bpftrace, crash, /dev/mem) e hibernar piden una ventana",
+    "reading it from a session needs a window only in part on this kernel":
+        "leer la del núcleo desde una sesión pide una ventana solo en parte en este núcleo",
+    "the server slept {n} s with the module window open: Arx closed it on waking":
+        "el servidor durmió {n} s con la ventana de módulos abierta: Arx la cerró al despertar",
     # kdumpid: el núcleo de volcado de la distribución, por su identidad, y lo que deja una ventana al cerrarse
     "⚠ This was not run from a session of this server: nothing can be loaded with this window except the distribution's "
     "kdump. Open it from the session that loads.":
@@ -3939,6 +3983,8 @@ ES = {
         "unlock --minutes 10  y después systemctl restart kdump (kdump-tools en Debian y Ubuntu)",
     "the window closed and a kernel for kexec stays loaded, as you asked (--keep-kexec)":
         "la ventana se cerró y un núcleo para kexec sigue cargado, como pediste (--keep-kexec)",
+    "a kernel for kexec was already loaded when Arx's gate started: Arx did not see who loaded it":
+        "ya había un núcleo para kexec cargado cuando arrancó el gate de Arx: Arx no vio quién lo cargó",
     "systemctl kexec restarts the server with it; to drop it:  kexec -u":
         "systemctl kexec reinicia el servidor con él; para descargarlo:  kexec -u",
     "the window closed with a kernel for kexec still loaded: Arx unloaded it":
@@ -10904,6 +10950,8 @@ ES = {
         "el LSM bpf del núcleo está apagado",
     "this kernel's BTF lacks what telling which script runs needs":
         "al BTF de este núcleo le falta lo que hace falta para decir qué guion corre",
+    "this kernel's BTF lacks what telling which programs a service runs needs":
+        "al BTF de este núcleo le falta lo que hace falta para decir qué programas ejecuta un servicio",
     "Arx runs inside a container with its own pid namespace: the kernel's pids are not the ones it sees, so escapes and holds are left to the sweep":
         "Arx corre dentro de un contenedor con su propio espacio de pids: los pids del núcleo no son los que ve, así que los escapes y la retención quedan para el barrido",
     "the host's root could not be read: escapes are left to the sweep":
@@ -13482,6 +13530,17 @@ ES = {
     "something handles the network before the firewall does: {items}":
         "algo trata la red antes que el cortafuegos: {items}",
     "it was already there: Arx takes it as normal": "ya estaba: Arx lo da por normal",
+    "a BPF program decides or changes what the kernel answers: {items}":
+        "un programa BPF decide o cambia lo que contesta el núcleo: {items}",
+    "; no process has it open": "; ningún proceso lo tiene abierto",
+    "it can allow, refuse or change operations of the whole server, Arx's included. A sensor of the system or of the containers does "
+    "it by design: if it is yours, arx accept. If it is not, look at it with  bpftool prog show id {id}  and at who started the program "
+    "that loaded it":
+        "puede permitir, negar o cambiar operaciones de todo el servidor, también las de Arx. Un sensor del sistema o de los contenedores "
+        "lo hace por diseño: si es tuyo, arx accept. Si no lo es, míralo con  bpftool prog show id {id}  y mira quién arrancó el programa "
+        "que lo cargó",
+    "a sensor of yours may do it: if it is yours, arx accept; unloading it by hand could stop what it protects":
+        "puede ser un sensor tuyo: si lo es, arx accept; quitarlo a mano podría parar lo que protege",
     "what it lets through, copies or sends elsewhere is neither cut nor counted by the firewall rules, Arx's included. A container "
     "network, a load balancer or a flood filter does it by design: if it is yours, arx accept":
         "lo que deja pasar, copia o manda a otro sitio no lo cortan ni lo cuentan las reglas del cortafuegos, tampoco las de Arx. Una red "
@@ -13500,8 +13559,17 @@ ES = {
     "{key} is {value} and Arx could not set it to 1 ({why}): its kernel programs are not loaded":
         "{key} está en {value} y Arx no pudo ponerlo en 1 ({why}): sus programas del núcleo no se cargan",
     "{key} was {was}: Arx set it back to 1 (times: {n})": "{key} estaba en {was}: Arx lo volvió a poner en 1 (veces: {n})",
-    "Arx's kernel programs need it at 1; look at who changes it (sysctl, /etc/sysctl.d)":
-        "los programas de Arx en el núcleo lo necesitan en 1; mira quién lo cambia (sysctl, /etc/sysctl.d)",
+    "Arx's kernel programs need it at 1; {origin}": "los programas de Arx en el núcleo lo necesitan en 1; {origin}",
+    "Arx's kernel programs need it at 1": "los programas de Arx en el núcleo lo necesitan en 1",
+    "the kernel command line": "la línea del núcleo",
+    "{who} sets it to {value} when the server starts: take that out": "{who} lo pone en {value} al arrancar el servidor: quítalo de ahí",
+    "it was like that when the gate started, and neither the sysctl files nor the kernel command line set it: look at what did "
+    "(sudo journalctl -b)":
+        "ya estaba así cuando arrancó el gate, y no lo ponen ni los ficheros de sysctl ni la línea del núcleo: mira qué lo hizo "
+        "(sudo journalctl -b)",
+    "neither the sysctl files nor the kernel command line set it: look at who changes it (sudo journalctl)":
+        "no lo ponen ni los ficheros de sysctl ni la línea del núcleo: mira quién lo cambia (sudo journalctl)",
+    "if that program is yours, take that setting out of it": "si ese programa es tuyo, quítale ese ajuste",
     "the gate goes on with fanotify; to load them again: {cmd}":
         "el gate sigue con fanotify; para volver a cargarlos: {cmd}",
     "⚠ gate: no kernel program is loaded ({why}): the gate goes on with fanotify":
@@ -13547,9 +13615,27 @@ ES = {
     "if it was you: sudo arx protect unlock, change it, and Arx keeps the new value":
         "si fuiste tú: sudo arx protect unlock, cámbialo, y Arx se queda con el valor nuevo",
     "change {key}": "cambiar {key}",
-    "Arx's kernel programs need it at 1; if a file of /etc/sysctl.d sets it, take that line out":
-        "los programas de Arx en el núcleo lo necesitan en 1; si lo pone un fichero de /etc/sysctl.d, quita esa línea",
     "no kernel program of Arx is used here": "aquí Arx no usa ningún programa del núcleo",
+    # gapcheck: lo que se mira cuando vuelven a contestar
+    "▸ gate: its kernel programs answer again and the check is done; it starts again with new maps":
+        "▸ gate: sus programas del núcleo contestan otra vez y el repaso ya está hecho; arranca de nuevo con mapas nuevos",
+    "Arx's kernel programs answer again, and Arx checked the server: {parts}":
+        "los programas de Arx en el núcleo contestan otra vez, y Arx revisó el servidor: {parts}",
+    "{n} process(es) that are not Arx's have its kernel objects open: {list}":
+        "{n} proceso(s) que no son de Arx tienen abiertos sus objetos del núcleo: {list}",
+    "{n} process(es) became root meanwhile and nothing explains it: {list}":
+        "{n} proceso(s) pasaron a root mientras tanto y nada lo explica: {list}",
+    "part of the check could not finish (sudo journalctl -u arx-gate)":
+        "una parte del repaso no pudo terminar (sudo journalctl -u arx-gate)",
+    "the open window was closed": "se cerró la ventana abierta",
+    "the gate starts again with new maps": "el gate arranca de nuevo con mapas nuevos",
+    "nothing else changed": "nada más cambió",
+    "look at those processes; if you do not recognize one, restart the server, renew each account's second factor (sudo arx "
+    "account recover <name>) and change the passwords and keys this server keeps":
+        "mira esos procesos; si no reconoces alguno, reinicia el servidor, renueva el segundo factor de cada cuenta (sudo arx "
+        "account recover <nombre>) y cambia las contraseñas y las llaves que guarda este servidor",
+    "for a day, what is new on the server is notified instead of learned":
+        "durante un día, lo nuevo del servidor se avisa en vez de aprenderse",
     "⚠ gate: Arx's kernel programs did not answer when checked; it keeps asking them":
         "⚠ gate: los programas de Arx en el núcleo no contestaron al comprobarlos; se les sigue preguntando",
     "its programs do not answer when the gate checks them":
@@ -14008,6 +14094,76 @@ ES = {
         "▸ {what}: otro Arx {what} (pid {pid}) sigue en marcha y haciendo su trabajo: este espera a que se vaya y entonces sigue él",
     "▸ {what}: the other Arx {what} (pid {pid}) left: this one takes over":
         "▸ {what}: el otro Arx {what} (pid {pid}) se fue: sigue este",
+    "Arx finished checking {unit}: it is a unit it knows, and what the kernel had refused it is allowed now":
+        "Arx terminó de comprobar {unit}: es una unidad que conoce, y lo que el núcleo le había negado ya se le permite",
+    "; it had failed, and Arx started it again":
+        "; había fallado, y Arx la volvió a arrancar",
+    "loading a BPF program that can read the kernel's memory ({type})":
+        "cargar un programa BPF que puede leer la memoria del núcleo ({type})",
+    "loading a kernel module":
+        "cargar un módulo del núcleo",
+    "if it was you, run it from your own session with a window open:  sudo arx protect modules unlock --minutes 10 .  If the server always needs it, install its unit in /etc/systemd/system and accept it:  sudo arx accept":
+        "si fuiste tú, hazlo desde tu sesión con una ventana abierta:  sudo arx protect modules unlock --minutes 10 .  Si el servidor lo necesita siempre, instala su unidad en /etc/systemd/system y acéptala:  sudo arx accept",
+    "the kernel refused {who} {what}: it comes from {unit}, a systemd unit Arx does not know ({why})":
+        "el núcleo negó a {who} {what}: viene de {unit}, una unidad de systemd que Arx no conoce ({why})",
+    "it was started on the fly (systemd-run, or a program that asked for it), not from an installed file":
+        "se lanzó sobre la marcha (systemd-run, o un programa que lo pidió), no desde un fichero instalado",
+    "a program wrote its file in /run ({file})":
+        "su fichero lo escribió un programa en /run ({file})",
+    "{file} is neither from a package nor in the baseline":
+        "{file} no es de ningún paquete ni está en la línea base",
+    "{file} is not as its package installed it, and it is not in the baseline":
+        "{file} no está como lo instaló su paquete, ni así en la línea base",
+    "{file} is from a package that Arx could not tie to a trusted repository":
+        "{file} es de un paquete que Arx no pudo ligar a un repositorio de confianza",
+    "{file} changed and systemd has not read it again":
+        "{file} cambió y systemd no lo ha vuelto a leer",
+    "it has no installed file: it was started on the fly, or its file was removed":
+        "no tiene fichero instalado: se lanzó sobre la marcha, o alguien lo quitó",
+    "it started with files that Arx did not know":
+        "arrancó con unos ficheros que Arx no conocía",
+    "{file} changed (sha256 {old} → {new})":
+        "{file} ha cambiado (sha256 {old} → {new})",
+    "it now uses {file}, and the accepted one is {old}":
+        "ahora usa {file}, y lo aceptado es {old}",
+    "if you updated it, accept this version (sudo arx accept {id}) and start it again:  sudo systemctl restart {unit}":
+        "si lo has actualizado, acepta esta versión (sudo arx accept {id}) y arráncalo otra vez:  sudo systemctl restart {unit}",
+    "{who} did this in {unit}, and Arx will refuse it later: {what} (it is not as it was accepted: {change})":
+        "{who} hizo esto en {unit}, y Arx lo negará más adelante: {what} (no está como se aceptó: {change})",
+    "the kernel refused {who} {what}: {unit} is not as it was accepted: {change}":
+        "el núcleo negó a {who} {what}: {unit} no está como se aceptó: {change}",
+    "with self-protection on, only what was accepted, or belongs to a verified package, reads the kernel's memory or loads code into it; {order}":
+        "con la autoprotección puesta, solo lee la memoria del núcleo o carga código en él lo que se aceptó o es de un paquete comprobado; {order}",
+    "its files are the known ones now:  sudo systemctl restart {unit}":
+        "sus ficheros ya son los conocidos:  sudo systemctl restart {unit}",
+    "Arx was still checking its files":
+        "Arx aún comprobaba sus ficheros",
+    "Arx had just finished checking its files":
+        "Arx acababa de comprobar sus ficheros",
+    "it had already ended when Arx looked":
+        "ya había terminado cuando Arx la miró",
+    "nothing to do: if that made it fail, Arx starts it again as soon as it has checked it":
+        "no hay que hacer nada: si por eso falló, Arx la vuelve a arrancar en cuanto la haya comprobado",
+    "if it is yours:  sudo systemctl daemon-reload  and then  sudo systemctl restart {unit}":
+        "si es tuya:  sudo systemctl daemon-reload  y después  sudo systemctl restart {unit}",
+    "if it is yours, accept that file (sudo arx accept  lists this notice with its id) and start it again:  sudo systemctl restart {unit}":
+        "si es tuya, acepta ese fichero (sudo arx accept  enseña este aviso con su id) y arráncala otra vez:  sudo systemctl restart {unit}",
+    "if that package is yours, accept its own notice (sudo arx accept  lists it) and start it again:  sudo systemctl restart {unit}":
+        "si ese paquete es tuyo, acepta el aviso del paquete (sudo arx accept  lo enseña) y arráncala otra vez:  sudo systemctl restart {unit}",
+    "with self-protection on, what systemd starts from a unit Arx does not know follows the same rule as a session; {order}":
+        "con la autoprotección puesta, lo que systemd arranca desde una unidad que Arx no conoce sigue la misma regla que una sesión; {order}",
+    "a systemd unit":
+        "una unidad de systemd",
+    "; it was started from a session of {user}":
+        "; se lanzó desde una sesión de {user}",
+    "processes whose systemd unit the kernel could not note (map full): {n}":
+        "procesos de los que el núcleo no pudo apuntar su unidad de systemd (mapa lleno): {n}",
+    "this kernel's BTF lacks what telling the unit of each process needs":
+        "al BTF de este núcleo le falta lo necesario para saber la unidad de cada proceso",
+    "access to {what}":
+        "acceder a {what}",
+    "the service {who} asked for {what}: {verdict}":
+        "el servicio {who} pidió {what}: {verdict}",
     # rev auditreglas: cada regla de auditd que Arx escribe, comprobada contra esta máquina
     "the system call {sc} does not exist for {abi} here":
         "la llamada al sistema {sc} no existe para {abi} aquí",
@@ -16457,6 +16613,293 @@ ES = {
         'no se han cargado las reglas de nftables que leen a qué nombre llama cada conexión cifrada: lo que se envía se cuenta por dirección',
     'what Arx cannot open it compares whole':
         'lo que Arx no puede abrir lo compara entero',
+    # procguard: lo que se cambia de un proceso de Arx sin mandarle una señal
+    "have the kernel send signal {n} to a process of Arx (pid {pid}) when a file changes":
+        "hacer que el núcleo mande la señal {n} a un proceso de Arx (pid {pid}) cuando cambie un fichero",
+    "nothing on a server needs to signal Arx that way": "nada en un servidor necesita avisar a Arx de esa forma",
+    "limits": "los límites",
+    "scheduling": "la planificación",
+    "priority": "la prioridad",
+    "disk priority": "la prioridad de disco",
+    "memory placement": "el lugar de la memoria",
+    "change the {what} of a process of Arx (pid {pid})": "cambiar {what} de un proceso de Arx (pid {pid})",
+    "Arx's processes keep what their systemd units declare; to change it: arx protect limits, or an open window (sudo arx "
+    "protect unlock)":
+        "los procesos de Arx conservan lo que declaran sus unidades de systemd; para cambiarlo: arx protect limits, o una "
+        "ventana abierta (sudo arx protect unlock)",
+    "write into /proc/{pid}, which belongs to Arx": "escribir en /proc/{pid}, que es de Arx",
+    "write into {path}": "escribir en {path}",
+    "it acts on every process of the server; if it was you: sudo arx protect unlock first":
+        "actúa sobre todos los procesos del servidor; si fuiste tú: antes, sudo arx protect unlock",
+    "the kernel stopped an attempt to {what} ({n} time(s)); who set it up is not known":
+        "el núcleo impidió {what} ({n} vez/veces); no se sabe quién lo preparó",
+    "{comm} (pid {pid}, uid {uid}) asked the kernel to {what} ({n} time(s))":
+        "{comm} (pid {pid}, uid {uid}) pidió al núcleo {what} ({n} vez/veces)",
+    "Arx's {name} thread has been waiting for {s} s for another program to say whether a file opens ({where}{at}). "
+    "Programs that decide it here: {who}":
+        "el hilo {name} de Arx lleva {s} s esperando a que otro programa diga si un fichero se abre ({where}{at}). Lo "
+        "deciden aquí: {who}",
+    "an antivirus or application control that stops answering holds every program that opens a file; restart it":
+        "un antivirus o un control de aplicaciones que deja de contestar retiene a todo programa que abre un fichero; "
+        "reinícialo",
+    "Arx's gate ended by the signal {sig}, outside a stop ordered through systemd; it is running again":
+        "el gate de Arx acabó por la señal {sig}, fuera de una parada pedida a systemd; ya está en marcha otra vez",
+    ". What the kernel stopped against Arx just before: {who}":
+        ". Lo que el núcleo impidió contra Arx justo antes: {who}",
+    ". systemd sent it: journalctl -b _PID=1 says what for (a stop, a restart or systemctl kill)":
+        ". La mandó systemd: journalctl -b _PID=1 dice para qué (una parada, un reinicio o systemctl kill)",
+    ". {who} sent it, with the window of an Arx account open":
+        ". La mandó {who}, con la ventana de una cuenta de Arx abierta",
+    ". {who}, one of Arx's own processes, sent it":
+        ". La mandó {who}, un proceso del propio Arx",
+    "the kernel keeps signals from outside away from Arx's processes: look at who had root then, and at journalctl -u "
+    "arx-gate":
+        "el núcleo no deja llegar señales de fuera a los procesos de Arx: mira quién tenía root entonces, y journalctl -u "
+        "arx-gate",
+    "open {key} to write": "abrir {key} para escribir",
+    "on this server only Arx's gate writes it, and it keeps it at 1": "en este servidor solo lo escribe el gate de Arx, y lo mantiene en 1",
+    "follow a process of Arx (pid {pid}) with perf": "seguir con perf a un proceso de Arx (pid {pid})",
+    "copy with perf the stack or the registers of every process of the server, Arx's included":
+        "copiar con perf la pila o los registros de todos los procesos del servidor, también los de Arx",
+    "a profiler does this; if it is not yours, look at who started it":
+        "un perfilador lo hace; si no es tuyo, mira quién lo arrancó",
+    "decide through fanotify whether Arx's files open ({path})":
+        "decidir por fanotify si se abren los ficheros de Arx ({path})",
+    "nothing but Arx decides on its files; in an antivirus, leave Arx's directories out":
+        "solo Arx decide sobre sus ficheros; en un antivirus, deja fuera los directorios de Arx",
+    "decide through fanotify whether the files of a whole filesystem open, the one Arx lives in":
+        "decidir por fanotify si se abren los ficheros de un sistema de ficheros entero, en el que está Arx",
+    "antivirus and application control do this; if it is not yours, look at who started it":
+        "lo hacen los antivirus y el control de aplicaciones; si no es tuyo, mira quién lo arrancó",
+    "  kernel hook    ⚠ {hook} is not in use: {why}": "  gancho         ⚠ {hook} no está en uso: {why}",
+    "  sysrq          {names} may restart this server through /proc/sysrq-trigger: every write there is told, not stopped":
+        "  sysrq          {names} puede reiniciar este servidor por /proc/sysrq-trigger: cada escritura ahí se avisa, no se "
+        "impide",
+    "the high availability services of this server ({names}) may restart it through /proc/sysrq-trigger: Arx tells every "
+    "write there instead of stopping it":
+        "los servicios de alta disponibilidad de este servidor ({names}) pueden reiniciarlo por /proc/sysrq-trigger: Arx "
+        "avisa de cada escritura ahí en vez de impedirla",
+    "they were running, from their signed package, when an Arx account opened the window":
+        "estaban en marcha, con el programa de su paquete firmado, cuando una cuenta de Arx abrió la ventana",
+    "they were running, from their signed package, when self-protection was turned on":
+        "estaban en marcha, con el programa de su paquete firmado, al activar la autoprotección",
+    "this kernel does not have it": "este núcleo no lo tiene",
+    "self-protection in the kernel is not in use here (arx protect status)":
+        "aquí la autoprotección en el núcleo no está en uso (arx protect status)",
+    "{n} kernel hook(s) that guard Arx's processes are not in use: {names}":
+        "{n} gancho(s) del núcleo que guardan los procesos de Arx no están en uso: {names}",
+    "send this report (arx doctor --json); the rest of the self-protection keeps working":
+        "manda este informe (arx doctor --json); el resto de la autoprotección sigue funcionando",
+    "the kernel keeps the limits, the priority and the /proc files of Arx's processes, and the signals that files send":
+        "el núcleo guarda los límites, la prioridad y los ficheros de /proc de los procesos de Arx, y las señales que "
+        "mandan los ficheros",
+    "if it was you: sudo arx protect modules unlock --minutes 10, and do it again":
+        "si fuiste tú: sudo arx protect modules unlock --minutes 10, y repítelo",
+    "Arx lets this server keep using: {names}": "Arx deja que este servidor siga usando: {names}",
+    "it happened while Arx's gate was restarting, so nothing else looked at it":
+        "fue mientras se reiniciaba el gate de Arx, así que nada más lo miró",
+    "modules without a signature this kernel accepts ({names})":
+        "módulos sin una firma que este núcleo acepte ({names})",
+    "BPF programs that can read the kernel's memory, loaded by {names}":
+        "programas de BPF que pueden leer la memoria del núcleo, que carga {names}",
+    "for services: Arx is not running in its own unit": "en los servicios: Arx no corre en su propia unidad",
+    "the session manager asks which classes of program this kernel has; it works the same without them":
+        "el gestor de la sesión pregunta qué clases de programa hay en este núcleo; funciona igual sin ellas",
+    "If this server needs it: sudo arx protect modules unlock --minutes 10, start it, and Arx keeps it for this server":
+        "Si este servidor lo necesita: sudo arx protect modules unlock --minutes 10, arráncalo, y Arx lo deja para este "
+        "servidor",
+    "the container {name}": "el contenedor {name}",
+    "another root directory": "otro directorio raíz",
+    "{comm} (pid {pid}, uid {uid}), in {place}, asked the kernel to {what} ({n} time(s))":
+        "{comm} (pid {pid}, uid {uid}), en {place}, le pidió al núcleo {what} ({n} vez/veces)",
+    "other containers of this server already did when self-protection was turned on, so it was let through; this one is new":
+        "otros contenedores de este servidor ya lo hacían al activar la autoprotección, así que se dejó pasar; este es nuevo",
+    "the kernel stopped {comm} (pid {pid}, uid {uid}), in the container {name}, when it tried to {what} ({n} time(s))":
+        "el núcleo frenó a {comm} (pid {pid}, uid {uid}), en el contenedor {name}, cuando intentó {what} ({n} vez/veces)",
+    "load a BPF program that can read the kernel's memory": "cargar un programa de BPF que puede leer la memoria del núcleo",
+    "set a probe (kprobe or uprobe), which can read the memory of what it stops in":
+        "poner una sonda (kprobe o uprobe), que puede leer la memoria de aquello en lo que se para",
+    "load a BPF program that reads the kernel's memory": "cargar un programa de BPF que lee la memoria del núcleo",
+    "load a BPF program that writes in the memory of other processes":
+        "cargar un programa de BPF que escribe en la memoria de otros procesos",
+    "open a whole disk in raw": "abrir en crudo un disco entero",
+    "a disk opened in raw gives every file in it, and what the swap keeps, to whoever reads it":
+        "un disco abierto en crudo le da a quien lo lee todos sus ficheros y lo que guarda el swap",
+    "if this server needs it: sudo arx protect modules unlock --minutes 10, and start it":
+        "si este servidor lo necesita: sudo arx protect modules unlock --minutes 10, y arráncalo",
+    "if this server needs it: sudo arx accept <id>": "si este servidor lo necesita: sudo arx accept <id>",
+    "Arx lets it through in its first week here ({n} day(s) left); after that, the kernel refuses it":
+        "Arx lo deja pasar en su primera semana aquí (quedan {n} días); después, el núcleo lo niega",
+    ", in a container": ", en un contenedor",
+    "{comm} (pid {pid}, uid {uid}){where} opened a whole disk in raw ({n} time(s))":
+        "{comm} (pid {pid}, uid {uid}){where} abrió en crudo un disco entero ({n} vez/veces)",
+    "the kernel stopped {comm} (pid {pid}, uid {uid}){where} when it tried to {what} ({n} time(s))":
+        "el núcleo frenó a {comm} (pid {pid}, uid {uid}){where} cuando intentó {what} ({n} vez/veces)",
+    "whole disks opened in raw, by {names}": "discos enteros abiertos en crudo, por {names}",
+    "if it was you: sudo arx protect modules unlock --minutes 10, and do it again; if it is a scheduled job, make it a systemd "
+    "timer and accept its program with sudo arx accept <id>":
+        "si fuiste tú: sudo arx protect modules unlock --minutes 10, y repítelo; si es una tarea programada, hazla un "
+        "temporizador de systemd y acepta su programa con sudo arx accept <id>",
+    "it was started while installing a package that no repository of this server has signed; if you trust it: sudo arx protect "
+    "modules unlock --minutes 10, and install it again":
+        "se lanzó al instalar un paquete que no ha firmado ningún repositorio de este servidor; si te fías de él: sudo arx protect "
+        "modules unlock --minutes 10, e instálalo otra vez",
+    "its program comes from a package that Arx has now checked: the next time, it goes through and Arx keeps it for this server":
+        "su programa es de un paquete que Arx ya ha comprobado: la próxima vez pasa, y Arx lo guarda para este servidor",
+    "{manager}, installing {packages}, asked the kernel for this: {what}":
+        "{manager}, al instalar {packages}, pidió esto al núcleo: {what}",
+    "packages of this server's repositories": "paquetes de los repositorios de este servidor",
+    "Arx checked those packages against the signature of their repository, so what they did while being installed was let "
+    "through; each step is in the log":
+        "Arx comprobó esos paquetes con la firma de su repositorio, así que se dejó pasar lo que hicieron al instalarse; cada paso "
+        "está en el registro",
+    "part of it was done by programs that are an interpreter or belong to no package: {names}. If you do not know why, look at "
+    "what those packages run when they are installed":
+        "una parte la hicieron programas que son un intérprete o que no son de ningún paquete: {names}. Si no sabes por qué, mira "
+        "qué ejecutan esos paquetes al instalarse",
+    "what these services of its packages do: {names}": "lo que hacen estos servicios de sus paquetes: {names}",
+    "  first week     Arx is learning what the services of its packages do with the kernel ({n} day(s) left)":
+        "  primera semana Arx aprende lo que hacen con el núcleo los servicios de sus paquetes (quedan {n} días)",
+    "  first week     {n} program(s) of its packages did not fit in the kernel's table; the first time one of them asks, it is "
+    "refused and Arx puts it in":
+        "  primera semana {n} programas de sus paquetes no cupieron en la tabla del núcleo; la primera vez que uno lo pida se niega, "
+        "y Arx lo pone",
+    "it did it in the first week of self-protection; to see what Arx keeps: sudo arx protect status":
+        "lo hizo en la primera semana de la autoprotección; para ver lo que Arx guarda: sudo arx protect status",
+    "  whole disks    Arx is learning which services open them in raw ({n} day(s) left); after that it waits for a window":
+        "  discos enteros Arx aprende qué servicios los abren en crudo (quedan {n} días); después, esperan a una ventana",
+    "  whole disks    opening the ones with Arx's files or the swap in raw waits for a window":
+        "  discos enteros abrir en crudo los que tienen los ficheros de Arx o el swap espera a una ventana",
+    "log and alert (after its first week, the kernel refuses it)":
+        "registrar y avisar (pasada su primera semana, el núcleo lo niega)",
+    "a disk opened in raw gives every file in it: the kernel asks for a window, and a service of this server that needs it is "
+    "accepted once":
+        "un disco abierto en crudo da todos sus ficheros: el núcleo pide una ventana, y un servicio de este servidor que lo "
+        "necesite se acepta una vez",
+    "hibernation": "la hibernación",
+    "it was in use while an Arx account had the window open":
+        "estaba en uso mientras una cuenta de Arx tenía la ventana abierta",
+    "it was already in use when self-protection was turned on": "ya estaba en uso al activar la autoprotección",
+    "this kernel does not take it": "este núcleo no lo admite",
+    "  kernel memory  reading it or the swap, kexec, modules without a valid signature, probes and BPF programs that can read "
+    "it wait for a window, also while the gate restarts":
+        "  memoria núcleo leerla, leer el swap, kexec, los módulos sin una firma válida, las sondas y los programas de BPF que "
+        "pueden leerla esperan a una ventana, también mientras se reinicia el gate",
+    "  in use here    {names}": "  en uso aquí    {names}",
+    "  hibernation    waits for a window; to let this computer hibernate by itself: sudo arx protect hibernate allow":
+        "  hibernación    espera a una ventana; para que este equipo hiberne solo: sudo arx protect hibernate allow",
+    "read the kernel's memory (/proc/kcore)": "leer la memoria del núcleo (/proc/kcore)",
+    "open the physical memory (/dev/mem or /dev/port)": "abrir la memoria física (/dev/mem o /dev/port)",
+    "read the swap": "leer el swap",
+    "the swap holds parts of the memory of every process. A backup leaves the swap file out; if it was you: sudo arx protect "
+    "modules unlock --minutes 10, and do it again":
+        "el swap guarda partes de la memoria de todos los procesos. Una copia de seguridad deja fuera el fichero de swap; si "
+        "fuiste tú: sudo arx protect modules unlock --minutes 10, y repítelo",
+    "load a kernel module without a signature this kernel accepts":
+        "cargar un módulo del núcleo sin una firma que este núcleo acepte",
+    "if this server needs it (a driver built here): sudo arx protect modules unlock --minutes 10, load it, and Arx keeps such "
+    "modules for this server":
+        "si este servidor lo necesita (un controlador compilado aquí): sudo arx protect modules unlock --minutes 10, cárgalo, "
+        "y Arx deja esos módulos para este servidor",
+    "prepare another kernel with kexec": "preparar otro núcleo con kexec",
+    "load a crash kernel (kdump)": "cargar un núcleo de volcado (kdump)",
+    "\n   Hibernating writes the memory of this computer to its disk. Arx asks for a window to do it, unless you let it\n   "
+    "hibernate by itself (the lid, a low battery): then encrypt its swap.":
+        "\n   Hibernar escribe la memoria de este equipo en su disco. Arx pide una ventana para hacerlo, salvo que le dejes\n   "
+        "hibernar solo (la tapa, la batería baja): entonces cifra su swap.",
+    "   Let it hibernate by itself? (y/n)": "   ¿Le dejas hibernar solo? (s/n)",
+    "whether this server hibernates without a window: allow or ask (an account with configure)":
+        "si este servidor hiberna sin una ventana: allow o ask (una cuenta con configure)",
+    "The gate is still checking its saved state: nothing changed. Try again in a minute.":
+        "El gate aún está comprobando su estado guardado: no ha cambiado nada. Repítelo en un minuto.",
+    "✓ This server hibernates without a window. Hibernating leaves its memory on the disk: encrypt the swap.":
+        "✓ Este servidor hiberna sin una ventana. Hibernar deja su memoria en el disco: cifra el swap.",
+    "✓ Hibernating waits for a window: sudo arx protect modules unlock --minutes 10":
+        "✓ Hibernar espera a una ventana: sudo arx protect modules unlock --minutes 10",
+    "{account} let this server hibernate without a window": "{account} dejó que este servidor hiberne sin una ventana",
+    "{account} made hibernating wait for a window": "{account} hizo que hibernar espere a una ventana",
+    "{units} asks systemd to open it and hand it over": "{units} le pide a systemd que lo abra y se lo dé",
+    "to close it, stop that unit; if it is yours, nothing to do":
+        "para cerrarlo, detén esa unidad; si es tuyo, no hay que hacer nada",
+    "to close it, end that program or restart its service; if it is yours, nothing to do":
+        "para cerrarlo, termina ese programa o reinicia su servicio; si es tuyo, no hay que hacer nada",
+    "{comm} (pid {pid}, uid {uid}) has had {path} open since before; opening it now waits for a window":
+        "{comm} (pid {pid}, uid {uid}) tiene {path} abierto desde antes; abrirlo ahora espera a una ventana",
+    "  already open   ⚠ {comm} (pid {pid}) has had {path} open since before":
+        "  ya abierto     ⚠ {comm} (pid {pid}) tiene {path} abierto desde antes",
+    "  already open   ⚠ and {n} more": "  ya abierto     ⚠ y {n} más",
+    "⚠ gate: what each service runs could not be followed ({e})":
+        "⚠ gate: no se pudo seguir lo que ejecuta cada servicio ({e})",
+    "Arx has watched for {n} days which services read the kernel's memory or load modules. From now on, one from "
+    "a unit or a program it does not know is refused":
+        "Arx ha mirado durante {n} días qué servicios leen la memoria del núcleo o cargan módulos. Desde ahora, "
+        "a uno de una unidad o de un programa que no conoce se le niega",
+    "each refusal is said with its unit, its program and the order that accepts it (sudo arx accept)":
+        "cada negativa se dice con su unidad, su programa y la orden que lo acepta (sudo arx accept)",
+    "the image {image} runs with a new digest ({digest}): it is from the same repository as the one accepted":
+        "la imagen {image} corre con un digest nuevo ({digest}): es del mismo repositorio que la aceptada",
+    "if it was you, do it from your own session with a window open:  sudo arx protect modules unlock --minutes 10":
+        "si fuiste tú, hazlo desde tu propia sesión con una ventana abierta:  sudo arx protect modules unlock "
+        "--minutes 10",
+    "one of its files":
+        "uno de sus ficheros",
+    "{file} is neither from a package nor accepted":
+        "{file} no es de ningún paquete ni está aceptado",
+    "{file} is not as its package installed it, and it is not accepted":
+        "{file} no está como lo instaló su paquete, y no está aceptado",
+    "{file} was replaced or removed while it ran":
+        "{file} se cambió o se borró mientras corría",
+    "the script it was started with ({file}) is not the one its interpreter opened":
+        "el guion con el que arrancó ({file}) no es el que abrió su intérprete",
+    "it ran code given on the command line, not from a file":
+        "ejecutó código escrito en la línea de órdenes, no de un fichero",
+    "it ran code it read from its input, not from a file":
+        "ejecutó código que leyó de su entrada, no de un fichero",
+    "{file} does what its arguments say, and they come neither from the unit nor from a script Arx knows":
+        "{file} hace lo que dicen sus argumentos, y no vienen de la unidad ni de un guion que Arx conozca",
+    "another program attached to it (ptrace)":
+        "otro programa se enganchó a él (ptrace)",
+    "{file} was written while it was loaded":
+        "{file} se escribió mientras estaba cargado",
+    "it is no longer in the cgroup of its unit":
+        "ya no está en el cgroup de su unidad",
+    "it entered a container from outside":
+        "entró en un contenedor desde fuera",
+    "the image of its container is not accepted ({file})":
+        "la imagen de su contenedor no está aceptada ({file})",
+    "{file} is not from the image of its container: it was mounted in it, or changed later":
+        "{file} no es de la imagen de su contenedor: se montó en él, o se cambió después",
+    "its environment loads code the unit does not set ({file})":
+        "su entorno carga código que la unidad no pone ({file})",
+    "Arx was still checking what it had run":
+        "Arx aún comprobaba lo que había ejecutado",
+    "Arx did not see everything it had run":
+        "Arx no vio todo lo que había ejecutado",
+    "if it is yours, accept it (sudo arx accept  lists this notice with its id) and start it again:  sudo "
+    "systemctl restart {unit}":
+        "si es tuyo, acéptalo (sudo arx accept  muestra este aviso con su id) y arráncalo otra vez:  sudo "
+        "systemctl restart {unit}",
+    "to debug that service open a window first (sudo arx protect modules unlock --minutes 10); when you finish:  "
+    "sudo systemctl restart {unit}":
+        "para depurar ese servicio abre antes una ventana (sudo arx protect modules unlock --minutes 10); al "
+        "acabar:  sudo systemctl restart {unit}",
+    "if you updated it, start it again:  sudo systemctl restart {unit}":
+        "si lo actualizaste, arráncalo otra vez:  sudo systemctl restart {unit}",
+    "put what it runs in a script of root, name it in the unit's ExecStart, and accept that file:  sudo arx "
+    "accept":
+        "pon lo que ejecuta en un guion de root, nómbralo en el ExecStart de la unidad y acepta ese fichero:  "
+        "sudo arx accept",
+    "{who} did this in {unit}, and Arx will refuse it later: {what} ({why})":
+        "{who} hizo esto en {unit}, y Arx lo negará más adelante: {what} ({why})",
+    "the kernel refused {who} {what}: {unit} is a unit Arx knows, but not all it has run ({why})":
+        "el núcleo negó a {who} {what}: {unit} es una unidad que Arx conoce, pero no todo lo que ha ejecutado "
+        "({why})",
+    "Arx is still learning which services do this and lets it through for now; {order}":
+        "Arx aún aprende qué servicios hacen esto y de momento lo deja pasar; {order}",
+    "with self-protection on, a service only reads the kernel's memory or loads code into it if Arx knows "
+    "everything it has run; {order}":
+        "con la autoprotección puesta, un servicio solo lee la memoria del núcleo o carga código en él si Arx "
+        "conoce todo lo que ha ejecutado; {order}",
     # 0.1.3 (llave de vida)
     'relay          {v}':
         'relevo         {v}',

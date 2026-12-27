@@ -20,8 +20,9 @@ from unittest import mock  # noqa: E402
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 sys.path.insert(0, os.path.dirname(__file__))
 
-from arx.modules import (bindtrace, bpfgrant, bpflsm, dnsasked, doctor, execscript, kbrake, kguard, kshield, modguard,  # noqa: E402
-                         origin, ownmark, piprun, readerlog, sealedcopy, selfprotect, smbprobe, sysctlguard, webopen)
+from arx.modules import (bindtrace, bpfgrant, bpflsm, bpflsm_hist, coreguard, dnsasked, doctor, execscript,  # noqa: E402
+                         kbrake, kguard, kshield, modguard, origin, ownmark, piprun, procguard, readerlog,
+                         sealedcopy, selfprotect, smbprobe, sysctlguard, unitchain, unithome, webopen)
 from test_0112_lim_kernel import OFF  # noqa: E402
 
 
@@ -116,6 +117,7 @@ SESSION = _keys(kguard.SessionMaps.fds_dict)
 SHIELD = _keys(kshield.ShieldMaps.fds_dict)
 LINEAGE = _keys(kshield.Lineage.fds_dict)
 COPIES = _keys(sealedcopy.Answers.fds_dict)
+UNITS = {"homes": 63, "units": 64}                        # unithome.Homes.lsm_fds: van juntos, o ninguno
 
 
 def _fds(names, base=3) -> dict:
@@ -124,10 +126,10 @@ def _fds(names, base=3) -> dict:
 
 def kguard_fdsets():
     """Cada combinación que KernelCover puede pasar: escudo (sí/no) × linaje (sí/no) × pending (solo con linaje) ×
-    fcaps (sí/no) × los de las copias selladas (solo con escudo)."""
+    fcaps (sí/no) × los de las copias selladas (solo con escudo) × las unidades (solo con linaje)."""
     import itertools
-    for shield, lineage, pending, fcaps, copies in itertools.product((True, False), repeat=5):
-        if pending and not lineage or copies and not shield:
+    for shield, lineage, pending, fcaps, copies, units in itertools.product((True, False), repeat=6):
+        if (pending or units) and not lineage or copies and not shield:
             continue
         d = _fds(OWN + tuple(k for k in SESSION if k != "fcaps"))
         if fcaps:
@@ -140,7 +142,10 @@ def kguard_fdsets():
             d.update(credexp=60, shield_state=61)
         if pending:
             d["pending"] = 62
-        yield f"escudo={shield} linaje={lineage} pending={pending} fcaps={fcaps} copias={copies}", d, shield, lineage
+        if units:
+            d.update(UNITS)
+        name = f"escudo={shield} linaje={lineage} pending={pending} fcaps={fcaps} copias={copies} unidades={units}"
+        yield name, d, shield, lineage
 
 
 # lockdown_reason como los dan los núcleos con el gancho (5.11-5.13 aún sin los dos de BPF)
@@ -230,7 +235,8 @@ def sweep(check=None, extra: dict | None = None) -> tuple[list, list]:
     for dirs in ((0,), (0, 2), None):
         run(f"pin_guard {dirs}", lambda d=dirs: kshield.pin_guard_program(FO, AnyFds(_fds(LINEAGE)), d))
     # bpflsm
-    off, m = AnyOff(extra), AnyFds()
+    off, m = AnyOff({"reasons": {name: i for i, name in enumerate(coreguard.REASONS, 1)}, "kexec_regs": None,
+                      "swap_calls": coreguard.SWAP_CALLS["x86_64"], **extra}), AnyFds()
     run("gate tmpfs", lambda: bpflsm.program(off, 3, 4, 5))
     run("gate tmpfs, por cuenta", lambda: bpflsm.program(off, 3, 4, 5, 6, by_fd=7))
     btrfs = {"btrfs_vfs_inode": 64, "btrfs_root": 8, "btrfs_anon_dev": 16}
@@ -265,6 +271,18 @@ def sweep(check=None, extra: dict | None = None) -> tuple[list, list]:
         run(build.__name__, lambda b_=build: b_(off, 3, 4, 5))
     for _hook, _link, build, _name in bpflsm.SEC_PROGRAMS:
         run(build.__name__, lambda b_=build: b_(off, m))
+    before = {k: 7 for k in ("who", "files", "pins", "ids", "occupied", "tries", "episode", "knobs", "judged", "lead", "gone",
+                             *bpflsm.TREE_MAPS)}      # los mapas del esquema anterior
+    for link, build in [(link, build) for _hook, link, build, _name in bpflsm.SEC_PROGRAMS] + [
+            (link, old) for link in bpflsm_hist.OLD_BUILDS for old in bpflsm.old_builds(link) if not extra]:
+        run(f"{build.__name__} en un conjunto de antes", lambda b_=build: b_(off, before))
+    for lost in ((), ("loginuid",), ("mm",), ("loginuid", "mm"), ("sessionid",), ("s_magic",), ("swap_calls",)):
+        for size in (4, 8):
+            core = AnyOff({**off, **dict.fromkeys(lost), "kexec_regs": {
+                "nr": 64, "nr_size": size, "load_nr": 246, "load_flags": 80, "load_segs": 96, "file_nr": 320, "file_flags": 88}})
+            for hook, _link, build, _name in bpflsm.SEC_PROGRAMS:
+                if hook in coreguard.HOOKS:
+                    run(f"{build.__name__} sin {lost}", lambda b_=build, o=core: b_(o, m))
     # kbrake (cada gancho tiene que ensamblarse: un fallo cuenta), modguard, bindtrace
     koff = AnyOff({"hooks": AnyOff(), "arg": AnyOff(), **extra})
     for hook in kbrake.HOOKS:
@@ -277,6 +295,10 @@ def sweep(check=None, extra: dict | None = None) -> tuple[list, list]:
         for hook, unit in (("read", None), ("load", None), ("read", AnyOff()), ("load", AnyOff())):
             run(f"modguard {hook} loginuid={lu} kexec={kexec} unidad={unit is not None}",
                 lambda h=hook, o={**moff, "unit": unit}: modguard.load_program(h, o, 3, 4))
+            for parent in (None, 8):
+                run(f"modguard {hook} loginuid={lu} kexec={kexec} unidad={unit is not None} con unidades padre={parent}",
+                    lambda h=hook, o={**moff, "unit": unit, "group_leader": 8, "start": 16, "real_parent": parent,
+                                      "task_flags": 24}: modguard.load_program(h, o, 3, 4, homes=UNITS))
         run(f"modguard request loginuid={lu}", lambda o=moff: modguard.request_program(o, 3, 4))
         run(f"modguard request con puertas loginuid={lu}",
             lambda o={**moff, "arg": AnyOff(), "ident": AnyOff()}: modguard.request_program(o, 3, 4, 5, 6))
@@ -289,11 +311,20 @@ def sweep(check=None, extra: dict | None = None) -> tuple[list, list]:
         known = AnyOff({**koff, "who": fields})
         run(f"modguard bpf con cargas, {name}",
             lambda o=known: modguard.bpf_program(o, 3, 4, 5, 6, AnyFds(), 7, 8))
-        for asks, asked in ((False, None), (True, 9), (True, None)):       # bpfgrant: el gancho de la carga concedida
-            g = {"arg": 1, "asks": asks, "asked_fd": asked}
-            run(f"bpfgrant asks={asks} asked={asked}, {name}", lambda g_=g, o=known: bpfgrant.program(o, g_, 6, AnyFds(), 7, 8))
-            run(f"modguard bpf con bpfgrant asks={asks} asked={asked}, {name}",
-                lambda g_=g, o=known: modguard.bpf_program(o, 3, 4, 5, 6, AnyFds(), 7, 8, 9, grant=g_))
+        full = AnyOff({**koff, "ident": AnyOff(), "who": fields})
+        for homes in (None, UNITS):
+            for task_btf in (True, False):
+                run(f"modguard bpf entero, {name} btf={task_btf} unidades={homes is not None}",
+                    lambda o=full, t=task_btf, h=homes: modguard.bpf_program(
+                        o, 3, 4, 5, 6, AnyFds(), 7, 8, 9, 10, 11, t, 12, h))
+            for asks, asked in ((False, None), (True, 9), (True, None)):       # bpfgrant: el gancho de la carga concedida
+                g = {"arg": 1, "asks": asks, "asked_fd": asked}
+                how = f"asks={asks} asked={asked} unidades={homes is not None}, {name}"
+                run(f"bpfgrant {how}", lambda g_=g, o=full, h=homes: bpfgrant.program(o, g_, 6, AnyFds(), 7, 8, 10, h, 4))
+                for hold in (None, 9):
+                    run(f"modguard bpf con bpfgrant hold={hold} {how}",
+                        lambda g_=g, o=full, h=homes, x=hold: modguard.bpf_program(
+                            o, 3, 4, 5, 6, AnyFds(), 7, 8, x, 10, 11, True, 12, h, g_))
     run("bindtrace", lambda: bindtrace.program(koff, 3))
     # origin: con todo, y sin cada desplazamiento del que puede prescindir
     for gone in ((), ("auid", "ses"), ("bprm_file",)):
@@ -329,6 +360,26 @@ def sweep(check=None, extra: dict | None = None) -> tuple[list, list]:
     for build in (execscript.check_program, execscript.exec_program, execscript.fork_program,
                   execscript.free_program):
         run(f"execscript {build.__name__}", lambda b_=build: b_(aoff, AnyFds()))
+    # lo que ha ejecutado cada unidad (unitchain): con sus mapas, y como en un núcleo que no lo lleva
+    follow = AnyOff({**extra, "ctime_nsec_w": 8, "hooks": {h: AnyOff() for h in unitchain.LSM.values()}, "reads": [17, 18],
+                     **dict.fromkeys(("filename", "interp", "buf", "file", "arg_start", "arg_end", "env_start", "env_end",
+                                      "f_mode", "f_path", "path_dentry", "d_inode", "d_name", "qstr_name", "mm", "exe_file",
+                                      "f_inode", "i_ino", "i_gen", "i_sb", "s_dev", "ctime_sec", "ctime_nsec"), 8)})
+    whole, plain = AnyFds(), {"homes": 3, "units": 4, "execs": 5, "state": 6}
+    for build in (unithome.fork_program, unithome.exec_program, unithome.free_program):
+        for lu in (8, None):
+            for how, fds in (("con la cadena", whole), ("sin la cadena", plain)):
+                run(f"unithome {build.__name__} loginuid={lu} {how}",
+                    lambda b_=build, x=lu, f=fds: b_(AnyOff({**follow, "loginuid": x, "chain": follow}), f))
+    for width in (4, 8):
+        o = AnyOff({**follow, "ctime_nsec_w": width})
+        for build in (unitchain.first_program, unitchain.open_program, unitchain.attr_program, unitchain.trace_program,
+                      unitchain.moved_program):
+            run(f"unitchain {build.__name__} ctime={width}", lambda b_=build, o_=o: b_(o_, whole))
+        for path in (True, False):
+            run(f"unitchain map_program ctime={width} path={path}", lambda o_=o, p=path: unitchain.map_program(o_, whole, p))
+        for hook in ("bpf", "locked_down"):
+            run(f"unitchain held_program {hook} ctime={width}", lambda o_=o, h=hook: unitchain.held_program(o_, whole, h))
     run("ownmark", lambda: ownmark.program(7, 3, 4))
     run("piprun", lambda: piprun.program(aoff, 3))
     for ring in (None, 6):
@@ -348,6 +399,20 @@ def sweep(check=None, extra: dict | None = None) -> tuple[list, list]:
         run(f"smbprobe ret off={eoff is not None}",
             lambda o=eoff, e=exes, mn=mains, t=tainted, ov=over: smbprobe.program(
                 3, 16, 4, 5, off=o, exes_fd=e, mains_fd=mn, tainted_fd=t, over_fds=ov))
+    # procguard: por arquitectura, con el dueño de las señales dentro de `file` o aparte, y con y sin los opcionales
+    for machine, syscall in (("x86_64", 120), ("aarch64", 288)):
+        for owner_file in (None, 8):
+            for lost in ((), ("f_path",), ("exe_file",), ("f_path", "exe_file")):
+                poff = AnyOff({"machine": machine, "syscall": syscall, "owner_file": owner_file, **extra,
+                               **dict.fromkeys(lost)})
+                for what, build in (
+                        ("fowner", lambda o: procguard.fowner_program(o, 3)), ("sigio", lambda o: procguard.sigio_program(o, 3, 4, 5)),
+                        *((w, lambda o, w=w: procguard.limit_program(o, 3, 4, 5, w)) for w in procguard.LIMITS),
+                        ("files", lambda o: procguard.files_program(o, 3, 4, 5, 6, 7)),
+                        ("files sin demonios", lambda o: procguard.files_program(o, 3, 4, 5, 6)),
+                        ("perf", lambda o: procguard.perf_program(o, 3, 4)),
+                        ("notify", lambda o: procguard.notify_program(o, 3, 4, 5))):
+                    run(f"procguard {what} {machine} {owner_file} sin {lost}", lambda b_=build, o=poff: b_(o))
     run("sysctlguard", lambda: sysctlguard.program(aoff, AnyFds()))
     run("sysctlguard reference", sysctlguard.reference)
     run("webopen", lambda: webopen.program(aoff, 3, 4))

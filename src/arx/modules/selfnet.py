@@ -50,8 +50,9 @@ RESOLVE_BUDGET_S = 30.0     # tiempo total de una resolución (un DNS caído no 
 STATIC_TTL_S = 30.0         # lo leído de /proc y de resolv.conf vale esto (se consulta en cada decisión)
 RESOLV_FILES = ("/etc/resolv.conf", "/run/systemd/resolve/resolv.conf", "/run/NetworkManager/no-stub-resolv.conf")
 APT_SOURCES = ("/etc/apt/sources.list", "/etc/apt/sources.list.d/*.list", "/etc/apt/sources.list.d/*.sources")
-YUM_REPOS = ("/etc/yum.repos.d/*.repo", "/etc/dnf/repos.d/*.repo")
-DNF_VARS = ("/etc/dnf/vars", "/etc/yum/vars")   # $awsregion, $awsdomain… (Amazon Linux 2023)
+YUM_REPOS = ("/etc/yum.repos.d/*.repo", "/etc/dnf/repos.d/*.repo", "/etc/distro.repos.d/*.repo", "/usr/share/dnf5/repos.d/*.repo",
+             "/etc/dnf/repos.override.d/*.repo", "/usr/share/dnf5/repos.override.d/*.repo")
+DNF_VARS = ("/etc/dnf/vars", "/etc/yum/vars", "/usr/share/dnf5/vars.d")   # $awsregion, $awsdomain… (Amazon Linux 2023)
 FIRST_BUDGET_S = 8.0   # la primera resolución de una instalación nueva, esperando (revisión S8)
 _URL_RE = re.compile(r"\b(?:https?|ftp)://[^\s\"'<>\]]+", re.I)
 _HOST_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,62}\.)*[A-Za-z0-9-]{1,63}\.?$")

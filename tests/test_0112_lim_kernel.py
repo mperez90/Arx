@@ -878,7 +878,7 @@ class Pinned(unittest.TestCase):
         lin2.disarm.assert_called_once()
         lin2.arm.assert_called_once()
         # sin clavar, cerrar desarma (como antes)
-        lin3 = mock.Mock(continuous=False, pinned=False, load_ns=0)
+        lin3 = mock.Mock(continuous=False, pinned=False, load_ns=0, reused=False)
         lin3.armed_ns.return_value = 0
         kc3 = self._kc(lin3, set(), set())
         kc3._arm_credforge()

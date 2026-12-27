@@ -1083,6 +1083,7 @@ def run_service(cfg: dict | None = None) -> int:
                                     stop_deadline=STOP_DEADLINE_S, gate_vouches=True)
     policy.install()
     signal.signal(signal.SIGINT, signal.SIG_IGN)
+    signal.signal(signal.SIGIO, signal.SIG_IGN)      # nada suyo la usa: no lo termina
     last_dog = float("-inf")
     ho = Handover()
     handed = [False]

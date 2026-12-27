@@ -36,8 +36,8 @@ sys.path[:0] = [os.path.join(HERE, "..", "src"), HERE]
 
 import test_0112_crear_en_el_nucleo as made  # noqa: E402
 from arx import cgroupfs, config  # noqa: E402
-from arx.modules import (bindtrace, bpflsm, dnsasked, kbrake, kguard, kshield, modguard, origin, ownmark, piprun,  # noqa: E402
-                         readerlog, smbprobe, sysctlguard, webopen)
+from arx.modules import (bindtrace, bpflsm, dnsasked, kbrake, kguard, kshield, modguard, origin, ownmark,  # noqa: E402
+                         piprun, procguard, readerlog, smbprobe, sysctlguard, unitchain, webopen)
 
 PINS = "/sys/fs/bpf/arx-load-test"
 CGROUP2 = next((p for p in ("/sys/fs/cgroup/unified", "/sys/fs/cgroup") if os.path.isdir(p)), None)     # híbrido o solo él
@@ -48,11 +48,14 @@ COST_MAX = 500_000                   # de las instrucciones que el verificador r
 COVERED = {
     ("modules/bpflsm.py", "Enforcer"): "test_enforcer",
     ("modules/bpflsm.py", "SelfGuard"): "test_self_guard",
+    ("modules/procguard.py", "ProcGuard"): "test_self_guard",
     ("modules/bpflsm.py", "SecretGuard"): "test_secret_guard",
     ("modules/bpflsm.py", "Cg2Watch"): "test_cg2_watch",
     ("modules/bpflsm.py", "set_shape_why"): "test_secret_guard",   # los mismos SEC_PROGRAMS, para comparar sus tags
     ("modules/kshield.py", "Lineage"): "test_lineage_and_cover",
     ("modules/execscript.py", "Scripts"): "test_lineage_and_cover",
+    ("modules/execscript.py", "Kept"): "test_lineage_and_cover",             # lo que cargan Scripts y unithome.Homes
+    ("modules/unithome.py", "Homes"): "test_lineage_and_cover",              # los de unitchain, que van a ganchos del LSM
     ("modules/kguard.py", "KernelCover"): "test_lineage_and_cover",
     ("modules/kshield.py", "ValuableBrake"): "test_tree_brake",
     ("modules/modguard.py", "ModGuard"): "test_module_guard",
@@ -270,6 +273,8 @@ class TheReport(unittest.TestCase):
         levels = []
 
         def ask(cmd, attr):
+            if cmd != bpflsm.BPF_PROG_LOAD:                  # qué programa es: aquí no hay ninguno
+                raise bpflsm.BpfError(9, "")
             level, size, ptr = struct.unpack_from("<IIQ", attr, 24)
             levels.append(level)
             said = f"{'back-edge' + chr(10) if refused else ''}processed {cost} insns (limit 1000000) max_states 3\n".encode()
@@ -617,9 +622,10 @@ class EveryProgram(unittest.TestCase):
                 "arx_self_cg2op",          # cgvista4: un montaje nuevo de cgroup2, tras get_tree (sb_set_mnt_opts)
                 "arx_self_cg2mn",          # cgvista4: y por mount(2), antes (sb_mount con el tipo «cgroup2»)
                 *(n.decode() for _h, _p, n in bpflsm.TRUNCATE_PROGRAMS),
-                *(n.decode() for _h, _b, n in bpflsm.STRICT_WRITE_PROGRAMS)]
+                *(n.decode() for _h, _b, n in bpflsm.STRICT_WRITE_PROGRAMS), *(f"arx_self_{n[:6]}" for n in procguard.HOOKS)]
         with self.every(*want):
             sg = self.closing(bpflsm.SelfGuard())
+            self.assertEqual(sg.procguard.missing, {})
             sg.strict_writes(True)
             self.addCleanup(sg.strict_writes, False)
 
@@ -648,7 +654,8 @@ class EveryProgram(unittest.TestCase):
         if older("arx_kc_setgroups"):
             hooks[hooks.index("arx_kc_setgroups")] = "arx_kc_sgroups_f"
         want = ["arx_ks_fork", "arx_ks_exit", "arx_ks_exec", "arx_scr_check", "arx_scr_fork", "arx_scr_exec",
-                "arx_scr_free", *hooks, "arx_ks_trk_exec", "arx_ks_trk_setuid",
+                "arx_scr_free", "arx_uh_fork", "arx_uh_exec", "arx_uh_free",
+                *(f"arx_{n}" for n in unitchain.LINKS), *hooks, "arx_ks_trk_exec", "arx_ks_trk_setuid",
                 "arx_ks_trkcomm", "arx_ks_agent_listen", "arx_ks_agent_accept", "arx_ks_agent_free",
                 *(f"arx_ks_{n}" for n in kshield.PIN_GUARD)]
         with open(bpflsm.BTF_PATH, "rb") as f:
@@ -664,6 +671,22 @@ class EveryProgram(unittest.TestCase):
             self.assertEqual((kc.sleepable, kc.retried), ({"memexec": hashes, "mmapx": hashes}, {}))
             self.assertTrue(kc.copies.alive())
             self.assertEqual(kc.verify()["bad"], [])
+            self.unit_of_what_systemd_starts(lin.homes)
+
+    def unit_of_what_systemd_starts(self, homes):
+        """Lo que apunta unithome, en este núcleo y con este systemd: el cgroup de la unidad, y cuándo empezó."""
+        unit = f"arx-load-{os.getpid()}.service"
+        subprocess.run(["systemd-run", "--quiet", "--collect", f"--unit={unit}", "sleep", "60"], check=True, timeout=30)
+        self.addCleanup(subprocess.run, ["systemctl", "stop", unit], timeout=30)
+        path, end, got = f"/system.slice/{unit}", time.monotonic() + 15, None
+        while time.monotonic() < end and not (got and got["home"] == bpflsm.cgroup_id(path) != 0):
+            time.sleep(0.1)
+            with open(f"{CGROUP2}{path}/cgroup.procs", encoding="ascii", newline="\n") as f:
+                pids = [int(x) for x in f.read().split()]
+            got = homes.of(pids[0]) if pids else None
+        self.assertTrue(got and got["home"] == bpflsm.cgroup_id(path) != 0, got)
+        self.assertGreater(got["launch"], 0)
+        self.assertEqual(homes.lost(), 0)
 
     def test_tree_brake(self):
         want = [*(f"arx_{n}" for n in kshield.VALUABLE_HOOKS), "arx_vt_mkdir", "arx_vt_mkwrite", "arx_vt_kill",
