@@ -6,11 +6,13 @@ ALTER TABLE nodes ADD COLUMN days INTEGER NOT NULL DEFAULT 0;    -- días vistos
 ALTER TABLE nodes ADD COLUMN juror INTEGER NOT NULL DEFAULT 0;   -- 1: su último latido se ofrecía como jurado
 ALTER TABLE nodes ADD COLUMN pooled INTEGER NOT NULL DEFAULT 0;  -- 1: ya estuvo en una foto de la piscina
 
-CREATE TABLE pools (             -- las fotos de la piscina, tal como llegaron la primera vez
+CREATE TABLE pools (             -- las fotos de la piscina, con la hora a la que llegaron
   h       INTEGER PRIMARY KEY,
   root    TEXT NOT NULL,
   entries TEXT NOT NULL,         -- JSON, en orden de llave
   bad     TEXT NOT NULL,         -- JSON: las llaves que los datos del relevo no sostienen
+  why     TEXT,                  -- '' si la sostiene; si no, el motivo; NULL sin cotejar todavía
+  tried   INTEGER NOT NULL DEFAULT 0,   -- cuándo se cotejó
   rx_at   INTEGER NOT NULL
 );
 
@@ -18,12 +20,17 @@ CREATE TABLE held (              -- casos cuyo jurado sostienen los datos del re
   case_id TEXT PRIMARY KEY,
   digest  TEXT NOT NULL,         -- sha256 de la entrada del panel ya comprobada
   draw    TEXT NOT NULL,         -- JSON: caso y sorteo (ronda, aleatoriedad, foto, quiénes corroboran)
-  panel   TEXT NOT NULL,         -- JSON: las llaves del jurado
+  panel   TEXT NOT NULL,         -- JSON: el jurado, [llave, red] cada uno
   item    TEXT,                  -- sha256 del resultado ya comprobado
   expires INTEGER,               -- la caducidad con la que se vio el resultado por primera vez
   at      INTEGER NOT NULL
 );
 CREATE INDEX held_at ON held (at);
+
+CREATE TABLE doubts (            -- lo que se miró hace poco sin que los datos del relevo lo sostuvieran: se repite luego
+  digest TEXT PRIMARY KEY,       -- sha256 de la entrada (de un panel o de un resultado)
+  at     INTEGER NOT NULL
+) WITHOUT ROWID;
 
 CREATE TABLE netlog (            -- el registro público de lo publicado: cada entrada encadena la anterior
   n    INTEGER PRIMARY KEY,

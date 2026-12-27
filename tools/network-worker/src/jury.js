@@ -1,7 +1,6 @@
 // El sorteo del jurado, igual que src/arx/jury.py (vectores compartidos: tests/vectors/jury.json). El relevo lo repite
 // con sus propios datos antes de firmar un panel.
 
-import { canonical } from "./canary.js";
 import { hex, sha256, unhex } from "./envelope.js";
 
 export const DRAND_CHAIN = "52db9ba70e0cc0f6eaf7803dd07447a1f5477735fd3f661792ba94600c84e971";
@@ -20,14 +19,13 @@ const FIELDS = ["node", "x25519", "asn", "country", "prefix_h"];
 const VERIFIED = new Set(["aws", "gcp", "azure", "oracle", "alibaba", "tpm"]);
 const byNode = (a, b) => (a.node < b.node ? -1 : a.node > b.node ? 1 : 0);
 
-export function poolEntry(p) {
-  const out = Object.fromEntries(FIELDS.map((k) => [k, p[k] ?? null]));
-  if (VERIFIED.has(p.v)) out.v = p.v;
-  return out;
-}
+// Una plaza de la foto en JSON canónico (claves en orden: asn, country, node, prefix_h, v, x25519)
+export const poolEntry = (p) => `{"asn":${JSON.stringify(p.asn ?? null)},"country":${JSON.stringify(p.country ?? null)}` +
+  `,"node":${JSON.stringify(p.node ?? null)},"prefix_h":${JSON.stringify(p.prefix_h ?? null)}` +
+  `${VERIFIED.has(p.v) ? `,"v":"${p.v}"` : ""},"x25519":${JSON.stringify(p.x25519 ?? null)}}`;
 
 export async function poolRoot(pool) {
-  return hex(await sha256(canonical(pool.map(poolEntry).sort(byNode))));
+  return hex(await sha256(enc.encode(`[${[...pool].sort(byNode).map(poolEntry).join(",")}]`)));
 }
 
 function join(...parts) {
@@ -41,9 +39,74 @@ function join(...parts) {
 }
 export { join };
 
-async function order(pool, seed) {
-  const keyed = await Promise.all(pool.map(async (p) => [hex(await sha256(join(seed, unhex(p.node)))), p]));
-  return keyed.sort((a, b) => (a[0] < b[0] ? -1 : 1)).map(([, p]) => p);
+// SHA-256 de 64 bytes exactos (la semilla y una llave), sin salir de aquí: el sorteo resume cada plaza de la foto, y una
+// llamada por plaza al WebCrypto costaría más que el propio resumen. El segundo bloque, el relleno, es siempre el mismo.
+const primes = [];
+for (let c = 2; primes.length < 64; c += 1) if (primes.every((p) => c % p)) primes.push(c);
+const frac = (x) => ((x - Math.floor(x)) * 2 ** 32) | 0;
+const K = Int32Array.from(primes, (p) => frac(Math.cbrt(p)));
+const IV = Int32Array.from(primes.slice(0, 8), (p) => frac(Math.sqrt(p)));
+const W = new Int32Array(64);
+
+function expand(w) {
+  for (let i = 16; i < 64; i += 1) {
+    const a = w[i - 15];
+    const b = w[i - 2];
+    w[i] = (w[i - 16] + w[i - 7] + (((a >>> 7) | (a << 25)) ^ ((a >>> 18) | (a << 14)) ^ (a >>> 3)) +
+      (((b >>> 17) | (b << 15)) ^ ((b >>> 19) | (b << 13)) ^ (b >>> 10))) | 0;
+  }
+  return w;
+}
+
+const PAD = new Int32Array(64);
+PAD[0] = 0x80000000 | 0;
+PAD[15] = 512;
+expand(PAD);
+
+function rounds(s, w) {
+  let [a, b, c, d, e, f, g, h] = s;
+  for (let i = 0; i < 64; i += 1) {
+    const t = (h + (((e >>> 6) | (e << 26)) ^ ((e >>> 11) | (e << 21)) ^ ((e >>> 25) | (e << 7))) + ((e & f) ^ (~e & g)) +
+      K[i] + w[i]) | 0;
+    const u = ((((a >>> 2) | (a << 30)) ^ ((a >>> 13) | (a << 19)) ^ ((a >>> 22) | (a << 10))) + ((a & b) ^ (a & c) ^ (b & c))) | 0;
+    h = g;
+    g = f;
+    f = e;
+    e = (d + t) | 0;
+    d = c;
+    c = b;
+    b = a;
+    a = (t + u) | 0;
+  }
+  s[0] += a;
+  s[1] += b;
+  s[2] += c;
+  s[3] += d;
+  s[4] += e;
+  s[5] += f;
+  s[6] += g;
+  s[7] += h;
+}
+
+// Los ocho números del resumen de `seed` (ocho enteros) y `node` (64 cifras en hexadecimal)
+export function digest64(seed, node) {
+  W.set(seed);
+  for (let i = 0; i < 8; i += 1) W[8 + i] = parseInt(node.slice(i * 8, i * 8 + 8), 16);
+  const s = Int32Array.from(IV);
+  rounds(s, expand(W));
+  rounds(s, PAD);
+  return new Uint32Array(s.buffer);
+}
+
+function order(pool, seed) {
+  const view = new DataView(seed.buffer, seed.byteOffset, 32);
+  const words = Int32Array.from({ length: 8 }, (_, i) => view.getInt32(i * 4));
+  const keyed = pool.map((p) => ({ p, h: digest64(words, p.node) }));
+  keyed.sort((a, b) => {
+    for (let i = 0; i < 8; i += 1) if (a.h[i] !== b.h[i]) return a.h[i] - b.h[i];
+    return 0;
+  });
+  return keyed.map((k) => k.p);
 }
 
 const NETWORK = ["asn", "country", "prefix_h"];
@@ -56,7 +119,7 @@ export async function draw({ cid, round, randomness, pool, reporter, net, recuse
   if (!lab && NETWORK.some((k) => (reporter[k] ?? "") === "")) return null;
   const seed = await sha256(join(enc.encode("arx-jury-v1" + DRAND_CHAIN + String(round)), unhex(randomness), unhex(cid),
     unhex(root || (await poolRoot(pool)))));
-  const ordered = await order(pool, seed);
+  const ordered = order(pool, seed);
   const lim = lab ? { asn: size, prefix_h: size, country: size }
     : { asn: Math.ceil(size / 4), prefix_h: 1, country: Math.ceil(size / 3) };
   const pick = (gone, kept) => {

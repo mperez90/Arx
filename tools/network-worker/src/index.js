@@ -10,7 +10,7 @@ import { canaryHit, canaryLabel, dnsEcho, exportEchoes, myTickets, postTickets, 
   register as canaryRegister, zonesOf } from "./canary.js";
 import { dayOf, takeAll } from "./counters.js";
 import { alerts, life, purgeLife, sweep, telegramHook, view, offers } from "./life.js";
-import { LOG_FILE, beatDays, cosign, isCosigned, logPage, purgeCosign, relayDelegation, signedHead, today,
+import { LOG_FILE, beatDays, cosign, isCosigned, logPage, prepare, purgeCosign, relayDelegation, signedHead, today,
   withoutDays } from "./cosign.js";
 
 const MAX_BODY = 16 * 1024;
@@ -497,12 +497,13 @@ const PAGE_TTL_S = 7 * DAY; // la autoridad resube cada pocas horas lo que sigue
 const isPublished = (name) => typeof name === "string" && (INDEXES.has(name) || PAGE.test(name));
 const isServed = (name) => isPublished(name) || MASTER_FILES.has(name) || LOG_FILE.test(name);
 const MAX_PUBLISHED = 1_900_000; // bytes; una fila de D1 admite 2 000 000
+const MAX_ROW = 1_990_000;
 // El cuerpo HTTP en el peor caso: JSON escapado dentro del payload (hasta ×2) y en base64 (×4/3) ≈ 5,1 MB
 const MAX_PUBLISH_BODY = 6 * 1024 * 1024;
 const PUBLISHED_TTL_S = 60;
 const publishedMemo = new WeakMap();
 
-async function publish({ env, now, e }) {
+async function documentOf(e) {
   const o = e.obj;
   // las páginas del canal de los ecos van por /canary/v1/publish (puede ser otro Worker: condición W2); su índice y lo
   // de la red, por aquí (X3: los hosts bajan el índice del relevo de la red y en él leen el del eco)
@@ -518,14 +519,33 @@ async function publish({ env, now, e }) {
   } catch {
     throw bad("body");
   }
+  if (isCosigned(o.name) && isObj(parsed) && Object.hasOwn(parsed, "relay")) throw bad("body");   // esa parte la escribe el relevo
+  return parsed;
+}
+
+// 0.1.3 · POST /network/v1/prepare (solo el NAS): el mismo contenido que se va a publicar, para comprobarlo por partes. No
+// guarda el índice: contesta cuánto queda, y quien publica repite hasta que no quede nada.
+async function prepared({ env, now, e }) {
+  const parsed = await documentOf(e);
+  if (!isCosigned(e.obj.name) || !isObj(parsed)) throw bad("name");
+  const relay = await prepare(env, e.obj.name, parsed, await authorityKey(env, parsed, now), now);
+  return json(200, { ok: true, name: e.obj.name, ...(relay ? { relay } : {}) });
+}
+
+async function publish({ env, now, e }) {
+  const o = e.obj;
+  const parsed = await documentOf(e);
   // 0.1.3 · segunda firma: los índices de la red salen con lo que el relevo sostiene con sus propios datos
   let body = o.body;
   let second = null;
   if (isCosigned(o.name) && isObj(parsed)) {
-    if (Object.hasOwn(parsed, "relay")) throw bad("body");   // esa parte la escribe el relevo
     second = await cosign(env, o.name, parsed, await authorityKey(env, parsed, now), now);
     if (second) body = JSON.stringify({ ...parsed, relay: second.relay });
-    if (body.length > MAX_PUBLISHED + 60_000) throw new HttpError(413, { error: "too large" });
+    // `signed`: los Arx ya piden las dos firmas, así que sin la de aquí se conserva lo anterior y la autoridad repite
+    if (o.signed === true && !(second && second.said.ok)) {
+      throw new HttpError(503, { error: "second signature", ...(second ? { relay: second.said } : {}) });
+    }
+    if (new TextEncoder().encode(body).length > MAX_ROW) throw new HttpError(413, { error: "too large" });
   }
   const store = env.DB.prepare(
     "INSERT INTO published (name, body, sha256, at, rx_at) VALUES (?1, ?2, ?3, ?4, ?5) " +
@@ -700,6 +720,7 @@ const ROUTES = {
   "/network/v1/vote": { ctx: "arx-vote-v1", fn: vote, signer: "juror" },
   "/network/v1/export": { ctx: "arx-req-v1", fn: exportRows, req: true, nas: true },
   "/network/v1/publish": { ctx: "arx-publish-v1", fn: publish, max: MAX_PUBLISH_BODY, nas: true },
+  "/network/v1/prepare": { ctx: "arx-prepare-v1", fn: prepared, max: MAX_PUBLISH_BODY, nas: true, req: true },
   "/network/v1/anchor": { ctx: "arx-anchor-v1", fn: anchor },
   "/network/v1/life": { ctx: "arx-life-v1", fn: life },        // 0.1.3 · llave de vida
   "/network/v1/alerts": { ctx: "arx-alerts-v1", fn: alerts },
