@@ -147,7 +147,9 @@ class Ext4:
             ctime, cns, mtime, mns = ctime + ((cx & 3) << 32), cx >> 2, mtime + ((mx & 3) << 32), mx >> 2
         return {"ino": ino, "mode": mode, "size": size, "links": struct.unpack_from("<H", raw, 0x1A)[0],
                 "mtime_ns": mtime * 10**9 + mns, "ctime_ns": ctime * 10**9 + cns,
-                "flags": struct.unpack_from("<I", raw, 0x20)[0], "block": raw[0x28:0x28 + 60]}
+                "flags": struct.unpack_from("<I", raw, 0x20)[0], "block": raw[0x28:0x28 + 60],
+                **{k: struct.unpack_from("<H", raw, lo)[0] | struct.unpack_from("<H", raw, hi)[0] << 16
+                   for k, lo, hi in (("uid", 0x02, 0x78), ("gid", 0x18, 0x7A))}}
 
     # dónde están los datos: (bloque lógico, bloque físico, cuántos; inicializado)
     def extents(self, ino: dict) -> list[tuple[int, int, int, bool]]:

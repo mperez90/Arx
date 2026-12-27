@@ -4585,11 +4585,11 @@ exact command. One audit at a time per server.
 **If the changes are yours, accept them on the witness.** The result carries the identifier of the audit. `--accept` with it
 shows the server, the date and, for each file, why it is asked about and both fingerprints, the one of the reference and the one
 on the disk; with `--yes` it accepts them (`--path`, repeatable, only some). If the witness has accounts, it asks for the
-account and the second factor, like its other decisions. An acceptance is for that server, that file and that exact content and
-permissions: if the file changes again, it is back to "changes to check". Only an audit that ended in "changes to check" can be
-accepted, and only the files that were read and compared in full. Who accepted it and when goes into the witness's log and is
-shown with the result. Once everything has been accepted, the next audit says "clean" and how many accepted changes there are.
-`--withdraw` takes an acceptance back, and the next audit asks about that file again.
+account and the second factor, like its other decisions. An acceptance is for that server, that file and that exact content,
+permissions and owner: if the file changes again, it is back to "changes to check". Only an audit that ended in "changes to
+check" can be accepted, and only the files that were read and compared in full. Who accepted it and when goes into the witness's
+log and is shown with the result. Once everything has been accepted, the next audit says "clean" and how many accepted changes
+there are. `--withdraw` takes an acceptance back, and the next audit asks about that file again.
 
 With `--hetzner`, the witness takes a snapshot, creates from it a temporary server that starts in the provider's rescue
 system and only accepts SSH from the witness with a key used once, reads the disk there and deletes the server, the key,

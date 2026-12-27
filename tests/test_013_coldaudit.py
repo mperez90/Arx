@@ -180,10 +180,32 @@ class Audit(Desk):
 
     def test_a_file_mounted_over_another_is_left_to_compare(self):
         self.ref(-5000, self.files)
-        over = {"/usr/bin/ls": ["m", None, 0, 0, 0, 0]}
+        over = {"/usr/bin/ls": ["m", None, 0, 0, 0, 0, 0, 0]}
         res = self.run_(live1=self.view(0, over), live2=self.view(60, over))
         self.assertEqual((res["verdict"], res["compared"]), ("incomplete", 0))
         self.assertIn("/usr/bin/ls", res["left"][0])
+
+    def test_a_list_of_another_format_is_neither_clean_nor_an_alarm(self):
+        with mock.patch.object(coldref, "VERSION", 1):
+            self.ref(-5000, self.files)
+        res = self.run_()
+        self.assertEqual((res["verdict"], res["lies"], res["changes"]), ("incomplete", [], []))
+
+    def test_the_owner_seen_through_another_map(self):
+        n = 100000
+        own = {"map": {k: [[0, n, 65536]] for k in ("uid", "gid")}, "at": {"/": False}}
+        rows = {p: f("a" * 64, int(self.now) - 86400, uid=u) for p, u in (("/usr/bin/ls", 0), ("/usr/bin/at", 1))}
+        disk = {p: [*r[:6], r[6] + n, n] for p, r in rows.items()}
+        self.store(self.view(-5000, rows, owners=own))
+        with coldaudit.edit(self.base, AID) as st:
+            st["refs"] = [{"d": self.store(self.view(-5000, rows, owners=own)), "at": self.now - 5000}]
+        def run(cold):
+            return self.run_(cold=self.view(30, cold), live1=self.view(0, rows, owners=own), live2=self.view(60, rows, owners=own))
+        self.assertEqual(run(disk)["verdict"], "clean")
+        disk["/usr/bin/at"] = [*disk["/usr/bin/at"][:6], n, n]
+        res = run(disk)
+        self.assertEqual((res["verdict"], [r["path"] for r in res["lies"]], [r["path"] for r in res["changes"]]),
+                         ("lies", ["/usr/bin/at"], ["/usr/bin/at"]))
 
     def test_an_update_while_it_is_copied_is_not_a_finding_and_is_repeated(self):
         self.ref(-5000, self.files)
@@ -425,8 +447,8 @@ class Accepted(Desk):
     """Lo que su dueño da por suyo."""
     ANA = "ana (uid 1000)"
 
-    def of(self, sha="e", mode=None, **kw):
-        ls = f(sha * 64, int(self.now) - 2000, **({"mode": mode} if mode else {}))
+    def of(self, sha="e", mode=None, uid=0, gid=0, **kw):
+        ls = f(sha * 64, int(self.now) - 2000, **({"mode": mode} if mode else {}), uid=uid, gid=gid)
         both = {**self.files, "/usr/bin/ls": ls}
         return self.run_(cold=self.view(30, both), live1=self.view(0, both), live2=self.view(60, both), **kw)
 
@@ -453,8 +475,8 @@ class Accepted(Desk):
         self.assertIn("aceptados antes: 1", coldaudit.message(res, "web1")[1])
         self.assertIn("limpio, con cambios aceptados: 1", coldaudit.report(res, "web1"))
 
-    def test_only_that_content_and_those_permissions(self):
-        for kw in ({"sha": "d"}, {"mode": stat.S_IFREG | 0o4755}):
+    def test_only_that_content_those_permissions_and_that_owner(self):
+        for kw in ({"sha": "d"}, {"mode": stat.S_IFREG | 0o4755}, {"uid": 1000}, {"gid": 1000}):
             self.accept(self.of())
             res = self.of(**kw)
             self.assertEqual((res["verdict"], res["ended"], res["accepted"]), ("review", ["/usr/bin/ls"], 0), kw)
@@ -505,7 +527,7 @@ class Accepted(Desk):
     def test_one_of_two_leaves_the_other(self):
         pam = "/etc/pam.d/sshd"
         rep = report(persistence={"preload": None, "modules": [], "suid": [], "pam": [pam]})
-        now = {pam: ["b" * 64, 5, stat.S_IFREG | 0o644]}
+        now = {pam: ["b" * 64, 5, stat.S_IFREG | 0o644, 0, 0]}
         self.accept(self.of(rep=rep, now=now), "/usr/bin/ls")
         res = self.of(rep=rep, now=now)
         self.assertEqual((res["verdict"], [r["path"] for r in res["found"]], res["changes"]), ("review", [pam], []))
@@ -518,18 +540,20 @@ class Accepted(Desk):
         self.assertEqual(self.of(rep=rep)["verdict"], "review")                    # sin poder leerlo, tampoco
 
     def test_a_preloaded_library_counts_with_its_contents(self):
-        row = ["f", "a" * 64, 9, 5, 7, stat.S_IFREG | 0o644]
+        row = ["f", "a" * 64, 9, 5, 7, stat.S_IFREG | 0o644, 0, 0]
         rep = report(persistence={"preload": "/usr/lib/x.so", "modules": [], "suid": [], "pam": []})
         self.files[coldaudit.PRELOAD] = row
         with coldaudit.edit(self.base, AID) as st:
             st["refs"] = []
         self.ref(-5000, self.files)
-        lib = lambda c: {"/usr/lib/x.so": [c * 64, 5, stat.S_IFREG | 0o644]}       # noqa: E731
+        lib = lambda c, uid=0: {"/usr/lib/x.so": [c * 64, 5, stat.S_IFREG | 0o644, uid, 0]}       # noqa: E731
         with self.assertRaises(coldaudit.AuditError):
             self.accept(self.run_(rep=rep), coldaudit.PRELOAD)
         self.accept(self.run_(rep=rep, loads=lib("b")))
         self.assertEqual(self.run_(rep=rep, loads=lib("b"))["verdict"], "clean")
         self.assertEqual(self.run_(rep=rep, loads=lib("c"))["verdict"], "review")
+        self.accept(self.run_(rep=rep, loads=lib("b")))
+        self.assertEqual(self.run_(rep=rep, loads=lib("b", 1000))["verdict"], "review")
 
     def test_it_is_written_down_with_who_and_when_before_it_counts(self):
         res = self.of()
@@ -556,6 +580,19 @@ class Accepted(Desk):
         self.assertEqual((res["verdict"], [r["what"] for r in res["changes"]], res["accepted"]), ("review", ["changed"], 0))
         self.accept(res)
         self.assertEqual(self.of()["verdict"], "clean")
+
+    def test_withdrawn_and_not_read_now_is_left_to_compare(self):
+        res = self.of()
+        self.accept(res)
+        self.assertEqual(self.of()["verdict"], "clean")
+        with coldaudit.edit(self.base, AID) as st:
+            st["accepted"][0]["off"] = {"at": self.now, "by": self.ANA}
+        lost = {"/usr/bin/ls": ["?", None, 0, 0, 0, 0, 0, 0]}
+        bad = {"/usr/bin/ls": "dañado"}
+        res = self.run_(cold=self.view(30, lost, bad=bad), live1=self.view(0, lost, bad=bad), live2=self.view(60, lost, bad=bad))
+        self.assertEqual((res["verdict"], res["changes"]), ("incomplete", []))
+        self.assertTrue(any("se retiró su aceptación" in x for x in res["left"]), res["left"])
+        self.assertEqual(self.of()["verdict"], "review")                           # y al leerse otra vez, se vuelve a preguntar
 
     def test_there_is_a_limit(self):
         with mock.patch.object(coldaudit, "ACCEPTED_MAX", 0), self.assertRaises(coldaudit.AuditError):

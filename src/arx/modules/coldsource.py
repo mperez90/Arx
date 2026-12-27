@@ -13,6 +13,7 @@ import shlex
 import signal
 import socket
 import stat
+import time
 from pathlib import Path
 
 from arx import config
@@ -29,6 +30,7 @@ BODY_MAX = 32 << 20
 
 LIB_DIRS = ("lib", "lib64", "lib32", "lib/x86_64-linux-gnu", "lib/aarch64-linux-gnu", "lib/i386-linux-gnu")
 LIBS_MAX = 200
+PRELOAD_MAX = 4 << 20
 
 
 # ── leer ─────────────────────────────────────────────────────────────────────
@@ -54,8 +56,8 @@ def look(path: str) -> dict:
 
 
 def _contents(path: str, rep: dict, view: dict) -> tuple[dict[str, list], dict[str, list] | None]:
-    """[resumen, fecha, permisos] de cada fichero que se señala y no está ya resumido en la vista (de un enlace, el de aquello a
-    lo que lleva): el mismo aviso con otro contenido es otro aviso. Y lo mismo de cada biblioteca de ld.so.preload, con [] si
+    """[resumen, fecha, permisos, uid, gid] de cada fichero que se señala y no está ya resumido en la vista (de un enlace, el
+    de aquello a lo que lleva): el mismo aviso con otro contenido es otro aviso. Y lo mismo de cada biblioteca de ld.so.preload, con [] si
     ahí no hay nada, o None si de alguna no se sabe."""
     from arx.modules import verifydisk
     from arx.modules.coldaudit import PRELOAD, found
@@ -66,19 +68,22 @@ def _contents(path: str, rep: dict, view: dict) -> tuple[dict[str, list], dict[s
         return {}, None
     disk = verifydisk.Disk(path)
     try:
-        src = coldref.Cold(disk)
-        now = {p: x for p in left if (x := _whole(src, disk, p))}
-        raw = disk.read(PRELOAD, coldref.SECRET_MAX) if pre else None
-        libs = _libraries(raw) if raw else None
-        loads = None if libs is None else {p: _whole(src, disk, p) for many in libs for p in many}
+        src, until = coldref.Cold(disk), time.monotonic() + coldref.BIG_S
+        now = {p: x for p in left if (x := _whole(src, disk, p, until))}
+        raw = disk.read(PRELOAD, PRELOAD_MAX + 1) if pre else None
+        libs = _libraries(raw) if raw and len(raw) <= PRELOAD_MAX else None
+        loads = None if libs is None else {p: _whole(src, disk, p, until) for many in libs for p in many}
     finally:
         disk.close()
     known = loads and None not in loads.values() and all(any(loads[p] for p in many) for many in libs)
     return now, loads if known else None
 
 
-def _whole(src, disk, path: str) -> list | None:
-    """[resumen, fecha, permisos] de lo que se lee en esa ruta; [] si no hay nada, None si no se sabe."""
+OWN = ("ctime_ns", "mode", "uid", "gid")
+
+
+def _whole(src, disk, path: str, until: float) -> list | None:
+    """[resumen, fecha, permisos, uid, gid] de lo que se lee en esa ruta; [] si no hay nada, None si no se sabe."""
     v = coldref._View(src, None)
     try:
         v.one(path)
@@ -87,9 +92,9 @@ def _whole(src, disk, path: str) -> list | None:
         if path not in v.files:
             return None
         st = src.stat(path) if v.files[path][0] == "f" else disk._resolve(path)
-        if st and stat.S_ISREG(st["mode"]) and st["size"] <= coldref.HASH_MAX:
-            sha = src.hash(path, st) if v.files[path][0] == "f" else disk.hash(path)
-            return [sha, st["ctime_ns"], st["mode"]] if sha else None
+        if st and stat.S_ISREG(st["mode"]):
+            sha = src.hash(path, st, until)
+            return [sha, *(st[k] for k in OWN)] if sha else None
     except coldref.DAMAGED:
         pass
     return None
@@ -132,7 +137,7 @@ def opened(out, rid: str) -> dict:
 
 
 def _triple(x) -> bool:
-    return isinstance(x, list) and len(x) == 3 and isinstance(x[0], str) and coldref._int(x[1]) and coldref._int(x[2])
+    return isinstance(x, list) and len(x) == 1 + len(OWN) and isinstance(x[0], str) and all(map(coldref._int, x[1:]))
 
 
 # ── los orígenes ─────────────────────────────────────────────────────────────

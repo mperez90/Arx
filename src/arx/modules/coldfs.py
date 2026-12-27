@@ -156,7 +156,8 @@ class Folder:
     def inode(self, rel: str) -> dict:
         st = os.lstat(self._real(rel))
         return {"ino": rel, "mode": st.st_mode, "size": st.st_size, "links": st.st_nlink, "flags": 0,
-                "mtime_ns": st.st_mtime_ns, "ctime_ns": st.st_ctime_ns, "nr": st.st_ino}
+                "mtime_ns": st.st_mtime_ns, "ctime_ns": st.st_ctime_ns, "nr": st.st_ino,
+                "uid": st.st_uid, "gid": st.st_gid}
 
     def listdir(self, ino: dict, cache: bool = False) -> dict[str, tuple[str, str]]:
         if not stat.S_ISDIR(ino["mode"]):

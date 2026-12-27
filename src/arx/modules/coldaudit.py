@@ -344,17 +344,17 @@ def _reference(st: dict) -> tuple[dict | None, bool]:
     return (before[-1], True) if before else (refs[0], False)
 
 
-def _dates(base: Path, aid: str, refs: list[dict], rows: list[dict]) -> None:
+def _dates(base: Path, aid: str, refs: list[dict], rows: list[dict], cold: dict) -> None:
     """Desde cuándo está así cada fila: la primera referencia que ya lo traía igual."""
     left = [r for r in rows if r.get("disk")]
     for ref in reversed(refs):
         if not left:
             return
         try:
-            files = read(base, aid, ref["d"])["files"]
+            files = coldref.on_disk(read(base, aid, ref["d"]), cold)[0]["files"]
         except (OSError, ValueError, zlib.error):
             return
-        left = [r for r in left if (old := files.get(r["path"])) and old[1] == r["disk"][1] and old[5] == r["disk"][5]]
+        left = [r for r in left if (old := files.get(r["path"])) and old[1] == r["disk"][1] and old[5:] == r["disk"][5:]]
         for r in left:
             r["since"] = ref["at"]
 
@@ -371,25 +371,30 @@ def _short(r: dict) -> dict:
     return {k: r.get(k) for k in ("path", "what", "key", "since", "note", "now", "seal") if r.get(k) is not None}
 
 
+def _own(own: list) -> str:
+    return f"{stat.S_IMODE(own[0]):04o} {own[1]}:{own[2]}"
+
+
 def _seal(what: str, path: str, view: dict, more: dict | None = None, loads: dict | None = None) -> str:
-    """La huella entera de esa ruta: tipo, permisos y resumen. `gone` si ahí no hay nada, y vacía si no se pudo leer. Lo que se
-    señala por sí mismo lleva además lo que hay al otro lado de un enlace y las bibliotecas de ld.so.preload."""
+    """La huella entera de esa ruta: tipo, permisos, dueño y resumen. `gone` si ahí no hay nada, y vacía si no se pudo leer. Lo
+    que se señala por sí mismo lleva además lo que hay al otro lado de un enlace y las bibliotecas de ld.so.preload."""
     row, m = view["files"].get(path), (more or {}).get(path)
     if row is None and not m:
         return GONE if coldref.gone(view, path) else ""
-    kind, sha, mode = (row[0], row[1], row[5]) if row else ("f", None, m[2])
+    kind, sha, own = (row[0], row[1], row[5:]) if row else ("f", None, m[2:])
     sha = "-" if kind in ("d", "p", "s") else sha or (m[0] if m and kind == "f" else None)
     if not sha or kind not in ("f", "l", "d", "p", "s"):
         return ""
-    out = f"{kind} {stat.S_IMODE(mode):04o} {sha}"
+    out = f"{kind} {_own(own)} {sha}"
     if kind == "l" and what not in SINCE:
         if not m:
             return ""
-        out += f" {stat.S_IMODE(m[2]):04o} {m[0]}"
+        out += f" {_own(m[2:])} {m[0]}"
     if what == "preload":
         if loads is None:
             return ""
-        out += " " + hashlib.sha256(json.dumps(sorted((p, x[::2]) for p, x in loads.items())).encode("ascii")).hexdigest()
+        libs = json.dumps(sorted((p, x[:1] + x[2:]) for p, x in loads.items()))
+        out += " " + hashlib.sha256(libs.encode("ascii")).hexdigest()
     return out
 
 
@@ -398,7 +403,7 @@ def _now(path: str, seal: str, view: dict, more: dict) -> str:
     row = view["files"].get(path)
     if seal == GONE or row is None and path not in more:
         return GONE
-    what = seal or [row and (row[0], *row[1:4], row[5]), more.get(path)]
+    what = seal or [row and (*row[:4], *row[5:]), more.get(path)]
     return hashlib.sha256(json.dumps(what).encode("ascii", "backslashreplace")).hexdigest()[:16]
 
 
@@ -415,6 +420,12 @@ def _renewing(old: dict, v1: dict, cold: dict, more: dict):
         when = row[3] if row else more[path][1] if path in more else up[0] if up else 0
         return lo < when < hi
     return during
+
+
+def _translated(view: dict, cold: dict, unsure: set[str]) -> dict:
+    out, more = coldref.on_disk(view, cold)
+    unsure.update(more)
+    return out
 
 
 def conclude(base: Path, aid: str, rid: str, got: dict, how: str, err: str | None = None,
@@ -453,11 +464,16 @@ def conclude(base: Path, aid: str, rid: str, got: dict, how: str, err: str | Non
     if known and cold.get("mid") and known[0] != cold["mid"]:
         res.update(verdict="failed", error=tr("this disk is not the one of that server (its machine-id is another)"))
         return _keep(base, aid, res, [], st)
+    unsure: set[str] = set()
+    v1, v2, old = (v and _translated(v, cold, unsure) for v in (v1, v2, old))
+    if unsure:
+        left.append(tr("the owner cannot be compared where the server shows it under another number: {some}",
+                       some=_some(sorted(unsure))))
     if v1 and v2:
         res["marked"] = marked = (got.get("mark") or {}).get("id") == rid
         out = coldref.judge(v1, v2, cold, marked, st.get("pending") or ())
         res.update(live=True, compared=out["compared"], pending=len(out["pending"]), moving=len(out["moving"]))
-        _dates(base, aid, refs, out["lies"][:LIST_MAX])
+        _dates(base, aid, refs, out["lies"][:LIST_MAX], cold)
         res["lies"] = [_short(r) for r in out["lies"][:LIST_MAX]]
         pending = [r["key"] for r in out["pending"]][:2000] if marked else []
         if abs(v1["at"] - float(run.get("at") or 0)) > VIEW_WAIT_S + 600:
@@ -489,7 +505,7 @@ def conclude(base: Path, aid: str, rid: str, got: dict, how: str, err: str | Non
                 new = _renewing(old, v1, cold, more)
                 renewed = sorted({r["path"] for r in rows + changes if r["what"] != "preload" and new(r["path"])})
                 rows, changes = ([r for r in part if r["path"] not in renewed] for part in (rows, changes))
-        _dates(base, aid, refs, changes[:LIST_MAX])
+        _dates(base, aid, refs, changes[:LIST_MAX], cold)
         res["ref"] = ref["at"]
     if renewed:
         left.append(tr("{n} files of an update that is not yet in the list the server seals: {some}", n=len(renewed),
@@ -506,6 +522,9 @@ def conclude(base: Path, aid: str, rid: str, got: dict, how: str, err: str | Non
     rows, changes = ([r for r in part if akey(r) not in known] for part in (rows, changes))
     for e in kept:
         if e.get("off") and e["what"] in SINCE and not any(r["path"] == e["path"] for r in changes):
+            if not _seal(e["what"], e["path"], cold, more, got.get("loads")):
+                left.append(tr("{p}: its acceptance was withdrawn and it cannot be read now", p=e["path"]))
+                continue
             changes.append({"path": e["path"], "what": e["what"], "seal": [e["ref"], e["disk"]],
                             "now": _now(e["path"], e["disk"], cold, more)})
     res["accepted"], res["ended"] = len(known), sorted({e["path"] for e in ended if not e.get("off")})[:LIST_MAX]
@@ -665,7 +684,7 @@ def line(r: dict) -> str:
     elif r["what"] == "ghost":
         s = tr("{p}: the server shows it and it is not on the disk", p=p)
     elif r["what"] == "content":
-        s = tr("{p}: the server shows other contents than the disk", p=p)
+        s = tr("{p}: the server shows other contents, permissions or owner than the disk", p=p)
     elif r["what"] == "added":
         s = tr("{p}: new since then", p=p)
     elif r["what"] == "removed":

@@ -1,7 +1,7 @@
 """0.1.3 (A19) · La vista de los ficheros que importan: la misma en marcha y en frío, para poder contrastarlas.
 
 Una vista dice, de cada fichero que cuenta (programas, persistencia, arranque), qué es, su resumen, tamaño, fecha de
-cambio, inodo y permisos; y de cada carpeta mirada, su inodo y su fecha. La hace el mismo código sobre el servidor en
+cambio, inodo, permisos y dueño; y de cada carpeta mirada, su inodo y su fecha. La hace el mismo código sobre el servidor en
 marcha (por el camino normal del sistema) y sobre un disco en frío (`verifydisk.Disk`): no hay dos listas de rutas.
 
 En el servidor sirve para dos cosas, y solo si hay un testigo que las pida (`audit1`):
@@ -17,6 +17,7 @@ import base64
 import hashlib
 import json
 import os
+import re
 import stat
 import struct
 import sys
@@ -30,6 +31,7 @@ from arx.modules import rpmdb, verifydisk
 from arx.textio import textread
 
 CAP = "audit1"
+VERSION = 2                             # de la vista: una de otra forma no se compara, se rehace
 KIND = "coldref_sealed"
 STATE, MARK, SERVED = "coldref.json", "coldref-mark.json", "coldref-served.json"
 FULL, DELTA = "coldref-full.json", "coldref-delta.json"
@@ -37,14 +39,16 @@ MARK_PATH = f"/var/lib/arx/{MARK}"       # donde la busca quien lee el disco en 
 MAX_ROWS = 40_000
 MAX_RAW = 24 << 20                      # una vista descomprimida
 MAX_DIR = 4000                          # más nombres que estos en una carpeta: no se compara (se dice)
-HASH_MAX = 256 << 20
-SECRET_MAX = 4 << 20
+BIG = 64 << 20                          # los más grandes se resumen al final, de menor a mayor y con la prioridad más baja
+BIG_S, TRY_S = 600.0, 15.0              # lo que se les da entre todos; y desde cuándo se calcula si uno va a caber
+KEY_MAX = 4096
 PAGE = 640 * 1024
 CHECK_EVERY_S = 30.0
 SETTLE_S = 120.0
 GAP_S = {"base": 3600.0, "": 600.0}     # entre dos referencias, si solo cambió lo aceptado o si cambió lo demás
 RETRY_S = 900.0
 SCAN_TIMEOUT_S = 1800.0
+NOBODY = 65534                          # lo que enseña el núcleo de un dueño que no está en el mapa
 ASK_GAP_S = 600.0                       # una auditoría cada diez minutos por testigo
 SERVED_MAX = 32
 WAIT_S = 600.0                          # antes de volver a mandar una página que el testigo aún no puede tomar
@@ -97,25 +101,62 @@ def _guessable(key: bytes) -> bool:
     return p[1] not in (b"y", b"gy", b"7", b"6", b"5", b"sm3") or len(p[-2]) < 11
 
 
-def without_keys(data: bytes) -> bytes:
-    out = []
-    for line in data.split(b"\n"):
-        f = line.split(b":")
-        if len(f) > 1:
-            key = f[1].lstrip(b"!*")
-            if key and _guessable(key):
-                f[1] = f[1][:len(f[1]) - len(key)] + b"<key>"
-        out.append(b":".join(f))
-    return b"\n".join(out)
+_FIELD_END = re.compile(rb"[:\n]")
+
+
+def without_keys(chunks):
+    """Los mismos trozos, con `<key>` en el segundo campo de cada línea si se puede adivinar (o si no cabe en KEY_MAX)."""
+    field, key = 0, b""                  # 0: el nombre, 1: la clave, 2: el resto de la línea
+
+    def shown() -> bytes:
+        bare = key.lstrip(b"!*")
+        return key[:len(key) - len(bare)] + b"<key>" if len(key) >= KEY_MAX or bare and _guessable(bare) else key
+
+    for data in chunks:
+        out, i = [], 0
+        while i < len(data):
+            if field == 2:
+                j = data.find(b"\n", i) + 1
+                out.append(data[i:j or len(data)])
+                field, i = (0, j) if j else (2, len(data))
+                continue
+            end = _FIELD_END.search(data, i)
+            j = end.start() if end else len(data)
+            if field:
+                key = (key + data[i:j])[:KEY_MAX]
+            else:
+                out.append(data[i:j])
+            if end:
+                if field:
+                    out.append(shown())
+                out.append(end.group())
+                field, key, j = field + 1 if end.group() == b":" else 0, b"", j + 1
+            i = j
+        yield b"".join(out)
+    if field == 1:
+        yield shown()
 
 
 def digest(path: str, chunks) -> str:
-    if path in SECRET:
-        return hashlib.sha256(without_keys(b"".join(chunks))).hexdigest()
     h = hashlib.sha256()
-    for part in chunks:
+    for part in without_keys(chunks) if path in SECRET else chunks:
         h.update(part)
     return h.hexdigest()
+
+
+class TooLong(OSError):
+    """No cabe en el tiempo que queda."""
+
+
+def _in_time(chunks, size: int, until: float):
+    """Los mismos trozos mientras dé tiempo. Uno que a este paso no va a caber se deja pronto: queda para los demás."""
+    began, done = time.monotonic(), 0
+    for part in chunks:
+        yield part
+        done += len(part)
+        now = time.monotonic()
+        if done < size and (now > until or now - began > TRY_S and (now - began) * (size - done) > 2 * (until - now) * done):
+            raise TooLong(tr("too large to be read in time"))
 
 
 # ── de dónde se lee ──────────────────────────────────────────────────────────
@@ -136,26 +177,42 @@ class Live:
     def _under(self, path: str) -> str:
         return self.root + path
 
-    def mounts(self) -> dict[str, str]:
-        out = {}
+    @staticmethod
+    def _mountinfo():
+        """(dónde, tipo, opciones) de cada montaje del proceso 1."""
         try:
             with open("/proc/1/mountinfo", encoding="utf-8", errors="surrogateescape", newline="\n") as f:
                 rows = f.read().split("\n")
         except OSError:
-            return {}
+            return
         for row in rows:
             left, _, right = row.partition(" - ")
             f = left.split(" ")
-            if len(f) > 4 and right:
-                out[_octal(f[4])] = right.split(" ")[0]
-        return out
+            if len(f) > 5 and right:
+                yield _octal(f[4]), right.split(" ")[0], f[5].split(",")
+
+    def mounts(self) -> dict[str, str]:
+        return {at: kind for at, kind, _opts in self._mountinfo()}
+
+    def owners(self) -> dict:
+        """Dónde el dueño que se ve puede no ser el del disco. {} si en ningún sitio. `map`: el mapa de este contenedor, si lo
+        es ({"uid": [[dentro, fuera, cuántos]…], "gid": …}); `at`: {montaje de disco: ¿está montado con un mapa suyo?}."""
+        try:
+            own = {k: [[int(x) for x in row.split()] for row in textread(f"/proc/self/{k}_map").split("\n") if row.strip()]
+                   for k in ("uid", "gid")}
+        except (OSError, ValueError):
+            own = {}
+        own = own if any(rows != [[0, 0, 0xFFFFFFFF]] for rows in own.values()) else None
+        at = {m: "idmapped" in opts for m, kind, opts in self._mountinfo() if kind in DISK_FS}
+        return {"map": own, "at": at} if own or any(at.values()) else {}
 
     def stat(self, path: str) -> dict | None:
         try:
             st = os.lstat(self._under(path))
         except (FileNotFoundError, NotADirectoryError):
             return None
-        return {"mode": st.st_mode, "size": st.st_size, "ctime_ns": st.st_ctime_ns, "nr": st.st_ino, "links": st.st_nlink}
+        return {"mode": st.st_mode, "size": st.st_size, "ctime_ns": st.st_ctime_ns, "nr": st.st_ino, "links": st.st_nlink,
+                "uid": st.st_uid, "gid": st.st_gid}
 
     def names(self, path: str) -> dict:
         with os.scandir(self._under(path)) as it:
@@ -167,16 +224,27 @@ class Live:
     def link(self, path: str, _st: dict) -> bytes:
         return os.fsencode(os.readlink(self._under(path)))
 
-    def hash(self, path: str, st: dict) -> str | None:
+    def hash(self, path: str, st: dict, until: float | None = None) -> str | None:
         fd = os.open(self._under(path), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
         with os.fdopen(fd, "rb", buffering=0) as fh:
             before = os.fstat(fd)
             if not stat.S_ISREG(before.st_mode):
                 return None
-            got = digest(path, iter(lambda: fh.read(1 << 20), b""))
+            chunks = iter(lambda: fh.read(1 << 20), b"")
+            got = digest(path, chunks if until is None else _in_time(self._dropped(fd, chunks), before.st_size, until))
             after = os.fstat(fd)
         same = (before.st_size, before.st_ctime_ns) == (after.st_size, after.st_ctime_ns) == (st["size"], st["ctime_ns"])
         return got if same else None
+
+    @staticmethod
+    def _dropped(fd: int, chunks):
+        """Los mismos trozos, soltando de la memoria lo ya leído: un fichero enorme no echa de ella lo que usan los demás."""
+        at = 0
+        for part in chunks:
+            yield part
+            if hasattr(os, "posix_fadvise"):
+                os.posix_fadvise(fd, at, len(part), os.POSIX_FADV_DONTNEED)
+            at += len(part)
 
 
 class Cold:
@@ -188,6 +256,8 @@ class Cold:
     @staticmethod
     def mounts() -> dict[str, str]:
         return {}
+
+    owners = mounts
 
     @staticmethod
     def _row(ino: dict) -> dict:
@@ -214,11 +284,15 @@ class Cold:
     def link(self, _path: str, st: dict) -> bytes:
         return self.fs.target(st)
 
-    def hash(self, path: str, st: dict) -> str | None:
-        return digest(path, self.fs.chunks(st))
+    def hash(self, path: str, st: dict, until: float | None = None) -> str | None:
+        chunks = self.fs.chunks(st)
+        return digest(path, chunks if until is None else _in_time(chunks, st["size"], until))
 
 
 # ── la vista ─────────────────────────────────────────────────────────────────
+ROW = ("size", "ctime_ns", "nr", "mode", "uid", "gid")      # lo que sigue al tipo y al resumen en cada fila
+
+
 class _View:
     def __init__(self, src, cache: dict | None):
         self.src, self.cache = src, cache or {}
@@ -228,19 +302,38 @@ class _View:
         self.absent: list[str] = []
         self.cut = False
         self.over = src.mounts()
+        self.big: dict[str, tuple[dict, list]] = {}
 
     def row(self, path: str, st: dict) -> list:
         t = _KINDS.get(stat.S_IFMT(st["mode"]), "?")
         sha = None
         if t == "l" or t == "f" and hashed(path):
             old = self.cache.get(path)
-            if old and old[1] and old[0] == t and old[2:] == [st["size"], st["ctime_ns"], st["nr"], st["mode"]]:
+            if old and old[1] and old[0] == t and old[2:] == [st[k] for k in ROW]:
                 sha = old[1]
             elif t == "l":
                 sha = hashlib.sha256(self.src.link(path, st)).hexdigest()
-            elif st["size"] <= (SECRET_MAX if path in SECRET else HASH_MAX):
+            elif st["size"] <= BIG:
                 sha = self.src.hash(path, st)
-        return [t, sha, 0 if t == "d" else st["size"], st["ctime_ns"], st["nr"], st["mode"]]
+        out = [t, sha, 0 if t == "d" else st["size"], *(st[k] for k in ROW[1:])]
+        if t == "f" and sha is None and hashed(path) and st["size"] > BIG:
+            self.big[path] = st, out
+        return out
+
+    def rest(self, low=None) -> None:
+        """Los grandes, al final. El que no quepa en BIG_S se queda sin resumen, y la auditoría dice que no lo comparó."""
+        todo = sorted((st["size"], p) for p, (st, row) in self.big.items() if self.files.get(p) is row)
+        if todo and low:
+            low()
+        until = time.monotonic() + BIG_S
+        for _size, p in todo:
+            st, row = self.big[p]
+            try:
+                row[1] = self.src.hash(p, st, until)
+            except TooLong:
+                continue
+            except DAMAGED as e:
+                self.bad[p] = str(e)[:120] or type(e).__name__
 
     def _covered(self, path: str) -> str | None:
         """El tipo de lo que hay montado ahí (o por encima) si no es un sistema de ficheros de disco."""
@@ -312,7 +405,7 @@ class _View:
         for name, handle in sorted(names.items()):
             p = f"{base}/{name}"
             if p in self.over:            # lo que hay montado encima no es lo que hay en el disco
-                rows[p] = ["m", None, 0, 0, 0, 0]
+                rows[p] = ["m", None, *[0] * len(ROW)]
                 continue
             try:
                 st = self.src.entry(p, handle)
@@ -325,14 +418,15 @@ class _View:
                 continue
             except DAMAGED as e:
                 bad[p] = str(e)[:120] or type(e).__name__
-                rows[p] = ["?", None, 0, 0, 0, 0]
+                rows[p] = ["?", None, *[0] * len(ROW)]
         end = self.src.stat(path)
         still = end is not None and (end["ctime_ns"], end["nr"]) == (me["ctime_ns"], me["nr"])
         return rows, [me["ctime_ns"], me["nr"]], still, bad
 
 
-def collect(src, cache: dict | None = None, trees=TREES) -> dict:
-    """La vista de `src` (Live o Cold). `cache`: las filas de otra vista, para no leer otra vez lo que no cambió."""
+def collect(src, cache: dict | None = None, trees=TREES, low=None) -> dict:
+    """La vista de `src` (Live o Cold). `cache`: las filas de otra vista, para no leer otra vez lo que no cambió. `low`: lo
+    que baja la prioridad de este proceso antes de los ficheros grandes."""
     from arx import __version__
     v, at = _View(src, cache), time.time()
     for top, depth in trees:
@@ -358,14 +452,18 @@ def collect(src, cache: dict | None = None, trees=TREES) -> dict:
         v.one(p)
     if v.cut:
         v.bad["/"] = tr("more than {n} files: the rest was not looked at", n=MAX_ROWS)
+    v.rest(low)
     try:
         st = src.stat("/etc/machine-id")
         mid = src.hash("/etc/machine-id", st) if st and stat.S_ISREG(st["mode"]) and st["size"] < 4096 else None
     except DAMAGED:
         mid = None
-    return {"v": 1, "arx": __version__, "mid": mid, "pkg": _packages_at(src), "at": round(at, 3), "end": round(time.time(), 3), "files": v.files, "dirs": v.dirs,
-            "bad": v.bad, "absent": sorted(set(v.absent)),
-            "mounts": {m: f for m, f in sorted(v.over.items()) if under(m, ["/home", "/root", *(t for t, _d in trees if t != "/")])}}
+    own, tops = src.owners(), ["/home", "/root", *(t for t, _d in trees if t != "/")]
+    if own:
+        own["at"] = {m: x for m, x in sorted(own["at"].items()) if m == "/" or under(m, tops)}
+    return {"v": VERSION, "arx": __version__, "mid": mid, "pkg": _packages_at(src), "at": round(at, 3),
+            "end": round(time.time(), 3), "files": v.files, "dirs": v.dirs, "bad": v.bad, "absent": sorted(set(v.absent)),
+            "mounts": {m: f for m, f in sorted(v.over.items()) if under(m, tops)}, "owners": own}
 
 
 def _packages_at(src) -> int:
@@ -404,13 +502,13 @@ def _int(x) -> bool:
 
 def _sane(v) -> dict:
     """La vista de otro, comprobada: lo que no tiene la forma esperada lanza ValueError."""
-    if not isinstance(v, dict) or v.get("v") != 1 or not isinstance(v.get("at"), (int, float)):
+    if not isinstance(v, dict) or v.get("v") != VERSION or not isinstance(v.get("at"), (int, float)):
         raise ValueError("view")
     files, dirs, bad = v.get("files"), v.get("dirs"), v.get("bad")
     if not (isinstance(files, dict) and isinstance(dirs, dict) and isinstance(bad, dict)) or len(files) > MAX_ROWS + 5000:
         raise ValueError("view")
     for r in files.values():
-        if not (isinstance(r, list) and len(r) == 6 and isinstance(r[0], str) and (r[1] is None or isinstance(r[1], str))
+        if not (isinstance(r, list) and len(r) == 2 + len(ROW) and isinstance(r[0], str) and (r[1] is None or isinstance(r[1], str))
                 and all(map(_int, r[2:]))):
             raise ValueError("row")
     for r in dirs.values():
@@ -418,6 +516,12 @@ def _sane(v) -> dict:
             raise ValueError("folder")
     if not all(isinstance(x, str) for x in bad.values()) or not isinstance(v.get("absent"), list):
         raise ValueError("view")
+    if own := v.get("owners"):
+        at, maps = (own.get("at"), own.get("map")) if isinstance(own, dict) else (None, None)
+        if not (isinstance(at, dict) and all(isinstance(x, bool) for x in at.values()) and (maps is None or isinstance(
+                maps, dict) and all(isinstance(rows := maps.get(k), list) and len(rows) <= 400 and all(
+                    isinstance(r, list) and len(r) == 3 and all(map(_int, r)) for r in rows) for k in ("uid", "gid")))):
+            raise ValueError("owners")
     return v
 
 
@@ -456,6 +560,57 @@ def patched(old: dict, blob: bytes, want: str) -> dict:
     return _sane(new)
 
 
+# ── el dueño, cuando el servidor lo ve con otro número ───────────────────────
+def _mapped(rows: list):
+    return lambda n: next((out + n - a for a, out, many in rows if a <= n < a + many), None)
+
+
+def on_disk(view: dict, cold: dict) -> tuple[dict, list[str]]:
+    """(la vista con los dueños que tendrían en el disco, las rutas donde eso no se puede saber).
+
+    Dentro de un contenedor, o en un montaje con su propio mapa, el dueño que se ve no es el número que hay en el disco. El
+    mapa de un contenedor lo dice la vista; el de un montaje no se puede preguntar en todos los núcleos, y se deduce: el
+    que cuadra con más ficheros. Solo ahí un dueño que nunca cuadra con él, y siempre lleva al mismo número, puede ser de
+    otro tramo del mapa: se dice, ni limpio ni mentira."""
+    own, unsure = view.get("owners") or {}, set()
+    at = own.get("at") or {}
+    if not own or not at:
+        return view, []
+    files, by = dict(view["files"]), {}
+    for p, r in view["files"].items():
+        c, up = cold["files"].get(p), p
+        while up not in at and up != "/":
+            up = os.path.dirname(up)
+        if r[0] in "?m" or up not in at or not (at[up] or own.get("map")):
+            continue
+        files[p] = list(r)
+        by.setdefault(up, []).append((p, c if c and c[0] == r[0] else None))
+    for up, rows in by.items():
+        for i, k in ((6, "uid"), (7, "gid")):
+            pairs = [(p, view["files"][p][i], c[i] if c else None) for p, c in rows]
+            seen: dict[tuple[int, int], int] = {}
+            for _p, n, d in pairs:
+                if d is not None:
+                    seen[n, d] = seen.get((n, d), 0) + 1
+            shifts: dict[int, int] = {0: 0}
+            for (n, d), many in seen.items():
+                shifts[d - n] = shifts.get(d - n, 0) + many
+            shift = max(shifts, key=lambda s: (shifts[s], s == 0, -s))
+            ways = [lambda n, by=shift: n + by] if not own.get("map") else [lambda n: n, _mapped(own["map"][k])]
+            way = max(ways, key=lambda w: sum(many for (n, d), many in seen.items() if w(n) == d))
+            used = {way(n) for _p, n, _d in pairs}
+            for p, n, d in pairs:
+                to = way(n)
+                if d is not None and to != d and d not in used:
+                    if n == NOBODY:
+                        to = d           # uno que no está en el mapa: el número solo lo sabe el disco
+                    elif not own.get("map") and [x for x in seen if n == x[0] or d == x[1]] == [(n, d)]:
+                        to = d
+                        unsure.add(p)
+                files[p][i] = -1 if to is None else to
+    return {**view, "files": files}, sorted(unsure)
+
+
 # ── el contraste ─────────────────────────────────────────────────────────────
 def key_of(what: str, path: str, row: list) -> str:
     return hashlib.sha256(json.dumps([what, path, row[3], row[4]]).encode("ascii")).hexdigest()[:24]
@@ -470,7 +625,7 @@ def by_folder(view: dict) -> dict[str, list[str]]:
 
 def _equal(a: list, b: list) -> bool:
     """¿Es lo mismo, sin mirar su fecha ni su inodo?"""
-    return a[0] == b[0] and a[5] == b[5] and (a[0] not in "fl" or a[2] == b[2]) and (None in (a[1], b[1]) or a[1] == b[1])
+    return a[0] == b[0] and a[5:] == b[5:] and (a[0] not in "fl" or a[2] == b[2]) and (None in (a[1], b[1]) or a[1] == b[1])
 
 
 def judge(v1: dict, v2: dict, cold: dict, marked: bool, before=()) -> dict:
@@ -646,9 +801,11 @@ def since_ref(ref: dict, cold: dict, blind: list | None = None) -> list[dict]:
                     out.append({"path": p, "what": "removed", "was": a, "disk": None})
                 else:
                     blind.append(p)
-        elif a[0] != b[0] or a[5] != b[5] or None not in (a[1], b[1]) and a[1] != b[1] or \
+        elif a[0] != b[0] or a[5:] != b[5:] or None not in (a[1], b[1]) and a[1] != b[1] or \
                 None in (a[1], b[1]) and a[0] == "f" and a[2:4] != b[2:4]:
             out.append({"path": p, "what": "changed", "was": a, "disk": b})
+        elif None in (a[1], b[1]) and a[0] == "f":
+            blind.append(p)
     return out
 
 
@@ -697,7 +854,7 @@ def _trigger() -> dict:
         base = os.stat(config.state_dir() / "baseline.json").st_mtime_ns
     except OSError:
         base = 0
-    return {"boot": witness._boot_id(), "pkg": pkgdb.generation(), "base": base}
+    return {"boot": witness._boot_id(), "pkg": pkgdb.generation(), "base": base, "v": VERSION}
 
 
 def due() -> bool:
@@ -722,7 +879,7 @@ def due() -> bool:
 
 
 def _why(was: dict, trig: dict) -> str:
-    if not was:
+    if was.get("v") != VERSION:
         return "first"
     return "boot" if was.get("boot") != trig["boot"] else "packages" if was.get("pkg") != trig["pkg"] else "accepted"
 
@@ -785,9 +942,9 @@ def _saved(path, d: str | None) -> dict | None:
         return None
 
 
-def _answer(ask: dict) -> dict:
+def _answer(ask: dict, low=None) -> dict:
     old = _saved(ask["old"], ask["digest"]) if ask["op"] == "ref" and ask.get("digest") else None
-    view = collect(Live(), cache=old["files"] if old else None)
+    view = collect(Live(), cache=old["files"] if old else None, low=low)
     if old and all(view[k] == old[k] for k in view if k not in ("at", "end")):
         view = old                       # no cambió nada: la misma referencia
     if ask["op"] != "ref":
@@ -798,9 +955,16 @@ def _answer(ask: dict) -> dict:
             "base": ask.get("digest") if diff else None, "delta": base64.b64encode(diff).decode("ascii") if diff else None}
 
 
+def _low() -> None:
+    """El procesador y el disco, solo cuando nadie más los quiera."""
+    from arx.modules import recovery
+    os.nice(19)
+    recovery._idle_io(0)
+
+
 def _serve() -> None:
     os.nice(10)
-    sys.stdout.write(json.dumps(_answer(json.loads(sys.stdin.buffer.read()))))
+    sys.stdout.write(json.dumps(_answer(json.loads(sys.stdin.buffer.read()), _low)))
 
 
 # ── la auditoría que pide un testigo ─────────────────────────────────────────

@@ -17519,8 +17519,14 @@ ES = {
         '{p}: arranca algo que no trajo ningún paquete ({n})',
     '{p}: the server shows it and it is not on the disk':
         '{p}: el servidor lo enseña y no está en el disco',
-    '{p}: the server shows other contents than the disk':
-        '{p}: el servidor enseña un contenido distinto del que hay en el disco',
+    '{p}: the server shows other contents, permissions or owner than the disk':
+        '{p}: el servidor enseña un contenido, unos permisos o un dueño distintos de los que hay en el disco',
+    '{p}: its acceptance was withdrawn and it cannot be read now':
+        '{p}: se retiró su aceptación y ahora no se puede leer',
+    'the owner cannot be compared where the server shows it under another number: {some}':
+        'no se puede comparar el dueño donde el servidor lo enseña con otro número: {some}',
+    'too large to be read in time':
+        'demasiado grande para leerlo a tiempo',
     '▸ audit of the disk of {h} · {t} ({how}): {v}':
         '▸ auditoría del disco de {h} · {t} ({how}): {v}',
     '  ⚠ no systemd here: run  arx witness audit --due  every few minutes for the ones on their own':

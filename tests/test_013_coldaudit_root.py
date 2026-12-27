@@ -22,7 +22,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path[:0] = [os.path.join(HERE, "..", "src"), HERE]
 
 from arx import config  # noqa: E402
-from arx.modules import coldaudit, coldref, coldsource  # noqa: E402
+from arx.modules import coldaudit, coldfs, coldref, coldsource  # noqa: E402
 from test_013_coldfs_root import FOO, ROOT, Disks, sh  # noqa: E402
 
 AID = "a1" * 16
@@ -77,14 +77,14 @@ class Real(unittest.TestCase):
             st["spoke"] = time.time()
             view = self.view()
             st["refs"] = [{"d": self.keep(view), "at": view["at"]}]
-        self.hide, self.between = (), lambda: None
+        self.hide, self.between, self.alter, self.seen = (), lambda: None, lambda view: None, self.top
 
     def put(self, path, data):
         with open(self.top + path, "wb") as f:
             f.write(data)
 
     def view(self):
-        return coldref.collect(coldref.Live(self.top))
+        return coldref.collect(coldref.Live(getattr(self, "seen", self.top)))
 
     def keep(self, view):
         d, blob = coldref.pack(view)
@@ -102,6 +102,7 @@ class Real(unittest.TestCase):
         view = self.view()
         for p in self.hide:
             view["files"].pop(p)
+        self.alter(view)
         with coldaudit.edit(self.base, AID) as st:
             st["run"][f"v{step}"] = self.keep(view)
         if step == 1:
@@ -131,6 +132,7 @@ class Real(unittest.TestCase):
         """Lo que señala verify-disk y la vista no resume se lee aparte, con el disco ya cerrado por los dos."""
         os.makedirs(self.top + "/srv")
         self.put("/srv/ayuda", b"x" * 500)
+        os.chown(self.top + "/srv/ayuda", 70001, 70002)                 # más de 16 bits: van en dos partes del inodo
         os.chmod(self.top + "/srv/ayuda", 0o4755)
         os.makedirs(self.top + "/usr/lib", exist_ok=True)
         self.put("/usr/lib/x.so.1", b"y" * 700)
@@ -140,14 +142,60 @@ class Real(unittest.TestCase):
         copy = f"{self.tmp}/mira.img"
         sh("cp", "--sparse=always", self.img, copy)
         got = coldsource.opened(coldsource.look(copy), "")
-        sha, _when, mode = got["now"]["/srv/ayuda"]
-        self.assertEqual((sha, mode), (hashlib.sha256(b"x" * 500).hexdigest(), stat.S_IFREG | 0o4755))
+        sha, _when, mode, uid, gid = got["now"]["/srv/ayuda"]
+        self.assertEqual((sha, mode, uid, gid), (hashlib.sha256(b"x" * 500).hexdigest(), stat.S_IFREG | 0o4755, 70001, 70002))
         self.assertEqual({p: x[0] for p, x in got["loads"].items()}, {"/usr/lib/x.so": hashlib.sha256(b"y" * 700).hexdigest()})
+
+    def test_a_big_one_is_compared_too(self):
+        self.put("/usr/bin/grande", os.urandom(9 << 20))
+        coldref._flush((self.top,))
+        time.sleep(125 if REAL else 2.5)
+        with mock.patch.object(coldref, "BIG", 1 << 20):
+            res = self.audit()
+        self.assertEqual((res["verdict"], res["lies"], [r["path"] for r in res["changes"]], res["left"]),
+                         ("review", [], ["/usr/bin/grande"], []))
 
     def test_what_is_hidden(self):
         self.hide = ("/usr/bin/p007",)
         res = self.audit()
         self.assertEqual((res["verdict"], [(r["what"], r["path"]) for r in res["lies"]]), ("lies", [("hidden", "/usr/bin/p007")]))
+
+    def owned(self):
+        os.chown(self.top + "/usr/bin/p007", 70001, 70002)
+        ino = coldfs.Folder(self.top).inode("usr/bin/p007")
+        self.assertEqual((ino["uid"], ino["gid"]), (70001, 70002))
+        coldref._flush((self.top,))
+        time.sleep(125 if REAL else 2.5)
+
+    def test_another_owner_is_a_change(self):
+        self.owned()
+        res = self.audit()
+        self.assertEqual((res["verdict"], res["lies"], [(r["what"], r["path"]) for r in res["changes"]]),
+                         ("review", [], [("changed", "/usr/bin/p007")]))
+        self.assertIn("70001:70002", res["changes"][0]["seal"][1])
+
+    def test_another_owner_the_server_does_not_tell(self):
+        self.owned()
+        def alter(view):
+            view["files"]["/usr/bin/p007"][6:] = [0, 0]
+        self.alter = alter
+        res = self.audit()
+        self.assertEqual((res["verdict"], [(r["what"], r["path"]) for r in res["lies"]]), ("lies", [("content", "/usr/bin/p007")]))
+
+    def test_seen_through_a_mount_with_its_own_map(self):
+        self.seen = self.tmp + "/otro"
+        os.mkdir(self.seen)
+        got = subprocess.run(["mount", "--bind", "-o", "X-mount.idmap=b:0:100000:65536", self.top, self.seen], capture_output=True)
+        if got.returncode:
+            self.skipTest("mount no sabe de mapas: " + got.stderr.decode("utf-8", "replace")[:200])
+        self.addCleanup(subprocess.run, ["umount", "-l", self.seen], capture_output=True)
+        self.assertEqual(os.stat(self.seen + "/usr/bin/p007").st_uid, 100000)
+        self.assertIn("idmapped", next(opts for at, _kind, opts in coldref.Live._mountinfo() if at == self.seen))
+        with mock.patch.object(coldref.Live, "owners", return_value={"map": None, "at": {"/": True}}):
+            self.assertEqual(self.audit()["verdict"], "clean")
+            self.owned()
+            res = self.audit()
+        self.assertEqual((res["verdict"], res["lies"], [r["path"] for r in res["changes"]]), ("review", [], ["/usr/bin/p007"]))
 
     def test_a_busy_server_is_not_accused(self):
         """Mientras se copia, se crean, cambian y borran ficheros, sin mandar nada al disco."""
