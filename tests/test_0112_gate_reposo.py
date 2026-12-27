@@ -461,7 +461,7 @@ ROUNDS = {
     "arx-gate-apart": (gate, "_settle_loop", ("SETTLE_AGAIN_S",), gate.SETTLE_AGAIN_S),
     "arx-kbrake": (kbrake, "_links_loop", ("LINKS_EVERY_S",), kbrake.LINKS_EVERY_S),
     "arx-gate-writer": (gate, "_run", ("WRITER_IDLE_S",), gate.WRITER_IDLE_S),
-    "arx-corevouch": (corevouch, "run", ("wait",), corevouch.IDLE_S),
+    "arx-corevouch": (corevouch, "run", ("wait", "TICK_S"), corevouch.IDLE_S),      # TICK_S: si no pudo esperar un aviso
     "arx-gate-vigil": (gate, "threads_vigil", ("VIGIL_EVERY_S",), gate.VIGIL_EVERY_S),
 }
 # Los que esperan a que alguien llame, los de una sola vez y los que no son del gate.
