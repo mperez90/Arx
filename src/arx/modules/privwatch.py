@@ -1427,7 +1427,9 @@ def _judge(tgid: int, prev, ts: int, enforce, what: str, gid: int | None = None,
         return None                        # quien lo da es él mismo, no su exec
     if reason and ids is not None and reason != "fcap":
         plain = False if before else _plain_still(tgid, proc, ts)
-        if not _exec_shape(ids, tid, tgid, want) or plain:
+        if plain and shape and _loaded_again(tgid, birth, ts, proc):
+            plain = None                   # lo apuntado es de un exec anterior de ese programa: lo dice el final de este
+        if not shape or plain:
             reason = None
         else:
             if before:
@@ -1467,6 +1469,18 @@ def _plain_still(tgid: int, proc: str, ts: int = 0) -> bool | None:
     if st is None or (st.st_dev, st.st_ino) != was[:2]:
         return False
     return None if ts and was[2] > ts else True
+
+
+def _loaded_again(tgid: int, birth: int, ts: int, proc: str) -> bool:
+    """¿Ha vuelto a ejecutar ese proceso el programa que él o su padre ya corrían sin poderes (un demonio que se lanza a sí
+    mismo, como exim4 en cada repaso de la cola)? Lo dice su aviso de fanotify, abierto después del exec anterior de este
+    proceso; con ese aviso sin leer o perdido, no se puede negar. Lo que cargó ya dijo que sí subió (`_raised`)."""
+    from arx.modules import privcontent
+    st = _exe_stat(tgid, proc)
+    runs, read = privcontent.gave(tgid, birth)
+    after = _ended.get(tgid, 0)
+    return st is not None and any(r["ns"] > after and (r["st"].st_dev, r["st"].st_ino) == (st.st_dev, st.st_ino)
+                                  for r in runs) or not read or _may_miss(ts)
 
 
 def _noted_at(tgid: int, proc: str) -> float:
