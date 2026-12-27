@@ -1275,6 +1275,7 @@ class Gate:
 
     bait_error: OSError | None = None   # por qué no se pudieron leer los avisos de los cebos la última vez…
     bait_again = 0.0                    # …y desde cuándo se vuelve a intentar
+    first = None                        # la versión de antes de que cambie (firstcopy.First), con el grupo abierto
 
     def __init__(self, cfg: dict | None = None, mode: str | None = None):
         self.libc = _libc()
@@ -1333,6 +1334,7 @@ class Gate:
         self.bpf_polled = 0.0
         self.session_seen: dict[str, float] = {}   # ruta → cuándo se anotó su último exec de sesión
         self.canaries: set[tuple[int, int]] = set()  # rc8: (dispositivo, inodo) de cada cebo marcado
+        self.canary_handles: dict[tuple[int, int], bytes | None] = {}   # y su identificador (_file_handle)
         self.privileged: dict[tuple[int, int], tuple[str, str, str]] = {}  # (dev, ino) → (ruta, firma, sha256)
         self.privileged_from: tuple | None = None    # de qué lista y qué modo salieron esas marcas
         self.privcheck = None                        # quien los compara y contesta (privgate.Checker), con alguno marcado
@@ -1724,6 +1726,7 @@ class Gate:
         del disco no espera a nadie."""
         from arx.modules import ransomcanary
         marked: set[tuple[int, int]] = set()
+        handles: dict[tuple[int, int], bytes | None] = {}
         for c in ransomcanary.load():
             with self._each(c.get("path")):
                 self._step(c["path"])
@@ -1735,6 +1738,8 @@ class Gate:
                     continue   # ya no es el cebo (reemplazado): el guardián lo repone
                 if self.libc.fanotify_mark(self.fd, FAN_MARK_ADD, FAN_OPEN_PERM, AT_FDCWD, os.fsencode(c["path"])) == 0:
                     marked.add((st.st_dev, st.st_ino))
+                    handles[(st.st_dev, st.st_ino)] = _file_handle(self.libc, AT_FDCWD, c["path"])
+        self.canary_handles = handles
         self.canaries = marked
         return len(marked)
 
@@ -2076,7 +2081,7 @@ class Gate:
         puede parar: se permite. Un error de Arx, también."""
         from arx.modules import opener
         self.pending_since = time.monotonic()
-        intent, stopped, rec, responded, how = "unknown", False, None, False, "syscall"
+        intent, stopped, rec, responded, how, watched = "unknown", False, None, False, "syscall", False
         try:
             w = who(pid) if pid != os.getpid() else None
             tampered = _bait_tampered(efd, pid) if w is not None else None
@@ -2112,6 +2117,8 @@ class Gate:
                     rec["exe"] = os.readlink(f"/proc/{pid}/exe")
                 except OSError:
                     pass
+                if intent != "write":     # antes de contestar: lo siguiente que abra en su carpeta ya se ve
+                    watched = self._watch(rec)
         except Exception as e:  # noqa: BLE001 - no se para a nadie por un error de aquí; la intención ya sabida vale
             vitals.swallowed("gate.Gate.handle_canary", e)
             self.counts["errors"] += 1
@@ -2139,13 +2146,19 @@ class Gate:
             except Exception:  # noqa: BLE001
                 self.counts["errors"] += 1
         if rec is not None:
-            if rec["intent"] not in ("write", "tampered"):   # ya contestado: vigilar su carpeta no retrasa a nadie
-                try:
-                    self.watch_reader(pid, rec["start"], rec["path"])
-                except Exception:  # noqa: BLE001
-                    self.counts["errors"] += 1
+            if rec["intent"] not in ("write", "tampered") and not watched:   # lo que no se pudo antes
+                self._watch(rec)
             self.queue.append(rec)
             self.written.set()
+
+    def _watch(self, rec: dict) -> bool:
+        """watch_reader, sin que un fallo suyo cambie lo que se contesta o se apunta."""
+        try:
+            self.watch_reader(rec["pid"], rec["start"], rec["path"])
+            return True
+        except Exception:  # noqa: BLE001
+            self.counts["errors"] += 1
+            return False
 
     def watch_reader(self, pid: int, start, path: str, now: float | None = None) -> None:
         """Quien leyó un cebo (una copia, un grep… o un cifrador que lee y escribe «.locked» al lado): su carpeta se
@@ -2162,6 +2175,8 @@ class Gate:
             r = self.readers[pid] = {"start": start, "dirs": set(), "at": now}
         r["dirs"].add(d)
         r["at"] = now
+        if self.first is not None:
+            self.first.reader(pid, start, d)
         if d not in self.bait_dirs:
             ctypes.set_errno(0)
             if self.libc.fanotify_mark(self.bait_fd, FAN_MARK_ADD | FAN_MARK_ONLYDIR,
@@ -2211,7 +2226,10 @@ class Gate:
             return 0
         from arx.modules import ransomware
         try:
-            wanted = ransomware.watch_mounts(ransomware.data_roots(cfg if cfg is not None else self.cfg))
+            roots = ransomware.data_roots(cfg if cfg is not None else self.cfg)
+            wanted = ransomware.watch_mounts(roots)
+            if self.first is not None:
+                self.first.roots = roots
         except Exception as _err:  # noqa: BLE001
             vitals.swallowed("gate.Gate.mark_data", _err)
             return 0
@@ -2268,6 +2286,8 @@ class Gate:
             for k in sorted(self.destroyed, key=lambda k: self.destroyed[k][-1][0])[:256]:
                 self.destroyed.pop(k, None)
         if not hit_q:
+            if self.first is not None:      # con otro se le para: desde ya, lo que abra se guarda antes
+                self.first.destroyer(pid, _start_of(pid), path)
             return
         q = hit_q
         start = _start_of(pid)   # antes que su programa: lo que se para después es este proceso (03-H15)
@@ -2322,6 +2342,10 @@ class Gate:
         self.stopped_pids.add(ppid)
         return {"pid": ppid, "exe": pexe, "start": _start_of(ppid)}
 
+    def _marked_dirs(self) -> list[str]:
+        """Donde este grupo ya tiene marcas de carpeta (zonas, scripts de servicios): firstcopy no pone ni quita ninguna."""
+        return [*getattr(self, "tops", ()), *getattr(self.authorship, "marked", ())]
+
     def expire_readers(self, now: float | None = None) -> None:
         now = time.monotonic() if now is None else now
         self.stopped_pids = {p for p in getattr(self, "stopped_pids", set()) if os.path.exists(f"/proc/{p}")}
@@ -2350,6 +2374,9 @@ class Gate:
                     except Exception as _err:  # noqa: BLE001 - anotar nunca retiene ni deniega la apertura
                         vitals.swallowed("gate.Gate.handle_file", _err)
                 # con las carpetas de los scripts marcadas (o recién desmarcadas), solo lo sensible se anota
+                sensitive = (st.st_dev, st.st_ino) in self.sensitive
+            elif self.first is not None and self.first.lately():
+                st = os.fstat(efd)
                 sensitive = (st.st_dev, st.st_ino) in self.sensitive
             path = _path_anyhow(efd) if sensitive else ""
             if sensitive and pid != os.getpid():
@@ -2390,7 +2417,11 @@ class Gate:
             st = os.fstat(efd)
         except OSError:
             return False
-        return (st.st_dev, st.st_ino) in self.canaries
+        key = (st.st_dev, st.st_ino)
+        if key not in self.canaries:
+            return False
+        was = self.canary_handles.get(key)      # con su carpeta marcada llega también el que heredó el inodo del cebo borrado
+        return was is None or _file_handle(self.libc, efd) in (was, None)
 
     def mark_zones(self) -> int:
         """Marca lo que falte. Nada de esto toca a lo del sistema. Sin el bloqueo previo activado, ninguna zona."""
@@ -2695,6 +2726,8 @@ class Gate:
             self.release()
             raise OSError(err, "fanotify_init: " + os.strerror(err))
         self.fd, why = _place_high(fd, [f for f in (self.dirwatch_fd, self.bait_fd) if f >= 0])
+        from arx.modules import firstcopy
+        self.first = firstcopy.First(self.libc, self.fd, self._reply, open_intent, self.cfg, self._marked_dirs, parse)
         if why:   # sigue por encima de los de notificación (abierto el último), pero se dice
             self.failed.append(f"permission group not in its high slot: {why}")
             print(tr("⚠ gate: the permission group could not take its high descriptor ({why})", why=why), flush=True)
@@ -2707,6 +2740,8 @@ class Gate:
         self.release_begun.set()
         if self.privcheck is not None:
             self.privcheck.close()     # lo que espera un resumen, contestado antes de soltar el grupo
+        if self.first is not None:
+            self.first.close()
         fd, self.fd = self.fd, -1
         self.releasing = fd     # para el vigía (run_service): si esto no acaba, lo suelta él
         if fd >= 0:
@@ -2931,7 +2966,13 @@ class Gate:
         rounds = getattr(self, "rounds", None)
         told = rounds.tell_r if rounds is not None else -1
         fds = [self.fd] + [f for f in (bait, self.wake_fd, told) if f >= 0]
-        r, _, _ = select.select(fds, [], [], POLL_MS / 1000)
+        first = self.first
+        aside = first.left() if first is not None else []
+        due = 0 if aside else first.due() if first is not None else None      # lo que espera a que se guarde un fichero
+        if due is not None and due < POLL_MS / 1000:
+            r = select.select(fds, [], [], due)[0]
+        else:
+            r = select.select(fds, [], [], POLL_MS / 1000)[0]
         if told >= 0 and told in r:    # el primer repaso, o zonas nuevas: lo recoge run_service
             rounds.drain(told)
         if self.wake_fd >= 0 and self.wake_fd in r:
@@ -2948,20 +2989,22 @@ class Gate:
                         pass
         drained_at = None
         tracker = self.authorship
-        if self.fd in r:
+        if self.fd in r or aside:
             read_at = time.monotonic()
             if tracker is not None:
                 tracker.busy = True   # B101: eventos leídos sin atender (opwrites.Tracker.settled)
             try:   # R3: `busy` se quita aunque algo se escape del lote
                 try:
-                    data, emptied = fanfd.read(self.fd)
+                    data, emptied = first.read(self.fd in r) if first is not None else fanfd.read(self.fd)
                 except OSError as e:
-                    if e.errno in (errno.EAGAIN, errno.EINTR):
+                    if e.errno not in (errno.EAGAIN, errno.EINTR):
+                        raise
+                    if not aside:
                         return
-                    raise
+                    data, emptied = b"", False
                 if emptied:
                     drained_at = read_at
-                for mask, efd, pid in parse(data):
+                for mask, efd, pid in (*aside, *parse(data)):
                     if efd < 0:
                         if mask & FAN_Q_OVERFLOW:
                             self.counts["overflow"] += 1
@@ -2982,6 +3025,8 @@ class Gate:
                                 self.handle(efd, pid)
                         elif mask & FAN_OPEN_PERM and self.canaries and self._is_canary(efd):
                             self.handle_canary(efd, pid)
+                        elif mask & FAN_OPEN_PERM and first is not None and first.take(efd, pid):
+                            held = True
                         elif mask & FAN_OPEN_PERM:
                             self.handle_file(efd, pid)
                         elif mask & (FAN_CLOSE_WRITE | FAN_MODIFY):
@@ -3027,6 +3072,8 @@ class Gate:
                     self.counts["errors"] += 1
                 finally:
                     os.close(efd)
+        if first is not None and first.busy():
+            first.tick()
         if (self.readers or self.stopped_pids) and time.monotonic() - getattr(self, "_expired_at", 0.0) > 30:
             self._expired_at = time.monotonic()
             self.expire_readers()
@@ -3156,6 +3203,18 @@ def _path_of_inode(ino: int, tops: list[str], limit: int = 20000) -> str | None:
             if seen >= limit:
                 return None
     return None
+
+
+def _file_handle(libc, fd: int, path: str = "") -> bytes | None:
+    """El identificador que da el sistema de ficheros (inodo y generación: el siguiente fichero con ese inodo tiene otro),
+    sin abrir nada. None: no lo da."""
+    buf = ctypes.create_string_buffer(struct.pack("=Ii", 128, 0), 136)
+    try:
+        if libc.name_to_handle_at(fd, os.fsencode(path), buf, ctypes.byref(ctypes.c_int()), 0 if path else 0x1000):
+            return None
+    except AttributeError:      # una biblioteca de C sin esa llamada
+        return None
+    return buf.raw[:8 + struct.unpack_from("=I", buf)[0]]
 
 
 def _bait_tampered(efd: int, pid: int) -> str | None:
@@ -3926,7 +3985,7 @@ SESSION_EXEC_GAP_S = 30.0
 WAKE_ACTIONS = (b'"action": "session_exec"', b'"action": "denied"', b'"action": "pending"', b'"action": "bait"',
                 b'"action": "brake_denied"', b'"action": "kernel_code"', b'"action": "break_ask"', b'"action": "break_open"',
                 b'"action": "secrets_wait"', b'"action": "gate_gave_up"', b'"action": "kernel_switch"',
-                b'"action": "resume_denied"', b'"action": "resume_again"')
+                b'"action": "resume_denied"', b'"action": "resume_again"', b'"action": "self_version_drop"')
 # y con estas, solo se apunta qué cuentas tiene el gate (selfprotect.follow_accounts), sin barrer
 ACCOUNT_ACTIONS = (b'"action": "self_account_activated"', b'"action": "self_accounts_adopted"',
                    b'"action": "self_accounts_follow"')

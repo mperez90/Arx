@@ -24,6 +24,7 @@ from __future__ import annotations
 import argparse
 import atexit
 import gc
+import os
 import sys
 import threading
 import time
@@ -845,12 +846,53 @@ def cmd_unlock(args: argparse.Namespace) -> int:
     return 0
 
 
+# lo que se espera a que el guardián lo quite: el aviso lo despierta, y su barrido acaba lo que tuviera a medias
+DROP_WAIT_S = 90.0
+
+
+def _drop_versions(root: str, name: str) -> int:
+    """`arx recover --drop`: quitar versiones de recuperación. La cuenta lo autoriza y lo hace el guardián."""
+    from arx.modules import recovery
+    from arx.redact import printable
+    root = os.path.abspath(root)
+
+    def left() -> list[str]:
+        return [v["name"] for v in recovery.versions(root) if name in ("all", v["name"])]
+    want = left()
+    if not want:
+        have = [v["name"] for v in recovery.versions(root)]
+        print(tr("Arx keeps no such version of {root}. It keeps: {names}", root=printable(root),
+                 names=", ".join(have) or tr("none")))
+        return 1
+    print(tr("These recovery versions of {root} will be gone for good: {names}", root=printable(root), names=", ".join(want)))
+    if not _authorized("decide", "recover"):
+        return 1
+    why = recovery.ask_drop(root, name)
+    if why == recovery.BUSY:
+        print(tr("Arx is making a version right now: run it again in a minute."))
+        return 1
+    if why:
+        print(tr("The gate did not authorize it ({why}).", why=printable(why)))
+        return 1
+    end = time.monotonic() + DROP_WAIT_S
+    while (rest := [n for n in left() if n in want]) and time.monotonic() < end:
+        time.sleep(1)
+    if rest:
+        print(tr("Not removed yet: {names}. Arx's guardian removes them; look again in a minute with: arx recover",
+                 names=", ".join(rest)))
+        return 1
+    print(tr("Removed: {names}", names=", ".join(want)))
+    return 0
+
+
 def cmd_recover(args: argparse.Namespace) -> int:
     """B3: lo que cifró un ransomware, de vuelta desde la última versión de antes (palabra: sobrescribe ficheros)."""
     from arx import config
     from arx.modules import ransomware, recovery, response
     from arx.redact import printable
     cfg = config.load_config()
+    if getattr(args, "drop", None):
+        return _drop_versions(*args.drop)
     if not args.ref:
         rows = recovery.status(ransomware.data_roots(cfg))
         if not rows:
@@ -1488,6 +1530,9 @@ def build_parser(only: str | None = None) -> argparse.ArgumentParser:
     p_rec = sub.add_parser("recover", help=tr("bring back what ransomware encrypted, from the last version before "
                                               "it (no id: the versions kept)"))
     p_rec.add_argument("ref", nargs="?", help=tr("ransomware incident id"))
+    p_rec.add_argument("--drop", nargs=2, metavar=(tr("FOLDER"), tr("VERSION")),
+                       help=tr("remove a version that Arx keeps of that folder, or all of them (all). Also "
+                               "when ZFS answers «dataset is busy» to zfs destroy or zfs rollback"))
     p_res = sub.add_parser("restore", help=tr("view/put back quarantined files"))
     p_res.add_argument("qid", nargs="?", help=tr("file id (no id: list the quarantine)"))
     p_res.add_argument("--forget", action="store_true",

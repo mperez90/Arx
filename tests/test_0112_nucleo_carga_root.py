@@ -36,7 +36,7 @@ sys.path[:0] = [os.path.join(HERE, "..", "src"), HERE]
 
 import test_0112_crear_en_el_nucleo as made  # noqa: E402
 from arx import cgroupfs, config  # noqa: E402
-from arx.modules import (bindtrace, bpflsm, bpfring, dnsasked, kbrake, kguard, kshield, landtrace, modguard, origin,  # noqa: E402
+from arx.modules import (bindtrace, bpflsm, bpfring, dnsasked, kbrake, keepguard, kguard, kshield, landtrace, modguard, origin,  # noqa: E402
                          ownmark, piprun, procguard, readerlog, resumeguard, smbprobe, sysctlguard, unitchain, webopen)
 
 PINS = "/sys/fs/bpf/arx-load-test"
@@ -642,8 +642,12 @@ class EveryProgram(unittest.TestCase):
 
     def test_secret_guard(self):
         me = (os.getpid(), kshield.start_ticks(os.getpid()))
-        with self.every(*(k.decode() for _h, _l, _b, k in bpflsm.SEC_PROGRAMS)):
-            self.closing(bpflsm.SecretGuard.create(me, pin=False))
+        with open(bpflsm.BTF_PATH, "rb") as f:
+            off = bpflsm.sec_offsets(bpflsm.BTF(f.read()))
+        # keepguard.LAZY se carga con la primera raíz de btrfs, donde el núcleo tiene btrfs; los demás, siempre
+        with self.every(*(k.decode() for h, _l, _b, k in bpflsm.SEC_PROGRAMS if h != keepguard.LAZY or off.get(h) is not None)):
+            guard = self.closing(bpflsm.SecretGuard.create(me, pin=False))
+            guard.set_keep([(256, 1, 256)])
 
     def test_lineage_and_cover(self):
         clear = kshield.PinStore(base=PINS, create=False).clear

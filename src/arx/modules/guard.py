@@ -1810,9 +1810,18 @@ def _recovery_take() -> list[dict]:
     return out
 
 
+def _leaving() -> None:
+    """Lo que el guardián suelta al irse, antes de dejar su registro en el núcleo."""
+    from arx.modules import ransomware, recovery, snapkeep
+    ransomware.let_go()
+    snapkeep.let_go(recovery._run)
+
+
 def _gate_findings() -> list[dict]:
-    from arx.modules import ftguard, gate, gatebreak
+    from arx.modules import ftguard, gate, gatebreak, recovery
     events = gate.read_events()
+    if any(e.get("action") == "self_version_drop" for e in events):
+        recovery.asked()
     gatebreak.answer(events)      # lo que el gate pregunta de alguna unidad: cuanto antes, corre lo que se rompió
     return gate.findings(events) + gate.health_findings() + ftguard.local_findings()
 
@@ -3870,7 +3879,7 @@ def run(once: bool = False, interval: int = 30, chat: bool = False, enforce: boo
         from arx.modules import service as _svcmod
         _goodbye = (lambda why: _svcmod.goodbye(why)) if _unit else None
         _quietly(lambda: selfprotect.StopPolicy(cfg, record=response.record, unit=_unit, on_leave=_goodbye,
-                                                  before_leave=ransomware.let_go).install()
+                                                  before_leave=_leaving).install()
                  if selfprotect.settings(cfg)["enabled"] else None, None)
         if response._is_linux_root():   # verificación de 0c8abc4: el relevo de los secretos al gate que vuelve, en segundos
             _quietly(selfprotect.start_secrets_relay, None)
@@ -3899,7 +3908,7 @@ def run(once: bool = False, interval: int = 30, chat: bool = False, enforce: boo
         if response._is_linux_root() and threading.current_thread() is threading.main_thread() and \
                 _signal.getsignal(_signal.SIGTERM) in (_signal.SIG_DFL, None):
             _quietly(lambda: selfprotect.StopPolicy({}, unit=_unit, on_leave=_goodbye,
-                                                  before_leave=ransomware.let_go).install(), None)
+                                                  before_leave=_leaving).install(), None)
         if hangguard.in_service() and threading.current_thread() is threading.main_thread():
             _quietly(_ignore_stray_signals, None)
     if pending:

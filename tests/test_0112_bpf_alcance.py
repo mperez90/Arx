@@ -21,7 +21,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 sys.path.insert(0, os.path.dirname(__file__))
 
 from arx.modules import (bindtrace, bpfgrant, bpflsm, bpflsm_hist, coreguard, dnsasked, doctor, execscript,  # noqa: E402
-                         kbrake, kguard, kshield, landtrace, modguard, origin, ownmark, piprun, procguard, readerlog, resumeguard,
+                         kbrake, keepguard, kguard, kshield, landtrace, modguard, origin, ownmark, piprun, procguard, readerlog, resumeguard,
                          sealedcopy, selfprotect, smbprobe, sysctlguard, unitchain, unithome, webopen)
 from test_0112_lim_kernel import OFF  # noqa: E402
 
@@ -236,7 +236,8 @@ def sweep(check=None, extra: dict | None = None) -> tuple[list, list]:
         run(f"pin_guard {dirs}", lambda d=dirs: kshield.pin_guard_program(FO, AnyFds(_fds(LINEAGE)), d))
     # bpflsm
     off, m = AnyOff({"reasons": {name: i for i, name in enumerate(coreguard.REASONS, 1)}, "kexec_regs": None,
-                      "swap_calls": coreguard.SWAP_CALLS["x86_64"], **extra}), AnyFds()
+                      "swap_calls": coreguard.SWAP_CALLS["x86_64"],
+                      "btrfs": {"btrfs_vfs_inode": 376, "btrfs_root": 0, "btrfs_anon_dev": 864}, **extra}), AnyFds()
     run("gate tmpfs", lambda: bpflsm.program(off, 3, 4, 5))
     run("gate tmpfs, por cuenta", lambda: bpflsm.program(off, 3, 4, 5, 6, by_fd=7))
     btrfs = {"btrfs_vfs_inode": 64, "btrfs_root": 8, "btrfs_anon_dev": 16}
@@ -271,9 +272,12 @@ def sweep(check=None, extra: dict | None = None) -> tuple[list, list]:
         run(build.__name__, lambda b_=build: b_(off, 3, 4, 5))
     for _hook, _link, build, _name in bpflsm.SEC_PROGRAMS:
         run(build.__name__, lambda b_=build: b_(off, m))
+        if _hook in bpflsm.KEEP_HOOKS and _hook != keepguard.LAZY:
+            run(f"{build.__name__} sin btrfs", lambda b_=build: b_(AnyOff({**off, "btrfs": None}), m))
     before = {k: 7 for k in ("who", "files", "pins", "ids", "occupied", "tries", "episode", "knobs", "judged", "lead", "gone",
                              *bpflsm.TREE_MAPS)}      # los mapas del esquema anterior
-    for link, build in [(link, build) for _hook, link, build, _name in bpflsm.SEC_PROGRAMS] + [
+    for link, build in [(link, build) for hook, link, build, _name in bpflsm.SEC_PROGRAMS
+                        if hook not in bpflsm.KEEP_HOOKS] + [        # (los de keepguard, solo con su mapa)
             (link, old) for link in bpflsm_hist.OLD_BUILDS for old in bpflsm.old_builds(link) if not extra]:
         run(f"{build.__name__} en un conjunto de antes", lambda b_=build: b_(off, before))
     for lost in ((), ("loginuid",), ("mm",), ("loginuid", "mm"), ("sessionid",), ("s_magic",), ("swap_calls",)):

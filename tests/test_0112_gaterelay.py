@@ -23,7 +23,7 @@ from unittest import mock  # noqa: E402
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
-from arx.modules import arxprog, bpflsm, gate, gaterelay, modguard, selfprotect  # noqa: E402
+from arx.modules import arxprog, bpflsm, gate, gaterelay, keepguard, modguard, selfprotect  # noqa: E402
 
 SET = "/sys/fs/bpf/arx-sec-77"
 
@@ -2572,7 +2572,8 @@ class RevGatepin8(unittest.TestCase):
                 mock.patch.object(bpflsm, "map_info", lambda fd: made.append(fd) or {"id": 900 + fd}), \
                 mock.patch.object(bpflsm, "map_items", lambda fd, ks, vs, limit=0: {}), \
                 mock.patch.object(bpflsm, "SEC_PROGRAMS", [(h, l, (lambda off, m: b""), b"x")
-                                                           for h, l, _b, _n in bpflsm.SEC_PROGRAMS]):
+                                                           for h, l, _b, _n in bpflsm.SEC_PROGRAMS
+                                                           if h != keepguard.LAZY]):     # ese, con la primera raíz de btrfs
             g.files = {(8, 77, 0)}
             self.assertTrue(g.upgrade_programs())
         # pinroot y sysctl: un conjunto de antes recibe los mapas de los esquemas que le faltan (sus ids en «ids» antes
@@ -2593,9 +2594,10 @@ class RevGatepin8(unittest.TestCase):
                             if not (isinstance(o, tuple) and (o[0] == "upd" or not o[1].startswith("l_")))),
                         "todos enganchados antes de sustituir")   # (los mapas nuevos van antes: pinroot y sysctl)
         # n4 (rev-gatepin9): los nueve, no uno: ningún enlace se sustituye hasta que todos los nuevos están enganchados
-        self.assertEqual(order[:first_replace].count("attach"), len(bpflsm.SEC_PROGRAMS))
+        links = [link for h, link, _b, _n in bpflsm.SEC_PROGRAMS if h != keepguard.LAZY]
+        self.assertEqual(order[:first_replace].count("attach"), len(links))
         replaced = [o[1] for o in order if isinstance(o, tuple) and o[0] == "replace" and o[1].startswith("l_")]
-        self.assertEqual(sorted(replaced), sorted(link for _h, link, _b, _n in bpflsm.SEC_PROGRAMS))
+        self.assertEqual(sorted(replaced), sorted(links))
         self.assertTrue(all("." not in os.path.basename(p) for p in pinned), "H0: bpffs niega los nombres con punto")
         # el esquema sube después de la última sustitución
         i_schema = max(i for i, o in enumerate(order) if o == ("upd", 7))

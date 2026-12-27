@@ -981,7 +981,7 @@ class TheSet(Fake):
             gone.assert_not_called()
 
     def test_an_older_set_gets_the_new_maps(self):
-        last = ("killed", "core", "coreok", "swaps", "corepid")
+        last = ("killed", "core", "coreok", "swaps", "corepid", "keep")
         root = ("lead", "gone") + bpflsm.TREE_MAPS + last
         for schema, names in ((3, ("knobs", "judged", *root)), (4, ("knobs", "judged", *root)),
                               (5, ("knobs", "judged", *root)), (bpflsm.SYSCTL_SCHEMA, root),

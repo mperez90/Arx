@@ -421,8 +421,9 @@ class EarlierProgramsAreKnown(unittest.TestCase):
         """Los de ahora que apuntan lo que niegan, construidos como en el esquema 11: byte a byte los de entonces."""
         import hashlib
         from arx.modules import bpflsm_hist as h
-        noting = {link for _hook, link, build, _n in bpflsm.SEC_PROGRAMS
-                  if build(h.DIGEST_OFF, h.DIGEST_MAPS) != bpflsm.one_target()(build)(h.DIGEST_OFF, h.DIGEST_MAPS)}
+        noting = {link for hook, link, build, _n in bpflsm.SEC_PROGRAMS
+                  if hook not in bpflsm.KEEP_HOOKS       # los de keepguard son del esquema 13
+                  and build(h.DIGEST_OFF, h.DIGEST_MAPS) != bpflsm.one_target()(build)(h.DIGEST_OFF, h.DIGEST_MAPS)}
         self.assertEqual(noting, set(h.SCHEMA_11))
         for link, digest in h.SCHEMA_11.items():
             [build] = h.schema_11(link)
@@ -437,8 +438,9 @@ class EarlierProgramsAreKnown(unittest.TestCase):
         self.assertIn(h._v_open_c5c46f5e, bpflsm.old_builds("l_open"), "y el de release")
         off = {**h.DIGEST_OFF, "s_magic": 20, "d_name": 21, "qstr_name": 22, "p_dentry": 23, "d_parent": 24, "pid": 25,
                "real_parent": 26, "f_path": 27, "f_mode": 28, "ia_valid": 29, "setattr_dentry": 1,
-               "m_mnt": 30, "m_id": 31, "m_group": 32, "m_parent": 33}
-        m = {**h.DIGEST_MAPS, "lead": 10, "gone": 11, "left": 12, "roots": 13, "store": 14, "tx": 15, "allow": 16,
+               "m_mnt": 30, "m_id": 31, "m_group": 32, "m_parent": 33,
+               "d_sb": 34, "s_root": 35, "i_mode": 36, "btrfs": {"btrfs_root": 1, "btrfs_vfs_inode": 2, "btrfs_anon_dev": 3}}
+        m = {**h.DIGEST_MAPS, "keep": 18, "lead": 10, "gone": 11, "left": 12, "roots": 13, "store": 14, "tx": 15, "allow": 16,
              "code": 17}
         for _hook, link, build, _n in bpflsm.SEC_PROGRAMS:
             self.assertNotIn(build(off, m), [b(off, m) for b in bpflsm.old_builds(link)], "el de ahora no es anterior")

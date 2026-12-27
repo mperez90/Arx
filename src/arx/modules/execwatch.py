@@ -30,7 +30,7 @@ import time
 
 from arx import runcmd
 from arx.modules import born, cnsilence, collect, depinstall, kexec, kubenode, newimage, piprun, privwatch, procring, \
-    procsig, ransomware, sessexec, statsig, vitals, weblog
+    procsig, ransomware, recovery, sessexec, statsig, vitals, weblog
 from arx.textio import textlines
 
 NETLINK_CONNECTOR = 11
@@ -1568,6 +1568,7 @@ def _on_exec(pid: int, root: str, enforce, ts: int | None, pending: collections.
         return
     _command_check(pid)   # 0.1.2 · lim-red (revisión, punto 8): ¿una orden que acaba de llegar?
     piprun.on_exec(pid)
+    recovery.saw(pid)
 
 
 def _catch_up(since: float, root: str, enforce, seen: dict) -> int:

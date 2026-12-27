@@ -437,9 +437,10 @@ class TheSchemaMovesWithTheSetPrograms(unittest.TestCase):
     esquema de la release + 1, los programas de antes en bpflsm_hist y la huella nueva aquí."""
     # 6 sysctlguard; 7 pinroot; 8 los árboles de Arx (sus mapas y sus programas); 9 sus programas, los registrados antes;
     # 10 los de coreguard (sus mapas y sus programas) y quién mandó la última señal al gate; 11 los paquetes comprobados;
-    # 12 los intentos, uno por destino distinto
+    # 12 los intentos, uno por destino distinto; 13 las versiones de recuperación (keepguard)
     PRINTS = {8: "784b629e65204f4d", 9: "06ac0e289f1784a6",
-              10: "34544dfa341140a7", 11: "94af0d3c0d609cf5", 12: "848e9b6f1d20d3a1"}
+              10: "34544dfa341140a7", 11: "94af0d3c0d609cf5", 12: "848e9b6f1d20d3a1",
+              13: "4e45782c0c432b50"}
     OFF = {"group_leader": 1, "start": 2, "f_inode": 3, "i_ino": 4, "i_sb": 5, "s_dev": 6, "d_inode": 7, "mnt_sb": 8,
            "map_id": 9, "i_generation": 10, "tgid": 11, "pid": 12, "s_magic": 13, "d_name": 14, "qstr_name": 15,
            "p_dentry": 16, "d_parent": 17, "p_type": 18, "p_len": 19, "p_insns": 20, "p_aux": 21, "a_id": 22, "a_dst": 23,
@@ -448,7 +449,8 @@ class TheSchemaMovesWithTheSetPrograms(unittest.TestCase):
            "i_mode": 35, "i_rdev": 36, "loginuid": 37, "sessionid": 38, "mm": 39, "exe_file": 40, "task_fs": 41,
            "fs_root": 42, "path_dentry": 43, "thread_pid": 44, "pid_level": 45, "pid_numbers": 46, "upid_ns": 47,
            "child_reaper": 48, "cgroups": 49, "dfl_cgrp": 50, "cg_level": 51, "kn": 52, "cg_self": 53, "css_parent": 54,
-           "kn_name": 55, "event_attr": 56, "attr_type": 57, "swap_calls": (224, 225),
+           "kn_name": 55, "d_sb": 62, "s_root": 63, "btrfs": {"btrfs_root": 1, "btrfs_vfs_inode": 2, "btrfs_anon_dev": 3},
+           "event_attr": 56, "attr_type": 57, "swap_calls": (224, 225),
            "kexec_regs": {"nr": 58, "nr_size": 8, "load_nr": 246, "load_flags": 59, "load_segs": 60, "file_nr": 320,
                           "file_flags": 61},
            "reasons": {"LOCKDOWN_KCORE": 20, "LOCKDOWN_DEV_MEM": 2, "LOCKDOWN_MODULE_SIGNATURE": 1, "LOCKDOWN_KPROBES": 22,

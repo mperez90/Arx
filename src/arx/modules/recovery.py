@@ -3,7 +3,7 @@
 El vigía de ransomware congela al cifrador en segundos, pero lo que ya reescribió (decenas de ficheros) se perdía si no
 había copia. Aquí, cada hora, una versión de cada raíz de datos, la más barata que permita su sistema de ficheros:
 
-  · btrfs: una instantánea de solo lectura del subvolumen que la contiene (`btrfs subvolume snapshot -r`), en
+  · btrfs: una instantánea de solo lectura del subvolumen que la contiene, en
     `<subvolumen>/.arx-snapshots/` (solo root). Coste: metadatos.
   · ZFS: `zfs snapshot <dataset>@arx-…`; se leen en `<montaje>/.zfs/snapshot/`.
   · LVM thin: `lvcreate -s` del volumen fino (con su activación omitida); para leerla se activa y se monta en solo
@@ -29,6 +29,7 @@ Una raíz demasiado grande para el presupuesto de copias se dice, con cuánto ha
 from __future__ import annotations
 
 import calendar
+import contextlib
 import errno
 import fcntl
 import hashlib
@@ -39,12 +40,13 @@ import secrets
 import sqlite3
 import stat
 import subprocess
+import threading
 import time
 from pathlib import Path
 
 from arx import config, fswalk, runcmd
 from arx.i18n import tr
-from arx.modules import fusefence
+from arx.modules import filecopy, firstcopy, fusefence, snapkeep
 from arx.textio import textlines
 from arx.modules import treeops
 
@@ -68,8 +70,14 @@ RACY_S = 60.0                   # un fichero tocado tan cerca de una versión pu
 RECOUNT_S = 86400               # lo que ocupan las copias, contado otra vez como mucho una vez al día si falta sitio
 THIN_FULL = 80.0
 CMD_TIMEOUT_S = 120
+OWN_FSID = ("btrfs", "zfs", "ext4", "ext3")      # sistemas cuyo f_fsid va escrito en el disco
+AWAY_S = 86400                  # lo que se espera a un volumen que no está montado, si en su carpeta aparecen ficheros
+TICK_LOCK_S = 60.0              # lo que espera una vuelta a que otro proceso suelte las versiones
+DROP_LOCK_S = 5.0               # y lo que espera una petición de quitarlas
+NUDGE_S = 30.0                 # entre dos vueltas adelantadas, como mínimo
 SAFETY_S = 2.0                 # una versión hecha en los 2 s antes del primer fichero cifrado no cuenta
 FICLONE = 0x40049409
+COPY_MODE = 0o1600             # de los ficheros de las copias; el bit de más, para keepguard (keepguard.MARK_MODE)
 _name_re = re.compile(r"^arx-(\d{8}T\d{6})$")
 _key_re = re.compile(r"[0-9a-f]{12}")                      # la carpeta de copias de una raíz (_rootkey)
 _REPO_FILES = ("config", "kopia.repository.f")            # lo que dice que una carpeta es un repositorio (_repository)
@@ -166,6 +174,18 @@ def _is_lvm(source: str, sys_block: str = "/sys/block") -> bool:
         return False
 
 
+def _lv_device(root: str, source: str, sys_dev: str = "/sys/dev/block") -> str:
+    """El dispositivo de un volumen con su nombre de ahora: en la tabla de montajes sigue el que tenía al montarlo, y con
+    `lvrename` o `vgrename` ese ya no existe."""
+    try:
+        n = os.stat(root).st_dev
+        with open(os.path.join(sys_dev, f"{os.major(n)}:{os.minor(n)}", "dm", "name"), encoding="ascii", newline="\n") as f:
+            name = f.read().strip()
+    except (OSError, ValueError):
+        return source
+    return f"/dev/mapper/{name}" if name and "/" not in name else source
+
+
 _backends: dict = {}
 BACKEND_TTL_S = 6 * 3600
 
@@ -180,8 +200,21 @@ def _backend_cached(root: str, cfg: dict | None, now: float) -> dict:
     if hit and now - hit[0] < BACKEND_TTL_S:
         return hit[1]
     b = backend_for(root, cfg, table)
-    _backends[key] = (now, b)
+    if not b.get("unsure"):
+        _backends[key] = (now, b)
     return b
+
+
+def _look_again(root: str, cfg: dict | None, now: float) -> dict:
+    """Vuelve a detectarlo: el volumen ya no se llama como se apuntó."""
+    for key in [k for k in _backends if k[0] == root]:
+        del _backends[key]
+    return _backend_cached(root, cfg, now)
+
+
+def _settled_backend(b: dict, back: dict | None) -> dict:
+    """Si LVM no contestó no se sabe qué volumen es: sigue siendo el apuntado, y no uno sin instantáneas."""
+    return {**b, **back} if b.get("unsure") and (back or {}).get("kind") == "lvm-thin" else b
 
 
 def backend_for(root: str, cfg: dict | None = None, table: list[dict] | None = None, which=None) -> dict:
@@ -199,14 +232,16 @@ def backend_for(root: str, cfg: dict | None = None, table: list[dict] | None = N
             return {**out, "kind": "btrfs", "subvol": sub}
     if m["fstype"] == "zfs" and which("zfs"):
         return {**out, "kind": "zfs", "dataset": m["source"]}
-    if m["fstype"] in ("ext4", "xfs", "ext3") and m["source"].startswith("/dev/") and _is_lvm(m["source"]) \
-            and which("lvs"):
+    dev = _lv_device(root, m["source"]) if m["fstype"] in ("ext4", "xfs", "ext3") else ""
+    if dev.startswith("/dev/") and _is_lvm(dev) and which("lvs"):
         rc, txt = _run(["lvs", "--noheadings", "--separator", "|", "-o", "lv_attr,vg_name,lv_name,pool_lv",
-                        m["source"]], timeout=20)
+                        dev], timeout=20)
         parts = txt.strip().split("|") if rc == 0 else []
         if len(parts) == 4 and parts[0].strip().startswith("V") and parts[3].strip():
             return {**out, "kind": "lvm-thin", "vg": parts[1].strip(), "lv": parts[2].strip(),
                     "pool": parts[3].strip()}
+        if rc != 0:
+            out["unsure"] = True
     if s["copies"]:
         return {**out, "kind": "copies"}
     return {**out, "kind": None, "why": tr("no snapshot filesystem and copies are off")}
@@ -220,6 +255,14 @@ def _stamp(now: float) -> str:
     return time.strftime("%Y%m%dT%H%M%S", time.gmtime(now))
 
 
+def _dated(name: str) -> bool:
+    """¿Es el nombre de una versión de Arx? Con una fecha que exista: `arx-20261399T000000` lo puso otro."""
+    try:
+        return bool(_name_re.match(name)) and _at(name) > 0
+    except (ValueError, OverflowError):
+        return False
+
+
 # ── hacer y borrar versiones ─────────────────────────────────────────────────
 def _snap_dir(b: dict) -> str:
     return os.path.join(b["subvol"], SNAP_DIR)
@@ -230,17 +273,16 @@ def take(b: dict, now: float, cfg: dict | None = None) -> tuple[str | None, str 
     name = PREFIX + _stamp(now)
     kind = b.get("kind")
     if kind == "btrfs":
-        d = _snap_dir(b)
         try:
-            os.makedirs(d, mode=0o700, exist_ok=True)
-            os.chmod(d, 0o700)
+            snapkeep.btrfs_take(b["subvol"], _snap_dir(b), name)
         except OSError as e:
-            return None, type(e).__name__
-        rc, txt = _run(["btrfs", "subvolume", "snapshot", "-r", b["subvol"], os.path.join(d, name)])
-        return (name, None) if rc == 0 else (None, txt.strip()[:200])
+            return None, e.strerror or type(e).__name__
+        return name, None
     if kind == "zfs":
         rc, txt = _run(["zfs", "snapshot", f"{b['dataset']}@{name}"])
-        return (name, None) if rc == 0 else (None, txt.strip()[:200])
+        if rc != 0:
+            return None, txt.strip()[:200]
+        return name, None if snapkeep.hold(_run, b["dataset"], [name]) else tr("ZFS did not let Arx hold it")
     if kind == "lvm-thin":
         rc, txt = _run(["lvs", "--noheadings", "-o", "data_percent", f"{b['vg']}/{b['pool']}"], timeout=20)
         try:
@@ -248,7 +290,11 @@ def take(b: dict, now: float, cfg: dict | None = None) -> tuple[str | None, str 
                 return None, tr("the thin pool is {p} % full: no snapshot (it would fill it)", p=txt.strip())
         except ValueError:
             pass
-        rc, txt = _run(["lvcreate", "-q", "-s", "-n", name, f"{b['vg']}/{b['lv']}"])
+        used, k = snapkeep.thin(_run, b["vg"]) or {}, 0
+        while name in used and k < 60:       # otro volumen del grupo tiene ya una de este segundo
+            k += 1
+            name = PREFIX + _stamp(now + k)
+        rc, txt = _run(["lvcreate", "-q", "-s", "-pr", "-n", name, f"{b['vg']}/{b['lv']}"])
         return (name, None) if rc == 0 else (None, txt.strip()[:200])
     if kind == "copies":
         try:
@@ -262,11 +308,16 @@ def take(b: dict, now: float, cfg: dict | None = None) -> tuple[str | None, str 
 
 def drop(b: dict, name: str) -> bool:
     kind = b.get("kind")
-    if not _name_re.match(name):
+    if not _dated(name):
         return False
     if kind == "btrfs":
-        return _run(["btrfs", "subvolume", "delete", os.path.join(_snap_dir(b), name)])[0] == 0
+        try:
+            snapkeep.btrfs_drop(_snap_dir(b), name)
+        except OSError:
+            return False
+        return True
     if kind == "zfs":
+        snapkeep.release(_run, f"{b['dataset']}@{name}")
         return _run(["zfs", "destroy", f"{b['dataset']}@{name}"])[0] == 0
     if kind == "lvm-thin":
         return _run(["lvremove", "-q", "-y", f"{b['vg']}/{name}"])[0] == 0
@@ -275,36 +326,68 @@ def drop(b: dict, name: str) -> bool:
     return False
 
 
-def existing(b: dict) -> set[str] | None:
-    """Las versiones que siguen ahí de verdad (alguien pudo borrarlas, o el sistema de ficheros se rehízo: el estado no
-    lo sabe). Una lectura por backend: un directorio, o un `lvs` para todo el grupo. None si no se pudo saber (un `lvs`
-    que tarda, un error de E/S): eso NO es «no queda ninguna» (revisión de código: se olvidaban y nadie las podaba)."""
+def existing(b: dict):
+    """Las versiones que siguen ahí de verdad, y de una instantánea también su número (snapkeep): alguien pudo borrarlas,
+    o el sistema de ficheros se rehízo, y el estado no lo sabe. Una lectura por backend: un directorio, o un `lvs` para
+    todo el grupo. None si no se pudo saber (un `lvs` que tarda, un error de E/S): eso NO es «no queda ninguna»
+    (revisión de código: se olvidaban y nadie las podaba)."""
     kind = b.get("kind")
     try:
         if kind == "btrfs":
-            return {n for n in os.listdir(_snap_dir(b)) if _name_re.match(n)}
+            return {n: i for n, i in snapkeep.listed(_snap_dir(b)).items() if _dated(n)}
         if kind == "zfs":
-            return {n for n in os.listdir(os.path.join(b["mount"], ".zfs", "snapshot")) if _name_re.match(n)}
+            return {n: i for n, i in snapkeep.listed(os.path.join(b["mount"], ".zfs", "snapshot")).items()
+                    if _dated(n)}
         if kind == "copies":
             base = _copies_root() / _rootkey(b["root"])
-            return {n for n in os.listdir(base) if _name_re.match(n)
+            return {n for n in os.listdir(base) if _dated(n)
                     and ((base / n / INDEX_DB).is_file() or (base / n / "index.json").is_file())}
     except FileNotFoundError:
         return set()   # el directorio de versiones ya no está: de verdad no queda ninguna
     except OSError:
         return None
     if kind == "lvm-thin":
-        rc, txt = _run(["lvs", "--noheadings", "-o", "lv_name", b["vg"]], timeout=20)
-        return {n.strip() for n in textlines(txt) if _name_re.match(n.strip())} if rc == 0 else None
+        lvs = snapkeep.thin(_run, b["vg"])
+        if lvs is None or b["lv"] not in lvs:       # el volumen se llama ahora de otra manera (lvrename)
+            return None
+        # de otro volumen del grupo no es una versión de este; sin origen (se quitó el suyo), solo si se apuntó como suya
+        noted = {v["name"] for v in (_load()["roots"].get(b["root"]) or {}).get("versions") or []} \
+            if any(not v["origin"] for v in lvs.values()) else ()
+        return {n: f"{v['id']}{'r' if v['ro'] else 'w'}" for n, v in lvs.items()
+                if _dated(n) and (v["origin"] == b["lv"] or (not v["origin"] and n in noted))}
     return set()
 
 
 def fs_id(b: dict) -> str:
-    """La identidad del sistema de ficheros de la raíz: si cambia (se rehízo, se montó otro), sus versiones no valen."""
+    """La identidad del sistema de ficheros de la raíz: si cambia (se rehízo, se montó otro), sus versiones no valen. El número
+    que él mismo guarda, donde lo tiene: el del dispositivo cambia de un arranque a otro."""
+    head = f"{b.get('kind')}|{b.get('source')}|"
+    try:
+        if b.get("fstype") in OWN_FSID:
+            n = getattr(os.statvfs(b["root"]), "f_fsid", 0)
+            if n:
+                return f"{head}={n:x}"
+        return f"{head}{os.stat(b['root']).st_dev}"
+    except OSError:
+        return f"{head}?"
+
+
+def _old_fs_id(b: dict) -> str:
+    """Como se apuntaba antes de guardar el número propio."""
     try:
         return f"{b.get('kind')}|{b.get('source')}|{os.stat(b['root']).st_dev}"
     except OSError:
-        return f"{b.get('kind')}|{b.get('source')}|?"
+        return ""
+
+
+def _same_fs(was: str | None, b: dict) -> bool:
+    """¿Es el sistema de ficheros que se apuntó? El número que él guarda basta: el nombre del dispositivo cambia al arrancar
+    con otro disco, y con `lvrename`."""
+    ident = fs_id(b)
+    if not was or was in (ident, _old_fs_id(b)):
+        return bool(was)
+    num = was.rpartition("|")[2]
+    return num.startswith("=") and num == ident.rpartition("|")[2] and was.partition("|")[0] == ident.partition("|")[0]
 
 
 def keep(names_at: list[tuple[str, float]], now: float, until: dict[str, float] | None = None) -> set[str]:
@@ -324,17 +407,27 @@ def keep(names_at: list[tuple[str, float]], now: float, until: dict[str, float] 
 
 
 # ── copias protegidas ────────────────────────────────────────────────────────
-def _reflink_or_copy(src_fd: int, dst_fd: int) -> None:
+def _reflink_or_copy(src_fd: int, dst_fd: int, still: bool = False) -> None:
+    """El mismo contenido, con sus huecos. `still`: el origen no cambia mientras se lee."""
     try:
         fcntl.ioctl(dst_fd, FICLONE, src_fd)
         return
     except OSError:
         pass
-    while True:
-        chunk = os.read(src_fd, 1 << 20)
-        if not chunk:
-            return
-        os.write(dst_fd, chunk)
+    filecopy.data(src_fd, dst_fd, still)
+
+
+def _attrs_of(path: str, st: os.stat_result) -> str | None:
+    """Los atributos de un fichero, empaquetados; None si no se pudo saber (o ya no es el mismo)."""
+    try:
+        fd = fusefence.quiet(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC))
+    except OSError:
+        return None
+    try:
+        now = os.fstat(fd)
+        return filecopy.packed(filecopy.read(fd)) if (now.st_dev, now.st_ino) == (st.st_dev, st.st_ino) else None
+    finally:
+        os.close(fd)
 
 
 class _Count:
@@ -464,11 +557,15 @@ class _Index:
                 self.db = None
                 return
             try:
-                self.meta = dict(self.db.execute("SELECT k, v FROM v"))
+                self.meta = dict(self.db.execute("SELECT k, v FROM v WHERE k NOT LIKE '#%'"))
                 self.ROW = (*_Index.ROW, "ctime_ns", "ino")
             except sqlite3.Error:      # el de una versión de antes: sin eso
                 self.meta = {}
-            self.ask = f"SELECT {', '.join(self.ROW)} FROM f WHERE rel = ?"      # nombres de aquí, no de fuera
+            ask = ", ".join(self.ROW)                                 # nombres de aquí, no de fuera
+            if self.meta.get("attrs"):       # «» sin atributos; NULL, no se pudo saber
+                self.ROW = (*self.ROW, "attrs")
+                ask += ", CASE WHEN f.attrs = 0 THEN '' ELSE (SELECT v FROM v WHERE k = '#' || f.attrs) END"
+            self.ask = f"SELECT {ask} FROM f WHERE rel = ?"
             return
         try:
             with open(Path(vdir) / "index.json", encoding="utf-8", newline="\n") as f:
@@ -482,7 +579,10 @@ class _Index:
                 row = self.db.execute(self.ask, (os.fsencode(rel),)).fetchone()
             except sqlite3.Error:
                 return None
-            return dict(zip(self.ROW, row)) if row else None
+            out = dict(zip(self.ROW, row)) if row else None
+            if out and out.get("attrs", "") is None:
+                del out["attrs"]
+            return out
         return (self.legacy or {}).get(rel) if isinstance(self.legacy, dict) else None
 
     def seen(self, rel: str) -> tuple[tuple | None, bool]:
@@ -513,21 +613,39 @@ class _IndexWriter:
         self.db.execute("PRAGMA journal_mode = OFF")
         self.db.execute("PRAGMA synchronous = OFF")
         self.db.execute("CREATE TABLE f (rel BLOB PRIMARY KEY, size INTEGER, mtime_ns INTEGER, mode INTEGER, "
-                        "uid INTEGER, gid INTEGER, ctime_ns INTEGER, ino INTEGER) WITHOUT ROWID")
+                        "uid INTEGER, gid INTEGER, ctime_ns INTEGER, ino INTEGER, attrs INTEGER) WITHOUT ROWID")
         # lo que se vio y no está en la versión (no cabía, muy grande), y lo de la versión entera
         self.db.execute("CREATE TABLE o (rel BLOB PRIMARY KEY, size INTEGER, mtime_ns INTEGER, ctime_ns INTEGER, "
                         "ino INTEGER) WITHOUT ROWID")
+        # los atributos (ACL, etiquetas) son los mismos en miles de ficheros: cada juego, una vez, en `v` con «#» y su número
         self.db.execute("CREATE TABLE v (k TEXT PRIMARY KEY, v) WITHOUT ROWID")
+        self.attrs: set[int] = set()
         self.batch: list = []
         self.left: list = []
         self.n = 0
 
-    def add(self, rel: str, meta: dict) -> None:
+    def _attrs_id(self, text: str | None) -> tuple[int | None, int]:
+        """(el número de ese juego de atributos, los bytes que ocupa si es nuevo)."""
+        if not text:
+            return (None if text is None else 0), 0
+        num = 1 + (int.from_bytes(hashlib.sha256(text.encode()).digest()[:8], "big") >> 2)      # 0 es «ninguno»
+        if num in self.attrs:
+            return num, 0
+        new = self.db.execute("INSERT OR IGNORE INTO v VALUES (?, ?)", (f"#{num}", text)).rowcount == 1
+        if len(self.attrs) >= 1024:
+            self.attrs.clear()
+        self.attrs.add(num)
+        return num, len(text) if new else 0
+
+    def add(self, rel: str, meta: dict, attrs: str | None = None) -> int:
+        """Devuelve lo que ocupan sus atributos, si nadie los tenía iguales."""
+        num, extra = self._attrs_id(attrs)
         self.batch.append((os.fsencode(rel), meta["size"], meta["mtime_ns"], meta["mode"], meta["uid"], meta["gid"],
-                           meta.get("ctime_ns"), _i64(meta.get("ino"))))
+                           meta.get("ctime_ns"), _i64(meta.get("ino")), num))
         self.n += 1
         if len(self.batch) >= INDEX_BATCH:
             self.flush()
+        return extra
 
     def out(self, rel: str, st: os.stat_result) -> None:
         self.left.append((os.fsencode(rel), st.st_size, st.st_mtime_ns, st.st_ctime_ns, _i64(st.st_ino)))
@@ -539,7 +657,7 @@ class _IndexWriter:
 
     def flush(self) -> None:
         if self.batch:
-            self.db.executemany("INSERT OR REPLACE INTO f VALUES (?, ?, ?, ?, ?, ?, ?, ?)", self.batch)
+            self.db.executemany("INSERT OR REPLACE INTO f VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)", self.batch)
             self.batch.clear()
         if self.left:
             self.db.executemany("INSERT OR REPLACE INTO o VALUES (?, ?, ?, ?, ?)", self.left)
@@ -590,7 +708,7 @@ def _limit(b: dict, cfg: dict | None) -> int:
         if base.name != own.name:
             held = _taken(base)
             others[base.name] = max(others.get(base.name, 0), budget // (len(peers) + 1) if held is None else held)
-    return max(0, budget - sum(others.values()))
+    return max(0, budget - sum(others.values()) - firstcopy.taken())
 
 
 def _to_disk(path) -> None:
@@ -773,6 +891,12 @@ def _same_bytes(sfd: int, path: str) -> bool:
         os.lseek(sfd, 0, os.SEEK_SET)
 
 
+def _link(src: str, dst: str, unmarked: bool) -> None:
+    os.link(src, dst)
+    if unmarked:
+        os.chmod(dst, COPY_MODE)
+
+
 def copy_version(b: dict, name: str, cfg: dict | None = None) -> tuple[str | None, str | None]:
     """Una versión incremental de la raíz: lo que no cambió (tamaño, fechas e inodo; si solo cambió su ficha, lo mismo
     dentro) se enlaza de la anterior; lo nuevo se copia (reflink si se puede), como root y 0600, con sus metadatos en el
@@ -801,7 +925,12 @@ def copy_version(b: dict, name: str, cfg: dict | None = None) -> tuple[str | Non
     miss: dict[bool, int] = {}       # lo menos que necesitaba lo que no cupo: de los datos y de los repositorios de copias
     unreadable = _Count()            # carpetas que no se pudieron listar: la copia no se queda a medias sin decirlo
     to, was = f"{tmp}/data/", f"{base / before[-1]}/data/" if before else ""
+    unmarked = prev is not None and prev.meta.get("marked") != 1      # la hizo un Arx que no ponía el bit de keepguard
     made = None                      # la última carpeta hecha: los ficheros de una vienen seguidos
+
+    def fit(attrs: str | None) -> str | None:      # los atributos, en lo que quede del presupuesto
+        return attrs and filecopy.within(attrs, min(budget - used - new_bytes, filecopy.MAX))
+
     try:
         for p, rel, st, late in _files(root, unreadable):
             seen += 1
@@ -830,9 +959,12 @@ def copy_version(b: dict, name: str, cfg: dict | None = None) -> tuple[str | Non
                     os.makedirs(parent, mode=0o700, exist_ok=True)
                     made = parent
                 if known:
-                    os.link(was + rel, dst)
-                    index.add(rel, meta)
-                    new_bytes += row
+                    _link(was + rel, dst, unmarked)
+                    attrs = old.get("attrs")
+                    if filecopy.partial(attrs):       # puede que ahora haya sitio, o que ya se deje leer
+                        now = _attrs_of(p, st)
+                        attrs = attrs if now is None else now
+                    new_bytes += row + index.add(rel, meta, fit(attrs))
                     continue
                 need = st.st_size + row
                 fits = used + new_bytes + need <= (budget // 2 if late else budget)
@@ -851,9 +983,8 @@ def copy_version(b: dict, name: str, cfg: dict | None = None) -> tuple[str | Non
                         failed += 1
                         continue
                     if alike and _same_bytes(sfd, was + rel):      # la misma fecha y otra ficha: lo que manda es lo que hay dentro
-                        os.link(was + rel, dst)
-                        index.add(rel, meta)
-                        new_bytes += row
+                        _link(was + rel, dst, unmarked)
+                        new_bytes += row + index.add(rel, meta, fit(filecopy.packed(filecopy.read(sfd))))
                         continue
                     if not fits:
                         skipped += 1
@@ -863,18 +994,20 @@ def copy_version(b: dict, name: str, cfg: dict | None = None) -> tuple[str | Non
                     dfd = os.open(dst, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_CLOEXEC, 0o600)
                     try:
                         _reflink_or_copy(sfd, dfd)
+                        os.fchmod(dfd, COPY_MODE)
                         wrote += os.fstat(dfd).st_size
+                        attrs = filecopy.packed(filecopy.read(sfd))
                     finally:
                         os.close(dfd)
                 finally:
                     os.close(sfd)
                 new_bytes += need
-                index.add(rel, meta)
+                new_bytes += index.add(rel, meta, fit(attrs))
             except OSError:
                 skipped += 1
                 failed += 1
                 continue
-        index.about(started=started, ended=time.time(), files=files, miss=miss.get(False),
+        index.about(started=started, ended=time.time(), files=files, marked=1, attrs=1, miss=miss.get(False),
                     miss_late=miss.get(True),
                     whole=int(not (over or failed or unreadable.n)))
     finally:
@@ -919,9 +1052,9 @@ def _forgotten(known: dict[str, set[str]], now: float) -> None:
                 _drop_copy(base, n)
 
 
-def _slim(b: dict, versions: list[dict], n_roots: int, cfg: dict | None, now: float) -> None:
+def _slim(b: dict, versions: list[dict], n_roots: int, cfg: dict | None, now: float, bye=None) -> None:
     """Las copias ocupan mucho más que el presupuesto (se bajó, o las hizo un Arx que lo contaba por raíz): fuera las
-    versiones más viejas de esta raíz, si pasa de su parte; las del último día y la última se quedan."""
+    versiones más viejas de esta raíz (`bye`), si pasa de su parte; las del último día y la última se quedan."""
     base = _copies_root() / _rootkey(b["root"])
     most = _ceiling(base, settings(cfg)["copies_max_gb"])
     others = [_taken(o) for o in _stores() if o.name != base.name]
@@ -931,7 +1064,9 @@ def _slim(b: dict, versions: list[dict], n_roots: int, cfg: dict | None, now: fl
     for v in sorted(versions, key=lambda v: v["at"])[:-1]:
         if own + sum(others) <= most or own <= most // n_roots or now - max(v["at"], v.get("until") or 0) < 86400:
             return
-        if drop(b, v["name"]):
+        if bye is not None:
+            bye([v])
+        elif drop(b, v["name"]):
             versions.remove(v)
         own = _taken(base)
         if own is None:
@@ -939,28 +1074,182 @@ def _slim(b: dict, versions: list[dict], n_roots: int, cfg: dict | None, now: fl
 
 
 # ── el ciclo ─────────────────────────────────────────────────────────────────
+SNAPS = ("btrfs", "zfs", "lvm-thin")
+_BACK = ("root", "kind", "mount", "fstype", "subvol", "dataset", "vg", "lv")
+
+
+def _store_of(b: dict | None) -> str | None:
+    """Dónde están las instantáneas de una raíz: dos raíces del mismo volumen comparten las suyas."""
+    kind = (b or {}).get("kind")
+    where = {"btrfs": "subvol", "zfs": "dataset", "lvm-thin": "lv"}.get(kind)
+    return f"{kind}|{b.get('vg') or ''}|{b.get(where)}" if where else None
+
+
+def _at(name: str) -> float:
+    return float(calendar.timegm(time.strptime(name, PREFIX + "%Y%m%dT%H%M%S")))
+
+
+def _bye(d: dict, r: dict, b: dict, gone: list[dict], roots) -> None:
+    """Fuera esas versiones de una raíz. Antes de empezar se apunta cuáles (`dropping`): una que falte y no esté ahí no la quitó
+    Arx. La que también es de otra raíz vigilada del mismo volumen se queda para ella."""
+    if not gone:
+        return
+    store = _store_of(b)
+    shared = {v["name"] for o in roots if o != b["root"] for v in (d["roots"].get(o) or {}).get("versions", [])
+              if store and _store_of(d["roots"][o].get("back")) == store}
+    r["dropping"] = sorted({v["name"] for v in gone})
+    _save(d)
+    for v in gone:
+        if v["name"] in shared or drop(b, v["name"]):
+            r["versions"].remove(v)
+
+
+def _of_another(r: dict, b: dict, there) -> tuple[list[dict], bool]:
+    """Las versiones de una raíz cuyo sistema de ficheros no es el apuntado: las que tenga ese (el estado se perdió, o el
+    volumen se volvió a montar de otra forma). Y si se quedan sin ninguna las que había."""
+    if b.get("kind") not in SNAPS:
+        return [], False
+    before = {v["name"]: v for v in r.get("versions") or []}
+    has = [before.get(n) or {"name": n, "at": _at(n), "started": _at(n)} for n in sorted(there or ())]
+    return has, bool(before) and not has and (r.get("back") or {}).get("kind", b["kind"]) in SNAPS
+
+
+def _still_there(r: dict, b: dict, there) -> list[str]:
+    """Quita de lo apuntado lo que ya no está o es otra cosa con el mismo nombre. Devuelve las que no quitó Arx."""
+    ids = there if isinstance(there, dict) else {}
+    stay, lost = [], []
+    for v in r.get("versions", []):
+        now_id = ids.get(v["name"])
+        if v["name"] not in there or (v.get("id") and now_id and now_id != v["id"]):
+            if v["name"] not in (r.get("dropping") or ()):
+                lost.append(v["name"])
+            continue
+        if now_id and not v.get("id"):
+            # las de un Arx anterior se podían escribir: de solo lectura desde ahora
+            if b.get("kind") == "lvm-thin" and now_id.endswith("w") \
+                    and _run(["lvchange", "-q", "-pr", f"{b['vg']}/{v['name']}"])[0] == 0:
+                now_id = now_id[:-1] + "r"
+            v["id"] = now_id
+        stay.append(v)
+    r["versions"] = stay
+    return lost
+
+
+_alone_now = [False]
+
+
+@contextlib.contextmanager
+def _alone(timeout: float):
+    """Quién toca las versiones y su estado, de uno en uno (el guardián y `arx recover --drop`, que puede ser otro proceso).
+    Da False si otro sigue con ellas."""
+    if _alone_now[0]:
+        yield False
+        return
+    lock = config.locked("recovery", timeout=timeout, soft=True)
+    try:
+        lock.__enter__()
+    except config.LockTimeout:
+        yield False
+        return
+    _alone_now[0] = True
+    try:
+        yield True
+    finally:
+        _alone_now[0] = False
+        lock.__exit__(None, None, None)
+
+
+def _in(path: str, top: str) -> bool:
+    return path == top or path.startswith(top.rstrip("/") + "/")
+
+
+def _is_away(r: dict, b: dict, now: float) -> bool:
+    """¿Falta el volumen donde estaba esta raíz? Sin montar (un disco que no arrancó, un `zpool export`), la carpeta es la del
+    volumen de encima: sus versiones no se han perdido, están con él. Lo suyo se deja como está hasta que vuelva; si en la
+    carpeta hay ficheros y ha pasado un día, los datos viven ahora ahí."""
+    was, at = (r.get("back") or {}).get("mount"), b.get("mount")
+    if not was or at == was or not _in(b["root"], was) or (at and not _in(was, at)) \
+            or any(m["mount"] == was for m in mounts()):
+        return False
+    if now - float(r.setdefault("away", now)) < AWAY_S:
+        return True
+    try:
+        with os.scandir(b["root"]) as it:
+            return next(it, None) is None
+    except OSError:
+        return True
+
+
 def tick(roots: list[str], cfg: dict | None = None, now: float | None = None) -> list[dict]:
     """Una versión por raíz cada EVERY_S y la poda. Devuelve avisos (una vez al día por raíz y causa)."""
     if not settings(cfg)["enabled"]:
         return []
-    now = time.time() if now is None else now
+    with _alone(TICK_LOCK_S) as mine:
+        return _tick(roots, cfg, time.time() if now is None else now) if mine else []
+
+
+def _tick(roots: list[str], cfg: dict | None, now: float) -> list[dict]:
     d = _load()
     out = []
-    backs = {root: _backend_cached(root, cfg, now) for root in roots}
+    backs = {root: _settled_backend(_backend_cached(root, cfg, now), (d["roots"].get(root) or {}).get("back"))
+             for root in roots}
     copied = [root for root in backs if backs[root].get("kind") == "copies"]
+    _tools[0] = any(b.get("kind") in ("zfs", "lvm-thin") for b in backs.values())
+    made: dict[str, tuple] = {}      # las instantáneas de esta vuelta, por volumen
+    seen: dict[str, object] = {}     # lo que hay en cada uno
+    told: set[tuple] = set()
+    day = time.strftime("%Y-%m-%d", time.gmtime(now))
+
+    def there_in(b: dict):
+        key = _store_of(b)
+        if key is None:
+            return existing(b)
+        if key not in seen:
+            seen[key] = existing(b)
+        return seen[key]
+
     for root in roots:
         r = d["roots"].setdefault(root, {"versions": []})
         b = backs[root]
+        if _is_away(r, b, now):
+            r["error"] = tr("the volume that was at {m} is not mounted: its versions wait for it", m=r["back"]["mount"])
+            continue
+        if r.pop("away", None):
+            r["error"] = None
+        if b.get("kind") == "lvm-thin" and there_in(b) is None:
+            b = backs[root] = _settled_backend(_look_again(root, cfg, now), r.get("back"))
         if b.get("kind") == "copies":
             b = {**b, "peers": [p for p in copied if p != root]}
         ident = fs_id(b)
+        if _same_fs(r.get("fs"), b):
+            r["fs"] = ident
         if r.get("fs") != ident:   # otro sistema de ficheros (o el primero): lo de antes no es de este
-            r.update(versions=[], fs=ident, last_try=0)
+            has, left = _of_another(r, b, there_in(b))
+            if left:
+                out.append({"sev": "med", "kind": "recovery",
+                            "detail": tr("{root} is on another volume now, and the recovery versions Arx kept of it are not "
+                                         "there", root=root),
+                            "why": tr("a disk made again, a restore or a rollback does this. If it was not you, look at who "
+                                      "administered the server; Arx starts again with a new version"),
+                            "target": {"root": root, "backend": b.get("kind")}, "fp_key": f"recovery|moved|{root}|{day}"})
+            r.update(versions=has, fs=ident, last_try=0)
+            r.pop("dropping", None)
+        r["back"] = {k: b[k] for k in _BACK if b.get(k) is not None}
         had = bool(r.get("versions"))
-        there = existing(b) if had else set()
-        if there is not None:   # sin poder listar, lo anotado se queda (y se poda cuando se pueda)
-            r["versions"] = [v for v in r.get("versions", []) if v["name"] in there]
-        vanished = had and not r["versions"]   # las borraron o se rehízo el disco: otra en el acto (lab B3)
+        there = there_in(b) if had else set()
+        lost = _still_there(r, b, there) if there is not None else []   # sin poder listar, lo anotado se queda
+        if lost and (_store_of(b), *lost) not in told:       # las de un volumen compartido, una vez
+            told.add((_store_of(b), *lost))
+            out.append({"sev": "high", "kind": "recovery",
+                        "detail": tr("{n} recovery version(s) of {root} are gone or changed, and it was not Arx: {names}",
+                                     n=len(lost), root=root, names=", ".join(lost[-5:])),
+                        "why": tr("they are what brings the files back after an encryption, and an encryptor removes them "
+                                  "first. Arx makes a new one at once; look at who was administering the server and at what "
+                                  "is writing in that folder"),
+                        "target": {"root": root, "backend": b.get("kind")}, "fp_key": f"recovery|lost|{root}|{lost[-1]}"})
+        if b.get("kind") == "zfs" and r["versions"]:
+            snapkeep.hold(_run, b["dataset"], [v["name"] for v in r["versions"]])
+        vanished = bool(lost) or (had and not r["versions"])   # las borraron o se rehízo el disco: otra en el acto (lab B3)
         # una vez por hora, haya versiones o no: sin ninguna porque no se pudo (no cabe, el pool lleno) se recorría la
         # raíz entera cada 5 min (revisión de código)
         if not vanished and now - float(r.get("last_try") or 0) < EVERY_S:
@@ -981,36 +1270,89 @@ def tick(roots: list[str], cfg: dict | None = None, now: float | None = None) ->
         r["idle_run"] = 0
         t0 = time.monotonic()
         same = b.get("kind") == "copies" and bool(last.get("name")) and still_same(b, last["name"], cfg)
+        store = _store_of(b)
         if same:      # todo sigue como en la última versión: esa vale, y se apunta hasta cuándo
             last["until"] = now
             name, err = last["name"], last.get("why")
+        elif store in made:
+            name, err = made[store]
         else:
             name, err = take(b, now, cfg) if b.get("kind") else (None, b.get("why"))
+            if store:
+                made[store] = (name, err)
+                seen.pop(store, None)
+                _strays(d, b, there_in(b), now)
         if name and not same:
             # una copia se hace fichero a fichero: vale desde que TERMINA (lo que cifraran durante el recorrido no es
             # «de antes»); una instantánea es atómica, vale desde que empieza
             at = now + (time.monotonic() - t0 if b.get("kind") == "copies" else 0.0)
-            r["versions"] = [*r.get("versions", []), {"name": name, "at": at, "started": now,
-                                                       **({"why": err} if err else {})}][-200:]
+            ids = there_in(b) if store else None
+            num = ids.get(name) if isinstance(ids, dict) else None
+            new = {"name": name, "at": at, "started": now, **({"id": num} if num else {}), **({"why": err} if err else {})}
+            r["versions"] = [*(v for v in r.get("versions", []) if v["name"] != name), new][-200:]
             r["last"] = now
             kept = keep([(v["name"], v["at"]) for v in r["versions"]], now,
                         {v["name"]: v["until"] for v in r["versions"] if v.get("until")})
-            for v in [v for v in r["versions"] if v["name"] not in kept]:
-                if drop(b, v["name"]):
-                    r["versions"].remove(v)
+            _bye(d, r, b, [v for v in r["versions"] if v["name"] not in kept], roots)
         if b.get("kind") == "copies":
-            _slim(b, r["versions"], len(copied), cfg, now)
+            _slim(b, r["versions"], len(copied), cfg, now, lambda gone, r=r, b=b: _bye(d, r, b, gone, roots))
         r["error"] = err
-        day = time.strftime("%Y-%m-%d", time.gmtime(now))
         if err and r.get("warned") != f"{day}|{err[:60]}":
             r["warned"] = f"{day}|{err[:60]}"
             out.append({"sev": "low" if name else "med", "kind": "recovery",
                         "detail": tr("versions of {root} for ransomware recovery: {err}", root=root, err=err),
                         "why": tr("without a recent version, what an encryptor reaches before it is frozen is lost"),
                         "target": {"root": root, "backend": b.get("kind")}, "fp_key": f"recovery|{root}|{day}"})
+    for root in [o for o in d["roots"] if o not in backs]:      # ya no se vigila: lo viejo, fuera
+        r = d["roots"][root]
+        if _store_of(r.get("back")):
+            _bye(d, r, r["back"], [v for v in r.get("versions", []) if now - v["at"] > KEEP_DAILY * 86400], roots)
     _forgotten({_rootkey(root): {v["name"] for v in d["roots"][root].get("versions", [])} for root in roots}, now)
+    firstcopy.prune(now)
     _save(d)
     return out
+
+
+def _strays(d: dict, b: dict, there, now: float) -> None:
+    """Fuera las instantáneas de Arx de más de KEEP_DAILY días que ya ninguna raíz apunta (_forgotten, para las copias)."""
+    known = {v["name"] for r in d["roots"].values() for v in r.get("versions", [])}
+    for n in there or ():
+        if n not in known and now - _at(n) > KEEP_DAILY * 86400:
+            drop(b, n)
+
+
+def drop_asked(asks: list[dict]) -> list[str] | None:
+    """Las versiones que pidió quitar una cuenta (`arx recover --drop`; lo autorizó el gate): {root, name}, o todas las de la
+    raíz con el nombre «all». None si ahora mismo se está haciendo una: hay que volver a pedirlo."""
+    with _alone(DROP_LOCK_S) as mine:
+        return _drop_asked(asks) if mine else None
+
+
+def _drop_asked(asks: list[dict]) -> list[str]:
+    d, every = _load(), []
+    for ask in asks:
+        done: list[str] = []         # de esta petición: dos volúmenes tienen versiones con el mismo nombre
+        root, name = ask.get("root"), ask.get("name")
+        r = d["roots"].get(root)
+        b = (r or {}).get("back")
+        if not b:
+            continue
+        store = _store_of(b)
+        for o, other in d["roots"].items():      # la de un volumen compartido, para todas las suyas
+            if o != root and not (store and _store_of(other.get("back")) == store):
+                continue
+            mine = [v for v in other.get("versions", []) if name in ("all", v["name"])]
+            other["dropping"] = sorted({v["name"] for v in mine})
+            _save(d)
+            for v in mine:
+                if v["name"] in done or drop(b, v["name"]):
+                    other["versions"].remove(v)
+                    done += [v["name"]] if v["name"] not in done else []
+        if name == "all" and store:
+            done += [n for n in existing(b) or () if drop(b, n)]      # y las que ya no apuntaba
+        every += done
+        _save(d)
+    return every
 
 
 def versions(root: str) -> list[dict]:
@@ -1042,7 +1384,7 @@ class _View:
             # sistema, también si lo monta otro proceso de Arx (la consola, arx recover)
             self.mnt = str((config.run_dir() or Path("/run/arx")) / "recovery-mnt" / self.name)
             os.makedirs(self.mnt, mode=0o700, exist_ok=True)
-            opts = "ro,nouuid" if self.b.get("fstype") == "xfs" else "ro,noload"
+            opts = "ro,nouuid,norecovery" if self.b.get("fstype") == "xfs" else "ro,noload"
             if _run(["mount", "-o", opts, dev, self.mnt])[0] != 0:
                 _run(["lvchange", "-q", "-an", f"{self.b['vg']}/{self.name}"])
                 raise OSError(errno.EIO, "mount")
@@ -1094,9 +1436,9 @@ class _View:
             return None
 
 
-def _restore_one(src: str, meta: dict | None, dest: str) -> bool:
-    """Copia `src` a `dest` sin seguir enlaces de usuario en el camino (fichero temporal y renombrado), con su dueño,
-    modo y fecha."""
+def _restore_one(src: str, meta: dict | None, dest: str, left: dict[str, int] | None = None) -> bool:
+    """Copia `src` a `dest` sin seguir enlaces de usuario en el camino (fichero temporal y renombrado), con su dueño, modo,
+    fecha, ACL, etiquetas y huecos. En `left` se suma lo que no se pudo poner: el fichero vuelve igual."""
     from arx.modules import safepath
     try:
         config.rest_check(dest)        # va relativo a un descriptor: la barrera del reposo, aquí
@@ -1117,12 +1459,19 @@ def _restore_one(src: str, meta: dict | None, dest: str) -> bool:
         st = os.fstat(sfd)
         if not stat.S_ISREG(st.st_mode):
             return False
+        attrs = filecopy.read(sfd) if meta is None else \
+            filecopy.unpacked(meta["attrs"]) if isinstance(meta.get("attrs"), str) else None      # None: no se sabe
         meta = meta or {"mode": st.st_mode & 0o7777, "uid": st.st_uid, "gid": st.st_gid, "mtime_ns": st.st_mtime_ns}
         dfd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600, dir_fd=dfd_dir)
         try:
-            _reflink_or_copy(sfd, dfd)
+            _reflink_or_copy(sfd, dfd, still=True)
             os.fchown(dfd, int(meta.get("uid", 0)), int(meta.get("gid", 0)))
-            os.fchmod(dfd, int(meta.get("mode", 0o600)) & 0o1777)   # nunca setuid/setgid de vuelta
+            lost, mode = [] if attrs is None else filecopy.put(dfd, attrs), int(meta.get("mode", 0o600))
+            if mode & 0o6000:
+                lost.append("setuid/setgid")
+            if attrs and filecopy.ACL in attrs and filecopy.ACL in lost:
+                mode = filecopy.plain_mode(mode, attrs[filecopy.ACL])
+            os.fchmod(dfd, mode & 0o1777)   # nunca setuid/setgid de vuelta
             mt = int(meta.get("mtime_ns") or st.st_mtime_ns)
             os.utime(dfd, ns=(mt, mt))
             os.fsync(dfd)
@@ -1130,6 +1479,9 @@ def _restore_one(src: str, meta: dict | None, dest: str) -> bool:
             os.close(dfd)
         os.rename(tmp, name, src_dir_fd=dfd_dir, dst_dir_fd=dfd_dir)
         config.sync_dirfd(dfd_dir)
+        if left is not None:
+            for n in lost:
+                left[n] = left.get(n, 0) + 1
         return True
     except OSError:
         try:
@@ -1220,8 +1572,18 @@ def _alive(target: dict) -> bool:
         return False
 
 
+def _put_back(got: tuple[str, dict | None], path: str, dest: str, evidence: str, mnt: str, dirs: set, left: dict) -> bool | None:
+    """Lo de ahora, a la carpeta de lo cifrado, y el fichero a su sitio. None si lo de ahora no se pudo mover: no se pisa."""
+    for cur in dict.fromkeys([path, dest]):
+        if os.path.lexists(cur):
+            if not _to_evidence(cur, evidence, mnt):
+                return None
+            dirs.add(evidence)
+    return _restore_one(got[0], got[1], dest, left)
+
+
 def recover(fp: str, target: dict, cfg: dict | None = None, roots: list[str] | None = None) -> dict:
-    """Devuelve lo que tocó el cifrador de la incidencia `fp`. {ok, restored, missing, evidence, version, why}."""
+    """Devuelve lo que tocó el cifrador de la incidencia `fp`. {ok, restored, missing, evidence, versions, attrs, why}."""
     from arx.modules import ransomware
     if _alive(target):
         return {"ok": False, "why": tr("the encryptor is still running: contain it first (arx authorize) or stop it")}
@@ -1231,64 +1593,61 @@ def recover(fp: str, target: dict, cfg: dict | None = None, roots: list[str] | N
     if not paths:
         return {"ok": False, "why": tr("this incident has no list of files to bring back")}
     roots = roots or ransomware.data_roots(cfg)
-    restored, missing, evidence_dirs, used, checked = [], [], set(), {}, {}
-    table = mounts()
+    restored, missing, evidence_dirs, used, checked, backs, unput = [], [], set(), {}, {}, {}, {}
+    table, first, noted = mounts(), firstcopy.rows(), _load()["roots"]
     for path in dict.fromkeys(paths):
         root = next((r for r in sorted(roots, key=len, reverse=True) if path == r or path.startswith(r + "/")), None)
         if not root:
             missing.append(path)
             continue
-        b = backend_for(root, cfg, table)
-        if not b.get("kind"):
+        if root not in backs:
+            backs[root] = _settled_backend(backend_for(root, cfg, table), (noted.get(root) or {}).get("back"))
+        b = backs[root]
+        orig = original_name(path, target.get("ext"))
+        saved = {cand: first[cand] for cand in (orig, path) if cand in first}
+        if not b.get("kind") and not saved:
             missing.append(path)
             continue
         if root not in checked:   # solo las que siguen ahí y son de este sistema de ficheros
-            ok = (_load()["roots"].get(root) or {}).get("fs") == fs_id(b)
+            ok = _same_fs((noted.get(root) or {}).get("fs"), b)
             there = existing(b) if ok else set()
             if there is None:   # sin poder listar: lo anotado (si falta de verdad, la vista fallará y se dirá)
                 there = {v["name"] for v in versions(root)}
             checked[root] = [v for v in versions(root) if v["name"] in there]
         vs = [v for v in checked[root] if v["at"] < since - SAFETY_S]
-        if not vs:
+        v = vs[-1] if vs else None
+        # lo guardado justo antes del cambio (firstcopy) es más de ahora que la versión horaria
+        near = next(((c, m) for c, rows in saved.items()
+                     if (m := firstcopy.pick(rows, v["at"] if v else 0.0, since))), None)
+        if v is None and near is None:
             missing.append(path)
             continue
-        v = vs[-1]
-        orig = original_name(path, target.get("ext"))
         mnt = evidence_base(b)
         evidence = evidence_dir(mnt, fp)
         if evidence is None:   # sin un sitio seguro para lo cifrado, no se sobrescribe nada
             missing.append(path)
             continue
         try:
-            with _View(b, v["name"]) as view:
-                got = None
-                for cand in dict.fromkeys([orig, path]):
-                    got = view.source(cand)
+            back, dest = False, orig
+            if near:
+                dest, label = near[0], tr("saved just before the change")
+                back = _put_back((near[1]["src"], near[1]), path, dest, evidence, mnt, evidence_dirs, unput)
+            if back is False and v is not None:      # no había, o no se dejó leer: la de la hora
+                with _View(b, v["name"]) as view:
+                    got = next(((c, g) for c in dict.fromkeys([orig, path]) if (g := view.source(c))), None)
                     if got:
-                        dest = cand
-                        break
-                if not got:
-                    missing.append(path)
-                    continue
-                moved = True
-                for cur in dict.fromkeys([path, dest]):
-                    if os.path.lexists(cur):
-                        if _to_evidence(cur, evidence, mnt):
-                            evidence_dirs.add(evidence)
-                        else:
-                            moved = False
-                if not moved:   # lo de ahora no salió de su sitio: no se pisa
-                    missing.append(path)
-                    continue
-                if _restore_one(got[0], got[1], dest):
-                    restored.append(dest)
-                    used[root] = v
-                else:
-                    missing.append(path)
+                        dest, label = got[0], v["name"]
+                        back = _put_back(got[1], path, dest, evidence, mnt, evidence_dirs, unput)
         except OSError:
+            back = False
+        if back:
+            restored.append(dest)
+            used.setdefault(root, set()).add(label)
+        else:
             missing.append(path)
     return {"ok": bool(restored), "restored": len(restored), "missing": len(missing), "missing_paths": missing[:20],
-            "evidence": sorted(evidence_dirs), "versions": {r: v["name"] for r, v in used.items()}}
+            "evidence": sorted(evidence_dirs), "versions": {r: ", ".join(sorted(v)) for r, v in used.items()},
+            "attrs": unput}
 
 
 def find_incident(ref: str, tail_bytes: int = 8 << 20) -> tuple[str, dict] | None:
@@ -1328,12 +1687,70 @@ def summary_text(res: dict) -> str:
                   "budget)", m=res["missing"])
     if res.get("evidence"):
         out += tr("; what was encrypted is kept, out of sight, in {d}", d=", ".join(res["evidence"]))
+    if res.get("attrs"):
+        out += tr("; these attributes could not be put back (files): {names}",
+                  names=", ".join(f"{n} ({k})" for n, k in sorted(res["attrs"].items())[:8]))
     return out
+
+
+_wake = threading.Event()
+_rush = threading.Event()      # lo pidió una cuenta, que espera: sin esperar a que termine lo que corre
+_owed: list[dict] = []         # lo que pidió y aún no se pudo quitar
+BUSY = "busy"
+_ask = [True]                  # ¿puede tener el gate algo que quitar? Al arrancar, se le pregunta
+_tools = [False]               # hay versiones que solo guarda su herramienta (ZFS, LVM): se mira cuando corre una
+_ours = [0.0]                  # hasta cuándo un programa de esos puede ser el que lanzó Arx
+SNAP_TOOLS = frozenset({"lvm", "lvremove", "lvchange", "lvrename", "lvconvert", "vgremove", "vgchange", "dmsetup", "zfs",
+                        "zpool"})
+
+
+def saw(pid: int) -> None:
+    """Un programa que acaba de empezar (execwatch): si es de los que quitan instantáneas, se miran en segundos."""
+    if not _tools[0] or _wake.is_set() or time.monotonic() < _ours[0]:
+        return
+    try:
+        with open(f"/proc/{int(pid)}/comm", encoding="utf-8", errors="replace", newline="\n") as f:
+            if f.read(32).strip() in SNAP_TOOLS:
+                _wake.set()
+    except OSError:
+        pass
+
+
+def asked() -> None:
+    """El gate tiene versiones que una cuenta pidió quitar (guard)."""
+    _ask[0] = True
+    _rush.set()
+    _wake.set()
+
+
+def ask_drop(root: str, name: str) -> str | None:
+    """`arx recover --drop`: la petición, con el pase de la cuenta. None si está hecha o la hará el guardián; si no, por qué."""
+    from arx import accounts
+    from arx.modules import selfprotect
+    r = selfprotect.ask_gate({"op": "version_drop", "root": root, "name": name, "grant": (accounts._GATE or {}).get("grant")})
+    if isinstance(r, dict):
+        return None if r.get("ok") else str(r.get("why") or "grant")
+    return BUSY if drop_asked([{"root": root, "name": name}]) is None else None      # sin gate, nadie más las guarda
+
+
+def _drops() -> None:
+    from arx.modules import selfprotect
+    if _ask[0]:
+        _ask[0] = False              # antes de preguntar: lo que llegue mientras tanto se vuelve a mirar
+        got = selfprotect.ask_gate({"op": "version_drops"})
+        if isinstance(got, dict) and got.get("ok"):
+            _owed.extend(a for a in got.get("drops") or () if isinstance(a, dict))
+        else:
+            _ask[0] = True           # no contestó: en la vuelta siguiente
+    if _owed:
+        asks = list(_owed)
+        _owed.clear()
+        if drop_asked(asks) is None:
+            _owed.extend(asks)
 
 
 def run_tick_thread(roots_fn, cfg_fn, on_findings, every_s: float = 300.0):
     """El hilo que hace las versiones: con la prioridad más baja de CPU y de disco (no se nota en el servidor)."""
-    import threading
 
     def loop():
         try:
@@ -1343,13 +1760,21 @@ def run_tick_thread(roots_fn, cfg_fn, on_findings, every_s: float = 300.0):
         except (OSError, AttributeError):
             pass
         while True:
+            _ours[0] = float("inf")
             try:
+                if _ask[0] or _owed:
+                    _drops()
                 found = tick(roots_fn(), cfg_fn())
                 if found:
                     on_findings(found)
             except Exception:  # noqa: BLE001 - las versiones son un extra: nunca tumban al guardián
                 pass
-            time.sleep(every_s)
+            _ours[0] = time.monotonic() + 2.0
+            if _wake.wait(min(NUDGE_S, every_s) if _owed else every_s):
+                # que termine lo que corre, y sin seguirle el paso
+                _rush.wait(max(3.0, NUDGE_S - (time.monotonic() - _ours[0])))
+                _rush.clear()
+                _wake.clear()
     t = threading.Thread(target=loop, name="arx-recovery", daemon=True)
     t.start()
     return t

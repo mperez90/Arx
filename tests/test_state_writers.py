@@ -59,6 +59,8 @@ APPROVED = {
     "modules/response/vault:backup_critical": "copia por trozos con tope, temporal, fsync y rename",
     # las versiones guardadas de los ficheros del usuario
     "modules/recovery:copy_version": "copia por trozos a una versión que no tiene nombre hasta estar en el disco",
+    "modules/firstcopy:First._save": "copia por trozos con un plazo de 0,25 s, en el camino de un open: la que se queda sin ficha se quita "
+                                     "en la vuelta siguiente",
     "modules/recovery:_restore_one": "temporal dentro del directorio ya abierto, con dueño y permisos, y rename",
     # el resto
     "modules/selfprotect:Keeper._write_totp": "temporal, fsync y rename con la llave del gate en medio",

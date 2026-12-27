@@ -516,6 +516,12 @@ if [ "$1" = "purge" ]; then
   if [ -e /var/lib/arx/uninstall-unfinished ]; then
     echo "arx: an uninstall of Arx did not finish: /etc/arx and /var/lib/arx are kept. To finish it, install Arx again and run:  sudo arx uninstall  then  sudo apt purge arx" >&2
   else
+    # las versiones de ZFS que retuvo un guardián que no llegó a soltarlas se quedan, sin el hold
+    if [ -d /sys/module/zfs ] && command -v zfs >/dev/null 2>&1; then
+      timeout -k 5 60 sh -c 'zfs list -H -t snapshot -o name,userrefs 2>/dev/null | grep -Ev "[[:space:]]0$" | cut -f1 |
+        grep -E "@arx-[0-9]{8}T[0-9]{6}$" |
+        while IFS= read -r snap; do zfs release arx "$snap" </dev/null 2>/dev/null || true; done' || true
+    fi
     rm -rf /etc/arx /var/lib/arx /run/arx
   fi
   if head -n 1 /etc/apt/sources.list.d/arx.sources 2>/dev/null | grep -q '^# Arx: signed repository'; then
