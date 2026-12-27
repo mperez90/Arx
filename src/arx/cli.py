@@ -644,6 +644,8 @@ def cmd_status(args: argparse.Namespace) -> int:
                  v=tr("{s} s ago", s=age) if age is not None else tr("never")))
     else:
         print(tr("  witness        none  (arx witness add: someone outside notices if Arx is stopped)"))
+    from arx.modules import witness_cli
+    print("  " + tr("relay          {v}", v=witness_cli.relay_line()))
     print(tr("  vaccines       {n} applied", n=len(vaccines._load().get('applied') or {})))
     from arx import telemetry
     print(tr("  improvement    {v}", v=tr("joined (arx telemetry show)") if telemetry.enabled(cfg)

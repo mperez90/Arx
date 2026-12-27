@@ -31,6 +31,7 @@ import hmac
 import http.client
 import json
 import os
+import re
 import socket
 import ssl
 import threading
@@ -370,8 +371,12 @@ def _sealed(beat: dict, sec: bytes | None) -> dict:
     source = beat.get("source") or _SOURCE[0]
     beat = {**beat, "agent": agent_id(pub), "source": source, "hseq": _next_hseq(source)}
     if sec is None:
-        from arx.modules import gatesign
+        from arx.modules import gatesign, life
+        life.handover()
         return {"agent": beat["agent"], "sealed": gatesign.seal_beat(beat)}
+    if isinstance(beat.get("life_ask"), dict):
+        from arx.modules import life
+        beat = life.dress({**beat, "ask": beat["life_ask"]}, beat["life_ask"].get("leaving"))
     return {"agent": beat["agent"], "sealed": consensus.seal(beat, sec)}
 
 
@@ -465,6 +470,35 @@ def _cursor(url: str, path) -> dict:
     return logcursor.revalidate(_target_state(url), path)
 
 
+def _life_ask(tst: dict, state: str) -> dict | None:
+    """0.1.3 (A04): lo que se le pide a la llave de vida para este testigo, que dio su nombre y su reto en el latido
+    anterior. Solo desde el guardián: la CLI es otro proceso y no se da por vivo en su nombre."""
+    from arx.modules import life
+    got = tst.get("life")
+    if not isinstance(got, dict) or not life.in_guard() or not re.fullmatch(r"[0-9a-f]{32}", str(got.get("to") or "")):
+        return None
+    left = life.LEAVING[0] if state == "stopped" else None
+    return {"to": got["to"], "nonce": str(got.get("nonce") or ""), "ack": got.get("last") or 0,
+            "since": got["n"] if type(got.get("n")) is int else -1, **({"leaving": left} if left else {})}
+
+
+def _life_heard(resp: dict, target: dict) -> dict | None:
+    """El reto que da el testigo, y lo que vio de este servidor mientras no estaba: al registro."""
+    from arx.modules import life
+    got = resp.get("life")
+    if not isinstance(got, dict) or not life.in_guard():
+        return None
+    saw = [e for e in got["saw"] if isinstance(e, dict)][:32] if isinstance(got.get("saw"), list) else []
+    if saw and life.LEAVING[0] is None:
+        try:
+            life.tell(saw, tr("your witness {name}", name=str(target.get("name") or target["url"])[:60]))
+        except Exception as err:  # noqa: BLE001 - se vuelve a decir en el latido siguiente
+            from arx.modules import vitals
+            vitals.swallowed("witness._life_heard", err)
+            return None
+    return {k: got.get(k) for k in ("to", "nonce", "n", "last")}
+
+
 def _send(target: dict, sec: bytes, state: str, why: str | None, timeout: float) -> dict:
     """Un latido (con sus lotes) a un testigo. Devuelve lo que pasó, también para `arx witness status`."""
     url, pin = target["url"], target["pin"]
@@ -480,7 +514,7 @@ def _send(target: dict, sec: bytes, state: str, why: str | None, timeout: float)
             console = {"console": relay.summary(url), "console_results": relay.take_results(url)}
         except Exception:  # noqa: BLE001 - la consola nunca tumba el latido del testigo
             console = None
-    max_bytes, fits, batches = MAX_BATCH_BYTES, 0, 0
+    max_bytes, fits, batches, again = MAX_BATCH_BYTES, 0, 0, False
     while batches < MAX_BATCHES:
         with config.locked("logchain"):   # lote y cabeza a la vez: una línea escrita entre medias no parece un salto
             cur = _cursor(url, path)
@@ -507,6 +541,8 @@ def _send(target: dict, sec: bytes, state: str, why: str | None, timeout: float)
         if batches == 0 and _SOURCE[0] == "service" and int(tst.get("skel_next") or 0) < int(tst.get("skel_total") or 0):
             nxt = int(tst.get("skel_next") or 0)   # revisión C1: la siguiente página del esqueleto de certificados
             extra["skel"] = {"from": nxt, "certs": logchain.cert_skeleton()[nxt:nxt + SKELETON_PAGE]}
+        if batches == 0 and (ask := _life_ask(tst, state)):
+            extra["life_ask"] = ask
         beat = build(state, why, lines, {**extra, "chain": head, **(console or {})})
         if lines and _body_size(beat) > SEND_MAX_BODY and fits < 2 * MAX_BATCHES:
             # R-N2: no cabe. Se vuelve a leer solo lo que cabe (unidades enteras: una línea sellada con lo sin sellar
@@ -548,6 +584,11 @@ def _send(target: dict, sec: bytes, state: str, why: str | None, timeout: float)
                 relay.handle(url, resp.get("actions"))
             except Exception:  # noqa: BLE001
                 pass
+        if (known := _life_heard(resp, target)) is not None:
+            _update_target(url, life=known)
+            if resp.get("error") == "old beat" and not again:
+                again, batches = True, 0      # su cuenta va por delante (una instantánea restaurada): con el reto nuevo
+                continue
         if resp.get("ok"):
             ack = resp.get("ack") or {}
             values = {"last_ok": now, "last_try": now, "last_error": None, "notes": resp.get("notes") or []}

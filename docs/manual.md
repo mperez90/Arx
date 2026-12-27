@@ -671,7 +671,8 @@ echo "$ARX_KEY" | sudo arx setup --answers answers.json --key-stdin    # or the 
 Keys: `lang`, `admin_name`, `admin_display`, `admin_key`, `admin_enroll_file`, `openai_key`/`anthropic_key`/`kimi_key` and
 their `*_model`, `scope`, `out_of_bounds`,
 `baseline_days`, `ai_soft_budget_tokens`, `ai_daily_usd` (or `ai_daily_tokens` without a known price), `ai_shadow`, `tier`, `license_key`, `telegram_token`, `telegram_chat_id`,
-`telegram_interactive`, `telegram_keep_key` (`n` = a new 6-digit code key), `webhook_url`, `min_sev`, `ip_response`,
+`telegram_interactive`, `telegram_keep_key` (`n` = a new 6-digit code key), `webhook_url`, `min_sev`, `life_alerts` (where the relay tells you if
+the server goes silent, 11.10: the command to set it is printed at the end), `ip_response`,
 `llm_actions`, `telemetry`, `network` (join the Arx network), `vulns` (the daily vulnerability check), `review_now`
 (the security review with your model), `start_now` (triage and the service, right away), `require_key` (`false`:
 what is critical keeps the 6-digit code until you turn it on). The daily budget of model
@@ -1731,7 +1732,7 @@ The keys:
 | `llm_lock_min_confidence` | 0–100 | 70 | confidence the model needs before Arx locks an account on its word |
 | `llm_min_interval_s` | 0–3600 | 300 | what is new within this many seconds goes to the model in one query |
 | `load_balancers` | CIDR, CIDR… | — | load balancer or proxy networks: a scan from them is only reported |
-| `log.public_anchor` | true / false | true | anchor the public key of the incident log's seal at the Arx network relay (only hashes leave; 11.10) |
+| `log.public_anchor` | true / false | true | anchor the public key of the incident log's seal at the Arx network relay and have it follow this server from outside (only hashes leave; 11.10) |
 | `log_keep_compact_mb` | 0–65536 | 256 | MiB of compacted incident log files kept (their serious incidents); 0 removes old files whole |
 | `log_keep_days` | 0–3650 | 0 | days a set-aside incident log file is kept; 0 removes none because of its age |
 | `log_keep_files` | 1–240 | 12 | set-aside incident log files kept whole |
@@ -2245,6 +2246,7 @@ Every alert names a finding id. The full guide is [docs/runbook.md](runbook.md).
 | A new persistence place changed: `~/.ssh/rc` (also of system accounts with a shell, such as gitea or postgres), `/etc/ssh/sshrc`, a Python `.pth` or `sitecustomize.py` (also in virtualenvs and conda), a `logrotate` script, a NetworkManager/dhclient/dhcpcd/ppp hook or an ifupdown `up`/`post-up`, `pam_env` or `environment.d` (`LD_PRELOAD` is critical), a polkit rule in `/etc` (`Result.YES` is critical), the boot command line, BLS entries or grubenv (`init=`, `apparmor=0`, `systemd.debug_shell`, `security=` with another LSM… are critical), `/etc/fstab`, a gitconfig that runs something (`hooksPath`, `pager`, a `credential.helper` or `gpg.program` with its own path; included files are watched too) | As any changed critical file: alerted and asked for your decision. What `apt`, `dnf` or `pip` wrote, with the exact content their package recorded, is adopted silently; on upgrade, what was already there is adopted and listed once | `sudo arx authorize <id>` puts it back; `sudo arx accept <id>` if it was you |
 | New or changed Python code where the Pythons of this server look for modules (`sys.path`: `dist-packages`, `site-packages`, the standard library, and the virtualenvs of the services that are running) | Packages installed with `pip` (also `uv`, `pipx`, `poetry`, `conda`…) that match what it wrote down: one alert for the whole installation, medium if Arx saw the installer run and high if it did not. A loose or changed file, or saved bytecode that is not what its source compiles to: high. What a package of the system installs or updates says nothing, and neither does a file whose content did not change, even if its owner or date did. What was already there is taken as normal and listed once | `sudo arx accept <id>` if it was you; if not, look at who wrote it and delete it |
 | Arx stopped, or its unit or files changed | Told you through your channels | If it was not you, assume someone with root: work from another machine |
+| "… saw from outside: …" (since 0.1.3): Arx was stopped without notice, its state went back, or two copies of the server answer | Recorded what the relay or your witness saw while this server could not tell (11.10) | Nothing if it was a power cut, a snapshot you restored or a machine you cloned (reinstall Arx on the copy); otherwise treat it as someone with root |
 
 ---
 
@@ -3714,8 +3716,8 @@ The witness has its own key (`--key`, printed by `arx witness pair`): if the sam
 paired with it, the witness tells it, signed, what it saw of the previous Arx.
 
 The witness alerts through its own Arx channels (Telegram or webhook of that host; always in its journal) when a
-server **goes silent** for 3 minutes (stopped, frozen, cut off, down), when **Arx stops** without being a
-restart, a shutdown or your pause, when the **guard stops sweeping** although the process answers, when the
+server **goes silent** for 15 minutes (stopped, frozen, cut off, down; it becomes high after 2 hours if other servers of
+yours on the same network answer), when **Arx stops** without being a restart, a shutdown or your pause, when the **guard stops sweeping** although the process answers, when the
 **log chain breaks, goes back or starts over**, when a sensor is lost or Arx goes to observe-only, when the host
 reboots without notice, when someone **declares a pause** (if it was not you, someone with root is preparing to
 stop Arx), when a server said it was shutting down and 10 minutes later still answers on its ports without Arx
@@ -3798,6 +3800,47 @@ first minute (`log.public_anchor`, on by default; `arx doctor` → `log_anchor`)
 sudo arx log anchor --public                 # ID:KEY: safe to share; keep it off the server too
 sudo arx log verify --public <ID:KEY>        # everything certified since the first line
 ```
+
+**The witness that comes with Arx** (since 0.1.3). A server that is stopped or cut off cannot tell you itself, so the
+Arx network relay follows it from outside from the first minute, with the same option as the external anchor
+(`log.public_anchor`, on by default). Only hashes, counters and a pseudonymous key leave: no address, name or content.
+
+At start, the gate makes a **life key** that only exists in its memory: it is never written to disk. Every 15 minutes (more
+apart when the relay follows many servers), and at once with something high or critical, the server sends a beat signed
+with it and answers the last question the relay asked. That tells a network cut (the same Arx goes on answering) from an
+Arx that was stopped and started again. Whatever ends as it should (a restart, a shutdown, an upgrade, `arx protect
+off`) is announced first, signed: why, until when, and how far the incident log had got. The next Arx presents that
+announcement.
+
+| What is seen from outside | Alert |
+|---|---|
+| Announced stop, and the next Arx goes on from where the last one was | none, it is noted |
+| The network was down for less than it takes to call a silence, and the same Arx answers | none, it is noted |
+| It stopped with no notice and the server started again (a power cut) | medium |
+| Arx was stopped with no notice and the server did not restart | high (medium if the kernel ran out of memory) |
+| The incident log or the state of Arx is behind what was already seen, or it has another key | critical |
+| Two copies of the same server at once | high |
+| Silence | medium 15 minutes after the beat that did not come (up to 30 after the last one, with a beat every 15 minutes); high 2 hours after it if other servers of yours on the same network answer |
+| `log.public_anchor` was turned off, or Arx was removed | medium, once: it is no longer followed |
+
+Tell it where to alert you. It is one message per event and another when the server is back:
+
+```bash
+sudo arx witness alerts                                  # is there a channel, and what the relay can use
+sudo arx witness alerts https://ntfy.sh/<your-topic>     # your URL: a webhook, ntfy or healthchecks (account)
+sudo arx witness alerts https://… --type webhook         # if the URL does not say which one it is
+sudo arx witness alerts telegram                         # a one-time link to the bot of the service, when the relay has one
+sudo arx witness alerts test                             # a message now
+sudo arx witness alerts off
+sudo arx witness life                                    # what the relay saw of this server, and a link
+arx witness life <link>                                  # the same, from any other machine with Arx
+```
+
+Your URL and the name of the server, which the message carries, are kept encrypted at the relay, which sends a message
+to the URL before keeping it; when it changes, the previous
+one is told. A healthchecks check gets a ping with every beat, so it is up while the server is. `arx setup` asks for it, and `arx doctor` (`life`) says whether the server is being heard and there is a
+channel. When Arx is back it reads what was seen meanwhile and records it: "Arx was stopped without notice from 03:10
+to 03:52". Your own witness (section 11.9) judges with the same rules, and both work at once.
 
 **Old files are compacted before anything is removed** (since 0.1.2). Beyond the 12 newest set-aside files, each one
 keeps its serious incidents (high, critical) and the log's own records, and drops the rest; a sealed `log_compacted`
@@ -4764,7 +4807,7 @@ admin can remove and re-invite you, or two admins can claim the superadmin role.
 | `arx telemetry` | `status`, `show`, `enable`, `disable`, `send`, `ask` | improvement program |
 | `arx license` | `activate [--key-stdin]`, `status`, `deactivate` | license |
 | `arx fleet` | `enroll --console <URL> [--token-stdin]`, `status`, `sync` | fleet console (Business) |
-| `arx witness` | `add <URL> --pin <sha256> --key <key> [--code-stdin] [--name N]`, `remove <url\|name>`, `status`, `test`, `deadman [<URL>] [--fail <URL>] [--off]`, `pause <30m\|2h> [--reason …] \| --end`, `install [--listen IP:PORT]`, `serve`, `isolate [--hetzner ID] [--keep CIDR] [--witness-ip IP] [--witness-port P] [--auto] [--token-stdin] [--now]`, `pair [--url <URL>]`, `agents`, `verify <server>` | external witness (section 11.9) |
+| `arx witness` | `add <URL> --pin <sha256> --key <key> [--code-stdin] [--name N]`, `remove <url\|name>`, `status`, `test`, `deadman [<URL>] [--fail <URL>] [--off]`, `alerts [<URL>\|telegram\|test\|off] [--type webhook\|ntfy\|healthchecks]`, `life [<link>]`, `pause <30m\|2h> [--reason …] \| --end`, `install [--listen IP:PORT]`, `serve`, `isolate [--hetzner ID] [--keep CIDR] [--witness-ip IP] [--witness-port P] [--auto] [--token-stdin] [--now]`, `pair [--url <URL>]`, `agents`, `verify <server>` | external witness (section 11.9) |
 | `arx log` | `verify [--anchor <id:epoch:key>] [--file <path>]`, `anchor` | the sealed incident log (section 11.10) |
 | `arx vulns` | `list`, `on`, `off`, `update`, `review`, `apply`, `undo` | known vulnerabilities: exploited, exposed, installable; a security review with your model (section 11.17) |
 | `arx protect` | `status`, `on`, `off`, `unlock [--minutes N]`, `lock`, `tree-accept <tree>` | self-protection: nobody stops Arx without an account (section 11.16) |
