@@ -1135,7 +1135,7 @@ class TheSecondOfTheKernelCover(unittest.TestCase):
     def test_at_rest_it_is_done_once_every_five_seconds(self):
         self.assertGreaterEqual(len(self.turns(5)), 4)          # la primera vez, y mientras las firmas se asientan
         self.turns(5)
-        self.assertLessEqual(len(self.turns(60)), 12)
+        self.assertIn(len(self.turns(60)), (11, 12))
 
     def test_each_file_that_changes_is_seen_within_the_second(self):
         self.turns(20)

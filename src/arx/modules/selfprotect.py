@@ -9582,15 +9582,14 @@ class Keeper:
                 try:
                     st = os.stat(p)
                 except OSError:
-                    seen.append(p)
-                    continue
+                    continue          # y si aparece, `seen` es otro
                 # de la base de paquetes, sin el ctime: el de la de rpm lo mueve cualquiera que la abra
                 seen.append((p, st.st_mtime_ns, st.st_size, *(() if paths is kcover.PKGDB_FILES else
                                                               (st.st_dev, st.st_ino, st.st_ctime_ns, st.st_mode, st.st_uid))))
         if seen != at.get("files"):
             at["files"], at["hot"] = seen, now
         quiet = getattr(watch, "quiet", None)
-        return at["accounts"] <= 0 or now - at["hot"] < self.KC_HOT_S or quiet is None or not quiet() or \
+        return now - at["hot"] < self.KC_HOT_S or quiet is None or not quiet() or \
             now - at["accounts"] >= self.KC_FULL_S or (accounts is not None and accounts.pending())
 
     def _kc_loop(self) -> None:
