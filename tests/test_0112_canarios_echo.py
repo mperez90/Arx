@@ -22,6 +22,7 @@ from unittest import mock
 os.environ["ARX_LANG"] = "es"
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
+from _nohost import no_installed_arx  # noqa: E402
 from arx import consensus, ed25519, jury, sealbox, tpmseal  # noqa: E402
 from arx.modules import canaries, canaryecho as ce, canaryops  # noqa: E402
 
@@ -862,6 +863,7 @@ class Tickets(Base):
         self.tkey = {k: int(x, 16) for k, x in v["key"].items()}
         self.jwk = v["jwk"]
         self.seen_msgs = []
+        no_installed_arx(self)
 
     def post(self, url, body):
         if url.endswith("/canary/v1/mytickets"):

@@ -330,6 +330,7 @@ class ServiceOrder(unittest.TestCase):
             sync = rec("keeper.sync")
             poll = rec("keeper.poll", [])
             check_runs = rec("keeper.check_runs")
+            leave_secrets = rec("keeper.leave_secrets")
             close = rec("keeper.close")
 
             def loose(self):
@@ -392,6 +393,7 @@ class ServiceOrder(unittest.TestCase):
         self.assertLess(calls.index("mark_zones"), calls.index("READY=1"))
         last = max(i for i, c in enumerate(calls) if c == "loop_once")
         self.assertEqual(calls[last + 2], "release")   # tras la vuelta (bpf_poll), lo primero
+        self.assertLess(calls.index("keeper.leave_secrets"), calls.index("keeper.close"))
 
     def test_the_writer_is_done_when_the_service_returns(self):
         """El escritor esperaba hasta un minuto a despertar y escribía después: en la suite, en el directorio de estado
@@ -899,7 +901,9 @@ class GateRescue(unittest.TestCase):
         d = tempfile.mkdtemp(dir=_TMP)
         self.addCleanup(shutil.rmtree, d, True)
         pre = pre.replace("@ARX_DEB_VERSION@", "0.1.2").replace("/run/", d + "/run/").replace("/etc/", d + "/etc/")
-        pre = pre.replace("/sys/fs/cgroup/", d + "/cgroup/")     # los cgroups de un Arx instalado aquí no cuentan
+        # un Arx instalado aquí no cuenta: ni sus cgroups, ni su orden, ni su estado
+        for there in ("/sys/fs/cgroup/", "/usr/bin/arx", "/var/lib/"):
+            pre = pre.replace(there, d + there)
         os.makedirs(os.path.join(d, "run", "systemd", "system"))
         os.makedirs(os.path.join(d, "bin"))
         with open(os.path.join(d, "bin", "systemctl"), "w") as f:

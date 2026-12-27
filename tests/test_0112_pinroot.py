@@ -1227,6 +1227,7 @@ class AFailureThatPassesIsNotAVerdict(unittest.TestCase):
                 mock.patch.object(selfprotect.runcmd, "run", run), \
                 mock.patch.object(selfprotect, "_guarded_idents", lambda: []), \
                 mock.patch.object(selfprotect, "_probe_cache", self.memo), \
+                mock.patch.object(selfprotect, "_probe_pids", []), \
                 mock.patch.object(selfprotect.time, "monotonic", self.clock):
             return selfprotect.probe_outsider(self.SET)
 

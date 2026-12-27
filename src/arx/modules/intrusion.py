@@ -1501,8 +1501,9 @@ def _journal_history(days: int) -> list[tuple[float, str, str]]:
     sshd = sensors.sshd_exes_filter()
     try:
         r = runcmd.run(["journalctl", "--no-pager", "-q", "-o", "json", f"--since=-{int(days)}d",
-                            "--output-fields=MESSAGE,_COMM,_EXE",
-                            *sensors._SSHD_COMM_ALL, "+", "_COMM=sudo", "+", "_COMM=su"],
+                            "--output-fields=MESSAGE,_COMM,_EXE,SYSLOG_IDENTIFIER,_PID,_BOOT_ID,"
+                            "_SOURCE_REALTIME_TIMESTAMP",
+                            *sensors._SSHD_COMM_ALL, "+", *sensors._LOCAL_AUTH_COMM, "+", *sensors._LOCAL_AUTH_MATCH[:-1]],
                            capture_output=True, text=True, errors="replace", timeout=120)
     except (OSError, subprocess.TimeoutExpired):
         return []
@@ -1512,10 +1513,10 @@ def _journal_history(days: int) -> list[tuple[float, str, str]]:
             e = _json.loads(line)
         except ValueError:
             continue
-        comm, exe = str(e.get("_COMM") or ""), e.get("_EXE")
+        if not isinstance(e, dict) or not sensors._name_local_auth(e):
+            continue
+        comm, exe = str(e.get("_COMM") or ""), sensors._exe(e)
         if comm in ("sudo", "su"):
-            if exe not in sensors._LOCAL_AUTH_EXES:
-                continue
             who = comm
         elif sshd is not None and exe in sshd:
             who = "sshd"

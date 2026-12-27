@@ -260,6 +260,9 @@ def cmd_pause(args: argparse.Namespace) -> int:
 def cmd_authorize_upgrade(args: argparse.Namespace) -> int:
     """rc14: bajar de versión o quitar Arx, con el permiso de una cuenta («configure»), 15 min. `--check` es para los
     scripts del paquete (sin preguntas: sale 0 si se puede)."""
+    if args.check == "step":   # el gancho de dpkg, antes de cada operación. Desde arx.pyz no llega aquí: arx.launch
+        from arx import pkgstep
+        return pkgstep.run()
     from arx import accounts
     from arx.modules import pkgopened
     from arx.modules import upgrade_permit as up
@@ -268,13 +271,6 @@ def cmd_authorize_upgrade(args: argparse.Namespace) -> int:
         return 1
     if getattr(args, "mark_refused", False):
         return 0 if up.mark_refused() else 1   # B1: que el gate anote la transacción cuya bajada no apartó a Arx
-    if args.check == "step":
-        # el gancho de dpkg, antes de cada operación: el gate comprueba a ese dpkg antes de que empiece (corevouch). No decide.
-        # 124, como `timeout`: se agotó el plazo, y el gancho no vuelve a esperar en esta transacción
-        from arx.modules import corevouch, selfprotect
-        since = time.monotonic()
-        selfprotect.ask_gate({"op": "package_step"}, timeout=corevouch.ASKED_S + 1)
-        return 124 if time.monotonic() - since >= corevouch.ASKED_S else 0
     if args.check == "scripts":
         # 0.1.3: el gancho de dpkg, cuando hay guiones de paquetes posteriores a la última mirada. Avisa y no decide
         import sys
@@ -1303,7 +1299,25 @@ def cmd_telemetry(args: argparse.Namespace) -> int:
     return telemetry.run(args.taction or "status")
 
 
-def build_parser() -> argparse.ArgumentParser:
+# los módulos que añaden sus propios comandos, y cuáles. Cargarlos todos cuesta más que muchos comandos: una orden que ya
+# dice cuál quiere carga solo el suyo (test_core_cli comprueba esta tabla)
+COMMANDS_OF = {"arx.ai.cli": ("ai",), "arx.modules.workwin": ("window",), "arx.modules.config_cli": ("config",),
+               "arx.modules.remote": ("remote",), "arx.accounts_cli": ("account",),
+               "arx.modules.witness_cli": ("witness", "log"), "arx.modules.gate_cli": ("gate",),
+               "arx.modules.selfprotect": ("protect",), "arx.modules.vulns": ("vulns",), "arx.export.cli": ("export",),
+               "arx.modules.intel_cli": ("intel",), "arx.modules.sigma_cli": ("sigma",), "arx.modules.yara_cli": ("yara",),
+               "arx.console.cli": ("console",)}
+
+
+def build_parser(only: str | None = None) -> argparse.ArgumentParser:
+    """El analizador de la línea de órdenes. Con `only`, de los módulos de COMMANDS_OF solo el de ese comando (ninguno si
+    es de los de aquí): la ayuda general, un comando que no existe o un error los necesitan todos (sin `only`)."""
+    import importlib
+
+    def add(*modules: str) -> None:
+        for m in modules:
+            if only is None or only in COMMANDS_OF[m]:
+                importlib.import_module(m).register(sub)
     p = argparse.ArgumentParser(prog="arx", description=tr("Arx: active and reactive defense"))
     p.add_argument("--version", action="version", version=f"Arx {__version__}")
     sub = p.add_subparsers(dest="cmd", required=True)
@@ -1362,15 +1376,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_auth.add_argument("pending_id", nargs="?", help=tr("id to authorize (no id: list pending)"))
     p_auth.add_argument("--accept-lockout", action="store_true",
                         help=tr("lock the account even if it could be the last one that can get in"))
-    from arx.ai import cli as ai_cli  # 0.1.0 (fase 2): el operador IA
-    ai_cli.register(sub)
-    from arx.modules import workwin   # 0.1.3: la ventana de trabajo del operador de sistemas
-    workwin.register(sub)
-    from arx.modules import config_cli, remote
-    config_cli.register(sub)
-    remote.register(sub)
-    from arx import accounts_cli
-    accounts_cli.register(sub)
+    add("arx.ai.cli", "arx.modules.workwin", "arx.modules.config_cli", "arx.modules.remote", "arx.accounts_cli")
     p_pause = sub.add_parser("pause", help=tr("a maintenance pause, 5 min to 4 h: Arx keeps watching and still contains "
                                               "the unequivocal, does not act on what is only new, and resumes on "
                                               "its own"))
@@ -1394,24 +1400,8 @@ def build_parser() -> argparse.ArgumentParser:
                                                 "permit of  arx authorize-upgrade --remove ), before removing the "
                                                 "package"))
     p_uni.add_argument("--package", action="store_true", help=argparse.SUPPRESS)   # el gancho de dpkg en un purge
-    from arx.modules import witness_cli  # 0.1.0 (fase 3): testigo externo y registro sellado
-    witness_cli.register(sub)
-    from arx.modules import gate_cli  # 0.1.0 (fase 3): bloqueo previo
-    gate_cli.register(sub)
-    from arx.modules import selfprotect  # 0.1.0 (B4): autoprotección
-    selfprotect.register(sub)
-    from arx.modules import vulns  # 0.1.0 (C1): vulnerabilidades conocidas
-    vulns.register(sub)
-    from arx.export import cli as export_cli  # 0.1.0 (fase 5): SIEM, chats, correo y métricas
-    export_cli.register(sub)
-    from arx.modules import intel_cli  # 0.1.0 (fase 5): reputación de IP (AbuseIPDB)
-    intel_cli.register(sub)
-    from arx.modules import sigma_cli  # 0.1.0 (fase 5): reglas Sigma importadas
-    sigma_cli.register(sub)
-    from arx.modules import yara_cli  # 0.1.0 (fase 5): reglas YARA para arx scan
-    yara_cli.register(sub)
-    from arx.console import cli as console_cli  # 0.1.0 (fase 6): la consola ligera
-    console_cli.register(sub)
+    add("arx.modules.witness_cli", "arx.modules.gate_cli", "arx.modules.selfprotect", "arx.modules.vulns", "arx.export.cli",
+        "arx.modules.intel_cli", "arx.modules.sigma_cli", "arx.modules.yara_cli", "arx.console.cli")
     p_undo = sub.add_parser("undo", help=tr("list or undo what Arx did on its own (blocks, confinements, "
                                             "accounts, quarantine)"))
     p_undo.add_argument("ref", nargs="?", default=None, help=tr("id, IP or account (see arx undo)"))
@@ -1686,13 +1676,25 @@ def _streams_never_break() -> None:
             pass
 
 
+def _parse(argv: list[str] | None) -> tuple[argparse.ArgumentParser, argparse.Namespace]:
+    """El analizador y lo que dice la orden. A una terminal, con todos los comandos (se pintan los que nombra el texto); si
+    no, con los del suyo: uno que no está ahí, y cualquier error, los dice el completo."""
+    raw = sys.argv[1:] if argv is None else argv
+    if raw and not raw[0].startswith("-") and not term.enabled():
+        p = build_parser(raw[0])
+        if raw[0] in next(a for a in p._actions if isinstance(a, argparse._SubParsersAction)).choices:
+            p.error = lambda message: build_parser().error(message)      # su «usage» nombra todos los comandos
+            return p, p.parse_args(raw)
+    p = build_parser()
+    return p, p.parse_args(argv)
+
+
 def main(argv: list[str] | None = None) -> int:
     _streams_never_break()
     from arx.modules import netguard
     netguard.install()   # revisión L4: ningún hilo de Arx se queda esperando a un resolutor DNS que no contesta
     threading.excepthook = _thread_died   # y ninguno termina por un error sin que se cuente
-    p = build_parser()
-    args = p.parse_args(argv)
+    p, args = _parse(argv)
     if args.cmd != "guard":   # 0.1.2 · canarios (X1): fuera del guardián, la llave de los cebos solo en su ventana
         from arx.modules import canaryops
         canaryops.mark_cli()

@@ -25,6 +25,7 @@ from arx.modules import doctor, extanchor, gatesign, life, response, selfprotect
 from arx.modules import setup as wizard  # noqa: E402
 from arx.modules import witness_cli as wcli  # noqa: E402
 import life_vectors  # noqa: E402
+from _nohost import no_installed_arx  # noqa: E402
 import test_0112_gatesign as gs  # noqa: E402
 import test_030_witness as w030  # noqa: E402
 
@@ -126,6 +127,7 @@ class OwnDir(Process, unittest.TestCase):
         self.addCleanup(p.stop)
         for x in "sc":
             (d / x).mkdir()
+        no_installed_arx(self)
         self.process()
 
 

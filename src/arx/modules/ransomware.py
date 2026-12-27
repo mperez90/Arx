@@ -25,6 +25,7 @@ import collections
 import ctypes
 import math
 import itertools
+import json
 import os
 import re
 import select
@@ -1489,15 +1490,42 @@ STORES_MAX = 64
 STORE_SEEN_S = 3600.0         # lo que vale haber visto el índice de un almacén que ya no está
 SUBUID = "/etc/subuid"
 STORAGE_CONF = ("/etc/containers/storage.conf", "/usr/share/containers/storage.conf")
-_ROOTLESS_PATH = re.compile(r"""^\s*rootless_storage_path\s*=\s*(?:"([^"\\]+)"|'([^']+)')\s*(?:#.*)?$""")
+DOCKER_CONF = "/etc/docker/daemon.json"
+_STORE_PATH = re.compile(r"""^\s*(rootless_storage_path|graphroot)\s*=\s*(?:"([^"\\]+)"|'([^']+)')\s*(?:#.*)?$""")
+_REMAPPED = re.compile(r"[0-9]+\.[0-9]+", re.ASCII)   # con userns-remap, Docker guarda en <data-root>/<uid>.<gid>
+
+
+def _declared_docker() -> list[str]:
+    """Dónde dice root que guarda el Docker del sistema (data-root de daemon.json; `graph`, su nombre de antes), y dentro, el
+    almacén de cada reparto de identidades. Solo de un fichero que nadie más que root pueda cambiar."""
+    from arx.modules import secretreads
+    try:
+        if not secretreads._only_root(DOCKER_CONF):
+            return []
+        with open(DOCKER_CONF, encoding="utf-8", errors="replace", newline="\n") as f:
+            conf = json.loads(f.read(1 << 18))
+    except (OSError, ValueError, RecursionError):
+        return []
+    path = (conf.get("data-root") or conf.get("graph")) if isinstance(conf, dict) else None
+    if not isinstance(path, str) or not path.startswith("/") or "\0" in path or os.path.normpath(path).strip("/") == "":
+        return []
+    path = os.path.normpath(path)
+    try:
+        with os.scandir(path) as it:
+            inside = [e.path for e in itertools.islice(it, 256) if _REMAPPED.fullmatch(e.name)]
+    except OSError:
+        inside = []
+    return [path, *sorted(inside)]
 
 
 def _declared_stores(uid: int) -> list[str]:
-    """Dónde dice root que van los almacenes de las cuentas sin root (rootless_storage_path de storage.conf), con $HOME, $USER
-    y $UID de esa cuenta según el sistema, nunca según su entorno. Solo de un fichero que nadie más que root pueda cambiar."""
+    """Dónde dice root en storage.conf que van los almacenes: el del motor de root (graphroot, si `uid` es 0) o los de las
+    cuentas sin root (rootless_storage_path), con $HOME, $USER y $UID de esa cuenta según el sistema, nunca según su entorno.
+    Solo de un fichero que nadie más que root pueda cambiar."""
     import pwd
     from arx.modules import secretreads
     out: list[str] = []
+    key = "graphroot" if uid == 0 else "rootless_storage_path"
     conf = next((c for c in STORAGE_CONF if os.path.lexists(c)), None)   # el de /etc tapa al del paquete, como hace el motor
     for conf in [conf] if conf else []:
         try:
@@ -1513,11 +1541,11 @@ def _declared_stores(uid: int) -> list[str]:
             if line.lstrip().startswith("["):
                 table = line.split("#", 1)[0].strip()[1:].removesuffix("]").strip().strip("\"'")
                 continue
-            m = _ROOTLESS_PATH.match(line) if table == "storage" else None
-            if not m:
+            m = _STORE_PATH.match(line) if table == "storage" else None
+            if not m or m[1] != key:
                 continue
             known = {"HOME": who.pw_dir, "USER": who.pw_name, "UID": str(uid)}
-            path = re.sub(r"\$(?:\{(\w+)\}|(\w+))", lambda v: known.get(v[1] or v[2], v[0]), m[1] or m[2])
+            path = re.sub(r"\$(?:\{(\w+)\}|(\w+))", lambda v: known.get(v[1] or v[2], v[0]), m[2] or m[3])
             if path.startswith("/") and "$" not in path and os.path.normpath(path) != "/":
                 out.append(os.path.normpath(path))
     return list(dict.fromkeys(out))
@@ -1547,19 +1575,25 @@ def _engine_places(uid: int, stores=None, docker: bool = False) -> list[tuple[st
     siempre (~/.local/share/containers/storage, con su caché) o en el que declara root (_declared_stores), si son suyas y
     el almacén tiene su forma (el layers.json de sus capas). El graphroot de su propio storage.conf lo escribe la cuenta: no
     cuenta. `stores`: los almacenes cuyo índice se vio cambiar hace poco, con su dueño (Watch._store_seen): valen para uno que
-    ya no está. `docker`: las de Docker sin root, en ~/.local/share/docker. [] si no hay."""
+    ya no está. `docker`: las de Docker sin root, en ~/.local/share/docker. Del motor de root (uid 0), solo donde lo declara un
+    fichero de root: data-root de daemon.json (_declared_docker) o graphroot de storage.conf; su sitio de siempre no está entre
+    los datos que se vigilan. [] si no hay."""
     import pwd
     try:
         home = pwd.getpwuid(uid).pw_dir
     except (KeyError, OverflowError, TypeError):
         return []
+    if docker and uid == 0:
+        roots = [g for g in (_by_root_links(p) for p in _declared_docker()) if g and _owned(g, 0, False)]
+        formed = any(os.path.isfile(os.path.join(g, f)) for g in roots for f in DOCKER_FORM)
+        return [(g, [os.path.join(g, d) for d in DOCKER_INNER]) for g in roots] if formed else []
     if docker:
         graph = (_by_root_links(os.path.join(home, ".local", "share", "docker")) or "") if home.startswith("/") else ""
         if not graph or not _owned(graph, uid, False) or not any(os.path.isfile(os.path.join(graph, f)) for f in DOCKER_FORM):
             return []
         return [(graph, [os.path.join(graph, d) for d in DOCKER_INNER])]
     places = [(p, "") for p in _declared_stores(uid)]
-    if home.startswith("/"):
+    if home.startswith("/") and uid != 0:
         data = os.path.join(home, ".local", "share", "containers")
         places.append((os.path.join(data, "storage"), data))
     out: list[tuple[str, list[str]]] = []
@@ -1629,11 +1663,11 @@ def _subordinate(owner: int, ranges: list[tuple[int, int]]) -> bool:
 
 
 def _engine_exe(info: dict) -> bool:
-    """¿El que borra es el motor de contenedores (CONTAINER_ENGINES) de su paquete, de una cuenta sin root, y el fichero
+    """¿El que borra es el motor de contenedores (CONTAINER_ENGINES) de su paquete, de root o de una cuenta, y el fichero
     que corre es ese, por su inodo? Una ruta que dice /usr/bin/podman puede ser otro fichero montado encima en un
     espacio de montajes de la propia cuenta."""
     exe, uid, ident = str(info.get("exe") or ""), info.get("uid"), info.get("exe_id")
-    if os.path.basename(exe) not in CONTAINER_ENGINES or not exe.startswith("/") or not isinstance(uid, int) or uid == 0:
+    if os.path.basename(exe) not in CONTAINER_ENGINES or not exe.startswith("/") or not isinstance(uid, int):
         return False
     if not (isinstance(ident, (list, tuple)) and len(ident) == 2):
         return False
@@ -1739,12 +1773,13 @@ def engine_store_dirs(info: dict, dirs: list[str], owners: dict[str, int] | None
     mismo almacén, los directorios cuyo dueño es uno de sus uid subordinados (los de las capas), nunca los de su propio
     uid. Los volúmenes son datos: cuentan siempre, como todo lo que hay fuera del almacén, sea de quien sea. Los que se
     devuelven no cuentan en el juicio; lo demás que borre sí, y lo mismo borrado por otro programa, también.
+    Del motor de root, solo las carpetas internas del almacén que un fichero de root declara.
     `owners`: el dueño visto de cada directorio mientras se borraba, para los que ya no están; `stores`: _engine_places."""
     if not dirs or not _engine_exe(info):
         return []
     uid = info["uid"]
     places = _engine_places(uid, stores, os.path.basename(info["exe"]) in DOCKER_ENGINES)
-    ranges = None
+    ranges = [] if uid == 0 else None            # los uid subordinados son de las cuentas sin root
     mine = []
     for d in dirs:
         if any(d == v or d.startswith(v + "/") for v in (os.path.join(graph, "volumes") for graph, _ in places)):
@@ -2077,7 +2112,7 @@ class Watch:
         return info["_pkg"] and under_system(self.dir_path(key) or "")
 
     def _engine_work(self, pid: int, proc, key: bytes) -> bool:
-        """¿Es el motor de contenedores sin root en las carpetas internas de su almacén? Es su trabajo: no se suma. Se mira una vez
+        """¿Es el motor de contenedores en las carpetas internas de su almacén? Es su trabajo: no se suma. Se mira una vez
         por proceso y lectura (_who_is), y solo de un motor."""
         info = self._who_is(pid, proc)
         if "_store" not in info:

@@ -99,8 +99,8 @@ CLASS_NAME = {CLS_UNKNOWN: "unknown", CLS_SERVICE: "service", CLS_NONADMIN: "non
               CLS_UNIT: "unit"}
 POLL_S = 0.2
 # las víctimas de H5 (su comm del núcleo: 15 caracteres)
-VICTIMS = ("sshd", "sshd-session", "sshd-auth", "sudo", "su", "ssh-agent", "gpg-agent", "systemd-logind", "polkitd",
-           "login", "passwd", "unix_chkpwd", "sssd", "sssd_be", "gnome-keyring-d", "keepassxc", "vault", "krb5kdc")
+VICTIMS = ("sshd", "sshd-session", "sshd-auth", "sudo", "sudo-rs", "su", "su-rs", "ssh-agent", "gpg-agent",
+           "systemd-logind", "polkitd", "login", "passwd", "unix_chkpwd", "sssd", "sssd_be", "gnome-keyring-d", "keepassxc", "vault", "krb5kdc")
 # los sockets de un agente de SSH: el de ssh-agent y el que reenvía sshd (/tmp/ssh-XXXX/agent.<pid>), el de systemd,
 # el de gpg-agent, el del llavero de GNOME y el de OpenSSH ≥ 10.1 (~/.ssh/agent/s.*)
 AGENT_RE = re.compile(r"^(?:/tmp/ssh-[A-Za-z0-9_.-]+/agent\.\d+|/run/user/\d+/(?:ssh-agent\.socket|gnupg/S\.gpg-agent"

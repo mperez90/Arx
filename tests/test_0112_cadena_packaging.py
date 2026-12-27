@@ -72,7 +72,7 @@ class ReproduciblePyz(unittest.TestCase):
             names = [i.filename for i in infos]
             self.assertEqual(names[-1], "__main__.py")
             self.assertEqual(names[:-1], sorted(names[:-1]))
-            self.assertIn("import arx.cli\narx.cli.entry()", z.read("__main__.py").decode())
+            self.assertIn("import arx.launch\narx.launch.entry()", z.read("__main__.py").decode())
             self.assertFalse([n for n in names if "__pycache__" in n or n.endswith(".pyc")])
             self.assertEqual({i.date_time for i in infos}, {time.gmtime(1797000000)[:6]})
             self.assertEqual({i.create_system for i in infos}, {3})

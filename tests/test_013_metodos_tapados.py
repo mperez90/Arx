@@ -1,4 +1,5 @@
-"""Ningún objeto de Arx guarda un dato con el nombre de un método de su clase: desde entonces, llamar al método es llamar al dato.
+"""Ningún objeto de Arx guarda un dato con el nombre de un método de su clase, ni un módulo con el de una función suya: desde
+entonces, llamar al método o a la función es llamar al dato.
 Corre con:  python3 scripts/run_tests.py
 """
 import ast
@@ -48,6 +49,31 @@ def hidden(sources: dict[str, str]) -> list[tuple[str, str, str]]:
                 todo += bases.get(one, ())
         out |= {(rel, c.name, k) for n in ast.walk(c) if (k := _kept(n)) in names}
     return sorted(out)
+
+
+def twice(text: str) -> list[str]:
+    """Los nombres de una función o una clase de un módulo que otra línea de su primer nivel vuelve a poner."""
+    out, kept = set(), {}
+    for n in ast.parse(text).body:
+        code = isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))
+        names = [n.name] if code else [x.id for t in getattr(n, "targets", None) or [getattr(n, "target", None)] if t is not None
+                                       for x in ast.walk(t) if isinstance(x, ast.Name) and isinstance(x.ctx, ast.Store)]
+        out |= {k for k in names if k in kept and (code or kept[k])}
+        kept.update(dict.fromkeys(names, code))
+    return sorted(out)
+
+
+class Functions(unittest.TestCase):
+    def test_none_is_hidden_by_what_the_module_keeps(self):
+        got = {str(p.relative_to(SRC)): names for p in sorted(SRC.rglob("*.py")) if (names := twice(p.read_text(encoding="utf-8")))}
+        self.assertEqual(got, {}, "un nombre puesto dos veces en el módulo: ponle otro")
+
+    def test_each_way_of_keeping_it_counts(self):
+        for how in ("x = 1", "x: list = [None]", "a, x = 1, 2", "def x(): pass", "class x: pass"):
+            self.assertEqual(twice(f"def x(): pass\n{how}\n"), ["x"], how)
+        self.assertEqual(twice("x = 1\ndef x(): pass\n"), ["x"])
+        for fine in ("y = 1\ny = 2", "y = x", "def y():\n    x = 1", "o.x = 1", "z[x] = 1"):
+            self.assertEqual(twice(f"def x(): pass\n{fine}\n"), [], fine)
 
 
 class Methods(unittest.TestCase):

@@ -36,7 +36,7 @@ sys.path[:0] = [os.path.join(HERE, "..", "src"), HERE]
 
 import test_0112_crear_en_el_nucleo as made  # noqa: E402
 from arx import cgroupfs, config  # noqa: E402
-from arx.modules import (bindtrace, bpflsm, dnsasked, kbrake, kguard, kshield, modguard, origin, ownmark,  # noqa: E402
+from arx.modules import (bindtrace, bpflsm, bpfring, dnsasked, kbrake, kguard, kshield, modguard, origin, ownmark,  # noqa: E402
                          piprun, procguard, readerlog, smbprobe, sysctlguard, unitchain, webopen)
 
 PINS = "/sys/fs/bpf/arx-load-test"
@@ -631,7 +631,6 @@ class EveryProgram(unittest.TestCase):
 
     def test_cg2_watch(self):
         """cgvista4: el aviso del guardián, en los mismos ganchos de cgroup2 que el gate, a su ringbuf urgente."""
-        from arx.modules import bpfring
         ring, _disp = bpfring.urgent()
         self.assertIsNotNone(ring, bpfring.why())
         self.addCleanup(bpfring.close)
@@ -724,6 +723,7 @@ class EveryProgram(unittest.TestCase):
             self.closing(bindtrace.BindTrace())
 
     def test_origin(self):
+        self.addCleanup(bpfring.close)           # el anillo de avisos es de todo el proceso: después de quien escribe en él
         self.addCleanup(origin.stop)
         with self.every("arx_exec", "arx_fork", "arx_listen", "arx_files"):
             origin.start()
@@ -834,7 +834,7 @@ class EveryProgram(unittest.TestCase):
     def test_web_open(self):
         with mock.patch.dict(webopen._state), self.every("arx_web_open"):
             self.assertTrue(webopen.start(), webopen._state["why"])
-            bpflsm.close_fds([webopen._state[k] for k in ("prog", "dirs", "openers")], [webopen._state["link"]])
+            bpflsm.close_fds([webopen._state[k] for k in ("prog", "dirs", "openers", "roots")], [webopen._state["link"]])
 
     def test_pip_run(self):
         with mock.patch.dict(piprun._kernel, mode="off", tries=0, fds={}), self.every("arx_py_exec"):

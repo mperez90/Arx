@@ -11,5 +11,12 @@ test_0112_cadena_packaging.PermitOnlyToGoBack.test_deb_preinst_and_prerm  # el c
 test_0112_cadena_packaging.ReproducibleDeb.test_two_builds_in_different_places_give_the_same_deb  # el contenedor no lleva dpkg ni dpkg-deb; corre en el trabajo test
 test_0112_canarios_d1cost.Cost.test_a_capped_counter_costs_the_same_with_100_or_50000_rows  # SQLite de Rocky 9 anterior a la 3.35, sin RETURNING; corre en el trabajo test
 test_0112_canarios_e2e.EndToEnd.test_a_stolen_bait_used_elsewhere_comes_back_to_its_owner  # sin Node 22.13 o posterior; corre en el trabajo test
+test_0112_peerid.TheThreadThatTakes.test_a_late_answer_is_not_the_one_of_the_next  # el filtro de llamadas del contenedor niega a un hilo su propia tabla de descriptores (unshare); corre en el trabajo test
+test_0112_peerid.TheThreadThatTakes.test_how_it_runs  # el filtro de llamadas del contenedor niega a un hilo su propia tabla de descriptores (unshare); corre en el trabajo test
+test_0112_peerid.TheThreadThatTakes.test_one_that_does_not_answer  # el filtro de llamadas del contenedor niega a un hilo su propia tabla de descriptores (unshare); corre en el trabajo test
+test_0112_peerid.TheThreadThatTakes.test_only_sockets_reach_the_rest  # el filtro de llamadas del contenedor niega a un hilo su propia tabla de descriptores (unshare); corre en el trabajo test
+test_0112_peerid.TheThreadThatTakes.test_the_collector_comes_back_with_the_last_one  # el filtro de llamadas del contenedor niega a un hilo su propia tabla de descriptores (unshare); corre en el trabajo test
+test_0112_peerid.TheThreadThatTakes.test_what_takes_long_to_close_only_keeps_that_thread  # el filtro de llamadas del contenedor niega a un hilo su propia tabla de descriptores (unshare); corre en el trabajo test
+test_0112_peerid.TheThreadThatTakes.test_without_a_thread_or_a_table_of_its_own  # el filtro de llamadas del contenedor niega a un hilo su propia tabla de descriptores (unshare); corre en el trabajo test
 test_0112_webworkers.ASiteWithItsOwnAccount.test_the_kernel_names_the_new_directory  # el sistema de ficheros de un contenedor no da los nombres; corre en el trabajo test
 test_install_sh.InstallShTests.test_a_stopped_auditd_gets_one_warning_and_still_one_final_message  # el contenedor no lleva systemd; corre en el trabajo test

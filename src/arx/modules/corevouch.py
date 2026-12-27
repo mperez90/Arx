@@ -25,11 +25,11 @@ import time
 
 from arx import fswalk
 from arx.modules import coreguard as cg, vitals
+from arx.pkgstep import ASKED_S
 
 IDLE_S = 15                     # en reposo, cada cuánto se mira por si se perdió algún aviso (Wake)
 TICK_S, FAST_S = 0.5, 0.05      # con algo entre manos, cada cuánto se da una vuelta; y al que coge el cerrojo de los paquetes, cada
 SOON_S = 1                      # cuánto se le busca: mientras lo tiene y este rato tras un aviso
-ASKED_S = 8                     # lo que se hace esperar, como mucho, a un gestor que avisa antes de empezar
 ROUND_S = 10                    # cada cuánto se miran los procesos de los servicios
 LIST_S = 600                    # cada cuánto se rehace la lista de ejecutables
 AGAIN_S = 60                    # lo que aún no se sabía de un fichero, cuándo se vuelve a mirar
