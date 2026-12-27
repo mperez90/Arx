@@ -142,6 +142,8 @@ def scan(infos, told=()) -> None:
     from arx.modules import rootcheck, selfprotect
     seen, mine = rootcheck._state["bpf_seen"], selfprotect.arx_bpf_ids()
     found = {p: at for p, at in hooked(infos, seen).items() if p and p not in mine}
+    for p in rootcheck._settled({p for p in found if p not in _whose and p not in told}):
+        del found[p]
     for gone in _whose.keys() - found.keys():
         del _whose[gone]
     _named(func for _how, func in found.values())

@@ -6,7 +6,9 @@ import os
 
 os.environ["ARX_LANG"] = "es"
 
+import errno  # noqa: E402
 import shutil  # noqa: E402
+import struct  # noqa: E402
 import sys  # noqa: E402
 import tempfile  # noqa: E402
 import unittest  # noqa: E402
@@ -226,6 +228,42 @@ class Bpf(unittest.TestCase):
         self.assertEqual(look([[7], [7]], [{9: [1]}, {}]), [], "ya cerrado")
         self.assertEqual(look([[7], None], [{9: [1]}, {9: [1]}]), [], "sin lista, la próxima vez")
         self.assertEqual(look([[7], [7]], [{9: [1]}, {9: [1]}]), [9])
+
+    def test_the_maps_arx_keeps_there_are_not_asked_for(self):
+        """Los programas y los enlaces, sí; de los mapas que Arx deja clavados no se pide ni el descriptor."""
+        from arx.modules import execscript, kshield, unitchain, unithome
+        maps = {*kshield.Lineage.MAPS, *unitchain.MAPS}
+        todo = [execscript.Kept]
+        while todo:
+            c = todo.pop()
+            maps |= set(c.MAPS)
+            todo += c.__subclasses__()
+        self.assertIn(unithome.Homes, execscript.Kept.__subclasses__())
+        self.assertEqual({p.rpartition("/")[2] for p in kshield.pinned_maps()}, maps | {m + "-new" for m in maps})
+        links = set(kshield.LINEAGE_LINKS + kshield.TRACKER_LINKS)
+        asked = []
+        tree = [("/sys/fs/bpf", ["arx"], ["other", "cgmap"]), (kshield.PIN_DIR, [], sorted(maps | links))]
+        with mock.patch.object(rootcheck.fswalk, "tree", lambda root, limit: iter(tree)), \
+                mock.patch.object(rootcheck, "_pinned_fd", lambda path: asked.append(path) or (_ for _ in ()).throw(OSError(1, "x"))):
+            rootcheck.bpf_pinned()
+        self.assertEqual(set(asked), {"/sys/fs/bpf/other", "/sys/fs/bpf/cgmap"} | {f"{kshield.PIN_DIR}/{n}" for n in links})
+
+    def test_what_is_pinned_is_opened_to_read_and_a_link_as_the_kernel_gives_it(self):
+        flags = []
+
+        def bpf(answers):
+            def call(cmd, a):
+                flags.append(struct.unpack_from("<I", a, 12)[0])
+                r = answers.pop(0)
+                if isinstance(r, OSError):
+                    raise r
+                return r
+            return call
+        with mock.patch.object(rootcheck, "_bpf", bpf([OSError(errno.EINVAL, "link"), 7])):
+            self.assertEqual((rootcheck._pinned_fd("/x"), flags), (7, [8, 0]))
+        with mock.patch.object(rootcheck, "_bpf", bpf([OSError(errno.EPERM, "no"), 7])), self.assertRaises(PermissionError):
+            rootcheck._pinned_fd("/x")
+        self.assertEqual(flags, [8, 0, 8])
 
 
 class Ports(Base):

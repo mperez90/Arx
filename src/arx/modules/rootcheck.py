@@ -64,7 +64,7 @@ HIDING_FUNCS = re.compile(
 # función del kernel, mandar señales desde el kernel. (El kernel avisa al cargar uno con bpf_probe_write_user.)
 DANGEROUS_HELPERS = ("bpf_probe_write_user", "bpf_override_return", "bpf_send_signal", "bpf_send_signal_thread")
 BPF_PROG_GET_NEXT_ID, BPF_PROG_GET_FD_BY_ID, BPF_OBJ_GET_INFO_BY_FD = 11, 13, 15
-BPF_OBJ_GET = 7
+BPF_OBJ_GET, BPF_F_RDONLY = 7, 1 << 3
 BPF_PROG_TYPES = {1: "socket_filter", 2: "kprobe", 3: "sched_cls", 4: "sched_act", 5: "tracepoint", 6: "xdp",
                   7: "perf_event", 8: "cgroup_skb", 9: "cgroup_sock", 14: "sk_skb", 17: "raw_tracepoint", 26: "tracing",
                   27: "struct_ops", 28: "ext", 29: "lsm", 30: "sk_lookup", 31: "syscall"}
@@ -463,21 +463,36 @@ def helper_names(calls: list[int], syms: dict[str, int]) -> list[str]:
     return sorted({by_addr[base + c] for c in calls if base + c in by_addr})
 
 
+def _pinned_fd(path: str) -> int:
+    """Un descriptor de lo fijado en `path`: para leer, y si es un enlace (EINVAL), como el núcleo lo da."""
+    raw = ctypes.create_string_buffer(os.fsencode(path))
+    for flags in (BPF_F_RDONLY, 0):
+        a = bytearray(16)
+        struct.pack_into("<QII", a, 0, ctypes.addressof(raw), 0, flags)
+        try:
+            return _bpf(BPF_OBJ_GET, a)
+        except OSError as e:
+            if e.errno != errno.EINVAL or not flags:
+                raise
+    raise OSError(errno.EINVAL, path)
+
+
 def bpf_pinned(root: str = "/sys/fs/bpf", limit: int = 512) -> dict[int, str]:
-    """{id de programa BPF: dónde está fijado, él o su enlace}."""
+    """{id de programa BPF: dónde está fijado, él o su enlace}. Aquí no hace falta ningún mapa: los que Arx deja clavados
+    ni se piden (el núcleo se los niega a quien no es su gate o su guardián, y lo cuenta), y los demás, solo para leer."""
+    from arx.modules import kshield
     out: dict[int, str] = {}
-    seen = 0
+    seen, maps = 0, kshield.pinned_maps() if root == os.path.dirname(kshield.PIN_DIR) else set()
     for base, _dirs, names in fswalk.tree(root, limit):
         for name in sorted(names):
             seen += 1
             if seen > limit:
                 return out
             path = os.path.join(base, name)
-            raw = ctypes.create_string_buffer(os.fsencode(path))
-            a = bytearray(16)
-            struct.pack_into("<Q", a, 0, ctypes.addressof(raw))
+            if path in maps:
+                continue
             try:
-                fd = _bpf(BPF_OBJ_GET, a)
+                fd = _pinned_fd(path)
             except OSError:
                 continue
             try:
@@ -513,6 +528,18 @@ def bpf_held(proc_root: str = PROC, links: bool = False) -> dict[int, list[int]]
     return out
 
 
+def _settled(unknown: set[int]) -> set[int]:
+    """Los que resultan ser de Arx al volver a leer su lista (ownprogs.settled)."""
+    if not unknown:
+        return set()
+    try:
+        from arx.modules import ownprogs
+        return ownprogs.settled(unknown)
+    except Exception as err:  # noqa: BLE001 - sin la lista, se avisa de todos
+        vitals.swallowed("rootcheck._settled", err)
+        return set()
+
+
 def check_bpf(own_pids: set[int] | None = None, held: bool = True) -> list[dict]:
     """Cada programa BPF nuevo, a fondo (sus helpers); con `held`, además los que tienen abiertos los procesos frente
     a los que enumera el kernel (cada 5 minutos: recorre los descriptores de todos)."""
@@ -529,6 +556,7 @@ def check_bpf(own_pids: set[int] | None = None, held: bool = True) -> list[dict]
         mine = set()
     new = [i for i in ids if i not in seen and i not in mine]
     syms = kallsyms(("__bpf_call_base", *DANGEROUS_HELPERS)) if new else {}
+    found = {}
     if new and not syms:
         _state["bpf_blind"] = True   # sin /proc/kallsyms no se pueden nombrar los helpers (status lo dice)
     for i in new:
@@ -536,8 +564,11 @@ def check_bpf(own_pids: set[int] | None = None, held: bool = True) -> list[dict]
         if info is None:
             continue
         seen[i] = info
-        bad = helper_names(info["calls"], syms) if syms else []
-        if bad:
+        if bad := helper_names(info["calls"], syms) if syms else []:
+            found[i] = (info, bad)
+    ours = _settled(set(found))                  # el gate los publica según los carga: puede que justo ahora
+    for i, (info, bad) in found.items():
+        if i not in ours:
             _state["bpf_told"].add(i)
             out.append(_finding(
                 "rootkit_bpf", "crit" if "bpf_probe_write_user" in bad or "bpf_override_return" in bad else "high",

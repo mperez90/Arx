@@ -30,7 +30,8 @@ class Programs(unittest.TestCase):
         self.next = 100
         self.gate = False
         for obj, name, new in (
-                (config, "state_dir", lambda: Path(d.name)), (bpflsm, "loaded", set()), (ownprogs, "_checked", set()),
+                (config, "state_dir", lambda: Path(d.name)), (bpflsm, "loaded", set()), (ownprogs, "_checked", set()), (ownprogs, "_waited", set()),
+                (selfprotect, "_published", {"ids": None, "at": 0.0, "loading": -1e9}),
                 (bpflsm, "_sys", self.sys), (bpflsm, "obj_info", self.info), (bpflsm, "_prog_load", self.load),
                 (obstime, "_readings", lambda: (0.0, 0.0, self.boot)), (pkgdb, "NO_PROCESSES", False)):
             p = mock.patch.object(obj, name, new)
@@ -142,6 +143,31 @@ class Programs(unittest.TestCase):
             self.arx()
         self.assertEqual(bpflsm.loaded, {101})
         self.assertFalse((config.state_dir() / ownprogs.FILE).exists())
+        self.assertEqual(self.other(), {101})               # ya publicado, sin haber acabado de cargar
+
+    def test_the_gate_writes_now_and_then_while_it_loads(self):
+        with mock.patch.object(pkgdb, "NO_PROCESSES", True), mock.patch.object(config, "write_json", wraps=config.write_json) as w:
+            self.arx(50)
+        self.assertLess(w.call_count, 50)
+
+    def test_who_looks_while_the_gate_loads(self):
+        """Lo que el gate acaba de cargar y aún no publicó: se le espera un momento, una vez por programa."""
+        with mock.patch.object(pkgdb, "NO_PROCESSES", True):
+            self.arx()
+        slept = []
+
+        def later(s):
+            slept.append(s)
+            selfprotect._publish_ids({101, 102, 103}, now=1.0)
+
+        with mock.patch.object(bpflsm, "loaded", set()), mock.patch.object(ownprogs.time, "sleep", later):
+            self.assertEqual(ownprogs.settled({102, 103}), {102, 103})
+            self.assertEqual(len(slept), 1)
+            old = time.time() - 60                         # un gate que no está cargando: no se espera
+            os.utime(config.state_dir() / selfprotect.IDS_FILE, (old, old))
+            self.assertEqual(ownprogs.settled({103, 900}), {103})
+            self.assertEqual(ownprogs.settled({900}), set())
+            self.assertEqual(len(slept), 1)
 
     def test_a_file_that_is_not_what_arx_writes(self):
         for d in ([], [1, 2], {"boot": "a"}, {"boot": "a", "programs": [1]}, {"boot": "a", "programs": {"x": 1}},

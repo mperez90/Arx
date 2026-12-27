@@ -8644,6 +8644,14 @@ ES = {
         "el gate de Arx volvió tras otra versión o una retirada autorizadas con el permiso de una cuenta y tomó las cuentas de Arx de /etc/arx; cambiaron: {names}",
     "Arx's gate came back after another version or a removal authorized with an account's permit, and took the Arx accounts from /etc/arx; none changed":
         "el gate de Arx volvió tras otra versión o una retirada autorizadas con el permiso de una cuenta y tomó las cuentas de Arx de /etc/arx; no cambió ninguna",
+    "Arx's gate of the version before gave way to the new one, the same version as the guardian, with the same Arx accounts":
+        "el gate de Arx de la versión anterior dejó paso al nuevo, de la misma versión que el guardián, con las mismas cuentas de Arx",
+    "this is how an update of Arx ends: the guardian first, and then the gate":
+        "así acaba una actualización de Arx: primero el guardián y después el gate",
+    "Arx's gate started again and now has its self-protection loaded, which it did not have before (with the same Arx accounts)":
+        "el gate de Arx volvió a arrancar y ahora tiene cargada su autoprotección, que antes no tenía (con las mismas cuentas de Arx)",
+    "this is what turning on the protection does. If nobody did it, look at:  journalctl -u arx-gate":
+        "es lo que hace encender la protección. Si no lo hizo nadie, mira:  journalctl -u arx-gate",
     "the other version could change them. If one of them is not yours, remove it:  sudo arx account remove <name>":
         "la otra versión podía cambiarlas. Si alguna no es tuya, quítala:  sudo arx account remove <nombre>",
     "Arx's gate was restarted and came back with different Arx accounts than it held (it takes them from /etc/arx when it starts)":

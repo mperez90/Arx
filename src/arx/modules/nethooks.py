@@ -210,6 +210,7 @@ def scan(told=(), infos=None) -> None:
         return
     found += [(what, i, prog, "") for what, i, prog in (links() if infos is None else links(infos))]
     mine = selfprotect.arx_bpf_ids()
+    mine |= rootcheck._settled({prog for _w, _i, prog, _n in found if prog and prog not in told} - mine)
     known, now, ids = rootcheck._state["bpf_seen"], {}, {}
     for what, index, prog, name in found:
         if prog and (prog in mine or prog in told):

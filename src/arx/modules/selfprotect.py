@@ -5348,6 +5348,7 @@ class Keeper:
         self.package_stop_until = 0.0   # hasta cuándo vale lo que dijo el guardián al irse por el paquete de Arx
         self.confirms: dict = {}    # revisión S9: las peticiones de los canales, aquí y no en un fichero de root
         self.started = time.time()
+        self.program = _program_id()    # el que corre este gate (el del disco puede cambiar después)
         self.files: dict = {}        # lo último autenticado de cada fichero vigilado (WATCHED)
         self.expect: dict = {}   # fichero de SERVICE_ONLY → {huella: monotonic} anunciada por el guardián antes
         self._baseline_files(against_seal=True)
@@ -12046,6 +12047,7 @@ class Keeper:
                     reply = {"ok": False, "why": "unknown" if down is None else "not_shutting_down"}
         else:
             reply = {"ok": True, "loaded": self.sg is not None, "why": self.why,
+                     "program": self.__dict__.get("program"),
                      "why_code": getattr(self, "why_code", None), "shutdown": self.shutdown,
                      **self._sg_status(),
                      "config_unvouched": self._config_unvouched(),
@@ -15295,7 +15297,9 @@ IDS_FILE = "arx-bpf-ids.json"
 
 
 PUBLISH_EVERY_S = 60.0
-_published: dict = {"ids": None, "at": 0.0}
+_published: dict = {"ids": None, "at": 0.0, "loading": -1e9}
+PUBLISH_LOADING_S = 0.25     # mientras carga: cada escritura llega al disco
+GATE_LOADING_S = 5.0         # entre dos escrituras de un gate que está cargando
 
 
 def _zfs_dev_ok(d) -> bool:
@@ -15324,6 +15328,24 @@ def _publish_ids(ids, now: float | None = None) -> None:
         _published.update(ids=ids, at=now)
     except OSError:
         pass
+
+
+def publish_loaded() -> None:
+    """El gate, según carga sus programas: los suyos de ahora, sin esperar a tenerlos todos (el guardián los mira a la
+    vez). Como mucho una escritura cada PUBLISH_LOADING_S; lo que falte lo pone la siguiente, o _publish_ids al acabar."""
+    from arx.modules import bpflsm
+    now = time.monotonic()
+    if not 0 <= now - _published["loading"] < PUBLISH_LOADING_S:
+        _published["loading"] = now
+        _publish_ids(gate_ids() | bpflsm.loaded)
+
+
+def gate_publishing() -> bool:
+    """¿Escribió el gate su lista hace un momento? Entonces puede estar cargando más."""
+    try:
+        return 0 <= time.time() - os.stat(config.state_dir() / IDS_FILE).st_mtime < GATE_LOADING_S
+    except OSError:
+        return False
 
 
 def arx_bpf_ids() -> set[int]:
@@ -20821,6 +20843,10 @@ def gate_restart_findings(st: dict | None) -> list[dict]:
     if _gate_seen.get("tainted") and not st.get("distrusted"):
         _tell_distrust(st)                         # el gate tiene que saberlo (también si root lo reinició otra vez)
     prev_started, prev_accounts = _gate_seen.get("started"), _gate_seen.get("accounts")
+    before = {k: _gate_seen.get(k) for k in ("program", "loaded")}
+    _gate_seen.update(program=st.get("program"), loaded=st.get("loaded"))
+    if "mine" not in _gate_seen:
+        _gate_seen["mine"] = _program_id()         # el programa de este guardián, al empezar a mirar
     out: list[dict] = []
     if prev_started is None:      # el guardián acaba de arrancar
         saved = _load_seen()
@@ -20872,7 +20898,7 @@ def gate_restart_findings(st: dict | None) -> list[dict]:
         # verificación S-N1: con el guardián corriendo, nada explica un reinicio del gate (ni el arranque del servidor ni
         # una actualización: ahí se reinician los dos). Es el primer paso para hacerse pasar por Arx: sin gate no hay bpf
         from arx.modules import gateexit
-        out.append(gateexit.finding(st["started"], prev_started) or {
+        out.append(gateexit.finding(st["started"], prev_started) or _relieved_finding(st, before) or {
                     "sev": "high", "kind": "self_tamper",
                     "detail": tr("Arx's gate was restarted while the guardian kept running (it came back with the same "
                                  "Arx accounts)"),
@@ -20889,6 +20915,26 @@ def gate_restart_findings(st: dict | None) -> list[dict]:
     else:
         _tell_distrust(st)                         # acaba de dejar de fiarse: se lo dice al gate, con los de antes
     return out
+
+
+def _relieved_finding(st: dict, before: dict) -> dict | None:
+    """El gate volvió con las mismas cuentas y sin una señal de fuera, y su reinicio se explica: es el relevo de una
+    actualización (corre el mismo programa que este guardián, y el de antes corría otro), o el de antes no tenía la
+    autoprotección cargada y este sí. None si no es ninguno de los dos."""
+    mine = _gate_seen.get("mine")
+    new = isinstance(mine, list) and st.get("program") == mine
+    if new and before["program"] != mine:
+        detail = tr("Arx's gate of the version before gave way to the new one, the same version as the guardian, with the "
+                    "same Arx accounts")
+        why = tr("this is how an update of Arx ends: the guardian first, and then the gate")
+    elif before["loaded"] is False and st.get("loaded") is True:
+        detail = tr("Arx's gate started again and now has its self-protection loaded, which it did not have before (with "
+                    "the same Arx accounts)")
+        why = tr("this is what turning on the protection does. If nobody did it, look at:  journalctl -u arx-gate")
+    else:
+        return None
+    return {"sev": "info", "kind": "self_accounts", "detail": detail, "why": why,
+            "fp_key": f"self_accounts|gate_relieved|{st.get('started')}"}
 
 
 # ── el relevo del conjunto fijado de los secretos (verificación de 0c8abc4, punto 2) ───────────────────────────────
