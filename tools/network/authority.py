@@ -1741,7 +1741,8 @@ class Authority:
         # los que ya tienen página, primero: conservan la suya. Los demás (de antes de las páginas), del más reciente al
         # más antiguo, como se publicaban
         return (sorted((c for c in rows if c["published_at"] is not None),
-                       key=lambda c: (c["feed_page"] is None, -c["published_at"], c["case_id"])),
+                       key=lambda c: ((0, c["published_at"]) if c["feed_page"] is not None else (1, -c["published_at"]),
+                                      c["case_id"])),
                 sorted((c for c in rows if c["published_at"] is None),
                        key=lambda c: (URGENCY.get(c["kind"], len(URGENCY)), c["approved_at"], c["case_id"])))
 
