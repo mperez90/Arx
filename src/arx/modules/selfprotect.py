@@ -1232,6 +1232,8 @@ NO_CONFIG_OPS = frozenset({
     "service-refresh-maintenance", "service-uninstall", "sigma-rm-", "telemetry-", "unblock", "undo", "unlock",
     "vaccines-remove", "vulns-apply", "vulns-undo",
     "witness-alerts", "witness-pause", "witness-test", "yara-",
+    # 0.1.3: aceptar o retirar un cambio en la auditoría del disco de otro servidor: al estado del testigo
+    "witness-audit-",
     # 0.1.3: contener, revertir, lo vencido del registro y las ventanas de trabajo: cada una hace lo suyo, nada de config
     "users-contain-", "users-revert-", "users-expired-", "window-open-", "window-accept-", "window-confirm-",
     # preinst (egress_accept): al estado sellado del gate
