@@ -1072,6 +1072,20 @@ def _updated(e: dict) -> tuple[str, str] | None:
             tr("it now uses {file}, and the accepted one is {old}", file=path, old=old[0])), f"{path}|{sha[:16]}"
 
 
+# Agentes que se actualizan solos cuando no se instalan de un paquete, y el paquete de su fabricante
+PACKAGED = (("/opt/netdata/", "Netdata", "netdata"), ("/opt/Elastic/Agent/", "Elastic Agent", "elastic-agent"),
+            ("/usr/local/bin/cloudflared", "cloudflared", "cloudflared"))
+
+
+def _packaged(path: str) -> str:
+    """Si ese programa es de un agente que se actualiza solo y que también viene en .deb y .rpm: que así no hay que aceptarlo."""
+    for at, name, package in PACKAGED:
+        if path.startswith(at) if at.endswith("/") else path == at:
+            return tr("{name} updates itself; installed from its {package} package (.deb or .rpm), its new versions would not have to be "
+                      "accepted one by one", name=name, package=package)
+    return ""
+
+
 def _of_update(e: dict, kind: str, who: str, what: str, target: dict, unit: str, change: str, version: str) -> dict:
     """Un servicio que estaba aceptado y se actualizó: qué cambió y la orden exacta. Uno por versión, pida lo que pida."""
     from arx.modules import response
@@ -1079,6 +1093,8 @@ def _of_update(e: dict, kind: str, who: str, what: str, target: dict, unit: str,
     key = f"unit_update|{'would' if would else 'denied'}|{e.get('unit') or ''}|{version}"
     order = tr("if you updated it, accept this version (sudo arx accept {id}) and start it again:  sudo systemctl restart {unit}",
                id=response.fingerprint({"fp_key": key}), unit=unit)
+    if hint := _packaged(path):
+        order += ".  " + hint
     return {"sev": "med" if would else "high", "kind": kind,
             "detail": tr("{who} did this in {unit}, and Arx will refuse it later: {what} (it is not as it was accepted: {change})",
                          who=who, unit=unit, what=what, change=change) if would else

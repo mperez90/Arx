@@ -1496,6 +1496,15 @@ class Notices(unittest.TestCase):
         self.assertIn(f"sudo arx accept {response.fingerprint(f)})", f["why"])
         self.assertIn("sudo systemctl restart x.service", f["why"])
 
+    def test_an_agent_that_also_comes_in_a_package(self):
+        for path, package in (("/opt/netdata/usr/sbin/netdata", "netdata"), ("/usr/local/bin/cloudflared", "cloudflared"),
+                              ("/opt/Elastic/Agent/data/elastic-agent-1/elastic-agent", "elastic-agent"),
+                              ("/opt/agent", ""), ("/usr/local/bin/cloudflared2", "")):
+            why = self.updated({path: "a" * 64}, **self.chain(path, "b"))["why"]
+            self.assertIn("sudo arx accept", why)
+            self.assertEqual("se actualiza solo" in why, bool(package), path)
+            self.assertIn(f"su paquete {package} (.deb o .rpm)" if package else "", why)
+
     def test_once_for_each_version(self):
         had = {"/opt/agent": "a" * 64}
         same = [self.updated(had, **self.chain("/opt/agent", "b", exe=exe)) for exe in ("/usr/bin/dd", "/usr/bin/kmod")]

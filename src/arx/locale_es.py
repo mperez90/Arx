@@ -14128,6 +14128,8 @@ ES = {
         "ahora usa {file}, y lo aceptado es {old}",
     "if you updated it, accept this version (sudo arx accept {id}) and start it again:  sudo systemctl restart {unit}":
         "si lo has actualizado, acepta esta versión (sudo arx accept {id}) y arráncalo otra vez:  sudo systemctl restart {unit}",
+    "{name} updates itself; installed from its {package} package (.deb or .rpm), its new versions would not have to be accepted one by one":
+        "{name} se actualiza solo; instalado desde su paquete {package} (.deb o .rpm), no habría que aceptar cada versión nueva",
     "{who} did this in {unit}, and Arx will refuse it later: {what} (it is not as it was accepted: {change})":
         "{who} hizo esto en {unit}, y Arx lo negará más adelante: {what} (no está como se aceptó: {change})",
     "the kernel refused {who} {what}: {unit} is not as it was accepted: {change}":
