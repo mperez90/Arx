@@ -2,7 +2,9 @@
 
 Las líneas siguen el formato del código fuente de cada versión (citada en cada prueba); las direcciones son las de
 documentación (RFC 5737 y 3849) y las cuentas, inventadas."""
+import json
 import os
+import re
 import sys
 import tempfile
 import time
@@ -362,16 +364,32 @@ class Journal(unittest.TestCase):
         self.assertEqual(len(authlogs.take()["vpn"]), authlogs.QUEUE_MAX)
 
 
+def _vara() -> float:
+    """Lo que tarda este equipo en un trabajo fijo del mismo tipo (expresiones regulares, diccionarios y JSON)."""
+    rx = re.compile(r"^(\w+)-login: .*?user=<([^>]*)>.*?rip=([0-9.]+)")
+    best = float("inf")
+    for _ in range(3):
+        t0, d = time.process_time(), {}
+        for i in range(20_000):
+            m = rx.search(f"imap-login: Disconnected (auth failed, 1 attempts): user=<u{i % 300}>, rip=203.0.{i % 20}.{i % 250}")
+            d.setdefault(m[3], []).append([i, m[2]])
+        json.loads(json.dumps(d))
+        best = min(best, time.process_time() - t0)
+    return best
+
+
 class Coste(Base):
     def test_cincuenta_mil_lineas(self):
-        """50 000 fallos en 10 min, de 5 000 direcciones: 20 barridos. Menos de 5 s en total (un 0,8 % de un núcleo) y
-        el estado, acotado."""
+        """50 000 fallos en 10 min, de 5 000 direcciones: 20 barridos. En un equipo normal, menos de 5 s en total (un
+        0,8 % de un núcleo); se mide contra un trabajo fijo, para que cuente el programa y no el equipo. Y el estado,
+        acotado."""
+        vara = _vara()
         t0 = time.process_time()
         for k in range(20):
             self.scan(1000 + 30 * k, mail=[DOVE_FAIL.format(n=1, u=f"u{i % 300}", ip=f"203.0.{i % 20}.{i % 250}")
                                            for i in range(2500)])
         spent = time.process_time() - t0
-        self.assertLess(spent, 5.0)
+        self.assertLess(spent, 120 * vara)   # medido: de 36 a 51 veces
         self.assertLess(os.path.getsize(authlogs._state_path()), 3_000_000)
 
     def test_lineas_largas(self):
