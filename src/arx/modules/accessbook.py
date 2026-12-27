@@ -41,7 +41,7 @@ NO_SESSION = 4294967295
 WAIT_S = 5.0               # lo que se le da al registro para contar un acceso
 MARK_S = 120.0             # y a la línea de prueba para aparecer en él
 SESSION_WAIT_S = 600.0     # una conexión sin autenticar no dura más
-CRYPT_BEFORE_S, CRYPT_AFTER_S = 125.0, 2.0
+CRYPT_BEFORE_S, CRYPT_AFTER_S = 125.0, 2.0      # antes: solo si no se sabe cuándo nació la conexión
 KEEP_S = 1800.0
 JOURNAL_REST_S = 30.0      # tras no contestar a tiempo, lo que se deja en paz a journalctl
 ACCESS_MAX, CONN_MAX, WEAK_MAX, SEEN_MAX = 2048, 1024, 1024, 4096
@@ -81,6 +81,7 @@ WHY = {
     "noprobe": lambda: tr("the password library was not being watched at that moment"),
     "external": lambda: tr("another module of PAM can accept that login"),
     "pam": lambda: tr("the PAM configuration of sshd could not be understood"),
+    "unborn": lambda: tr("the start of that connection was not seen"),
     "form": lambda: tr("the stored password is of a kind the library does not check"),
     "mounted": lambda: tr("the home folder is mounted when its account enters"),
     "error": lambda: tr("it could not be checked"),
@@ -99,6 +100,7 @@ _sshd_user: dict = {"at": None, "uid": None}
 # escucha, a cuántos pasos). Una sesión puede acabar antes de que se llegue a mirar su /proc; así no deja de verse
 _kin: OrderedDict = OrderedDict()
 _kin_st: dict = {"ears": frozenset(), "heard": False}
+_births: OrderedDict = OrderedDict()        # pid de una conexión → cuándo nació; aquí sigue después de acabar
 
 
 def _fresh() -> dict:
@@ -120,6 +122,7 @@ def reset() -> None:
         _seen.clear()
         _sshd_user.update(at=None, uid=None)
         _kin.clear()
+        _births.clear()
         _kin_st.update(ears=frozenset(), heard=False)
     accesskeys.reset()
 
@@ -184,7 +187,18 @@ def note_access(access: dict | None, source: str, pid: int | None = None, mono: 
     offset = wall - at if wall is not None and mono is not None else clock - boot
     _start()
     _drop("access", {**access, "source": source, "pid": pid, "at": at, "offset": offset, "mono": mono,
-                     "earlier": earlier})
+                     "earlier": earlier, "born": _birth(pid, at)})
+
+
+def _birth(pid: int | None, at: float) -> float | None:
+    """Cuándo nació la conexión que escribió esa línea (segundos de arranque), si aún se sabe."""
+    if not pid:
+        return None
+    st = _stat(pid)
+    seen = [st[2] / CLK] if st and st[0].startswith("sshd") else []
+    if pid in _births:
+        seen.append(_births[pid])
+    return next((b for b in seen if b <= at + 1), None)       # +1: si es posterior, ya es otro con ese número
 
 
 def _drop(what: str, *args) -> None:
@@ -413,8 +427,11 @@ def _relate(data: bytes, body: int, what: int) -> None:
     if known is not None and known[3] < KIN_STEPS:
         _put(_kin, tgid, (*known[:3], known[3] + 1), SEEN_MAX)
     elif parent in _kin_st["ears"]:
-        st = _stat(tgid)
-        _put(_kin, tgid, (tgid, st[2] if st else int(cryptprobe.boot_s() * CLK), parent, 0), SEEN_MAX)
+        st, when = _stat(tgid), struct.unpack_from("=Q", data, body + 28)[0]
+        born = st[2] / CLK if st else (when / 1e9 or time.monotonic()) + cryptprobe.boot_s() - time.monotonic()
+        _put(_kin, tgid, (tgid, st[2] if st else int(born * CLK), parent, 0), SEEN_MAX)
+        _births.pop(tgid, None)
+        _put(_births, tgid, born, SEEN_MAX)
     elif tgid in _kin:
         del _kin[tgid]
 
@@ -1060,24 +1077,30 @@ def _password_verdict(a: dict, got: list | None) -> tuple[str, dict | None]:
 
 
 def _crypt_verdict(a: dict, got: list | None) -> str:
-    if got is None or not cryptprobe.covered(a["at"]) or \
-            _st["lost_at"] is not None and a["at"] - CRYPT_BEFORE_S <= _st["lost_at"]:
-        return "noprobe"
+    """Se busca en todo lo que duró la conexión, no en un rato fijo: así se sabe si la sonda la vio entera."""
     field = _stored(a["user"])
     if field is None:
         return "notlocal"
     if field[:1] not in ("$", "!", "*") or field.startswith("$1$") or len(field) >= cryptprobe.TEXT_MAX:
         return "form"
-    pids = {a["pid"]} if a["pid"] else None
-    if cryptprobe.answered(field.encode(), pids, a["at"] - CRYPT_BEFORE_S, got, until=a["at"] + CRYPT_AFTER_S):
+    pids, since = {a["pid"]} if a["pid"] else None, a["born"]
+    if since is None and a["pid"]:
+        since = next((c["start"] for c in _st["conns"].values() if a["pid"] in c["pids"] and c["start"] <= a["at"] + 1),
+                     None)
+    look = a["at"] - CRYPT_BEFORE_S if since is None else since
+    if got is not None and cryptprobe.answered(field.encode(), pids, look, got, until=a["at"] + CRYPT_AFTER_S):
         return "ok"
     if a["source"] == "file":
         return "unverified"
+    if since is None:
+        return "unborn"
+    if got is None or not cryptprobe.covered(since) or _st["lost_at"] is not None and _st["lost_at"] >= since:
+        return "noprobe"
     try:
         changed = max(os.stat("/etc/shadow").st_ctime, _pam_time())
     except OSError:
         return "notlocal"
-    if changed >= a["at"] + a["offset"] - accesskeys.MARGIN_S:
+    if changed >= since + a["offset"] - accesskeys.MARGIN_S:
         return "changed"
     return "clock" if abs(time.time() - cryptprobe.boot_s() - a["offset"]) > 1 else "bad"
 

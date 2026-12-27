@@ -144,12 +144,12 @@ class WhatWasSeen(unittest.TestCase):
         self.assertFalse(c.answered(FIELD, {60}, 90.0, got, 99.0))
         self.assertFalse(c.answered(b"$y$other", {60}, 90.0, got))
 
-    def test_covers_only_what_came_well_after_it_was_put(self):
+    def test_covers_only_what_began_after_it_was_put(self):
         with tempfile.NamedTemporaryFile() as f:
             key = c._key(f.name)
             c._live.update(map=9, why=None, libs=[(f.name, key)], hooks={key: {"path": f.name, "fds": [], "since": 50.0}})
-            self.assertFalse(c.covered(50.0 + c.LEAD_S - 1))
-            self.assertTrue(c.covered(50.0 + c.LEAD_S))
+            self.assertFalse(c.covered(49.9))
+            self.assertTrue(c.covered(50.0))
             c._live["libs"] = [(f.name, (0, 0))]             # un paquete la acaba de cambiar
             self.assertFalse(c.covered(1000.0))
             c._live.update(libs=[(f.name, key)], why="attach")

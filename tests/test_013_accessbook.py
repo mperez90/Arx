@@ -698,13 +698,47 @@ class CryptTests(World):
             p.start()
             self.addCleanup(p.stop)
 
-    def enter(self, **kw):
+    def enter(self, lasted=2.0, **kw):
+        if lasted and kw.get("pid", 500):
+            self.born(kw.get("pid", 500), self.now - lasted)
         self.accepted(method=kw.pop("method", "password"), **kw)
         return self.sweeps(2)
+
+    def born(self, pid, at):
+        """La conexión nace (se ve nacer) y acaba antes de que nadie mire su /proc."""
+        book._kin_st["ears"] = frozenset({LISTENER})
+        now, self.now = self.now, at
+        book.feed(fork(LISTENER, pid))
+        self.now = now
+        book.feed(event(book.EV_EXIT, pid))
+
+    def test_asked_for_since_the_connection_was_born(self):
+        self.gave = [(self.hash.encode(), self.now - 400)]          # con más tiempo de espera del de serie
+        self.assertEqual(self.enter(lasted=500), [])
+        self.assertEqual(self.counts("crypt")["ok"], 1)
+        self.assertEqual(len(self.enter(lasted=300, pid=501)), 1)   # la respuesta es de antes: de otra conexión
+
+    def test_first_logins_after_the_probe_is_put(self):
+        put = self.now
+        with mock.patch.object(cryptprobe, "covered", lambda since: since >= put):
+            self.now += 3
+            self.assertEqual(self.enter(lasted=4), [])              # nació antes que la sonda
+            self.now += 1
+            self.assertEqual(len(self.enter(lasted=2, pid=501)), 1)
+        self.assertEqual(self.counts("crypt")["skipped"], {"noprobe": 1})
+
+    def test_a_connection_nobody_saw_begin(self):
+        self.assertEqual(self.enter(lasted=0), [])
+        self.born(501, self.now + 5)                                # otra, después, con el mismo número
+        self.assertEqual(self.enter(lasted=0, pid=501), [])
+        self.assertEqual(self.counts("crypt")["skipped"], {"unborn": 2})
+        self.connect(pid=502, start=self.now - 1)                   # aún está
+        self.assertEqual(len(self.enter(lasted=0, pid=502)), 1)
 
     def test_right_password(self):
         self.gave = [(self.hash.encode(), self.now - 1)]
         self.assertEqual(self.enter(), [])
+        self.gave = [(self.hash.encode(), self.now - 1)]
         self.assertEqual(self.enter(method="keyboard-interactive/pam", pid=501), [])
         self.assertEqual(self.counts("crypt")["ok"], 2)
 

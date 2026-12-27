@@ -36,7 +36,6 @@ KEY_SIZE, VAL_SIZE = 16, 16   # {resumen u64, tgid u32, 0} → {boot_ns u64, pad
 MAP_MAX = 4096
 KEEP_S, KEEP_BUSY_S = 600.0, 180.0
 CLEAN_S, RESCAN_S, RETRY_S = 60.0, 600.0, 600.0
-LEAD_S = 125.0            # LoginGraceTime de serie y un poco: la biblioteca responde dentro de ese rato
 HELPER_PROBE_READ_USER_STR, HELPER_KTIME_BOOT = 114, 125
 STATE = "cryptprobe.json"
 MASK = (1 << 64) - 1
@@ -381,11 +380,11 @@ def answered(field: bytes, pids: set[int] | None, since: float, got: list, until
                for dig, at, who in got)
 
 
-def covered(at: float) -> bool:
-    """¿Estaba ya puesta en todas las bibliotecas en uso, con margen, cuando ocurrió ese acceso (segundos de arranque)?"""
+def covered(since: float) -> bool:
+    """¿Se ha visto todo lo que respondieron las bibliotecas en uso desde ese momento (segundos de arranque)?"""
     if not active() or any(_key(p) != k for p, k in _live["libs"]):
         return False
-    return all(k in _live["hooks"] and _live["hooks"][k]["since"] <= at - LEAD_S for _p, k in _live["libs"])
+    return all(k in _live["hooks"] and _live["hooks"][k]["since"] <= since for _p, k in _live["libs"])
 
 
 def _clean(now: float) -> None:
