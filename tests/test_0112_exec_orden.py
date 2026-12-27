@@ -455,6 +455,74 @@ class ReadAfterTheNext(Base):
         self.assertEqual(privwatch._plain[332], privwatch._plain[300])
 
 
+
+class ItsOwnProgramAgain(Base):
+    """Un demonio sin poderes que lanza un hijo y este ejecuta otra vez el mismo programa set-uid, ya con ellos."""
+    ROOTED, opened = ReadAfterTheNext.ROOTED, ReadAfterTheNext.opened
+
+    def child(self, aux=None):
+        self.fresh()
+        privwatch._ended.clear()
+        self.now = 900 * MS
+        self.runs(300, self.su)
+        privwatch.on_exec(300, 890 * MS)
+        self.runs(330, self.su, birth=530)
+        privwatch.on_fork(300, 330, ts=950 * MS)
+        self.assertIn(330, privwatch._plain)
+        self.now = 1001 * MS
+        self.runs(330, self.su, uids=self.ROOTED, aux=aux, birth=530)
+
+    def test_a_child_that_runs_it_again_gets_its_powers(self):
+        for ns, aux in ((999 * MS, auxv(ME, 0)), (1002 * MS, auxv(ME, 0)), (999 * MS, None)):
+            with self.subTest(ns=ns, aux=aux):
+                self.child(aux)
+                self.opened(self.su, ns, pid=330, birth=530)
+                self.assertIsNone(self.uid(330))
+                self.assertEqual((privwatch.status()["in_exec"], self.why(330)), (1, None))
+                privwatch.on_exec(330, 1003 * MS)
+                self.assertEqual((self.why(330), privwatch.take()), ("suid", []))
+
+    def test_the_same_process_too(self):
+        self.child()
+        privwatch._ended[330] = 960 * MS
+        self.opened(self.su, 955 * MS, 990 * MS, pid=330, birth=530)
+        self.opened(self.su, 999 * MS, pid=330, birth=530)
+        self.assertIsNone(self.uid(330))
+        privwatch.on_exec(330, 1003 * MS)
+        self.assertEqual((self.why(330), privwatch.take()), ("suid", []))
+
+    def test_only_if_it_was_opened_again(self):
+        self.child(auxv(ME, 0))
+        self.assertEqual(self.uid(330)["kind"], "uid_elevation")
+        self.child(auxv(ME, 0))
+        privwatch._ended[330] = 960 * MS
+        self.opened(self.su, 955 * MS, pid=330, birth=530)
+        self.assertEqual(self.uid(330)["kind"], "uid_elevation")
+
+    def test_what_was_loaded_gave_nothing(self):
+        self.child(auxv(ME, ME, secure=0))
+        self.opened(self.su, 999 * MS, pid=330, birth=530)
+        self.assertEqual(self.uid(330)["kind"], "uid_elevation")
+
+    def test_without_the_end_of_that_exec(self):
+        self.child(auxv(ME, 0))
+        self.opened(self.su, 999 * MS, pid=330, birth=530)
+        self.assertIsNone(self.uid(330))
+        privwatch.on_uid(330, 0, 0, 1002 * MS)
+        self.assertEqual([f["kind"] for f in privwatch.take()], ["uid_elevation"])
+
+    def test_with_its_notice_unread_or_lost(self):
+        for read, lost in ((False, False), (True, True)):
+            with self.subTest(read=read, lost=lost), mock.patch.object(execfanwatch, "caught_up", return_value=read):
+                self.missed.return_value = lost
+                self.child(auxv(ME, 0))
+                self.assertIsNone(self.uid(330))
+                self.assertEqual(privwatch.status()["in_exec"], 1)
+                privwatch.on_exec(330, 1003 * MS)
+                self.assertEqual((self.why(330), privwatch.take()), ("suid", []))
+        self.missed.return_value = False
+
+
 class InItsPlace(ReadAfterTheNext):
     """Un programa que da poderes y pone la orden en su mismo proceso (doas, pkexec): al leer el cambio ya corre la orden."""
     def setUp(self):
