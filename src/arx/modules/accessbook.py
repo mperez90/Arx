@@ -961,17 +961,30 @@ def _serves(short: str) -> float:
     until = math.inf
     if not any((st := _stat(int(d))) and st[0] in names and (_uid(int(d)) or 0) < 1000 and not _apart(int(d))
                for d in (os.listdir("/proc") if os.path.isdir("/proc") else ()) if d.isdigit()):
-        shift, last = cryptprobe.boot_s() - time.monotonic(), []
+        shift, last, blank = cryptprobe.boot_s() - time.monotonic(), [], False
         for block in _systemctl(["ActiveState", "InactiveEnterTimestampMonotonic"], units, "external").split("\n\n"):
             got = dict(ln.partition("=")[::2] for ln in block.split("\n"))
             left = got.get("InactiveEnterTimestampMonotonic", "")
             if got.get("ActiveState") in ("inactive", "failed") and left.isdigit():
                 last.append(int(left) / 1e6 + shift if int(left) else 0.0)
+                blank = blank or not int(left)
             else:
                 last.append(math.inf)
         until = max(last)
+        if blank and until < math.inf:
+            until = max(until, _last_heard(units, shift))
     _st["served"][short] = until
     return until
+
+
+def _last_heard(units: tuple, shift: float) -> float:
+    """Lo último que anotó systemd de esas unidades en este arranque: al parar una que no está habilitada, systemd la
+    descarga y olvida cuándo fue. 0 si no anotó nada, e infinito si no hay a quién preguntar."""
+    try:
+        got = _journal(["-n", "1", "_PID=1", *(f"UNIT={u}" for u in units)])
+    except accesskeys.Late:
+        raise accesskeys.Late("external") from None
+    return math.inf if got is None else max((_mono(e) + shift if _mono(e) else math.inf for e in got), default=0.0)
 
 
 def _module(env, name: str, since: float, args: tuple = (), said=None) -> tuple[str, str]:

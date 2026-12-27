@@ -1010,7 +1010,7 @@ class PamTests(unittest.TestCase):
         self.assertEqual(self.outside(sss, packaged=()), (None, ["sss"]))
 
     def test_the_service_is_asked_and_not_its_pid_file(self):
-        def ask(show, procs=(), uid=0):
+        def ask(show, procs=(), uid=0, log=lambda argv: []):
             with mock.patch.dict(book._st, served={}), \
                     mock.patch.object(book.os, "listdir", lambda p: [str(i + 7) for i in range(len(procs))]), \
                     mock.patch.object(book.os.path, "isdir", lambda p: True), \
@@ -1018,6 +1018,7 @@ class PamTests(unittest.TestCase):
                     mock.patch.object(book, "_uid", lambda pid: uid), \
                     mock.patch.object(book, "_apart", lambda pid: False), \
                     mock.patch.object(book.cryptprobe, "boot_s", lambda: book.time.monotonic() + 10), \
+                    mock.patch.object(book, "_journal", log), \
                     mock.patch.object(book, "_systemctl", lambda *a: show):
                 return book._serves("sss")
         off = "ActiveState=inactive\nInactiveEnterTimestampMonotonic="
@@ -1027,6 +1028,13 @@ class PamTests(unittest.TestCase):
         self.assertEqual(ask(""), math.inf)                                    # aquí no contesta nadie
         self.assertEqual(ask(off + "0", ("bash", "sssd_pam")), math.inf)
         self.assertEqual(ask(off + "0", ("sssd",), uid=1000), 0)
+        # una que no está habilitada: systemd olvida cuándo paró, y se mira lo último que anotó de ella
+        heard = [{"__MONOTONIC_TIMESTAMP": "70000000"}]
+        self.assertAlmostEqual(ask(off + "0\n\n" + off + "50000000", log=lambda argv: heard), 80, places=1)
+        self.assertEqual(ask(off + "0", log=lambda argv: None), math.inf)
+        with self.assertRaises(book.accesskeys.Late) as late:
+            ask(off + "0", log=mock.Mock(side_effect=book.accesskeys.Late("nolog")))
+        self.assertEqual(late.exception.args[0], "external")
 
     def test_a_module_of_no_package_is_named_and_is_no_excuse(self):
         self.assertEqual(self.outside("auth sufficient pam_extra.so\n@include common-auth\n"), (None, ["extra"]))
