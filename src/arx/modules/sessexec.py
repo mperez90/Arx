@@ -395,8 +395,9 @@ def observe_exec(pid: int) -> None:
 def observe_exit(pid: int, code: int | None = None) -> None:
     """From the netlink reader, on every process exit: when a package run ended, and how each tool ended."""
     if _tool_runs:
-        for key in [k for k in _tool_runs if k[0] == pid and _tool_runs[k]["exit"] is None][-1:]:
-            _tool_runs[key]["exit"] = code if code is not None else -1
+        with _lock:   # note() adds and drops entries from another thread
+            for key in [k for k in _tool_runs if k[0] == pid and _tool_runs[k]["exit"] is None][-1:]:
+                _tool_runs[key]["exit"] = code if code is not None else -1
     if _boot_runs:
         with _lock:
             for key, r in _boot_runs.items():
@@ -419,7 +420,10 @@ def observe_exit(pid: int, code: int | None = None) -> None:
 
 def tracking() -> bool:
     """Is there a tool or package run whose exit matters? (the netlink reader parses exit codes only then)"""
-    return bool(_runs_by_pid) or any(r["exit"] is None for r in list(_tool_runs.values())[-64:])
+    if _runs_by_pid:
+        return True
+    with _lock:
+        return any(r["exit"] is None for r in list(_tool_runs.values())[-64:])
 
 
 def exit_of(pid, start) -> int | None:

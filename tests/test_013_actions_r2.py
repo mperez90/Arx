@@ -674,6 +674,24 @@ class WhoReally(Isolated):
         sessexec.observe_exit(70, 256)
         self.assertEqual(sessexec.exit_of(70, 1), 256)
 
+    def test_the_tools_are_only_walked_with_the_lock_taken(self):
+        import collections
+
+        class Runs(collections.OrderedDict):          # another thread adds and drops entries meanwhile
+            def __iter__(me):
+                self.assertTrue(sessexec._lock.locked())
+                return super().__iter__()
+
+            def values(me):
+                self.assertTrue(sessexec._lock.locked())
+                return super().values()
+        with mock.patch.object(sessexec, "_tool_runs", Runs([((70, 1), {"exit": None, "_m": 0.0})])), \
+                mock.patch.object(sessexec, "_runs_by_pid", {}):
+            self.assertTrue(sessexec.tracking())
+            sessexec.observe_exit(70, 0)
+            self.assertFalse(sessexec.tracking())
+            self.assertEqual(sessexec.exit_of(70, 1), 0)
+
     def test_a_service_is_listed_under_the_service_never_under_the_account_it_runs_as(self):
         w = actionlog.who_service(1000, exe="/usr/bin/x", unit="run-u5.service")
         actionlog.append([actionlog.action("file_write", w, {"path": "/etc/x"}, T0, "weak",

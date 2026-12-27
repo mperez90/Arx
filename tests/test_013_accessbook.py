@@ -21,7 +21,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 from arx import memo  # noqa: E402
 from arx.modules import accessbook as book  # noqa: E402
 from arx.modules import accesskeys as keys  # noqa: E402
-from arx.modules import baseline, cryptprobe, doors, integrity, provenance, sensors, users  # noqa: E402
+from arx.modules import baseline, burst, cryptprobe, doors, integrity, provenance, sensors, users  # noqa: E402
 
 T0 = 10_000.0
 LISTENER = 100
@@ -58,6 +58,10 @@ class World(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.dir = Path(tmp.name).resolve()
+        env = mock.patch.dict(os.environ, {"ARX_STATE_DIR": str(self.dir / "arx-state")})
+        env.start()
+        self.addCleanup(env.stop)
+        self.addCleanup(burst.reset)
         self.home = self.dir / "home"
         (self.home / ".ssh").mkdir(parents=True)
         self.now = T0
@@ -1049,6 +1053,10 @@ class LocalPamModulesTests(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.d = os.path.realpath(tmp.name)
+        env = mock.patch.dict(os.environ, {"ARX_STATE_DIR": f"{self.d}/arx-state"})
+        env.start()
+        self.addCleanup(env.stop)
+        self.addCleanup(burst.reset)
         for f in ("pam.d", "local", "opt"):
             os.makedirs(f"{self.d}/{f}")
         for f in ("local/pam_own.so", "opt/pam_named.so", "opt/pam_other.so"):

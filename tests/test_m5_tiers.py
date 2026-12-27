@@ -16,10 +16,19 @@ from unittest import mock
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
-from arx.modules import events, guard  # noqa: E402
+from arx.modules import burst, events, guard  # noqa: E402
 
 
 class NeedsFull(unittest.TestCase):
+    def setUp(self):       # las ventanas de cambios que recuerde este proceso son de otra prueba
+        burst.reset()
+        self.addCleanup(burst.reset)
+        home = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, home, ignore_errors=True)
+        p = mock.patch.object(burst, "_file", return_value=os.path.join(home, "bursts.json"))
+        p.start()
+        self.addCleanup(p.stop)
+
     def _needs(self, healthy=True, why=(), woken=(), since_full=10.0):
         with mock.patch.object(events, "check", return_value=(healthy, list(why))):
             return guard._needs_full(list(woken), time.monotonic() - since_full)

@@ -10,6 +10,7 @@ os.environ["ARX_LANG"] = "es"
 import contextlib
 import io
 import json
+import re
 import shutil
 import sys
 import tempfile
@@ -171,9 +172,19 @@ class Places(Pages):
     def test_a_database_from_before_the_pages(self):
         cid = self.approved(0)
         at = self.w.case(cid)["approved_at"]
-        with self.a.store.tx():
-            for column in ("published_at", "feed_page", "item"):
-                self.a.store.db.execute(f"ALTER TABLE cases DROP COLUMN {column}")
+        db = self.a.store.db
+        ddl = db.execute("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'cases'").fetchone()["sql"]
+        new = ("published_at INTEGER", "feed_page INTEGER", "item TEXT")
+        for column in new:
+            self.assertIn(", " + column, ddl)
+            ddl = ddl.replace(", " + column, "")
+        kept = ", ".join(r["name"] for r in db.execute("PRAGMA table_info(cases)")
+                         if r["name"] not in {c.split()[0] for c in new})
+        with self.a.store.tx():     # the table made again: DROP COLUMN needs SQLite 3.35
+            db.execute("ALTER TABLE cases RENAME TO cases_now")
+            db.execute(re.sub(r'^CREATE TABLE "?cases"?', "CREATE TABLE cases", ddl))
+            db.execute(f"INSERT INTO cases({kept}) SELECT {kept} FROM cases_now")
+            db.execute("DROP TABLE cases_now")
         path = self.a.store.db.execute("PRAGMA database_list").fetchone()["file"]
         self.a.store.db.commit()
         store = authority.Store(os.path.dirname(path))

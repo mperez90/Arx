@@ -1037,6 +1037,40 @@ class Final(Base):
             me = [x for x in ops._read()["windows"] if x["pid"] == os.getpid() and x.get("guard")][0]
             self.assertGreater(me["beat"], me["from"])       # el de ahora late
 
+    def test_a_guardian_that_leaves_closes_its_own_window(self):
+        ops = self.ops
+        self.addCleanup(ops.serve(lambda op, a: (0, []), _stop_for_tests=True))
+        st = ops._read()
+        for x in st["windows"]:
+            x.update({"from": time.time() - 40, "beat": time.time() - 15})   # su último latido, de hace rato
+        ops._write(st)
+        ops.leave()
+        w = [x for x in ops._read()["windows"] if x["pid"] == os.getpid()][0]
+        self.assertAlmostEqual(w["to"], time.time() + ops.LEAVE_S, delta=1.5)
+        self.assertFalse(ops._guardian_alive())              # la CLI ya no lo espera
+        ops._beat_window(os.getpid(), time.time())           # un latido que llegue después no la vuelve a abrir
+        self.assertEqual([x["to"] for x in ops._read()["windows"] if x["pid"] == os.getpid()], [w["to"]])
+        with mock.patch.object(ops.os, "getpid", return_value=os.getpid() + 1):   # el siguiente
+            ops._reset_for_tests()
+            self.addCleanup(ops.serve(lambda op, a: (0, []), _stop_for_tests=True))
+            old = os.getpid() - 1
+            self.assertTrue(ops.own(old, w["to"] - ops.LEAVE_S - 1))      # después de su último latido
+            self.assertFalse(ops.own(old, w["to"] + 1))
+
+    def test_a_guardian_killed_at_once_ended_when_its_unit_did(self):
+        from arx import sdbus
+        from arx.modules import hangguard
+        ops, now = self.ops, time.time()
+        beat = now - 30
+        for said, want in ((beat + 12, beat + 12), (beat - 5, beat), (now + 5, beat), (0, beat), (None, beat)):
+            got = None if said is None else {"ActiveExitTimestamp": str(int(said * 1e6))}
+            with self.subTest(said=said), mock.patch.object(hangguard, "in_service", return_value=True), \
+                    mock.patch.object(sdbus, "show", return_value=got):
+                self.assertAlmostEqual(ops._ended(beat, now), want, delta=0.001)
+        with mock.patch.object(hangguard, "in_service", return_value=False), \
+                mock.patch.object(sdbus, "show", side_effect=AssertionError):
+            self.assertEqual(ops._ended(beat, now), beat)
+
     def test_y3_local_decoys_never_follow_a_link_in_the_home(self):
         outside = os.path.join(self.tmp, "outside")
         os.makedirs(outside)

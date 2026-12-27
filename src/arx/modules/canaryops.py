@@ -10,8 +10,9 @@ Arx se reconoce por su proceso, no por su nombre ni por su intérprete:
     CLI lo hace ella y apunta su pid y una ventana corta. El guardián, al volver, descarta solo los eventos de ese pid
     dentro de esa ventana, y solo los de ANTES de su arranque (los que lee con retraso): con él en marcha, una ventana
     escrita a mano no esconde nada.
-  · El guardián apunta su pid, su arranque y su latido: lo que hizo el anterior hasta su último latido también es de
-    Arx (no hasta el arranque siguiente: muerto, su pid pudo quedar en manos de otro).
+  · El guardián apunta su pid, su arranque y su latido: lo que hizo el anterior hasta que acabó también es de Arx (no
+    hasta el arranque siguiente: muerto, su pid pudo quedar en manos de otro). Cuándo acabó lo deja dicho él al irse;
+    si murió de golpe, lo sabe systemd; y si tampoco, su último latido.
   · Fuera de su ventana, un proceso de la CLI nunca abre la llave (`may_open`): `arx status` o `arx doctor` cuentan
     los cebos de eco sin saber dónde están.
 
@@ -20,6 +21,7 @@ no puede es leer la llave o abrir un cebo sin que se vea.
 """
 from __future__ import annotations
 
+import atexit
 import base64
 import json
 import os
@@ -29,7 +31,7 @@ from contextlib import contextmanager
 
 from arx import config, sealbox
 from arx.i18n import tr
-from arx.modules import sweepwatch
+from arx.modules import sweepwatch, vitals
 
 OPS_NAME = "canary-ops.json"
 LOCK = "canary_ops"
@@ -38,6 +40,8 @@ POLL_S = 0.5           # donde no hay aviso de cambios, el guardián mira las pe
 IDLE_S = 5.0           # donde lo hay, al llegar una (cada una, en su propio hilo: Y1) y, por si acaso, cada esto
 BEAT_S = 20.0          # y apunta que sigue vivo (Y2): su ventana se cierra con su último latido, no con el arranque
 BEAT_STALE_S = 3 * BEAT_S   # sin latir esto, no corre: la CLI lo hace ella
+LEAVE_S = 2.0          # al irse, lo que aún tarda el proceso en acabar después de apuntarlo
+UNIT = "arx.service"
 RESULT_S = 900.0       # plantar en muchos hogares con el eco puede tardar
 WINDOW_MAX_S = 600.0   # la ventana de una CLI que se hizo cargo ella (si muere a medias, se cierra sola)
 KEEP_S = 8 * 86400     # el guardián puede leer eventos atrasados de días (un apagón largo)
@@ -151,6 +155,40 @@ def _beat_window(pid: int, at: float) -> None:
             if isinstance(w, dict) and w.get("guard") and w.get("pid") == pid and w.get("to") is None:
                 w["beat"] = at
         _write(st)
+
+
+def _ended(beat: float, now: float) -> float:
+    """Cuándo acabó el guardián cuyo último latido fue `beat` y que no lo dejó dicho: cuando su unidad dejó de estar en
+    marcha, si fue antes del latido siguiente que no llegó. Si no se sabe, su último latido."""
+    from arx import sdbus
+    from arx.modules import hangguard
+    try:
+        got = sdbus.show(UNIT, ("ActiveExitTimestamp",)) if hangguard.in_service() else None
+        at = int((got or {}).get("ActiveExitTimestamp") or 0) / 1e6
+    except (OSError, ValueError):
+        return beat
+    return at if beat <= at <= min(now, beat + BEAT_STALE_S) else beat
+
+
+def leave() -> None:
+    """El guardián se va: su ventana acaba con él."""
+    if not is_guardian():
+        return
+    with config.locked(LOCK):
+        st = _read()
+        mine = [w for w in st.get("windows") or [] if isinstance(w, dict) and w.get("guard") and w.get("to") is None
+                and w.get("pid") == os.getpid()]
+        for w in mine:
+            w["to"] = time.time() + LEAVE_S
+        if mine:
+            _write(st)
+
+
+def _leave_quietly() -> None:
+    try:
+        leave()
+    except Exception as _err:  # noqa: BLE001 - sin poder apuntarlo, vale lo que diga systemd
+        vitals.swallowed("canaryops.leave", _err)
 
 
 def _add_window(pid: int, start: float, end: float | None, guard: bool = False) -> None:
@@ -278,7 +316,7 @@ def serve(execute, _stop_for_tests: bool = False):
         ws = _prune(st.get("windows"), now)
         for w in ws:
             if w.get("guard") and w.get("to") is None:
-                w["to"] = float(w.get("beat") or w["from"])   # Y2: hasta su último latido, no hasta ahora
+                w["to"] = _ended(float(w.get("beat") or w["from"]), now)   # Y2: hasta que acabó, no hasta ahora
         st["windows"] = (ws + [{"pid": os.getpid(), "from": now, "to": None, "guard": True, "beat": now}])[-MAX_WINDOWS:]
         _write(st)
     stop = threading.Event()
@@ -303,6 +341,7 @@ def serve(execute, _stop_for_tests: bool = False):
     threading.Thread(target=loop, name="arx-canary-ops", daemon=True).start()
     if _stop_for_tests:
         return stop.set
+    atexit.register(_leave_quietly)
     return None
 
 
