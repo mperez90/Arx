@@ -143,6 +143,15 @@ class PuertoQueCambia(StoryBase):
         self.listening, self.start = {50123: [30]}, {30: 2}
         self.assertEqual(self.kinds("tcp 50123 local"), [])
 
+    def test_lo_que_no_se_pudo_mirar_se_vuelve_a_mirar(self):
+        pkgstory._load()["ports"].clear()
+        pkgstory._state.pop("movers", None)
+        with mock.patch.object(pkgstory, "_port", lambda target, packages: ("pending", {})):
+            self.sweep()
+        self.sweep()
+        self.restart()
+        self.assertEqual(self.kinds(), [])
+
     def test_lo_que_no_es_eso_avisa(self):
         def same_process():
             self.listening, self.start = {37711: [700]}, {700: 5}
@@ -189,8 +198,11 @@ class LaUnidadQueEjecutaUnEnlace(unittest.TestCase):
         self.assertEqual(pkgstory._program(self.link, {"containerd"}), "no")
 
     def test_un_enlace_que_se_puso_despues(self):
-        with mock.patch.object(pkgstory, "LINK_LAID_S", -1.0):
-            self.assertEqual(pkgstory._program(self.link, {"containerd"}), "no")
+        laid, lstat = os.stat(self.real).st_ctime, os.lstat
+        for after, verdict in ((60, "ok"), (3600, "no")):     # lo que tarda un paquete, y una hora después
+            with self.subTest(after), mock.patch.object(pkgstory.os, "lstat", lambda p, **k: mock.Mock(
+                    st_ctime=laid + after, st_mode=lstat(p).st_mode) if p == self.link else lstat(p, **k)):
+                self.assertEqual(pkgstory._program(self.link, {"containerd"}), verdict)
 
     def test_el_de_la_propia_instalacion_sigue_siendo_de_su_transaccion(self):
         self.assertEqual(pkgstory._program(self.link, {"kmod"}), "no")
