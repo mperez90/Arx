@@ -1339,6 +1339,9 @@ class Gate:
         self.brake = None                         # rc9 (3c): el freno en el núcleo (kbrake.Brake), si se puede
         self.brake_why: str | None = None
         self.brake_denied = 0
+        self.still = None                         # lo parado sigue parado (resumeguard.Held), si se puede
+        self.still_why: str | None = None
+        self.still_denied = 0
         self.pid = os.getpid()
         self.wake_fd = -1                         # gatefix: la señal de parar despierta al bucle (set_wakeup_fd)
         self.releasing = -1                       # el grupo de permiso mientras release lo suelta
@@ -1831,6 +1834,12 @@ class Gate:
                 self._brake_freeze(brake, pid)
             except Exception:  # noqa: BLE001 - el freno suma; el SIGSTOP ya está
                 self.counts["errors"] += 1
+        still = getattr(self, "still", None)
+        if stopped and still is not None:
+            try:
+                still.took(pid, birth or _start_of(pid))
+            except Exception:  # noqa: BLE001 - ídem
+                self.counts["errors"] += 1
         return stopped
 
     def _brake_freeze(self, brake, pid: int) -> None:
@@ -1871,6 +1880,12 @@ class Gate:
             except Exception:  # noqa: BLE001 - se cerró entre medias: ya no frena a nadie
                 self.counts["errors"] += 1
         getattr(self, "gate_stopped", set()).discard(pid)
+        still = getattr(self, "still", None)
+        if still is not None:
+            try:
+                still.let_go(pid)
+            except Exception:  # noqa: BLE001 - ídem
+                self.counts["errors"] += 1
         _sigcont(pid)
 
     def brake_sync(self) -> None:
@@ -1922,12 +1937,61 @@ class Gate:
                 self._brake_busy = False
         threading.Thread(target=work, name="arx-kbrake-load", daemon=True).start()
 
+    def still_sync(self) -> None:
+        """Carga (o suelta) lo que mantiene parado lo que Arx paró (resumeguard), en su propio hilo como el freno. En solo
+        observación Arx no para nada y no se carga."""
+        from arx.modules import resumeguard
+        want = not self.observing() and not self.root
+        if getattr(self, "_still_sig", None) == (want,) or getattr(self, "_still_busy", False):
+            return
+        self._still_sig = (want,)
+        if not want and self.still is None:
+            self.still_why = tr("off")
+            return
+        self._still_busy = True
+
+        def work():
+            try:
+                if not want:
+                    old, self.still = self.still, None
+                    if old is not None:
+                        old.close()
+                    self.still_why = tr("off")
+                    return
+                self.still_why = resumeguard.possible()
+                if self.still is not None or self.still_why is not None:
+                    return
+                try:
+                    with self._creating():
+                        self.still = resumeguard.Held(lambda told: resumeguard.Still(told), self._still_tell,
+                                                      _start_of, _proc_state)
+                    self._announce(tr("▸ gate: what Arx stops stays stopped until Arx lets it go"))
+                except (OSError, ValueError) as e:
+                    self.still_why = f"{type(e).__name__}: {str(e)[:300]}"
+                    print(tr("⚠ gate: the kernel could not take over keeping stopped processes stopped ({e}); SIGSTOP and "
+                             "the cgroup freezer as before", e=self.still_why), flush=True)
+            finally:
+                self._still_busy = False
+        threading.Thread(target=work, name="arx-still-load", daemon=True).start()
+
+    def _still_tell(self, rec: dict) -> None:
+        if rec.get("action") == "resume_denied":
+            self.still_denied += int(rec.get("n") or 0)
+            self.counts["resume_denied"] += int(rec.get("n") or 0)
+        self.queue.append(rec)
+        self.written.set()
+
     def brake_poll(self, now: float | None = None, force: bool = False) -> None:
         """Suelta lo que Arx va a reanudar (y lo confirma), frena a los descendientes de lo frenado, sigue a lo que la
         contención movió a su scope, renueva lo demás y avisa si alguien reanudó lo parado. rc12: sin nada frenado ni
         parado no hay nada que renovar ni denegaciones posibles (el núcleo solo frena lo que está en el freno); las
         peticiones de soltar llegan con `force` (su fichero cambió). Aun así, un repaso completo cada BRAKE_IDLE_S."""
         if self.brake is None:
+            if force and getattr(self, "still", None) is not None:
+                try:
+                    self._thaw_asked(None)
+                except Exception:  # noqa: BLE001 - quien lo pidió deja de esperar a su plazo
+                    self.counts["errors"] += 1
             return
         now = time.monotonic() if now is None else now
         idle = not self.brake.frozen and not getattr(self.brake, "frozen_cg", None) \
@@ -1940,11 +2004,10 @@ class Gate:
         except Exception:  # noqa: BLE001 - el freno nunca tumba el gate
             self.counts["errors"] += 1
 
-    def _brake_poll(self) -> None:
-        from arx.modules import bpflsm, kbrake
-        brake = self.brake
-        if brake is None:
-            return
+    def _thaw_asked(self, brake) -> None:
+        """Las peticiones de soltar: fuera del freno, sin retener y reanudado; después se confirman."""
+        from arx.modules import kbrake, resumeguard
+        still = getattr(self, "still", None)
         done = getattr(self, "_thaw_done", set())
         self._thaw_done = done
         reqs = kbrake.pending_thaws(done)
@@ -1952,13 +2015,23 @@ class Gate:
             pid = e.get("pid")
             # el mismo proceso de la petición (por su nacimiento): uno nuevo con el mismo pid no se suelta por error
             if isinstance(pid, int) and (e.get("start") is None or _start_of(pid) == e.get("start")):
-                brake.thaw(pid)
+                if brake is not None:
+                    brake.thaw(pid)
                 getattr(self, "gate_stopped", set()).discard(pid)
+                if still is not None:
+                    resumeguard.thaw(still, pid, e.get("start"), e.get("at"))
             done.add(e["id"])
         if reqs:
             kbrake.ack([e["id"] for e in reqs])
             live = {e.get("id") for e in kbrake.pending_thaws(set())}
             done.intersection_update(live)   # lo que ya no está en el fichero no hace falta recordarlo
+
+    def _brake_poll(self) -> None:
+        from arx.modules import bpflsm
+        brake = self.brake
+        if brake is None:
+            return
+        self._thaw_asked(brake)
         brake.refresh(lambda pid, start: os.path.exists(f"/proc/{pid}") and
                       (start is None or _start_of(pid) == start))
         roots = {p for p, r in brake.frozen.items() if not r.get("root")}
@@ -3121,6 +3194,23 @@ def _thaw_changed() -> bool:
     return False
 
 
+_blocks_stamp: list = [None]
+
+
+def _blocks_changed() -> bool:
+    """¿Cambiaron los bloqueos activos? Un stat por vuelta, solo con algo que los siga (resumeguard)."""
+    from arx.modules.response import blocking
+    try:
+        st = os.stat(blocking.BLOCKS_FILE.path())
+        now = (st.st_mtime_ns, st.st_ino, st.st_size)
+    except OSError:
+        now = None
+    if now != _blocks_stamp[0]:
+        _blocks_stamp[0] = now
+        return True
+    return False
+
+
 def _ppid(pid: int) -> int | None:
     try:
         with open(f"/proc/{pid}/stat", encoding="ascii", errors="replace", newline="\n") as f:
@@ -3751,6 +3841,7 @@ def _save_status(g: Gate) -> None:
            g.bpf is not None, g.bpf_why, len(g.kernel_cgroups()), getattr(g, "brake", None) is not None,
            getattr(g.bpf, "pinned", None), getattr(g, "bpf_pin_why", None), getattr(g, "bpf_beat_why", None),
            getattr(g, "brake_why", None), getattr(g, "brake_denied", 0),
+           getattr(g, "still", None) is not None, getattr(g, "still_why", None),
            g.apart.stamp() if getattr(g, "apart", None) is not None else None,
            content.get("load_recent"), content.get("quota"), content.get("denied"), tuple(content.get("stuck") or ()),
            g.breaks.stamp() if getattr(g, "breaks", None) is not None else None,
@@ -3780,6 +3871,7 @@ def _save_status(g: Gate) -> None:
                       "assumed": list((getattr(getattr(g, "brake", None), "off", None) or {}).get("assumed") or []),
                       "incomplete": dict((getattr(getattr(g, "brake", None), "off", None) or {}).get("incomplete") or {}),
                       "denied": getattr(g, "brake_denied", 0)},
+            "still": _still_now(g),
             # gatefix4: la barrera del núcleo contra procesos nuevos (seccomp) y los intentos que vio la de Python
             "no_processes": {"kernel": bool(_seccomp_state.get("on")), "why": _seccomp_state.get("why"),
                              "abi": _seccomp_state.get("abi"), "log": bool(_seccomp_state.get("log")),
@@ -3809,6 +3901,18 @@ def _save_status(g: Gate) -> None:
     g._saved_sig = sig   # solo ya escrito: un estado que no cupo se reintenta (P4)
 
 
+def _still_fds(g) -> list[int]:
+    s = getattr(getattr(g, "still", None), "still", None)
+    return [*s.fds, *s.links.values()] if s is not None else []
+
+
+def _still_now(g) -> dict:
+    """Lo que mantiene parado lo que Arx paró: por qué camino del núcleo, qué no cubre aquí y cuántas veces negó."""
+    s = getattr(getattr(g, "still", None), "still", None)
+    return {"on": s is not None, "why": getattr(g, "still_why", None), "how": ("lsm" if s.lsm else "fmod_ret") if s else None,
+            "missing": list(s.missing) if s else [], "told": s.told if s else None, "denied": getattr(g, "still_denied", 0)}
+
+
 SESSION_EXEC_GAP_S = 30.0
 
 
@@ -3817,7 +3921,8 @@ SESSION_EXEC_GAP_S = 30.0
 # en otro proceso, y lo deja en gate_events.jsonl; aquí, un inotify sobre su directorio y una lectura de lo nuevo.
 WAKE_ACTIONS = (b'"action": "session_exec"', b'"action": "denied"', b'"action": "pending"', b'"action": "bait"',
                 b'"action": "brake_denied"', b'"action": "kernel_code"', b'"action": "break_ask"', b'"action": "break_open"',
-                b'"action": "secrets_wait"', b'"action": "gate_gave_up"', b'"action": "kernel_switch"')
+                b'"action": "secrets_wait"', b'"action": "gate_gave_up"', b'"action": "kernel_switch"',
+                b'"action": "resume_denied"', b'"action": "resume_again"')
 # y con estas, solo se apunta qué cuentas tiene el gate (selfprotect.follow_accounts), sin barrer
 ACCOUNT_ACTIONS = (b'"action": "self_account_activated"', b'"action": "self_accounts_adopted"',
                    b'"action": "self_accounts_follow"')
@@ -4907,7 +5012,7 @@ def _run_service(cfg: dict | None = None) -> int:
         keeper.writer_health = writer.health   # Q2: lo que el guardián tiene que saber del escritor, por el socket
         # (los enlaces del freno van aparte, en brake.links: se enganchan y se sueltan según haga falta)
         keeper.extra_fds = lambda: list(getattr(g.brake, "fds", None) or []) + \
-            list((getattr(g.brake, "links", None) or {}).values()) + [
+            list((getattr(g.brake, "links", None) or {}).values()) + _still_fds(g) + [
             fd for fd in (getattr(g.bpf, k, None) for k in ("protect_fd", "denied_fd", "zones_fd", "prog_fd",
                                                               "link_fd", "hb_fd"))
             if isinstance(fd, int) and fd >= 0]
@@ -4937,6 +5042,7 @@ def _run_service(cfg: dict | None = None) -> int:
         # revisión Z2: el backend y el freno, con la autoprotección ya puesta: sus mapas nacen guardados (ver _creating)
         g.bpf_sync()
         g.brake_sync()
+        g.still_sync()
         g._bpf_pin()
 
         from arx.modules import gaterounds
@@ -5027,7 +5133,9 @@ def _run_service(cfg: dict | None = None) -> int:
                     if g.loose_from is not None:
                         keeper.cfg_refresh = True      # y el modo, con lo que ahora sabe
                 g.break_poll()
-            if g.brake is not None and _thaw_changed():   # quien espera para reanudar no espera a los 2 s
+            if g.still is not None and _blocks_changed():
+                g.still.look()
+            if (g.brake is not None or g.still is not None) and _thaw_changed():   # quien lo pidió, espera
                 with sec("gate.brake_poll(thaw)"):
                     g.brake_poll(force=True)
             if time.monotonic() - last_self >= 2.0:   # B4: quién es Arx (un guardián reiniciado tiene otro pid)
@@ -5107,6 +5215,7 @@ def _run_service(cfg: dict | None = None) -> int:
                 g.cfg = cfg_now
                 g.load_policy()
                 g.brake_sync()
+                g.still_sync()
                 keeper.sync(g.cfg)
                 if new_mode == "off" and g.mode != "off":
                     # apagado el bloqueo previo: las marcas de zonas se quitan empezando de nuevo (solo ficheros)
@@ -5157,12 +5266,15 @@ def _run_service(cfg: dict | None = None) -> int:
         _decided_to_leave(g)
         # el backend y el freno, a la vez que lo del Keeper: soltar cada enlace del núcleo espera un periodo de gracia, y
         # en serie se sumaban (close_together)
+        still, g.still = g.still, None
         brake, g.brake = g.brake, None   # al salir, el estado dice que ya no hay freno (nadie espera su confirmación)
         early = []
         if g.bpf is not None:
             early.append(("backend", lambda: g.bpf_exit(reason)))
         if brake is not None:
             early.append(("brake", brake.close))
+        if still is not None:
+            early.append(("still", still.close))
         side = threading.Thread(target=selfprotect.close_together, args=(early, clock), name="arx-close", daemon=True)
         try:
             side.start()
@@ -5896,6 +6008,25 @@ def findings(events: list[dict] | None = None) -> list[dict]:
                 "why": tr("a stopped encryptor only writes again if someone sends it SIGCONT or thaws its cgroup: an "
                           "accomplice, or someone with its account")}
             continue
+        if action == "resume_denied":   # resumeguard: alguien quiso reanudar o depurar lo que Arx paró
+            pids = ", ".join(map(str, e.get("pids") or []))
+            groups[("resume_denied", e.get("uid"))] = {
+                "kind": "self_tamper", "sev": "high", "fp_key": f"gate|resume_denied|{e.get('uid')}|{pids}",
+                "detail": tr("the kernel denied {n} attempts to resume or trace processes Arx had stopped (pid {p}); the "
+                             "last one came from pid {by}, account {who}", n=e.get("n"), p=pids, by=e.get("by"),
+                             who=_account_name(e.get("uid"))),
+                "why": tr("they stay stopped. If it was you, let them go with: sudo arx undo; if not, look at what that "
+                          "account is running")}
+            continue
+        if action == "resume_again":   # resumeguard: el propio núcleo lo reanuda (un temporizador suyo) y el gate lo para
+            pids = ", ".join(map(str, e.get("pids") or []))
+            groups[("resume_again", pids)] = {
+                "kind": "self_tamper", "sev": "high", "fp_key": f"gate|resume_again|{pids}",
+                "detail": tr("a process Arx had stopped (pid {p}) was resumed {n} times and Arx stopped it again each time",
+                             n=e.get("n"), p=pids),
+                "why": tr("it had arranged beforehand to be resumed: look at what it is (sudo arx blocks) and end it, or let "
+                          "it go with: sudo arx undo")}
+            continue
         if action == "bait":   # rc8: alguien abrió un cebo contra ransomware
             f = _bait_finding(e)
             if f:
@@ -6239,7 +6370,7 @@ def _release_if_known(e: dict) -> bool:
     if e.get("start") is not None and _start_of(pid) != e.get("start"):
         return True   # ya no es el mismo proceso: nada que soltar
     from arx.modules import kbrake
-    kbrake.request_thaw([pid])   # primero fuera del freno (lo confirma el gate), después SIGCONT
+    kbrake.request_thaw([pid], {str(pid): e.get("start")})   # primero fuera del freno (lo confirma el gate), después SIGCONT
     _sigcont(pid, e.get("start") if isinstance(e.get("start"), int) else None)
     return True
 

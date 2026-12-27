@@ -37,7 +37,7 @@ sys.path[:0] = [os.path.join(HERE, "..", "src"), HERE]
 import test_0112_crear_en_el_nucleo as made  # noqa: E402
 from arx import cgroupfs, config  # noqa: E402
 from arx.modules import (bindtrace, bpflsm, dnsasked, kbrake, kguard, kshield, modguard, origin, ownmark,  # noqa: E402
-                         piprun, procguard, readerlog, smbprobe, sysctlguard, unitchain, webopen)
+                         piprun, procguard, readerlog, resumeguard, smbprobe, sysctlguard, unitchain, webopen)
 
 PINS = "/sys/fs/bpf/arx-load-test"
 CGROUP2 = next((p for p in ("/sys/fs/cgroup/unified", "/sys/fs/cgroup") if os.path.isdir(p)), None)     # híbrido o solo él
@@ -60,6 +60,7 @@ COVERED = {
     ("modules/kshield.py", "ValuableBrake"): "test_tree_brake",
     ("modules/modguard.py", "ModGuard"): "test_module_guard",
     ("modules/kbrake.py", "Brake"): "test_brake",
+    ("modules/resumeguard.py", "Still"): "test_still",
     ("modules/bindtrace.py", "BindTrace"): "test_bind_trace",
     ("modules/dnsasked.py", "Asked"): "test_dns_asked",
     ("modules/readerlog.py", "ReaderLog"): "test_reader_log",
@@ -718,6 +719,11 @@ class EveryProgram(unittest.TestCase):
             for hook, fd in zip(br.hooks, br.progs):
                 if hook not in br.links:     # el de cada escritura se engancha solo con alguien congelado
                     os.close(bpflsm.attach(fd))
+
+    def test_still(self):
+        with self.every("arx_still_kill", "arx_still_sigio", "arx_still_trace", "arx_still_told"):
+            still = self.closing(resumeguard.Still(lambda pid, birth: None))
+            self.assertEqual((still.missing, still.told, sorted(still.links)), ([], None, ["kill", "sigio", "told", "trace"]))
 
     def test_bind_trace(self):
         with self.every("arx_bind"):

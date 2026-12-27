@@ -568,6 +568,10 @@ def cmd_status(args: argparse.Namespace) -> int:
         print(tr("  kernel brake   on (bpf-lsm, {n} hooks) · {d} writes denied", n=len(brake.get("hooks") or []),
                  d=brake.get("denied", 0)) if brake.get("on") else
               tr("  kernel brake   not available: {why}", why=str(brake.get("why") or "—")[:120]))
+    still = (gst.get("still") or {}) if isinstance(gst, dict) else {}
+    if still.get("on") or still.get("why"):   # resumeguard: lo que Arx paró sigue parado hasta que lo suelte
+        print(tr("  kept stopped   on · {d} attempts to resume denied", d=still.get("denied", 0)) if still.get("on") else
+              tr("  kept stopped   not in the kernel: {why}", why=str(still.get("why") or "—")[:120]))
     from arx.modules import smbwatch
     if smbwatch.served():   # T7 (quinta revisión de detección): si los rechazos de Samba se cuentan dentro de smbd
         from arx.modules import smbprobe

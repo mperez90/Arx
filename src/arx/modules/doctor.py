@@ -1459,11 +1459,15 @@ def check_kshield(c: dict) -> dict:
     """El escudo del núcleo (kguard, kshield y su linaje) según el gate: si un programa que este núcleo admite no cargó
     (el verificador lo rechazó, un enlace que no engancha), se dice cuál y por qué; no basta con que el gate esté vivo."""
     from arx.modules import kcover, selfprotect
-    brake = ((config.read_json(config.state_dir() / "gate_state.json", {}) or {}).get("brake") or {})
+    gst = config.read_json(config.state_dir() / "gate_state.json", {}) or {}
+    brake, still = gst.get("brake") or {}, gst.get("still") or {}
     note = (" · " + tr("kernel brake: this kernel's BTF does not name {args}; it uses their usual place",
                        args=", ".join(str(a) for a in brake["assumed"][:4]))) if brake.get("assumed") else ""
     lack = [tr("kernel brake: this kernel has the {h} hook but not what Arx reads from it ({what})", h=h, what=str(w)[:120])
             for h, w in sorted((brake.get("incomplete") or {}).items())]
+    if still.get("missing"):
+        lack.append(tr("keeping stopped processes stopped: this kernel lacks the hooks {h}",
+                       h=", ".join(map(str, still["missing"]))))
     note += "".join(" · " + x for x in lack)
     level, fix = (WARN, tr("send this report (arx doctor --json)")) if lack else (OK, "")
     st = selfprotect.ask_gate({"op": "status"}) or {}

@@ -6957,6 +6957,28 @@ ES = {
         "el freno del núcleo negó {n} escrituras a procesos que Arx había parado por ransomware (pid {p}): algo los reanudó",
     "a stopped encryptor only writes again if someone sends it SIGCONT or thaws its cgroup: an accomplice, or someone with its account":
         "un cifrador parado solo vuelve a escribir si alguien le manda SIGCONT o descongela su cgroup: un cómplice, o alguien con su cuenta",
+    "▸ gate: what Arx stops stays stopped until Arx lets it go":
+        "▸ gate: lo que Arx para sigue parado hasta que Arx lo suelte",
+    "⚠ gate: the kernel could not take over keeping stopped processes stopped ({e}); SIGSTOP and the cgroup freezer as before":
+        "⚠ gate: el núcleo no pudo encargarse de mantener parado lo parado ({e}); SIGSTOP y el congelador de cgroups, como antes",
+    "this kernel has no BTF or no bpf() for this machine":
+        "este núcleo no trae BTF o no tiene bpf() para esta máquina",
+    "this kernel's BTF lacks what keeping stopped processes stopped needs":
+        "al BTF de este núcleo le falta lo necesario para mantener parado lo parado",
+    "  kept stopped   on · {d} attempts to resume denied":
+        "  sigue parado   activo · {d} intentos de reanudar negados",
+    "  kept stopped   not in the kernel: {why}":
+        "  sigue parado   no en el núcleo: {why}",
+    "keeping stopped processes stopped: this kernel lacks the hooks {h}":
+        "mantener parado lo parado: a este núcleo le faltan los ganchos {h}",
+    "the kernel denied {n} attempts to resume or trace processes Arx had stopped (pid {p}); the last one came from pid {by}, account {who}":
+        "el núcleo negó {n} intentos de reanudar o depurar procesos que Arx había parado (pid {p}); el último, del pid {by}, cuenta {who}",
+    "they stay stopped. If it was you, let them go with: sudo arx undo; if not, look at what that account is running":
+        "siguen parados. Si fuiste tú, suéltalos con: sudo arx undo; si no, mira qué está ejecutando esa cuenta",
+    "a process Arx had stopped (pid {p}) was resumed {n} times and Arx stopped it again each time":
+        "un proceso que Arx había parado (pid {p}) se reanudó {n} veces y Arx lo volvió a parar cada vez",
+    "it had arranged beforehand to be resumed: look at what it is (sudo arx blocks) and end it, or let it go with: sudo arx undo":
+        "había dejado preparado que lo reanudaran: mira qué es (sudo arx blocks) y termínalo, o suéltalo con: sudo arx undo",
     "account {user} opened new connections to {h} machines (and {p} ports of {top}) in {s} s: it is looking for where to jump ({sample})":
         "la cuenta {user} abrió conexiones nuevas a {h} máquinas (y a {p} puertos de {top}) en {s} s: busca adónde saltar ({sample})",
     "no account of a person connects to dozens of machines or ports in two minutes: that is a scan or a password sprayer running under it (lateral movement)":

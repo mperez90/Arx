@@ -260,6 +260,7 @@ def _block_record_wall(finding: dict, revert: dict, ttl_min: int | None, now, de
             **({"cause": {"set": finding["set"], "item": str(finding["item"])}}
                if finding.get("set") and finding.get("item") is not None else {}),
             "applied_at": _base._iso(now),
+            "applied_t": now.timestamp(),
             "expires_at": None if ttl_min is None else _base._iso(now + timedelta(minutes=ttl_min)),
             # 03-H5: hasta cuándo lo guarda el kernel por su cuenta (Arx lo renueva mientras siga vigente)
             **({"native_until": _base._iso(now + timedelta(minutes=_base.LONG_NATIVE_MIN))}
@@ -661,7 +662,7 @@ def ensure_permanent(now=None) -> int:
         back = [e for e in perm if repr(e["revert"]) not in have]
         for e in back:
             blocks.append({**{k: v for k, v in e.items() if k != "exp_o"}, "decision": "permanent",
-                           "applied_at": _base._iso(now), "expires_at": None,
+                           "applied_at": _base._iso(now), "applied_t": now.timestamp(), "expires_at": None,
                            "restored_from": "permanent"})
         if back:
             _save_blocks(blocks)

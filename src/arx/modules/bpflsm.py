@@ -793,6 +793,8 @@ PROGRAM_COVERS = {
     "arx_self_cgf": "freezing, killing or limiting Arx through its cgroups", "arx_self_own": "Arx's own sealed files",
     "arx_self_tpm": "the TPM Arx seals with", "arx_self_mkdir": "cgroups created inside Arx's",
     "arx_self_mount": "mounts over Arx's cgroup tree", "arx_self_move_m": "mounts moved over Arx's cgroup tree",
+    "arx_still_kill": "resuming what Arx stopped", "arx_still_sigio": "resuming what Arx stopped",
+    "arx_still_trace": "tracing what Arx stopped", "arx_still_told": "noticing at once that what Arx stopped was resumed",
     "arx_self_attr": "changes to the times of Arx's cgroups", "arx_cgmv": "Arx's processes moved out of their cgroup",
 }
 

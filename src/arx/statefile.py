@@ -234,6 +234,7 @@ _ENTRIES = (
     StateFile("journal-sshd.fresh", "sensors", shape="text"),
     StateFile("kbrake-acked.json", "kbrake", lock="kbrake"),
     StateFile("kbrake-frozen.json", "kbrake"),
+    StateFile("kbrake-still.json", "kbrake"),
     StateFile("kbrake-thaw.json", "kbrake", lock="kbrake"),
     StateFile("kcover-fcaps.json", "selfprotect"),
     StateFile("kcover.json", "kcover"),
