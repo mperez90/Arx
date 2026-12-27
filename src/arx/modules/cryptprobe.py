@@ -197,8 +197,8 @@ def stop(why: str = "notneeded") -> None:
         _note(why)
 
 
-def _child(path: str, nr: int, word: str):
-    return runcmd.run([sys.executable, "-I", "-c", CHILD, path, str(nr), word], timeout=30, capture_output=True,
+def _child(path: str, nr: int, sample: str):
+    return runcmd.run([sys.executable, "-I", "-c", CHILD, path, str(nr), sample], timeout=30, capture_output=True,
                       text=True, check=False)
 
 
@@ -208,6 +208,7 @@ def _safe(path: str, off: int) -> tuple[str | None, dict]:
     import shutil
     import tempfile
     from arx.modules import smbprobe as s
+    from arx.modules import treeops
     if s.risk(None):
         return "shstk", {}
     kernel = {"kernel": platform.release()}
@@ -230,7 +231,7 @@ def _safe(path: str, off: int) -> tuple[str | None, dict]:
         if fd is not None:
             os.close(fd)
         if d:
-            shutil.rmtree(d, ignore_errors=True)
+            treeops.rmtree(d, ignore_errors=True)
     if r.returncode != 0 and r.returncode not in s.KILLED:
         return "untested", kernel
     st = status()

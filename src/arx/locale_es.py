@@ -17400,7 +17400,7 @@ ES = {
     "in this kernel ({kernel}) a return probe could stop a program with a system call filter":
         "en este núcleo ({kernel}) una sonda de vuelta podría parar un programa con un filtro de llamadas al sistema",
     "it could not be checked that the probe is safe in this kernel ({kernel})":
-        "no se pudo comprobar que la sonda sea segura en este núcleo ({kernel})",
+        "sin poder comprobar que la sonda sea segura en este núcleo ({kernel})",
     "the kernel did not accept it: {error}": "el núcleo no la aceptó: {error}",
     "its own check did not see the answer it was waiting for": "su propia prueba no vio la respuesta que esperaba",
     "sshd does not accept passwords": "sshd no acepta contraseñas",
@@ -17433,7 +17433,7 @@ ES = {
     "the password library was not being watched at that moment":
         "en ese momento no se vigilaba la biblioteca de contraseñas",
     "another module of PAM can accept that login": "otro módulo de PAM puede aceptar ese acceso",
-    "the PAM configuration of sshd could not be understood": "no se pudo interpretar la configuración PAM de sshd",
+    "the PAM configuration of sshd could not be understood": "la configuración PAM de sshd no se pudo interpretar",
     "the stored password is of a kind the library does not check":
         "la contraseña guardada es de un tipo que la biblioteca no comprueba",
     "too many at once": "demasiados a la vez",

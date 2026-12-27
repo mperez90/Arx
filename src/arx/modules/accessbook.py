@@ -89,10 +89,12 @@ _inbox: deque = deque(maxlen=INBOX_MAX)     # lo que dejan los lectores: (qué, 
 _seen: OrderedDict = OrderedDict()          # sesiones del núcleo ya miradas (solo el lector del conector)
 _sshd_user: dict = {"at": None, "uid": None}
 
+
 def _fresh() -> dict:
     return {"born": None, "weak": OrderedDict(), "conns": OrderedDict(), "pending": deque(),
             "crypt": deque(), "recent": deque(maxlen=ACCESS_MAX), "dedup": OrderedDict(), "mark": None, "lost": 0,
             "probe_at": None, "probe": False, "saved": None, "limits": None, "lost_seen": None, "lost_at": None,
+            "ears": None,
             "counts": {r: {"ok": 0, "bad": 0, "skipped": {}} for r in RULES}}
 
 
@@ -408,7 +410,7 @@ def _write_mark(token: str) -> bool:
         with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM | getattr(socket, "SOCK_CLOEXEC", 0)) as s:
             s.settimeout(1.0)
             s.connect("/dev/log")
-            s.send(f"<86>{IDENT}[{os.getpid()}]: checking that logins are being recorded {token}".encode())
+            s.send(b"<86>%s[%d]: checking that logins are being recorded %s" % (IDENT.encode(), os.getpid(), token.encode()))
         return True
     except OSError:
         return False
@@ -443,8 +445,10 @@ def _mono(e: dict) -> float:
 def _oldest() -> float | None:
     """El momento (monotónico) de lo más antiguo que conserva el journal de este arranque."""
     try:
-        p = subprocess.Popen([runcmd.tool("journalctl") or "journalctl", "-q", "--no-pager", "-o", "json", "-b",
-                              "--system"], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL)
+        argv = ["journalctl", "-q", "--no-pager", "-o", "json", "-b", "--system"]
+        exe, env = runcmd.prepare(argv)
+        p = subprocess.Popen(argv, executable=exe, env=env, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                             stdin=subprocess.DEVNULL)
     except OSError:
         return None
     timer = threading.Timer(10, p.kill)
@@ -802,12 +806,12 @@ def _unix_in(stack: list) -> bool:
     return any(_unix_in(e[1]) if e[0] == "sub" else "pam_unix" in e[3] for e in stack)
 
 
-def outside_authority(env=None) -> tuple[str | None, list[str]]:
+def outside_authority(env=None, opts: tuple = ()) -> tuple[str | None, list[str]]:
     """(por qué un acceso con contraseña puede no pasar por libcrypt, o None; los módulos que no puso ningún paquete)."""
     from arx.modules import doors
     env = env or doors.Env()
-    cfg = accesskeys.effective()
-    if accesskeys.says("kerberosauthentication") - {"no"} or \
+    cfg = accesskeys.effective(opts)
+    if accesskeys.says("kerberosauthentication", opts) - {"no"} or \
             accesskeys.value(cfg, "kerberosauthentication", "no") != "no":
         return "external", []
     if cfg is None:
@@ -848,13 +852,16 @@ def _judge_crypt(now: float) -> list[dict]:
             got = cryptprobe.answers()
         except OSError:
             got = None
-    outside = None
     for a in ready:
         strange: list = []
         verdict = _crypt_verdict(a, got)
         if verdict == "bad":
-            outside = outside or outside_authority()
-            verdict, strange = outside[0] or "bad", outside[1]
+            options, doubt = _running_options(a)
+            verdict = doubt or verdict
+            for opts in options:
+                why, names = outside_authority(opts=opts)
+                verdict = why or verdict
+                strange += [n for n in names if n not in strange]
         if verdict == "bad" and not cryptprobe.self_test():
             verdict = "noprobe"
         _count("crypt", verdict)
@@ -878,7 +885,7 @@ def _crypt_verdict(a: dict, got: list | None) -> str:
     if a["source"] == "file":
         return "unverified"
     try:
-        changed = os.stat("/etc/shadow").st_ctime
+        changed = max(os.stat("/etc/shadow").st_ctime, _pam_time())
     except OSError:
         return "notlocal"
     if changed >= a["at"] + a["offset"] - accesskeys.MARGIN_S:
@@ -886,18 +893,47 @@ def _crypt_verdict(a: dict, got: list | None) -> str:
     return "clock" if abs(time.time() - cryptprobe.boot_s() - a["offset"]) > 1 else "bad"
 
 
+def _pam_time() -> float:
+    """La última vez que cambió la configuración de PAM, que cada acceso lee de nuevo."""
+    newest = 0.0
+    try:
+        for e in os.scandir("/etc/pam.d"):
+            newest = max(newest, e.stat().st_ctime)
+    except OSError:
+        pass
+    return newest
+
+
+def _in_use(now: float) -> list[tuple]:
+    """Las opciones de cada sshd en marcha. Se vuelven a mirar cada diez minutos, si uno acabó o si acepta otro."""
+    ears = _st["ears"]
+    if ears is not None:
+        known = {p for p, _s, _t in ears[1]}
+        births = {p: (_stat(p) or (0, 0, -1))[2] / CLK for p in known}
+        if now - ears[0] >= 600 or any(births[p] != s for p, s, _t in ears[1]) or \
+                any(c["listener"] not in known | {None} for c in _st["conns"].values()):
+            ears = None
+    if ears is None:
+        ears = _st["ears"] = (now, _listeners())
+    return list(dict.fromkeys(accesskeys.options(t)[0] for _p, _s, t in ears[1])) or [()]
+
+
 def _probe(now: float) -> None:
     """La sonda, solo mientras sshd acepte contraseñas."""
     if _st["probe_at"] is None or now - _st["probe_at"] >= 60:
         _st["probe_at"] = now
-        cfg = accesskeys.effective()
-        words = ("passwordauthentication", "kbdinteractiveauthentication", "challengeresponseauthentication")
-        _st["probe"] = cfg is None or any(accesskeys.value(cfg, w, "no") == "yes" for w in words) or \
-            any("yes" in accesskeys.says(w) for w in words)
+        _st["probe"] = any(_passwords(opts) for opts in _in_use(now))
     if _st["probe"]:
         cryptprobe.ensure()
     else:
         cryptprobe.stop()
+
+
+def _passwords(opts: tuple) -> bool:
+    cfg = accesskeys.effective(opts)
+    words = ("passwordauthentication", "kbdinteractiveauthentication", "challengeresponseauthentication")
+    return cfg is None or any(accesskeys.value(cfg, w, "no") == "yes" or "yes" in accesskeys.says(w, opts)
+                              for w in words)
 
 
 # --- los hallazgos ---

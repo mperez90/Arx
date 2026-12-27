@@ -5,6 +5,7 @@ import base64
 import hashlib
 import os
 import struct
+import sys
 import tempfile
 import time
 import unittest
@@ -12,6 +13,7 @@ from pathlib import Path
 from unittest import mock
 
 os.environ["ARX_LANG"] = "es"
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
 from arx.modules import accessbook as book  # noqa: E402
 from arx.modules import accesskeys as keys  # noqa: E402
@@ -462,7 +464,7 @@ class CryptTests(World):
                   mock.patch.object(cryptprobe, "answers", lambda: list(self.gave)),
                   mock.patch.object(cryptprobe, "answered", lambda f, pids, since, got, until=None: any(
                       f == g and since <= at <= until for g, at in got)),
-                  mock.patch.object(book, "outside_authority", lambda env=None: self.outside)):
+                  mock.patch.object(book, "outside_authority", lambda env=None, opts=(): self.outside)):
             p.start()
             self.addCleanup(p.stop)
 
@@ -502,6 +504,19 @@ class CryptTests(World):
         self.assertEqual(self.enter(pid=505), [])
         self.assertEqual(self.counts("crypt")["skipped"], {"external": 1, "noprobe": 1, "changed": 1, "notlocal": 1,
                                                            "unverified": 1, "form": 1})
+
+    def test_probe_follows_the_options_of_the_running_sshd(self):
+        asked = []
+        with mock.patch.object(keys, "effective", lambda opts=(), *a: {
+                "passwordauthentication": ["yes" if opts else "no"]}), \
+                mock.patch.object(cryptprobe, "ensure", lambda now=None: asked.append("on")), \
+                mock.patch.object(cryptprobe, "stop", lambda why="": asked.append("off")):
+            book.sweep()
+            self.procs[LISTENER].update(start=60.0, title="sshd: /usr/sbin/sshd -o PasswordAuthentication=yes "
+                                                          "[listener] 0 of 10-100 startups")
+            self.now += 61
+            book.sweep()
+        self.assertEqual(asked, ["off", "on"])
 
     def test_status_lines(self):
         self.gave = [(self.hash.encode(), self.now - 1)]
