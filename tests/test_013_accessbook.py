@@ -1,0 +1,553 @@
+"""0.1.3 · libro de accesos (B50): cada acceso por SSH, entre lo que dice sshd, lo que ve el núcleo y lo que responde
+la biblioteca de contraseñas. Aquí, con un /proc, un registro y una configuración de mentira: lo que cuadra calla, lo que
+no se puede comprobar se cuenta y solo dos fuentes sanas que se contradicen dan un hallazgo."""
+import base64
+import hashlib
+import os
+import struct
+import tempfile
+import time
+import unittest
+from pathlib import Path
+from unittest import mock
+
+os.environ["ARX_LANG"] = "es"
+
+from arx.modules import accessbook as book  # noqa: E402
+from arx.modules import accesskeys as keys  # noqa: E402
+from arx.modules import cryptprobe, doors, integrity, sensors, users  # noqa: E402
+
+T0 = 10_000.0
+LISTENER = 100
+BLOB = base64.b64encode(b"\0\0\0\x0bssh-ed25519\0\0\0\x20" + b"k" * 32).decode()
+BLOB2 = base64.b64encode(b"\0\0\0\x0bssh-ed25519\0\0\0\x20" + b"q" * 32).decode()
+
+
+def fingerprint(blob):
+    return "SHA256:" + base64.b64encode(hashlib.sha256(base64.b64decode(blob)).digest()).decode().rstrip("=")
+
+
+FP, FP2 = fingerprint(BLOB), fingerprint(BLOB2)
+
+
+def event(what, pid, uid=0):
+    data = struct.pack("=IIII", pid, pid, uid, uid) if what == book.EV_UID else struct.pack("=II", pid, pid)
+    body = struct.pack("=IIIIHH", 1, 1, 0, 0, 40, 0) + struct.pack("=IIQ", what, 0, 0) + data.ljust(24, b"\0")
+    return struct.pack("=IHHII", 16 + len(body), 3, 0, 0, 0) + body
+
+
+class World(unittest.TestCase):
+    """Un servidor de mentira: procesos {pid: {comm, ppid, start, ses, uid, title, sshd, box}} y un registro."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.dir = Path(tmp.name).resolve()
+        self.home = self.dir / "home"
+        (self.home / ".ssh").mkdir(parents=True)
+        self.now = T0
+        self.epoch = time.time() - T0
+        for mod in (book, keys):
+            clock = mock.Mock(wraps=time)
+            clock.time = self.wall
+            p = mock.patch.object(mod, "time", clock)
+            p.start()
+            self.addCleanup(p.stop)
+        self.procs = {LISTENER: dict(comm="sshd", ppid=1, start=50.0, ses=None, uid=0, sshd=True,
+                                     title="sshd: /usr/sbin/sshd -D [listener] 0 of 10-100 startups")}
+        self.accounts = [{"name": n, "uid": u, "gid": u, "home": h, "shell": "/bin/bash"} for n, u, h in (
+            ("root", 0, str(self.dir / "root")), ("ana", 1000, str(self.home)), ("sshd", 74, "/run/sshd"))]
+        (self.dir / "root").mkdir()
+        self.cfg = {"authorizedkeysfile": [".ssh/authorized_keys"], "usepam": ["yes"], "passwordauthentication": ["no"],
+                    "kbdinteractiveauthentication": ["no"], "loglevel": ["INFO"]}
+        self.journal, self.marks = [], []
+        self.conf = self.dir / "sshd_config"
+        self.conf.write_text("UsePAM yes\n")
+        self.old(self.conf)
+        self.limits = {"burst": 10000, "every": 30.0, "quiet": False}
+        for obj, name, new in (
+                (book, "_stat", self._stat), (book, "_session", lambda p: self.procs.get(p, {}).get("ses")),
+                (book, "_uid", lambda p: self.procs.get(p, {}).get("uid")),
+                (book, "_title", lambda p: self.procs.get(p, {}).get("title", "")),
+                (book, "_is_sshd", lambda p: self.procs.get(p, {}).get("sshd", False)),
+                (book, "_apart", lambda p: self.procs.get(p, {}).get("box", False)),
+                (book, "_write_mark", self._mark), (book, "_journal", self._journal),
+                (book, "_oldest", lambda: self.oldest), (book, "_limits", lambda: dict(self.limits)),
+                (book, "_listeners", self._listeners), (cryptprobe, "boot_s", lambda: self.now),
+                (cryptprobe, "ensure", lambda now=None: True), (cryptprobe, "stop", lambda why="": None),
+                (cryptprobe, "lost", lambda: 0), (sensors, "journald", lambda: True),
+                (sensors, "sshd_exes", lambda: ["/usr/sbin/sshd"]), (sensors, "AUTH_LOGS", [str(self.dir / "auth.log")]),
+                (users, "read_passwd", lambda root="": self.accounts), (integrity, "SSHD_CONFIG", str(self.conf)),
+                (integrity, "SSHD_DIR", str(self.dir)), (keys, "effective", lambda *a, **k: self.cfg)):
+            p = mock.patch.object(obj, name, new)
+            p.start()
+            self.addCleanup(p.stop)
+        self.oldest = 0.0
+        self.mark_lands = True
+        book.reset()
+        self.addCleanup(book.reset)
+        book._start()
+        self.now += 1000
+
+    def wall(self):
+        return self.epoch + self.now
+
+    def old(self, *paths):
+        """Escritos hace rato (el ctime no se puede fijar: se adelanta el margen de los que se miran)."""
+        if not hasattr(self, "ages"):
+            self.ages, self.wrote = set(), {}       # sin apuntar, escrito ahora mismo
+            real_stat, real_lstat = os.stat, os.lstat
+
+            def aged(real):
+                def look(path, *a, **k):
+                    st = real(path, *a, **k)
+                    if not str(path).startswith(str(self.dir)):
+                        return st
+                    moved = -9999 if str(path) in self.ages else self.wrote.get(str(path), self.now - T0)
+                    return mock.Mock(wraps=st, st_mode=st.st_mode, st_ctime=st.st_ctime + moved, st_uid=st.st_uid,
+                                     st_mtime=st.st_mtime + moved, st_size=st.st_size, st_ino=st.st_ino,
+                                     st_dev=st.st_dev, st_gid=st.st_gid)
+                return look
+            fake = mock.Mock(wraps=os)
+            fake.path, fake.sep, fake.stat, fake.lstat = os.path, os.sep, aged(real_stat), aged(real_lstat)
+            p = mock.patch.object(keys, "os", fake)
+            p.start()
+            self.addCleanup(p.stop)
+        self.ages |= {str(p) for p in paths}
+
+    def _stat(self, pid):
+        p = self.procs.get(pid)
+        return p and (p["comm"], p["ppid"], int(p["start"] * book.CLK))
+
+    def _listeners(self):
+        return [(p, d["start"], d["title"]) for p, d in self.procs.items() if "[listener]" in d["title"]]
+
+    def _mark(self, token):
+        self.marks.append(token)
+        if self.mark_lands:
+            self.log(1, f"checking that logins are being recorded {token}")
+        return True
+
+    def mono(self, boot):
+        return boot - self.now + time.monotonic()
+
+    def log(self, pid, msg, at=None, **more):
+        self.journal.append({"_PID": str(pid), "_UID": "0", "MESSAGE": msg, "at": self.now if at is None else at, **more})
+
+    def _journal(self, argv, timeout=0):
+        want = {a.partition("=")[2] for a in argv if a.startswith("_PID=")}
+        if "-n" in argv and not want:
+            return [{**e, "__MONOTONIC_TIMESTAMP": self.mono(e["at"]) * 1e6} for e in self.journal][-int(argv[-1]):]
+        return [{**e, "__MONOTONIC_TIMESTAMP": self.mono(e["at"]) * 1e6} for e in self.journal
+                if e["_PID"] in want or "checking" in e["MESSAGE"] or "MESSAGE_ID" in e]
+
+    def connect(self, pid=500, uid=1000, ses=7, listener=LISTENER, tell=True, start=None):
+        """Lo que se ve de un acceso normal: nace el sshd de la conexión, se identifica y nace el de la cuenta."""
+        start = self.now if start is None else start
+        base = dict(comm="sshd", start=start, sshd=True)
+        self.procs[pid] = {**base, "ppid": listener or 1, "ses": None, "uid": 0, "title": "sshd: ana [priv]"}
+        if tell:
+            book.feed(event(book.EV_SID, pid))
+        self.procs[pid]["ses"] = ses
+        self.procs[pid + 1] = {**base, "ppid": pid, "ses": ses, "uid": uid, "title": "sshd: ana@pts/0"}
+        if tell:
+            book.feed(event(book.EV_UID, pid + 1, uid) if uid else event(book.EV_SID, pid + 1))
+
+    def accepted(self, pid=500, user="ana", method="publickey", fp=FP, cert=None, at=None, port=4000, **kw):
+        at = self.now if at is None else at
+        text = f"Accepted {method} for {user} from 192.0.2.7 port {port} ssh2"
+        self.log(pid, text, at)
+        a = {"user": user, "origin": "192.0.2.7", "port": port, "method": method, "key_type": "ED25519",
+             "fingerprint": fp if method == "publickey" else None, "cert": cert}
+        kw = {"pid": pid, "mono": self.mono(at), "wall": self.wall() - (self.now - at), **kw}
+        book.note_access(a, kw.pop("source", "journal"), **kw)
+
+    def sweeps(self, n=4, step=6.0):
+        out = []
+        for _ in range(n):
+            out += book.sweep()
+            self.now += step
+        return out
+
+    def counts(self, rule):
+        return book._st["counts"][rule]
+
+    def authorize(self, text, name="authorized_keys"):
+        path = self.home / ".ssh" / name
+        path.write_text(text)
+        self.old(path, path.parent)
+        return path
+
+
+class CoreTests(World):
+    def test_recorded_login_matches(self):
+        self.authorize(f"ssh-ed25519 {BLOB} ana@laptop\n")
+        self.connect()
+        self.accepted()
+        self.assertEqual(self.sweeps(), [])
+        self.assertEqual((self.counts("core")["ok"], self.counts("keys")["ok"]), (1, 1))
+        self.assertEqual(self.marks, [])           # lo normal no escribe ni pregunta nada
+
+    def test_session_without_a_login_is_reported_once(self):
+        self.connect()
+        self.log(500, "pam_unix(sshd:session): session opened for user ana(uid=1000) by (uid=0)")
+        found = self.sweeps(6)
+        self.assertEqual([f["kind"] for f in found], ["access_unlogged"])
+        self.assertEqual((found[0]["sev"], found[0]["target"]["user"]), ("crit", "ana"))
+
+    def test_session_with_no_line_at_all(self):
+        self.connect(uid=0)
+        self.assertEqual([f["kind"] for f in self.sweeps(6)], ["access_unlogged"])
+
+    def test_no_line_at_all_and_a_log_that_may_have_lost_it(self):
+        for name, change in (("rotated", lambda: setattr(self, "oldest", time.monotonic())),
+                             ("limited", lambda: self.log(1, "Suppressed 9 messages", MESSAGE_ID=book.SUPPRESSED)),
+                             ("limited", lambda: self.log(1, "Journal started", MESSAGE_ID=book.JOURNAL_START)),
+                             ("limited", lambda: self.limits.update(burst=1)),
+                             ("quiet", lambda: self.limits.update(quiet=True)),
+                             ("quiet", lambda: self.cfg.update(loglevel=["ERROR"]))):
+            with self.subTest(name):
+                book.reset()
+                book._st["born"] = T0
+                self.connect(ses=int(self.now))
+                change()
+                self.assertEqual(self.sweeps(5), [])
+                self.assertEqual(self.counts("core")["skipped"], {name: 1})
+                self.oldest, self.cfg["loglevel"] = 0.0, ["INFO"]
+                self.limits = {"burst": 10000, "every": 30.0, "quiet": False}
+                self.journal.clear()
+                self.now += 100
+
+    def test_log_not_answering(self):
+        self.mark_lands = False
+        self.connect()
+        self.assertEqual(self.sweeps(30), [])
+        self.assertEqual(self.counts("core")["skipped"], {"nolog": 1})
+
+    def test_the_record_comes_late(self):
+        self.connect()
+        at = self.now
+        self.assertEqual(self.sweeps(2), [])
+        self.log(500, "Accepted publickey for ana from 192.0.2.7 port 4000 ssh2", at)
+        self.assertEqual(self.sweeps(3), [])
+        self.assertEqual(self.counts("core")["ok"], 1)
+
+    def test_connection_open_before_arx(self):
+        self.connect(start=T0 - 60)
+        self.assertEqual(self.sweeps(), [])
+        self.assertEqual(self.counts("core")["skipped"], {"older": 1})
+
+    def test_sessions_that_are_not_of_sshd(self):
+        for n, comm in enumerate(("cron", "systemd", "login", "gdm-session-wor", "sudo", "su", "cockpit-session")):
+            self.procs[700 + n] = dict(comm=comm, ppid=1, start=self.now, ses=40 + n, uid=1000, title=comm)
+            book.feed(event(book.EV_UID, 700 + n, 1000))
+        self.assertEqual(self.sweeps(), [])
+        self.assertEqual(book._st["conns"], {})
+
+    def test_sshd_of_an_account_or_of_a_container(self):
+        self.connect(ses=30)
+        self.procs[500]["uid"] = 1000
+        self.now += 1
+        book.reset()
+        self.connect(pid=600, ses=31, tell=False)
+        self.procs[600]["box"] = True
+        book.feed(event(book.EV_UID, 601, 1000))
+        self.assertEqual(self.sweeps(), [])
+        self.assertEqual(book._st["conns"], {})
+
+    def test_unauthenticated_connections_are_not_sessions(self):
+        for pid in range(800, 860, 2):
+            self.procs[pid] = dict(comm="sshd", ppid=LISTENER, start=self.now, ses=None, uid=0, sshd=True,
+                                   title="sshd: bob@corp [priv]")
+            self.procs[pid + 1] = dict(self.procs[pid], ppid=pid, uid=74, title="sshd: bob@corp [net]")
+            book.feed(event(book.EV_SID, pid))
+            book.feed(event(book.EV_UID, pid + 1, 74))
+        self.assertEqual(self.sweeps(3), [])
+        for pid in range(800, 860):
+            del self.procs[pid]
+        self.assertEqual(self.sweeps(2), [])
+        self.assertEqual((book._st["conns"], len(book._st["weak"])), ({}, 0))
+
+    def test_key_command_child_is_not_a_session(self):
+        self.procs[500] = dict(comm="sshd", ppid=LISTENER, start=self.now, ses=None, uid=0, sshd=True, title="sshd: x")
+        self.procs[501] = dict(self.procs[500], ppid=500, uid=65534)
+        book.feed(event(book.EV_UID, 501, 65534))
+        del self.procs[501]
+        self.assertEqual(self.sweeps(), [])
+        self.assertEqual(book._st["conns"], {})
+
+    def test_several_sessions_over_one_connection(self):
+        self.authorize(f"ssh-ed25519 {BLOB}\n")
+        self.connect()
+        self.accepted()
+        self.sweeps(2)
+        self.procs[510] = dict(self.procs[501], ppid=501, start=self.now)
+        book.feed(event(book.EV_SID, 510))
+        self.assertEqual(self.sweeps(), [])
+        self.assertEqual(self.counts("core")["ok"], 1)
+
+    def test_sshd_restarted_from_a_login_keeps_its_session_number(self):
+        self.procs[LISTENER]["ses"] = 3
+        self.procs[500] = dict(comm="sshd", ppid=LISTENER, start=self.now, ses=3, uid=0, sshd=True,
+                               title="sshd: ana [priv]")
+        book.feed(event(book.EV_SID, 500))
+        self.assertEqual(self.sweeps(), [])
+        self.assertEqual(book._st["conns"], {})
+
+    def test_socket_activated_sshd(self):
+        self.authorize(f"ssh-ed25519 {BLOB}\n")
+        del self.procs[LISTENER]
+        self.connect(listener=None)
+        self.accepted()
+        self.assertEqual(self.sweeps(), [])
+        self.assertEqual((self.counts("core")["ok"], self.counts("keys")["ok"]), (1, 1))
+
+    def test_two_hundred_logins_in_a_minute(self):
+        self.authorize(f"ssh-ed25519 {BLOB}\n")
+        found = []
+        for n in range(200):
+            pid = 2000 + 2 * n
+            self.connect(pid=pid, ses=100 + n)
+            self.accepted(pid=pid, port=5000 + n)
+            self.now += 0.3
+            if n % 20 == 19:
+                del self.procs[pid], self.procs[pid + 1]
+                found += book.sweep()
+        found += self.sweeps(4)
+        self.assertEqual(found, [])
+        self.assertEqual((self.counts("core")["ok"], self.counts("keys")["ok"]), (200, 200))
+        self.assertEqual(self.counts("core")["skipped"], {})
+
+    def test_only_a_log_file(self):
+        log = self.dir / "auth.log"
+        log.write_text("")
+        with mock.patch.object(sensors, "journald", lambda: False), \
+                mock.patch.object(book, "_write_mark", lambda t: bool(log.open("a").write(f"x arx-access[1]: {t}\n"))):
+            self.connect()
+            self.assertEqual(self.sweeps(), [])
+            self.assertEqual(self.counts("core")["skipped"], {"unverified": 1})
+            self.connect(pid=600, ses=8)
+            with log.open("a") as f:
+                f.write("h sshd[600]: Accepted password for ana from 192.0.2.7 port 1 ssh2\n")
+            self.assertEqual(self.sweeps(), [])
+            self.assertEqual(self.counts("core")["ok"], 1)
+            self.connect(pid=700, ses=9)
+            with log.open("a") as f:
+                f.write("h sshd[700]: pam_unix(sshd:session): session opened for user ana\n")
+            self.assertEqual([f["kind"] for f in self.sweeps()], ["access_unlogged"])
+
+    def test_a_reader_never_waits_for_the_sweep(self):
+        with book._lock:
+            self.connect()
+            self.accepted()
+        self.assertGreater(len(book._inbox), 0)
+
+    def test_other_messages_cost_nothing(self):
+        with mock.patch.object(book, "_look", side_effect=AssertionError):
+            book.feed(event(0x2, 5))
+            book.feed(event(book.EV_UID, 5, 0))
+            book.feed(b"")
+            book.feed(b"\0" * 80)
+
+
+class KeyTests(World):
+    def judge(self, **kw):
+        self.accepted(**kw)
+        return self.sweeps(2)
+
+    def edited_a_while_ago(self):
+        """Cambiada después de arrancar sshd y antes del acceso: el que corre puede seguir con la de antes."""
+        self.ages.discard(str(self.conf))
+        self.wrote[str(self.conf)] = self.now - T0
+        self.now += 60
+        return {}
+
+    def test_key_of_nobody_is_reported(self):
+        self.authorize(f"ssh-ed25519 {BLOB}\n")
+        found = self.judge(fp=FP2)
+        self.assertEqual([f["kind"] for f in found], ["access_key_unknown"])
+        self.assertIn(FP2, found[0]["detail"])
+
+    def test_certificates(self):
+        ca = {"id": "x", "serial": 1, "ca_type": "ED25519", "ca_fingerprint": FP2}
+        (self.dir / "ca.pub").write_text(f"ssh-ed25519 {BLOB2} ca\n")
+        self.old(self.dir / "ca.pub")
+        self.cfg["trustedusercakeys"] = [str(self.dir / "ca.pub")]
+        self.assertEqual(self.judge(cert=ca), [])
+        self.assertEqual(self.counts("keys")["ok"], 1)
+        self.cfg["trustedusercakeys"] = ["none"]
+        self.authorize(f"cert-authority ssh-ed25519 {BLOB2}\n")
+        self.assertEqual(self.judge(cert=ca, pid=501), [])
+        self.authorize(f"ssh-ed25519 {BLOB2}\n")         # la autoridad como llave normal no firma a nadie
+        self.assertEqual([f["kind"] for f in self.judge(cert=ca, pid=502)], ["access_key_unknown"])
+
+    def test_what_cannot_be_checked_is_counted_not_reported(self):
+        path = self.authorize(f"ssh-ed25519 {BLOB}\n")
+        cases = {
+            "nofp": lambda: {"fp": "MD5:00:11"},
+            "notlocal": lambda: {"user": "ldapuser"},
+            "unverified": lambda: {"source": "audit"},
+            "before": lambda: {"at": T0 - 5},
+            "clock": lambda: {"wall": self.wall() - 3600},
+            "match": lambda: self.conf.write_text("Match LocalPort 2222\n AuthorizedKeysFile /x\n") and {},
+            "reload": self.edited_a_while_ago,
+        }
+        for n, (why, prepare) in enumerate(cases.items()):
+            with self.subTest(why):
+                before = dict(self.counts("keys")["skipped"])
+                kw = {"fp": FP2, "pid": 900 + n, **prepare()}
+                self.assertEqual(self.judge(**kw), [])
+                self.assertEqual(self.counts("keys")["skipped"].get(why, 0), before.get(why, 0) + 1)
+                self.conf.write_text("UsePAM yes\n")
+                self.old(self.conf)
+        self.ages.discard(str(path))                     # Ansible quitó la llave justo después de entrar
+        self.assertEqual(self.judge(fp=FP2, pid=950), [])
+        self.assertEqual(self.counts("keys")["skipped"].get("changed"), 1)
+
+    def test_key_in_a_place_set_with_an_option(self):
+        other = self.dir / "keys-ana"
+        other.write_text(f"ssh-ed25519 {BLOB2}\n")
+        self.old(other)
+        self.procs[LISTENER]["title"] = \
+            f"sshd: /usr/sbin/sshd -D -o AuthorizedKeysFile={self.dir}/keys-%u [listener] 0 of 10-100 startups"
+        with mock.patch.object(keys, "effective", lambda opts=(), *a: {
+                "authorizedkeysfile": [f"{self.dir}/keys-%u"]} if opts else self.cfg):
+            self.assertEqual(self.judge(fp=FP2), [])
+        self.assertEqual(self.counts("keys")["ok"], 1)
+
+    def test_keys_from_a_command(self):
+        self.cfg.update(authorizedkeyscommand=["/usr/bin/keys %u %f"], authorizedkeyscommanduser=["ana"])
+        self.authorize("")
+        asked = []
+
+        def run(argv, **kw):
+            asked.append((argv, kw["user"]))
+            return mock.Mock(returncode=0, stdout=self.answer)
+        with mock.patch.object(keys.runcmd, "run", run), mock.patch.object(keys.runcmd, "chain_writers", lambda p: []):
+            self.answer = f"ssh-ed25519 {BLOB2}\n"
+            self.assertEqual(self.judge(fp=FP2), [])
+            self.assertEqual(asked, [(["/usr/bin/keys", "ana", FP2], 1000)])
+            self.answer = ""
+            self.assertEqual(self.judge(fp=FP2, pid=501), [])
+            self.assertEqual(self.counts("keys")["skipped"], {"command": 1})
+            self.answer = f"ssh-ed25519 {BLOB}\n"
+            self.assertEqual([f["kind"] for f in self.judge(fp=FP2, pid=502)], ["access_key_unknown"])
+
+    def test_options_of_the_running_sshd(self):
+        self.assertEqual(keys.options("sshd: /usr/sbin/sshd -D -oLogLevel=ERROR -f /etc/x -p 22 -4q [listener] 0 of 1"),
+                         (("-o", "LogLevel=ERROR", "-f", "/etc/x"), {"D", "o", "f", "p", "4", "q"}))
+        self.assertEqual(keys.options("/usr/sbin/sshd -D")[0], ())
+
+
+COMMON = ("auth [success=1 default=ignore] pam_unix.so nullok\nauth requisite pam_deny.so\n"
+          "auth required pam_permit.so\nauth optional pam_cap.so\n")
+
+
+class CryptTests(World):
+    def setUp(self):
+        super().setUp()
+        self.cfg["passwordauthentication"] = ["yes"]
+        self.hash = "$y$j9T$" + "a" * 60
+        self.covered = True
+        shadow = mock.patch.object(book, "_stored", lambda u: {"ana": self.hash}.get(u))
+        real = os.stat
+        fake = mock.patch.object(book.os, "stat", lambda p, *a, **k: mock.Mock(st_ctime=self.shadow_time)
+                                 if str(p) == "/etc/shadow" else real(p, *a, **k))
+        self.shadow_time = 0.0
+        self.gave = []
+        self.outside = (None, [])
+        for p in (shadow, fake, mock.patch.object(cryptprobe, "active", lambda: True),
+                  mock.patch.object(cryptprobe, "covered", lambda at: self.covered),
+                  mock.patch.object(cryptprobe, "self_test", lambda: self.covered),
+                  mock.patch.object(cryptprobe, "answers", lambda: list(self.gave)),
+                  mock.patch.object(cryptprobe, "answered", lambda f, pids, since, got, until=None: any(
+                      f == g and since <= at <= until for g, at in got)),
+                  mock.patch.object(book, "outside_authority", lambda env=None: self.outside)):
+            p.start()
+            self.addCleanup(p.stop)
+
+    def enter(self, **kw):
+        self.accepted(method=kw.pop("method", "password"), **kw)
+        return self.sweeps(2)
+
+    def test_right_password(self):
+        self.gave = [(self.hash.encode(), self.now - 1)]
+        self.assertEqual(self.enter(), [])
+        self.assertEqual(self.enter(method="keyboard-interactive/pam", pid=501), [])
+        self.assertEqual(self.counts("crypt")["ok"], 2)
+
+    def test_password_the_library_never_matched(self):
+        self.gave = [(b"$y$j9T$" + b"b" * 60, self.now - 1)]
+        self.outside = (None, ["pam_extra"])
+        found = self.enter()
+        self.assertEqual([f["kind"] for f in found], ["access_password_unmatched"])
+        self.assertIn("pam_extra", found[0]["detail"])
+        self.assertNotIn("$y$", repr(found) + repr(book._st["counts"]))
+
+    def test_locked_account_that_gets_in(self):
+        self.hash = "!*"
+        self.assertEqual([f["kind"] for f in self.enter()], ["access_password_unmatched"])
+
+    def test_not_checked(self):
+        self.outside = ("external", [])
+        self.assertEqual(self.enter(), [])
+        self.outside, self.covered = (None, []), False
+        self.assertEqual(self.enter(pid=501), [])
+        self.covered, self.shadow_time = True, self.wall() + 60
+        self.assertEqual(self.enter(pid=502), [])
+        self.shadow_time = 0.0
+        self.assertEqual(self.enter(pid=503, user="ldapuser"), [])
+        self.assertEqual(self.enter(pid=None, mono=None, source="file"), [])
+        self.hash = "$1$abc$def"
+        self.assertEqual(self.enter(pid=505), [])
+        self.assertEqual(self.counts("crypt")["skipped"], {"external": 1, "noprobe": 1, "changed": 1, "notlocal": 1,
+                                                           "unverified": 1, "form": 1})
+
+    def test_status_lines(self):
+        self.gave = [(self.hash.encode(), self.now - 1)]
+        self.enter()
+        lines = book.lines()
+        self.assertEqual(len(lines), 3)
+        self.assertIn("1", lines[2])
+        self.assertEqual(book.lines({}), [])
+
+
+class PamTests(unittest.TestCase):
+    def outside(self, sshd, packaged=("pam_sss", "pam_oath"), cfg=None, files=()):
+        with tempfile.TemporaryDirectory() as d:
+            for f in ("etc/pam.d", "lib/security", "run"):
+                os.makedirs(f"{d}/{f}")
+            Path(d, "etc/pam.d/sshd").write_text(sshd)
+            Path(d, "etc/pam.d/common-auth").write_text(COMMON)
+            for f in files:
+                Path(d, f).write_text("")
+            for m in ("unix", "deny", "permit", "cap", "sss", "oath", "extra", "succeed_if", "env", "faillock"):
+                Path(d, f"lib/security/pam_{m}.so").write_text("")
+            with mock.patch.object(keys, "effective", lambda *a, **k: cfg or {"usepam": ["yes"]}), \
+                    mock.patch.object(keys, "says", lambda *a, **k: set()), \
+                    mock.patch.object(book, "_packaged", lambda env, n: Path(n).stem in packaged):
+                return book.outside_authority(doors.Env(root=d))
+
+    def test_only_the_local_password_can_pass(self):
+        self.assertEqual(self.outside("@include common-auth\n"), (None, []))
+        self.assertEqual(self.outside("auth required pam_env.so\nauth required pam_faillock.so preauth\n"
+                                      "auth sufficient pam_unix.so\nauth required pam_deny.so\n"), (None, []))
+        self.assertEqual(self.outside("", cfg={"usepam": ["no"]}), (None, []))
+        self.assertEqual(self.outside("auth required pam_oath.so\n@include common-auth\n"), (None, []))
+
+    def test_another_one_can(self):
+        self.assertEqual(self.outside("auth sufficient pam_oath.so\n@include common-auth\n")[0], "external")
+        self.assertEqual(self.outside("auth [success=2 default=ignore] pam_succeed_if.so uid = 5\n"
+                                      + COMMON)[0], "external")
+        sss = "auth sufficient pam_unix.so\nauth sufficient pam_sss.so\nauth required pam_deny.so\n"
+        self.assertEqual(self.outside(sss), (None, []))                       # sssd no está en marcha
+        self.assertEqual(self.outside(sss, files=("run/sssd.pid",))[0], "external")
+
+    def test_a_module_of_no_package_is_named_and_is_no_excuse(self):
+        self.assertEqual(self.outside("auth sufficient pam_extra.so\n@include common-auth\n"), (None, ["extra"]))
+        self.assertEqual(self.outside("auth sufficient pam_permit.so\n@include common-auth\n"), (None, []))
+        self.assertEqual(self.outside("auth what pam_extra.so\n")[0], "pam")
+
+
+if __name__ == "__main__":
+    unittest.main()

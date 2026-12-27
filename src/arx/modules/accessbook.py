@@ -1,0 +1,1008 @@
+"""Arx · accessbook: el libro de accesos por SSH (0.1.3, B50). Cada acceso, visto desde tres sitios que no dependen unos
+de otros:
+
+  · keys: la llave con la que sshd dice que entró alguien está en lo que su configuración autoriza (accesskeys).
+  · core: cada sesión que el núcleo vio nacer dentro de sshd tiene su «Accepted …» en el registro.
+  · crypt: una contraseña local que sshd dio por buena dio, dentro de libcrypt, el resultado de /etc/shadow (cryptprobe:
+    el núcleo solo entrega un resumen con clave de lo que devolvió crypt(); ni la contraseña ni su hash salen de ahí).
+
+Solo hay hallazgo cuando dos fuentes que funcionan se contradicen. Si una falta, va con retraso, cambió después del
+acceso o Arx acababa de arrancar, no hay hallazgo: se cuenta, con su motivo, en el estado. En reposo no hace nada; todo
+va en segundos de arranque (CLOCK_BOOTTIME), que ningún cambio de hora mueve.
+
+Quien lee el conector del núcleo y quien lee el registro solo dejan lo suyo en un buzón (`_inbox`) y siguen: el barrido,
+que puede esperar a journalctl, no los para nunca.
+"""
+from __future__ import annotations
+
+import json
+import os
+import re
+import secrets
+import socket
+import stat
+import struct
+import subprocess
+import threading
+import time
+from collections import OrderedDict, deque
+
+from arx import config, runcmd
+from arx.i18n import tr
+from arx.modules import accesskeys, cryptprobe, vitals
+from arx.textio import textlines
+
+STATE = "access-book.json"
+CN_IDX_PROC = 1
+EV_UID, EV_SID = 0x4, 0x80
+NO_SESSION = 4294967295
+WAIT_S = 5.0               # lo que se le da al registro para contar un acceso
+MARK_S = 120.0             # y a la línea de prueba para aparecer en él
+SESSION_WAIT_S = 600.0     # una conexión sin autenticar no dura más
+CRYPT_BEFORE_S, CRYPT_AFTER_S = 125.0, 2.0
+KEEP_S = 1800.0
+ACCESS_MAX, CONN_MAX, WEAK_MAX, SEEN_MAX = 2048, 1024, 1024, 4096
+QUERY_PIDS = 40
+TAIL = 4 << 20
+TAIL_BEFORE = 256 << 10
+CLK = os.sysconf("SC_CLK_TCK")
+IDENT = "arx-access"
+SUPPRESSED = "a596d6fe7bfa4994828e72309e95d61e"      # sd-messages(3): journald tiró líneas de un servicio
+JOURNAL_START = "f77379a8490b408bbe5f6940505a777b"
+UNITS = ("ssh.service", "sshd.service")
+AFTER_AUTH = re.compile(r"pam_unix\(sshd:session\): session opened|Starting session: |User child is on pid ")
+_FILE_LINE = re.compile(r"\bsshd(?:-session|-auth)?\[(\d+)\]: (.*)$")
+
+WHY = {
+    "before": lambda: tr("from before Arx was watching"),
+    "older": lambda: tr("the connection was already open when Arx started"),
+    "other": lambda: tr("not a session of this server's sshd"),
+    "unread": lambda: tr("the process was gone before it could be looked at"),
+    "clock": lambda: tr("the clock was changed at that moment"),
+    "nofp": lambda: tr("the log does not carry the key's SHA256 fingerprint"),
+    "notlocal": lambda: tr("the account is not one of this server's own"),
+    "match": lambda: tr("the sshd configuration depends on something the log does not say"),
+    "noconfig": lambda: tr("sshd did not answer with its configuration"),
+    "unreadable": lambda: tr("a key file could not be read"),
+    "nohome": lambda: tr("the home folder is not there"),
+    "changed": lambda: tr("the files changed after the login"),
+    "reload": lambda: tr("sshd may be running with an earlier configuration"),
+    "command": lambda: tr("AuthorizedKeysCommand did not give an answer to compare"),
+    "late": lambda: tr("it was seen too late to ask"),
+    "unverified": lambda: tr("the log it comes from can be written by other programs"),
+    "quiet": lambda: tr("sshd's logging is reduced or goes somewhere else"),
+    "nolog": lambda: tr("the system log was not answering"),
+    "limited": lambda: tr("the system log was dropping lines, or close to it"),
+    "rotated": lambda: tr("the system log no longer keeps that moment"),
+    "noprobe": lambda: tr("the password library was not being watched at that moment"),
+    "external": lambda: tr("another module of PAM can accept that login"),
+    "pam": lambda: tr("the PAM configuration of sshd could not be understood"),
+    "form": lambda: tr("the stored password is of a kind the library does not check"),
+    "busy": lambda: tr("too many at once"),
+}
+RULES = ("keys", "core", "crypt")
+
+INBOX_MAX = 8192
+
+_lock = threading.Lock()                    # un barrido a la vez
+_inbox: deque = deque(maxlen=INBOX_MAX)     # lo que dejan los lectores: (qué, …)
+_seen: OrderedDict = OrderedDict()          # sesiones del núcleo ya miradas (solo el lector del conector)
+_sshd_user: dict = {"at": None, "uid": None}
+
+def _fresh() -> dict:
+    return {"born": None, "weak": OrderedDict(), "conns": OrderedDict(), "pending": deque(),
+            "crypt": deque(), "recent": deque(maxlen=ACCESS_MAX), "dedup": OrderedDict(), "mark": None, "lost": 0,
+            "probe_at": None, "probe": False, "saved": None, "limits": None, "lost_seen": None, "lost_at": None,
+            "counts": {r: {"ok": 0, "bad": 0, "skipped": {}} for r in RULES}}
+
+
+_st = _fresh()
+
+
+def reset() -> None:
+    with _lock:
+        _st.clear()
+        _st.update(_fresh())
+        _inbox.clear()
+        _seen.clear()
+        _sshd_user.update(at=None, uid=None)
+    accesskeys.reset()
+
+
+def _start() -> float:
+    if _st["born"] is None:
+        _st["born"] = cryptprobe.boot_s()
+    return _st["born"]
+
+
+def _count(rule: str, what: str) -> None:
+    c = _st["counts"][rule]
+    if what in ("ok", "bad"):
+        c[what] += 1
+    else:
+        c["skipped"][what] = c["skipped"].get(what, 0) + 1
+
+
+def _put(where: OrderedDict, key, value, limit: int) -> bool:
+    """False si hubo que tirar el más antiguo."""
+    where[key] = value
+    if len(where) <= limit:
+        return True
+    where.popitem(last=False)
+    return False
+
+
+# --- lo que dice sshd ---
+
+def note_access(access: dict | None, source: str, pid: int | None = None, mono: float | None = None,
+                wall: float | None = None, earlier: bool = False) -> None:
+    """Un «Accepted …». `source`: «journal» (lo escribió el sshd de root), «audit» o «file» (lo puede escribir otro)."""
+    if not access:
+        return
+    boot, clock = cryptprobe.boot_s(), time.time()
+    if mono is not None:
+        at = mono + boot - time.monotonic()
+    else:
+        at = wall - (clock - boot) if wall is not None else boot
+    # la hora de pared menos la de arranque cuando se escribió: si luego es otra, alguien movió el reloj
+    offset = wall - at if wall is not None and mono is not None else clock - boot
+    _start()
+    _drop("access", {**access, "source": source, "pid": pid, "at": at, "offset": offset, "mono": mono,
+                     "earlier": earlier})
+
+
+def _drop(what: str, *args) -> None:
+    if len(_inbox) >= INBOX_MAX:
+        _st["lost"] += 1
+    _inbox.append((what, *args))
+
+
+def _take_access(a: dict, now: float) -> None:
+    key = (a["pid"], a["user"], a["origin"], a.get("port"), a["method"], a["mono"])
+    last = _st["dedup"].get(key)
+    if last is not None and (a["mono"] is not None or now - last < KEEP_S / 6):
+        return
+    _put(_st["dedup"], key, now, ACCESS_MAX)
+    if not a["earlier"]:
+        _st["recent"].append(a)
+    rule = "keys" if a["method"] == "publickey" else \
+        "crypt" if a["method"] == "password" or a["method"].startswith("keyboard-interactive") else None
+    if rule is None:
+        return
+    if a["earlier"] or a["at"] < _start():
+        return _count(rule, "before")
+    queue = _st["pending" if rule == "keys" else "crypt"]
+    queue.append(a)
+    if len(queue) > ACCESS_MAX:
+        queue.popleft()
+        _count(rule, "busy")
+
+
+def _take(now: float) -> None:
+    """Lo que hay en el buzón, a su sitio."""
+    for _ in range(len(_inbox)):
+        what, *args = _inbox.popleft()
+        if what == "access":
+            _take_access(args[0], now)
+        elif what == "session":
+            _session_born(*args)
+        elif what == "weak":
+            if not _put(_st["weak"], *args, WEAK_MAX):
+                _count("core", "busy")
+        else:
+            _count("core", what)
+
+
+# --- lo que ve el núcleo ---
+
+def _read(path: str, limit: int = 65536) -> str:
+    with open(path, "rb") as f:
+        return f.read(limit).decode("utf-8", "replace")
+
+
+def _stat(pid: int) -> tuple[str, int, int] | None:
+    """(nombre, padre, nacimiento en tics). None si ya no está."""
+    try:
+        text = _read(f"/proc/{pid}/stat")
+        rest = text[text.rindex(")") + 2:].split()
+        return text[text.index("(") + 1:text.rindex(")")], int(rest[1]), int(rest[19])
+    except (OSError, ValueError, IndexError):
+        return None
+
+
+def _session(pid: int) -> int | None:
+    try:
+        n = int(_read(f"/proc/{pid}/sessionid").strip())
+    except (OSError, ValueError):
+        return None
+    return None if n in (NO_SESSION, 0) else n
+
+
+def _uid(pid: int) -> int | None:
+    m = None
+    try:
+        m = re.search(r"^Uid:\s+(\d+)", _read(f"/proc/{pid}/status"), re.M)
+    except OSError:
+        pass
+    return int(m.group(1)) if m else None
+
+
+def _title(pid: int) -> str:
+    try:
+        return _read(f"/proc/{pid}/cmdline").replace("\0", " ").strip()
+    except OSError:
+        return ""
+
+
+def _is_sshd(pid: int) -> bool:
+    from arx.modules import sensors
+    try:
+        return os.readlink(f"/proc/{pid}/exe") in sensors.sshd_exes()
+    except OSError:
+        return False
+
+
+def _apart(pid: int) -> bool:
+    """¿Es de un contenedor, o de otra lista de procesos?"""
+    from arx.modules import coreguard
+    try:
+        return os.readlink(f"/proc/{pid}/ns/pid") != os.readlink("/proc/1/ns/pid") or coreguard.box_of(pid) is not None
+    except OSError:
+        return False
+
+
+def _is_listener(title: str) -> bool:
+    if "[listener]" in title:
+        return True
+    argv = title.split()
+    return bool(argv) and not re.match(r"sshd(-session|-auth)?: ", title) and not {"-i", "-R"} & set(argv[1:]) and \
+        os.path.basename(argv[0]) == "sshd"
+
+
+def _privsep_uid() -> int | None:
+    """La cuenta con la que sshd atiende a quien aún no ha entrado."""
+    from arx.modules import users
+    now = time.monotonic()
+    if _sshd_user["at"] is None or now - _sshd_user["at"] > 60:
+        _sshd_user.update(at=now, uid=next((a["uid"] for a in users.read_passwd() if a["name"] == "sshd"), None))
+    return _sshd_user["uid"]
+
+
+def _connection(pid: int) -> dict | str:
+    """La conexión de sshd a la que pertenece un proceso, o por qué no es de ninguna («other», «unread»)."""
+    cur, own, listener = pid, [], None
+    for _ in range(12):
+        st = _stat(cur)
+        if st is None:
+            return "unread" if not own else _built(own, None)
+        if _is_sshd(cur):
+            title = _title(cur)
+            if _is_listener(title):
+                listener = (cur, title)
+                break
+            own.append((cur, st[2]))
+        elif own:
+            break
+        if st[1] <= 1:
+            break
+        cur = st[1]
+    return _built(own, listener) if own else "other"
+
+
+def _built(own: list, listener) -> dict | str:
+    top, ticks = own[-1]
+    if _uid(top) != 0 or _apart(top):
+        return "other"                # el sshd de una cuenta, o el de un contenedor: escriben en su propio registro
+    opts, letters = accesskeys.options(listener[1]) if listener else ((), set())
+    return {"pid": top, "ticks": ticks, "start": ticks / CLK, "pids": {p for p, _t in own}, "opts": opts,
+            "letters": letters, "listener": listener[0] if listener else None, "files": _log_sizes()}
+
+
+def _session_born(pid: int, uid: int, at: float, conn: dict) -> None:
+    """Una sesión autenticada de esa conexión: a cuadrar con lo que dijo sshd."""
+    key = (conn["pid"], conn["ticks"])
+    have = _st["conns"].get(key)
+    if have is not None:
+        have["pids"] |= conn["pids"]
+        have["uid"] = have["uid"] or uid
+        return
+    conn.update(uid=uid, at=at, done=False)
+    if conn["start"] < _start():
+        conn["done"] = True
+        _count("core", "older")
+    if not _put(_st["conns"], key, conn, CONN_MAX):
+        _count("core", "busy")
+
+
+def _look(pid: int, uid: int | None, at: float) -> None:
+    st = _stat(pid)
+    if st is None:
+        return
+    ses = _session(pid)
+    if ses is not None and ses not in _seen:
+        conn = _connection(pid)
+        if conn == "unread":
+            return _drop("unread")
+        _put(_seen, ses, None, SEEN_MAX)
+        if isinstance(conn, str):
+            return None               # cron, systemd, una consola, un gestor gráfico: no son de sshd
+        if conn["listener"] is None or _session(conn["listener"]) != ses:
+            return _drop("session", pid, _uid(pid) or 0, at, conn)
+    if st[0].startswith("sshd") and (uid is None or uid != _privsep_uid()):
+        _drop("weak", (pid, st[2]), {"uid": uid, "at": at})
+    return None
+
+
+def feed(data: bytes) -> None:
+    """Un datagrama del conector de procesos. Nunca lanza."""
+    try:
+        if len(data) < 60 or (struct.unpack_from("=I", data, 0)[0] + 3) & ~3 >= len(data) and \
+                struct.unpack_from("=I", data, 36)[0] not in (EV_UID, EV_SID):
+            return
+        off = 0
+        while off + 16 <= len(data):
+            length = struct.unpack_from("=I", data, off)[0]
+            if length < 16 or off + length > len(data):
+                return
+            body = data[off + 16:off + length]
+            off += (length + 3) & ~3
+            if len(body) < 44 or struct.unpack_from("=I", body, 0)[0] != CN_IDX_PROC:
+                continue
+            what = struct.unpack_from("=I", body, 20)[0]
+            uid = None
+            if what == EV_UID and len(body) >= 52:
+                ruid, euid = struct.unpack_from("=II", body, 44)
+                if ruid == 0 or ruid != euid:
+                    continue
+                uid = ruid
+            elif what != EV_SID:
+                continue
+            _start()
+            _look(struct.unpack_from("=I", body, 40)[0], uid, cryptprobe.boot_s())
+    except Exception as _err:  # noqa: BLE001 - el lector del conector sigue con el aviso siguiente
+        vitals.swallowed("accessbook.feed", _err)
+
+
+def lost() -> None:
+    """El conector perdió avisos: pudo nacer una sesión sin verse."""
+    _st["lost"] += 1
+
+
+def _settle(now: float) -> None:
+    """Los procesos de sshd que aún no tenían sesión: ¿la tienen ya?"""
+    for key, w in list(_st["weak"].items()):
+        if now - w["at"] < WAIT_S:
+            continue
+        pid, ticks = key
+        st = _stat(pid)
+        if st is None or st[2] != ticks or not _is_sshd(pid) or now - w["at"] > SESSION_WAIT_S:
+            del _st["weak"][key]
+            continue
+        conn = _connection(pid)
+        if isinstance(conn, str):
+            del _st["weak"][key]
+            continue
+        ses = _session(pid)
+        ours = ses is not None and (conn["listener"] is None or _session(conn["listener"]) != ses)
+        if ours or w["uid"] is not None or re.match(r"sshd(-session)?: \S+@\S*$", _title(pid)):
+            del _st["weak"][key]
+            _session_born(pid, w["uid"] if w["uid"] is not None else _uid(pid) or 0, w["at"], conn)
+
+
+# --- el registro del sistema ---
+
+def _log_sizes() -> dict:
+    from arx.modules import sensors
+    out = {}
+    for path in sensors.AUTH_LOGS:
+        try:
+            st = os.stat(path)
+            out[path] = (st.st_ino, st.st_size)
+        except OSError:
+            continue
+    return out
+
+
+def _write_mark(token: str) -> bool:
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM | getattr(socket, "SOCK_CLOEXEC", 0)) as s:
+            s.settimeout(1.0)
+            s.connect("/dev/log")
+            s.send(f"<86>{IDENT}[{os.getpid()}]: checking that logins are being recorded {token}".encode())
+        return True
+    except OSError:
+        return False
+
+
+def _journal(argv: list[str], timeout: float = 15.0) -> list[dict] | None:
+    try:
+        r = runcmd.run(["journalctl", "-q", "--no-pager", "-o", "json", "-b", *argv], capture_output=True, text=True,
+                       errors="replace", timeout=timeout)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if r.returncode != 0 and not r.stdout:
+        return None
+    out = []
+    for line in textlines(r.stdout):
+        try:
+            e = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(e, dict):
+            out.append(e)
+    return out
+
+
+def _mono(e: dict) -> float:
+    try:
+        return int(e["__MONOTONIC_TIMESTAMP"]) / 1e6
+    except (KeyError, TypeError, ValueError):
+        return 0.0
+
+
+def _oldest() -> float | None:
+    """El momento (monotónico) de lo más antiguo que conserva el journal de este arranque."""
+    try:
+        p = subprocess.Popen([runcmd.tool("journalctl") or "journalctl", "-q", "--no-pager", "-o", "json", "-b",
+                              "--system"], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL)
+    except OSError:
+        return None
+    timer = threading.Timer(10, p.kill)
+    timer.start()
+    try:
+        return _mono(json.loads(p.stdout.readline()))
+    except (ValueError, OSError):
+        return None
+    finally:
+        timer.cancel()
+        p.kill()
+        p.stdout.close()
+        p.wait()
+
+
+def _span(text: str) -> float:
+    units = {"us": 1e-6, "ms": 1e-3, "": 1, "s": 1, "sec": 1, "min": 60, "m": 60, "h": 3600}
+    got = re.findall(r"(\d+)\s*([a-z]*)", text.lower())
+    return sum(int(n) * units.get(u, 3600) for n, u in got)
+
+
+def _limits() -> dict:
+    """Cuántas líneas admite journald de sshd y en cuánto tiempo, y si su servicio recorta o desvía el registro."""
+    burst, every, quiet = [10000], [30.0], False
+    import glob
+    for path in ["/etc/systemd/journald.conf", *sorted(glob.glob("/etc/systemd/journald.conf.d/*.conf") +
+                 glob.glob("/run/systemd/journald.conf.d/*.conf") + glob.glob("/usr/lib/systemd/journald.conf.d/*.conf"))]:
+        try:
+            text = _read(path)
+        except OSError:
+            continue
+        burst += [int(n) for n in re.findall(r"^\s*RateLimitBurst\s*=\s*(\d+)", text, re.M)]
+        every += [_span(v) for v in re.findall(r"^\s*RateLimitInterval(?:Sec)?\s*=\s*(\S.*)$", text, re.M)]
+    try:
+        r = runcmd.run(["systemctl", "show", "-p", "LogRateLimitBurst", "-p", "LogRateLimitIntervalUSec", "-p",
+                        "LogLevelMax", "-p", "LogNamespace", "-p", "LogFilterPatterns", *UNITS],
+                       capture_output=True, text=True, errors="replace", timeout=10)
+        shown = r.stdout
+    except (OSError, subprocess.SubprocessError):
+        shown = ""
+    for line in textlines(shown):
+        k, _, v = line.partition("=")
+        v = v.strip()
+        if k == "LogRateLimitBurst" and v.isdigit():
+            burst.append(int(v))
+        elif k == "LogRateLimitIntervalUSec" and v:
+            every.append(_span(v))
+        elif k == "LogLevelMax" and v.lstrip("-").isdigit():
+            quiet = quiet or 0 <= int(v) < 6
+        elif k in ("LogNamespace", "LogFilterPatterns") and v:
+            quiet = True
+    return {"burst": min([b for b in burst if b] or [10000]), "every": min(max(every), 3600.0), "quiet": quiet}
+
+
+def _quiet(conn: dict, by_file: bool) -> bool:
+    """¿Escribe este sshd menos de lo normal, o en otro sitio?"""
+    if conn["letters"] & {"e", "E", "q"}:
+        return True
+    levels = accesskeys.says("loglevel", conn["opts"])
+    cfg = accesskeys.effective(conn["opts"])
+    levels.add(accesskeys.value(cfg, "loglevel", "info").lower())
+    if levels & {"quiet", "fatal", "error"}:
+        return True
+    return by_file and not accesskeys.value(cfg, "syslogfacility", "auth").lower().startswith("auth")
+
+
+def _file_lines(conn: dict, token: str) -> tuple[bool, list[str]]:
+    """(¿está la línea de prueba?, lo que escribieron los procesos de esa conexión) en auth.log o secure, desde poco
+    antes de que naciera; si se rotó, también en el anterior."""
+    from arx.modules import sensors
+    marked, out = False, []
+    for path in sensors.AUTH_LOGS:
+        ino, size = conn["files"].get(path, (None, 0))
+        for p in (path + ".1", path):
+            try:
+                with open(p, "rb") as f:
+                    st = os.fstat(f.fileno())
+                    if not stat.S_ISREG(st.st_mode) or p != path and st.st_ino != ino:
+                        continue
+                    begin = max(0, size - TAIL_BEFORE) if st.st_ino == ino else 0
+                    f.seek(max(begin, st.st_size - TAIL))
+                    text = f.read(TAIL).decode("utf-8", "replace")
+            except OSError:
+                continue
+            marked = marked or token in text
+            for line in textlines(text):
+                m = _FILE_LINE.search(line)
+                if m and int(m.group(1)) in conn["pids"]:
+                    out.append(m.group(2))
+    return marked, out
+
+
+def _explained(conn: dict) -> bool:
+    from arx.modules import users
+    names = None
+    for a in _st["recent"]:
+        if a["at"] < conn["start"] - 1:
+            continue
+        if a["pid"] is not None:
+            if a["pid"] in conn["pids"]:
+                return True
+            continue
+        if names is None:
+            names = {u["name"] for u in users.read_passwd() if u["uid"] == conn["uid"]}
+        if a["user"] in names:
+            return True
+    return False
+
+
+def _judge_core(now: float) -> list[dict]:
+    waiting = []
+    for key, conn in list(_st["conns"].items()):
+        if conn["done"]:
+            if now - conn["at"] > KEEP_S and _stat(key[0]) is None:
+                del _st["conns"][key]
+            continue
+        if _explained(conn):
+            conn["done"] = True
+            _count("core", "ok")
+        elif now - conn["at"] >= WAIT_S:
+            waiting.append(conn)
+    if not waiting:
+        _st["mark"] = None
+        return []
+    mark = _st["mark"]
+    if mark is None or any(c["at"] + WAIT_S > mark["at"] for c in waiting[:QUERY_PIDS]):
+        if mark is None or now - mark["at"] >= WAIT_S:
+            fresh = {"token": secrets.token_hex(8), "at": now, "ok": False}
+            fresh["ok"] = _write_mark(fresh["token"])
+            _st["mark"] = fresh
+        if mark is None:
+            return []                     # el registro tiene hasta el barrido siguiente para contarla
+    batch = [c for c in waiting if c["at"] + WAIT_S <= mark["at"]][:QUERY_PIDS]
+    return _compare(batch, mark, now) if batch else []
+
+
+def _compare(batch: list[dict], mark: dict, now: float) -> list[dict]:
+    """Con la línea de prueba ya escrita: lo que dice el registro de cada conexión sin acceso."""
+    from arx.modules import sensors
+    got = None
+    if sensors.journald():
+        argv = [f"_PID={p}" for c in batch for p in sorted(c["pids"])]
+        argv += ["+", f"SYSLOG_IDENTIFIER={IDENT}", "+", f"MESSAGE_ID={SUPPRESSED}", "+", f"MESSAGE_ID={JOURNAL_START}"]
+        got = _journal(argv)
+    by_journal = got is not None and any(mark["token"] in str(e.get("MESSAGE")) for e in got)
+    shift = cryptprobe.boot_s() - time.monotonic()
+    out, old = [], None
+    for conn in batch:
+        since = conn["start"] - 1 - shift
+        lines = [str(e.get("MESSAGE") or "") for e in got or () if str(e.get("_PID")) in {str(p) for p in conn["pids"]}
+                 and _mono(e) >= since and (str(e.get("_UID")) == "0" or not str(e.get("MESSAGE")).startswith("Acc"))]
+        in_file, written = _file_lines(conn, mark["token"])
+        if any(ln.startswith("Accepted ") for ln in (lines if by_journal else lines + written)):
+            verdict = "ok"
+        elif not mark["ok"] or not (by_journal or in_file):
+            if now - conn["at"] < MARK_S and mark["ok"]:
+                continue                  # el registro va con retraso: en el barrido siguiente
+            verdict = "nolog"
+        elif _quiet(conn, not by_journal):
+            verdict = "quiet"
+        elif not by_journal:
+            verdict = "bad" if any(AFTER_AUTH.search(ln) for ln in written) else "unverified"
+        else:
+            limits = _st["limits"] = _st["limits"] or _limits()
+            events = {str(e.get("MESSAGE_ID")) for e in got if _mono(e) >= since - limits["every"]}
+            if limits["quiet"]:
+                verdict = "quiet"
+            elif events & {SUPPRESSED, JOURNAL_START}:
+                verdict = "limited"
+            elif any(AFTER_AUTH.search(ln) for ln in lines):
+                verdict = "bad"
+            else:
+                old = _oldest() if old is None else old
+                verdict = "rotated" if old is None or old > since else "limited" if _crowded(since, limits) else "bad"
+        conn["done"] = True
+        _count("core", verdict)
+        if verdict == "bad":
+            out.append(_unlogged(conn))
+    _st["limits"] = None
+    return out
+
+
+def _crowded(since: float, limits: dict) -> bool:
+    """¿Estaba sshd cerca del límite de líneas de journald? Lo que tira lo dice tarde, o no lo dice."""
+    want = min(max(limits["burst"] // 2, 1), 5000)
+    got = _journal([f"_SYSTEMD_UNIT={UNITS[0]}", f"_SYSTEMD_UNIT={UNITS[1]}", "--output-fields=_PID", "-n", str(want)])
+    if got is None:
+        return True
+    return len(got) >= want and _mono(got[0]) >= since - limits["every"]
+
+
+# --- las llaves ---
+
+def _listeners() -> list[tuple[int, float, str]]:
+    out = []
+    for name in os.listdir("/proc") if os.path.isdir("/proc") else []:
+        if name.isdigit():
+            st = _stat(int(name))
+            if st and st[0].startswith("sshd") and _is_sshd(int(name)) and _uid(int(name)) == 0 and \
+                    not _apart(int(name)):
+                title = _title(int(name))
+                if _is_listener(title):
+                    out.append((int(name), st[2] / CLK, title))
+    return out
+
+
+def _running_options(a: dict) -> tuple[list[tuple], str | None]:
+    """(las opciones de cada sshd que pudo aceptarlo, por qué no basta con ellas)."""
+    conn = next((c for c in _st["conns"].values() if a["pid"] in c["pids"]), None) if a["pid"] else None
+    ears = _listeners()
+    if conn and conn["listener"] is not None and any(p == conn["listener"] for p, _s, _t in ears):
+        ears = [e for e in ears if e[0] == conn["listener"]]
+    doubt, opts = None, []
+    for pid, start, title in ears:
+        o = accesskeys.options(title)[0]
+        opts.append(o)
+        changed = accesskeys.conf_time(o)
+        if changed >= start + a["offset"] - accesskeys.MARGIN_S and not _reloaded(pid, changed - a["offset"]):
+            doubt = "reload"
+    if not ears or conn and conn["listener"] is None:        # systemd abre el puerto y lanza un sshd por conexión
+        opts.append(())
+        for path, word in (("/etc/default/ssh", "SSHD_OPTS"), ("/etc/sysconfig/sshd", "OPTIONS")):
+            try:
+                m = re.search(rf"^\s*{word}=(.+)$", _read(path), re.M)
+            except OSError:
+                continue
+            if m and m.group(1).strip().strip("'\""):
+                opts.append(accesskeys.options("sshd " + m.group(1).strip().strip("'\""))[0])
+        if any(os.path.exists(f"/etc/systemd/system/{u}{end}") for u in ("ssh@.service", "sshd@.service")
+               for end in ("", ".d")):
+            doubt = "match"
+    return list(dict.fromkeys(opts)), doubt
+
+
+def _reloaded(pid: int, changed: float) -> bool:
+    """¿Volvió a leer ese sshd su configuración después del último cambio? Lo dice al abrir otra vez sus puertos."""
+    shift = cryptprobe.boot_s() - time.monotonic()
+    got = _journal([f"_PID={pid}", "-n", "200"]) or []
+    return any(str(e.get("MESSAGE") or "").startswith("Server listening on") and _mono(e) + shift >= changed
+               for e in got)
+
+
+def _judge_keys(now: float) -> list[dict]:
+    out, again = [], []
+    clock = time.time() - now
+    while _st["pending"]:
+        a = _st["pending"].popleft()
+        doubt = None
+        if accesskeys.quick(a):
+            verdict = "ok"
+        elif a["source"] != "journal":
+            verdict = "unverified"
+        else:
+            opts, doubt = _running_options(a)
+            verdict = accesskeys.judge(a, a["at"], now, opts)
+            if verdict == "wait":
+                again.append(a)
+                continue
+        if verdict == "no":
+            verdict = "clock" if abs(clock - a["offset"]) > 1 else doubt or "bad"
+        _count("keys", verdict)
+        if verdict == "bad":
+            out.append(_unknown_key(a))
+    _st["pending"].extend(again)
+    return out
+
+
+# --- la biblioteca de contraseñas ---
+
+LOCAL = {"succeed_if", "listfile", "access", "time", "localuser", "usertype", "wheel", "rhosts", "nologin", "env",
+         "faildelay", "faillock", "tally2", "shells", "securetty", "group", "rootok", "keyinit", "selinux", "loginuid",
+         "limits", "echo", "motd", "warn", "debug", "umask", "cap", "mount", "mail", "lastlog", "issue", "exec",
+         "gnome_keyring", "kwallet5", "ecryptfs", "systemd", "abl", "geoip", "shield"}
+NEEDS = {"sss": "/run/sssd.pid", "systemd_home": "/run/systemd/userdb/io.systemd.Home"}
+
+
+def _module(env, name: str) -> tuple[str, str]:
+    """(nombre corto, «unix», «permit», «deny», «local», «outside» o «unknown»: el que no puso ningún paquete)."""
+    base = os.path.basename(name)
+    base = base[:-3] if base.endswith(".so") else base
+    short = base[4:] if base.startswith("pam_") else base
+    if short in ("unix", "unix2", "pwdb"):
+        return short, "unix"
+    if short in ("permit", "deny"):
+        return short, short
+    if not env.module_exists(name if name.endswith(".so") else name + ".so"):
+        return short, "absent"
+    if short in LOCAL:
+        return short, "outside" if short == "exec" else "local"
+    if short in NEEDS:
+        return short, "outside" if os.path.exists(env.path(NEEDS[short])) else "absent"
+    return short, "outside" if _packaged(env, name) else "unknown"
+
+
+def _packaged(env, name: str) -> bool:
+    from arx.modules import provenance
+    import glob
+    base = os.path.basename(name if name.endswith(".so") else name + ".so")
+    paths = [name] if os.path.isabs(name) else \
+        [p for pat in ("/lib/security", "/lib64/security", "/usr/lib/security", "/usr/lib64/security",
+                       "/lib/*/security", "/usr/lib/*/security") for p in glob.glob(env.path(f"{pat}/{base}"))]
+    try:
+        if not provenance.available():
+            return True
+        return any(provenance.package_of(q) for p in paths for q in {p, os.path.realpath(p)})
+    except provenance.NoAnswer:
+        return True
+
+
+def _ends(env, stack: list, begin: tuple, strange: set) -> set:
+    """Cómo puede acabar la pila si pam_unix NO dio por buena la contraseña: {(impresión, ¿la dio por buena otro?)}."""
+    todo, seen, ends = [(0, *begin)], set(), set()
+    while todo:
+        state = todo.pop()
+        if state in seen:
+            continue
+        seen.add(state)
+        i, imp, by = state
+        if i >= len(stack):
+            ends.add((imp, by))
+            continue
+        if stack[i][0] == "sub":
+            todo += [(i + 1, *e) for e in _ends(env, stack[i][1], (imp, by), strange)]
+            continue
+        _mod, _silent, acts, name, _args = stack[i]
+        short, kind = _module(env, name)
+        default = acts.get("default", "bad")
+        good = {(acts.get("success", default), True)}
+        bad = {(v, False) for k, v in acts.items() if k != "success"} | {(default, False)}
+        if kind == "unknown":
+            strange.add(short)
+        steps = {"unix": {(acts.get("auth_err", default), False)}, "deny": {(acts.get("auth_err", default), False)},
+                 "permit": good, "absent": {("ignore" if _silent else acts.get("module_unknown", default), False)},
+                 "unknown": {("ignore", False)}}.get(kind, good | bad)
+        for act, passed in steps:
+            jump = str(act).isdigit()
+            # un módulo de aquí solo cuenta si cierra la pila o se salta a pam_unix; uno de fuera, siempre
+            who = by or passed and (kind == "outside" or kind == "local" and (jump or act == "done"))
+            if act == "die":
+                ends.add(("bad", who))
+            elif act == "done" and imp != "bad":
+                ends.add(("ok", who))
+            elif act in ("ok", "done"):
+                todo.append((i + 1, imp or "ok", who))
+            elif act == "bad":
+                todo.append((i + 1, "bad", who))
+            elif act == "reset":
+                todo.append((i + 1, None, who))
+            else:
+                todo.append((i + 1 + (int(act) if jump else 0), imp, who))
+    return ends
+
+
+def _unix_in(stack: list) -> bool:
+    return any(_unix_in(e[1]) if e[0] == "sub" else "pam_unix" in e[3] for e in stack)
+
+
+def outside_authority(env=None) -> tuple[str | None, list[str]]:
+    """(por qué un acceso con contraseña puede no pasar por libcrypt, o None; los módulos que no puso ningún paquete)."""
+    from arx.modules import doors
+    env = env or doors.Env()
+    cfg = accesskeys.effective()
+    if accesskeys.says("kerberosauthentication") - {"no"} or \
+            accesskeys.value(cfg, "kerberosauthentication", "no") != "no":
+        return "external", []
+    if cfg is None:
+        return "noconfig", []
+    if accesskeys.value(cfg, "usepam", "no") != "yes":
+        return None, []
+    stack = doors._stack(env, accesskeys.value(cfg, "pamservicename", "sshd"), "auth")
+    if stack is None:
+        return "pam", []
+    strange: set = set()
+    if ("ok", True) in _ends(env, stack, (None, False), strange):
+        return "external", sorted(strange)
+    return ("external" if not _unix_in(stack) and not strange else None), sorted(strange)
+
+
+def _stored(user: str) -> str | None:
+    from arx.modules import users
+    lines = users._open_lines("/etc/shadow")
+    if lines is None:
+        return None
+    found = None
+    for line in lines:
+        parts = str(line).split(":")
+        if found is None and parts[0] == user and len(parts) > 1:
+            found = parts[1]
+    return found
+
+
+def _judge_crypt(now: float) -> list[dict]:
+    ready = [a for a in _st["crypt"] if now - a["at"] >= CRYPT_AFTER_S]
+    if not ready:
+        return []
+    _st["crypt"] = deque(a for a in _st["crypt"] if now - a["at"] < CRYPT_AFTER_S)
+    out = []
+    got = None
+    if cryptprobe.active():
+        try:
+            got = cryptprobe.answers()
+        except OSError:
+            got = None
+    outside = None
+    for a in ready:
+        strange: list = []
+        verdict = _crypt_verdict(a, got)
+        if verdict == "bad":
+            outside = outside or outside_authority()
+            verdict, strange = outside[0] or "bad", outside[1]
+        if verdict == "bad" and not cryptprobe.self_test():
+            verdict = "noprobe"
+        _count("crypt", verdict)
+        if verdict == "bad":
+            out.append(_unmatched(a, strange))
+    return out
+
+
+def _crypt_verdict(a: dict, got: list | None) -> str:
+    if got is None or not cryptprobe.covered(a["at"]) or \
+            _st["lost_at"] is not None and a["at"] - CRYPT_BEFORE_S <= _st["lost_at"]:
+        return "noprobe"
+    field = _stored(a["user"])
+    if field is None:
+        return "notlocal"
+    if field[:1] not in ("$", "!", "*") or field.startswith("$1$") or len(field) >= cryptprobe.TEXT_MAX:
+        return "form"
+    pids = {a["pid"]} if a["pid"] else None
+    if cryptprobe.answered(field.encode(), pids, a["at"] - CRYPT_BEFORE_S, got, until=a["at"] + CRYPT_AFTER_S):
+        return "ok"
+    if a["source"] == "file":
+        return "unverified"
+    try:
+        changed = os.stat("/etc/shadow").st_ctime
+    except OSError:
+        return "notlocal"
+    if changed >= a["at"] + a["offset"] - accesskeys.MARGIN_S:
+        return "changed"
+    return "clock" if abs(time.time() - cryptprobe.boot_s() - a["offset"]) > 1 else "bad"
+
+
+def _probe(now: float) -> None:
+    """La sonda, solo mientras sshd acepte contraseñas."""
+    if _st["probe_at"] is None or now - _st["probe_at"] >= 60:
+        _st["probe_at"] = now
+        cfg = accesskeys.effective()
+        words = ("passwordauthentication", "kbdinteractiveauthentication", "challengeresponseauthentication")
+        _st["probe"] = cfg is None or any(accesskeys.value(cfg, w, "no") == "yes" for w in words) or \
+            any("yes" in accesskeys.says(w) for w in words)
+    if _st["probe"]:
+        cryptprobe.ensure()
+    else:
+        cryptprobe.stop()
+
+
+# --- los hallazgos ---
+
+def _name(uid: int) -> str:
+    from arx.modules import users
+    return next((a["name"] for a in users.read_passwd() if a["uid"] == uid), str(uid))
+
+
+def _unknown_key(a: dict) -> dict:
+    return {"sev": "crit", "kind": "access_key_unknown",
+            "detail": tr("sshd let {user} in from {ip} with a key that nothing on this server authorizes ({fp})",
+                         user=a["user"], ip=a["origin"], fp=a["fingerprint"]),
+            "why": tr("the key is not in the account's key files, not in AuthorizedKeysCommand and not signed by a "
+                      "trusted authority: sshd itself, or what it loads, may have been changed. Close that session, "
+                      "check the sshd package (arx doctor, dpkg -V openssh-server or rpm -V openssh-server) and "
+                      "reinstall it from the repository"),
+            "target": {"user": a["user"], "ip": a["origin"], "pid": a["pid"]},
+            "fp_key": f"access_key_unknown|{a['user']}|{a['fingerprint']}"}
+
+
+def _unlogged(conn: dict) -> dict:
+    user = _name(conn["uid"])
+    return {"sev": "crit", "kind": "access_unlogged",
+            "detail": tr("a session of {user} was opened inside sshd (process {pid}) and sshd did not record any login",
+                         user=user, pid=conn["pid"]),
+            "why": tr("the kernel saw the session start and the system log, which was working, has no accepted login for "
+                      "it: sshd, or something loaded into it, may be letting someone in silently. Look at who is "
+                      "connected (who, ss -tnp), close that session and check the sshd package"),
+            "target": {"user": user, "pid": conn["pid"]},
+            "fp_key": f"access_unlogged|{user}|{conn['pid']}|{conn['ticks']}"}
+
+
+def _unmatched(a: dict, strange: list[str]) -> dict:
+    detail = tr("sshd accepted a password for {user} from {ip} that does not correspond to the stored one",
+                user=a["user"], ip=a["origin"])
+    if strange:
+        detail += " · " + tr("PAM modules that no package installed: {mods}", mods=", ".join(strange)[:200])
+    return {"sev": "crit", "kind": "access_password_unmatched", "detail": detail,
+            "why": tr("the password library never gave the result kept in /etc/shadow for that login, and nothing else in "
+                      "PAM can accept it: a PAM module or sshd may have been changed to accept another password. "
+                      "Close that session, check /etc/pam.d and the PAM modules against their packages, and change the "
+                      "account's password afterwards"),
+            "target": {"user": a["user"], "ip": a["origin"], "pid": a["pid"]},
+            "fp_key": f"access_password_unmatched|{a['user']}|{a['origin']}"}
+
+
+# --- el barrido y el estado ---
+
+def sweep(now: float | None = None) -> list[dict]:
+    from arx.modules import sensors
+    if not sensors.sshd_exes():
+        cryptprobe.stop()
+        return []
+    out: list = []
+    with _lock:
+        _start()
+        now = cryptprobe.boot_s() if now is None else now
+        accesskeys.begin()
+        _probe(now)
+        gone = cryptprobe.lost()
+        if gone != (_st["lost_seen"] or 0):
+            _st["lost_at"] = now             # respuestas que no cupieron: de lo de antes no se saca nada
+        _st["lost_seen"] = gone
+        _take(now)
+        for step in (_settle, _judge_core, _judge_keys, _judge_crypt):
+            try:
+                out += step(now) or []
+            except Exception as _err:  # noqa: BLE001 - una regla que falla no para a las otras dos
+                vitals.swallowed(f"accessbook.{step.__name__}", _err)
+        _save()
+    return out
+
+
+def _save() -> None:
+    now = {"rules": json.loads(json.dumps(_st["counts"])), "missed": _st["lost"], "passwords": _st["probe"]}
+    if now != _st["saved"]:
+        config.write_json(config.state_dir() / STATE, now)
+        _st["saved"] = now
+
+
+def status() -> dict:
+    return config.read_json(config.state_dir() / STATE, {}) or {}
+
+
+def lines(st: dict | None = None) -> list[str]:
+    """Una línea por regla, para `arx status` y `arx doctor`. Vacía si aquí no se han mirado accesos."""
+    st = status() if st is None else st
+    rules = st.get("rules") or {}
+    if not rules:
+        return []
+    names = {"keys": tr("keys against what sshd authorizes"), "core": tr("sessions against the system log"),
+             "crypt": tr("passwords against the password library")}
+    out = []
+    for rule in RULES:
+        c = rules.get(rule) or {}
+        if rule == "crypt" and not st.get("passwords"):
+            out.append(tr("{what}: sshd does not accept passwords", what=names[rule]))
+            continue
+        text = tr("{what}: {ok} match, {bad} do not", what=names[rule], ok=c.get("ok", 0), bad=c.get("bad", 0))
+        skipped = c.get("skipped") or {}
+        if skipped:
+            why = "; ".join(f"{WHY[k]()} ({n})" for k, n in sorted(skipped.items(), key=lambda kv: -kv[1])[:3] if k in WHY)
+            text += tr(", {n} not checked: {why}", n=sum(skipped.values()), why=why)
+        if rule == "crypt" and not cryptprobe.status().get("active"):
+            text += " · " + tr("not being watched now: {why}", why=cryptprobe.why_text())
+        out.append(text)
+    return out

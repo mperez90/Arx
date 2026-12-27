@@ -3362,7 +3362,10 @@ _ENTRY_FIELDS = ("MESSAGE", "_EXE", "_COMM", "_UID", "_SYSTEMD_UNIT", "_PID", "_
 
 
 def _compact(e: dict) -> dict:
-    return {k: e[k] for k in _ENTRY_FIELDS if k in e}
+    out = {k: e[k] for k in _ENTRY_FIELDS if k in e}
+    if str(e.get("MESSAGE") or "").startswith("Accepted "):   # el libro de accesos lo sitúa sin el reloj de pared
+        out.update({k: e[k] for k in ("__MONOTONIC_TIMESTAMP", "_BOOT_ID") if k in e})
+    return out
 
 
 _journal_verified = [True]   # ¿lo último que se leyó del journal venía filtrado por el _EXE de sshd?
@@ -3402,8 +3405,23 @@ def _sshd_entries_from(entries: list[dict], stamped: bool = False) -> list:
             _VOUCHED[msg] = None
             while len(_VOUCHED) > 256:
                 _VOUCHED.pop(next(iter(_VOUCHED)))
+        if not stamped and exes is not None and msg.startswith("Accepted ") and str(e.get("_UID")) == "0":
+            _to_access_book(e, msg)
         lines.append((_journal_time(e), msg) if stamped else msg)
     return lines
+
+
+def _to_access_book(e: dict, msg: str) -> None:
+    """Un acceso que escribió el sshd de root, con su proceso y su momento, al libro de accesos."""
+    from arx.modules import accessbook
+    try:
+        boot = e.get("_BOOT_ID")
+        earlier = boot is not None and boot != _boot_id().replace("-", "")
+        mono = int(e["__MONOTONIC_TIMESTAMP"]) / 1e6 if "__MONOTONIC_TIMESTAMP" in e else None
+        accessbook.note_access(parse_accepted(msg), "journal", pid=int(e.get("_PID") or 0) or None,
+                               mono=mono, wall=_journal_time(e), earlier=earlier)
+    except Exception as _err:  # noqa: BLE001 - quien lee el journal sigue con la entrada siguiente
+        vitals.swallowed("sensors._to_access_book", _err)
 
 
 def _journal_time(e: dict) -> float | None:
@@ -3830,6 +3848,11 @@ def read_auth_log(now: float | None = None) -> list[dict]:
             "fp_key": f"log_tamper|{path} fue truncado (mismo inode, tamaño menor)",
             "why": tr("emptying the authentication log is anti-forensic: someone is wiping traces"),
         })
+    if journal is None:   # los del journal ya están, cada uno con su proceso
+        from arx.modules import accessbook
+        for a in [*given.values(), *loose] if heard is not None else \
+                [a for m in lines if AUTH_OK_RE.match(m) and (a := parse_accepted(m))]:
+            accessbook.note_access(a, "file" if heard is None or a in loose else "audit")
     for a in loose:   # solo lo dice el fichero: se avisa, y no toca ninguna cuenta de fallos
         events.append(login_finding(f"{a['user']}@{a['origin']}", access=a))
         _note_login(a["user"], False)

@@ -29,7 +29,7 @@ import threading
 import time
 
 from arx import runcmd
-from arx.modules import born, cnsilence, collect, depinstall, kexec, kubenode, newimage, piprun, privwatch, procring, \
+from arx.modules import accessbook, born, cnsilence, collect, depinstall, kexec, kubenode, newimage, piprun, privwatch, procring, \
     procsig, ransomware, recovery, sessexec, statsig, vitals, weblog
 from arx.textio import textlines
 
@@ -1586,6 +1586,7 @@ def _catch_up(since: float, root: str, enforce, seen: dict) -> int:
     if not privwatch.has_reader():
         procring.lost()   # lo que se daba por vivo ya no se prueba: su salida pudo no contarse
     born.lost()
+    accessbook.lost()
     _judge([pid for _start, pid in sorted(live)], root, enforce, seen)
     return len(live)
 
@@ -1639,12 +1640,14 @@ def _listen(sock: socket.socket, root: str, enforce, gen: int | None = None) -> 
                 if not privwatch.has_reader():
                     procring.lost()  # y lo que se daba por vivo ya no se prueba: la salida pudo ser de lo tirado
                 born.lost()
+                accessbook.lost()
                 continue
             fails += 1
             _state.update(error=type(e).__name__, errors=int(_state.get("errors") or 0) + 1)
             if not privwatch.has_reader():
                 procring.lost()   # lo que no se leyó tampoco se vio salir
             born.lost()
+            accessbook.lost()
             weblog.execs_lost()
             if not privwatch.has_reader():
                 privwatch.lost(enforce)   # 0.1.2 (H1): se vuelve a mirar /proc (sin lector propio)
@@ -1665,6 +1668,7 @@ def _listen(sock: socket.socket, root: str, enforce, gen: int | None = None) -> 
         except Exception as _err:
             vitals.swallowed("execwatch._listen", _err)
             pass
+        accessbook.feed(data)   # 0.1.3: sesiones que nacen, para el libro de accesos (nunca lanza)
         # 0.1.2 · cobertura-kernel (H1, H5): cambios de credenciales y ptrace, del mismo datagrama (nunca lanza), solo
         # si privwatch no tiene su propio lector (lo normal: no espera detrás de los exec)
         if not privwatch.has_reader():
