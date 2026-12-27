@@ -843,10 +843,10 @@ class PamTests(unittest.TestCase):
                     mock.patch.dict(book._st, served={"sss": 0.0, "winbind": 0.0, **(served or {})}), \
                     mock.patch.object(provenance, "available", lambda: True), \
                     mock.patch.object(provenance, "package_of", lambda p: "x" if Path(p).stem in packaged else None), \
-                    mock.patch.object(baseline, "load", lambda: {"integrity_files": {
+                    mock.patch.object(baseline, "load", lambda: None if sealed is None else {"integrity_files": {
                         os.path.realpath(f"{d}/lib/security/pam_{m}.so"):
                             {"g": "pam_modules_local", "sha": hashlib.sha256(was).hexdigest()}
-                        for m, was in (sealed or {}).items()}}):
+                        for m, was in sealed.items()}}):
                 return book.outside_authority(doors.Env(root=d), since=since)
 
     def test_only_the_local_password_can_pass(self):
@@ -874,6 +874,8 @@ class PamTests(unittest.TestCase):
         stack = "auth sufficient pam_extra.so\n@include common-auth\n"
         self.assertEqual(self.outside(stack, sealed={"extra": b""})[0], "external")
         self.assertEqual(self.outside(stack, sealed={"extra": b"antes"}), (None, ["extra"]))
+        self.assertEqual(self.outside(stack, sealed={}), (None, ["extra"]))
+        self.assertEqual(self.outside(stack, sealed=None), (None, ["extra"]))     # un servidor sin sellar todavía
         sss = "auth sufficient pam_sss.so\n@include common-auth\n"
         self.assertEqual(self.outside(sss, packaged=()), (None, ["sss"]))
 

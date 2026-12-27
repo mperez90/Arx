@@ -1007,7 +1007,7 @@ def _of_a_package(names: set) -> bool:
 
 def _sealed(real: str) -> bool:
     from arx.modules import baseline, integrity
-    was = (baseline.load().get("integrity_files") or {}).get(real) or {}
+    was = ((baseline.load() or {}).get("integrity_files") or {}).get(real) or {}   # sin sellar aún: None
     now = integrity.cached_state(real, was["g"]) if was.get("sha") and was.get("g") else None
     return bool(now) and now.get("sha") == was["sha"]
 
