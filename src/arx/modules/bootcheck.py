@@ -574,7 +574,7 @@ def _accepted_items() -> set[str]:
 def update(now: float | None = None) -> dict:
     """Mira lo que cambió, lo juzga y lo sella. Devuelve {ruta: hallazgo} de lo que queda por aceptar."""
     now = time.time() if now is None else now
-    old = _load()
+    old, due = _load(), {k: _look[k] for k in ("owed", "accepted")}
     _look["owed"] = False
     if _far():
         _repeat()
@@ -594,7 +594,11 @@ def update(now: float | None = None) -> dict:
     relearn = st.pop("relearn", None)
     first = relearn is None and not old["images"]
     started = time.time()
-    res = _scan({p: i["sig"] for p, i in st["images"].items()})
+    try:
+        res = _scan({p: i["sig"] for p, i in st["images"].items()})
+    except BaseException:
+        _look.update({k: True for k, v in due.items() if v})       # lo pedido sigue pedido
+        raise
     away = {d for d, dev in _automounts().items() if dev is None}
     images, note = {p: i for p, i in st["images"].items() if p in res["set"] or _under(p, away)}, ""
     strange, closed, wait = 0, [], False

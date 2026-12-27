@@ -420,6 +420,15 @@ class Caso(unittest.TestCase):
             self.assertLessEqual(sum(b'"boot_sealed"' in ln for ln in log.read_bytes().split(b"\n")), 9)
             self.assertEqual(self.edited(), self.ALL)
 
+    def test_lo_pedido_sigue_pedido_si_la_pasada_no_acaba(self):
+        self.initrd()
+        bootcheck.update()
+        for asked in ({"owed": True, "accepted": False}, {"owed": False, "accepted": True}, {"owed": False, "accepted": False}):
+            bootcheck._look.update(asked)
+            with mock.patch.object(bootcheck, "_scan", side_effect=RuntimeError("x")):
+                bootcheck.update_safely()
+            self.assertEqual({k: bootcheck._look[k] for k in asked}, asked)
+
     def test_sin_linea_sellada_el_fichero_no_se_adelanta(self):
         from arx.modules import gatesign
         self.real_log()
