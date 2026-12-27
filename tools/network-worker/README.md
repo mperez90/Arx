@@ -109,16 +109,25 @@ relay's. The master key delegates each one separately, so neither is enough alon
 - **The public log.** Each signed document is an entry `[n, name, sha256, at]` of a hash chain,
   `h(n) = sha256("arx-netlog-v1" ‖ h(n-1) ‖ entry)` (`tests/vectors/netlog.json`). The last 64 entries travel in every index
   and the signed head in the answer to every heartbeat, so comparing them costs no request.
-- **Cost.** Every publication stays within the 50 D1 queries of the free plan (the tests count them); nothing in the scheduled jobs but the purge.
-- **Without** the secret, its delegation or migration `0007_cosign.sql`, everything is served as before, unsigned.
+- **Votes set aside.** A result that sets votes aside carries the reviewer's signature over exactly those votes, with a
+  third key the master delegates; the relay compares them with the ones it holds.
+- **Cost.** The work is spread over several requests: `/network/v1/prepare` checks a part of an index at a time and
+  remembers it, and publishing only compares digests. Every request stays within the 50 D1 queries of the free plan (the
+  tests count them); `node bench/cpu.mjs` measures the CPU of each one.
+- **The daily copy.** `/network/v1/copy` gives the authority what this relay knows by itself (nodes with their days, the
+  cases it checked, the snapshots in use, the end of the public log) in pages signed with the relay's key. A new database
+  takes it back through `/network/v1/restore`: the pages of one copy, in order, signed by this relay, at most 48 hours old
+  and never older than one already restored. For a copy of a previous key, the master signs an order that names every page
+  (`feed.py restore-order`).
+- It starts to sign when it has the secret, its delegation and migration `0007_cosign.sql`; copies need `0008_copies.sql`.
 
 ```sh
-python3 tools/vaccines/feed.py relay-keygen --out DIR          # prints the public key only
+python3 tools/vaccines/feed.py network-keys --out DIR          # on the Mac: the relay's key and the reviewer's
 cd tools/network-worker && wrangler secret put RELAY_SIGN_KEY < DIR/arx-relay.key
 ```
 
-`MASTER_PUBKEY` must be set. The order of the whole deployment, the date from which both signatures are required and how
-to change this key (also after restoring the database: the log must not go back) are in `tools/network/README.md`.
+`MASTER_PUBKEY` must be set. The order of the whole deployment, the date from which both signatures are required, how
+to change this key and how to bring back the database are in `tools/network/README.md`.
 
 ## Life key (0.1.3)
 
@@ -211,9 +220,22 @@ wrangler deploy
 ```
 
 From 0.1.2 to 0.1.3 the migration is `0006_life.sql`, with the `ALERT_KEY` secret and the second cron
-(`*/5 * * * *`), and `0007_cosign.sql` for the second signature. Deploy the relay before publishing the version: a server that finds no
+(`*/5 * * * *`), `0007_cosign.sql` for the second signature and `0008_copies.sql` for its daily copy. Deploy the relay before publishing the version: a server that finds no
 `/network/v1/life` asks again only every 6 hours, and until then nobody follows it. Everything else works the same
 meanwhile.
+
+If applying `0007_cosign.sql` was interrupted, the next `apply` says `duplicate column name: day`. The file only adds
+columns and tables that the new Worker fills, so before deploying that Worker take them out and apply it again (an `error`
+for a column that was not there yet is fine):
+
+```sh
+for c in day days juror pooled; do
+  wrangler d1 execute arx-network --remote --command "ALTER TABLE nodes DROP COLUMN $c"
+done
+wrangler d1 execute arx-network --remote \
+  --command "DROP TABLE IF EXISTS pools; DROP TABLE IF EXISTS held; DROP TABLE IF EXISTS doubts; DROP TABLE IF EXISTS netlog"
+wrangler d1 migrations apply arx-network --remote
+```
 
 The relay must also be deployed before the authority of 0.1.3: from then on the pool can name nodes verified by `azure`,
 `oracle`, `alibaba` or `tpm`, and an older relay would compute another root for it and refuse to sign. The full order is in

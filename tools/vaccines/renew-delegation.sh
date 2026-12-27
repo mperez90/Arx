@@ -15,8 +15,9 @@
 # Y, para la firma del relevo (opcional; sin RELAY_PUB todo queda como antes):
 #   RELAY_PUB=<pública de la llave del relevo (64 hex), `feed.py relay-keygen`>
 #   RELAY_DELEGATION_URL=…   por defecto, https://telemetry.adsyslabs.com/network/v1/relay-delegation
-#   RELAY_FROM=2027-01-20T00:00:00+00:00   desde cuándo cada Arx exige esa firma: no antes de 14 días después de
-#                            aplicar la migración 0007 del relevo. Una vez publicada solo puede adelantarse.
+#   RELAY_FROM=2027-01-20T00:00:00+00:00   desde cuándo cada Arx exige esa firma: cuando el relevo lleve
+#                            14 días con la migración 0007 y todos los servidores de la red tengan la 0.1.3
+#                            (`authority.py status`, `versions`). Una vez publicada solo puede adelantarse.
 # Y, para quien revisa los casos con vetos (opcional; su llave está en el Llavero de este Mac, `feed.py network-keys`):
 #   REVIEWER_PUB=<pública de la llave de revisión (64 hex)>
 #   REVIEWER_PATH=/volume2/docker/volumes/arx-red/delegation/reviewer-delegation.json   (por NETWORK_SSH, o NAS_SSH)

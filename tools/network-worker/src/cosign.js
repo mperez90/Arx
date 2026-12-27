@@ -3,8 +3,8 @@
 // Un índice de la red (paneles, resultados, foto de la piscina) lo firma la autoridad con la llave que le delega la
 // maestra. El relevo añade la suya, con otra llave que la maestra delega aparte, y solo si sus propios datos sostienen lo
 // publicado: los jurados latieron aquí el tiempo que piden las reglas y desde la red que dice la foto, la foto llegó
-// antes del sorteo, el sorteo se repite y da el mismo jurado, y los votos pasaron por aquí. Lo que no se sostiene va por
-// su nombre en `out` (un caso no deja sin firma a los demás) y cada Arx lo descarta.
+// antes del sorteo, el sorteo se repite y da el mismo jurado, y los votos pasaron por aquí. Cada caso se comprueba por
+// separado: `out` nombra los que cada Arx tiene que descartar, y la firma cubre también esa lista.
 //
 // El trabajo se reparte: la autoridad manda antes cada índice a /network/v1/prepare, que comprueba una parte en cada
 // petición y la recuerda (`pools`, `held`); al publicar, lo comprobado solo se coteja por su resumen.
@@ -12,7 +12,7 @@
 // Cada documento publicado añade además una entrada a un registro encadenado (netlog). La firma lleva la cabeza y el
 // índice, la cola: quien lo baja comprueba que la historia que ya conocía sigue siendo la misma.
 //
-// Sin el secreto RELAY_SIGN_KEY, sin su delegación o sin la migración 0007, nada de esto aparece y todo sigue como antes.
+// Se activa con el secreto RELAY_SIGN_KEY, su delegación y la migración 0007.
 
 import { canonical } from "./canary.js";
 import { HEX64, b64decode, hex, isObj, sha256, unhex, unsealWith, utf8, b64encode } from "./envelope.js";

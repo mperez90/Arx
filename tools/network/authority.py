@@ -2080,6 +2080,9 @@ class Authority:
             "SELECT att_state, att_provider, COUNT(*) AS n FROM nodes GROUP BY att_state, att_provider")}
         return {"net": self.net, "last_cycle": self.store.meta("last_cycle"),
                 "nodes": self.store.one("SELECT COUNT(*) FROM nodes")[0], "attest": attested,
+                "versions": {r["version"]: r["n"] for r in self.store.all(
+                    "SELECT version, COUNT(*) AS n FROM nodes WHERE last_seen > ? GROUP BY version ORDER BY version",
+                    int(self.clock()) - 7 * DAY)},
                 "pool": dict(pool) if pool else None, "cases": counts, "escalated": escalated,
                 "public_log": self.public_log.status(), "relay_copy": self.copies.status()}
 

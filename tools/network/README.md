@@ -26,38 +26,72 @@ Worker). El relevo repite el sorteo con sus propios datos —latidos, días vist
 pasaron por él— y solo entonces firma. Cada firma es una entrada de una cadena de resúmenes: cada Arx guarda las cabezas
 que ha visto y comprueba que la nueva las continúa, y la autoridad comprueba cada hora que todo lo apuntado salió de ella.
 
-**Orden de despliegue** de esta parte, la identidad y el eco (cada paso funciona solo; hasta el último, nadie exige nada nuevo):
+Un resultado que aparta vetos lleva además la firma de quien lo revisó, con una tercera llave que vive en el Llavero del
+Mac y que la maestra delega igual que las otras. El relevo la acepta si nombra exactamente los vetos que él tiene.
 
-1. El relevo: migración `0007_cosign.sql` en staging y en producción, y después `wrangler deploy`. Sin su secreto sigue
-   sirviendo lo mismo que antes, y empieza a contar los días que ve a cada nodo.
-2. La autoridad: copiar `src/` y `tools/` (ficheros nuevos: `tools/network/publiclog.py` y
-   `attest_roots.py`) y reiniciar. Tiene que poder salir a `cacerts.digicert.com`, a los servidores de certificados de los
-   fabricantes de TPM y a `auth.<región>.oraclecloud.com`.
-3. La llave del relevo, en el Mac: `python3 tools/vaccines/feed.py relay-keygen --out /ruta/segura` (imprime la pública)
-   y, desde `tools/network-worker`, `wrangler secret put RELAY_SIGN_KEY < /ruta/segura/arx-relay.key`.
-4. Su delegación: `RELAY_PUB=<la pública>` en `renew.conf` y una renovación (`renew-delegation.sh`), que la entrega al
-   relevo. Comprobar que `status` de la autoridad enseña `public_log.entry` y que `/vaccines/network.json` trae `relay`.
+**Orden de despliegue** de esta parte, la identidad y el eco (cada paso funciona solo):
+
+1. El relevo: migraciones `0007_cosign.sql` y `0008_copies.sql` en staging y en producción, y después `wrangler deploy`.
+   Empieza a contar los días que ve a cada nodo. Si la 0007 se interrumpe, `tools/network-worker/README.md` («Upgrade»)
+   dice cómo repetirla.
+2. La autoridad: copiar `src/` y `tools/` (ficheros nuevos en `tools/network/`: `publiclog.py`, `overrule.py`,
+   `relaycopy.py` y `attest_roots.py`; en el arranque, `--reviewer-delegation`) y reiniciar. Tiene que poder salir a
+   `cacerts.digicert.com`, a los servidores de certificados de los fabricantes de TPM y a `auth.<región>.oraclecloud.com`.
+3. Las llaves, en el Mac y de una vez: `python3 tools/vaccines/feed.py network-keys --out /ruta/segura`. Crea la del
+   relevo (un fichero 0600) y la de revisión (en el Llavero), e imprime las líneas de `renew.conf`. Después, desde
+   `tools/network-worker`, `wrangler secret put RELAY_SIGN_KEY < /ruta/segura/arx-relay.key`.
+4. Sus delegaciones: `RELAY_PUB`, `REVIEWER_PUB` y `REVIEWER_PATH` en `renew.conf` y una renovación
+   (`renew-delegation.sh`), que entrega la primera al relevo y deja la segunda junto a la de la autoridad. Comprobar que
+   `status` enseña `public_log.entry`, que `/vaccines/network.json` trae `relay` y que en `relay_copy` hay una copia.
 5. La versión de Arx con la segunda firma, publicada.
-6. La exigencia: `RELAY_FROM=<fecha>` en `renew.conf`, al menos 14 días después del paso 1 (antes, el relevo no ha visto
-   a los jurados el tiempo que piden las reglas). También puede ir en la lista de revocaciones
-   (`feed.py revocations --relay-from`), que llega aunque la autoridad no responda. **No tiene vuelta atrás**: cada Arx
-   se queda con la fecha más temprana que haya visto firmada por la maestra. Desde esa misma
-   fecha la piscina publicada nombra también a los nodos verificados por Azure, Oracle, Alibaba o un TPM (un Arx o un
-   relevo anteriores calcularían otra raíz); hasta entonces la autoridad los cuenta y no los publica. Antes de ponerla,
-   comprobar que varios días seguidos el registro de la autoridad no dice `the relay does not back it` ni `leaves out`.
+6. La exigencia: `RELAY_FROM=<fecha>` en `renew.conf`, cuando se cumplan las dos cosas: el relevo lleva 14 días con el
+   paso 1 (los que las reglas piden a un jurado) y en `versions` de `status` todos los servidores tienen la 0.1.3.
+   Comprobar también que varios días seguidos el registro de la autoridad no dice `the relay does not back it` ni
+   `leaves out`. Puede ir igualmente en la lista de revocaciones (`feed.py revocations --relay-from`), que llega por otro
+   camino. Es definitiva: cada Arx se queda con la fecha más temprana que haya visto firmada por la maestra. Desde esa
+   fecha la piscina publicada nombra también a los nodos verificados por Azure, Oracle, Alibaba o un TPM.
 
-**Si algo pasa:**
+**Seguimiento:**
 
 - `status` trae `public_log`: `entry` y `head` (lo último comprobado), `not_ours` (entradas que no publicó esta
   autoridad) y `other_histories` (cabezas distintas para una misma entrada, y cuántos las ven). Lo mismo sale en el
-  registro como `ALERT public log …`, una vez por caso. Un nodo puede mentir: una cabeza que trae uno solo pide mirar, no
-  prueba nada; la del relevo, sí.
-- `not_ours` sin haber restaurado este estado de una copia: otra persona publica con la llave «red». Retirarla
+  registro como `ALERT public log …`, una vez por caso. La cabeza que cuenta es la que firma el relevo; las que traen los
+  nodos dicen dónde mirar.
+- `not_ours` sin haber restaurado este estado de una copia: retirar la llave «red»
   (`feed.py revocations --revoke-network-key`) y crear otra.
-- **Cambiar la llave del relevo** (perdida, o tras rehacer o restaurar su base D1, porque su registro ya no continúa el
-  de antes): crear otra, ponerla como secreto, su pública en `RELAY_PUB`, renovar, retirar la anterior
-  (`feed.py revocations --revoke-relay-key`) y `authority.py forget-log --state DIR`. Los Arx empiezan un registro nuevo
-  con la llave nueva sin avisar de nada.
+- Con la exigencia en vigor, la autoridad solo da por publicado un índice con las dos firmas: mientras falte la del relevo
+  conserva el anterior y lo vuelve a subir en cada ciclo.
+
+**Cambiar la llave del relevo:** crear otra (`feed.py relay-keygen --out DIR`), ponerla como secreto, su pública en
+`RELAY_PUB`, renovar, retirar la anterior (`feed.py revocations --revoke-relay-key`) y
+`authority.py forget-log --state DIR`. Cada Arx empieza un registro nuevo con la llave nueva.
+
+**Rehacer la base del relevo.** La autoridad guarda cada día en `<estado>/copies/` la copia que el relevo saca y firma
+(las siete últimas; `relay_copy` en `status`). Con ella la base nueva sigue el mismo día: antigüedad de los nodos, casos
+con su jurado, fotos y registro. Lo votado después de la copia llega otra vez con los latidos siguientes o caduca con su
+plazo.
+
+1. `wrangler d1 create`, su id en `wrangler.toml`, `wrangler d1 migrations apply` (todas) y `wrangler deploy`.
+2. Antes de entregar ninguna delegación del relevo:
+
+       authority.py restore --state DIR --worker https://… --key /ruta/arx-network.key --net prod
+
+   Lleva la última copia (o la de `--copy NOMBRE`), de 48 horas como mucho, y la parte del registro que vino después.
+3. `renew-delegation.sh`, para que el relevo tenga otra vez su delegación. En el ciclo siguiente la autoridad vuelve a
+   publicar todo y el registro continúa donde iba.
+
+**Con otra llave del relevo.** Hace falta si se perdió la llave, si `restore` dice que el registro no está completo aquí o
+si la base se recupera desde una copia de Cloudflare (Time Travel o un volcado). En ese último caso, **cambia la llave
+antes de abrir el tráfico**: detén la autoridad, pon el secreto nuevo y solo entonces recupera la base.
+
+1. La llave nueva, su secreto y el paso 1 de arriba.
+2. La orden de la maestra, en el Mac, con el fichero de la copia y la pública de la llave **anterior**. Enseña de cuándo es
+   y qué trae antes de firmar, y vale 24 horas (`--hours`):
+
+       feed.py restore-order FICHERO.copy -o orden.json --net prod --relay-pub PUBLICA_ANTERIOR --keychain
+
+3. `authority.py restore … --copy FICHERO.copy --order orden.json`. El registro empieza otra vez con la llave nueva.
+4. `RELAY_PUB` con la pública nueva, `renew-delegation.sh`, y `feed.py revocations --revoke-relay-key` con la anterior.
 
 ## La identidad de los servidores (0.1.3)
 
@@ -103,10 +137,14 @@ ni el VPS aceptan conexiones. `--no-publish` solo los deja en `--out`.
 
     authority.py status --state DIR               # lo que espera revisión humana, con veredictos y señales
     authority.py approve CASO --state DIR          # se publica en el ciclo siguiente
+    authority.py review CASO --state DIR --file caso.json   # un caso con vetos: sacarlo para firmarlo en el Mac
+    feed.py review caso.json -o firmado.json --keychain     # en el Mac: enseña el caso y sus vetos, pregunta y firma
+    authority.py approve CASO --state DIR --review firmado.json
     authority.py reject CASO --reason "…" --state DIR   # también retira uno ya publicado
     authority.py pool --state DIR [--source DIR|URL]   # resumen de la foto y auditoría de lo publicado (ver abajo)
     authority.py rewind --state DIR               # si se reconstruye el relevo: volver a tirar de todo
-    authority.py forget-log --state DIR           # y, con su llave nueva, volver a leer su registro desde el principio
+    authority.py restore --state DIR --worker URL --key LLAVE --net RED   # devolver al relevo su última copia
+    authority.py forget-log --state DIR           # con otra llave del relevo, leer su registro desde el principio
 
 - **Qué se publica:** tres índices firmados (`network.json`, `network-panels.json`, `network-pool.json`) y las páginas
   de los dos últimos (`network-panels-<b>.json`, `network-pool-<k>.json`). Las páginas no van firmadas: el índice firma

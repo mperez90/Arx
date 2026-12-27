@@ -643,6 +643,7 @@ class RealRelay(unittest.TestCase):
         got = self.update()
         self.assertTrue(got["ok"], (got, self.logs))
         self.assertIsNotNone(relaylog.tip())
+        self.assertEqual(sum(a.status()["versions"].values()), 3)              # quién late, por versión
         st = a.status()["public_log"]
         self.assertGreaterEqual(st["entry"], 1)
         self.assertEqual((st["not_ours"], st["other_histories"]), ([], []))
