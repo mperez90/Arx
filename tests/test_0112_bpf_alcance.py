@@ -419,9 +419,11 @@ def sweep(check=None, extra: dict | None = None) -> tuple[list, list]:
         run(f"resumeguard {kind}", lambda k=kind: resumeguard.deny_program(k, aoff, 3))
     run("resumeguard told", lambda: resumeguard.told_program(aoff, 3, 4, 5))
     for hook, (_op, what) in landtrace.HOOKS.items():
-        for group in (None, b"nginx.service"):
-            run(f"landtrace {hook} {group}", lambda h=hook, w=what, g=group: landtrace.program(
-                h, [p for p, _how in w] or ["x"], aoff, {"ctl": 3, "seen": 4, "records": 5}, group=g))
+        for group, caller in ((None, False), (b"nginx.service", False), (None, True)):
+            run(f"landtrace {hook} {group} {caller}", lambda h=hook, w=what, g=group, c=caller: landtrace.program(
+                h, [p for p, _how in w] or ["x"], aoff, {"ctl": 3, "seen": 4, "records": 5, "answers": 6}, group=g,
+                caller=c))
+        run(f"landtrace answer {hook}", lambda h=hook: landtrace.answer_program(h, 6, 80))
     run("webopen", lambda: webopen.program(aoff, 3, 4))
     dfds = {"ring": 3, "lost": 4, "rate": 5, "scratch": 6, "paths": 7}
     run("dnsasked", lambda: dnsasked.asked_program(aoff, dfds))

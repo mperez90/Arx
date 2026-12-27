@@ -12,7 +12,7 @@ import subprocess
 from arx import config, obstime, runcmd
 from arx.i18n import tr
 from arx.modules import procsig, vitals
-from arx.modules.response import _base, actuators, blocking, confinement, intentmap, nft
+from arx.modules.response import _base, actuators, blocking, confinement, intentmap, nft, policy
 from arx.modules import treeops
 
 
@@ -192,7 +192,6 @@ _orphaned: set[str] = set()       # las que esperaban y su bloqueo ya no está: 
 
 
 def _registered_as(finding: dict, revert) -> tuple:
-    from arx.modules.response import policy
     return policy.fingerprint(finding), _tool_of(revert)
 
 

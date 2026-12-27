@@ -438,6 +438,7 @@ class WithRealProcesses(unittest.TestCase):
         p.start()
         self.addCleanup(p.stop)
         self.said = []
+        self.addCleanup(bpfring.close)           # el anillo de avisos es de todo el proceso: después de quien escribe en él
         self.h = resumeguard.Held(resumeguard.Still, self.said.append, gate._start_of, gate._proc_state, blocks=lambda: [])
         self.addCleanup(self.h.close)
 

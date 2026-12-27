@@ -106,6 +106,37 @@ class TheRecords(unittest.TestCase):
         self.assertEqual(len(self.said(rec, rec)), 1)
 
 
+class WhichFunctions(unittest.TestCase):
+    """Cada gancho que el núcleo tenga se mira en él o en quien lo llama; si no se puede, se dice cuál es."""
+
+    def targets(self, known, symbols):
+        """`known`: {función: sus parámetros} del BTF."""
+        btf = types.SimpleNamespace(KIND_FUNC=12, find=lambda kind, name: 100 + list(known).index(name) if name in known else None)
+        with mock.patch("arx.modules.kbrake.func_params", lambda _btf, func: known.get(func)):
+            return landtrace.targets(btf, symbols)
+
+    def test_in_the_btf_or_through_who_calls_it(self):
+        known = {"hook_file_open": ["file"], "security_file_open": ["file"], "security_path_mkdir": ["dir", "dentry", "mode"],
+                 "security_path_rmdir": ["dir", "dentry"]}
+        self.assertEqual(self.targets(known, {"file_open", "path_mkdir"}),
+                         {"file_open": (100, ["file"], False), "path_mkdir": (102, ["dir", "dentry", "mode"], True)})
+
+    def test_one_that_cannot_be_read_is_named(self):
+        with self.assertRaisesRegex(ValueError, "security_path_mkdir"):
+            self.targets({"hook_file_open": ["file"]}, {"file_open", "path_mkdir"})
+        with self.assertRaisesRegex(ValueError, "hook_file_open"):
+            self.targets({"hook_file_open": ["f"]}, {"file_open"})
+
+    def test_the_symbols(self):
+        landtrace._symbols.cache_clear()
+        self.addCleanup(landtrace._symbols.cache_clear)
+        with tempfile.NamedTemporaryFile("w") as f:
+            f.write("0000000000000000 t hook_file_open\n0000000000000000 t hook_path_mkdir\t[landlock]\n"
+                    "0000000000000000 T security_path_rmdir\n0000000000000000 t hook_other\n")
+            f.flush()
+            self.assertEqual(landtrace._symbols(f.name), {"file_open", "path_mkdir"})
+
+
 class WhatLandlockDoesWithIt(unittest.TestCase):
     def setUp(self):
         self.show = {"ActiveState": "failed", "SubState": "failed", "ExecMainPID": "70"}
@@ -189,6 +220,12 @@ class ForReal(unittest.TestCase):
         self.dir = tempfile.mkdtemp(dir="/var/tmp")
         self.addCleanup(shutil.rmtree, self.dir, True)
 
+    @staticmethod
+    def without(*names):
+        """Un BTF que no trae esas funciones."""
+        real = bpflsm.BTF.find
+        return mock.patch.object(bpflsm.BTF, "find", lambda btf, kind, name: None if name in names else real(btf, kind, name))
+
     def child(self, code, policy):
         """Un hijo que se confina con esa política y hace `code` (cada error, tragado)."""
         text = ("import os, socket, sys\nfrom arx.modules import landlock\n"
@@ -200,6 +237,30 @@ class ForReal(unittest.TestCase):
         return p.pid
 
     def test_a_confined_child(self):
+        self.confined()
+
+    def test_a_confined_child_without_the_hooks_in_the_btf(self):
+        with self.without("hook_file_open"):
+            self.confined()
+        with self.without(*("hook_" + n for n in landtrace.HOOKS)):
+            self.confined()
+
+    def test_an_answer_that_was_not_seen_is_lost(self):
+        """Sin lo que apunta el kretprobe, no se sabe qué respondió Landlock: no es una medida."""
+        from arx.modules import origin
+        with self.without("hook_file_open"), \
+                mock.patch.object(origin, "_kprobe", lambda *a, **kw: os.open("/dev/null", os.O_RDONLY)):
+            trace = landtrace.Trace(None, parent=os.getpid())
+        try:
+            self.child("go(lambda: open('/etc/hostname').close())\n", {"handled_fs": int(landlock.HANDLED), "paths": []})
+            records, lost, watched = trace.read()
+        finally:
+            trace.close()
+        self.assertEqual(records, [])
+        self.assertGreater(lost, 10)
+        self.assertGreaterEqual(watched, lost)
+
+    def confined(self):
         kept, tool = os.path.join(self.dir, "kept"), os.path.join(self.dir, "tool")
         for path in (kept, tool):
             with open(path, "w") as f:

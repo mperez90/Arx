@@ -10,12 +10,19 @@ Solo se apunta lo de los hijos directos de systemd en el grupo (cgroup) de esa u
 del núcleo, el proceso principal o quien ejecute el programa de la unidad o su lanzador (`exes`). Lo negado a lo que ellos
 lanzaron se cuenta, sin su registro, entre lo que no cupo: la prueba no dice entonces que no se negara nada.
 
+Un gancho de Landlock puede estar en el núcleo y no en su BTF, que deja fuera funciones según cómo las dejó el compilador.
+Ese se mira en dos pasos: un kretprobe en él apunta lo que respondió a ese hilo, y el fexit va en la función que llama a
+los ganchos (security_<gancho>), que tiene los mismos parámetros y recoge lo apuntado. Una respuesta de esa función sin la
+de Landlock cuenta como perdida.
+
 Se enganchan todos los ganchos que este núcleo tenga o ninguno: así «Landlock no negó nada» es una medida."""
 from __future__ import annotations
 
+import functools
 import os
-import sys
+import platform
 import struct
+import sys
 
 from arx.modules import bpflsm as b
 from arx.modules.kguard import kernel_dev, sb_dev
@@ -73,6 +80,9 @@ FIELDS = {
 HEADER = struct.Struct("<IIiIQIIQIIIII")
 # pila de los programas
 KEY, PEER, STR = -16, -24, -24 - GROUP - 16       # (tgid, gancho, qué) · dirección o tipo de un socket · nombre del grupo
+MARK, ANSWER = STR - 16, STR - 24                 # (hilo, gancho) · lo que respondió Landlock, o UNSEEN
+UNSEEN = 1                                        # ninguna respuesta de un gancho es positiva
+PT_RETURN = {"x86_64": 80, "aarch64": 0}          # lo que devuelve una función, en pt_regs
 
 
 def offsets(btf: b.BTF) -> dict | None:
@@ -80,19 +90,37 @@ def offsets(btf: b.BTF) -> dict | None:
     return None if any(v is None for v in out.values()) else out
 
 
-def targets(btf: b.BTF) -> dict[str, tuple[int, list[str]]]:
-    """{gancho: (id de la función de Landlock, sus parámetros)} de los que tiene este núcleo. ValueError si uno no nombra lo
-    que se lee de él."""
+@functools.lru_cache(maxsize=1)
+def _symbols(path: str = "/proc/kallsyms") -> frozenset[str]:
+    """De HOOKS, los que este núcleo tiene, estén o no en su BTF."""
+    want, out = {"hook_" + name for name in HOOKS}, set()
+    with open(path, encoding="ascii", errors="replace", newline="\n") as f:
+        for line in f:
+            parts = line.split(None, 3)
+            if len(parts) > 2 and parts[2] in want:
+                out.add(parts[2][len("hook_"):])
+    return frozenset(out)
+
+
+def targets(btf: b.BTF, symbols=None) -> dict[str, tuple[int, list[str], bool]]:
+    """{gancho: (id de la función donde va el fexit, sus parámetros, si es la que llama al gancho)} de los que tiene este
+    núcleo. ValueError si de uno no se puede leer lo que hace falta."""
     from arx.modules import kbrake
     out = {}
+    have = {name: btf.find(btf.KIND_FUNC, "hook_" + name) for name in HOOKS}
+    if None in have.values() and symbols is None:
+        symbols = _symbols()
     for name, (_op, what) in HOOKS.items():
-        tid = btf.find(btf.KIND_FUNC, "hook_" + name)
+        func, tid = "hook_" + name, have[name]
         if tid is None:
-            continue
-        params = kbrake.func_params(btf, "hook_" + name) or []
-        if not params or any(p not in params for p, _how in what):
-            raise ValueError(f"hook_{name}: {params}")
-        out[name] = (tid, params)
+            if name not in symbols:
+                continue
+            func = "security_" + name
+            tid = btf.find(btf.KIND_FUNC, func)
+        params = (tid is not None and kbrake.func_params(btf, func)) or []
+        if tid is None or not params or any(p not in params for p, _how in what):
+            raise ValueError(f"{func}: {params}")
+        out[name] = (tid, params, func.startswith("security_"))
     return out
 
 
@@ -128,7 +156,26 @@ def _count(ctl_fd: int, slot: int, tag: str) -> list:
 NEXT, LOST, WATCHED = 0, 1, 2                # las cuentas de ctl
 
 
-def _record(name: str, part: int, at: int, how: str, n_args: int, off: dict, fds: dict) -> list:
+def _mark(name: str) -> list:
+    """La clave de lo que respondió ese gancho a este hilo."""
+    return [b.call(b.HELPER_PID_TGID), b.stx_dw(10, 0, MARK), b.st_dw(10, MARK + 8, NAMES.index(name))]
+
+
+def answer_program(name: str, answers_fd: int, at: int) -> bytes:
+    """El kretprobe de hook_<name>: apunta lo que respondió (`at`: dónde está en pt_regs)."""
+    return b.assemble([b.mov_reg(6, 1), *_mark(name), b.ldx_dw(1, 6, at), b.stx_dw(10, 1, ANSWER),
+                       b.ld_map_fd(1, answers_fd), b.mov_reg(2, 10), b.add_imm(2, MARK), b.mov_reg(3, 10), b.add_imm(3, ANSWER),
+                       b.mov_imm(4, 0), b.call(b.HELPER_MAP_UPDATE), b.mov_imm(0, 0), b.exit_()])
+
+
+def _take_answer(name: str, answers_fd: int) -> list:
+    """ANSWER = lo que apuntó el kretprobe (y se borra), o UNSEEN."""
+    return [*_mark(name), b.st_dw(10, ANSWER, UNSEEN), b.ld_map_fd(1, answers_fd), b.mov_reg(2, 10), b.add_imm(2, MARK),
+            b.call(b.HELPER_MAP_LOOKUP), ("jeq_imm", 0, 0, "taken"), b.ldx_dw(1, 0, 0), b.stx_dw(10, 1, ANSWER),
+            b.ld_map_fd(1, answers_fd), b.mov_reg(2, 10), b.add_imm(2, MARK), b.call(b.HELPER_MAP_DELETE), "taken"]
+
+
+def _record(name: str, part: int, at: int, how: str, answer: list, off: dict, fds: dict) -> list:
     """Lo negado en el parámetro `at`, en su registro. Repetido por el mismo proceso, no ocupa otro."""
     from arx.modules import kshield
     end = f"end{part}"
@@ -160,7 +207,7 @@ def _record(name: str, part: int, at: int, how: str, n_args: int, off: dict, fds
             b.mov_imm(1, 1), b.insn(0xDB, 0, 1, 0, BPF_FETCH_ADD), ("jgt_imm", 1, RECORDS - 1, f"lost{part}"),
             b.stx_w(10, 1, PEER), b.ld_map_fd(1, fds["records"]), b.mov_reg(2, 10), b.add_imm(2, PEER),
             b.call(b.HELPER_MAP_LOOKUP), ("jeq_imm", 0, 0, end), b.mov_reg(9, 0),
-            b.ldx_dw(1, 10, KEY), b.stx_dw(9, 1, 0), b.ldx_dw(1, 6, 8 * n_args), b.stx_w(9, 1, 8)]
+            b.ldx_dw(1, 10, KEY), b.stx_dw(9, 1, 0), *answer, b.stx_w(9, 1, 8)]
     # el ejecutable de quien lo pidió
     out += [b.ldx_dw(1, 7, off["mm"]), ("jeq_imm", 1, 0, f"noexe{part}"),
             b.ldx_dw(1, 1, off["exe_file"]), ("jeq_imm", 1, 0, f"noexe{part}"),
@@ -189,18 +236,22 @@ def _record(name: str, part: int, at: int, how: str, n_args: int, off: dict, fds
     return [*out, b.st_w(9, 56, 1), ("ja", end), f"lost{part}", *_count(fds["ctl"], LOST, f"nolost{part}"), end]
 
 
-def program(name: str, params: list[str], off: dict, fds: dict, parent: int = 1, group: bytes | None = None) -> bytes:
-    """El fexit de hook_<name>: ctx lleva sus parámetros y, detrás, lo que respondió."""
-    ret = 8 * len(params)
-    asked = [b.ldx_dw(1, 6, ret), ("jeq32_imm", 1, 0, "out")]
+def program(name: str, params: list[str], off: dict, fds: dict, parent: int = 1, group: bytes | None = None,
+            caller: bool = False) -> bytes:
+    """El fexit de hook_<name>: ctx lleva sus parámetros y, detrás, lo que respondió. `caller`: el de security_<name>, y lo
+    que respondió el gancho es lo que apuntó `answer_program`."""
+    answer = [b.ldx_dw(1, 10, ANSWER) if caller else b.ldx_dw(1, 6, 8 * len(params))]
+    asked = [*answer, ("jeq32_imm", 1, 0, "out")]
     who = _whose(off, parent, group, fds["ctl"], asked)
-    out = [b.mov_reg(6, 1)]
+    out = [b.mov_reg(6, 1), *(_take_answer(name, fds["answers"]) if caller else [])]
     if name == "file_open":                  # todo arranque abre algo: la cuenta dice que se estaba mirando a quien era
         out += [*who, *_count(fds["ctl"], WATCHED, "counted"), *asked]
     else:
         out += [*asked, *who]
+    if caller:
+        out += [*answer, ("jne32_imm", 1, UNSEEN, "seen"), *_count(fds["ctl"], LOST, "unseen"), ("ja", "out"), "seen"]
     for part, (param, how) in enumerate(HOOKS[name][1] or (("", ""),)):
-        out += _record(name, part, params.index(param) if param else 0, how, len(params), off, fds)
+        out += _record(name, part, params.index(param) if param else 0, how, answer, off, fds)
     return b.assemble([*out, "out", b.mov_imm(0, 0), b.exit_()])
 
 
@@ -208,7 +259,7 @@ class Trace:
     """Carga y engancha. OSError o ValueError si no se puede entero. Quien la abre la cierra: solo dura una prueba."""
 
     def __init__(self, unit: str | None, parent: int = 1, btf_path: str = b.BTF_PATH):
-        from arx.modules import selfprotect
+        from arx.modules import origin, selfprotect
         group = None if unit is None else os.fsencode(unit)
         if group is not None and not 0 < len(group) < GROUP:
             raise ValueError(f"unit name: {len(group)}")
@@ -216,7 +267,12 @@ class Trace:
             btf = b.BTF(f.read())
         off, hooks = offsets(btf), targets(btf)
         if off is None or "file_open" not in hooks:
-            raise ValueError("this kernel's BTF lacks what tracing Landlock needs")
+            raise ValueError("this kernel lacks what tracing Landlock needs: "
+                             + ("hook_file_open" if off else "a field that Arx reads"))
+        apart = [name for name, (_tid, _params, caller) in hooks.items() if caller]
+        at = PT_RETURN.get(platform.machine())
+        if apart and at is None:
+            raise ValueError(f"hook_{apart[0]}: {platform.machine()}")
         self.grouped = group is not None         # sin su grupo no se distingue lo de la unidad de lo de otra
         self.fds: dict[str, int] = {}
         self.progs: list[int] = []
@@ -226,11 +282,18 @@ class Trace:
                 self.fds["ctl"] = b.map_create(4, 8, 3, b"arx_ll_ctl", kind=b.BPF_MAP_TYPE_ARRAY)
                 self.fds["seen"] = b.map_create(16, 8, SEEN_MAX, b"arx_ll_seen")
                 self.fds["records"] = b.map_create(4, HEAD + DEPTH * NAME, RECORDS, b"arx_ll_rec", kind=b.BPF_MAP_TYPE_ARRAY)
-                for name, (tid, params) in hooks.items():
-                    fd, _log = b.prog_load(program(name, params, off, self.fds, parent, group), tid,
+                if apart:
+                    self.fds["answers"] = b.map_create(16, 8, SEEN_MAX, b"arx_ll_ans")
+                for name, (tid, params, caller) in hooks.items():
+                    fd, _log = b.prog_load(program(name, params, off, self.fds, parent, group, caller), tid,
                                            prog_name(name), prog_type=b.BPF_PROG_TYPE_TRACING, attach_type=b.BPF_TRACE_FEXIT)
                     self.progs.append(fd)
                     self.links.append(b.attach(fd))
+                for name in apart:
+                    fd, _log = b.prog_load(answer_program(name, self.fds["answers"], at), 0, prog_name(name, "lr"),
+                                           prog_type=origin.PROG_KPROBE, attach_type=0)
+                    self.progs.append(fd)
+                    self.links.append(origin._kprobe("hook_" + name, fd, True))
         except BaseException:
             self.close()
             raise
@@ -250,9 +313,9 @@ class Trace:
         b.close_fds(fds, links)
 
 
-def prog_name(hook: str) -> bytes:
+def prog_name(hook: str, kind: str = "ll") -> bytes:
     """Como mucho 15 letras y sin repetir: el principio del gancho y su número."""
-    return f"arx_ll{NAMES.index(hook):02d}_{hook}".encode("ascii")[:15]
+    return f"arx_{kind}{NAMES.index(hook):02d}_{hook}".encode("ascii")[:15]
 
 
 def parse(raw: bytes) -> dict | None:

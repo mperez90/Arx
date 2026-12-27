@@ -15150,7 +15150,15 @@ def gate_holds_accounts(timeout: float = 5.0, sleep=time.sleep) -> bool | tuple:
     deadline = time.monotonic() + timeout
     while True:
         st = ask_gate({"op": "status"}, timeout=2.0) or {}
-        if not st or not st.get("accounts"):
+        if not st or st.get("why") == "busy":
+            # sigue en marcha y no ha llegado a contestar: se le pregunta otra vez. Ocupado hasta el final, no se reinicia
+            if not st and not (os.path.exists(SOCK) and _main_pid("arx-gate.service")):
+                return True
+            if time.monotonic() >= deadline:
+                return not st
+            sleep(0.25)
+            continue
+        if not st.get("accounts"):
             return True
         if "accounts_body" not in st:
             return True                  # un gate de antes, que no lo dice: como hasta ahora
