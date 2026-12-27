@@ -483,12 +483,14 @@ class TheGate(_Gate):
                 mock.patch.object(selfprotect, "arx_procs", lambda: {}), \
                 mock.patch.object(selfprotect, "_publish_ids", lambda ids: None):
             with mock.patch.object(selfprotect, "_suspended", lambda: 1.0):
+                self.k._window_resumed()
                 self.k._sync_modules()
             self.assertTrue(self.k.mg.set.call_args.kwargs["kmem"])
             self.assertEqual(self.k.mg.set.call_args.kwargs["session"], (ADMIN, 7))
             self.assertEqual((put[-1][0], put[-1][2]), (True, (ADMIN, 7)))
             self.assertGreater(put[-1][1], 0)
             with mock.patch.object(selfprotect, "_suspended", lambda: 60.0):
+                self.k._window_resumed()
                 self.k._sync_modules()
             self.assertEqual(self.k.mg.set.call_args.args[2], 0)
             self.assertEqual(put[-1][1:3], (0, None))

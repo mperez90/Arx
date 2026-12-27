@@ -8411,6 +8411,7 @@ class Keeper:
                 whole = False
                 vitals.swallowed("selfprotect.Keeper.sync", _err)
         with section("keeper.modules"):
+            self._window_resumed()            # en cada vuelta: la ventana que se abra después de volver no estaba abierta
             if not calm:
                 self._sync_modules(self._sync_identity())
             elif self.mg is not None:
@@ -8502,6 +8503,9 @@ class Keeper:
         except OSError as e:
             whole = False
             self.why, self.why_code = f"{type(e).__name__}: {str(e)[:200]}", "error"
+        else:
+            if not calm and getattr(self, "why_code", None) == "error":
+                self.why, self.why_code = None, None      # lo que falló en otra vuelta ya está puesto
         with section("keeper.secrets"), self.state_lock:
             try:
                 if calm:
@@ -10326,7 +10330,6 @@ class Keeper:
         """El guardián de módulos: nadie mete código en el kernel desde una sesión sin tu palabra, y nadie fuera de Arx
         pide los programas de Arx por su id. Independiente de `protect` (es defensa, no autoprotección)."""
         from arx.modules import bpflsm, modguard
-        self._window_resumed()
         self._sync_memlock()
         self._core_window()
         mode = modguard.settings(self.cfg)["guard"]

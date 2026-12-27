@@ -1148,8 +1148,11 @@ class TheCalmOfTheGate(Tmp):
         self.fds = [3, 4]
         self.k = mock.Mock(spec=["cfg", "sg", "sec", "mg", "rl", "why", "mg_why", "rl_why", "sec_state", "totp_wait",
                                  "accts_unknown", "watch", "unlocked_until", "mod_unlocked_until", "_arx_fds",
-                                 "slice_who"])
+                                 "slice_who", "_units_ready"])
         k = self.k
+        self.ready = False
+        k._units_ready = lambda: self.ready
+        k.__dict__["known"] = self.units = mock.Mock(tools=frozenset())
         k.slice_who = None
         k.cfg, k.why, k.mg_why, k.rl_why, k.sec_state = {}, None, None, None, "kernel"
         k.sg, k.sec, k.mg, k.rl = mock.Mock(tpm_guarded=True), mock.Mock(created=False, unheld={}), object(), object()
@@ -1205,6 +1208,7 @@ class TheCalmOfTheGate(Tmp):
                 "main": lambda: self.mains.update({"arx-gate.service": 10}),
                 "watch": lambda: self.look.update({"arx-dnsearly.service": ("/d", 0, [20])}),
                 "kubelet": lambda: setattr(self.k, "slice_who", "kubelet"),
+                "ready": put("ready", True), "tools": lambda: setattr(self.units, "tools", frozenset({b"k"})),
                 "asked": lambda: self.calm.note("unlock")}.items():
             with self.subTest(name=name):
                 self.settle()
@@ -1328,7 +1332,7 @@ class TheCalmOfTheGate(Tmp):
         whole = {"_identity_events", "_sweep_foreign", "_sync_modules", "watch_files", "watch_auth_file", "_sync_totp",
                  "_sync_cgfiles", "_sync_arx_files", "_sync_tpm", "_sync_secrets", "_sync_readers"}
         always = {"_arx_procs", "_audit_units", "_guardian_hold", "_dest_watch", "_sync_binds", "_sync_dns",
-                  "_sync_lineage", "_recheck_auth", "_close_ended_windows", "_package_tx_check"}
+                  "_sync_lineage", "_recheck_auth", "_close_ended_windows", "_package_tx_check", "_window_resumed"}
         only_calm = {"_crash_kernel_gone", "_sight_check", "_write_waiting", "_tree_sync"}
         for calm in (False, True):
             with self.subTest(calm=calm):
@@ -1356,6 +1360,21 @@ class TheCalmOfTheGate(Tmp):
                 self.assertTrue(getattr(k, part).called)
                 self.assertFalse(k._calm.return_value.done.called)
 
+    def test_a_failure_that_passed_is_no_longer_the_reason(self):
+        k = mock.MagicMock()
+        k.cfg, k.shutdown_power, k.unlocked_until = {"protect": {"enabled": True}}, None, 0.0
+        k._calm.return_value.start.return_value = False
+        k.sg.protect.side_effect = OSError(5, "x")
+        selfprotect.Keeper.sync(k)
+        self.assertEqual(k.why_code, "error")
+        self.assertIn("OSError", k.why)
+        k.sg.protect.side_effect = None
+        selfprotect.Keeper.sync(k)
+        self.assertEqual((k.why, k.why_code), (None, None))
+        k.why, k.why_code = "socket: x", None       # lo de otra parte, como estaba
+        selfprotect.Keeper.sync(k)
+        self.assertEqual(k.why, "socket: x")
+
     def test_every_request_is_noted_before_and_after(self):
         k, seen = mock.MagicMock(), []
         k._calm.return_value.note.side_effect = seen.append
@@ -1374,6 +1393,30 @@ class TheCalmOfTheGate(Tmp):
         self.settle()
         self.now -= 100
         self.assertFalse(self.turn())
+
+
+class TheWindowOfTheModulesAtRest(Tmp):
+
+    def test_a_window_opened_after_the_server_woke_stays_open(self):
+        """Volver de la suspensión se ve en la primera vuelta, también en calma: no cierra lo que se abra después."""
+        k = selfprotect.Keeper.__new__(selfprotect.Keeper)
+        k.mod_unlocked_until, k.mod_window, k._mod_unlocked_by = 0.0, None, None
+        k._event = mock.Mock()
+        now = time.time()
+        me = mock.MagicMock()
+        me.cfg, me.shutdown_power, me.unlocked_until = {"protect": {"enabled": True}}, None, 0.0
+        me._calm.return_value.start.return_value = True
+        me._window_resumed.side_effect = k._window_resumed
+        slept = [10.0]
+        with mock.patch.object(selfprotect, "_suspended", lambda: slept[0]):
+            selfprotect.Keeper.sync(me)
+            slept[0] = 900.0
+            selfprotect.Keeper.sync(me)
+            self.assertEqual(k.susp_seen, 900.0)
+            k.mod_unlocked_until = now + 600
+            selfprotect.Keeper.sync(me)
+        self.assertGreater(k.mod_unlocked_until, now + 500)
+        k._event.assert_not_called()
 
 
 class TheFilesOfTheCalm(Tmp):

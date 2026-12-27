@@ -17,16 +17,17 @@ from arx import config
 from arx.modules import selfprofile, statsig, sweepwatch, vitals
 
 CALM_S = 20.0           # con todo igual, cada cuánto se da la vuelta entera
-# lo que solo pregunta: contestarlo no cambia nada de lo que mira la vuelta
+# lo que solo pregunta: contestarlo no cambia nada de lo que mira la vuelta. units_state llega cada minuto y va a sus
+# hilos: lo que de ahí le toca a la vuelta es la señal «known», y lo que se guarda, la de los ficheros
 ONLY_ASKS = frozenset({"status", "windows", "names", "grant_check", "permit_check", "secrets_state", "dest_check",
-                       "work_list", "bind_owner", "dns_asked", "config", "config_gen", "lineage"})
+                       "work_list", "bind_owner", "dns_asked", "config", "config_gen", "lineage", "units_state"})
 
 
 # lo que el gate deja para una vuelta siguiente
 WAITING = ("totp_wait", "_auth_recheck", "_adopt_unverified", "_kernel_due", "_exiting", "_auth_later", "_put_later",
            "_guard_hold", "auth_unsaved", "_unsure", "kexec_open", "crash_down")
 PARTS = ("asked", "cfg", "mounts", "units", "procs", "files", "tpm", "kdump", "fds", "user_slice", "unlike",
-         "slice_writer")
+         "slice_writer", "known")
 
 
 class Changed(Exception):
@@ -148,4 +149,5 @@ def _sign(k, procs: dict) -> tuple:
             raise Changed("kdump")
     tpm = tuple(sorted(tpmusers.exe_stats().items())) if getattr(k.sg, "tpm_guarded", False) else None
     return (sweepwatch.mounts(), tuple(units), born, files, tpm, kdump, tuple(k._arx_fds()),
-            modguard.user_slice_id(), tuple(peerid.unlike()), bool(getattr(k, "slice_who", None)))
+            modguard.user_slice_id(), tuple(peerid.unlike()), bool(getattr(k, "slice_who", None)),
+            (k._units_ready(), getattr(k.__dict__.get("known"), "tools", None)))
