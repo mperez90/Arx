@@ -1065,6 +1065,22 @@ def mount_at(path, host: bool = False, info: str | None = None) -> tuple[dict | 
     return next((m for m in table if m["id"] == mid), None), real
 
 
+def lock_devs(st_dev: int, where) -> set[int]:
+    """Los dispositivos con los que /proc/locks puede nombrar un fichero: el que da stat y el de su sistema de ficheros
+    (el que escribe el núcleo). En btrfs son distintos, porque cada subvolumen da el suyo en stat. `where`: la ruta o un
+    descriptor. Un dispositivo de bloques (mayor distinto de 0) es siempre el mismo en los dos y no se pregunta más."""
+    devs = {st_dev}
+    if os.major(st_dev) == 0:
+        if isinstance(where, int):
+            mid = mnt_id(where)
+            m = next((t for t in mount_table() or () if t["id"] == mid), None) if mid is not None else None
+        else:
+            m = mount_at(where)[0]
+        if m is not None:
+            devs.add(m["dev"])
+    return devs
+
+
 def place_src(path, host: bool = False, info: str | None = None) -> str | None:
     """Qué directorio de su sistema de ficheros se ve en `path`: la raíz del montaje por el que se llega (su «root» en
     mountinfo) más lo que queda de la ruta. Es el mismo en cualquier espacio de montajes (el del gate, el del guardián
@@ -2403,12 +2419,13 @@ def _holder(fd: int) -> dict | None:
     """Quién tiene el `flock` de este fichero según /proc/locks: {"pid", "comm", "state", "start"}; None si no se sabe."""
     try:
         st = os.fstat(fd)
-        want = f"{os.major(st.st_dev):02x}:{os.minor(st.st_dev):02x}:{st.st_ino}"
+        want = {f"{os.major(d):02x}:{os.minor(d):02x}:{st.st_ino}" for d in lock_devs(st.st_dev, fd)}
         with open("/proc/locks", encoding="ascii", errors="replace", newline="\n") as f:
             for line in f:
                 parts = line.split()
-                if "FLOCK" in parts and want in parts:
-                    pid = parts[parts.index(want) - 1]
+                at = next((i for i, p in enumerate(parts) if p in want), None)
+                if "FLOCK" in parts and at:
+                    pid = parts[at - 1]
                     info = _proc_state(pid)
                     return {"pid": pid, **(info or {})}
     except (OSError, ValueError):

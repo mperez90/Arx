@@ -22,7 +22,9 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(os.path.dirname(HERE), "src"))
 sys.path.insert(0, HERE)
 
+from arx import config  # noqa: E402
 from arx.modules import selfprotect  # noqa: E402
+from arx.modules.response import policy  # noqa: E402
 from test_0112_bajada_vuelta import BORN, MANAGER, _RoundTrip  # noqa: E402
 
 
@@ -179,6 +181,57 @@ class TheDatabaseOfThePackageManager(unittest.TestCase):
     def test_without_its_files_nobody_has_it_and_without_proc_locks_somebody_may(self):
         self.assertFalse(selfprotect.package_db_busy((os.path.join(self.d, "no"),), self.locks("")))
         self.assertTrue(selfprotect.package_db_busy((self.lock,), os.path.join(self.d, "sin-proc-locks")))
+
+
+class TheFileSystemWithSeveralDevices(unittest.TestCase):
+    """En btrfs stat da el dispositivo del subvolumen y /proc/locks el del sistema de ficheros."""
+
+    def setUp(self):
+        self.d = tempfile.mkdtemp(prefix="arx-locks3-")
+        self.addCleanup(__import__("shutil").rmtree, self.d, True)
+        self.lock = os.path.join(self.d, "lock-frontend")
+        open(self.lock, "w").close()
+        self.ino = os.stat(self.lock).st_ino
+        self.locks = os.path.join(self.d, "locks")
+        with open(self.locks, "w") as f:
+            f.write(f"1: POSIX  ADVISORY  WRITE 4029 00:1f:{self.ino} 0 EOF\n"
+                    f"2: FLOCK  ADVISORY  WRITE 4030 00:1f:{self.ino} 0 EOF\n")
+        real = os.stat
+
+        def stat(path, *a, **kw):
+            st = real(path, *a, **kw)
+            if path != self.lock:
+                return st
+            return mock.Mock(wraps=st, st_dev=os.makedev(0, 0x23), st_ino=self.ino)
+        for target, name, value in ((os, "stat", stat),
+                                    (config, "mount_at", lambda p, *a, **k: ({"dev": os.makedev(0, 0x1f)}, str(p)))):
+            p = mock.patch.object(target, name, value)
+            p.start()
+            self.addCleanup(p.stop)
+
+    def test_the_lock_is_found_by_the_device_of_the_file_system(self):
+        self.assertTrue(selfprotect.package_db_busy((self.lock,), self.locks))
+        with mock.patch.object(policy, "_real_pkg_manager", lambda pid: pid == 4029):
+            self.assertTrue(policy._package_manager_running((self.lock,), self.locks))
+        with mock.patch.object(policy, "_real_pkg_manager", lambda pid: False):
+            self.assertFalse(policy._package_manager_running((self.lock,), self.locks))
+
+    def test_another_file_system_is_not_it(self):
+        with mock.patch.object(config, "mount_at", lambda p, *a, **k: ({"dev": os.makedev(0, 0x44)}, str(p))), \
+                mock.patch.object(selfprotect, "_true_manager", lambda proc, pid, idents=None: False):
+            self.assertFalse(selfprotect.package_db_busy((self.lock,), self.locks))
+
+    def test_a_block_device_is_not_asked_about_its_mount(self):
+        with mock.patch.object(config, "mount_at", side_effect=AssertionError("no hace falta")):
+            dev = os.makedev(8, 1)
+            self.assertEqual(config.lock_devs(dev, self.lock), {dev})
+
+    @unittest.skipUnless(os.path.exists("/proc/locks"), "necesita /proc/locks (Linux)")
+    def test_the_holder_of_a_real_lock(self):
+        import fcntl
+        with open(self.lock) as f:
+            fcntl.flock(f, fcntl.LOCK_EX)
+            self.assertEqual((config._holder(f.fileno()) or {}).get("pid"), str(os.getpid()))
 
 
 class TheGateSeesTheTransactionDie(_RoundTrip):

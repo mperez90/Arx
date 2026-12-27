@@ -498,7 +498,7 @@ def _package_manager_running(locks=PKG_LOCKS, proc_locks: str = "/proc/locks") -
             st = os.stat(p)
         except OSError:
             continue
-        ids.add((os.major(st.st_dev), os.minor(st.st_dev), st.st_ino))
+        ids.update((os.major(d), os.minor(d), st.st_ino) for d in config.lock_devs(st.st_dev, p))
     if not ids:
         return False
     try:
