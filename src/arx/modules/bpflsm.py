@@ -3878,6 +3878,10 @@ class SelfGuard:
 # ── el conjunto fijado de los secretos del gate (verificación de 0c8abc4, punto 2) ─────────────────────────────────
 PIN_ROOT = "/sys/fs/bpf"
 PIN_PREFIX = "arx-sec-"  # bpffs no admite puntos en los nombres (EPERM)
+# 0.1.3 (actualiza): la 0.1.3rc1 creaba su conjunto con el nombre del último de sus mapas en vez del suyo. Es un
+# conjunto como los demás (se comprueba igual: programas, dueño y lo anotado por su gate); sin verlo, el que dejaba ese
+# gate parecía no tener directorio y nadie lo tomaba. Los nuevos nunca se llaman así
+RC1_SET_NAME = "progs"
 # nombre, tamaño de clave, de valor, máximo, nombre en el núcleo. Verificación de c0dbcc0 (alta, medido en 6.12): un
 # programa BPF escribe en un mapa a través de un descriptor de SOLO LECTURA (root lo pedía con OBJ_GET, con el gate
 # parado, y se apuntaba en `who` o borraba `files`/`occupied`). Esos mapas se crean con BPF_F_RDONLY_PROG: ningún
@@ -3978,13 +3982,25 @@ def trees_closed_to(path: str, me: tuple[int, int], roles: tuple[int, ...] = (RO
         return False
 
 
+def set_name_ok(name: str) -> bool:
+    """¿Es el nombre de un conjunto de Arx? arx-sec-<n>, o el que le ponía la 0.1.3rc1."""
+    num = name[len(PIN_PREFIX):] if name.startswith(PIN_PREFIX) else ""
+    return name == RC1_SET_NAME or (num.isascii() and num.isdigit())
+
+
+def _rc1_set(path: str) -> bool:
+    """Un directorio con ese nombre puede ser de otro programa: solo se mira si tiene dentro lo de un conjunto."""
+    return all(os.path.lexists(os.path.join(path, n)) for n in ("who", "occupied", "files", "ids"))
+
+
 def secret_sets(root: str | None = None) -> list[str]:
     """Los conjuntos fijados que hay (del más viejo al más nuevo). pinroot: en pin_root (sin `root`), solo si es un bpffs
     (pin_root_ok) y solo directorios de verdad de ese mismo bpffs (ni un enlace simbólico ni algo montado encima)."""
     real = root is None
     root = root or pin_root()
     try:
-        names = [n for n in os.listdir(root) if n.startswith(PIN_PREFIX)]
+        names = [n for n in os.listdir(root)
+                 if n.startswith(PIN_PREFIX) or (n == RC1_SET_NAME and _rc1_set(os.path.join(root, n)))]
     except OSError:
         return []
     if real and names:
@@ -4003,7 +4019,7 @@ def secret_sets(root: str | None = None) -> list[str]:
             if stat.S_ISDIR(st.st_mode) and st.st_dev == dev:
                 keep.append(n)
         names = keep
-    return [os.path.join(root, n) for n in sorted(names, key=lambda n: (len(n), n))]
+    return [os.path.join(root, n) for n in sorted(names, key=lambda n: (n != RC1_SET_NAME, len(n), n))]
 
 
 def anchor_key(kind: int, aux: int, aid: int) -> bytes:

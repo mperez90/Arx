@@ -6103,7 +6103,7 @@ class Keeper:
             ho, self._handover = self._handover, None
             name = os.path.basename(str(ho.get("path") or ""))   # el guardián lo ve en /sys/fs/bpf; el gate, donde lo ata
             try:
-                if not name.startswith(bpflsm.PIN_PREFIX) or not name[len(bpflsm.PIN_PREFIX):].isdigit():
+                if not bpflsm.set_name_ok(name):
                     raise ValueError(name)
                 self.sec = bpflsm.SecretGuard.adopt(os.path.join(bpflsm.pin_root(), name), ho.get("ids") or {})
                 self._relay_cg = _cgroup_inodes(getattr(self.sec, "files", None) or ())
@@ -21240,8 +21240,7 @@ _probe_cache = memo.Memo(ttl=_PROBE_CACHE_S, retry=2.0, retry_max=30.0, size=64)
 
 def _set_name_ok(path: str) -> bool:
     from arx.modules import bpflsm
-    name = os.path.basename(str(path or ""))
-    return name.startswith(bpflsm.PIN_PREFIX) and name[len(bpflsm.PIN_PREFIX):].isdigit()
+    return bpflsm.set_name_ok(os.path.basename(str(path or "")))
 
 
 def set_not_arx(path: str, registered: bool) -> str | None:
@@ -21440,7 +21439,7 @@ def _relay_still_registered(s: dict) -> bool:
     """¿Sigue el relevo de ese estado en «who» de su conjunto? (si el gate nuevo lo adoptó, ya no: lo quitó él)."""
     from arx.modules import bpflsm
     name = os.path.basename(str(s.get("set") or ""))
-    if not name.startswith(bpflsm.PIN_PREFIX):
+    if not bpflsm.set_name_ok(name):
         return False
     try:
         fd = bpflsm.obj_get(os.path.join(bpflsm.pin_root(), name, "who"), bpflsm.BPF_F_RDONLY)

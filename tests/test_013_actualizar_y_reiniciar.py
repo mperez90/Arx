@@ -319,6 +319,32 @@ class ElPrimerTemporal(unittest.TestCase):
         self.assertEqual(sum(m for _p, m in made), 2)
 
 
+class ElConjuntoDeLaRc1(unittest.TestCase):
+    """La 0.1.3rc1 llamaba a su conjunto como al último de sus mapas: se ve y se comprueba como los demás."""
+
+    def test_se_ve_solo_si_es_un_conjunto(self):
+        with tempfile.TemporaryDirectory() as d:
+            os.makedirs(os.path.join(d, "arx-sec-7"))
+            os.makedirs(os.path.join(d, "progs"))
+            self.assertEqual([os.path.basename(p) for p in bpflsm.secret_sets(d)], ["arx-sec-7"])
+            for n in ("who", "occupied", "files", "ids"):
+                Path(d, "progs", n).touch()
+            self.assertEqual([os.path.basename(p) for p in bpflsm.secret_sets(d)], ["progs", "arx-sec-7"])
+
+    def test_los_nombres(self):
+        for name, ok in (("arx-sec-12", True), ("progs", True), ("arx-sec-", False), ("arx-sec-x", False),
+                         ("arx-sec-\u0661", False), ("progs2", False), ("", False)):
+            with self.subTest(name):
+                self.assertEqual((bpflsm.set_name_ok(name), selfprotect._set_name_ok(f"/sys/fs/bpf/{name}")), (ok, ok))
+        self.assertNotEqual(bpflsm.new_set_name(), bpflsm.RC1_SET_NAME)
+
+    def test_lo_anotado_por_su_gate(self):
+        ids = {"who": 101, "files": 102, "occupied": 105}
+        with mock.patch.object(selfprotect, "set_ids", lambda p: ids):
+            self.assertIsNone(selfprotect.recorded_set_ok("/sys/fs/bpf/progs", {"name": "progs", "ids": ids}))
+            self.assertIsNotNone(selfprotect.recorded_set_ok("/sys/fs/bpf/progs", {"name": "progs", "ids": {"who": 9}}))
+
+
 class ElGateDeAntesEspera(_Scripts):
     """De la 0.1.3rc1: su gate sigue en su sitio hasta que el guardián nuevo está en marcha."""
     FOLLOWS = "run/arx/package-gate-follows"
@@ -359,6 +385,12 @@ class ElGateDeAntesEspera(_Scripts):
                 self.assertNotIn("conflict-stop arx.service", calls)
                 self.assertFalse(self.exists(self.FOLLOWS))
                 self.assertNotIn("the version before", r.stderr)
+
+    def test_su_conjunto_con_el_nombre_que_le_ponia_esa_version(self):
+        os.rmdir(os.path.join(self.d, "sys/fs/bpf/arx-sec-1"))
+        os.makedirs(os.path.join(self.d, "sys/fs/bpf/progs/who"))
+        self.assertNotIn("conflict-stop arx-gate.service", self.before("deb", "0.1.3~rc1"))
+        self.assertTrue(self.exists(self.FOLLOWS))
 
     def test_las_demas_versiones_como_siempre(self):
         for kind, old in (("deb", "0.1.2~rc50"), ("deb", "0.1.3~rc10"), ("rpm", "0.1.3-0.rc10.1"), ("rpm", "0.1.3-1")):

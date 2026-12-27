@@ -718,6 +718,7 @@ def rescue(pid, stop, use_getfd=True, exit_s=EXIT_S, stuck_s=STUCK_S, ambiguous_
 
 
 SET_GLOB = "/sys/fs/bpf/arx-sec-*"
+RC1_SET = "/sys/fs/bpf/progs/who"     # where 0.1.3rc1 pinned its set
 
 
 def has_arx_set():
@@ -725,7 +726,7 @@ def has_arx_set():
     guarda el núcleo (leer su pila o su memoria, o pedirle un descriptor, desde aquí se negaría y se apuntaría como un
     intento de trazar a Arx). Entonces no se toca: lo para quien llama, con systemctl."""
     import glob
-    return bool(glob.glob(SET_GLOB))
+    return bool(glob.glob(SET_GLOB)) or os.path.lexists(RC1_SET)
 
 
 def main(argv=None):

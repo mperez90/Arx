@@ -73,8 +73,8 @@ arx_stop_unit() {
 # it leaves that set free for the gate that comes after. Without a set, or with the gate already stopped, no wait
 arx_gate_settled() {
   [ "$(systemctl show -p ActiveState --value arx-gate.service 2>/dev/null)" = active ] || return 0
-  for arx_set in /sys/fs/bpf/arx-sec-*; do
-    [ -d "$arx_set" ] || continue
+  for arx_set in /sys/fs/bpf/arx-sec-* /sys/fs/bpf/progs/who; do
+    [ -e "$arx_set" ] || continue
     sleep 5
     return 0
   done
@@ -88,8 +88,8 @@ ARX_GATE_FOLLOWS=/run/arx/package-gate-follows
 arx_gate_waits() {
   case "$1" in 0.1.3~rc1|0.1.3~rc1[-+]*|0.1.3-0.rc1|0.1.3-0.rc1.*) ;; *) return 1 ;; esac
   [ "$(systemctl show -p ActiveState --value arx-gate.service 2>/dev/null)" = active ] || return 1
-  for arx_set in /sys/fs/bpf/arx-sec-*; do
-    [ -d "$arx_set" ] && return 0
+  for arx_set in /sys/fs/bpf/arx-sec-* /sys/fs/bpf/progs/who; do
+    [ -e "$arx_set" ] && return 0
   done
   return 1
 }

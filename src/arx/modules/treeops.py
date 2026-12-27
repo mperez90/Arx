@@ -206,7 +206,8 @@ def may_tidy() -> bool:
     if os.path.exists(selfprotect.SOCK):
         return False
     try:
-        return not any(n.startswith(bpflsm.PIN_PREFIX) for n in os.listdir(bpflsm.PIN_ROOT))
+        return not any(n.startswith(bpflsm.PIN_PREFIX) for n in os.listdir(bpflsm.PIN_ROOT)) and \
+            not bpflsm._rc1_set(os.path.join(bpflsm.PIN_ROOT, bpflsm.RC1_SET_NAME))
     except FileNotFoundError:
         return True
     except OSError:
