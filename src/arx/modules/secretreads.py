@@ -899,11 +899,49 @@ def _match(path: str) -> str:
     return name if name.startswith((CODES_FILE, KEY_FILE)) else f"{os.path.basename(os.path.dirname(path))}/{name}"
 
 
+LEAVING_MAX = 8            # lo que se le niega a un guardián que se va, como mucho; por encima, el aviso de siempre
+
+
+def _names_every_reader() -> bool:
+    """¿Apunta este núcleo a todo el que abre lo guardado sin ser Arx? Lo dice el estado del gate; si no contesta, no."""
+    from arx.modules import selfprotect
+    st = selfprotect.gate_status()
+    reads = (st or {}).get("kernel_reads")
+    return isinstance(reads, dict) and "secret_reader_who" not in reads
+
+
+def _left_by_guard(events: list[dict]) -> tuple[list[dict], list[dict]]:
+    """(lo que queda por juzgar, hallazgos informativos). Al actualizar, el gate reescribe uno de sus ficheros mientras el
+    guardián anterior termina; la vigía de cambios de este recibe un descriptor de cada fichero que se escribe, y el núcleo no
+    le deja ese. Si el gate ya no lo tiene por su guardián, lo cuenta como un intento.
+
+    Se reconoce por lo que apunta el núcleo: quien no está registrado como Arx deja su nombre al abrir (`tried`), y un
+    guardián lo está. Además tiene que ser el número de un guardián de antes, a esa hora, y pocas veces."""
+    from arx.modules import canaryops
+    per: dict = {}
+    for e in events:
+        per.setdefault(e.get("sender"), []).append(e)
+    quiet = {pid: es for pid, es in per.items()
+             if type(pid) is int and sum(int(_num(e.get("n"), 1.0)) or 1 for e in es) <= LEAVING_MAX
+             and all(e.get("sig") == MARKS[0] and not e.get("tried") and not e.get("kexe") and _num(e.get("uid"), -1) == 0
+                     and canaryops.guard_was(pid, e.get("at")) for e in es)}
+    if not quiet or not _names_every_reader():
+        return events, []
+    out = [{"sev": "info", "kind": "self_secrets_read",
+            "detail": tr("the kernel did not let Arx's previous guard (pid {pid}) open a file that only Arx's gate reads, while "
+                         "it was ending ({n} time(s))", pid=pid, n=sum(int(_num(e.get("n"), 1.0)) or 1 for e in es)),
+            "why": tr("the guard is told of each file that changes, and the gate had just written that one: nothing was read"),
+            "target": {"pid": pid}, "fp_key": f"self_secrets_read|guard|{pid}|{int(_num(es[0].get('at')))}"}
+           for pid, es in quiet.items()]
+    return [e for e in events if e.get("sender") not in quiet], out
+
+
 def findings(events: list[dict]) -> list[dict]:
     """Los avisos de una tanda de intentos (FP, copias: borg, restic, rsnapshot recorren /var/lib/arx y tropiezan con
     todos): uno por programa, con todos los ficheros que quiso leer y cuántas veces; el elemento que se acepta, el de
     los códigos si lo hay."""
-    out, groups, known = [], {}, {}
+    events, out = _left_by_guard(events)
+    groups, known = {}, {}
     for e in events:                       # primero, reconocer cada proceso una vez (el primero de sus intentos que se deje)
         k = _process_key(e)
         if (k in known and known[k].get("id")) or not e.get("kexe"):

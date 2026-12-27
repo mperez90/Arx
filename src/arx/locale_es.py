@@ -11263,6 +11263,12 @@ ES = {
         "el gate de Arx no puede preguntar a systemd por {units}: hasta que pueda, no toma ningún proceso nuevo por Arx ni barre sus cgroups",
     "systemd not answering on its private socket (/run/systemd/private) for seconds is a systemd in trouble, or someone in the way. Check:  systemctl status":
         "que systemd no conteste en su socket privado (/run/systemd/private) durante segundos es un systemd con problemas, o alguien en medio. Revisa:  systemctl status",
+    "the kernel did not let Arx's previous guard (pid {pid}) open a file that only Arx's gate reads, while it was ending "
+    "({n} time(s))":
+        "el núcleo no dejó al guardián anterior de Arx (pid {pid}) abrir un fichero que solo lee el gate de Arx, mientras "
+        "terminaba ({n} vez/veces)",
+    "the guard is told of each file that changes, and the gate had just written that one: nothing was read":
+        "al guardián se le avisa de cada fichero que cambia, y el gate acababa de escribir ese: no se leyó nada",
     "the kernel did not let {tool} ({path}, pid {pid}) read {file}, which only Arx's gate reads ({n} time(s))":
         "el núcleo no dejó a {tool} ({path}, pid {pid}) leer {file}, que solo lee el gate de Arx ({n} vez/veces)",
     "{tool} (package {pkg}) walks /var/lib to back it up or scan it, and backups never carry those files (after "
