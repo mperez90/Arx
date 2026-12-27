@@ -34,7 +34,9 @@ PTRACE_MODE_REALCREDS = 0x10       # ptrace(2) y process_vm_*: con las credencia
 MAX_HELD = 4096
 VALUE = struct.Struct("<QQIIQ")    # nacimiento (ticks), negados, el último que lo intentó (tgid y uid) y negados a pid 1
 ROUND_S = 2.0                      # con algo retenido, cada cuánto se repasa; sin nada, ninguna vuelta
-ENDING = sum(1 << (s - 1) for s in (2, 3, 15, 28))   # INT, QUIT, TERM y WINCH: con las que systemd termina un servicio
+# las señales con las que se termina un servicio (su KillSignal=): HUP, INT, QUIT, USR1, USR2, TERM, WINCH, PWR y las de tiempo
+# real (RTMIN+3 y vecinas). Solo se miran cuando pid 1, o el systemd de la cuenta, acaba de mandar el SIGCONT que va detrás
+ENDING = sum(1 << (s - 1) for s in (1, 2, 3, 10, 12, 15, 28, 30, *range(34, 65)))
 MANAGERS = ("/usr/lib/systemd/systemd", "/lib/systemd/systemd")
 ALONE_S = 600.0                    # lo que el gate paró y ningún bloqueo recogió: hasta cuándo se retiene
 AGAIN_SAID = 3                     # reanudado por el propio núcleo tantas veces: se dice
@@ -161,10 +163,11 @@ class Still:
         b.close_fds(fds, links=links)
 
 
-def held_by_blocks(blocks) -> dict[int, tuple[int | None, str | None, float]]:
-    """{pid: (nacimiento o None, su programa, desde cuándo)} de lo que los bloqueos activos tienen parado."""
+def held_by_blocks(blocks) -> dict[int, tuple[int | None, str | None, float, float]]:
+    """{pid: (nacimiento o None, su programa, desde cuándo, cuándo se paró)} de lo que los bloqueos activos tienen parado.
+    «Desde cuándo» cuenta también el momento en que el bloqueo pasó a esperar a una persona, que no para nada."""
     from arx.modules.response import _base
-    out: dict[int, tuple[int | None, str | None, float]] = {}
+    out: dict[int, tuple[int | None, str | None, float, float]] = {}
     for x in blocks if isinstance(blocks, list) else []:
         rv = x.get("revert") if isinstance(x, dict) else None
         if not isinstance(rv, dict) or x.get("intent"):
@@ -172,16 +175,17 @@ def held_by_blocks(blocks) -> dict[int, tuple[int | None, str | None, float]]:
         pids = rv.get("pids") if rv.get("tool") == "sigstop" else rv.get("stopped") if rv.get("tool") == "confine" else None
         births = rv.get("births") if isinstance(rv.get("births"), dict) else {}
         exes = rv.get("stopped_exes") if isinstance(rv.get("stopped_exes"), dict) else {}
-        at = 0.0
+        times = []
         for v in (x.get("applied_t") or x.get("applied_at"), x.get("held_at")):
             when = _base._parse_dt(v) if isinstance(v, str) else None
-            at = max(at, float(v) if isinstance(v, (int, float)) else when.timestamp() if when else 0.0)
+            times.append(float(v) if isinstance(v, (int, float)) else when.timestamp() if when else 0.0)
+        at = max(times)
         for pid in pids if isinstance(pids, list) else []:
             if isinstance(pid, int) and pid > 1 and pid != os.getpid():
                 birth = births.get(str(pid))
                 exe = exes.get(str(pid)) or rv.get("exe")
                 if pid not in out or at >= out[pid][2]:
-                    out[pid] = (birth if isinstance(birth, int) else None, exe if isinstance(exe, str) else None, at)
+                    out[pid] = (birth if isinstance(birth, int) else None, exe if isinstance(exe, str) else None, at, times[0])
     return out
 
 
@@ -223,7 +227,7 @@ class Held:
         self.held: dict[int, dict] = {}
         self.released: dict[tuple[int, int], float] = {}
         self.want: dict = {}          # held_by_blocks de la última lectura
-        self.left: dict[tuple[int, int], float] = {}   # lo que ya corría en la primera lectura: el bloqueo que se leyó
+        self.left: dict[tuple[int, int], float] = {}   # lo que ya corría en la primera lectura: cuándo paró el bloqueo leído
         self.pending = False          # hay algo en los bloqueos que todavía no se pudo retener
         self.blocks_changed = True
         self.first = True             # la primera lectura: lo que ya está parado, nada más
@@ -319,11 +323,15 @@ class Held:
                 self.blocks_changed = True
                 raise
             self.pending = True
-        if self.pending:
-            self._follow(self.want)
-            self.first = False
-        self._check()
-        self.publish()
+        try:
+            if self.pending:
+                self._follow(self.want)
+                self.first = False
+            self._check()
+            self.publish()
+        except BaseException:
+            self.pending = True           # la vuelta siguiente lo intenta otra vez, cambien o no los bloqueos
+            raise
 
     @staticmethod
     def _asked() -> list[dict]:
@@ -337,7 +345,7 @@ class Held:
 
     def _follow(self, want: dict) -> None:
         asked, fresh, left, self.pending = self._asked(), [], {}, False
-        for pid, (birth, exe, at) in want.items():
+        for pid, (birth, exe, at, stopped) in want.items():
             now = self.alive(pid)
             if now is None or (birth is not None and now != birth):
                 continue
@@ -355,8 +363,8 @@ class Held:
             if state not in ("T", "t"):
                 if birth is None:
                     continue
-                if self.first or at <= self.left.get((pid, now), -1.0):
-                    left[(pid, now)] = at if self.first else self.left[(pid, now)]
+                if self.first or stopped <= self.left.get((pid, now), -1.0):
+                    left[(pid, now)] = stopped if self.first else self.left[(pid, now)]
                     self.pending = True
                     continue
             fresh.append((pid, now, at))

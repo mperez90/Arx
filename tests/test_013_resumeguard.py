@@ -206,6 +206,33 @@ class WhatIsHeld(OwnState):
         h.round()
         self.assertEqual((h.still.marks, self.states[PID]), ({PID: BIRTH}, "T"))
 
+    def test_a_block_that_waits_for_a_person_stops_nothing_more(self):
+        other = PID + 1
+        self.process(PID)
+        self.process(other, state="S")
+        block = self.block(PID)
+        block["revert"].update(pids=[PID, other], births={str(PID): BIRTH, str(other): BIRTH})
+        self.blocks = [block]
+        h = self.held()
+        h.round()
+        self.blocks = [{**block, "held_at": time.time()}]
+        h.look()
+        h.round()
+        self.assertEqual((h.still.marks, self.sent, self.states[other]), ({PID: BIRTH}, [], "S"))
+
+    def test_a_round_that_fails_is_made_again(self):
+        for what in ("mark", "publish"):
+            with self.subTest(what=what):
+                self.process(PID)
+                self.blocks = [self.block(PID)]
+                h = self.held()
+                with mock.patch.object(h.still if what == "mark" else h, what, side_effect=OSError(28, "ENOSPC")), \
+                        self.assertRaises(OSError):
+                    h.round()
+                self.assertTrue(h.pending)
+                h.round()
+                self.assertEqual((h.still.marks, h.pending), ({PID: BIRTH}, False))
+
     def test_without_its_birth_what_runs_is_not_waited_for(self):
         self.process(PID, state="S")
         self.blocks = [self.block(PID, birth=None)]
@@ -471,17 +498,21 @@ class WithRealProcesses(unittest.TestCase):
 
     @unittest.skipUnless(shutil.which("systemd-run") and os.path.isdir("/run/systemd/system"), "hace falta systemd")
     def test_its_service_stops_at_once(self):
-        unit = f"arx-resumeguard-{os.getpid()}.service"
-        subprocess.run(["systemd-run", "-q", "--unit", unit, "-p", "TimeoutStopSec=60", "sleep", "300"], check=True)
-        self.addCleanup(subprocess.run, ["systemctl", "kill", "-s", "KILL", unit], check=False, stderr=subprocess.DEVNULL)
-        pid = int(subprocess.run(["systemctl", "show", unit, "-P", "MainPID"], capture_output=True, text=True).stdout)
-        os.kill(pid, signal.SIGSTOP)
-        self.wait(mock.Mock(pid=pid), "T")
-        self.h.took(pid, gate._start_of(pid))
-        at = time.monotonic()
-        subprocess.run(["systemctl", "stop", unit], check=True, timeout=90)
-        self.assertLess(time.monotonic() - at, 15)
-        self.assertEqual(self.said, [])
+        for sig in ("SIGTERM", "SIGUSR1", "SIGRTMIN+3"):
+            with self.subTest(sig=sig):
+                unit = f"arx-resumeguard-{os.getpid()}-{sig.lower().replace('+', '-')}.service"
+                subprocess.run(["systemd-run", "-q", "--unit", unit, "-p", "TimeoutStopSec=60", "-p", f"KillSignal={sig}",
+                                "sleep", "300"], check=True)
+                self.addCleanup(subprocess.run, ["systemctl", "kill", "-s", "KILL", unit], check=False, stderr=subprocess.DEVNULL)
+                self.addCleanup(subprocess.run, ["systemctl", "reset-failed", unit], check=False, stderr=subprocess.DEVNULL)
+                pid = int(subprocess.run(["systemctl", "show", unit, "-P", "MainPID"], capture_output=True, text=True).stdout)
+                os.kill(pid, signal.SIGSTOP)
+                self.wait(mock.Mock(pid=pid), "T")
+                self.h.took(pid, gate._start_of(pid))
+                at = time.monotonic()
+                subprocess.run(["systemctl", "stop", unit], check=True, timeout=90)
+                self.assertLess(time.monotonic() - at, 15)
+                self.assertEqual(self.said, [])
 
     def test_arx_lets_it_go(self):
         p = self.child()
