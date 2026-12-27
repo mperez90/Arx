@@ -903,6 +903,23 @@ class ASecondGate(_Env):
                 p.stop()
         self.assertEqual([a.get("from_gate") for a in self.asked], [True, True, True])
 
+    def test_the_previous_gate_is_asked_while_the_next_one_waits(self):
+        d, path = self.listen()
+        kept = {"pid": 4242}
+        ps = self.gate_behind() + [mock.patch.object(selfprotect, "SOCK", path),
+                                   mock.patch.object(selfprotect, "_main_pid", lambda unit, now=None: 5555),
+                                   mock.patch.object(selfprotect, "registered_gate", lambda pid: pid == kept["pid"])]
+        for p in ps:
+            p.start()
+        try:
+            self.assertEqual(selfprotect.ask_gate({"op": "status"}, path=path), {"ok": True})
+            kept["pid"] = 1                       # quien contesta no está registrado en el núcleo: no es el gate
+            self.assertIsNone(selfprotect.ask_gate({"op": "status"}, path=path))
+        finally:
+            for p in reversed(ps):
+                p.stop()
+        self.assertEqual(len(self.asked), 1)
+
     def test_anything_else_behind_the_socket_is_not_a_gate(self):
         d, path = self.listen()
         for patches in (self.gate_behind(arx=False), self.gate_behind(cgroup="/system.slice/otro.service")):

@@ -3298,6 +3298,13 @@ def registered_as(pid, role: int) -> bool:
     return False
 
 
+def _still_the_gate(pid: int) -> bool:
+    """¿Es ese proceso el gate que sigue haciendo el trabajo, aunque systemd nombre ya al siguiente? Con el programa de
+    Arx, en el cgroup de la unidad y registrado como gate en un conjunto fijado."""
+    return _looks_like_arx(pid, "arx-gate.service") \
+        and in_unit_cgroup(_proc_cgroup(pid), "arx-gate.service", unsure=True) and registered_gate(pid)
+
+
 def other_gate(path: str = SOCK, timeout: float = GATE_PROBE_S) -> int | None:
     """El pid de otro gate de Arx que escucha en ese socket: vivo, en el cgroup de arx-gate.service y registrado como
     gate en un conjunto fijado (registered_gate: sin conjunto no hay protección del núcleo que le impida a systemd
@@ -3310,8 +3317,7 @@ def other_gate(path: str = SOCK, timeout: float = GATE_PROBE_S) -> int | None:
             s.settimeout(timeout)
             s.connect(path)
             peer = _peer_pid(s)
-            if not peer or peer == os.getpid() or not _looks_like_arx(peer, "arx-gate.service") \
-                    or not in_unit_cgroup(_proc_cgroup(peer), "arx-gate.service", unsure=True) or not registered_gate(peer):
+            if not peer or peer == os.getpid() or not _still_the_gate(peer):
                 return None
             with contextlib.suppress(OSError, ValueError):
                 exchange(s, {"op": "status", "from_gate": True})
@@ -16074,7 +16080,9 @@ def ask_gate(req: dict, timeout: float = 3.0, path: str = SOCK, limit: int = REP
                 s.settimeout(timeout)
                 s.connect(path)
                 peer = _peer_pid(s)
-                if peer is None or peer != gate or (relay and not relay_holds_secrets(peer, timeout)):
+                # el siguiente (el que nombra systemd) puede estar esperando a que el anterior se vaya: contesta el anterior
+                if peer is None or (peer != gate and (relay or not _still_the_gate(peer))) \
+                        or (relay and not relay_holds_secrets(peer, timeout)):
                     return None
                 r = exchange(s, req, limit)
         except (OSError, ValueError):
