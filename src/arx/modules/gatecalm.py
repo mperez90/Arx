@@ -13,12 +13,18 @@ from __future__ import annotations
 import time
 
 from arx import config
-from arx.modules import statsig, sweepwatch, vitals
+from arx.modules import selfprofile, statsig, sweepwatch, vitals
 
 CALM_S = 20.0           # con todo igual, cada cuánto se da la vuelta entera
 # lo que solo pregunta: contestarlo no cambia nada de lo que mira la vuelta
 ONLY_ASKS = frozenset({"status", "windows", "names", "grant_check", "permit_check", "secrets_state", "dest_check",
                        "work_list", "bind_owner", "dns_asked"})
+
+
+# lo que el gate deja para una vuelta siguiente
+WAITING = ("totp_wait", "_auth_recheck", "_adopt_unverified", "_kernel_due", "_exiting", "_auth_later", "_put_later",
+           "_guard_hold", "auth_unsaved", "_unsure", "kexec_open", "crash_down")
+PARTS = ("asked", "cfg", "mounts", "units", "procs", "files", "tpm", "kdump", "fds", "user_slice", "unlike")
 
 
 class Changed(Exception):
@@ -32,6 +38,14 @@ class Calm:
         self.last, self.at, self.next, self.asked = None, 0.0, None, 0
         self.cfg, self.gen = None, 0
         self.rounds = {"whole": 0, "calm": 0}
+        self.because: dict[str, int] = {}       # por qué fueron enteras: cada motivo, cuántas vueltas
+
+    def _say(self, reasons) -> None:
+        """Cuenta los motivos; durante un perfilado salen también ahí (calm.<motivo>)."""
+        for name in reasons:
+            self.because[name] = self.because.get(name, 0) + 1
+            with selfprofile.section(f"calm.{name}"):
+                pass
 
     def note(self, op) -> None:
         """Se ha pedido algo que puede cambiar lo que tiene el gate."""
@@ -44,14 +58,20 @@ class Calm:
         try:
             if keeper.cfg is not self.cfg:
                 self.cfg, self.gen = keeper.cfg, self.gen + 1
+            if wait := pending(keeper):
+                raise Changed(*wait)
             sign = (self.asked, self.gen, *_sign(keeper, procs))
         except Exception as _err:  # noqa: BLE001 - una señal que no se puede leer cuenta como un cambio
             if not isinstance(_err, Changed):
                 vitals.swallowed("gatecalm.Calm.start", _err)
+            self._say(_err.args if isinstance(_err, Changed) else ("error",))
             sign = None
         if sign is not None and self.last == sign and 0 <= now - self.at < CALM_S:
             self.rounds["calm"] += 1
             return True
+        if sign is not None:
+            self._say(["time"] if self.last == sign else ["first"] if self.last is None else
+                      [p for p, was, is_ in zip(PARTS, self.last, sign, strict=True) if was != is_])
         self.last, self.next = None, (sign, now)
         self.rounds["whole"] += 1
         return False
@@ -62,25 +82,23 @@ class Calm:
             (self.last, self.at), self.next = self.next, None
 
 
-def _settled(k) -> None:
-    """Changed si el gate tiene algo a medias."""
+def pending(k) -> list[str]:
+    """Lo que el gate tiene a medias, por su nombre."""
     from arx.modules import selfprotect as sp
-    if k.sg is None or k.sec is None or k.mg is None and getattr(k, "mg_mode", None) != "off" or k.rl is None:
-        raise Changed("not loaded")
-    if k.why or k.mg_why and k.mg is not None or k.rl_why or k.sec_state != "kernel" or \
-            getattr(k.sec, "created", None) is True or getattr(k.sec, "unheld", None):
-        raise Changed("kernel")
-    if k.totp_wait or k.accts_unknown is not None or any(getattr(k, name, None) for name in (
-            "_auth_recheck", "_adopt_unverified", "_kernel_due", "_exiting", "_auth_later", "_put_later", "_guard_hold",
-            "auth_unsaved", "_unsure", "kexec_open", "crash_down")):
-        raise Changed("waiting")
-    if any(w.get("since") for w in k.watch.values()):
-        raise Changed("announce")
-    if sp._window_left(k, "unlock") or sp._window_left(k, "mod_unlock") or \
-            max(k.unlocked_until, k.mod_unlocked_until) > time.time():
-        raise Changed("window")
-    if sp._forged or sp._ambiguous or any(sp._refused.values()) or sp.unit_cache_stale() or config.disk_resting():
-        raise Changed("identity")
+    sec, now = k.sec, time.time()
+    if k.sg is None or sec is None or k.rl is None or k.mg is None and getattr(k, "mg_mode", None) != "off":
+        return ["not loaded"]
+    out = [name for name in WAITING if getattr(k, name, None)]
+    out += [name for name, on in (
+        ("why", k.why), ("mg_why", k.mg_why and k.mg is not None), ("rl_why", k.rl_why),
+        ("sec_state", k.sec_state != "kernel"), ("created", getattr(sec, "created", None) is True),
+        ("unheld", getattr(sec, "unheld", None)), ("accts_unknown", k.accts_unknown is not None),
+        ("announce", any(w.get("since") for w in k.watch.values())),
+        ("window", sp._window_left(k, "unlock") or sp._window_left(k, "mod_unlock") or
+         max(k.unlocked_until, k.mod_unlocked_until) > now),
+        ("forged", sp._forged), ("ambiguous", sp._ambiguous), ("refused", any(sp._refused.values())),
+        ("unit_cache", sp.unit_cache_stale()), ("disk", config.disk_resting())) if on]
+    return out
 
 
 def _paths(k) -> tuple:
@@ -95,22 +113,21 @@ def _sign(k, procs: dict) -> tuple:
     """Todo lo que, si es otro, pide la vuelta entera."""
     from arx.modules import kdumpid, modguard, peerid, tpmusers
     from arx.modules import selfprotect as sp
-    _settled(k)
     units = []
     view = sp.unit_view()
     for unit, _role in sp.PROTECTED_UNITS:
         look = view.look(unit)
         if look is None or look[2] is None:
             if sp._systemd_main(unit):
-                raise Changed(unit)
+                raise Changed("units")
             look = None                      # parada o sin instalar
         elif look[1] or not all(p in procs for p in look[2]):
-            raise Changed(unit)              # un cgroup dentro, o alguien que no es de Arx
+            raise Changed("units")           # un cgroup dentro, o alguien que no es de Arx
         units.append((look and (look[0], tuple(look[2])), sp._systemd_main(unit), sp._main_pid(unit)))
     born = tuple((pid, role, sp._stat(pid)[1]) for pid, role in sorted(procs.items()))
     files = sweepwatch.files(*_paths(k))
     if statsig.racy(files):
-        raise Changed("files")
+        raise Changed("racy")
     kd, kdump = k.__dict__.get("kd"), None
     if k.mg is not None:                     # quién carga el kernel de volcado, y si ya está cargado
         kdump = (modguard.crash_kernel(), kdumpid.present() if kd is None else tuple(sorted(kd.exes)))
