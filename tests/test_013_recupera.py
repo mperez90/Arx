@@ -6,6 +6,7 @@ os.environ["ARX_LANG"] = "es"
 
 import contextlib  # noqa: E402
 import io  # noqa: E402
+import re  # noqa: E402
 import shutil  # noqa: E402
 import subprocess  # noqa: E402
 import sys  # noqa: E402
@@ -86,6 +87,25 @@ class WhatStaysHeld(unittest.TestCase):
             self.assertEqual(snapkeep.free_all(run), ["t/b@arx-20260102T000000"])
         self.assertEqual(asked[0], ["t/a@arx-20260101T000000", "t/b@arx-20260102T000000"])
         self.assertFalse(any("@mia" in n for a in asked for n in a))
+
+    def test_removing_the_package_lets_go_of_them_too(self):
+        root = Path(__file__).resolve().parent.parent / "packaging"
+        for name in ("build-deb.sh", "build-rpm.sh"):
+            text = (root / name).read_text(encoding="utf-8").replace("\\$", "$")
+            block = re.search(r"^ *(timeout -k 5 60 sh -c 'zfs list.*?' \|\| true)$", text, re.S | re.M).group(1)
+            with self.subTest(name), tempfile.TemporaryDirectory() as d:
+                tools = {"timeout": 'shift 3; exec "$@"',
+                         "zfs": 'if [ "$1" = list ]; then printf "t/a b@arx-20260101T000000\\t1\\nt/a@mia\\t1\\n'
+                                't/b@arx-20260102T000000\\t2\\nt/b@arx-20260103T000000\\t0\\n"; exit; fi\n'
+                                f'echo "$*" >> "{d}/asked"; cat; exit 1'}
+                for tool, body in tools.items():
+                    Path(d, tool).write_text(f"#!/bin/sh\n{body}\n", encoding="utf-8")
+                    os.chmod(os.path.join(d, tool), 0o755)
+                r = subprocess.run(["sh", "-ec", block + "\necho sigue"], capture_output=True, text=True, timeout=30,
+                                   env={**os.environ, "PATH": d + os.pathsep + os.environ["PATH"]})
+                self.assertEqual((r.returncode, r.stdout), (0, "sigue\n"), r.stderr)
+                self.assertEqual(Path(d, "asked").read_text(encoding="utf-8").splitlines(),
+                                 ["release arx t/a b@arx-20260101T000000", "release arx t/b@arx-20260102T000000"])
 
 
 class ThinVolumes(unittest.TestCase):

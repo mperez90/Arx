@@ -128,6 +128,11 @@ def within(text: str, most: int) -> str:
     return text if len(text) <= most else packed(unpacked(text), most)
 
 
+def partial(text: str | None) -> bool:
+    """¿Falta algo de lo que tenía? No se supo, no se pudo leer o no cupo."""
+    return text is None or ("null" in text and None in unpacked(text).values())
+
+
 def unpacked(text: str) -> dict[str, bytes | None]:
     try:
         return {str(n): None if v is None else base64.b64decode(v) for n, v in json.loads(text).items()} if text else {}

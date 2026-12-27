@@ -130,6 +130,21 @@ class RepositoriesGoLast(_Base):
         recovery.copy_version({"root": r}, recovery.PREFIX + recovery._stamp(NOW + 3600))
         self.assertTrue({f"nuevo{i}" for i in range(10)} <= set(self.copied(r)))
 
+    def test_attributes_that_were_left_out_are_read_again(self):
+        r = self.root("srv")
+        self.put(r, "doc")
+        got, read = {"user.a": None, "user.b": b"1"}, []
+        with mock.patch.object(recovery, "RACY_S", -1.0), \
+                mock.patch.object(recovery.filecopy, "read", lambda fd: read.append(fd) or dict(got)):
+            for i, (value, reads) in enumerate(((None, 1), (b"2", 2), (b"3", 2))):      # entero, ya no se vuelve a leer
+                got["user.a"] = value
+                name, _why = recovery.copy_version({"root": r}, recovery.PREFIX + recovery._stamp(NOW + i * 3600))
+                index = recovery._Index(self.store(r) / name)
+                self.addCleanup(index.close)
+                self.assertEqual(recovery.filecopy.unpacked(index.get("doc")["attrs"]),
+                                 {"user.a": b"2" if i == 2 else value, "user.b": b"1"})
+                self.assertEqual(len(read), reads)
+
     def test_what_did_not_fit_does_not_repeat_the_version(self):
         r = self.root("srv")
         self.put(r, "borg/config", data=b"[repository]\n")

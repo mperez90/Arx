@@ -960,7 +960,11 @@ def copy_version(b: dict, name: str, cfg: dict | None = None) -> tuple[str | Non
                     made = parent
                 if known:
                     _link(was + rel, dst, unmarked)
-                    new_bytes += row + index.add(rel, meta, fit(old["attrs"] if "attrs" in old else _attrs_of(p, st)))
+                    attrs = old.get("attrs")
+                    if filecopy.partial(attrs):       # puede que ahora haya sitio, o que ya se deje leer
+                        now = _attrs_of(p, st)
+                        attrs = attrs if now is None else now
+                    new_bytes += row + index.add(rel, meta, fit(attrs))
                     continue
                 need = st.st_size + row
                 fits = used + new_bytes + need <= (budget // 2 if late else budget)
