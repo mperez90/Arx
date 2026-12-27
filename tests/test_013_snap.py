@@ -109,8 +109,9 @@ class Store:
             lines.insert(1, f"body-length: {len(body)}")
         signed = "\n".join(lines).encode() + (b"\n\n" + body if body else b"")
         write(f"{self.at}/{path}", signed + b"\n\n" + signer.sign(signed) + b"\n")
-        for f in (s._key, s._verified, s._index):
+        for f in (s._key, s._verified):
             f.cache_clear()
+        s._INDEX.clear()
 
     def account_key(self, signer=None, **more):
         head = {"type": "account-key", "authority_id": "canonical", "public_key_sha3_384": self.key.id, "account_id": "canonical",
@@ -136,9 +137,9 @@ class Temp(unittest.TestCase):
         self.tmp = os.path.realpath(tempfile.mkdtemp(prefix="arx-snap-"))
         self.addCleanup(shutil.rmtree, self.tmp, True)
         self.set(SNAPS=f"{self.tmp}/snaps", ASSERTIONS=f"{self.tmp}/asserts", SITES=(f"{self.tmp}/snap",), SYS=f"{self.tmp}/sys")
-        for f in (s._root, s._key, s._verified, s._index):
-            f.cache_clear()
-            self.addCleanup(f.cache_clear)
+        for f in (s._root.cache_clear, s._key.cache_clear, s._verified.cache_clear, s._INDEX.clear):
+            f()
+            self.addCleanup(f)
 
     def set(self, **kw):
         for name, value in kw.items():
@@ -257,6 +258,19 @@ class Signed(Temp):
                               snap_sha3_384=digest(self.RAW), snap_revision=7, snap_size=len(self.RAW), timestamp="2024-01-02T00:00:00Z", **more)
             self.assertIsNone(self.said(), more)
 
+    def test_a_revision_that_snapd_is_still_writing(self):
+        shop = self.store()
+        shop.publish("demo", 7, b"seven")
+        shop.publish("demo", 8, b"eight")
+        late = f"{s.ASSERTIONS}/snap-revision/{digest(b'eight')}/active"
+        os.rename(late, late + ".tmp")
+        self.assertIsNone(s.published("demo", 8, None))
+        self.assertIsNotNone(s.published("demo", 7, None))
+        self.assertEqual(s._INDEX, [])
+        os.rename(late + ".tmp", late)                                # la carpeta de fuera sigue como estaba
+        self.assertIsNotNone(s.published("demo", 8, None))
+        self.assertEqual(sorted(s._INDEX[0][1]), [7, 8])              # entera: ya se guarda
+
     def test_a_root_that_is_not_the_pinned_one(self):
         self.set(ROOT_ID=key("other").id)
         s._root.cache_clear(), s._key.cache_clear(), s._verified.cache_clear()
@@ -359,6 +373,7 @@ class Publisher(Temp):
         self.assertIn(f"sudo systemctl restart {os.path.realpath(s.SITES[0])}/demo/7 ", got["why"])
         self.assertIn("se montó con Arx parado", got["detail"])
         self.assertIn("O acepta esta versión", got["why"])
+        self.assertIn("Si el aviso vuelve, o es la base de otros snaps (core*, snapd), reinicia el servidor.  O acepta", got["why"])
 
     def test_the_file_of_a_snap_changed_while_its_service_ran(self):
         with mock.patch.object(s, "SITES", ("/snap", "/var/lib/snapd/snap")):
@@ -587,6 +602,41 @@ class Disks(Shown):
         tool = self.loop(f"{s.SNAPS}/demo_7.snap")
         self.snaps.observe()
         self.assertEqual(self.ran(tool), tool)                        # uno hecho después sí
+
+    def test_the_same_revision_installed_again(self):
+        tool = self.up()
+        self.assertEqual(self.ran(tool), tool)
+        path = f"{s.SNAPS}/demo_7.snap"
+        old = self.snaps.held[path]
+        os.rename(path, f"{self.tmp}/old")                            # con su inodo aún en uso
+        self.snaps.observe()
+        self.assertEqual((self.snaps.fallen(), self.snaps.disks(old.key)), ({old.key}, [os.minor(self.dev)]))
+        self.snap()
+        self.snaps.observe()
+        self.assertEqual(self.snaps.disks(old.key), [os.minor(self.dev)])      # el disco sigue enseñando el de antes
+        tool = self.loop(path)
+        self.snaps.observe()
+        self.assertEqual((self.ran(tool), self.snaps.disks(old.key)), (tool, []))
+        self.assertEqual(self.snaps.disks(self.snaps.held[path].key), [os.minor(self.dev)])
+
+    def test_what_changed_with_no_gate(self):
+        self.up()
+        path = f"{s.SNAPS}/demo_7.snap"
+        self.assertEqual(self.snaps.since(0), [])                     # el que aún no se había sumado se suma
+        self.assertIn(self.snaps.held[path].key, self.snaps.proved)
+        self.assertEqual(self.snaps.since(0), [])
+        self.homes.distrust(self.snaps.held[path].key)
+        self.assertEqual(self.snaps.since(0), [os.minor(self.dev)])
+        self.assertEqual(self.snaps.since(time.time_ns() + 10 ** 12), [])
+
+    def test_changed_with_no_gate_and_not_from_the_store(self):
+        self.up(signed=False)
+        self.assertEqual(self.snaps.since(0), [os.minor(self.dev)])
+
+    def test_changed_with_no_gate_and_no_time_to_sum(self):
+        self.up()
+        with mock.patch.object(s, "SINCE_S", 0), mock.patch.object(s, "SLICE_S", 0), mock.patch.object(s, "CHUNK", 64):
+            self.assertEqual(self.snaps.since(0), [os.minor(self.dev)])
 
     def test_open_for_writing_when_noted(self):
         from arx.modules import unitprogs

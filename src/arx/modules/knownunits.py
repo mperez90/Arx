@@ -1077,7 +1077,8 @@ def _order_chain(e: dict, unit: str) -> str:
     if code in ("mounted", "edited") and (site := snapseal.folder(str(e.get("unit_file") or ""))):
         # `snap disable` no lo desmonta; esto sí, y systemd arranca otra vez los servicios de ese snap
         return tr("mount it again and Arx checks it:  sudo systemctl restart {path} , which also restarts the services of that snap.  "
-                  "Its next update does the same", path=site) + \
+                  "Its next update does the same.  If the notice comes back, or other snaps run on this one (core*, snapd), restart "
+                  "the server", path=site) + \
             (tr(".  Or accept this version as it is (sudo arx accept  lists this notice with its id)") if e.get("unit_item") else "")
     if e.get("unit_item"):
         return tr("if it is yours, accept it (sudo arx accept  lists this notice with its id) and start it again:  sudo systemctl "

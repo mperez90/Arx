@@ -41,6 +41,7 @@ SYS = "/sys"
 STORE, SERIES = "canonical", "16"
 ASSERTION_MAX = 1 << 20
 SLICE_S, CHUNK = 0.5, 1 << 20       # lo que se suma de un tirón
+SINCE_S = 20.0                      # y al empezar, para saber si lo que llegó entonces es de la tienda
 LOOP_MAJOR, LOOP_GET_STATUS64 = 7, 0x4C05
 MARK = b"\0" * 16                   # en `progs`: ya se empezó en este arranque, y hasta dónde se había mirado
 SCANS = 4
@@ -231,16 +232,24 @@ def revision(digest: str) -> tuple[str, int, int] | None:
     return got and (got[0].name, *got[1:])
 
 
-@functools.lru_cache(maxsize=1)
-def _index(_sig: tuple) -> dict[int, list[str]]:
+_INDEX: list[tuple] = []                     # [(la carpeta como estaba, lo que salió)]
+
+
+def _index(sig: tuple) -> dict[int, list[str]]:
     """{número de revisión: sumas que dicen tenerlo}. Solo para saber cuáles mirar: lo que vale es revision()."""
+    if (kept := _INDEX[:1]) and kept[0][0] == sig:
+        return kept[0][1]
     out: dict[int, list[str]] = {}
-    for path in glob.glob(f"{ASSERTIONS}/snap-revision/*/active"):
+    whole = True
+    for path in glob.glob(f"{ASSERTIONS}/snap-revision/*"):
         try:
-            head = _parts(_read(path))[0]
-            out.setdefault(int(head["snap-revision"]), []).append(path.split("/")[-2])
-        except (OSError, ValueError, KeyError):
+            head = _parts(_read(f"{path}/active"))[0]
+            out.setdefault(int(head["snap-revision"]), []).append(os.path.basename(path))
+        except OSError:                               # snapd hace la carpeta y luego el fichero: la carpeta de fuera ya no cambia
+            whole = False
+        except (ValueError, KeyError):
             continue
+    _INDEX[:] = [(sig, out)] if whole else []
     return out
 
 
@@ -693,10 +702,13 @@ class Snaps:
 
     # ── a quién le toca lo que se escribe ──
     def disks(self, key: bytes) -> list[int]:
-        """Los discos que enseñan ese .snap, si se comprobó."""
+        """Los discos que enseñan ese .snap, si se comprobó. El que se montó con otro fichero puesto después en su sitio, no."""
         with self.lock:
             path = self.proved.get(key)
-            return [x.minor for x in self.loops.values() if x.path == path] if path else []
+            now = self.held.get(path) if path else None
+            other = now is not None and now.key != key and self._still(now)
+            return [x.minor for x in self.loops.values() if x.path == path and not (other and x.clean and x.ver == now.ver)] \
+                if path else []
 
     def fallen(self) -> set[bytes]:
         """Los comprobados que el núcleo ya no tiene por buenos."""
@@ -708,16 +720,28 @@ class Snaps:
         with self.lock:
             self.proved.pop(key, None)
 
-    def since(self, when: int) -> list[int]:
-        """Los discos de los .snap que cambiaron después de esa hora (ns) y no siguen comprobados."""
+    def _good(self, one: Loop, end: float) -> bool:
+        """¿Enseña ese disco, desde que se montó, un .snap de los que firma la tienda? Lo que no se sepa a tiempo, no."""
         from arx.modules import unitchain
+        held = self.held.get(one.path)
+        if held is not None and held.flags & unitchain.P_OK and self._still(held):
+            return True
+        if held is None or not one.clean or one.ver != held.ver or not self._still(held):
+            return False
+        while (ok := self._sealed(one, held)) is None and time.monotonic() < end:
+            pass
+        return ok is True and self._still(held)
+
+    def since(self, when: int) -> list[int]:
+        """Los discos de los .snap que cambiaron después de esa hora (ns) y no siguen comprobados. El que llegó entonces y aún no se
+        había sumado se suma aquí."""
         out = []
         with self.lock:
+            end = time.monotonic() + SINCE_S
             for one in self.loops.values():
-                held = self.held.get(one.path)
-                if one.path.startswith(SNAPS + "/") and not (held and held.flags & unitchain.P_OK and self._still(held)):
+                if one.path.startswith(SNAPS + "/"):
                     try:
-                        if os.stat(one.path).st_ctime_ns > when:
+                        if os.stat(one.path).st_ctime_ns > when and not self._good(one, end):
                             out.append(one.minor)
                     except OSError:                   # ya no está: puede haber cambiado
                         out.append(one.minor)

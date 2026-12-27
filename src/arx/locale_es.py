@@ -16916,9 +16916,11 @@ ES = {
         "{file} es la carpeta de un snap, pero se montó con Arx parado, o su fichero cambió o se quitó después: Arx no "
         "puede decir que siga siendo lo que firmó la tienda",
     "mount it again and Arx checks it:  sudo systemctl restart {path} , which also restarts the services of that snap.  "
-    "Its next update does the same":
+    "Its next update does the same.  If the notice comes back, or other snaps run on this one (core*, snapd), restart "
+    "the server":
         "móntalo otra vez y Arx lo comprueba:  sudo systemctl restart {path} , que también rearranca los servicios de ese "
-        "snap.  Su próxima actualización hace lo mismo",
+        "snap.  Su próxima actualización hace lo mismo.  Si el aviso vuelve, o es la base de otros snaps (core*, snapd), "
+        "reinicia el servidor",
     ".  Or accept this version as it is (sudo arx accept  lists this notice with its id)":
         ".  O acepta esta versión como está (sudo arx accept  muestra este aviso con su id)",
     "the unit of a snap is not yours to change, so what it runs like this cannot be accepted: if you need it, run it "
