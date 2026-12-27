@@ -896,9 +896,47 @@ PRELOAD = ("fcntl", "termios", "arx.sdbus", "arx.config", "arx.i18n", "arx.local
            "arx.modules.fsworker", "arx.modules.safepath", "arx.modules.response")
 
 
+READY_BY_S = 15.0       # desde que el proceso nació: con su código aún cargando, READY ya, y el arranque del host sigue
+_loading = {"told": False}
+
+
+def _age_s() -> float:
+    """Segundos desde que nació este proceso (cargar el código cuenta desde ahí, no desde la primera línea de aquí)."""
+    try:
+        with open("/proc/self/stat", "rb") as fh:
+            ticks = int(fh.read().rpartition(b")")[2].split()[19])
+        return max(0.0, time.clock_gettime(time.CLOCK_BOOTTIME) - ticks / os.sysconf("SC_CLK_TCK"))
+    except (OSError, ValueError, IndexError, AttributeError):
+        return 0.0
+
+
+def _tell_systemd(msg: str) -> None:
+    """Un aviso a systemd sin cargar el gate (lo que se está cargando es él)."""
+    addr = os.environ.get("NOTIFY_SOCKET")
+    if not addr:
+        return
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM | getattr(socket, "SOCK_CLOEXEC", 0)) as s:
+            s.connect("\0" + addr[1:] if addr.startswith("@") else addr)
+            s.sendall(msg.encode())
+    except OSError as _err:
+        vitals.swallowed("dnsearly._tell_systemd", _err)
+
+
+def _loading_step() -> None:
+    """Entre paso y paso de la carga. Un host lento u ocupado tarda más que otros en compilar el código: pasados
+    READY_BY_S, lo que espera a esta unidad sigue su camino y ella termina de cargar; nunca vuelve a empezar por lenta."""
+    if _loading["told"]:
+        _tell_systemd("WATCHDOG=1")
+    elif _age_s() >= READY_BY_S:
+        _loading["told"] = True
+        _tell_systemd("READY=1")
+
+
 def _preload() -> None:
     import importlib
     for name in PRELOAD:
+        _loading_step()
         try:
             importlib.import_module(name)
         except Exception:  # noqa: BLE001 - lo que no esté (otro sistema) no impide escuchar
@@ -968,6 +1006,7 @@ def run_service(cfg: dict | None = None) -> int:
     if not gate._seccomp_no_processes():
         print(tr("⚠ DNS watch: the kernel barrier against new processes is not in place ({why})",
                  why=gate._seccomp_state["why"]), flush=True)
+    _loading_step()
     w = Watch()
     # 0.1.2 · apagado: arrancado con un apagado sin terminar (lo arranca el gate cuando lleva más de 5 min): escucha sin
     # escribir su estado en el disco, que se va a desmontar; si el apagado se cancela, vuelve a guardarlo
@@ -1036,6 +1075,7 @@ def run_service(cfg: dict | None = None) -> int:
         if w.sock is not None:
             w.check_rule()
         w.persist(force=True)
+        _loading["told"] = True
         gate._sd_notify("READY=1")
         print(tr("DNS watch: {state}", state=tr("listening") if w.span is not None else
                  (w.bound_error or tr("waiting for its rule in the inet arx table"))), flush=True)
@@ -1353,8 +1393,9 @@ Slice=arx.slice
 ExecStart={exec_start} service dns-watch
 Restart=always
 RestartSec=2
-# It starts before the network: a slow start never holds the boot for long.
-TimeoutStartSec=20
+# It starts before the network, and a slow start never holds the boot for long: after 15 s it says it is ready and
+# finishes loading. This limit is only for one that hangs: a slow or busy host is never cut short and started over.
+TimeoutStartSec=90
 WatchdogSec=60s
 TimeoutStopSec=10s
 OOMScoreAdjust=-900
