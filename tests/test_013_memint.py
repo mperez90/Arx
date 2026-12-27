@@ -257,6 +257,26 @@ class Tables(Case):
                     mock.patch.object(memint, "_elfs", memint.OrderedDict()):
                 self.assertEqual(self.examine(self.wrong()), ([], whole))
 
+    def test_a_process_with_nothing_readable_is_counted(self):
+        def look(refuse=()):
+            real = memint.fusefence.proc_stat
+            p = self.wrong()
+
+            def stat(path):
+                if any(path.endswith(f"/{m.rng}") for m in memint.mappings(1) if m.path in refuse):
+                    raise PermissionError(13, "no")
+                return real(path)
+            with mock.patch.object(memint, "PROC", p.root), mock.patch.object(memint, "_page", lambda: PAGE), \
+                    mock.patch.object(memint, "_exe", lambda pid: self.MAIN), \
+                    mock.patch.object(memint.platform, "machine", lambda: "none"), \
+                    mock.patch.object(memint.fusefence, "proc_stat", stat), \
+                    mock.patch.object(memint.vitals, "_count_silenced") as count:
+                memint.check(1, self.MAIN, False)
+            return [c.args[0] for c in count.call_args_list]
+        self.assertEqual(look((self.MAIN, self.LIB)), ["memint.unread"])
+        self.assertEqual(look((self.LIB,)), [], "el resto sí se ha mirado")
+        self.assertEqual(look(), [])
+
     def test_files_are_closed_and_reopened(self):
         lib, _, _ = build_elf(exports=("work",))
         p = Process(self, {f"/usr/lib/l{i}.so": (lib, self.B1 + i * 0x100000) for i in range(3 * memint.FILES_OPEN)})

@@ -449,6 +449,7 @@ class Proc:
         self._targets: dict = {}
         self.vdso = (0, 0)
         self.stale = False   # algo cambió mientras se miraba
+        self.refused: OSError | None = None   # un fichero cargado que no se dejó leer
         self.objs: list[Obj] = []
         self.pieces: list[Obj] = []   # código de un fichero en otro sitio, sin el resto del objeto
 
@@ -651,6 +652,7 @@ class Proc:
                         self.stale = True   # desapareció mientras se miraba: con otro de sus tramos, o en otro momento
                         continue
                     known[m.key] = None, None   # un dispositivo, o un sistema de ficheros al que no se pregunta
+                    self.refused = e
             elf, st = known[m.key]
             if elf is None:
                 continue
@@ -1359,6 +1361,8 @@ class Look:
             return False
         self.started = procid.started_at(self.pid)
         yield from p.load()
+        if p.refused and not p.objs:   # «sin diferencias» sería no haber mirado nada: que conste
+            vitals.counted("memint.unread", p.refused)
         self.diffs = yield from _examine(p)
         p.drop_tables()   # lo que queda puede esperar su sitio varios barridos
         yield
