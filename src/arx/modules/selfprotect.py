@@ -5468,9 +5468,32 @@ class Keeper:
                 vitals.counted("selfprotect.Keeper._sync_set", _err)
         if self.totp_wait:
             self._load_held()
+        self._keep_intents()
         self._kernel_record()                  # tmpleak5: un episodio de antes de tener conjunto
         if getattr(self, "_kernel_due", False):
             self._kernel_settle()
+
+    def _keep_intents(self) -> None:
+        """El mapa de las intenciones (intentmap), entre lo que guarda el conjunto: una vez por conjunto y por mapa."""
+        from arx.modules.response import intentmap
+        keep = getattr(self.sec, "keep_pinned", None)
+        path = intentmap.path()
+        if path is None or not callable(keep) or not self._registered():
+            return
+        try:
+            ino = os.lstat(path).st_ino
+        except OSError:
+            return
+        if getattr(self, "_intents_kept", None) == (self.sec.path, ino):
+            return
+        got = intentmap.where()
+        if got is None:
+            return
+        try:
+            keep("intents", *got)
+            self._intents_kept = (self.sec.path, ino)
+        except OSError as e:
+            vitals.counted("selfprotect.Keeper._keep_intents", e)
 
     def _trees_shut(self) -> bool:
         """¿Tiene cerrados los árboles a este gate un conjunto en el que no está (el del gate anterior, hasta que se lo

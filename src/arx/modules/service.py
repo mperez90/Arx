@@ -278,6 +278,8 @@ ProtectClock=true
 ReadOnlyPaths=-/proc/acpi -/proc/apm -/proc/asound -/proc/bus -/proc/fs -/proc/irq -/proc/latency_stats -/proc/mtrr
 ReadOnlyPaths=-/proc/scsi /proc/sys /proc/sysrq-trigger -/proc/timer_stats /sys
 ReadWritePaths=/sys/fs/cgroup -/sys/fs/selinux -/sys/module/module/parameters/sig_enforce -/sys/fs/fuse/connections
+# Where the notes of what is being contained go when neither the disk nor /run take anything more: a map of the kernel.
+ReadWritePaths=-/sys/fs/bpf
 ReadWritePaths=-/proc/sys/net/ipv4
 RestrictSUIDSGID=true
 LockPersonality=true
@@ -2342,6 +2344,8 @@ def uninstall() -> int:
     from arx.modules import sensors
     sensors.remove_loaded_rules()      # las de Arx cargadas en el núcleo, por su clave (las de otros se quedan)
     sensors.remove_audit_rules_file()
+    from arx.modules.response import intentmap
+    intentmap.remove()
     systemctl("daemon-reload", check=False)
     # ninguna unidad de Arx queda «not-found failed», y sus slices, vacías, se paran (de dentro afuera)
     systemctl("reset-failed", *UNIT_PATTERNS, *(() if keep_gate else ("arx-gate.service",)), check=False)

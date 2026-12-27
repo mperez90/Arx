@@ -43,6 +43,7 @@ fachada; entre submódulos se nombran por su módulo.
   policy          el plan por hallazgo, lo protegido, lo que nunca se bloquea, lo inequívoco
   findings_store  la memoria de hallazgos           blocking   los bloqueos, su caducidad, decisiones y el freno
   intents         las intenciones previas            netmem     reincidencia, pares y puertos públicos
+  intentmap       esas intenciones en un mapa del núcleo, cuando no caben en ningún fichero (no sale en la fachada)
   nft             la tabla inet arx y ufw            vault      la copia segura de los ficheros críticos
   quarantine      la cuarentena                      accounts_lock  cuentas, sesiones y huérfanos
   identity        C2, origen y sesiones (logind)     freezer    el congelador y sus celdas

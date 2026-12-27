@@ -4845,6 +4845,9 @@ def _run_service(cfg: dict | None = None) -> int:
             time.sleep(wait)
         _ready_deadline()
     open_limit_files()          # H1 de rev-clase7: la copia de escritura de sus topes, una vez y antes de nada más
+    with contextlib.suppress(OSError):
+        from arx.modules.response import intentmap
+        intentmap.ensure()      # donde se anota lo que se contiene cuando ningún fichero admite nada
     selfprotect.gate_places()   # antes de escribir nada: el reposo de un apagado que sigue, y los directorios de Arx
     # cada escritura en sus directorios, antes, mira que sigan siendo los de este arranque (y con el disco en reposo,
     # nada se escribe en ellos por ningún camino): config.enforce_rest

@@ -211,10 +211,11 @@ def register_block(finding: dict, revert: dict, ttl_min: int | None = _base.DEFA
             blocks = [b for b in blocks if b.get("intent") != replaces]
         blocks.append(rec)
         _save_blocks(blocks)
+    where = (rec["fp"], intents._tool_of(revert))
     if replaces:
-        intents._drop_intent(replaces)   # la intención es un fichero suelto (revisión E/F)
+        intents._retire([replaces], where)   # la intención es un fichero suelto (revisión E/F)
     if (st := intents._stopped_of(revert)):
-        intents.drop_stop_intents(st)    # lo que un vigía paró en caliente ya está registrado
+        intents.drop_stop_intents(st, where)    # lo que un vigía paró en caliente ya está registrado
 
 
 def _obs_for(dt) -> dict | None:

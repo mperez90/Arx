@@ -7,11 +7,15 @@ import os
 
 os.environ["ARX_LANG"] = "es"
 
+import contextlib  # noqa: E402
+import json  # noqa: E402
 import shutil  # noqa: E402
 import signal  # noqa: E402
+import struct  # noqa: E402
 import subprocess  # noqa: E402
 import sys  # noqa: E402
 import tempfile  # noqa: E402
+import textwrap  # noqa: E402
 import threading  # noqa: E402
 import time  # noqa: E402
 import unittest  # noqa: E402
@@ -20,10 +24,11 @@ from unittest import mock  # noqa: E402
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
 from arx import config  # noqa: E402
-from arx.modules import born, procsig  # noqa: E402
+from arx.modules import bpflsm, born, procsig, selfprotect  # noqa: E402
 from arx.modules.response import (accounts_lock, actuators, confinement, decide, ending, freezer, identity,  # noqa: E402
-                                  intents, policy, tier1)
+                                  blocking, intentmap, intents, policy, tier1)
 import _fakecgroup  # noqa: E402
+from _fulldisk import FullDisk  # noqa: E402
 
 LINUX = sys.platform == "linux"
 
@@ -448,6 +453,242 @@ class ForReal(unittest.TestCase):
         self.assertEqual(alive, [])
         time.sleep(0.5)
         self.assertEqual(accounts_lock._account_processes(uid), [])
+
+
+class NoRoomInAnyFile(Own):
+    """Con el disco y /run llenos, la intención va al mapa del núcleo y la contención se hace entera."""
+
+    def setUp(self):
+        super().setUp()
+        for name in ("state", "own-writes", "logchain"):   # en un servidor ya existen antes de llenarse el disco
+            with config.locked(name):
+                pass
+        config._overlay.clear()
+        config._only_memory.clear()
+        intents._waiting.clear()
+        intents._orphaned.clear()
+        self.addCleanup(intents._waiting.clear)
+        self.addCleanup(intents._orphaned.clear)
+        self.addCleanup(config._overlay.clear)
+        self.addCleanup(config._only_memory.clear)
+        self.addCleanup(config.forget_failures)
+        config.degrade_when_unwritable(True)
+        self.addCleanup(config.degrade_when_unwritable, False)
+        self.kernel, self.room = {}, intentmap.ENTRIES
+
+        def update(fd, key, value):
+            if key not in self.kernel and len(self.kernel) >= self.room:
+                raise OSError(7, "E2BIG")
+            self.kernel[key] = value
+        self.patch(mock.patch.object(intentmap, "_open", lambda write=True: os.open(os.devnull, os.O_RDONLY)))
+        self.patch(mock.patch.object(bpflsm, "map_update", update))
+        self.patch(mock.patch.object(bpflsm, "map_delete", lambda fd, k: self.kernel.pop(k, None) is not None))
+        self.patch(mock.patch.object(bpflsm, "map_items", lambda fd, ks, vs, limit, **k: dict(self.kernel)))
+        self.f = {"kind": "unexpected_exec", "sev": "crit", "detail": "algo", "target": {"pid": 4242}}
+        self.rv = {"tool": "sigstop", "exe": "/tmp/x", "pids": [4242], "births": {"4242": 9}}
+
+    def full(self):
+        return FullDisk(self.d, free=0)
+
+    def act(self):
+        with intents._write_ahead(self.f, self.rv) as w:
+            self.assertTrue(w.ok)
+            self.assertFalse(w.degraded)   # con dónde anotarla no se acorta el plazo ni se deja de hacer
+            w.commit()
+
+    def restart(self):
+        """Otro proceso: nada de lo que había en la memoria."""
+        config._overlay.clear()
+        config._only_memory.clear()
+        intents._waiting.clear()
+        intents._orphaned.clear()
+
+    def test_the_action_is_done_whole_and_its_intent_stays_until_the_record_is_written(self):
+        with self.full():
+            self.act()
+            self.assertEqual([b["revert"]["tool"] for b in blocking._load_blocks()], ["sigstop"])
+            self.assertTrue(config.only_in_memory(blocking.BLOCKS_FILE.path()))
+            self.assertEqual([b["revert"] for b in intentmap.load()], [self.rv])
+            intents.settle()
+            self.assertEqual(len(intentmap.load()), 1)
+            self.assertEqual(intents._load_intents(), [])   # ya registrada: no se cuenta dos veces
+        config.flush_overlays()
+        intents.settle()
+        self.assertEqual(self.kernel, {})
+        self.restart()
+        self.assertEqual([b["revert"]["tool"] for b in blocking._load_blocks()], ["sigstop"])
+
+    def test_another_service_finds_the_intent_and_registers_it(self):
+        with self.full():
+            self.act()
+        self.restart()
+        self.assertEqual(blocking._load_blocks(), [])
+        self.patch(mock.patch.object(intents, "_intent_stale", lambda b, now: True))
+        self.patch(mock.patch.object(intents, "_intent_applied", lambda b, view: (True, b["revert"])))
+        self.assertEqual([d["what"] for d in intents.reconcile_intents()], ["adopted"])
+        self.assertEqual([b["revert"] for b in blocking._load_blocks()], [self.rv])
+        self.assertEqual(self.kernel, {})
+
+    def test_one_lifted_while_it_waited_is_retired_without_a_word(self):
+        self.patch(mock.patch.object(intents, "_intent_applied", lambda b, view: (False, b["revert"])))
+        with self.full():
+            self.act()
+            blocking._save_blocks([])
+            self.assertEqual(intents.reconcile_intents(), [])
+        self.assertEqual((self.kernel, blocking._load_blocks()), ({}, []))
+
+    def test_without_the_service_the_intent_carries_the_action(self):
+        config.degrade_when_unwritable(False)
+        with self.full():
+            self.act()
+            self.assertEqual([b["revert"] for b in intents._load_intents()], [self.rv])
+
+    def test_one_of_several_parts_comes_back_whole(self):
+        raw = os.urandom(3000).hex()
+        rec = {"intent": "00112233445566ff", "detail": raw}
+        self.assertTrue(intentmap.put(rec["intent"], json.dumps(rec).encode()))
+        self.assertGreater(len(self.kernel), 2)
+        self.assertEqual(intentmap.load(), [rec])
+        last = max(self.kernel)
+        kept = self.kernel.pop(last)
+        self.assertEqual(intentmap.load(), [])   # a falta de un trozo no hay intención
+        self.kernel[last] = kept[:20] + bytes([kept[20] ^ 1]) + kept[21:]
+        self.assertEqual(intentmap.load(), [])
+        intentmap.drop(rec["intent"])
+        self.assertEqual(self.kernel, {})
+
+    def test_with_the_map_full_nothing_of_it_is_left(self):
+        self.room = 2
+        with self.full():
+            self.f["detail"] = os.urandom(3000).hex()
+            with intents._write_ahead(self.f, self.rv) as w:
+                self.assertFalse(w.ok)
+        self.assertEqual(self.kernel, {})
+
+    def test_an_action_not_done_leaves_no_intent(self):
+        with self.full(), intents._write_ahead(self.f, self.rv) as w:
+            self.assertTrue(w.ok)
+        self.assertEqual(self.kernel, {})
+
+
+class TheMapAmongWhatTheSetKeeps(unittest.TestCase):
+    """El mapa de las intenciones, entre los del conjunto fijado: su id en «ids» y su nombre en `pins`."""
+    SET = "/sys/fs/bpf/arx-sec-1"
+
+    def setUp(self):
+        from test_0112_cuentas_purga_tpm import Bpffs
+        self.fs = Bpffs(self)
+        self.g = self.fs.make(self.SET)
+        self.g.fds.update({n: self.fs._fd(self.SET, n) for n in ("ids", "pins")})
+
+    def ids(self):
+        return sorted(struct.unpack("<I", k)[0] for k in self.fs.sets[self.SET]["ids"])
+
+    def test_it_stays_when_the_others_are_pruned_and_a_new_one_takes_its_place(self):
+        self.g.keep_pinned("intents", 40, 7, 100)
+        self.assertIn(40, self.ids())
+        self.g.prune_ids()
+        self.assertIn(40, self.ids())
+        first = bpflsm.file_key(bpflsm.kernel_dev(7), 100)
+        self.assertIn(first, self.fs.sets[self.SET]["pins"])
+        self.g.keep_pinned("intents", 41, 7, 101)
+        self.assertEqual((40 in self.ids(), 41 in self.ids()), (False, True))
+        self.assertNotIn(first, self.fs.sets[self.SET]["pins"])
+        self.assertIn(bpflsm.file_key(bpflsm.kernel_dev(7), 101), self.fs.sets[self.SET]["pins"])
+
+    def test_the_gate_does_it_once_per_set_and_per_map(self):
+        told = []
+        k = selfprotect.Keeper.__new__(selfprotect.Keeper)
+        k.sec = mock.Mock(path=self.SET, keep_pinned=lambda *a: told.append(a))
+        with tempfile.NamedTemporaryFile() as f, mock.patch.object(intentmap, "path", lambda: f.name), \
+                mock.patch.object(intentmap, "where", lambda: (40, 7, 100)), \
+                mock.patch.object(k, "_registered", lambda: False, create=True):
+            k._keep_intents()
+            self.assertEqual(told, [])                                     # sin registrar todavía: después
+            k._registered = lambda: True
+            k._keep_intents()
+            k._keep_intents()
+            self.assertEqual(told, [("intents", 40, 7, 100)])
+            k.sec.path = "/sys/fs/bpf/arx-sec-2"                           # otro conjunto: también ahí
+            k._keep_intents()
+            self.assertEqual(len(told), 2)
+
+
+@unittest.skipUnless(LINUX and hasattr(os, "geteuid") and os.geteuid() == 0, "necesita root en Linux")
+class NoRoomForReal(Own):
+    """En una máquina, como root: tmpfs llenos de verdad y el mapa en un directorio propio de bpffs."""
+
+    def setUp(self):
+        super().setUp()
+        self.pins = f"/sys/fs/bpf/arxprueba-{os.getpid()}"
+        try:
+            os.mkdir(self.pins, 0o700)
+        except OSError as e:
+            self.skipTest(f"sin bpffs: {e}")
+        self.addCleanup(os.rmdir, self.pins)
+        self.map = os.path.join(self.pins, intentmap.NAME)
+        self.patch(mock.patch.object(intentmap, "path", lambda: self.map))
+        self.addCleanup(lambda: os.path.lexists(self.map) and os.unlink(self.map))
+        for d in ("state", "run"):
+            subprocess.run(["mount", "-t", "tmpfs", "-o", "size=4m,mode=700", "tmpfs", os.path.join(self.d, d)],
+                           check=True)
+            self.addCleanup(subprocess.run, ["umount", "-l", os.path.join(self.d, d)])
+
+    def run_child(self, code):
+        env = dict(os.environ, PYTHONPATH=os.pathsep.join(sys.path), ARX_LANG="es")
+        r = subprocess.run([sys.executable, "-c", f"MAP = {self.map!r}\n" + textwrap.dedent(code)], env=env, text=True,
+                           capture_output=True, timeout=60)
+        self.assertEqual(r.returncode, 0, r.stderr[-2000:])
+        return json.loads(r.stdout.splitlines()[-1])
+
+    PRE = """
+        import json, os, signal, sys
+        from unittest import mock
+        from arx import config
+        from arx.modules import procsig
+        from arx.modules.response import blocking, intentmap, intents
+        intentmap.path = lambda: MAP
+        config.degrade_when_unwritable(True)
+        """
+
+    def fill(self, sub):
+        with contextlib.suppress(OSError), open(os.path.join(self.d, sub, "relleno"), "wb", buffering=0) as f:
+            while f.write(b"x" * 4096):
+                pass
+
+    def test_a_service_killed_with_everything_full_leaves_what_the_next_one_needs(self):
+        p = subprocess.Popen(["sleep", "120"])
+        self.addCleanup(lambda: (p.kill(), p.wait()))
+        self.run_child(self.PRE + """
+        for n in ("state", "own-writes", "logchain"):
+            with config.locked(n):
+                pass
+        assert intentmap.ensure() and intentmap.ensure()
+        print(json.dumps(oct(os.stat(MAP).st_mode)))
+        """)
+        self.fill("state")
+        self.fill("run")
+        got = self.run_child(self.PRE + f"""
+        pid = {p.pid}
+        rv = {{"tool": "sigstop", "exe": "/usr/bin/sleep", "pids": [pid], "births": {{str(pid): procsig.birth_of(pid)}}}}
+        with intents._write_ahead({{"kind": "unexpected_exec", "sev": "crit", "detail": "algo", "target": {{"pid": pid}}}},
+                                  rv) as w:
+            assert w.ok and not w.degraded, (w.ok, w.degraded)
+            os.kill(pid, signal.SIGSTOP)
+            w.commit()
+        print(json.dumps([len(blocking._load_blocks()), len(intentmap.load()),
+                          config.only_in_memory(blocking.BLOCKS_FILE.path())]), flush=True)
+        """)
+        self.assertEqual(got, [1, 1, True])
+        for sub in ("state", "run"):
+            os.unlink(os.path.join(self.d, sub, "relleno"))
+        got = self.run_child(self.PRE + """
+        before = len(blocking._load_blocks())
+        what = [d["what"] for d in intents.reconcile_intents()]
+        print(json.dumps([before, what, [b["revert"]["pids"] for b in blocking._load_blocks()], len(intentmap.load()),
+                          blocking.BLOCKS_FILE.path().exists()]))
+        """)
+        self.assertEqual(got, [0, ["adopted"], [[p.pid]], 0, True])
 
 
 if __name__ == "__main__":

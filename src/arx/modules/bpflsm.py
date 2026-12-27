@@ -81,6 +81,7 @@ GATE_GRACE_NS = GATE_GRACE_S * 1_000_000_000
 GATE_PINS = ("g_link",)
 BY_MAP = b"arx_denied_by"  # lo negado, por (cgroup, cuenta). El de un gate anterior a la 0.1.2 no lo tiene: no se sabe la cuenta
 GATE_DENIED = ("g_denied", "g_denied_by")
+KEPT_IDS = ("intents",)    # mapas fijados fuera del conjunto que siguen en «ids» de un gate a otro (keep_pinned)
 IDS_ANY_FD = 2             # valor en «ids»: ningún descriptor (ni para leer) a quien no esté registrado
 
 
@@ -5536,10 +5537,23 @@ class SecretGuard:
                 self.ids.pop(name, None)
             raise
 
+    def keep_pinned(self, name: str, mid: int, dev: int, ino: int) -> None:
+        """Un mapa de Arx fijado fuera del conjunto, que dura más que un gate (KEPT_IDS): solo el registrado lo pide para
+        escribir (su id, en «ids») y solo el gate quita su nombre (su inodo, en `pins`). Lo de uno anterior, fuera."""
+        old = self.__dict__.setdefault("kept", {}).get(name)
+        key = file_key(kernel_dev(dev), ino)
+        map_update(self.fds["pins"], key, struct.pack("<I", 1))
+        self.guard_ids({name: mid})
+        self.kept[name] = (int(mid), key)
+        if old is not None and old[0] != int(mid):
+            map_delete(self.fds["ids"], struct.pack("<I", old[0]))
+        if old is not None and old[1] != key:
+            map_delete(self.fds["pins"], old[1])
+
     def prune_ids(self, keep=()) -> int:
         """Revisión de gatepin (G2): fuera de «ids» todo lo que no es del conjunto ni está en `keep` (lo del backend
         de ahora): los de backends anteriores, de este gate o de otro, no se acumulan hasta llenarlo. Cuántos quitó."""
-        own = {int(v) for k, v in self.ids.items() if k in SEC_MAPS + SEC_OPTIONAL}
+        own = {int(v) for k, v in self.ids.items() if k in SEC_MAPS + SEC_OPTIONAL + KEPT_IDS}
         want = own | {int(x) for x in keep}
         gone = 0
         for k in list(map_items(self.fds["ids"], 4, 4, MAX_IDS)):
@@ -5547,7 +5561,8 @@ class SecretGuard:
             if mid not in want:
                 map_delete(self.fds["ids"], k)
                 gone += 1
-        for name in [n for n, v in self.ids.items() if n not in SEC_MAPS + SEC_OPTIONAL and int(v) not in want]:
+        for name in [n for n, v in self.ids.items() if n not in SEC_MAPS + SEC_OPTIONAL + KEPT_IDS and
+                     int(v) not in want]:
             self.ids.pop(name, None)
         return gone
 
