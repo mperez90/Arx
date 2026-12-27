@@ -7,6 +7,7 @@ import re
 import signal
 import threading
 import time
+import zlib
 from datetime import datetime, timedelta, timezone
 
 from arx import config, i18n, obstime, runcmd, statefile
@@ -345,6 +346,14 @@ def _clock_moved(path, n, wall: float, trust: bool, sig) -> bool:
             or abs(wall - n[1] - was[3]) >= CLOCK_STEP_S or was[4] != sig or config.has_overlay(path))
 
 
+def _clock_from(path, now: float) -> float:
+    """Desde cuándo cuenta CLOCK_WHOLE_S: la primera vez, cada fichero vence en su momento y no todos en el mismo
+    barrido; después, desde que se leyó."""
+    if str(path) in _reanchored:
+        return now
+    return now - CLOCK_WHOLE_S * 0.8 * (zlib.crc32(os.path.basename(str(path)).encode("utf-8", "surrogateescape")) % 1000) / 1000
+
+
 def _clock_sig(path):
     """La firma del fichero, o None si no vale para compararlo (no se puede mirar, o cambió hace un instante)."""
     from arx.modules import statsig, sweepwatch
@@ -436,9 +445,10 @@ def note_clock(wall: float | None = None) -> float | None:
         with config.locked():   # revisión C: dentro del cerrojo (y además es idempotente)
             for path, fn in due:
                 sig = _clock_sig(path)     # la de antes de leerlo: si se reescribe, la vuelta siguiente lo mira otra vez
+                since = _clock_from(path, time.monotonic())
                 _reanchored.pop(str(path), None)
                 fn(n, w, trust)
-                _reanchored[str(path)] = (time.monotonic(), n[0], trust, w - n[1], sig)
+                _reanchored[str(path)] = (since, n[0], trust, w - n[1], sig)
     if info.get("drift"):
         _base.record({"kind": "clock_jump", "sev": "med", "seconds": round(info["drift"]),
                 "detail": tr("the system clock jumped by {s} s (NTP or a restored virtual machine): Arx moved its "

@@ -116,6 +116,29 @@ class TheSignatureOfManyPaths(Tmp):
         self.assertLess(FakeWatch.made, 20)
 
 
+class WhatWasUsedBefore(Tmp):
+    """Lo que cambia entre que se usa y se empieza a vigilar."""
+
+    def watched(self, used):
+        w = sweepwatch.Watched(["L" + self.a, "L" + self.b], users._watch_sig, paths=FakeWatch, used=used)
+        self.addCleanup(w.close)
+        return w
+
+    def setUp(self):
+        super().setUp()
+        self.a, self.b = self.put("a"), self.put("b")
+        self.ctx = {"_host": {"index": mock.Mock(_stat={"L" + self.a: os.lstat(self.a), "L" + self.d + "/no": None})}}
+
+    def test_the_same_files(self):
+        self.assertTrue(self.watched(users._used_sig(self.ctx)).same())
+        self.assertTrue(self.watched(users._used_sig({})).same())
+
+    def test_one_that_changed_meanwhile_is_a_change_in_every_look(self):
+        os.chmod(self.a, 0o600)
+        w = self.watched(users._used_sig(self.ctx))
+        self.assertEqual([w.same(), w.same()], [False, False])
+
+
 @unittest.skipUnless(LINUX, "Linux")
 class TheWatchOfTheKernel(Tmp):
     def setUp(self):
@@ -240,80 +263,7 @@ class TheWatchOfTheKernel(Tmp):
             self.assertTrue(sweepwatch.Paths(["L" + self.f]).changed())
 
 
-class APhaseWithASignature(Tmp):
-    def setUp(self):
-        super().setUp()
-        sweepwatch.forget()
-        self.addCleanup(sweepwatch.forget)
-        self.now = 1000.0
-        self.patch(sweepwatch.time, "monotonic", lambda: self.now)
-        self.runs, self.sig, self.out = 0, ("a",), [{"x": 1}]
-
-    def look(self):
-        self.runs += 1
-        return self.out
-
-    def ask(self, sign=None):
-        return sweepwatch.run("fase", sign or (lambda: self.sig), self.look)
-
-    def test_the_same_signature_gives_the_same_answer_without_looking(self):
-        self.assertEqual([self.ask() for _ in range(3)], [[{"x": 1}]] * 3)
-        self.assertEqual(self.runs, 1)
-
-    def test_a_change_is_seen_the_next_time(self):
-        self.ask()
-        self.sig, self.out = ("b",), []
-        self.assertEqual((self.ask(), self.runs), ([], 2))
-
-    def test_what_the_caller_does_to_the_answer_stays_with_the_caller(self):
-        self.ask()[0]["x"] = 2
-        self.ask()[0]["x"] = 3
-        self.assertEqual((self.ask(), self.runs), ([{"x": 1}], 1))
-
-    def test_it_looks_again_after_five_minutes_at_most(self):
-        self.ask()
-        self.now += sweepwatch.EVERY_S
-        self.ask()
-        self.assertEqual(self.runs, 2)
-        self.now += sweepwatch.EVERY_S - 1
-        self.ask()
-        self.assertEqual(self.runs, 2)
-        self.now += 1
-        self.ask()
-        self.assertEqual(self.runs, 3)
-
-    def test_the_phases_do_not_expire_all_at_once(self):
-        for i in range(50):
-            sweepwatch.run(f"fase{i}", lambda: 1, lambda: None)
-        ends = {p["every"] for p in sweepwatch._phases.values()}
-        self.assertGreater(len(ends), 40)
-        self.assertLessEqual(max(ends), sweepwatch.EVERY_S)
-
-    def test_a_signature_that_cannot_be_read_is_a_change(self):
-        def broken():
-            raise OSError(5, "x")
-        for sign in (broken, lambda: None, lambda: (statsig._Racy(),)):
-            sweepwatch.forget()
-            self.runs = 0
-            self.ask(), self.ask(sign), self.ask(sign), self.ask()
-            self.assertEqual(self.runs, 4)
-
-    def test_an_error_goes_out_and_is_not_kept(self):
-        self.ask()
-        self.sig = ("b",)
-        with mock.patch.object(self, "look", side_effect=ValueError), self.assertRaises(ValueError):
-            sweepwatch.run("fase", lambda: self.sig, self.look)
-        self.ask()
-        self.assertEqual(self.runs, 2)
-
-    def test_the_signature_is_taken_before_looking(self):
-        def look():
-            self.sig = ("cambió mientras miraba",)
-            return self.look()
-        sweepwatch.run("fase", lambda: self.sig, look)
-        self.ask()
-        self.assertEqual(self.runs, 2)
-
+class TheSignatureOfSomeFiles(Tmp):
     def test_the_signature_of_files(self):
         self.patch(statsig, "_clock", lambda: os.stat(self.d).st_ctime_ns + 100 * 10 ** 9)
         a, b = self.put("a"), os.path.join(self.d, "falta")
@@ -631,6 +581,16 @@ class TheThreadsThatWaitForAFile(Tmp):
         with mock.patch.object(sweepwatch.time, "monotonic", lambda t=time.monotonic(): t + sweepwatch.BELL_AGAIN_S + 1):
             self.assertTrue(b.arm())
 
+    def test_an_error_leaves_nothing_open(self):
+        for paths in (mock.Mock(side_effect=ValueError), lambda: ["/\0"]):
+            bell = sweepwatch.Bell(paths, libc=mock.Mock(inotify_init1=lambda flags: os.open(os.devnull, os.O_RDONLY)))
+            shut = []
+            with mock.patch.object(config, "mount_table", lambda: [{"point": "/", "fstype": "ext4"}]), \
+                    mock.patch.object(sweepwatch.os, "close", side_effect=lambda fd, c=os.close: (shut.append(fd), c(fd))), \
+                    contextlib.suppress(ValueError):
+                bell.arm()
+            self.assertEqual((len(shut), bell.fd), (1, -1))
+
     @unittest.skipUnless(LINUX, "Linux")
     def test_every_change_wakes_and_the_next_one_too(self):
         f = self.put("f")
@@ -900,8 +860,8 @@ class TheDeadlinesFollowTheClock(Tmp):
     def test_nothing_is_read_while_nothing_changes(self):
         self.assertEqual(self.turn(), self.ALL)
         with mock.patch.object(blocking.config, "locked", side_effect=AssertionError):
-            for _ in range(8):
-                self.assertEqual(self.turn(), [])
+            for _ in range(5):
+                self.assertEqual(self.turn(5), [])
 
     def test_a_jump_of_the_clock_reads_them_all(self):
         self.turn()
@@ -951,7 +911,15 @@ class TheDeadlinesFollowTheClock(Tmp):
 
     def test_all_of_them_every_five_minutes(self):
         self.turn()
-        self.assertEqual([bool(self.turn(60)) for _ in range(6)], [False] * 4 + [True, False])
+        self.assertEqual(sorted(set(sum((self.turn(60) for _ in range(5)), []))), self.ALL)
+
+    def test_each_one_in_its_own_moment(self):
+        self.turn()
+        self.assertGreater(len({at for at, *_ in blocking._reanchored.values()}), 3)
+        for _ in range(3):                                   # y con el tiempo siguen separados
+            said = [self.turn(10) for _ in range(30)]
+            self.assertLess(max(map(len, said)), 4)
+            self.assertEqual(sorted(set(sum(said, []))), self.ALL)
 
     def test_an_error_is_not_taken_for_read(self):
         with mock.patch.object(blocking, "_reanchor_strikes", side_effect=OSError), self.assertRaises(OSError):
@@ -1376,6 +1344,18 @@ class TheCalmOfTheGate(Tmp):
                 self.assertEqual(k.sg.protect.called, not calm)
                 self.assertTrue(k.sg.allow_systemd.called)
 
+    def test_a_turn_with_a_part_that_failed_is_done_again(self):
+        for part in ("_sweep_foreign", "watch_files", "_sync_cgfiles", "_sync_secrets", "_sync_readers"):
+            with self.subTest(part=part):
+                k = mock.MagicMock()
+                k.cfg, k.shutdown_power, k.unlocked_until = {"protect": {"enabled": True}}, None, 0.0
+                k._calm.return_value.start.return_value = False
+                getattr(k, part).side_effect = OSError(5, "x")
+                with mock.patch.object(vitals, "swallowed"):
+                    selfprotect.Keeper.sync(k)
+                self.assertTrue(getattr(k, part).called)
+                self.assertFalse(k._calm.return_value.done.called)
+
     def test_every_request_is_noted_before_and_after(self):
         k, seen = mock.MagicMock(), []
         k._calm.return_value.note.side_effect = seen.append
@@ -1394,6 +1374,32 @@ class TheCalmOfTheGate(Tmp):
         self.settle()
         self.now -= 100
         self.assertFalse(self.turn())
+
+
+class TheFilesOfTheCalm(Tmp):
+    """Los ficheros de la señal son los mismos que miran las partes que la calma se salta."""
+
+    def setUp(self):
+        super().setUp()
+        env = {"ARX_CONFIG_DIR": self.d + "/c", "ARX_STATE_DIR": self.d + "/s"}
+        for path in env.values():
+            os.makedirs(path)
+        p = mock.patch.dict(os.environ, env)
+        p.start()
+        self.addCleanup(p.stop)
+
+    def test_all_that_is_watched_is_in_the_signal(self):
+        have = set(gatecalm._paths(None))
+        for key in selfprotect.WATCHED:
+            seen = []
+            with mock.patch.object(statsig, "settling_at", lambda path, seen=seen: seen.append(str(path))):
+                selfprotect._watch_sig(key)
+            self.assertTrue(seen and set(seen) <= have, key)
+
+    def test_where_a_link_leads_is_in_it_too(self):
+        real = self.put("de-verdad")
+        os.symlink(real, config.config_dir() / "accounts.json")
+        self.assertIn(real, gatecalm._paths(None))
 
 
 class TheBrakesOfTheGate(Tmp):

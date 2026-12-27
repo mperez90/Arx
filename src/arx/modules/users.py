@@ -3545,11 +3545,19 @@ def _watch_sig(keys) -> tuple:
     out = []
     for key in keys:
         try:
-            st = os.stat(key[1:]) if key[0] == "S" else os.lstat(key[1:])
-            out.append((st.st_ino, st.st_mode, st.st_uid, st.st_gid, st.st_ctime_ns))
+            out.append(_st_sig(os.stat(key[1:]) if key[0] == "S" else os.lstat(key[1:])))
         except OSError:
             out.append(None)
     return tuple(out)
+
+
+def _st_sig(st) -> tuple | None:
+    return None if st is None else (st.st_ino, st.st_mode, st.st_uid, st.st_gid, st.st_ctime_ns)
+
+
+def _used_sig(ctx: dict) -> dict:
+    """La firma con que el índice de este recálculo miró cada ruta: la misma que `_watch_sig`, de cuando la usó."""
+    return {k: _st_sig(st) for k, st in dict(getattr((ctx.get("_host") or {}).get("index"), "_stat", None) or {}).items()}
 
 
 def _watch_keys(ctx: dict) -> tuple:
@@ -3655,7 +3663,7 @@ def account_findings(ctx_factory=None, now: float | None = None, base: dict | No
         ctx = ctx_factory()
     ctx["known"] = _remember_logins(note_seen(ctx["accounts"], now), now)
     accounts = inventory(ctx, note=False)
-    watch = sweepwatch.Watched(_watch_keys(ctx), _watch_sig)
+    watch = sweepwatch.Watched(_watch_keys(ctx), _watch_sig, used=_used_sig(ctx))
     out: list[dict] = []
     win_now = _window() or {}
     with config.locked(KNOWN_LOCK):   # releído dentro: la CLI pudo escribir entre medias

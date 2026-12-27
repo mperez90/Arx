@@ -115,9 +115,11 @@ def _to_record(k) -> bool:
 def _paths(k) -> tuple:
     from arx import accounts, tpmseal
     from arx.modules import selfprotect as sp
-    return tuple(str(p) for p in (
-        *(sp._watched_path(key) for key in sp.WATCHED), config.secrets_path(), sp._totp_path(),
-        config.state_dir() / accounts.GATE_STATE, tpmseal.auth_path()))
+    paths = [str(p) for p in (
+        *(p for key in sp.WATCHED for p in sp.watched_paths(key)), sp._totp_path(),
+        config.state_dir() / accounts.GATE_STATE, tpmseal.auth_path())]
+    # de un enlace, también aquello a lo que lleva: es lo que se lee
+    return tuple(dict.fromkeys([*paths, *(os.path.realpath(p) for p in paths)]))
 
 
 def _sign(k, procs: dict) -> tuple:

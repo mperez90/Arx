@@ -310,11 +310,17 @@ def _watched_path(key: str):
     return config.state_dir() / f"{key}.json"
 
 
+def watched_paths(key: str) -> list:
+    """Los ficheros cuya firma decide si se vuelve a leer lo vigilado con ese nombre."""
+    if key == "accounts":
+        return [config.config_dir() / "accounts.json", config.secrets_path()]
+    return [_watched_path(key)]
+
+
 def _watch_sig(key: str) -> tuple:
     """Una firma barata (stat, con ctime: no se puede reponer) de lo que hay en disco: solo si cambia se vuelve a leer,
     y una vez más cuando el cambio se asienta (statsig.settling)."""
-    paths = [config.config_dir() / "accounts.json", config.secrets_path()] if key == "accounts" else [_watched_path(key)]
-    return tuple(statsig.settling_at(path) for path in paths)
+    return tuple(statsig.settling_at(path) for path in watched_paths(key))
 
 
 def read_watched(key: str) -> dict | None:
@@ -8353,6 +8359,7 @@ class Keeper:
             procs = self._arx_procs()   # una vez por repaso: la usan el guardián de módulos y la autoprotección
         with section("keeper.calm"):
             calm = self._calm().start(self, procs)     # nada de lo que mira esta vuelta cambió: gatecalm
+        whole = not calm                    # una parte que falla: la vuelta no cuenta como entera y se repite
         with section("keeper.identity"):
             try:
                 if not calm:
@@ -8361,8 +8368,8 @@ class Keeper:
                 if settings(self.cfg)["enabled"]:
                     self._audit_units()
             except Exception as _err:  # noqa: BLE001 - mirar la identidad nunca tumba al gate
+                whole = False
                 vitals.swallowed("selfprotect.Keeper.sync", _err)
-                pass
         with section("keeper.modules"):
             if not calm:
                 self._sync_modules(self._sync_identity())
@@ -8387,8 +8394,8 @@ class Keeper:
                     self.watch_auth_file()
                     self._sync_totp()
             except Exception as _err:  # noqa: BLE001 - vigilar ficheros nunca tumba al gate
+                whole = False
                 vitals.swallowed("selfprotect.Keeper.sync", _err)
-                pass
         try:
             self._recheck_auth()   # cuarta revisión de L3 (A1); fuera del cerrojo: _persist_auth lo toma
         except Exception as _err:  # noqa: BLE001
@@ -8450,6 +8457,7 @@ class Keeper:
             with section("keeper.allow_systemd"):
                 self.sg.allow_systemd(self.shutdown_power or self._guard_stale())
         except OSError as e:
+            whole = False
             self.why, self.why_code = f"{type(e).__name__}: {str(e)[:200]}", "error"
         with section("keeper.secrets"), self.state_lock:
             try:
@@ -8460,14 +8468,16 @@ class Keeper:
                 else:
                     self._sync_secrets()
             except Exception as e:  # noqa: BLE001 - el conjunto nunca tumba al gate
+                whole = False
                 self.sec_state = f"error: {type(e).__name__}: {str(e)[:120]}"
             try:
                 if not calm:
                     self._sync_readers()
             except Exception as e:  # noqa: BLE001 - quién lo abre tampoco: se dice (kernel_reads) y lo negado sigue negado
+                whole = False
                 self.rl_why = f"{type(e).__name__}: {str(e)[:200]}"
                 vitals.swallowed("keeper.readers", e)
-        if not calm:
+        if whole:
             self._calm().done()
         if getattr(self, "signer", None) is not None:
             try:   # 0.1.2 (gatesign, G3): una llave que desapareció con el gate en marcha, repuesta desde la memoria
@@ -17559,7 +17569,7 @@ def _kdump_event_finding(e: dict) -> dict:
                 "detail": tr("the window closed and a kernel for kexec stays loaded, as you asked (--keep-kexec)"),
                 "why": tr("systemctl kexec restarts the server with it; to drop it:  kexec -u"),
                 "fp_key": f"kernel_code_window|kept|{at}"}
-    fresh = time.time() - at < KEXEC_LEFT_S and not (gate_status() or {}).get("mod_unlocked_until")
+    fresh = time.time() - at < KEXEC_LEFT_S and not (ask_gate({"op": "status"}) or {}).get("mod_unlocked_until")
     gone = fresh and kdumpid.unload_kexec()
     if not gone and modguard._first_line(modguard.KEXEC_LOADED) != "1":
         gone = True

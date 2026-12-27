@@ -698,7 +698,7 @@ def _last_writer(writers, path: str) -> str | None:
 def _stat_key(path: str) -> tuple | None:
     try:
         st = os.lstat(path)
-    except OSError:
+    except (OSError, ValueError):     # ValueError: un NUL en la ruta
         return None
     return (statsig.sig(st), st.st_mode, st.st_uid, st.st_gid)
 

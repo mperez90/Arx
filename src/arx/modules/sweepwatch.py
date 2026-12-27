@@ -3,8 +3,7 @@
 El barrido mira muchas cosas que casi nunca cambian. Aquí están las piezas para no volver a mirarlas enteras:
 
   · `Paths`: un conjunto de rutas vigilado con inotify. Preguntar si algo cambió es una lectura, no un stat por ruta.
-  · `run`: una fase del barrido con su firma. Con la misma firma que la vez anterior se devuelve lo que dijo entonces.
-
+  · `files` y `mounts`: la firma de unos ficheros y la de la tabla de montajes, para quien guarda lo que miró.
   · `Bell`: para los hilos que solo esperan a que cambie un fichero.
 
 Las reglas son las mismas en todas:
@@ -13,22 +12,19 @@ Las reglas son las mismas en todas:
     de montajes.
   · Una señal que no se puede leer, que se perdió (la cola desbordada) o que es de hace un instante (statsig) cuenta
     como un cambio.
-  · Todo se repite entero como mucho cada EVERY_S, cambie o no la señal; cada parte en su momento, no todas a la vez.
+  · Todo se repite entero cada cierto tiempo, cambie o no la señal; cada parte en su momento, no todas a la vez.
 """
 from __future__ import annotations
 
-import copy
 import os
 import select
 import stat
 import struct
 import time
-import zlib
 
 from arx import config
 from arx.modules import events, statsig
 
-EVERY_S = 300.0
 SLICES = 10             # en cuántos barridos se repasa entero lo que vigila inotify (de 30 s: 5 minutos)
 WATCHES_SHARE = 4       # como mucho, una de cada tantas de las vigilancias que el sistema da a root: no son solo de Arx
 LINKS_MAX = 40          # los enlaces que sigue el núcleo en una ruta
@@ -269,17 +265,22 @@ class Bell:
         fd = self.libc.inotify_init1(os.O_NONBLOCK | os.O_CLOEXEC)
         if fd < 0:
             return False
-        for path in self.paths():
-            path = os.path.realpath(path)
-            on = max((m for m in table if m["point"] == "/" or path == m["point"]
-                      or path.startswith(m["point"].rstrip("/") + "/")), key=lambda m: len(m["point"]), default=None)
-            mask = _FILE_MASK | (_NAMES if os.path.isdir(path) else 0)
-            if on is None or on["fstype"] not in LOCAL_FS or path.startswith(STORES) \
-                    or self.libc.inotify_add_watch(fd, os.fsencode(path), mask) < 0:
+        ok = False
+        try:
+            ok = all(self._watch(fd, table, os.path.realpath(path)) for path in self.paths())
+        finally:
+            if not ok:
                 os.close(fd)
-                return False
-        self.fd, self._again = fd, 0.0
-        return True
+        if ok:
+            self.fd, self._again = fd, 0.0
+        return ok
+
+    def _watch(self, fd: int, table: list, path: str) -> bool:
+        on = max((m for m in table if m["point"] == "/" or path == m["point"]
+                  or path.startswith(m["point"].rstrip("/") + "/")), key=lambda m: len(m["point"]), default=None)
+        mask = _FILE_MASK | (_NAMES if os.path.isdir(path) else 0)
+        return on is not None and on["fstype"] in LOCAL_FS and not path.startswith(STORES) \
+            and self.libc.inotify_add_watch(fd, os.fsencode(path), mask) >= 0
 
     def wait(self, seconds: float) -> bool:
         """True: hubo aviso o pasaron `seconds`. False, sin esperar: no se puede vigilar."""
@@ -300,13 +301,15 @@ class Bell:
 class Watched:
     """La firma de muchas rutas, sin tomarla entera cada vez. `sign(claves)` da un valor por ruta; `same()` dice si
     siguen como cuando se tomó. Sin aviso de cambio se miran las que el núcleo no cubre y una de cada SLICES de las
-    demás: en SLICES miradas, todas. Con aviso (o sin poder vigilar), todas."""
+    demás: en SLICES miradas, todas. Con aviso (o sin poder vigilar), todas. `used`: la firma con la que quien llama ya
+    usó algunas; si alguna es otra al empezar a vigilar, cambió entre medias y `same()` dice que no."""
 
-    def __init__(self, keys, sign, paths=Paths):
+    def __init__(self, keys, sign, paths=Paths, used=None):
         self.keys, self.sign, self._paths = tuple(keys), sign, paths
         self.turn, self.noisy, self.rest = 0, 0, 0
         self.watch = paths(self.keys)        # primero se vigila y después se mira: lo que cambie entre medias avisa
         self.sig = tuple(sign(self.keys))
+        self.moved = any(k in used and used[k] != v for k, v in zip(self.keys, self.sig)) if used else False
         self.last = 0                        # cuántas miró la última vez (para las pruebas y el perfil)
 
     def _some(self, idx) -> bool:
@@ -316,6 +319,8 @@ class Watched:
         return all(self.sig[i] == v for i, v in zip(idx, got))
 
     def same(self) -> bool:
+        if self.moved:
+            return False
         if self.watch.changed():
             self.noisy += 1       # vigilar de nuevo cuesta: lo que cambia sin parar se mira entero, y a otra cosa
             if self.rest > 0:
@@ -334,14 +339,10 @@ class Watched:
         self.watch.close()
 
 
-# ── las fases del barrido ────────────────────────────────────────────────────
-_phases: dict[str, dict] = {}
-stats = {"ran": 0, "skipped": 0}
-
-
+# ── las firmas sueltas ───────────────────────────────────────────────────────
 def files(*paths) -> tuple:
     """La firma de unas rutas: sin seguir enlaces, y None la que falta. Una que cambió hace un instante no se parece a
-    nada, y la fase corre."""
+    nada: quien compara vuelve a mirar."""
     out = []
     for p in paths:
         try:
@@ -364,37 +365,3 @@ def mounts() -> int:
     if table is not _mounts["table"]:
         _mounts.update(table=table, gen=_mounts["gen"] + 1)
     return _mounts["gen"]
-
-
-def run(name: str, sign, fn, every: float = EVERY_S):
-    """Lo que devuelve `fn()`, o lo que devolvió la última vez si `sign()` dice que nada de lo suyo cambió y no hace más
-    de `every`. La firma se toma antes de mirar: lo que cambie mientras tanto se ve en el siguiente. Sin firma (None, un
-    error, algo de hace un instante) corre siempre. Lo que lanza `fn` sale tal cual, y no se guarda nada."""
-    now = time.monotonic()
-    try:
-        sig = sign()
-    except Exception:  # noqa: BLE001 - una señal que no se puede leer cuenta como un cambio
-        sig = None
-    if sig is not None and statsig.racy(sig):
-        sig = None
-    kept = _phases.get(name)
-    if kept is not None and sig is not None and kept["sig"] == sig and 0 <= now - kept["at"] < kept["every"]:
-        stats["skipped"] += 1
-        return copy.deepcopy(kept["value"])
-    _phases.pop(name, None)
-    value = fn()
-    stats["ran"] += 1
-    if sig is not None:
-        # la primera vez vence antes, cada una en su momento: así no caen todas en el mismo barrido
-        first = kept is None
-        part = (zlib.crc32(name.encode("utf-8", "surrogateescape")) % 1000) / 1000 if first else 1.0
-        _phases[name] = {"sig": sig, "at": now, "every": every * (0.2 + 0.8 * part), "value": copy.deepcopy(value)}
-    return value
-
-
-def forget(name: str | None = None) -> None:
-    """Olvida lo guardado de una fase (de todas sin nombre): la siguiente vez corre."""
-    if name is None:
-        _phases.clear()
-    else:
-        _phases.pop(name, None)
