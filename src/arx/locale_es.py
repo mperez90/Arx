@@ -17421,6 +17421,10 @@ ES = {
     "a key file could not be read": "un fichero de llaves no se pudo leer",
     "the home folder is not there": "la carpeta personal no está",
     "the files changed after the login": "los ficheros cambiaron después del acceso",
+    "the home folder is mounted when its account enters": "la carpeta personal se monta cuando entra su cuenta",
+    "it could not be checked": "no se pudo comprobar",
+    "the start of that connection was not seen": "no se vio empezar esa conexión",
+    ", {n} not checked": ", {n} sin comprobar",
     "sshd may be running with an earlier configuration": "sshd puede estar funcionando con una configuración anterior",
     "AuthorizedKeysCommand did not give an answer to compare":
         "AuthorizedKeysCommand no dio una respuesta que comparar",

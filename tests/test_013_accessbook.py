@@ -44,6 +44,9 @@ def fork(parent, child):
     return struct.pack("=IHHII", 16 + len(body), 3, 0, 0, 0) + body
 
 
+REAL = {"_journal": book._journal, "_oldest": book._oldest, "_limits": book._limits, "effective": keys.effective}
+
+
 class World(unittest.TestCase):
     """Un servidor de mentira: procesos {pid: {comm, ppid, start, ses, uid, title, sshd, box}} y un registro."""
 
@@ -86,7 +89,9 @@ class World(unittest.TestCase):
                 (cryptprobe, "lost", lambda: 0), (sensors, "journald", lambda: True),
                 (sensors, "sshd_exes", lambda: ["/usr/sbin/sshd"]), (sensors, "AUTH_LOGS", [str(self.dir / "auth.log")]),
                 (users, "read_passwd", lambda root="": self.accounts), (integrity, "SSHD_CONFIG", str(self.conf)),
-                (integrity, "SSHD_DIR", str(self.dir)), (keys, "effective", lambda *a, **k: self.cfg)):
+                (integrity, "SSHD_DIR", str(self.dir)), (keys, "MOUNTINFO", str(self.dir / "mountinfo")),
+                (keys, "FSTAB", str(self.dir / "fstab")), (keys, "PAM_DIR", str(self.dir / "pam.d")),
+                (keys, "effective", lambda *a, **k: self.cfg)):
             p = mock.patch.object(obj, name, new)
             p.start()
             self.addCleanup(p.stop)
@@ -505,10 +510,165 @@ class KeyTests(World):
             self.answer = f"ssh-ed25519 {BLOB}\n"
             self.assertEqual([f["kind"] for f in self.judge(fp=FP2, pid=502)], ["access_key_unknown"])
 
+    def test_type_of_the_key_as_sshd_names_it(self):
+        acc, base = self.accounts[1], {"fingerprint": FP}
+        for named, whole in (("ED25519", "ssh-ed25519"), ("RSA", "ssh-rsa"),
+                             ("ED25519-SK", "sk-ssh-ed25519@openssh.com"),
+                             ("ECDSA-SK", "sk-ecdsa-sha2-nistp256@openssh.com")):
+            self.assertEqual(keys._command_argv("/k %u %t", acc, {**base, "key_type": named}), ["/k", "ana", whole])
+        for other in ({"key_type": "ECDSA"}, {}, {"key_type": "ED25519", "cert": {"id": "x"}}):
+            self.assertIsNone(keys._command_argv("/k %u %t", acc, {**base, **other}))
+            self.assertEqual(keys._command_argv("/k %u", acc, {**base, **other}), ["/k", "ana"])
+
+    def test_authorities_in_a_path_relative_to_the_configuration(self):
+        (self.dir / "ca.pub").write_text(f"ssh-ed25519 {BLOB2} ca\n")
+        self.old(self.dir / "ca.pub")
+        self.authorize("")
+        self.cfg["trustedusercakeys"] = ["ca.pub"]
+        cert = {"id": "x", "serial": 1, "ca_type": "ED25519", "ca_fingerprint": FP2}
+        self.assertEqual(self.judge(cert=cert), [])
+        self.assertEqual(self.counts("keys")["ok"], 1)
+        other = {**cert, "ca_fingerprint": "SHA256:other"}
+        self.assertEqual([f["kind"] for f in self.judge(cert=other, pid=501)], ["access_key_unknown"])
+
+    def test_home_that_is_mounted_with_the_session(self):
+        self.authorize("")
+        info, fstab = Path(keys.MOUNTINFO), Path(keys.FSTAB)
+        row = f"30 1 8:1 / {self.home} rw - {{}} /dev/x rw\n"
+        listed = f"/dev/x {self.home} ext4 defaults 0 2\n"
+        folder = self.home / ".ecryptfs"
+        Path(keys.PAM_DIR).mkdir()
+        pam = Path(keys.PAM_DIR, "common-session")
+        cases = ((row.format("ext4"), listed, "", 1), ("", "", "# session optional pam_mount.so\n", 1),
+                 (row.format("ext4"), "", "", 0), ("", listed, "", 0), (row.format("fuse.gocryptfs"), listed, "", 0),
+                 (row.format("ecryptfs"), listed, "", 0), ("", "", "session optional pam_mount.so\n", 0),
+                 ("", "", "", 0))
+        for n, (now, table, stack, found) in enumerate(cases):
+            with self.subTest(n):
+                info.write_text(now)
+                fstab.write_text(table)
+                pam.write_text(stack)
+                if n == len(cases) - 1:
+                    folder.mkdir()
+                self.assertEqual(len(self.judge(fp=FP2, pid=900 + n)), found)
+        self.assertEqual(self.counts("keys")["skipped"], {"mounted": 6})
+
     def test_options_of_the_running_sshd(self):
         self.assertEqual(keys.options("sshd: /usr/sbin/sshd -D -oLogLevel=ERROR -f /etc/x -p 22 -4q [listener] 0 of 1"),
                          (("-o", "LogLevel=ERROR", "-f", "/etc/x"), {"D", "o", "f", "p", "4", "q"}))
         self.assertEqual(keys.options("/usr/sbin/sshd -D")[0], ())
+
+
+class NothingIsLostTests(World):
+    def program(self, body):
+        """Todos los programas a los que se pregunta son este guion."""
+        path = self.dir / "program"
+        path.write_text(f"#!/bin/sh\n{body}\n")
+        path.chmod(0o755)
+        for obj, name, new in ((book.runcmd, "prepare", lambda argv, env=None: (str(path), dict(os.environ))),
+                               (keys, "SWEEP_BUDGET_S", 0.6), (keys, "SHORT_S", 0.1),
+                               *((book, n, REAL[n]) for n in ("_journal", "_oldest", "_limits"))):
+            p = mock.patch.object(obj, name, new)
+            p.start()
+            self.addCleanup(p.stop)
+
+    def timed(self, n):
+        out, worst = [], 0.0
+        for _ in range(n):
+            begun = time.monotonic()
+            out += self.sweeps(1)
+            worst = max(worst, time.monotonic() - begun)
+        self.assertLess(worst, 1.5)
+        return out
+
+    def test_a_log_that_never_answers_does_not_hold_the_sweep(self):
+        self.program("sleep 20")
+        for n in range(3):
+            self.connect(pid=500 + 10 * n, ses=7 + n)
+        self.assertEqual(self.timed(25), [])
+        self.assertEqual(self.counts("core")["skipped"], {"nolog": 3})
+        self.assertRaises(keys.Late, book._journal, [])        # y se le deja en paz un rato
+        book._st["rest"] = 0.0
+        keys.begin()
+        self.assertRaises(keys.Late, book._oldest)
+        book._st["rest"] = 0.0
+        keys.begin()
+        self.assertRaises(keys.Late, book._limits)
+
+    def test_sshd_that_never_answers_does_not_hold_the_sweep(self):
+        self.program("sleep 20")
+        with mock.patch.object(keys, "effective", REAL["effective"]), \
+                mock.patch.object(keys, "signature", lambda opts=(): (("sshd_config", None),)):
+            for n in range(5):
+                self.accepted(pid=900 + n, fp=FP2, port=n)
+            self.assertEqual(self.timed(25), [])
+        self.assertEqual(self.counts("keys")["skipped"], {"noconfig": 5})
+
+    def test_a_log_that_answers_before_the_deadline(self):
+        self.program("echo '{\"__MONOTONIC_TIMESTAMP\":\"5000000\"}'; exec sleep 20")
+        self.assertEqual(book._oldest(), 5.0)
+
+    def test_a_slow_log_goes_one_step_further_each_time(self):
+        left = []
+
+        def once(real):
+            def ask(*a):
+                if not left:
+                    raise keys.Late("nolog")
+                left.pop()
+                return real(*a)
+            return ask
+        self.connect()
+        out = []
+        with mock.patch.object(book, "_journal", once(self._journal)), \
+                mock.patch.object(book, "_oldest", once(lambda: 0.0)), \
+                mock.patch.object(book, "_limits", once(lambda: dict(self.limits))):
+            for n in range(8):
+                left[:] = [1]
+                got = self.sweeps(1)
+                out += [(n, f["kind"]) for f in got]
+        self.assertEqual(out, [(5, "access_unlogged")])        # la línea, el registro, los topes, lo antiguo y el resto
+        self.assertIsNone(book._st["asked"])
+
+    def test_a_finding_outlives_a_disk_that_does_not_take_the_state(self):
+        self.authorize(f"ssh-ed25519 {BLOB}\n")
+        self.accepted(fp=FP2)
+        with mock.patch.object(book.config, "write_json", side_effect=OSError(28, "No space left on device")):
+            self.assertEqual([f["kind"] for f in self.sweeps(3)], ["access_key_unknown"])
+
+    def test_an_access_that_cannot_be_judged_does_not_take_the_others_with_it(self):
+        self.authorize(f"ssh-ed25519 {BLOB}\n")
+        real = keys.judge
+
+        def judge(a, *rest):
+            if a["port"] == 2:
+                raise ValueError("x")
+            return real(a, *rest)
+        for n in (1, 2, 3):
+            self.accepted(pid=900 + n, fp=FP2, port=n)
+        with mock.patch.object(keys, "judge", judge):
+            found = self.sweeps(3)
+            self.assertEqual([f["target"]["pid"] for f in found], [901, 903])
+            self.assertEqual(self.sweeps(25), [])
+        self.assertEqual((self.counts("keys")["bad"], self.counts("keys")["skipped"]), (2, {"error": 1}))
+
+    def test_the_same_with_the_sessions(self):
+        real = book._quiet
+        for n in range(3):
+            self.connect(pid=500 + 10 * n, ses=7 + n)
+        with mock.patch.object(book, "_quiet", lambda c, f: real(c, f) if c["pid"] != 510 else 1 / 0):
+            self.assertEqual(sorted(f["target"]["pid"] for f in self.sweeps(25)), [500, 520])
+        self.assertEqual(self.counts("core")["skipped"], {"error": 1})
+
+    def test_nothing_that_fails_gets_out_of_the_sweep(self):
+        self.connect()
+        self.accepted(fp=FP2)
+        for name in ("_probe", "_take_one", "_settle", "_unseen", "_save", "_judge_core", "_judge_keys", "_judge_crypt"):
+            with self.subTest(name), mock.patch.object(book, name, mock.Mock(side_effect=ValueError, __name__=name)):
+                book.sweep()
+        with mock.patch.object(cryptprobe, "lost", mock.Mock(side_effect=OSError, __name__="lost")):
+            book.sweep()
+        self.assertIsNotNone(book._st["lost_at"])
 
 
 COMMON = ("auth [success=1 default=ignore] pam_unix.so nullok\nauth requisite pam_deny.so\n"

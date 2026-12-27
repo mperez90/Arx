@@ -15,10 +15,12 @@ que puede esperar a journalctl, no los para nunca.
 """
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import re
 import secrets
+import select
 import socket
 import stat
 import struct
@@ -41,6 +43,7 @@ MARK_S = 120.0             # y a la línea de prueba para aparecer en él
 SESSION_WAIT_S = 600.0     # una conexión sin autenticar no dura más
 CRYPT_BEFORE_S, CRYPT_AFTER_S = 125.0, 2.0
 KEEP_S = 1800.0
+JOURNAL_REST_S = 30.0      # tras no contestar a tiempo, lo que se deja en paz a journalctl
 ACCESS_MAX, CONN_MAX, WEAK_MAX, SEEN_MAX = 2048, 1024, 1024, 4096
 QUERY_PIDS = 40
 TAIL = 4 << 20
@@ -79,6 +82,8 @@ WHY = {
     "external": lambda: tr("another module of PAM can accept that login"),
     "pam": lambda: tr("the PAM configuration of sshd could not be understood"),
     "form": lambda: tr("the stored password is of a kind the library does not check"),
+    "mounted": lambda: tr("the home folder is mounted when its account enters"),
+    "error": lambda: tr("it could not be checked"),
     "busy": lambda: tr("too many at once"),
 }
 RULES = ("keys", "core", "crypt")
@@ -99,8 +104,8 @@ _kin_st: dict = {"ears": frozenset(), "heard": False}
 def _fresh() -> dict:
     return {"born": None, "weak": OrderedDict(), "conns": OrderedDict(), "pending": deque(),
             "crypt": deque(), "recent": deque(maxlen=ACCESS_MAX), "dedup": OrderedDict(), "mark": None, "lost": 0,
-            "probe_at": None, "probe": False, "saved": None, "limits": None, "lost_seen": None, "lost_at": None,
-            "ears": None,
+            "probe_at": None, "probe": False, "saved": None, "lost_seen": None, "lost_at": None,
+            "ears": None, "asked": None, "rest": 0.0,
             "counts": {r: {"ok": 0, "bad": 0, "skipped": {}} for r in RULES}}
 
 
@@ -131,6 +136,27 @@ def _count(rule: str, what: str) -> None:
         c[what] += 1
     else:
         c["skipped"][what] = c["skipped"].get(what, 0) + 1
+
+
+def _attempt(at: float, now: float, judge, *args) -> tuple[str | None, dict | None]:
+    """(el veredicto, su hallazgo) de un acceso o de una conexión. (None, None): no se pudo saber esta vez, por falta
+    de tiempo o por un error, y se vuelve a mirar en el barrido siguiente. Lo que le pase a uno no toca a los demás."""
+    try:
+        return judge(*args)
+    except accesskeys.Late as late:
+        why = str(late.args[0])
+    except Exception as _err:  # noqa: BLE001 - se cuenta con su motivo si no llega a saberse
+        vitals.swallowed(f"accessbook.{judge.__name__}", _err)
+        why = "error"
+    return (None, None) if now - at < MARK_S else (why, None)
+
+
+def _safely(step, *args):
+    try:
+        return step(*args)
+    except Exception as _err:  # noqa: BLE001 - un paso que falla no para a los demás
+        vitals.swallowed(f"accessbook.{step.__name__}", _err)
+        return None
 
 
 def _put(where: OrderedDict, key, value, limit: int) -> bool:
@@ -191,16 +217,19 @@ def _take_access(a: dict, now: float) -> None:
 def _take(now: float) -> None:
     """Lo que hay en el buzón, a su sitio."""
     for _ in range(len(_inbox)):
-        what, *args = _inbox.popleft()
-        if what == "access":
-            _take_access(args[0], now)
-        elif what == "session":
-            _session_born(*args)
-        elif what == "weak":
-            if not _put(_st["weak"], *args, WEAK_MAX):
-                _count("core", "busy")
-        else:
-            _count("core", what)
+        _safely(_take_one, now, *_inbox.popleft())
+
+
+def _take_one(now: float, what: str, *args) -> None:
+    if what == "access":
+        _take_access(args[0], now)
+    elif what == "session":
+        _session_born(*args)
+    elif what == "weak":
+        if not _put(_st["weak"], *args, WEAK_MAX):
+            _count("core", "busy")
+    else:
+        _count("core", what)
 
 
 # --- lo que ve el núcleo ---
@@ -437,22 +466,24 @@ def lost() -> None:
 def _settle(now: float) -> None:
     """Los procesos de sshd que aún no tenían sesión: ¿la tienen ya?"""
     for key, w in list(_st["weak"].items()):
-        if now - w["at"] < WAIT_S:
-            continue
-        pid, ticks = key
-        st = _stat(pid)
-        if st is None or st[2] != ticks or not _is_sshd(pid) or now - w["at"] > SESSION_WAIT_S:
+        if now - w["at"] >= WAIT_S and not _safely(_still_weak, key, w, now):
             del _st["weak"][key]
-            continue
-        conn = _connection(pid)
-        if isinstance(conn, str):
-            del _st["weak"][key]
-            continue
-        ses = _session(pid)
-        ours = ses is not None and (conn["listener"] is None or _session(conn["listener"]) != ses)
-        if ours or w["uid"] is not None or re.match(r"sshd(-session)?: \S+@\S*$", _title(pid)):
-            del _st["weak"][key]
-            _session_born(pid, w["uid"] if w["uid"] is not None else _uid(pid) or 0, w["at"], conn)
+
+
+def _still_weak(key: tuple, w: dict, now: float) -> bool:
+    pid, ticks = key
+    st = _stat(pid)
+    if st is None or st[2] != ticks or not _is_sshd(pid) or now - w["at"] > SESSION_WAIT_S:
+        return False
+    conn = _connection(pid)
+    if isinstance(conn, str):
+        return False
+    ses = _session(pid)
+    ours = ses is not None and (conn["listener"] is None or _session(conn["listener"]) != ses)
+    if not (ours or w["uid"] is not None or re.match(r"sshd(-session)?: \S+@\S*$", _title(pid))):
+        return True
+    _session_born(pid, w["uid"] if w["uid"] is not None else _uid(pid) or 0, w["at"], conn)
+    return False
 
 
 # --- el registro del sistema ---
@@ -474,16 +505,32 @@ def _write_mark(token: str) -> bool:
         with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM | getattr(socket, "SOCK_CLOEXEC", 0)) as s:
             s.settimeout(1.0)
             s.connect("/dev/log")
-            s.send(b"<86>%s[%d]: checking that logins are being recorded %s" % (IDENT.encode(), os.getpid(), token.encode()))
+            s.send(b"<86>%s[%d]: checking that logins are being recorded %s" %
+                   (IDENT.encode(), os.getpid(), token.encode()))
         return True
     except OSError:
         return False
 
 
-def _journal(argv: list[str], timeout: float = 15.0) -> list[dict] | None:
+@contextlib.contextmanager
+def _journal_time():
+    """Los segundos que se puede esperar a journalctl en este barrido. Si no contesta, se le deja en paz un rato."""
+    if time.monotonic() < _st["rest"]:
+        raise accesskeys.Late("nolog")
+    with accesskeys.asking("nolog") as left:
+        try:
+            yield left
+        except subprocess.TimeoutExpired:
+            if left >= accesskeys.SWEEP_BUDGET_S / 2:
+                _st["rest"] = time.monotonic() + JOURNAL_REST_S
+            raise accesskeys.Late("nolog") from None
+
+
+def _journal(argv: list[str]) -> list[dict] | None:
     try:
-        r = runcmd.run(["journalctl", "-q", "--no-pager", "-o", "json", "-b", *argv], capture_output=True, text=True,
-                       errors="replace", timeout=timeout)
+        with _journal_time() as left:
+            r = runcmd.run(["journalctl", "-q", "--no-pager", "-o", "json", "-b", *argv], capture_output=True,
+                           text=True, errors="replace", timeout=left)
     except (OSError, subprocess.SubprocessError):
         return None
     if r.returncode != 0 and not r.stdout:
@@ -508,24 +555,32 @@ def _mono(e: dict) -> float:
 
 def _oldest() -> float | None:
     """El momento (monotónico) de lo más antiguo que conserva el journal de este arranque."""
-    try:
-        argv = ["journalctl", "-q", "--no-pager", "-o", "json", "-b", "--system"]
-        exe, env = runcmd.prepare(argv)
-        p = subprocess.Popen(argv, executable=exe, env=env, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                             stdin=subprocess.DEVNULL)
-    except OSError:
-        return None
-    timer = threading.Timer(10, p.kill)
-    timer.start()
-    try:
-        return _mono(json.loads(p.stdout.readline()))
-    except (ValueError, OSError):
-        return None
-    finally:
-        timer.cancel()
-        p.kill()
-        p.stdout.close()
-        p.wait()
+    argv = ["journalctl", "-q", "--no-pager", "-o", "json", "-b", "--system"]
+    with _journal_time() as left:
+        end = time.monotonic() + left
+        try:
+            exe, env = runcmd.prepare(argv)
+            p = subprocess.Popen(argv, executable=exe, env=env, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                 stdin=subprocess.DEVNULL)
+        except OSError:
+            return None
+        try:
+            ready, text = select.poll(), b""
+            ready.register(p.stdout, select.POLLIN)
+            while b"\n" not in text:
+                if not ready.poll(max(0.0, end - time.monotonic()) * 1000):
+                    raise subprocess.TimeoutExpired(argv, left)
+                more = os.read(p.stdout.fileno(), 65536)
+                if not more:
+                    break
+                text += more
+            return _mono(json.loads(text.partition(b"\n")[0]))
+        except (ValueError, OSError):
+            return None
+        finally:
+            p.kill()
+            p.stdout.close()
+            p.wait()
 
 
 def _span(text: str) -> float:
@@ -534,25 +589,34 @@ def _span(text: str) -> float:
     return sum(int(n) * units.get(u, 3600) for n, u in got)
 
 
+def _systemctl(props: list[str], units: tuple, why: str) -> str:
+    """Lo que dice systemd de esas unidades; vacío si aquí no contesta nadie."""
+    argv = ["systemctl", "show", *(x for p in props for x in ("-p", p)), *units]
+    try:
+        with accesskeys.asking(why) as left:
+            return runcmd.run(argv, capture_output=True, text=True, errors="replace", timeout=left).stdout.strip()
+    except subprocess.TimeoutExpired:
+        raise accesskeys.Late(why) from None
+    except (OSError, subprocess.SubprocessError):
+        return ""
+
+
 def _limits() -> dict:
     """Cuántas líneas admite journald de sshd y en cuánto tiempo, y si su servicio recorta o desvía el registro."""
     burst, every, quiet = [10000], [30.0], False
     import glob
-    for path in ["/etc/systemd/journald.conf", *sorted(glob.glob("/etc/systemd/journald.conf.d/*.conf") +
-                 glob.glob("/run/systemd/journald.conf.d/*.conf") + glob.glob("/usr/lib/systemd/journald.conf.d/*.conf"))]:
+    for path in ["/etc/systemd/journald.conf", *sorted(p for d in ("/etc", "/run", "/usr/lib") for p in
+                                                       glob.glob(f"{d}/systemd/journald.conf.d/*.conf"))]:
         try:
             text = _read(path)
         except OSError:
             continue
         burst += [int(n) for n in re.findall(r"^\s*RateLimitBurst\s*=\s*(\d+)", text, re.M)]
         every += [_span(v) for v in re.findall(r"^\s*RateLimitInterval(?:Sec)?\s*=\s*(\S.*)$", text, re.M)]
-    try:
-        r = runcmd.run(["systemctl", "show", "-p", "LogRateLimitBurst", "-p", "LogRateLimitIntervalUSec", "-p",
-                        "LogLevelMax", "-p", "LogNamespace", "-p", "LogFilterPatterns", *UNITS],
-                       capture_output=True, text=True, errors="replace", timeout=10)
-        shown = r.stdout
-    except (OSError, subprocess.SubprocessError):
-        shown = ""
+    shown = _systemctl(["LogRateLimitBurst", "LogRateLimitIntervalUSec", "LogLevelMax", "LogNamespace",
+                        "LogFilterPatterns"], UNITS, "nolog")
+    if not shown:
+        raise accesskeys.Late("nolog")       # sin saber si su servicio recorta el registro no se juzga por él
     for line in textlines(shown):
         k, _, v = line.partition("=")
         v = v.strip()
@@ -567,16 +631,19 @@ def _limits() -> dict:
     return {"burst": min([b for b in burst if b] or [10000]), "every": min(max(every), 3600.0), "quiet": quiet}
 
 
-def _quiet(conn: dict, by_file: bool) -> bool:
-    """¿Escribe este sshd menos de lo normal, o en otro sitio?"""
+def _quiet(conn: dict, by_file: bool) -> str | None:
+    """«quiet» si este sshd escribe menos de lo normal, o en otro sitio; «noconfig» si no se sabe."""
     if conn["letters"] & {"e", "E", "q"}:
-        return True
+        return "quiet"
     levels = accesskeys.says("loglevel", conn["opts"])
     cfg = accesskeys.effective(conn["opts"])
     levels.add(accesskeys.value(cfg, "loglevel", "info").lower())
     if levels & {"quiet", "fatal", "error"}:
-        return True
-    return by_file and not accesskeys.value(cfg, "syslogfacility", "auth").lower().startswith("auth")
+        return "quiet"
+    if cfg is None:
+        return "noconfig"
+    away = by_file and not accesskeys.value(cfg, "syslogfacility", "auth").lower().startswith("auth")
+    return "quiet" if away else None
 
 
 def _file_lines(conn: dict, token: str) -> tuple[bool, list[str]]:
@@ -632,22 +699,25 @@ def _unseen(now: float) -> None:
             _count("core", "unread" if _kin_st["heard"] else "deaf")
 
 
-def _judge_core(now: float) -> list[dict]:
-    _unseen(now)
+def _judge_core(now: float):
+    _safely(_unseen, now)
     waiting = []
     for key, conn in list(_st["conns"].items()):
         if conn["done"]:
             if now - conn["at"] > KEEP_S and _stat(key[0]) is None:
                 del _st["conns"][key]
             continue
-        if _explained(conn):
+        if _safely(_explained, conn):
             conn["done"] = True
             _count("core", "ok")
         elif now - conn["at"] >= WAIT_S:
             waiting.append(conn)
     if not waiting:
-        _st["mark"] = None
-        return []
+        _st["mark"] = _st["asked"] = None
+        return
+    if _st["asked"] is not None:          # la tanda anterior, que se quedó a medias
+        yield from _compare(_st["asked"], now)
+        return
     mark = _st["mark"]
     if mark is None or any(c["at"] + WAIT_S > mark["at"] for c in waiting[:QUERY_PIDS]):
         if mark is None or now - mark["at"] >= WAIT_S:
@@ -655,66 +725,96 @@ def _judge_core(now: float) -> list[dict]:
             fresh["ok"] = _write_mark(fresh["token"])
             _st["mark"] = fresh
         if mark is None:
-            return []                     # el registro tiene hasta el barrido siguiente para contarla
+            return                        # el registro tiene hasta el barrido siguiente para contarla
     batch = [c for c in waiting if c["at"] + WAIT_S <= mark["at"]][:QUERY_PIDS]
-    return _compare(batch, mark, now) if batch else []
+    if batch:
+        yield from _compare({"batch": batch, "mark": mark, "got": None, "limits": None, "old": None, "crowd": None},
+                            now)
 
 
-def _compare(batch: list[dict], mark: dict, now: float) -> list[dict]:
-    """Con la línea de prueba ya escrita: lo que dice el registro de cada conexión sin acceso."""
+def _compare(asked: dict, now: float):
+    """Con la línea de prueba ya escrita: lo que dice el registro de cada conexión sin acceso. Lo que se va sabiendo
+    (`asked`) vale hasta acabar la tanda: con un registro lento, cada barrido avanza lo que le da tiempo."""
     from arx.modules import sensors
-    got = None
-    if sensors.journald():
-        argv = [f"_PID={p}" for c in batch for p in sorted(c["pids"])]
+    token = asked["mark"]["token"]
+    journald = sensors.journald()
+    if journald and asked["got"] is None:
+        argv = [f"_PID={p}" for c in asked["batch"] for p in sorted(c["pids"])]
         argv += ["+", f"SYSLOG_IDENTIFIER={IDENT}", "+", f"MESSAGE_ID={SUPPRESSED}", "+", f"MESSAGE_ID={JOURNAL_START}"]
-        got = _journal(argv)
-    by_journal = got is not None and any(mark["token"] in str(e.get("MESSAGE")) for e in got)
-    shift = cryptprobe.boot_s() - time.monotonic()
-    out, old = [], None
-    for conn in batch:
-        since = conn["start"] - 1 - shift
-        lines = [str(e.get("MESSAGE") or "") for e in got or () if str(e.get("_PID")) in {str(p) for p in conn["pids"]}
-                 and _mono(e) >= since and (str(e.get("_UID")) == "0" or not str(e.get("MESSAGE")).startswith("Acc"))]
-        in_file, written = _file_lines(conn, mark["token"])
-        if any(ln.startswith("Accepted ") for ln in (lines if by_journal else lines + written)):
-            verdict = "ok"
-        elif not mark["ok"] or not (by_journal or in_file):
-            if now - conn["at"] < MARK_S and mark["ok"]:
-                continue                  # el registro va con retraso: en el barrido siguiente
-            verdict = "nolog"
-        elif _quiet(conn, not by_journal):
-            verdict = "quiet"
-        elif not by_journal:
-            verdict = "bad" if any(AFTER_AUTH.search(ln) for ln in written) else "unverified"
-        else:
-            limits = _st["limits"] = _st["limits"] or _limits()
-            events = {str(e.get("MESSAGE_ID")) for e in got if _mono(e) >= since - limits["every"]}
-            if limits["quiet"]:
-                verdict = "quiet"
-            elif events & {SUPPRESSED, JOURNAL_START}:
-                verdict = "limited"
-            elif any(AFTER_AUTH.search(ln) for ln in lines):
-                verdict = "bad"
-            else:
-                old = _oldest() if old is None else old
-                verdict = "rotated" if old is None or old > since else "limited" if _crowded(since, limits) else "bad"
-        if verdict == "bad" and not conn["sure"]:
-            verdict = "unread"
+        try:
+            asked["got"] = _journal(argv)
+        except accesskeys.Late:
+            pass
+        asked["shift"] = cryptprobe.boot_s() - time.monotonic()
+    asked["mute"] = journald and asked["got"] is None
+    asked["marked"] = any(token in str(e.get("MESSAGE")) for e in asked["got"] or ())
+    left = False
+    for conn in asked["batch"]:
+        if conn["done"]:
+            continue
+        verdict, found = _attempt(conn["at"], now, _core_verdict, conn, asked, now)
+        if verdict is None:
+            left = True
+            continue
         conn["done"] = True
         _count("core", verdict)
-        if verdict == "bad":
-            out.append(_unlogged(conn))
-    _st["limits"] = None
-    return out
+        if found:
+            yield found
+    _st["asked"] = asked if left and asked["marked"] else None
 
 
-def _crowded(since: float, limits: dict) -> bool:
-    """¿Estaba sshd cerca del límite de líneas de journald? Lo que tira lo dice tarde, o no lo dice."""
+def _core_verdict(conn: dict, asked: dict, now: float) -> tuple[str | None, dict | None]:
+    mark, got, by_journal = asked["mark"], asked["got"] or (), asked["marked"]
+    since = conn["start"] - 1 - asked.get("shift", 0.0)
+    pids = {str(p) for p in conn["pids"]}
+    lines = [str(e.get("MESSAGE") or "") for e in got if str(e.get("_PID")) in pids and _mono(e) >= since and
+             (str(e.get("_UID")) == "0" or not str(e.get("MESSAGE")).startswith("Acc"))]
+    in_file, written = _file_lines(conn, mark["token"])
+    if any(ln.startswith("Accepted ") for ln in (lines if by_journal else lines + written)):
+        return "ok", None
+    if not mark["ok"]:
+        return "nolog", None
+    if asked["mute"] or not (by_journal or in_file):
+        raise accesskeys.Late("nolog")    # no contesta o va con retraso: en el barrido siguiente
+    why = _quiet(conn, not by_journal)
+    if why is None and not by_journal:
+        why = None if any(AFTER_AUTH.search(ln) for ln in written) else "unverified"
+    elif why is None:
+        why = _log_gap(asked, since, lines)
+    if why is None and not conn["sure"]:
+        why = "unread"
+    return (why, None) if why else ("bad", _unlogged(conn))
+
+
+def _log_gap(asked: dict, since: float, lines: list[str]) -> str | None:
+    """Por qué el journal pudo no tener el acceso aunque sshd lo escribiera; None si lo tendría."""
+    limits = asked["limits"] = asked["limits"] or _limits()
+    if limits["quiet"]:
+        return "quiet"
+    if {str(e.get("MESSAGE_ID")) for e in asked["got"] if _mono(e) >= since - limits["every"]} & \
+            {SUPPRESSED, JOURNAL_START}:
+        return "limited"
+    if any(AFTER_AUTH.search(ln) for ln in lines):
+        return None
+    if asked["old"] is None:
+        asked["old"] = (_oldest(),)
+    old = asked["old"][0]
+    if old is None or old > since:
+        return "rotated"
+    if asked["crowd"] is None:
+        asked["crowd"] = (_crowded(limits),)
+    crowd = asked["crowd"][0]
+    return "limited" if crowd is not None and crowd >= since - limits["every"] else None
+
+
+def _crowded(limits: dict) -> float | None:
+    """Desde cuándo está sshd cerca del límite de líneas de journald (lo que tira lo dice tarde, o no lo dice).
+    None: no lo está."""
     want = min(max(limits["burst"] // 2, 1), 5000)
     got = _journal([f"_SYSTEMD_UNIT={UNITS[0]}", f"_SYSTEMD_UNIT={UNITS[1]}", "--output-fields=_PID", "-n", str(want)])
     if got is None:
-        return True
-    return len(got) >= want and _mono(got[0]) >= since - limits["every"]
+        return float("inf")
+    return _mono(got[0]) if len(got) >= want else None
 
 
 # --- las llaves ---
@@ -768,29 +868,35 @@ def _reloaded(pid: int, changed: float) -> bool:
                for e in got)
 
 
-def _judge_keys(now: float) -> list[dict]:
-    out, again = [], []
-    clock = time.time() - now
-    while _st["pending"]:
-        a = _st["pending"].popleft()
-        doubt = None
-        if accesskeys.quick(a):
-            verdict = "ok"
-        elif a["source"] != "journal":
-            verdict = "unverified"
-        else:
-            opts, doubt = _running_options(a)
-            verdict = accesskeys.judge(a, a["at"], now, opts)
-            if verdict == "wait":
+def _judge_keys(now: float):
+    again = []
+    try:
+        while _st["pending"]:
+            a = _st["pending"].popleft()
+            verdict, found = _attempt(a["at"], now, _key_verdict, a, now)
+            if verdict is None:
                 again.append(a)
                 continue
-        if verdict == "no":
-            verdict = "clock" if abs(clock - a["offset"]) > 1 else doubt or "bad"
-        _count("keys", verdict)
-        if verdict == "bad":
-            out.append(_unknown_key(a))
-    _st["pending"].extend(again)
-    return out
+            _count("keys", verdict)
+            if found:
+                yield found
+    finally:
+        _st["pending"].extend(again)
+
+
+def _key_verdict(a: dict, now: float) -> tuple[str, dict | None]:
+    if accesskeys.quick(a):
+        return "ok", None
+    if a["source"] != "journal":
+        return "unverified", None
+    opts, doubt = _running_options(a)
+    verdict = accesskeys.judge(a, a["at"], now, opts)
+    if verdict == "wait":
+        raise accesskeys.Late("late")
+    if verdict != "no":
+        return verdict, None
+    doubt = "clock" if abs(time.time() - now - a["offset"]) > 1 else doubt
+    return (doubt, None) if doubt else ("bad", _unknown_key(a))
 
 
 # --- la biblioteca de contraseñas ---
@@ -917,34 +1023,40 @@ def _stored(user: str) -> str | None:
     return found
 
 
-def _judge_crypt(now: float) -> list[dict]:
+def _judge_crypt(now: float):
     ready = [a for a in _st["crypt"] if now - a["at"] >= CRYPT_AFTER_S]
     if not ready:
-        return []
+        return
+    got = _safely(cryptprobe.answers) if cryptprobe.active() else None
     _st["crypt"] = deque(a for a in _st["crypt"] if now - a["at"] < CRYPT_AFTER_S)
-    out = []
-    got = None
-    if cryptprobe.active():
-        try:
-            got = cryptprobe.answers()
-        except OSError:
-            got = None
-    for a in ready:
-        strange: list = []
-        verdict = _crypt_verdict(a, got)
-        if verdict == "bad":
-            options, doubt = _running_options(a)
-            verdict = doubt or verdict
-            for opts in options:
-                why, names = outside_authority(opts=opts)
-                verdict = why or verdict
-                strange += [n for n in names if n not in strange]
-        if verdict == "bad" and not cryptprobe.self_test():
-            verdict = "noprobe"
-        _count("crypt", verdict)
-        if verdict == "bad":
-            out.append(_unmatched(a, strange))
-    return out
+    again = []
+    try:
+        while ready:
+            a = ready.pop(0)
+            verdict, found = _attempt(a["at"], now, _password_verdict, a, got)
+            if verdict is None:
+                again.append(a)
+                continue
+            _count("crypt", verdict)
+            if found:
+                yield found
+    finally:
+        _st["crypt"].extendleft(reversed(again + ready))
+
+
+def _password_verdict(a: dict, got: list | None) -> tuple[str, dict | None]:
+    verdict, strange = _crypt_verdict(a, got), []
+    if verdict != "bad":
+        return verdict, None
+    options, doubt = _running_options(a)
+    if doubt:
+        return doubt, None
+    for opts in options:
+        why, names = outside_authority(opts=opts)
+        if why:
+            return why, None
+        strange += [n for n in names if n not in strange]
+    return ("bad", _unmatched(a, strange)) if cryptprobe.self_test() else ("noprobe", None)
 
 
 def _crypt_verdict(a: dict, got: list | None) -> str:
@@ -1008,7 +1120,10 @@ def _probe(now: float) -> None:
 
 
 def _passwords(opts: tuple) -> bool:
-    cfg = accesskeys.effective(opts)
+    try:
+        cfg = accesskeys.effective(opts)
+    except accesskeys.Late:
+        return True
     words = ("passwordauthentication", "kbdinteractiveauthentication", "challengeresponseauthentication")
     return cfg is None or any(accesskeys.value(cfg, w, "no") == "yes" or "yes" in accesskeys.says(w, opts)
                               for w in words)
@@ -1018,7 +1133,7 @@ def _passwords(opts: tuple) -> bool:
 
 def _name(uid: int) -> str:
     from arx.modules import users
-    return next((a["name"] for a in users.read_passwd() if a["uid"] == uid), str(uid))
+    return next((a["name"] for a in _safely(users.read_passwd) or () if a["uid"] == uid), str(uid))
 
 
 def _unknown_key(a: dict) -> dict:
@@ -1062,34 +1177,38 @@ def _unmatched(a: dict, strange: list[str]) -> dict:
 # --- el barrido y el estado ---
 
 def sweep(now: float | None = None) -> list[dict]:
+    """Nunca lanza, y espera a otros programas como mucho `accesskeys.SWEEP_BUDGET_S` en total."""
     from arx.modules import sensors
     if not sensors.sshd_exes():
-        cryptprobe.stop()
+        _safely(cryptprobe.stop)
         return []
     out: list = []
     with _lock:
         _start()
         now = cryptprobe.boot_s() if now is None else now
         accesskeys.begin()
-        _probe(now)
-        gone = cryptprobe.lost()
-        if gone != (_st["lost_seen"] or 0):
+        _safely(_probe, now)
+        gone = _safely(cryptprobe.lost)
+        if gone is None or gone != (_st["lost_seen"] or 0):
             _st["lost_at"] = now             # respuestas que no cupieron: de lo de antes no se saca nada
         _st["lost_seen"] = gone
-        _take(now)
+        _safely(_take, now)
         for step in (_settle, _judge_core, _judge_keys, _judge_crypt):
-            try:
-                out += step(now) or []
-            except Exception as _err:  # noqa: BLE001 - una regla que falla no para a las otras dos
-                vitals.swallowed(f"accessbook.{step.__name__}", _err)
-        _save()
+            _safely(_gather, step, now, out)
+        _safely(_save)
     return out
+
+
+def _gather(step, now: float, out: list) -> None:
+    """Los hallazgos de una regla, uno a uno: los que ya dio son de quien los pidió aunque ella falle después."""
+    for found in step(now) or ():
+        out.append(found)
 
 
 def _save() -> None:
     now = {"rules": json.loads(json.dumps(_st["counts"])), "missed": _st["lost"], "passwords": _st["probe"]}
     if now != _st["saved"]:
-        config.write_json(config.state_dir() / STATE, now)
+        config.write_json(config.state_dir() / STATE, now, soft=True)
         _st["saved"] = now
 
 

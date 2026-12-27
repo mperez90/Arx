@@ -8,6 +8,7 @@ que no se pudo buscar en todos sus sitios.
 """
 from __future__ import annotations
 
+import contextlib
 import errno
 import os
 import re
@@ -22,22 +23,49 @@ from arx.textio import textlines
 
 DEFAULT_FILES = ".ssh/authorized_keys .ssh/authorized_keys2"
 MARGIN_S = 2.0               # lo escrito hasta este rato antes del acceso cuenta como cambiado
-COMMAND_S = 10.0             # lo que se espera a AuthorizedKeysCommand
-SWEEP_BUDGET_S = 3.0         # y en un mismo barrido, a todos ellos juntos
+SWEEP_BUDGET_S = 3.0         # lo que un barrido espera, en total, a los programas a los que pregunta
+SHORT_S = 0.5                # con menos que esto ya no se empieza otra pregunta
 LATE_S = 45.0                # las llaves de una nube valen un minuto: después ya no se pregunta
 KNOWN_MATCH = {"all", "user", "group", "address", "host", "final", "canonical"}
 _USER = re.compile(r"^[A-Za-z0-9._@\\+-]{1,128}\$?$")
 _TOKEN = re.compile(r"%(.)")
 _FLAGS_WITH_VALUE = "CEbcfghkopu"
+# %t, tal como lo da sshd: por el nombre que escribe en el registro (ECDSA no dice allí con qué curva)
+KEY_TYPES = {"RSA": "ssh-rsa", "ED25519": "ssh-ed25519", "ED25519-SK": "sk-ssh-ed25519@openssh.com",
+             "ECDSA-SK": "sk-ecdsa-sha2-nistp256@openssh.com"}
+MOUNTINFO, FSTAB, PAM_DIR = "/proc/self/mountinfo", "/etc/fstab", "/etc/pam.d"
+_HOME_AT_LOGIN = re.compile(r"^\s*[^#\s].*\bpam_(?:mount|fscrypt|zfs_key)\.so", re.M)
 
 _conf: "OrderedDict[tuple, dict | None]" = OrderedDict()
 _patterns: "OrderedDict[str, None]" = OrderedDict()       # los AuthorizedKeysFile que han estado en vigor
-_sweep: dict = {"spent": 0.0, "keys": {}, "asked": {}}
+_sweep: dict = {"spent": 0.0, "keys": {}, "asked": {}, "mute": set()}
+
+
+class Late(Exception):
+    """A este barrido no le queda tiempo para preguntarlo: se pregunta en el siguiente. args[0]: el motivo que se
+    cuenta si nunca llega a saberse."""
 
 
 def begin() -> None:
     """Al empezar un barrido: lo leído en el anterior se vuelve a leer."""
-    _sweep.update(spent=0.0, keys={}, asked={})
+    _sweep.update(spent=0.0, keys={}, asked={}, mute=set())
+
+
+@contextlib.contextmanager
+def asking(why: str):
+    """Los segundos que se puede esperar a un programa: lo que queda del tiempo del barrido, que es uno para todos."""
+    left = SWEEP_BUDGET_S - _sweep["spent"]
+    if left < SHORT_S:
+        raise Late(why)
+    begun = time.monotonic()
+    try:
+        yield left
+    except subprocess.TimeoutExpired:
+        if left < SWEEP_BUDGET_S / 2:      # se le dio poco porque otros gastaron el resto: otra vez, con más
+            raise Late(why) from None
+        raise
+    finally:
+        _sweep["spent"] += time.monotonic() - begun
 
 
 def reset() -> None:
@@ -133,12 +161,15 @@ def effective(opts: tuple = (), user: str | None = None, addr: str | None = None
     if settled and key in _conf:
         _conf.move_to_end(key)
         return _conf[key]
+    if key in _sweep["mute"]:
+        return None
     exe = runcmd.tool("sshd") or "/usr/sbin/sshd"
     argv = [exe, "-T", *opts]
     if user is not None:
         argv += ["-C", f"user={user},host={addr},addr={addr},laddr={addr},lport=22"]
     try:
-        r = runcmd.run(argv, capture_output=True, text=True, errors="replace", timeout=10)
+        with asking("noconfig") as left:
+            r = runcmd.run(argv, capture_output=True, text=True, errors="replace", timeout=left)
         text = r.stdout if r.returncode == 0 else ""
     except (OSError, subprocess.SubprocessError):
         text = ""
@@ -148,6 +179,7 @@ def effective(opts: tuple = (), user: str | None = None, addr: str | None = None
         if kw:
             got.setdefault(kw.lower(), []).append(val.strip())
     if not got:
+        _sweep["mute"].add(key)
         return None                       # sin guardarlo: puede ser cosa de un momento (falta /run/sshd)
     if settled:
         _conf[key] = got
@@ -187,19 +219,19 @@ def _of_account(acc: dict, pattern: str) -> tuple[set, set]:
     return _sweep["keys"][key][:2]
 
 
-def _authorities(cfg: dict | None) -> tuple[set, str | None]:
-    """(huellas de las autoridades de TrustedUserCAKeys, el fichero que no se dejó leer)."""
+def _authorities(cfg: dict | None) -> tuple[set, str | None, bool]:
+    """(huellas de las autoridades de TrustedUserCAKeys, el fichero donde están, si se dejó leer)."""
     from arx.modules import integrity
     path = value(cfg, "trustedusercakeys", "none")
     if path.lower() == "none":
-        return set(), None
+        return set(), None, True
     path = path if os.path.isabs(path) else os.path.join(integrity.SSHD_DIR, path)
     try:
         with open(path, encoding="utf-8", errors="replace", newline="\n") as f:
             keys, cas = _in_text(f.read(4 << 20))
     except OSError:
-        return set(), path
-    return keys | cas, None
+        return set(), path, False
+    return keys | cas, path, True
 
 
 def _found(access: dict, keys: set, cas: set) -> bool:
@@ -210,6 +242,54 @@ def _found(access: dict, keys: set, cas: set) -> bool:
 def _wall(at: float, now: float) -> float:
     """La hora de pared de un momento dado en segundos de arranque."""
     return time.time() - (now - at)
+
+
+def _mounts() -> tuple[dict, set]:
+    """({punto de montaje: tipo} de lo montado, los puntos que hay en fstab)."""
+    from arx import config
+    texts = []
+    for path in (MOUNTINFO, FSTAB):
+        try:
+            with open(path, encoding="utf-8", errors="replace", newline="\n") as f:
+                texts.append(f.read())
+        except OSError:
+            texts.append("")
+    now = {m["point"]: m["fstype"] for m in config.parse_mountinfo(texts[0])}
+    rows = [ln.split() for ln in textlines(texts[1]) if not ln.lstrip().startswith("#")]
+    return now, {config._unescape(r[1]) for r in rows if len(r) > 1}
+
+
+def _home_comes_and_goes(home: str) -> bool:
+    """¿Puede haber estado la carpeta personal, al entrar, distinta de como se ve ahora (se monta con la sesión)?"""
+    if os.path.exists(os.path.join(home, ".ecryptfs")) or \
+            os.path.exists(os.path.join(os.path.dirname(home), ".ecryptfs", os.path.basename(home))):
+        return True
+    try:
+        names = os.listdir(PAM_DIR)
+    except OSError:
+        return False
+    for name in names:
+        try:
+            with open(os.path.join(PAM_DIR, name), encoding="utf-8", errors="replace", newline="\n") as f:
+                if _HOME_AT_LOGIN.search(f.read(1 << 20)):
+                    return True
+        except OSError:
+            continue
+    return False
+
+
+def _moves(path: str, home: str) -> bool:
+    """¿Está la llave en un sitio de la carpeta personal que se monta y se desmonta? Lo que no está en fstab, lo que
+    está y ahora no se ve montado, y lo que monta la propia sesión."""
+    home = home.rstrip("/")
+    if not home or not path.startswith(home + "/"):
+        return False
+    now, listed = _mounts()
+    for point in {*now, *listed}:
+        if (point == home or point.startswith(home + "/")) and path.startswith(point.rstrip("/") + "/"):
+            if point not in listed or point not in now or now[point] == "ecryptfs" or now[point].startswith("fuse"):
+                return True
+    return _home_comes_and_goes(home)
 
 
 def _doubt(acc: dict, patterns: list[str], since: float) -> str | None:
@@ -224,6 +304,8 @@ def _doubt(acc: dict, patterns: list[str], since: float) -> str | None:
                 return "unreadable"
             if path.startswith(home.rstrip("/") + "/") and not os.path.isdir(home):
                 return "nohome"
+            if _moves(path, home):
+                return "mounted"
             try:
                 st = os.lstat(path)
             except OSError as e:
@@ -254,8 +336,10 @@ def _command_argv(line: str, acc: dict, access: dict) -> list[str] | None:
     except ValueError:
         return None
     known = {"%": "%", "u": acc["name"], "h": acc["home"], "U": str(acc["uid"]), "f": access["fingerprint"],
-             "t": access.get("key_type") or ""}
-    if any(c not in known for word in argv for c in _TOKEN.findall(word)):
+             "t": KEY_TYPES.get(str(access.get("key_type") or "").upper())}
+    if access.get("cert"):
+        known["t"] = None
+    if any(known.get(c) is None for word in argv for c in _TOKEN.findall(word)):
         return None
     if not argv or not os.path.isabs(argv[0]):
         return None
@@ -279,19 +363,18 @@ def _command(cfg: dict, acc: dict, access: dict, age: float) -> str | None:
         return "late"
     asked = tuple(argv)
     if asked not in _sweep["asked"]:
-        if _sweep["spent"] >= SWEEP_BUDGET_S:
-            return "wait"
-        begun = time.monotonic()
         try:
-            r = runcmd.run(argv, timeout=COMMAND_S, capture_output=True, text=True, errors="replace", cwd="/",
-                           executable=argv[0], user=runner["uid"], group=runner["gid"], extra_groups=[],
-                           stdin=subprocess.DEVNULL,
-                           env={"PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "HOME": runner["home"], "USER": who,
-                                "LOGNAME": who})
+            with asking("command") as left:
+                r = runcmd.run(argv, timeout=left, capture_output=True, text=True, errors="replace", cwd="/",
+                               executable=argv[0], user=runner["uid"], group=runner["gid"], extra_groups=[],
+                               stdin=subprocess.DEVNULL,
+                               env={"PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "HOME": runner["home"], "USER": who,
+                                    "LOGNAME": who})
             text = r.stdout if r.returncode == 0 else ""
+        except Late:
+            return "wait"
         except (OSError, subprocess.SubprocessError):
             text = ""
-        _sweep["spent"] += time.monotonic() - begun
         _sweep["asked"][asked] = _in_text(text or "")
     keys, cas = _sweep["asked"][asked]
     if _found(access, keys, cas):
@@ -346,24 +429,23 @@ def judge(access: dict, at: float, now: float, options_in_use: list[tuple]) -> s
                 doubt = doubt or "noconfig"
                 continue
         pattern = value(cfg, "authorizedkeysfile", DEFAULT_FILES)
-        trusted, unread = _authorities(cfg)
+        trusted, ca, readable = _authorities(cfg)
         if _found(access, set(), trusted) or _found(access, *_of_account(acc, pattern)):
             return "ok"
         said = _command(cfg, acc, access, now - at)
         if said == "ok":
             return "ok"
         wait = wait or said == "wait"
-        if access.get("cert") and unread:
+        if access.get("cert") and not readable:
             doubt = doubt or "unreadable"
         if said not in (None, "no", "wait"):
             doubt = doubt or said
         doubt = doubt or _doubt(acc, [pattern], since)
         if conf_time(opts) >= since:
             doubt = doubt or "changed"
-        if access.get("cert"):
-            ca = value(cfg, "trustedusercakeys", "none")
+        if access.get("cert") and ca:
             try:
-                if ca.lower() != "none" and os.stat(ca).st_ctime >= since:
+                if os.stat(ca).st_ctime >= since:
                     doubt = doubt or "changed"
             except OSError:
                 doubt = doubt or "unreadable"
