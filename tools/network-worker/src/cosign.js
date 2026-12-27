@@ -33,7 +33,8 @@ const WINDOW_BITS = 0x3fff;          // 14 días
 // Lo que se comprueba en una petición: sorteos (uno con 1000 nodos, ocho con 125 o menos) y resultados; lo demás, en la
 // siguiente. Lo que los datos de aquí aún no sostienen se vuelve a mirar pasado RETRY_S.
 const draws = (size) => Math.max(1, Math.min(8, Math.floor(1000 / Math.max(1, size))));
-const ITEMS_PER_CALL = 16;
+const ITEMS_PER_CALL = 8;
+const ENTRIES_PER_CALL = 64;
 const RETRY_S = 240;
 const MAX_OUT = 200;
 const ITEM_TTL_S = 7 * DAY;
@@ -309,12 +310,19 @@ const doubtsOf = async (env, digests, now) => new Map((await env.DB.prepare(
 const doubt = (env, digests, now) => env.DB.prepare("INSERT INTO doubts (digest, at) SELECT value, ?2 FROM json_each(?1) " +
   "WHERE true ON CONFLICT(digest) DO UPDATE SET at = excluded.at").bind(JSON.stringify(digests), now);
 
-async function checkPanels(env, index, now) {
-  if (index.kind !== "network-panels" || !Array.isArray(index.pages) || index.pages.length !== index.buckets ||
-      index.buckets > 256) return { ok: false, why: "panels index" };
+// Los paneles de las páginas del índice; al preparar, los que vengan en la propia petición
+async function panelsOf(env, index, step) {
+  if (index.kind !== "network-panels") return "panels index";
+  if (step && Array.isArray(index.entries)) return index.entries.length <= ENTRIES_PER_CALL ? index.entries : "panels index";
+  if (!Array.isArray(index.pages) || index.pages.length !== index.buckets || index.buckets > 256) return "panels index";
   const pages = await textsOf(env, names("panels", index.pages), index.pages);
-  if (!pages) return { ok: false, why: "panels pages" };
-  const entries = pages.flatMap((p) => JSON.parse(p).panels || []).filter((p) => isObj(p) && HEX64.test(p.case_id || ""));
+  return pages ? pages.flatMap((p) => JSON.parse(p).panels || []) : "panels pages";
+}
+
+async function checkPanels(env, index, now, step) {
+  const all = await panelsOf(env, index, step);
+  if (!Array.isArray(all)) return { ok: false, why: all };
+  const entries = all.filter((p) => isObj(p) && HEX64.test(p.case_id || ""));
   const known = new Map((await env.DB.prepare(
     "SELECT case_id, digest FROM held WHERE case_id IN (SELECT value FROM json_each(?1))")
     .bind(JSON.stringify(entries.map((p) => p.case_id))).all()).results.map((r) => [r.case_id, r.digest]));
@@ -557,8 +565,9 @@ async function opened(env, name, body, authority, now) {
   const s = await signer(env);
   const delegation = s ? await delegationFor(env, s, now) : null;
   const sealed = body[DOCS[name]];
-  const inner = delegation && authority ? await unsealWith(sealed, authority) : null;
-  return inner && inner.net === env.NET ? { s, delegation, sealed, inner } : null;
+  const more = {};
+  const inner = delegation && authority ? await unsealWith(sealed, authority, more) : null;
+  return inner && inner.net === env.NET ? { s, delegation, bytes: more.bytes, inner } : null;
 }
 
 // Una parte de las comprobaciones de un índice que se va a publicar, sin guardarlo ni apuntarlo: {ok, pending}. Quien
@@ -567,8 +576,8 @@ export async function prepare(env, name, body, authority, now) {
   try {
     const o = await opened(env, name, body, authority, now);
     if (!o) return null;
-    const { ok, why, pending = 0, out = [] } = await CHECKS[DOCS[name]](env, o.inner, now, true);
-    return { ok, pending, out: out.length, ...(ok ? {} : { why }) };
+    const { ok, why, pending = 0, out = [], kept = [] } = await CHECKS[DOCS[name]](env, o.inner, now, true);
+    return { ok, pending, out: out.length, kept: kept.slice(0, ENTRIES_PER_CALL), ...(ok ? {} : { why }) };
   } catch (err) {
     if (missing(err)) return null;
     throw err;
@@ -579,8 +588,8 @@ export async function cosign(env, name, body, authority, now) {
   try {
     const o = await opened(env, name, body, authority, now);
     if (!o) return null;
-    const { s, delegation, sealed, inner } = o;
-    const doc = hex(await sha256(b64decode(sealed.payload)));
+    const { s, delegation, bytes, inner } = o;
+    const doc = hex(await sha256(bytes));
     let rows = await tail(env);
     const res = await CHECKS[DOCS[name]](env, inner, now, false);
     const last = rows[rows.length - 1] || { n: 0, h: await genesis(env.NET) };

@@ -42,18 +42,27 @@ export async function setup(over = {}, size = V.pool.length) {
   };
   s.publish = async (name, text, now, more = {}) => {
     s.at = now;
-    return post(env, "/network/v1/publish", { ctx: "arx-publish-v1", net: "prod", at: now, node: nas.pub, name, body: text,
-      sha256: sha(text), ...more }, nas, { now });
+    return s.raw("/network/v1/put", "arx-put-v1", name, text, now, more);
   };
-  s.prepare = async (name, text, now) => (await post(env, "/network/v1/prepare", { ctx: "arx-prepare-v1", net: "prod",
-    at: now, node: nas.pub, path: "/network/v1/prepare", name, body: text, sha256: sha(text) }, nas, { now })).body;
+  // el sobre en la primera línea y los bytes del documento detrás
+  s.raw = async (path, ctx, name, text, now, more = {}) => call(env, request(path, `${JSON.stringify(await seal(
+    { ctx, net: "prod", at: now, node: nas.pub, path, name, sha256: sha(text), ...more }, nas))}\n${text}`), now);
+  s.prepare = async (name, text, now) => (await s.raw("/network/v1/prepare", "arx-prepare-v1", name, text, now)).body;
   s.more = {};          // campos de más en la petición de cada índice
   s.steps = null;       // con una lista, cada índice se prepara antes por partes y aquí queda cuántas hicieron falta
+  const PART = { panels: "entries", feed: "items" };
+  s.cases = {};
   s.index = async (name, field, inner, now) => {
     const text = JSON.stringify({ delegation, [field]: await seal({ net: "prod", serial: now, ...inner }, nas) });
     let n = 0;
-    while (s.steps && n < 64 && (await s.prepare(name, text, now)).relay?.pending) n += 1;
-    if (s.steps) s.steps.push(n + 1);
+    const part = s.steps && PART[field] ? (s.cases[field] || inner.items) : null;
+    for (let i = 0; s.steps && i < (part ? part.length : 1); i += 8) {
+      const piece = part ? JSON.stringify({ delegation, [field]: await seal({ net: "prod", ...inner, pages: undefined,
+        [PART[field]]: part.slice(i, i + 8) }, nas) }) : text;
+      let r;
+      do r = (await s.prepare(name, piece, now)).relay; while ((n += 1) < 400 && r?.pending);
+    }
+    if (s.steps) s.steps.push(n);
     return s.publish(name, text, now, s.more);
   };
   s.poolAt = async (h, list, now) => {
@@ -64,8 +73,9 @@ export async function setup(over = {}, size = V.pool.length) {
       pool_root: await poolRoot(entries), pages: [sha(page)] }, now);
   };
   s.panels = async (panels, now) => {
-    const page = JSON.stringify({ ctx: "arx-panels-page-v1", bucket: 0, buckets: 1, panels });
+    const page = canonical({ ctx: "arx-panels-page-v1", bucket: 0, buckets: 1, panels });
     await s.publish("network-panels-1.json", page, now);
+    s.cases.panels = panels;
     return s.index("network-panels.json", "panels", { ctx: "arx-panels-v1", kind: "network-panels", buckets: 1,
       pages: [sha(page)] }, now);
   };

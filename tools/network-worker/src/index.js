@@ -509,24 +509,26 @@ async function documentOf(e) {
   // de la red, por aquí (X3: los hosts bajan el índice del relevo de la red y en él leen el del eco)
   const canaryPage = typeof o.name === "string" && /^canary-[0-9]+\.json$/.test(o.name);
   if (!isPublished(o.name) || canaryPage !== (e.obj.path === "/canary/v1/publish")) throw bad("name");
-  if (typeof o.body !== "string" || !HEX64.test(o.sha256 || "")) throw bad("payload");
-  const bytes = new TextEncoder().encode(o.body);
+  if ((typeof o.body === "string") === (e.raw !== undefined) || !HEX64.test(o.sha256 || "")) throw bad("payload");
+  const bytes = e.raw || new TextEncoder().encode(o.body);
   if (bytes.length > MAX_PUBLISHED) throw new HttpError(413, { error: "too large" });
   if (hex(await sha256(bytes)) !== o.sha256) throw bad("sha256");
   let parsed;
+  let text;
   try {
-    parsed = JSON.parse(o.body);
+    text = e.raw ? utf8(bytes) : o.body;
+    parsed = JSON.parse(text);
   } catch {
     throw bad("body");
   }
   if (isCosigned(o.name) && isObj(parsed) && Object.hasOwn(parsed, "relay")) throw bad("body");   // esa parte la escribe el relevo
-  return parsed;
+  return { parsed, text, size: bytes.length };
 }
 
-// 0.1.3 · POST /network/v1/prepare (solo el NAS): el mismo contenido que se va a publicar, para comprobarlo por partes. No
-// guarda el índice: contesta cuánto queda, y quien publica repite hasta que no quede nada.
+// 0.1.3 · POST /network/v1/prepare (solo el NAS): lo que se va a publicar, o una parte de sus casos, para comprobarlo en
+// varias peticiones. No guarda el documento: contesta cuánto queda, y quien publica repite hasta que no quede nada.
 async function prepared({ env, now, e }) {
-  const parsed = await documentOf(e);
+  const { parsed } = await documentOf(e);
   if (!isCosigned(e.obj.name) || !isObj(parsed)) throw bad("name");
   const relay = await prepare(env, e.obj.name, parsed, await authorityKey(env, parsed, now), now);
   return json(200, { ok: true, name: e.obj.name, ...(relay ? { relay } : {}) });
@@ -534,18 +536,21 @@ async function prepared({ env, now, e }) {
 
 async function publish({ env, now, e }) {
   const o = e.obj;
-  const parsed = await documentOf(e);
+  const { parsed, text, size } = await documentOf(e);
   // 0.1.3 · segunda firma: los índices de la red salen con lo que el relevo sostiene con sus propios datos
-  let body = o.body;
+  let body = text;
   let second = null;
   if (isCosigned(o.name) && isObj(parsed)) {
     second = await cosign(env, o.name, parsed, await authorityKey(env, parsed, now), now);
-    if (second) body = JSON.stringify({ ...parsed, relay: second.relay });
+    if (second) {
+      const relay = `"relay":${JSON.stringify(second.relay)}}`;
+      body = /[^{]\}$/.test(text.slice(-2)) ? `${text.slice(0, -1)},${relay}` : JSON.stringify({ ...parsed, relay: second.relay });
+      if (size + relay.length > MAX_ROW) throw new HttpError(413, { error: "too large" });
+    }
     // `signed`: los Arx ya piden las dos firmas, así que sin la de aquí se conserva lo anterior y la autoridad repite
     if (o.signed === true && !(second && second.said.ok)) {
       throw new HttpError(503, { error: "second signature", ...(second ? { relay: second.said } : {}) });
     }
-    if (new TextEncoder().encode(body).length > MAX_ROW) throw new HttpError(413, { error: "too large" });
   }
   const store = env.DB.prepare(
     "INSERT INTO published (name, body, sha256, at, rx_at) VALUES (?1, ?2, ?3, ?4, ?5) " +
@@ -720,7 +725,9 @@ const ROUTES = {
   "/network/v1/vote": { ctx: "arx-vote-v1", fn: vote, signer: "juror" },
   "/network/v1/export": { ctx: "arx-req-v1", fn: exportRows, req: true, nas: true },
   "/network/v1/publish": { ctx: "arx-publish-v1", fn: publish, max: MAX_PUBLISH_BODY, nas: true },
-  "/network/v1/prepare": { ctx: "arx-prepare-v1", fn: prepared, max: MAX_PUBLISH_BODY, nas: true, req: true },
+  // 0.1.3 · como publish, con el documento detrás del sobre y no dentro: una línea con el sobre y, después, sus bytes
+  "/network/v1/put": { ctx: "arx-put-v1", fn: publish, max: MAX_PUBLISHED + MAX_BODY, nas: true, req: true, raw: true },
+  "/network/v1/prepare": { ctx: "arx-prepare-v1", fn: prepared, max: MAX_PUBLISHED + MAX_BODY, nas: true, req: true, raw: true },
   "/network/v1/anchor": { ctx: "arx-anchor-v1", fn: anchor },
   "/network/v1/life": { ctx: "arx-life-v1", fn: life },        // 0.1.3 · llave de vida
   "/network/v1/alerts": { ctx: "arx-alerts-v1", fn: alerts },
@@ -815,8 +822,11 @@ export async function handle(request, env, _ctx, now = Math.floor(Date.now() / 1
     // solo el NAS: con NAS_PUBKEY vacía o no válida no entra nadie
     const only = route.nas ? (HEX64.test(env.NAS_PUBKEY || "") ? env.NAS_PUBKEY : "-")
       : route.master ? (HEX64.test(env.MASTER_PUBKEY || "") ? env.MASTER_PUBKEY : "-") : null;
-    const e = await openEnvelope(body, env, route.ctx, now, route.signer || "node", only);
+    const end = route.raw ? body.indexOf(10) : -1;
+    if (route.raw && end < 0) throw bad("envelope");
+    const e = await openEnvelope(route.raw ? body.subarray(0, end) : body, env, route.ctx, now, route.signer || "node", only);
     if (route.req && e.obj.path !== path) throw bad("path"); // una petición firmada para /case no vale en /export
+    if (route.raw) e.raw = body.subarray(end + 1);
     return await route.fn({ env, now, e, a, cx: _ctx, json, bad, caps: lifeCaps(env) });
   } catch (err) {
     if (err instanceof HttpError) return json(err.status, err.body);

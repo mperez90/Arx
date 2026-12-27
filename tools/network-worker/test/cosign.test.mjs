@@ -198,13 +198,13 @@ test("una publicación cabe en las 50 consultas del plan gratuito", async () => 
     assert.deepEqual(seen, [12, 4, 0]);
     const items = cases.map((c) => itemOf(c, castVotes(s, c, Array(5).fill("confirm")), t + 3000));
     const left = [];
-    for (let k = 0; k < 2; k += 1) {
+    for (let k = 0; k < 3; k += 1) {
       s.env.DB.queries = 0;
       const { relay } = (await s.feed(items, cases[0].entry.deadline + 60 + k)).body;
       left.push([relay.ok, relay.out, relay.pending]);
       assert.ok(s.env.DB.queries <= 50, `${s.env.DB.queries}`);
     }
-    assert.deepEqual(left, [[true, 4, 4], [true, 0, 0]]);
+    assert.deepEqual(left, [[true, 12, 12], [true, 4, 4], [true, 0, 0]]);
   } finally {
     drand.restore();
   }
