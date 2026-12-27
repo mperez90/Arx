@@ -1729,6 +1729,7 @@ Las claves:
 | `ai.steps_per_hour` | 1–10000 | 60 | como mucho estas consultas del operador IA por hora |
 | `autonomy.decide_after_s` | 0–3600 | 60 | segundos que Arx te espera antes de decidir solo sobre un proceso retenido |
 | `autonomy.mode` | autonomous / assisted | autonomous | una intrusión confirmada: se contiene en el acto (autonomous) o después de preguntarte (assisted) |
+| `accounts.unusual_visit` | book / ask / hold | book | una cuenta que entra como siempre y hace lo que nunca hizo, como root o siendo de las que administran: guardarlo en su historia (book), preguntarlo además por los canales (ask), o también congelar sus sesiones si nadie responde en 5 minutos (hold, con `--enforce`) |
 | `channels.loosen` | confirm / code | confirm | lo que afloja, pedido desde Telegram o la consola: se confirma desde otro sitio (confirm) o basta el código del canal (code) |
 | `crowdsec.lapi` | texto | http://127.0.0.1:8080 | dirección de la API de CrowdSec cuyas decisiones aplica Arx |
 | `crowdsec.off` | true / false | false | dejar de aplicar las decisiones de CrowdSec (la clave sigue guardada) |
@@ -1748,6 +1749,7 @@ Las claves:
 | `load_balancers` | CIDR, CIDR… | — | redes de balanceadores o proxies: un escaneo que llega de ellas solo se avisa |
 | `log.public_anchor` | true / false | true | anclar la llave pública del sello del registro de incidentes en el relevo de la red de Arx y que siga a este servidor desde fuera (solo salen resúmenes; 11.10) |
 | `log_keep_compact_mb` | 0–65536 | 256 | MiB de ficheros compactados del registro de incidentes que se guardan (sus incidentes graves); 0 borra enteros los ficheros viejos |
+| `log_keep_days` | 0–3650 | 0 | días que se guarda un fichero apartado del registro de incidentes; 0 no borra ninguno por su edad |
 | `log_keep_files` | 1–240 | 12 | ficheros apartados del registro de incidentes que se guardan enteros |
 | `network.attest` | auto / off | auto | enviar la prueba firmada por la nube de esta instancia (nodo verificado) cuando la haya |
 | `network.max_reviews_day` | 0–100 | 10 | como mucho, cuántas revisiones al día para la red de Arx (como jurado) |
@@ -3896,6 +3898,23 @@ uno conserva sus incidentes graves (alto, crítico) y lo del propio registro, y 
 `log_compacted` lo dice, con el SHA-256 del original y del resultado, y `arx log verify` comprueba los dos. Solo cuando lo
 compactado pasa de `log_keep_compact_mb` (256) se borra lo más viejo, como antes (0 = borrar ficheros enteros, como
 antes de 0.1.2).
+
+**Cada línea tiene su propia llave** (desde 0.1.3). Además del sello de la hora, cada línea lleva un sello (`fs`) hecho
+con una llave de un solo uso: Arx pasa a la llave siguiente, en disco, antes de escribir la línea. `arx log anchor`
+imprime también un ancla más larga con la que `arx log verify --anchor` comprueba cada línea por separado, y un testigo
+emparejado recibe lo que necesita para hacer lo mismo. Si una escritura se corta (un corte de luz, el disco lleno), la
+línea siguiente dice cuántas líneas selladas no llegaron al fichero (`log_seal_gap`, informativo) y el registro sigue. Si
+una quedó a medias, ese trozo pasa a `logchain-pieces.json`, en el directorio de estado (90 días, hasta 64 KiB de cada uno
+de los cuatro últimos), y la línea lleva su número de bytes y su SHA-256.
+Las líneas que escribió un Arx anterior, antes de actualizar o tras volver atrás, siguen valiendo; la primera nueva las
+ata (`log_seal_bound`).
+
+**La regla de retención también va sellada** (desde 0.1.3). El registro dice qué regla sigue (`log_keep_rule`: ficheros,
+MiB y días) y escribe una línea cada vez que cambia. La primera línea tras una rotación lleva el tamaño, el SHA-256, el
+primer y el último número de línea, la hora y la huella del fichero apartado, y cada `log_rotated` dice por qué se borró
+cada uno (número, sitio, edad o disco lleno). `arx log verify` y el testigo comprueban que la regla se cumplió. Con
+`log_keep_days` (0, sin límite de edad) se borran los apartados de más días que esos. Si se rebaja la regla, lo que tiene
+menos de 30 días sigue con la de antes.
 
 **Qué prueba `arx log verify`.** En el servidor, prueba que las líneas que aún tiene están encadenadas, en orden y
 selladas; con un ancla guardada fuera del servidor prueba además que nadie las reescribió. `arx log verify` dice siempre qué números de línea ya no están en el

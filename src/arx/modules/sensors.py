@@ -31,7 +31,7 @@ from pathlib import Path
 
 from arx import config, memo, redact, runcmd
 from arx.i18n import tr
-from arx.modules import nftnl, recon, statsig, vitals
+from arx.modules import authaudit, authlogs, nftnl, recon, statsig, vitals
 from arx.textio import textlines, textread
 from arx.statelock import serialized
 from arx.modules import treeops
@@ -1397,13 +1397,14 @@ def _note_writer(records: list[str]) -> bool:
         cg = _writer_cgroup(who["pid"], who["exe"])
         if cg:
             who["cg"] = cg   # 0.1.3 (F2): with no login session, its unit or container, read now (not at the sweep)
+    from arx.modules.authorwatch import same_change
     data = _writers_load()
     for name in names:
         path = os.path.normpath(name if name.startswith("/") or not cwd else os.path.join(cwd, name))
         # solo DELETE (rm, unlink, el origen de un mv): se borró, no se escribió. Un rename sobre un fichero existente
         # trae DELETE y CREATE del mismo nombre: eso es una escritura
-        data.setdefault(path, []).append({**who, "op": "delete"} if kinds.get(name) == {"DELETE"} else
-                                         {**who, "ino": inos[name]} if name in inos else who)
+        e = {**who, "op": "delete"} if kinds.get(name) == {"DELETE"} else {**who, "ino": inos[name]} if name in inos else who
+        data[path] = [w for w in data.get(path, []) if not same_change(w, e)] + [e]
         del data[path][:-WRITERS_PER_PATH]
     return True
 
@@ -1452,10 +1453,15 @@ def authors_of(path: str, since: float | None = None) -> list[dict]:
 
     Piloto C (u24 y d13): el apt hook nuevo salía «por /usr/bin/rm», la limpieza de cuatro días antes. La escritura de
     ese día no estaba (auditd había perdido las reglas) y el último de la lista era un borrado de otra vida del fichero.
-    Sin autor seguro, ninguno: mejor «sin autoría» que un autor falso."""
+    Sin autor seguro, ninguno: mejor «sin autoría» que un autor falso. Tampoco si lo último apuntado es de otro fichero o
+    de antes de su último cambio (`origin.is_about`)."""
     ws = writers_of(path, since)
     last_delete = max((i for i, w in enumerate(ws) if _is_delete(w)), default=-1)
-    return [w for w in ws[last_delete + 1:] if not _is_delete(w)]
+    ws = ws[last_delete + 1:]
+    if ws and ws[-1].get("via") == "fanotify":
+        from arx.modules import origin
+        return ws if origin.is_about(ws[-1], path) else []
+    return ws
 
 
 def _is_delete(w: dict) -> bool:
@@ -1464,9 +1470,12 @@ def _is_delete(w: dict) -> bool:
 
 
 def poll_writers() -> None:
-    """Lee lo nuevo del log de auditd para que la autoría esté al día antes de comparar ficheros."""
+    """Lee lo nuevo del log de auditd (y, donde no hay auditd, lo que vio authorwatch) para que la autoría esté al día
+    antes de comparar ficheros."""
     try:
         _audit_poll()
+        from arx.modules import authorwatch
+        authorwatch.poll()
     except Exception as _err:  # noqa: BLE001 - sin autoría la integridad sigue funcionando
         vitals.swallowed("sensors.poll_writers", _err)
         pass
@@ -1962,11 +1971,13 @@ def _own_identity_write(ev: list[str]) -> bool:
 
 
 def read_auditd_events() -> list[dict]:
-    from arx.modules import pkgtx  # perezoso: pkgtx importa este módulo
+    from arx.modules import pkgaccounts, pkgtx  # perezoso: pkgtx importa este módulo
     events = []
     raw = _audit_new("arx_ident")
     pkgtx.remember(raw)  # los nombres de los inodos, también de lo que el tope de abajo deja fuera
     checker, plain, updates, now = pkgtx.Checker(), [], {}, time.time()
+    made: list[tuple] = []   # lo que escribió una herramienta de cuentas lanzada por un paquete: lo decide el contenido
+    foreign = False
     for ev in pkgtx.take_deferred() + raw[-MAX_EVENTS:]:  # lo que esperaba el cierre de una transacción, primero
         if _nothing_there(ev):
             continue
@@ -1976,6 +1987,10 @@ def read_auditd_events() -> list[dict]:
             continue  # el paquete dueño sigue en transacción: se decide cuando cierre, o en 5 min (high)
         if _own_identity_write(ev):
             continue  # Arx conteniendo o deshaciendo (usermod, la copia buena del vault): ya está en su incidente
+        if state == "explained" and verdict.get("accounts"):
+            made.append((ev, verdict))
+            continue
+        foreign = foreign or pkgaccounts.touches(ev)
         if state == "explained":
             update = updates.setdefault(verdict["key"], {**verdict, "files": [], "writers": [], "n": 0})
             update["files"] += [p for p in verdict["files"] if p not in update["files"]]
@@ -1983,6 +1998,19 @@ def read_auditd_events() -> list[dict]:
             update["n"] += 1
         else:
             plain.append(ev)
+    if foreign:
+        pkgaccounts.taint()      # alguien más cambió las cuentas a la vez: lo nuevo no se atribuye al paquete
+    if made and pkgaccounts.adopt(sorted({p for _ev, v in made for p in v["packages"]}),
+                                  sorted({str(v.get("auid")) for _ev, v in made}),
+                                  quits=any(v.get("quits") for _ev, v in made)):
+        for _ev, verdict in made:
+            update = updates.setdefault(verdict["key"], {**verdict, "files": [], "writers": [], "n": 0})
+            update["files"] += [p for p in verdict["files"] if p not in update["files"]]
+            update["writers"] += [w for w in (verdict["writer"],) if w not in update["writers"]]
+            update["n"] += 1
+            update["accounts"] = True
+    else:
+        plain += [ev for ev, _v in made]
     pkgtx.save_deferred()
     # Un mismo acto (quien, con qué programa, sobre qué fichero) son varias llamadas: `install` borra, abre, cambia
     # dueño, permisos y atributos. Eran seis avisos altos por un solo cambio legítimo (servidor de pruebas, despliegue
@@ -2024,7 +2052,8 @@ def read_auditd_events() -> list[dict]:
                        "why": tr("written inside the transaction of the signed package that owns the files; the "
                                  "content is still checked against the baseline"),
                        "target": {"package": u["package"], "version": u["version"], "files": u["files"],
-                                  "writers": u["writers"], "events": u["n"]},
+                                  "writers": u["writers"], "events": u["n"], "packages": u["packages"],
+                                  **({"accounts": True} if u.get("accounts") else {})},
                        "fp_key": f"auditd|package|{u['key']}"})
     canary_events = _audit_new("arx_canary")[-MAX_EVENTS:]
     if canary_events:   # 0.1.2 · canarios: quién abrió un cebo con eco, para la historia de su eco externo
@@ -2479,6 +2508,7 @@ KEY_LATE_S = 15   # el «Accepted» de esa misma conexión llega 1-2 s después:
 # ── escaneo de puertos por conexiones (procfs) — GAP L1 ──────────────────────
 SCAN_WINDOW_S = 600
 SCAN_THRESHOLD = 8      # puertos locales distintos tocados por una misma IP
+SCAN_PORTS_KEEP = 256   # los que se recuerdan de cada una: para contar hasta el umbral y decir cuáles, sobra
 
 
 def _window_path(name: str):
@@ -3161,6 +3191,17 @@ def _smbd_match() -> list[str]:
     return [*(f"_EXE={p}" for p in exes), "+"] if exes else []
 
 
+def _svc_match() -> list[str]:
+    """0.1.3 · B51: y la de los demás servicios con contraseña (correo, bases de datos, VPN), con la misma forma."""
+    exes = authlogs.writers() if sys.platform.startswith("linux") else []
+    return [*(f"_EXE={p}" for p in exes), "+"] if exes else []
+
+
+def journal_on() -> bool:
+    """¿Hay un journal del que leer? (si lo hay, los ficheros que rellena rsyslog dirían lo mismo dos veces)"""
+    return bool(runcmd.tool("journalctl") and os.path.exists(JOURNAL_SOCKET))
+
+
 _smb_partial: dict[str, tuple] = {}   # _PID → ("head", "", t) | ("cont", trozos, t) | ("maybe", mensaje, t)
 _SMB_PARTIAL_MAX = 64 * 1024
 _SMB_CHUNK = 4090   # Samba corta cada trozo a los 4095 bytes: uno así de largo puede seguir
@@ -3297,6 +3338,9 @@ def _sshd_entries_from(entries: list[dict], stamped: bool = False) -> list:
             if str(e.get("_UID")) == "0":
                 _smb_journal(str(e.get("_PID") or ""), msg)
             continue
+        if exe in authlogs.WRITER:   # B51: correo, bases de datos y VPN; nunca como línea de sshd
+            authlogs.put(exe, msg)
+            continue
         if e.get("_COMM") == "auditd":
             if exe in _AUDITD_EXES and _AUDITD_SUSPEND_RE.search(msg) and len(_auditd_alarm) < 10:
                 _auditd_alarm.append(msg[:200])
@@ -3367,14 +3411,15 @@ FOLLOW_MAX_LINES = 20000  # tope de la cola; lo que no cabe se cuenta y el barri
 FOLLOW_RESTART_S = 30.0
 FOLLOW_PROBE_S = 900.0    # en silencio tanto tiempo: una consulta al journal para saber si es silencio o atasco
 FOLLOW_PROBE_GRACE_S = 60.0
+FOLLOW_MATCH_S = 60.0     # cada cuánto se mira si hay programas nuevos que seguir (unos `stat`)
 _follow: dict = {"proc": None, "lines": [], "lost": 0, "cursor": None, "started": 0.0, "lock": None, "on": False,
                  "thread": None, "last_at": None, "last_ts": None, "started_wall": None, "probed": 0.0,
-                 "paused_at": None, "error": None}
+                 "paused_at": None, "error": None, "match": None, "match_at": 0.0}
 
 
 def _follow_cmd(cursor_text: str | None) -> list[str]:
     start = [f"--after-cursor={cursor_text}"] if cursor_text else ["-n", "0"]
-    return ["journalctl", "--no-pager", "-q", "-f", "-o", "json", *_smbd_match(), *_LOCAL_AUTH_COMM, *_AUDITD_COMM,
+    return ["journalctl", "--no-pager", "-q", "-f", "-o", "json", *_svc_match(), *_smbd_match(), *_LOCAL_AUTH_COMM, *_AUDITD_COMM,
             *start, *_SSHD_COMM]
 
 
@@ -3428,7 +3473,12 @@ def _follow_reader(proc) -> None:
                     return   # G-N5: un lector de un journalctl ya sustituido no añade nada a la cola del nuevo (lo
                     # que añada entre follow_stop y el arranque siguiente lo vacía follow_start)
                 if len(_follow["lines"]) < FOLLOW_MAX_LINES:
-                    _follow["lines"].append(_compact(e))
+                    # B51: de los demás servicios, solo las líneas de acceso y sin pasar de media cola: un correo con
+                    # mucho tráfico no le quita el sitio a sshd
+                    if e.get("_EXE") not in authlogs.WRITER or (
+                            len(_follow["lines"]) < FOLLOW_MAX_LINES // 2
+                            and authlogs.wanted(e["_EXE"], e.get("MESSAGE"))):
+                        _follow["lines"].append(_compact(e))
                     if isinstance(e.get("__CURSOR"), str):
                         _follow["cursor"] = e["__CURSOR"]
                 else:
@@ -3463,6 +3513,7 @@ def follow_start() -> bool:
     except OSError:
         text = None
     try:
+        _follow.update(match=[*_svc_match(), *_smbd_match()], match_at=time.monotonic())
         argv = _follow_cmd(text or None)
         exe, env = runcmd.prepare(argv)   # journalctl del sistema, con el entorno mínimo (como runcmd.run)
         proc = subprocess.Popen(argv, executable=exe, env=env, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
@@ -3515,7 +3566,7 @@ def follow_status() -> dict:
 
 def _journal_newest_ts() -> float | None:
     """La hora de la última línea que el journal tiene de los programas que sigue el seguidor."""
-    out = recon._run(["journalctl", "--no-pager", "-q", "-o", "json", "-n", "1", *_smbd_match(), *_LOCAL_AUTH_COMM,
+    out = recon._run(["journalctl", "--no-pager", "-q", "-o", "json", "-n", "1", *_svc_match(), *_smbd_match(), *_LOCAL_AUTH_COMM,
                       *_AUDITD_COMM, *_SSHD_COMM], timeout=10)
     newest = None
     for raw in textlines((out or "")):
@@ -3583,6 +3634,11 @@ def _follow_drain() -> list[str] | None:
         if where is not None:
             _write_text_atomic(where / "journal-sshd.cursor", last)
             treeops.remove(where / 'journal-sshd.fresh')
+    now = time.monotonic()
+    if _follow["match"] is not None and now - _follow["match_at"] >= FOLLOW_MATCH_S:   # B51: un servicio instalado después de arrancar el seguidor
+        _follow["match_at"] = now
+        if [*_svc_match(), *_smbd_match()] != _follow["match"]:
+            follow_restart()   # desde el cursor recién guardado: lo que ese servicio ya escribió también llega
     return _sshd_entries_from(lines)
 
 
@@ -3602,7 +3658,7 @@ def _journal_sshd_lines(follow: bool = True) -> list[str] | None:
     if _journal_hold["on"]:
         return None
     base = ["journalctl", "--no-pager", "-q", "-o", "cat"]
-    match = [*_smbd_match(), *_SSHD_COMM, *_LOCAL_AUTH_COMM]
+    match = [*_svc_match(), *_smbd_match(), *_SSHD_COMM, *_LOCAL_AUTH_COMM]
     where = _cursor_dir()
     if where is None:
         return None
@@ -3682,6 +3738,9 @@ def _note_login(name: str, verified: bool) -> None:
         vitals.swallowed("sensors._note_login", _err)
 
 
+FILE_LATE_S = 0.3
+
+
 def read_auth_log(now: float | None = None) -> list[dict]:
     """Ráfagas de fallos de autenticación (sshd) y truncado del log de autenticación.
 
@@ -3693,14 +3752,27 @@ def read_auth_log(now: float | None = None) -> list[dict]:
     lines, tampered = _tail_new(path, "authlog") if path else ([], False)
     vanished = _log_vanished(path)
     journal = _journal_sshd_lines()
+    heard, given, loose = None, {}, []
     if journal is not None:
         lines = journal  # el fichero sigue vigilándose solo para detectar que lo vacían
-    elif path is None:
-        return [vanished] if vanished else []
-    else:  # sin journald: el mensaje de sshd de cada línea, tras su etiqueta
+        if authaudit.running():
+            authaudit.stop()
+        lines = authaudit.untold(lines)
+    else:  # sin journald: lo que el núcleo atribuye a sshd en su auditoría (B63) y, si por ahí no llega, el fichero
+        heard = authaudit.take()
+        if heard is None and path is None:
+            return [vanished] if vanished else []
+        if path and heard and any(a and a["method"] == "publickey" for _line, a in heard["ssh"]):
+            time.sleep(FILE_LATE_S)   # la huella de esa llave solo la trae el fichero, que syslog escribe un poco después
+            more, again = _tail_new(path, "authlog")
+            lines, tampered = [*lines, *more], tampered or again
         lines = [m for m in (_file_sshd_message(line) for line in lines) if m is not None]
-    # M3: verificado solo lo que el journal atribuye a sshd por su _EXE; lo del fichero lo puede escribir cualquiera
-    verified = journal is not None and _journal_verified[0]
+    if heard is not None:
+        loose = authaudit.with_file(heard["ssh"], [a for m in lines if AUTH_OK_RE.match(m) and (a := parse_accepted(m))])
+        lines, given = [line for line, _a in heard["ssh"]], {line: a for line, a in heard["ssh"] if a}
+        _local_auth.extend(heard["local"][:max(0, _LOCAL_AUTH_MAX - len(_local_auth))])
+    # M3: verificado solo lo que el journal (o la auditoría) atribuye a sshd por su binario; en el fichero escribe cualquiera
+    verified = heard is not None or (journal is not None and _journal_verified[0])
     # C2-4: la ventana de los fallos con el tiempo observado (obstime.steady): adelantar la pared no la vacía
     from arx import obstime
     now = now if now is not None else obstime.steady()
@@ -3712,6 +3784,9 @@ def read_auth_log(now: float | None = None) -> list[dict]:
             "fp_key": f"log_tamper|{path} fue truncado (mismo inode, tamaño menor)",
             "why": tr("emptying the authentication log is anti-forensic: someone is wiping traces"),
         })
+    for a in loose:   # solo lo dice el fichero: se avisa, y no toca ninguna cuenta de fallos
+        events.append(login_finding(f"{a['user']}@{a['origin']}", access=a))
+        _note_login(a["user"], False)
     win = _prune(_win_read("auth", {}), now, AUTH_WINDOW_S)
     slow_raw = _win_read("auth_slow", {})
     slow = _slow_prune(slow_raw, now)   # B105: la memoria de 24 h
@@ -3719,7 +3794,7 @@ def read_auth_log(now: float | None = None) -> list[dict]:
     for line in lines:
         ok = AUTH_OK_RE.match(line)
         if ok:
-            access = parse_accepted(line)
+            access = given.get(line) or parse_accepted(line)
             if not access or (access["user"], access["origin"]) != (ok.group(1), ok.group(2)):
                 access = {}  # casó con «Accepted» pero no es la línea entera de sshd de esa cuenta: sin identidad
             elif vouched(line):
@@ -3895,7 +3970,8 @@ def _ssh_guessed(user: str, ip: str, w: dict) -> dict:
     return {"sev": "crit", "kind": "credential_guessed",
             "detail": tr("{user} logged into {service} from {ip} right after {n} failed attempts from there",
                          user=user, service="SSH", ip=ip, n=w.get("fails", 0)),
-            "why": tr("a password that was guessed: whoever tried it is now inside with that account"),
+            "why": tr("a password that was guessed: whoever tried it is now inside with that account. "
+                      "Change that password and close its sessions"),
             "target": {"ip": ip, "user": user, "service": "ssh", "fails": w.get("fails", 0),
                        **({"internal": True} if internal else {})},
             "fp_key": f"credential_guessed|ssh|{user}|{ip}"}
@@ -4146,6 +4222,28 @@ SCAN_EVERY_S = 10
 _scan_read: dict = {"at": None, "nft": False}
 
 
+# Sin nftables, a qué puertos cerrados llama cada origen lo cuenta un programa del núcleo (origin, `tcp_send_reset`). La
+# tabla de Arx puede no estar todavía en los primeros barridos: hasta SCAN_NO_NFT seguidos sin ella no se carga.
+SCAN_NO_NFT = 3
+_scan_closed = {"without": 0}
+
+
+def _closed_ports(nft: bool) -> dict[str, set[int]]:
+    """{ip: puertos cerrados a los que ha llamado desde la última vez}, o nada si nftables ya lleva esa cuenta."""
+    from arx.modules import origin
+    if nft:
+        if _scan_closed["without"]:
+            _scan_closed["without"] = 0
+            origin.stop_closed()
+        return {}
+    _scan_closed["without"] += 1
+    if _scan_closed["without"] >= SCAN_NO_NFT or not runcmd.tool("nft"):
+        if not origin.watching("closed"):
+            origin.start(("closed",))
+        return origin.closed_ports() or {}
+    return {}
+
+
 def _witness_ips() -> set[str]:
     try:
         from arx.modules import witness
@@ -4159,7 +4257,8 @@ def detect_port_scan(conns: list[dict] | None = None, now: float | None = None,
     """Una IP que toca muchos puertos locales distintos en poco tiempo = escaneo.
 
     Primario: la pista nft del kernel (`_scan_from_nft`) — ve SYNs aunque el puerto
-    esté cerrado. Fallback (host sin nftables): ventana sobre /proc/net/tcp.
+    esté cerrado. Fallback (host sin nftables): ventana sobre /proc/net/tcp y, de los puertos
+    cerrados, los que cuenta el núcleo (`_closed_ports`).
     Nunca señala loopback ni las IPs propias del host.
     """
     now = now if now is not None else time.time()
@@ -4169,6 +4268,7 @@ def detect_port_scan(conns: list[dict] | None = None, now: float | None = None,
     own = recon.local_ips() | _witness_ips()   # el testigo llama desde fuera a todos los puertos (rc10, 4b)
     hits = _scan_from_nft()
     _scan_read.update(at=now, nft=hits is not None)  # sin nft (o sin tabla aún) no hay pausa: el respaldo corre cada barrido
+    closed = _closed_ports(nft=hits is not None)
     if hits is not None:
         events = []
         for ip, ports in sorted(hits.items()):
@@ -4184,7 +4284,7 @@ def detect_port_scan(conns: list[dict] | None = None, now: float | None = None,
                 "target": {"ip": ip, "ports": len(ports)},   # 02-H3: cuántos puertos tocó, según el núcleo
             })
         return events
-    # ── fallback procfs: solo conexiones aceptadas a puertos en escucha ──
+    # ── sin nftables: las conexiones aceptadas en puertos en escucha y las que el núcleo rechazó en los cerrados ──
     # (las sesiones salientes tienen puerto local efímero y nunca cuentan)
     conns = recon.collect_connections() if conns is None else conns
     if listen_ports is None:
@@ -4194,6 +4294,8 @@ def detect_port_scan(conns: list[dict] | None = None, now: float | None = None,
                 listen_ports.add(int(str(p.get("local", "")).rsplit(":", 1)[-1]))
             except (ValueError, IndexError):
                 continue
+    from arx.modules.response import netmem
+    completed = netmem._COMPLETED
     win = _prune(_win_read("scan", {}), now, SCAN_WINDOW_S)
     for c in conns:
         ip = c.get("remote_ip", "")
@@ -4203,18 +4305,28 @@ def detect_port_scan(conns: list[dict] | None = None, now: float | None = None,
         e["t"] = now
         if c["local_port"] not in e["ports"]:
             e["ports"].append(c["local_port"])
+        if c.get("state") in completed and c["local_port"] not in e.setdefault("done", []):
+            e["done"].append(c["local_port"])
+    for ip, ports in closed.items():
+        if ip in own or ipaddress.ip_address(ip).is_loopback:
+            continue
+        e = win.setdefault(ip, {"t": now, "ports": []})
+        e["t"] = now
+        e["ports"] += [p for p in sorted(ports) if p not in e["ports"]][:max(0, SCAN_PORTS_KEEP - len(e["ports"]))]
     events = []
     for ip, e in win.items():
-        if len(e["ports"]) >= SCAN_THRESHOLD and not e.get("fired"):
-            e["fired"] = True
+        sure = len(e.get("done") or ()) >= SCAN_THRESHOLD     # en tantos puertos, con la conexión completada
+        if len(e["ports"]) >= SCAN_THRESHOLD and (not e.get("fired") or (sure and not e.get("sure"))):
+            e.update(fired=True, sure=sure)
             events.append({
                 "sev": "high", "kind": "port_scan",
-                "detail": tr("scan from {ip} (≥{SCAN_THRESHOLD} accepted ports in 10 min)",
+                "detail": tr("scan from {ip} (≥{SCAN_THRESHOLD} ports in 10 min)",
                              ip=ip, SCAN_THRESHOLD=SCAN_THRESHOLD),
-                "fp_key": f"port_scan|escaneo desde {ip} (≥{SCAN_THRESHOLD} puertos aceptados en 10 min)",
+                "fp_key": f"port_scan|escaneo desde {ip} (≥{SCAN_THRESHOLD} puertos "
+                          f"{'aceptados' if sure else 'tocados'} en 10 min)",
                 "why": tr("reconnaissance ahead of an attack: nobody legitimate touches this many "
                           "ports"),
-                "target": {"ip": ip, "ports": len(e["ports"])},
+                "target": {"ip": ip, "ports": len(e["ports"]), "handshake" if sure else "unconfirmed": True},
             })
     _win_write("scan", win)
     return events

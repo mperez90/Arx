@@ -1273,6 +1273,12 @@ def _from_execs(st: dict, now: float, out: list) -> None:
                 user_name(r.get("euid") if r.get("euid") not in (None, 0) else luid)
             _recent(st, "tools", {"t": r["t"], "tool": "crontab", "user": target, "who": who, "sure": sure,
                                   "why": base_why, **tool_id}, now, keep_s=600)
+        elif r["kind"] == "ssh":   # 0.1.3 (B49): a machine the account had not gone to
+            from arx.modules import accthabits
+            host = accthabits.new_dest(who.get("user"), r["host"], r["t"])
+            if host is not None:
+                out.append(action("ssh_out", who, {"host": host}, r["t"], sure, base_why, None, src="exec",
+                                  boot=r.get("boot"), now=now))
     sessexec.alive_check(now)
 
 
@@ -2549,6 +2555,12 @@ def collect(cfg: dict | None = None, now: float | None = None, notify_send=None)
             vitals.swallowed(f"actionlog.{fn.__name__}", _err)
     _downgrade(st, acts, now)
     _windows(st, acts, now)
+    try:   # 0.1.3 (B49): what is usual in each account; before coalescing, so every action counts at its hour
+        from arx.modules import accthabits
+        accthabits.observe(acts, st, now)
+    except Exception as _err:  # noqa: BLE001 - the log is written with or without it
+        from arx.modules import vitals
+        vitals.swallowed("accthabits.observe", _err)
     acts = _coalesce(st, acts, now)
     acts.sort(key=lambda a: float((a.get("when") or {}).get("t") or now))
     acts, flooded = _ration(st, acts, now)
@@ -2658,6 +2670,8 @@ WHAT_TEXT = {
     "account_unlock": lambda o: tr("unlocked the account {account}", account=_o(o, "account")),
     "sudo_change": lambda o: tr("changed the sudo rules in {path}", path=_o(o, "path")),
     "sudo": lambda o: tr("ran with sudo: {command}", command=_o(o, "command")),
+    "ssh_out": lambda o: tr("went with ssh to many different machines") if o.get("host") == "*" else
+    tr("went with ssh to {host}", host=_o(o, "host")),
     "su": lambda o: tr("switched to {account} with su", account=_o(o, "account")),
     "container_start": lambda o: tr("started the container {container} ({image})", container=_o(o, "container"),
                                     image=_o(o, "image")),
@@ -3377,6 +3391,7 @@ CHAT_KINDS = (("package_", N_("packages")), ("exec_file", N_("programs no packag
               ("loginuid_", N_("accounts")), ("group_", N_("group memberships")),
               ("password_", N_("passwords")), ("sudo_change", N_("sudo rules")), ("sudo", N_("commands as root")),
               ("su", N_("commands as root")), ("container_", N_("containers")),
+              ("ssh_out", N_("machines it went to with ssh")),
               ("many", N_("actions counted without detail")))
 CHAT_DAYS = 7
 

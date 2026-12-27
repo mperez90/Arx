@@ -696,6 +696,8 @@ INTERNAL_KINDS = {"log_epoch": N_("public seal of the log"), "pkg_manifest_seale
                   "boot_sealed": N_("what starts this server"),
                   "maintainers_pinned": N_("maintainer keys"), "maintainers_rotated": N_("maintainer keys"),
                   "log_rotated": N_("log rotation"), "log_compacted": N_("log compaction"),
+                  "log_keep_rule": N_("log retention rule"), "log_seal_bound": N_("log seal"),
+                  "log_seal_gap": N_("log seal"),
                   "vaccine_applied": N_("vaccines"), "valuable_budget_sealed": N_("valuable trees' budgets")}
 RECENT_TAIL_BYTES = 512 * 1024
 

@@ -29,6 +29,7 @@ sobrescribir la llave no garantiza que el bloque viejo desaparezca del disco.
 """
 from __future__ import annotations
 
+import base64
 import collections
 import errno
 import hashlib
@@ -36,6 +37,7 @@ import hmac
 import itertools
 import json
 import os
+import re
 import secrets
 import sys
 import threading
@@ -223,6 +225,10 @@ def _advance(st: dict, body: dict) -> None:
         st["keep_seq"] = st["seq"]   # B3: hasta aquí lo llevó un Arx que sabe de `keep` (otra versión no lo mueve)
     if _hot(body):
         st["hot_seq"] = st["seq"]
+    if isinstance(body[FIELD].get("fs_tree"), str):
+        st["fs_tree"] = body[FIELD]["fs_tree"]     # 0.1.3 (fsseal): esta cadena ya tiene llaves por línea, y cuáles
+    if body.get("kind") == "log_rekey" and type(body.get("from_ep")) is int:
+        st["rekey_line"] = [st["seq"], body["from_ep"]]     # 0.1.3: dicho que desde esa época la llave es otra
 
 
 def mac_of(key: bytes, body: dict) -> str:
@@ -305,14 +311,21 @@ class _Remote:
 
 
 REMOTE = _Remote()
+_tree_seen = threading.local()     # what `append` reads once while it runs in this thread with the lock of the log: the tree
+#                                    of the file (not longer: its keys may be spent by then) and who holds the keys
 _GATE_STATE: dict = {"at": float("-inf"), "st": None}   # what the gate said of its keys in this append (lc_state)
 GATE_STATE_S = 1.0
 
 
 def _held() -> bool:
-    """Do the keys of the log live with the gate (and not here)? gatesign.held."""
-    from arx.modules import gatesign
-    return gatesign.held()
+    """Do the keys of the log live with the gate (and not here)? gatesign.held, asked once while `append` runs."""
+    got = getattr(_tree_seen, "held", None)
+    if got is None:
+        from arx.modules import gatesign
+        got = gatesign.held()
+        if getattr(_tree_seen, "on", False):
+            _tree_seen.held = got
+    return got
 
 
 def _gate_state(fresh: bool = False) -> dict:
@@ -360,7 +373,7 @@ def _read_key_file() -> tuple[int, bytes] | None:
 # con el que sustituye, si lo hay), lo último escrito se guarda en memoria («written»: lo repone si desaparece con el
 # gate en marcha), solo se escribe en su sitio en un fichero que el conjunto guarda («listed») y el de antes se suelta
 # del conjunto al sustituirlo («released»)
-_KEY_HOOKS: dict = {"new": None, "written": None, "listed": None, "set": None, "retire_later": None}
+_KEY_HOOKS: dict = {"new": None, "written": None, "listed": None, "set": None, "retire_later": None, "room": None}
 
 
 def _ours(fd: int) -> bool:
@@ -480,6 +493,174 @@ def _write_key(ep: int, key: bytes, fresh: bool = False) -> None:
     finally:
         os.close(fd)
     _key_file_written(_key_path(), data)     # en su sitio: el fichero ya estaba (no es uno que haya hecho el gate)
+
+
+# ── las llaves por línea (0.1.3 · fsseal) ────────────────────────────────────
+_datasync = getattr(os, "fdatasync", os.fsync)
+TREE_MAX = 256 * 1024
+
+
+def _tree_path() -> Path:
+    return config.state_dir() / "logchain.tree"
+
+
+def _tree_room() -> bool:
+    """Is there a tree, or room for its file in the gate's pinned set? A set kept from a version that had no such file
+    (until the next reboot) may have none: the lines keep their epoch seal and the tree starts with the first one that
+    finds room."""
+    return _KEY_HOOKS["room"] is None or os.path.lexists(_tree_path()) or bool(_KEY_HOOKS["room"]())
+
+
+def _tree_read():
+    """(the tree or None, the bytes of its file): None if there is none or it cannot be read as a whole one. A file the
+    kernel does not let this process open is not a missing one (PermissionError)."""
+    from arx.modules import fsseal
+    known = getattr(_tree_seen, "tree", None)
+    if known is not None:
+        return known
+    try:
+        fd = os.open(_tree_path(), os.O_RDONLY | NOFOLLOW | CLOEXEC)
+    except PermissionError:
+        raise
+    except OSError:
+        return None, b""
+    try:
+        raw = os.read(fd, TREE_MAX)
+    finally:
+        os.close(fd)
+    tree = fsseal.Tree.load(raw)
+    if getattr(_tree_seen, "on", False):
+        _tree_seen.tree = (tree, raw)
+    return tree, raw
+
+
+def _tree_write(tree, was: bytes, fresh: bool = False) -> None:
+    """The tree in its place, on disk before any seal made with it is handed over. `was`: what its file holds. The first
+    sector (the nodes that change with every line, and where the log is) goes to disk on its own when the nodes of the
+    others change too: a cut leaves a tree that can be read, the one of before or this one."""
+    from arx.modules import fsseal
+    _tree_seen.tree = None                  # what was read is not that file any more
+    data, path = tree.dump(), _tree_path()
+    fd = None if fresh or not was else _key_file_open(path)
+    if fd is None:
+        _key_file_new(path, data)
+        return
+    try:
+        if os.fstat(fd).st_mode & 0o7777 != 0o600:
+            os.fchmod(fd, 0o600)
+        if data[fsseal.SECTOR:fsseal.REST] != was[fsseal.SECTOR:fsseal.REST]:
+            os.pwrite(fd, data[:fsseal.SECTOR], 0)
+            _datasync(fd)
+        os.pwrite(fd, data, 0)
+        if os.fstat(fd).st_size != len(data):
+            os.ftruncate(fd, len(data))
+        _datasync(fd)
+    finally:
+        os.close(fd)
+    _key_file_written(path, data)
+
+
+def _tree_seal(cid: str, k: tuple, st: dict, items: list) -> tuple[list[dict], dict]:
+    """The seals of these lines (the next ones of `st`), each with its own key: the keys are spent on disk first. And
+    where the tree is now (fsseal.Tree.info)."""
+    from arx.modules import fsseal
+    tree, was = _tree_read()
+    _tree_seen.tree = None                  # sealing moves it: what was read is not that file any more
+    old = tree.tid if tree is not None else None
+    tree, chains, changed = fsseal.seal(tree, secrets.token_bytes(32), cid, k[0], k[1], st, items)
+    if changed:
+        _tree_write(tree, was, fresh=tree.tid != old)
+    return chains, tree.info()
+
+
+def _tree_info(st: dict, k: tuple) -> dict | None:
+    """Where the per-line keys are: {} if there are none yet for this chain; None if who seals does not know them (the
+    gate of an earlier version)."""
+    if k[1] is REMOTE:
+        info = _gate_state().get("fs")
+        if not isinstance(info, dict):
+            return None
+    else:
+        tree, _raw = _tree_read()
+        info = tree.info() if tree is not None else {}
+    return info if info.get("cid") == st.get("id") else {}
+
+
+def _tree_ask(path: Path, st: dict, info: dict) -> dict | None:
+    """The lines an earlier version sealed without the per-line seal after the last one that has it: {from, to, n, prev}
+    (fsseal), or None if they do not follow what the tree sealed."""
+    known = {info["seq"]: info["head"], **{info["seq"] + 1 + i: h for i, h in enumerate(info["heads"])}}
+    known[info["seq"] + info["count"]] = info["last"]
+    n = 0
+    for p in [path, *reversed(rotated_files(path))]:
+        at, after, first = None, 0, None
+        with open(p, "rb") as f:
+            for raw in f:
+                obj = parse(raw)
+                chain = (obj or {}).get(FIELD)
+                if not isinstance(chain, dict) or type(chain.get("seq")) is not int:
+                    continue
+                seq = chain["seq"]
+                first = seq if first is None else first
+                if known.get(seq) is not None and head_of(obj) == known[seq]:
+                    at, after = seq, 0
+                    continue
+                if at is None and "fs" not in chain and known.get(seq - 1) is not None and \
+                        chain.get("prev") == known[seq - 1]:
+                    at, after = seq - 1, 0
+                after += 1
+        n += after
+        if at is not None:
+            return {"from": at + 1, "to": st["seq"], "n": n, "prev": known[at]} if n else None
+        if first is not None and first <= info["seq"]:
+            return None
+    return None
+
+
+def _tree_need(path: Path, st: dict, k: tuple, entry: dict | None, tampers: list,
+               pieces: list | tuple = ()) -> list[tuple[dict, dict | None]]:
+    """What the log has to say before its next line because the per-line keys are not where the log is. `pieces`: what the
+    cut left of a line, already set aside (_set_aside)."""
+    from arx.modules import fsseal
+    info = _tree_info(st, k)
+    if info is None:
+        return []
+    if not info:
+        if not st.get("fs_tree"):
+            return []                    # the log of an earlier version, or a new one: its tree starts with this line
+        return [(_tamper(tr("the file with the per-line keys of the incident log disappeared or was changed"), st,
+                         {"tree": st["fs_tree"]}), None)]
+    rel, n = fsseal.relation(info, st["seq"], st["head"])
+    if rel == "gap":
+        if tampers or (entry is None and config.unwritable().get("since") is not None):
+            return []
+        # the check of every minute writes it too: until it is said, the keys do not move and the lines that follow would
+        # not be the next ones for the tree
+        what = tr("{n} line(s) were sealed and did not reach the incident log (the write was cut: a power "
+                  "failure, a stop or a full disk); the log goes on with the next key", n=n) if not pieces else \
+            tr("{n} line(s) were sealed and did not reach the incident log whole (the write was cut: a power "
+               "failure, a stop or a full disk); the piece that was left is kept in {file} and the log goes on with "
+               "the next key", n=n, file=PIECES)
+        return [(normalize({
+            "at": _now_iso(), "kind": fsseal.GAP, "sev": "info", "fp_key": fsseal.GAP, "lines": n,
+            **({"pieces": _named(pieces)} if pieces else {}), "detail": what}), None)]
+    if rel == "behind":
+        return [(_tamper(tr("the last {n} line(s) of the incident log are missing: Arx had sealed and written up to "
+                            "line {b}, and the log and its state end at line {a}", n=n, a=st["seq"],
+                            b=info["seq"] + info["count"]), st,
+                         {"missing": n, "from": st["seq"] + 1, "sealed": info["seq"] + info["count"]}), None)]
+    if rel == "ahead":
+        if entry is None and config.unwritable().get("since") is not None:
+            return []
+        ask = _tree_ask(path, st, info)
+        if ask is None:
+            return [(_tamper(tr("the incident log has lines without a per-line seal that do not follow the last one "
+                                "Arx sealed"), st, {"sealed": info["seq"] + info["count"]}), None)]
+        return [(normalize({
+            "at": _now_iso(), "kind": fsseal.BOUND, "sev": "info", "fp_key": fsseal.BOUND, "lines": ask["n"],
+            "detail": tr("{n} line(s) of the incident log were written by an earlier version of Arx, without a "
+                         "per-line seal: this line binds them to the chain", n=ask["n"])}), {"fs_bound": ask})]
+    return []
 
 
 # ── el sello público (L3-2) ──────────────────────────────────────────────────
@@ -976,8 +1157,15 @@ def _maybe_evolve(st: dict, k: tuple[int, bytes], now: float) -> tuple[int, byte
     return k
 
 
+def _state_named() -> None:
+    """The state on disk is the last one written: the lines after it carry the seal of the key of now, and with the next
+    key they could not be told from someone else's."""
+    config._fsync_dir(_state_path().parent)
+
+
 def _evolve_key(k: tuple, kd2, head: str) -> tuple:
     """The key of the next epoch, written over this one in its place (by the gate, if it holds it)."""
+    _state_named()
     ep, key = k
     if key is REMOTE:
         from arx.modules import gatesign
@@ -989,6 +1177,20 @@ def _evolve_key(k: tuple, kd2, head: str) -> tuple:
     key = step_key(key, ep, kd2, head)
     _write_key(ep + 1, key)
     return ep + 1, key
+
+
+def _once_written(do) -> bool:
+    """What goes after a line that is already in the log: if it cannot be done now (the gate does not answer, the disk),
+    the line is not reported as unwritten, or whoever sends it would write it again. The next write, or the check of
+    every minute, does it (_reconcile_sign, _retention_due). False if it was left for them."""
+    try:
+        do()
+        return True
+    except Exception as e:  # noqa: BLE001 - solo lo que no contesta o no cabe: lo demás es un fallo y se dice
+        if not isinstance(e, OSError) and not _gate_silent(e):
+            raise
+        _gate_changed()
+        return False
 
 
 def _may_move_keys() -> bool:
@@ -1023,9 +1225,35 @@ def _rekey_delivered(ep: int) -> bool:
         return True
 
 
+def _rekey_told(st: dict, k: tuple) -> bool:
+    """Is the last line of the log the one that says the next epoch has another key? (then it can change)"""
+    return k[1] is REMOTE and st.get("rekey_line") == [st.get("seq"), k[0] + 1]
+
+
+def _rekey_line(k: tuple) -> dict:
+    """The line that says it, sealed with the key it replaces. It goes on its own and to disk, with its state, before the
+    key changes: a cut in between leaves the key of now, and whoever writes next completes the change."""
+    return normalize({"at": _now_iso(), "kind": "log_rekey", "sev": "info", "from_ep": k[0] + 1, "fp_key": "log_rekey",
+                      "detail": tr("the incident log key is replaced from epoch {ep} on by one only Arx's gate has held; "
+                                   "the witnesses receive it over their pinned channel", ep=k[0] + 1)})
+
+
+def _rekey_done(st: dict, k: tuple, now: float) -> None:
+    """The state after the change (or after a cut between the change and its state)."""
+    at = st.get("rekey_line")
+    st.update(ep_at=now, ep_seq=at[0] if isinstance(at, list) else st["seq"], ep=k[0], rekey_ep=k[0])
+
+
+def _rekey_unnoted(st: dict, k: tuple) -> bool:
+    at = st.get("rekey_line")
+    return k[1] is REMOTE and isinstance(at, list) and at[1:] == [k[0]] and st.get("rekey_ep") != k[0] and \
+        (_GATE_STATE.get("st") or {}).get("rekey") is False
+
+
 def _rekey(k: tuple) -> tuple:
     """The key of the next epoch is a new one the gate makes (not derived from this one)."""
     from arx.modules import gatesign
+    _state_named()
     r = gatesign.ask("lc_rekey", ep=int(k[0]))
     _gate_changed()
     if r.get("ep") != k[0] + 1:
@@ -1118,7 +1346,7 @@ def _write_all(fd: int, data: bytes) -> None:
             if n <= 0:
                 raise OSError(errno.ENOSPC, os.strerror(errno.ENOSPC))
             done += n
-        os.fsync(fd)
+        _datasync(fd)
     except OSError:
         try:
             os.ftruncate(fd, pre)
@@ -1134,13 +1362,16 @@ def _seal(entry: dict, st: dict, k: tuple[int, bytes], extra: dict | None = None
     return _seal_all([(entry, extra)], st, k)[0]
 
 
-def _seal_body(entry: dict, st: dict, k: tuple[int, bytes], extra: dict | None = None) -> dict:
-    """The sealed body of `entry` as the next line of the chain (st advances)."""
+def _seal_body(entry: dict, st: dict, k: tuple[int, bytes], extra: dict | None = None, fs=None) -> dict:
+    """The sealed body of `entry` as the next line of the chain (st advances). `fs` seals it first with the line's own
+    key (fsseal); the epoch's seal covers that one too."""
     ep, key = k
     chain = {"seq": st["seq"] + 1, "ep": ep, "prev": st["head"], **(extra or {})}
     if isinstance(st.get("kd2"), int):
         chain["kd2"] = st["kd2"]
     body = {**entry, FIELD: chain}
+    if fs is not None:
+        chain["fs"] = fs(body)
     chain["mac"] = mac_of(key, body)
     _advance(st, body)
     return body
@@ -1158,30 +1389,49 @@ def _said_kept(entry: dict, extra: dict | None) -> dict | None:
 
 def _seal_all(items: list, st: dict, k: tuple) -> list[bytes]:
     """Several lines in a row ([(entry, extra)]): with the key here, one by one; with the gate's, in one request."""
-    items = [(e, _said_kept(e, x)) for e, x in items]
-    if k[1] is not REMOTE:
-        return [_line_bytes(_seal_body(e, st, k, x)) for e, x in items]
     from arx.modules import gatesign
-    sent = [(json.loads(json.dumps(e)), json.loads(json.dumps(x)) if x else None) for e, x in items]
+    items = [(json.loads(json.dumps(e)), json.loads(json.dumps(x)) if x else None)
+             for e, x in ((e, _said_kept(e, x)) for e, x in items)]
     kd2 = st.get("kd2") if isinstance(st.get("kd2"), int) else None
-    r = gatesign.ask("lc_seal", body={"ep": k[0], "seq": st["seq"], "head": st["head"], "kd2": kd2,
-                                      "items": [[e, x] for e, x in sent]})
-    chains = r.get("chains")
-    if not isinstance(chains, list) or len(chains) != len(sent):
+    info = _tree_info(st, k)
+    if k[1] is REMOTE:
+        r = gatesign.ask("lc_seal", body={"ep": k[0], "seq": st["seq"], "head": st["head"], "kd2": kd2,
+                                          "items": [[e, x] for e, x in items],
+                                          **({"id": st["id"]} if info is not None else {})})
+        chains, now = r.get("chains"), r.get("fs")
+        if isinstance(_GATE_STATE["st"], dict) and isinstance(now, dict):
+            _GATE_STATE["st"]["fs"] = now
+    else:
+        chains, _now = _tree_seal(st["id"], k, st, items)
+    if not isinstance(chains, list) or len(chains) != len(items):
         raise gatesign.Unavailable("seal")
     out = []
-    for (e, x), got in zip(sent, chains):
-        # el gate sella lo que se le mandó: la misma cadena que haría este proceso, con su sello
+    for (e, x), got in zip(items, chains):
+        # el gate sella lo que se le mandó: la misma cadena que haría este proceso, con sus sellos
         want = {"seq": st["seq"] + 1, "ep": k[0], "prev": st["head"], **(x or {})}
         if kd2 is not None:
             want["kd2"] = kd2
-        if not isinstance(got, dict) or set(got) != set(want) | {"mac"} or any(got[n] != v for n, v in want.items()) \
-                or not isinstance(got.get("mac"), str):
+        if not _same_chain(got, want, info is not None):
             raise gatesign.Unavailable("seal")
-        body = {**e, FIELD: {**want, "mac": got["mac"]}}
+        body = {**e, FIELD: got}
         _advance(st, body)
         out.append(_line_bytes(body))
     return out
+
+
+def _same_chain(got, want: dict, fs: bool) -> bool:
+    """Is the seal who has the keys gave for this line and nothing else? (`fs`: with the line's own key)"""
+    from arx.modules import fsseal
+    if not isinstance(got, dict) or not isinstance(got.get("mac"), str) or isinstance(got.get("fs"), str) is not fs:
+        return False
+    rest = {n: v for n, v in got.items() if n != "mac" and n not in fsseal.FIELDS}
+    if "fs_tree" in got and rest.get("unsealed") == {} and "unsealed" not in want:
+        del rest["unsealed"]
+    ask, bound = want.get("fs_bound"), got.get("fs_bound")
+    if (ask is None) is not (bound is None) or \
+            (ask is not None and (not isinstance(bound, dict) or {n: bound.get(n) for n in ask} != ask)):
+        return False
+    return rest == {n: v for n, v in want.items() if n != "fs_bound"}
 
 
 def _mac_matches(k: tuple, obj: dict) -> bool:
@@ -1250,19 +1500,116 @@ def _own_gone() -> str:
     return tr("lines Arx wrote unsealed (while its gate was not sealing) were changed or removed before they were bound")
 
 
-def _foreign(fd: int, st: dict, k: tuple[int, bytes], size: int, path=None) -> tuple[list[dict], dict | None]:
+# 0.1.3: el trozo de línea que deja un corte a media escritura. No puede quedarse en el registro (una línea que no se
+# lee es siempre un problema para quien lo verifica) ni perderse: aparte, con su número de bytes y su sha256, que dice
+# la línea sellada siguiente. Lo que trae: "ino" y "start", el sitio que ocupaba; "told", si ya se dijo.
+PIECES = "logchain-pieces.json"
+PIECES_MAX = 16                  # trozos de los que se guarda el número y el sha256
+PIECES_WHOLE = 4                 # y de estos, los últimos, el contenido
+PIECE_MAX = 64 * 1024            # lo que se guarda de cada uno, como mucho
+PIECES_KEPT_S = 90 * 86400.0
+_pieces_look = [True]            # ¿puede haber trozos por decir? (al empezar el proceso, y tras apartar uno)
+
+
+def _pieces_path() -> Path:
+    return config.state_dir() / PIECES
+
+
+def _pieces() -> list[dict]:
+    data = config.read_json(_pieces_path(), {})
+    rows = data.get("pieces") if isinstance(data, dict) else None
+    return [p for p in rows if isinstance(p, dict) and type(p.get("bytes")) is int and isinstance(p.get("sha256"), str)
+            and type(p.get("start")) is int] if isinstance(rows, list) else []
+
+
+def _pieces_save(rows: list[dict]) -> bool:
+    rows = rows[-PIECES_MAX:]
+    rows = [{k2: v for k2, v in p.items() if k2 != "data"} for p in rows[:-PIECES_WHOLE]] + rows[-PIECES_WHOLE:]
+    return config.write_json(_pieces_path(), {"pieces": rows}) is not False
+
+
+def _named(pieces) -> list[dict]:
+    return [{"bytes": p["bytes"], "sha256": p["sha256"]} for p in pieces]
+
+
+def _set_aside(fd: int, start: int) -> None:
+    """El final del registro desde `start` (un trozo sin salto de línea), a su fichero y, con él en el disco, fuera del
+    registro. OSError si no cabe o no se puede: el registro sigue como estaba. Con el cerrojo del registro."""
+    fst = os.fstat(fd)
+    raw = os.pread(fd, fst.st_size - start, start)
+    sha = hashlib.sha256(raw).hexdigest()
+    one = {**_aside_now(time.time()), "ino": fst.st_ino, "start": start, "bytes": len(raw), "sha256": sha,
+           "data": base64.b64encode(raw[:PIECE_MAX]).decode("ascii")}
+    same = ("ino", "start", "sha256")
+    try:
+        kept = _pieces_save([p for p in _pieces() if p.get("told") or any(p.get(x) != one[x] for x in same)] + [one])
+    except OSError as e:
+        config.note_unwritable(_pieces_path(), e)
+        raise
+    if not kept:
+        raise OSError(errno.ENOSPC, os.strerror(errno.ENOSPC))
+    _pieces_look[0] = True
+    if os.fstat(fd).st_size != fst.st_size:
+        raise OSError(errno.EBUSY, os.strerror(errno.EBUSY))     # alguien escribe a la vez, fuera del cerrojo
+    os.ftruncate(fd, start)
+    os.fsync(fd)
+
+
+def _pieces_waiting(ino: int, upto: int) -> list[dict]:
+    """Los trozos apartados que ninguna línea sellada ha dicho aún: `upto`, dónde acaba la última sellada."""
+    return [p for p in _pieces() if not p.get("told") and p.get("ino") == ino and p["start"] >= upto]
+
+
+def _pieces_told(said: list[dict]) -> None:
+    keys = [(p.get("ino"), p["start"], p["sha256"]) for p in said]
+    _pieces_save([{**p, "told": True} if (p.get("ino"), p["start"], p["sha256"]) in keys else p for p in _pieces()])
+
+
+def _pieces_clean(now: float) -> None:
+    """Los trozos de hace más de PIECES_KEPT_S se van (lo que se dijo de ellos sigue en el registro)."""
+    if not os.path.lexists(_pieces_path()):
+        return
+    from arx import obstime
+    with config.locked("logchain"):
+        rows = _pieces()
+        keep = [p for p in rows if type(p.get("at")) is int
+                and obstime.elapsed_for(p.get("mark"), now - p["at"]) < PIECES_KEPT_S]
+        if not keep:
+            treeops.remove(_pieces_path())
+        elif len(keep) != len(rows):
+            _pieces_save(keep)
+
+
+def _tail_start(fd: int, size: int) -> int:
+    """Dónde empieza el trozo sin salto con el que acaba el fichero (`size` si no hay)."""
+    at = size
+    while at > 0:
+        lo = max(0, at - 64 * 1024)
+        cut = os.pread(fd, at - lo, lo).rfind(b"\n")
+        if cut >= 0:
+            return lo + cut + 1
+        at = lo
+        if size - at > MAX_FOREIGN:
+            return size
+    return 0
+
+
+def _foreign(fd: int, st: dict, k: tuple[int, bytes], size: int, path=None) -> tuple[list[dict], dict | None, int]:
     """Bytes que aparecieron tras lo último que Arx anotó. Tres casos:
       · líneas selladas que siguen la cadena con la llave de ahora: Arx las escribió y murió antes de anotar el estado
         (se adoptan);
       · líneas que Arx escribió sin sellar porque la cadena falló (FIELD = {"error": …}): se atan a la siguiente con
         su número y su sha256;
+      · un trozo al final, sin su salto, y las llaves por línea dicen que se gastaron las de unas líneas que no están: un
+        corte a media escritura. El trozo se aparta (_set_aside) y la siguiente dice qué era;
       · cualquier otra cosa: alguien escribió en el registro.
-    Devuelve (manipulaciones, atadura de lo no sellado)."""
-    start = int(st.get("size") or 0)
+    Devuelve (manipulaciones, atadura de lo no sellado, dónde acaba la última línea sellada)."""
+    from arx.modules import fsseal
+    start = upto = int(st.get("size") or 0)
     n = size - start
     if n > MAX_FOREIGN:
         return [_tamper(tr("{n} bytes were added to the incident log by something other than Arx", n=n), st,
-                        {"size": size})], None
+                        {"size": size})], None, upto
     data = os.pread(fd, n, start)
     unsealed, raw_unsealed = 0, hashlib.sha256()
     ep = k[0]
@@ -1283,24 +1630,57 @@ def _foreign(fd: int, st: dict, k: tuple[int, bytes], size: int, path=None) -> t
                 and chain.get("prev") == st["head"] and chain.get("ep") == ep
                 and _mac_matches(k, obj)):
             _advance(st, obj)
+            upto += len(raw) + 1
             continue
+        info = _tree_info(st, k) if partial else None
+        if info and fsseal.relation(info, st["seq"], st["head"])[0] == "gap":
+            try:
+                _set_aside(fd, size - len(raw))
+                continue
+            except OSError as e:
+                if e.errno in (errno.ENOSPC, errno.EDQUOT, errno.EBUSY):
+                    raise                # sin sitio (o alguien escribe a la vez): nada cambió, y se repite después
+                _left_to_guardian(e, path)
         return [_tamper(tr("lines were added to the incident log by something other than Arx"), st,
-                        {"size": size, "line": raw[:200].decode("utf-8", "replace")})], None
+                        {"size": size, "line": raw[:200].decode("utf-8", "replace")})], None, upto
     own = _own_of(path) if path is not None else []
     if own and not _is_subsequence(own, seen_unsealed):
-        return [_tamper(_own_gone(), st, {"size": size, "own": len(own), "found": len(seen_unsealed)})], None
+        return [_tamper(_own_gone(), st, {"size": size, "own": len(own), "found": len(seen_unsealed)})], None, upto
     if unsealed:
-        return [], {"unsealed": {"n": unsealed, "sha256": raw_unsealed.hexdigest()}}
-    return [], None
+        return [], {"unsealed": {"n": unsealed, "sha256": raw_unsealed.hexdigest()}}, upto
+    return [], None, upto
 
 
-def append(path: Path, entry: dict | None, now: float | None = None) -> dict:
+def append(path: Path, entry: dict | None, now: float | None = None, more: list | tuple = ()) -> dict:
     """Escribe `entry` sellada. Si el fichero no es lo que Arx dejó, antes escribe (sellado) lo que encontró. Sin
-    `entry` solo comprueba (el latido, cada minuto): lo que alguien tocó se anota aunque no haya incidentes."""
+    `entry` solo comprueba (el latido, cada minuto): lo que alguien tocó se anota aunque no haya incidentes.
+    `more`: las que van detrás, selladas y escritas de una vez, todas o ninguna; el resultado dice cuántas (`more`: 0 si
+    esta llamada apartó el registro, y entonces quedan por escribir)."""
+    was = getattr(_tree_seen, "on", False)
+    _tree_seen.on = True
+    try:
+        with config.locked("logchain"):
+            for left in (2, 1, 0):
+                info = _append(path, entry, now, more, left)
+                if not info.pop("again", False):
+                    break
+            return info
+    finally:
+        _tree_seen.on = was
+        if not was:
+            _tree_seen.tree = _tree_seen.held = None
+
+
+def _append(path: Path, entry: dict | None, now: float | None, more: list | tuple = (), left: int = 0) -> dict:
+    """One write. `left`: how many more this call can make; {"again": True} asks for one, with `entry` still unwritten (the
+    line that says the key changes goes on its own, and to disk, before the change: _rekey_line)."""
     now = time.time() if now is None else now
     if entry is not None:
         entry = normalize(entry)
         entry.pop(FIELD, None)
+        more = [normalize(e) for e in more]
+        for e in more:
+            e.pop(FIELD, None)
     with config.locked("logchain"):
         fd = os.open(path, os.O_RDWR | os.O_APPEND | os.O_CREAT | NOFOLLOW | CLOEXEC, 0o600)
         try:
@@ -1333,15 +1713,22 @@ def append(path: Path, entry: dict | None, now: float | None = None) -> dict:
                 clean = True
             else:
                 found = {"size": size, "ino": fst.st_ino}
-                expected = int(st.get("size") or 0)
+                expected = upto = int(st.get("size") or 0)
                 if (st.get("ino"), st.get("dev")) != (fst.st_ino, fst.st_dev):
                     tampers.append(_tamper(tr("the incident log was replaced or deleted (another file at its "
                                               "path)"), st, found))
                 elif size < expected:
+                    upto = 0             # un trozo que se apartó de lo que ya estaba anotado se dice con el recorte
                     tampers.append(_tamper(tr("the incident log was cut: it is {a} bytes shorter than Arx left it",
                                               a=expected - size), st, found))
                 elif size > expected:
-                    tampers, extra = _foreign(fd, st, k, size, path)
+                    tampers, extra, upto = _foreign(fd, st, k, size, path)
+                    size = found["size"] = os.fstat(fd).st_size      # sin el trozo que apartó, si lo había
+                    if left and movers and not tampers and extra is None and _rekey_told(st, k):
+                        # la que dice que la llave cambia, sin su estado (un corte): con él en el disco, cambia
+                        st.update(size=size, ino=fst.st_ino, dev=fst.st_dev)
+                        if _save_state_or_raise(st):
+                            return {"again": True}
                 else:
                     last = parse(_last_line(fd, size) or b"")
                     own = _own_of(path)
@@ -1361,25 +1748,35 @@ def append(path: Path, entry: dict | None, now: float | None = None) -> dict:
                 tampers += _check_rotated(st, path)
                 rot_dirty = json.dumps(st.get("rotated"), sort_keys=True) != listed
             before = (st.get("seq"), st.get("ep_at"))
-            if st.get("seq") == seq_loaded and movers:
+            if movers and not restarted and _rekey_unnoted(st, k):
+                _rekey_done(st, k, now)      # un corte entre el cambio de la llave y su estado
+            # 0.1.3 (fsseal): lo que hay que decir antes de seguir si las llaves por línea no van donde el registro
+            fresh = restarted or st.get("seq") == -1
+            pieces = [] if fresh or not (extra is not None or _pieces_look[0]) else _pieces_waiting(fst.st_ino, upto)
+            need = [] if fresh else _tree_need(path, st, k, entry, tampers, pieces)
+            if pieces and not (entry is None and config.unwritable().get("since") is not None):
+                first = [e for e in [x for x, _x in need] + tampers if e.get("kind") in ("log_tamper", "log_seal_gap")]
+                if not first:
+                    tampers.append(_tamper(tr("the incident log ended in the middle of a line Arx had not sealed; the "
+                                              "piece is kept in {file}", file=PIECES), st, {"pieces": _named(pieces)}))
+                elif first[0]["kind"] == "log_tamper":
+                    first[0]["found"] = {**first[0]["found"], "pieces": _named(pieces)}
+            clean = clean and not need and not tampers
+            announce = False
+            if st.get("seq") == seq_loaded and movers and not need:
                 # sin líneas selladas propias por anotar (04-A1): si se acaban de adoptar, la llave avanzaría desde una
                 # cabeza que el estado del disco aún no tiene, y si el estado no cabe, la siguiente escritura las haría
                 # pasar por ajenas. Las sin sellar no cuentan (no llevan sello; las ata la siguiente sellada)
-                if clean and not tampers and k[1] is REMOTE and _rekey_wanted():
+                if clean and _rekey_told(st, k) and (_GATE_STATE.get("st") or {}).get("rekey") is True:
+                    k = _rekey(k)            # dicho y en el disco: ahora sí
+                    _rekey_done(st, k, now)
+                elif clean and left and k[1] is REMOTE and _rekey_wanted():
                     # 0.1.2 (gatesign): una llave del registro que no nació en el gate (la escribió `arx setup` antes del
                     # servicio, o un Arx anterior): la línea que lo dice va sellada con ella y, desde la época siguiente,
                     # otra que solo ha tenido el gate. Los testigos la reciben por su canal fijado, en el latido
-                    out += _seal_all([(normalize({"at": _now_iso(), "kind": "log_rekey", "sev": "info",
-                                                  "from_ep": k[0] + 1, "fp_key": "log_rekey",
-                                                  "detail": tr("the incident log key is replaced from epoch {ep} on by "
-                                                               "one only Arx's gate has held; the witnesses receive "
-                                                               "it over their pinned channel", ep=k[0] + 1)}),
-                                       extra)], st, k)
-                    extra = None
-                    k = _rekey(k)
-                    st.update(ep_at=now, ep_seq=st["seq"], ep=k[0], rekey_ep=k[0])
+                    announce = True
                 ep_before = k[0]
-                k = _maybe_evolve(st, k, now)
+                k = k if announce else _maybe_evolve(st, k, now)
                 if k[0] != ep_before and clean and not tampers:   # L3-2: cerrar la época activa con su certificado
                     # B3: lo que firma, rehecho desde el registro (desde su último certificado), no desde el estado: una
                     # versión anterior que escribió entre medias no movía `keep`
@@ -1392,7 +1789,7 @@ def append(path: Path, entry: dict | None, now: float | None = None) -> dict:
                         if cert["cert"].get("start") and not st.get("pk0"):
                             st.update(pk0=cert["cert"]["next"], pk0_seq=st["seq"] + 1, pk0_head=st["head"])
             st.setdefault("month", time.strftime("%Y-%m", time.gmtime(now)))
-            rotate = (entry is not None and clean and not out and extra is None and not tampers
+            rotate = (entry is not None and clean and not out and extra is None and not tampers and not announce
                       and _rotation_due(st, size, now))
             if rotate and "keep" in st and _keep_stale(st):
                 # el fichero nuevo empieza con el `keep` de este: rehecho antes de apartarlo
@@ -1405,10 +1802,24 @@ def append(path: Path, entry: dict | None, now: float | None = None) -> dict:
                 info = _rotate(path, fd, st, k, entry, now, pre=[normalize(c) for c in certs])
                 if info is not None:
                     return info
-            todo = [normalize(c) for c in certs] + list(tampers) + ([entry] if entry is not None else [])
+                need = _tree_need(path, st, k, entry, tampers)    # lo sellado para el fichero nuevo no llegó a usarse
+            if announce:
+                entry, more = None, ()       # va detrás, en otra escritura
+            room = -1
+            todo = need + [(x, None) for x in [normalize(c) for c in certs] + list(tampers)
+                           + ([_rekey_line(k)] if announce else [entry, *more] if entry is not None else [])]
             if todo:   # 0.1.2 (gatesign): con la llave del gate, todas en una sola petición
-                out += _seal_all([(x, extra if i == 0 else None) for i, x in enumerate(todo)], st, k)
+                if extra is not None:
+                    todo[0] = (todo[0][0], {**extra, **(todo[0][1] or {})})
+                # el sitio, antes de gastar sus llaves (fsseal): un disco que sigue lleno no gasta más en cada intento
+                room = sum(map(len, out)) + _seal_room(todo)
+                if _sealed_unwritten(st, k):
+                    _probe_state(st)
+                if not _reserve(fd, size, room):
+                    raise OSError(errno.ENOSPC, tr("no room to note where the incident log ends"))
+                out += _seal_all(todo, st, k)
                 extra = None
+            tampers += [e for e, _x in need if e.get("kind") == "log_tamper"]
             info = {"seq": st["seq"], "head": st["head"], "ep": k[0], "id": st["id"], "tamper": bool(tampers)}
             if extra is not None and isinstance(extra.get("unsealed"), dict):
                 info["unsealed_waiting"] = extra["unsealed"].get("n")
@@ -1424,10 +1835,12 @@ def append(path: Path, entry: dict | None, now: float | None = None) -> dict:
                     # la volvería a avanzar); el tamaño no se mueve, para que la próxima sellada las ate
                     saved = _load_state()
                     saved["ep_at"] = st["ep_at"]
-                    for k2 in ("ep_seq", "kd2"):
+                    for k2 in ("ep_seq", "kd2", "ep", "rekey_ep"):
                         if k2 in st:
                             saved[k2] = st[k2]
                     _save_state(saved)
+                if not pieces:
+                    _pieces_look[0] = False
                 return info
             # el estado nuevo, preparado ANTES de la línea (en el .arx-tmp, con fsync): si no cabe, la línea no se añade
             # (antes se añadía y se deshacía con ftruncate, que el núcleo niega a una orden sobre el registro). Un corte
@@ -1435,6 +1848,8 @@ def append(path: Path, entry: dict | None, now: float | None = None) -> dict:
             # escritura la adopta (_foreign), sin decir que la tocó nadie
             data = b"".join(out)
             pre = os.fstat(fd).st_size
+            if pre == size and len(data) <= room:
+                room = 0                 # ya reservado
             st.update(size=pre + len(data), ino=fst.st_ino, dev=fst.st_dev)
             try:
                 ready = config.prepare_json(_state_path(), st)
@@ -1442,7 +1857,7 @@ def append(path: Path, entry: dict | None, now: float | None = None) -> dict:
                 if config.note_unwritable(_state_path(), e):
                     raise OSError(errno.ENOSPC, tr("no room to note where the incident log ends")) from e
                 raise
-            if not _reserve(fd, pre, len(data)):
+            if room and not _reserve(fd, pre, len(data)):
                 ready.discard()          # sin sitio para la línea entera: nada, y ningún trozo que deshacer
                 raise OSError(errno.ENOSPC, tr("no room to note where the incident log ends"))
             try:
@@ -1457,19 +1872,49 @@ def append(path: Path, entry: dict | None, now: float | None = None) -> dict:
                 _save_state_or_raise(st)
             else:
                 try:
-                    ready.commit()
+                    # el nombre nuevo no va al disco en cada línea: tras un corte puede volver un estado de unas líneas
+                    # antes, y las que faltan se adoptan (encadenan y llevan el sello de la llave de ahora). Antes de
+                    # cambiar esa llave, sí (_state_named)
+                    ready.commit(sync=bool(certs or tampers or restarted or announce))
                 except OSError as e:     # la línea ya está y encadena: la siguiente la adopta
                     config.note_unwritable(_state_path(), e)
             config._note_written(path)   # el registro vuelve a caber (para «disco lleno», por ruta)
             _own_unsealed[:] = [x for x in _own_unsealed if x[0] != str(path)]   # G4: atadas por lo de ahora
             if certs:
-                _promote_sign(certs)
+                # el certificado escrito anuncia la llave siguiente: si no se promueve ahora, la próxima escritura
+                _once_written(lambda: _promote_sign(certs))
                 _skeleton_add([parse(x) for x in out if b'"log_epoch"' in x])
+            if pieces:
+                _once_written(lambda: _pieces_told(pieces))
+            _pieces_look[0] = False
             appended.notify()
             return {"seq": st["seq"], "head": st["head"], "ep": k[0], "id": st["id"],
-                    "tamper": bool(tampers) or restarted}
+                    "tamper": bool(tampers) or restarted, "more": len(more), **({"again": True} if announce else {})}
         finally:
             os.close(fd)
+
+
+def _sealed_unwritten(st: dict, k: tuple) -> bool:
+    """Did the last write end after sealing and before its lines were there? (or does this process know of a full disk)"""
+    from arx.modules import fsseal
+    info = _tree_info(st, k)
+    return bool(info) and fsseal.relation(info, st["seq"], st["head"])[0] == "gap" or \
+        config.unwritable().get("since") is not None
+
+
+def _probe_state(st: dict) -> None:
+    """Room for the state, before spending the keys of the next lines. ENOSPC if there is none."""
+    try:
+        config.prepare_json(_state_path(), st).discard()
+    except OSError as e:
+        if config.note_unwritable(_state_path(), e):
+            raise OSError(errno.ENOSPC, tr("no room to note where the incident log ends")) from e
+        raise
+
+
+def _seal_room(todo: list) -> int:
+    """What these lines take in the log at most, with their seals."""
+    return sum(len(json.dumps(e)) + (len(json.dumps(x)) if x else 0) + 1024 for e, x in todo)
 
 
 FALLOC_FL_KEEP_SIZE = 1
@@ -1504,14 +1949,39 @@ def _save_state_or_raise(st: dict) -> bool:
         raise
 
 
+def _left_to_guardian(e: OSError, path) -> None:
+    """Fuera del servicio, con los árboles de Arx guardados, quitar el trozo del final solo puede el guardián, que lo hace en
+    su vuelta de cada minuto. Una orden no escribe detrás de él: lanza (como con el cerrojo ocupado) y se repite."""
+    if e.errno in (errno.EPERM, errno.EACCES) and not config.in_service():
+        raise config.NotYet(e.errno, tr("the incident log ends in the middle of a line, and Arx's guardian puts it in "
+                                        "order within a minute: repeat the command then"), str(path or "")) from e
+
+
+def _whole_tail(fd: int, path=None) -> bool:
+    """¿Acaba el registro en una línea entera? Un trozo (un corte a media escritura) se aparta: la línea que se añade ahora
+    no puede ir pegada a él, y la sellada siguiente dice qué era. False si no se pudo apartar."""
+    if not _needs_nl(fd, os.fstat(fd).st_size):
+        return True
+    try:
+        with config.locked("logchain"):       # con él, nadie está a media escritura
+            size = os.fstat(fd).st_size
+            start = _tail_start(fd, size)
+            if start < size:
+                _set_aside(fd, start)
+            return not _needs_nl(fd, start)
+    except OSError as e:                      # ni sitio ni permiso, o el cerrojo no llega: empieza en una línea nueva
+        _left_to_guardian(e, path)
+        return not _needs_nl(fd, os.fstat(fd).st_size)
+
+
 def append_unsealed(path: Path, entry: dict, error: str) -> None:
     """Si la cadena falla, el incidente se escribe igual (perderlo es peor) y la siguiente línea sellada lo ata."""
     entry = normalize(entry)
     entry[FIELD] = {"error": str(error)[:200]}
     line = _line_bytes(entry)
-    fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT | NOFOLLOW | CLOEXEC, 0o600)
+    fd = os.open(path, os.O_RDWR | os.O_APPEND | os.O_CREAT | NOFOLLOW | CLOEXEC, 0o600)
     try:
-        _write_all(fd, line)
+        _write_all(fd, (b"" if _whole_tail(fd, path) else b"\n") + line)
     finally:
         os.close(fd)
     if config.in_service() and len(_own_unsealed) < OWN_UNSEALED_MAX:
@@ -1894,11 +2364,13 @@ def _flush(path: Path) -> int:
         if from_spool:
             e, line = x["entry"], _spool_line(x)
         else:
-            e = item["entry"]
-            line = {**e, "late": True, "late_s": int(max(0, time.time() - item["when"]))}
-            if item["n"] > 1:
-                line.update(repeats=item["n"],
-                            last_at=datetime.fromtimestamp(item["last"], timezone.utc).isoformat(timespec="seconds"))
+            e, line = item["entry"], _late_line(item)
+            if x is None:                      # solo queda la cola: varias a la vez, si caben en una escritura
+                done = _flush_batch(path)
+                written_n += len(done)
+                serious = serious or any(_rank(e) >= _SEV_ORDER["high"] for e in done)
+                if done:
+                    continue
         if not _append_late(path, line):
             break
         if from_spool:
@@ -1918,6 +2390,51 @@ def _flush(path: Path) -> int:
     if serious:
         written.set()
     return written_n
+
+
+BATCH_LINES = 32                 # de la cola, en una escritura: un corte a mitad no pierde más que estas
+BATCH_BYTES = 64 * 1024
+
+
+def _late_line(item: dict) -> dict:
+    line = {**item["entry"], "late": True, "late_s": int(max(0, time.time() - item["when"]))}
+    if item["n"] > 1:
+        line.update(repeats=item["n"],
+                    last_at=datetime.fromtimestamp(item["last"], timezone.utc).isoformat(timespec="seconds"))
+    return line
+
+
+def _flush_batch(path: Path) -> list[dict]:
+    """Las primeras de la cola en una sola escritura (0.1.3, fsseal: una petición de sello y un estado para todas): lo que
+    se escribió, ya fuera de la cola. Vacío si hay una sola o si no se pudo: entonces, de una en una, como siempre."""
+    items, lines, room = [], [], BATCH_BYTES
+    with _queue_lock:
+        for item in itertools.islice(_queue, BATCH_LINES):
+            line = _late_line(item)
+            room -= len(json.dumps(line, default=str))
+            if room < 0:
+                break
+            items.append(item)
+            lines.append(line)
+    if len(items) < 2:
+        return []
+    try:
+        got = append(path, lines[0], more=lines[1:])
+    except Exception:  # noqa: BLE001 - la de una en una dice por qué y decide si esperar o escribir sin sellar
+        return []
+    items = items[:1 + int(got.get("more") or 0)]
+    with _queue_lock:
+        for item in items:
+            if _qindex.get(item["key"]) is item:
+                _qindex.pop(item["key"])
+            if _queue and _queue[0] is item:
+                _queue.popleft()
+            else:                         # mientras se escribía salió alguna para hacer sitio
+                for i, other in enumerate(_queue):
+                    if other is item:
+                        del _queue[i]
+                        break
+    return [x["entry"] for x in items]
 
 
 def _spool_seq(x: dict) -> int:
@@ -2001,7 +2518,8 @@ COMPACT_KEEP_BYTES = 256 * 1024 * 1024
 COMPACT_KEEP_KINDS_FIRST = frozenset({"log_chain_restart", "log_tamper", "log_epoch", "log_rotated", "log_compacted",
                                       "witness_paired", "upgrade_permit", "upgrade_permit_used", "upgrade_refused",
                                       "pkg_manifest_sealed", "self_tamper", "gate_restart", "trusttime_mark"})
-COMPACT_KEEP_KINDS = COMPACT_KEEP_KINDS_FIRST | {"log_rekey", "valuable_budget_sealed", "kernel_switch", "boot_sealed"}
+COMPACT_KEEP_KINDS = COMPACT_KEEP_KINDS_FIRST | {"log_rekey", "valuable_budget_sealed", "kernel_switch", "boot_sealed",
+                                                 "log_seal_gap", "log_seal_bound", "log_keep_rule"}
 _rot_backoff: dict = {"until": 0.0, "fails": 0}
 _early_removals: list[dict] = []   # para vitals: borrados de la retención antes de RETENTION_EARLY_DAYS
 
@@ -2442,33 +2960,46 @@ def _rotate(path: Path, fd: int, st: dict, k: tuple[int, bytes], entry: dict, no
     rotated = _next_rotated_name(path, draft, now)
     tmp = path.with_name(f".{path.name}.rot.{os.getpid()}.{secrets.token_hex(4)}")
     cont = {"id": st["id"], "file": rotated.name, "bytes": size, "sha256": _sha_of(fd, size)}
+    # 0.1.3 (fsseal): qué tramo se aparta y de cuándo es, sellado: con eso se comprueba después la retención
+    first_seq, last_at = _span_of(path)
+    cont.update({k2: v for k2, v in (("seq_from", first_seq), ("seq_to", st["seq"]),
+                                     ("at", None if last_at is None else int(min(last_at, now))),
+                                     ("head", st["head"])) if v is not None})
+    draft["aside"] = {**(st.get("aside") or {}), rotated.name: _aside_now(now)}
     todo = [*(pre or []), entry]   # L3-2: los cierres de época pendientes, delante (el primero lleva `cont`)
-    line = b"".join(_seal_all([(todo[0], {"cont": cont})] + [(e, None) for e in todo[1:]], draft, k))
-    linked = False
+    todo = [(todo[0], {"cont": cont}), *((e, None) for e in todo[1:])]
+    linked, line = False, b""
     try:
         tfd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | NOFOLLOW | CLOEXEC, 0o600)
         try:
+            # 0.1.3 (fsseal): el sitio y el nombre del apartado, antes de gastar las llaves de estas líneas
+            if not _reserve(tfd, 0, _seal_room(todo)):
+                raise OSError(errno.ENOSPC, os.strerror(errno.ENOSPC))
+            os.link(path, rotated, follow_symlinks=False)
+            linked = True
+            line = b"".join(_seal_all(todo, draft, k))
             _write_all(tfd, line)
             os.fsync(tfd)      # el estado que lo nombra sí va al disco ahora: el fichero, antes
             tst = os.fstat(tfd)
         finally:
             os.close(tfd)
-        os.link(path, rotated, follow_symlinks=False)
-        linked = True
         config._fsync_dir(path.parent)
         pending = {**st, "rot_n": draft["rot_n"],
                    "rotating": {"ino": tst.st_ino, "dev": tst.st_dev, "size": tst.st_size,
                                 "seq": draft["seq"], "head": draft["head"], "file": rotated.name,
-                                **{k2: draft[k2] for k2 in ("keep", "keep_seq", "keep_start", "hot_seq") if k2 in draft}}}
+                                **{k2: draft[k2] for k2 in ("keep", "keep_seq", "keep_start", "hot_seq", "fs_tree", "aside")
+                                   if k2 in draft}}}
         if not _save_state_or_raise(pending):
             raise OSError(errno.ENOSPC, os.strerror(errno.ENOSPC))
         os.replace(tmp, path)
-    except OSError:
+    except Exception as err:
         for leftover in ([tmp] + ([rotated] if linked else [])):
             try:
                 treeops.remove(leftover, missing_ok=False)
             except OSError:
                 pass
+        if not isinstance(err, OSError):
+            raise                          # quien sella no contestó: la línea sigue su camino de siempre
         if st.get("rotating"):
             st.pop("rotating", None)
         _save_quietly(st)
@@ -2495,11 +3026,11 @@ def _rotate(path: Path, fd: int, st: dict, k: tuple[int, bytes], entry: dict, no
     if pre:
         # la llave anunciada pasa a ser la de ahora ANTES de la retención (que escribe su propia línea: con la
         # siguiente aún pendiente, esa escritura la descartaba y la cadena pública quedaba rota)
-        _promote_sign(pre)
+        _once_written(lambda: _promote_sign(pre))
         _skeleton_add([x for x in (parse(ln) for ln in line.split(b"\n")) if isinstance(x, dict)
                        and x.get("kind") == "log_epoch"])
     appended.notify()
-    _trim_rotated(path, now)
+    _once_written(lambda: _trim_rotated(path, now))
     return {"seq": final["seq"], "head": final["head"], "ep": k[0], "id": final["id"], "tamper": False,
             "rotated": rotated.name}
 
@@ -2511,6 +3042,37 @@ def _save_quietly(st: dict) -> None:
         pass
 
 
+def _span_of(p: Path) -> tuple[int | None, float | None]:
+    """El número de la primera línea sellada de un fichero del registro y la hora de la última."""
+    from arx.modules import fsseal
+    first = last = None
+    try:
+        for _n, raw in lines_of(p):
+            c = (parse(raw) or {}).get(FIELD)
+            if isinstance(c, dict) and isinstance(c.get("seq"), int):
+                first = c["seq"]
+                break
+        for obj in _tail_objs(p):
+            if isinstance(obj.get(FIELD), dict) and "seq" in obj[FIELD] and fsseal.when(obj.get("at")) is not None:
+                last = fsseal.when(obj["at"])
+    except OSError:
+        pass
+    return first, last
+
+
+def _tail_objs(p: Path, most: int = 256 * 1024) -> list[dict]:
+    with open(p, "rb") as f:
+        size = f.seek(0, os.SEEK_END)
+        f.seek(max(0, size - most))
+        lines = f.read(most).split(b"\n")
+    return [o for o in (parse(x) for x in (lines[1:] if size > most else lines) if x) if isinstance(o, dict)]
+
+
+def _aside_now(now: float) -> dict:
+    from arx import obstime
+    return {"at": int(now), "mark": obstime.mark()}
+
+
 def _finish_rotation(st: dict, fst: os.stat_result, path: Path) -> dict:
     """El estado quedó en «rotando» (un corte entre el cambio de fichero y el estado definitivo): si el fichero que hay
     es el nuevo, se da por hecha; si sigue el de antes, no llegó a pasar."""
@@ -2520,7 +3082,8 @@ def _finish_rotation(st: dict, fst: os.stat_result, path: Path) -> dict:
     if (rot.get("ino"), rot.get("dev")) == (fst.st_ino, fst.st_dev) and fst.st_size >= int(rot.get("size") or 0):
         st.update(seq=rot["seq"], head=rot["head"], size=rot["size"], ino=rot["ino"], dev=rot["dev"],
                   month=time.strftime("%Y-%m", time.gmtime()),
-                  **{k2: rot[k2] for k2 in ("keep", "keep_seq", "keep_start", "hot_seq") if k2 in rot})
+                  **{k2: rot[k2] for k2 in ("keep", "keep_seq", "keep_start", "hot_seq", "fs_tree", "aside")
+                     if k2 in rot})
         st.pop("keep_gap_told", None)   # era un sitio del fichero que se apartó
         ident = _file_ident(Path(path).with_name(str(rot.get("file") or "")))
         if ident and not any(e.get("name") == ident["name"] for e in st.get("rotated") or [] if isinstance(e, dict)):
@@ -2702,6 +3265,132 @@ def _removed_range(files: list[Path], chain_id: str | None, following: Path | No
             "broken": broken, "compacted": ranges}
 
 
+def _size_of(p: Path) -> int:
+    try:
+        return os.stat(p).st_size
+    except OSError:
+        return 0
+
+
+def _iso_at(ts: float) -> str:
+    return datetime.fromtimestamp(ts, timezone.utc).isoformat(timespec="seconds")
+
+
+def _aged(p: Path, st: dict, now: float) -> dict:
+    """Un apartado, para la regla de retención (fsseal.due): su tamaño y su hora, contada con lo que de verdad ha pasado
+    desde que se apartó (obstime): un salto del reloj no lo envejece. De uno que apartó un Arx anterior, la hora de su
+    última línea."""
+    from arx import obstime
+    known = (st.get("aside") or {}).get(p.name)
+    if isinstance(known, dict) and type(known.get("at")) in (int, float):
+        at = now - obstime.elapsed_for(known.get("mark"), now - known["at"])
+    else:
+        at = _span_of(p)[1]
+        if at is None:
+            try:
+                at = os.stat(p).st_mtime
+            except OSError:
+                at = now
+    return {"name": p.name, "bytes": _size_of(p), "at": at}
+
+
+def keep_rule() -> dict:
+    """La regla de la retención, de la configuración: cuántos ficheros apartados enteros, cuánto sitio para los
+    compactados y cuántos días (0: nada se borra por edad)."""
+    cfg = config.load_config() or {}
+    try:
+        files = max(1, int(cfg.get("log_keep_files") or ROTATE_KEEP))
+    except (TypeError, ValueError):
+        files = ROTATE_KEEP
+    try:
+        mb = cfg.get("log_keep_compact_mb")
+        room = COMPACT_KEEP_BYTES if mb is None else max(0, int(mb)) * 1024 * 1024
+    except (TypeError, ValueError):
+        room = COMPACT_KEEP_BYTES
+    try:
+        days = max(0, int(cfg.get("log_keep_days") or 0))
+    except (TypeError, ValueError):
+        days = 0
+    return {"files": files, "bytes": room, "days": days}
+
+
+def _held_rule(st: dict, now: float) -> dict | None:
+    """La regla en uso según el estado, con las de antes de una rebaja contadas por el tiempo que de verdad pasó."""
+    from arx import obstime
+    from arx.modules import fsseal
+    held = st.get("keep_rule")
+    if not isinstance(held, dict) or fsseal.clean_rule(held.get("now")) is None:
+        return None
+    since = held["since"] if type(held.get("since")) in (int, float) else now
+    late = (now - since) - obstime.elapsed_for(held.get("mark"), now - since)
+    past = [[p[0], p[1] + late] for p in held.get("past") or [] if isinstance(p, list) and len(p) == 2
+            and fsseal.clean_rule(p[0]) and type(p[1]) in (int, float)]
+    return {"now": held["now"], "past": [p for p in past if p[1] > now]}
+
+
+def _settle_rule(path: Path, rule: dict, now: float) -> dict | None:
+    """La regla en uso; si la configuración dice otra, el cambio queda sellado antes de aplicarse (`log_keep_rule`).
+    None si no se pudo sellar. La de serie, en un registro que aún no tenía ninguna, no hace falta decirla."""
+    from arx import obstime
+    from arx.modules import fsseal
+    st = _load_state()
+    if not st:
+        return None
+    held = _held_rule(st, now)
+    telling = bool((st.get("keep_rule") or {}).get("telling")) if isinstance(st.get("keep_rule"), dict) else False
+    if held is not None and held["now"] == rule and not telling:
+        return held
+    serie = {"files": ROTATE_KEEP, "bytes": COMPACT_KEEP_BYTES, "days": 0}
+    new = fsseal.change_rule(held, rule, now)
+
+    def note(what: dict) -> None:
+        with config.locked("logchain"):
+            cur = _load_state()
+            if cur:
+                cur["keep_rule"] = {**what, "since": int(now), "mark": obstime.mark()}
+                _save_state_or_raise(cur)
+    try:
+        if held is not None or telling or rule != serie:
+            # «diciéndola» antes de la línea: tras un corte se vuelve a decir la que haya entonces
+            note({**(held or {"now": rule, "past": []}), "telling": True})
+            less = held is not None and fsseal.lowered(held["now"], rule)
+            append(path, {"at": _iso_at(now), "kind": fsseal.RULE, "sev": "med" if less else "info",
+                          "fp_key": fsseal.RULE, "rule": rule, "previous": held["now"] if held else None,
+                          "lowered": less, "detail": _rule_text(rule, less)}, now)
+        note(new)
+    except Exception:  # noqa: BLE001 - sin poder sellarla no se aplica
+        return None
+    return new
+
+
+def _rule_text(rule: dict, less: bool) -> str:
+    mib = rule["bytes"] // (1024 * 1024)
+    if less:
+        return tr("the incident log now keeps less: {files} set-aside file(s) whole, {mb} MiB of compacted ones, "
+                  "{days} day(s) (0 = no age limit). What is less than {d} days old stays under the rule before. If you "
+                  "did not change it, check who edited the Arx configuration",
+                  files=rule["files"], mb=mib, days=rule["days"], d=RETENTION_EARLY_DAYS)
+    return tr("the incident log keeps {files} set-aside file(s) whole, {mb} MiB of compacted ones, {days} day(s) (0 = "
+              "no age limit)", files=rule["files"], mb=mib, days=rule["days"])
+
+
+def _retention_due(path: Path, now: float) -> bool:
+    """El repaso de cada minuto: ¿cambió la regla, o hay algo que ya pasó de su edad? Sin escribir nada."""
+    from arx.modules import fsseal
+    st = _load_state()
+    if not st:
+        return False
+    rule, held = keep_rule(), _held_rule(st, now)
+    if held is None:
+        return rule != {"files": ROTATE_KEEP, "bytes": COMPACT_KEEP_BYTES, "days": 0}
+    if held["now"] != rule or st["keep_rule"].get("telling"):
+        return True
+    if not rule["days"]:
+        return False
+    files = rotated_files(path)[:1]
+    return bool(files) and "age" in fsseal.removable([_aged(files[0], st, now)], held, now).values()
+
+
 _trimming = [False]   # la retención escribe en el registro (y eso puede rotar): una sola a la vez, sin anidarse
 
 
@@ -2722,46 +3411,35 @@ def _trim_rotated_once(path: Path, now: float | None = None) -> list[str]:
       · se escribe `log_rotated` sellado con los nombres, el rango de seq borrado con su sha256 (el testigo lo coteja con
         su copia) y el sha256 del fichero de pasos; si no se puede escribir, no se borra nada;
       · el estado anota la intención (`removing`): un corte entre borrar y anotar no es un `log_tamper` falso (R-N4)."""
+    from arx.modules import fsseal
     now = time.time() if now is None else now
     files = rotated_files(path)
-    keep = ROTATE_KEEP
-    try:
-        keep = max(1, int((config.load_config() or {}).get("log_keep_files") or ROTATE_KEEP))
-    except (TypeError, ValueError):
-        keep = ROTATE_KEEP
-    budget = COMPACT_KEEP_BYTES
-    try:
-        mb = (config.load_config() or {}).get("log_keep_compact_mb")
-        budget = budget if mb is None else max(0, int(mb)) * 1024 * 1024
-    except (TypeError, ValueError):
-        budget = COMPACT_KEEP_BYTES
-    old_tier = files[:-keep]
-    if budget > 0:
-        st0 = _load_state()
+    rule = keep_rule()
+    held = _settle_rule(path, rule, now)
+    if held is None:
+        return []   # una regla que no se pudo sellar no se aplica: en la próxima
+    full = config.unwritable()["since"] is not None
+    st0 = _load_state()
+    aside = {p.name: _aged(p, st0, now) for p in files}
+    whys = fsseal.removable([aside[p.name] for p in files], held, now, full)
+    if rule["bytes"] > 0:
         done = set((st0.get("compacted") or {}).keys())
-        for p in old_tier:
-            if p.name not in done and not _compact_one(path, p, files, now):
-                return []   # sin poder compactar (ni sellarlo) no se borra nada: se reintenta en la próxima
-        total, gone = 0, []
-        for p in reversed(old_tier):   # de lo más nuevo a lo más viejo: lo que no cabe en el presupuesto, fuera
-            try:
-                total += os.stat(p).st_size
-            except OSError:
+        whole = {p.name for p in files[-fsseal.widest([rule, *[x[0] for x in held["past"]]])["files"]:]}
+        for p in files[:-rule["files"]]:
+            if p.name in done or whys.get(p.name) == "age":
                 continue
-            if total > budget:
-                gone.append(p)
-        gone.reverse()
-    else:
-        gone = old_tier
+            if p.name in whole and now - aside[p.name]["at"] < fsseal.YOUNG_S:
+                continue   # solo sobra por una rebaja reciente de la regla
+            if not _compact_one(path, p, files, now):
+                return []   # sin poder compactar (ni sellarlo) no se borra nada: se reintenta en la próxima
+            aside[p.name]["bytes"] = _size_of(p)
+        whys = fsseal.removable([aside[p.name] for p in files], held, now, full)
+    gone = [p for p in files if p.name in whys]
     if not gone:
         return []
-    early = []
-    for p in gone:
-        try:
-            if now - os.stat(p).st_mtime < RETENTION_EARLY_DAYS * 86400:
-                early.append(p.name)
-        except OSError:
-            continue
+    # lo reciente que se va por sitio (o por número) se dice: alguien puede estar llenando el registro
+    early = [p.name for p in gone if whys[p.name] != "age"
+             and now - aside[p.name]["at"] < RETENTION_EARLY_DAYS * 86400]
     names = [p.name for p in gone]
     following = files[len(gone)] if len(files) > len(gone) else Path(path)
     st0 = _load_state()
@@ -2784,10 +3462,10 @@ def _trim_rotated_once(path: Path, now: float | None = None) -> list[str]:
                                  {"files": names, "seq": rng["broken"]}), now)
         except Exception:  # noqa: BLE001 - sin poder sellarlo no se borra nada
             return []
-    entry = {"at": _now_iso(), "kind": "log_rotated", "sev": "med" if early else "info", "removed": names,
+    entry = {"at": _iso_at(now), "kind": "log_rotated", "sev": "med" if early else "info", "removed": names,
              "removed_seq": [rng["from"], rng["to"]], "removed_lines": rng["lines"],
              "removed_sha256": rng["sha256"], "removed_last_head": rng["last_head"], "removed_chain": rng["chain"],
-             "removed_linked": rng["broken"] is None,
+             "removed_linked": rng["broken"] is None, "removed_why": whys, "rule": rule,
              **({"removed_compacted": rng["compacted"]} if rng.get("compacted") else {}),
              "key_steps_sha256": steps_sha, "fp_key": f"log_rotated|{names[-1]}",
              "detail": (tr("the incident log retention removed {removed} although it was less than {d} days old: "
@@ -2824,8 +3502,9 @@ def _trim_rotated_once(path: Path, now: float | None = None) -> list[str]:
         if st:
             st["rotated"] = [e for e in (st.get("rotated") or []) if isinstance(e, dict)
                              and e.get("name") not in removed]
-            if st.get("compacted"):   # L3-7
-                st["compacted"] = {k: v for k, v in st["compacted"].items() if k not in removed}
+            for k0 in ("compacted", "aside"):   # L3-7
+                if st.get(k0):
+                    st[k0] = {k: v for k, v in st[k0].items() if k not in removed}
             st.pop("removing", None)
             _save_quietly(st)
     return removed
@@ -3030,8 +3709,11 @@ def tick(now: float | None = None, path: Path | None = None) -> int | None:
     if _gate_wait["since"] is not None and _queue:
         _gate_spill(path)
     info = append(path, None, now)
+    _once_written(lambda: _pieces_clean(time.time() if now is None else now))
     if info.get("tamper"):
         written.set()
+    if info.get("id") and _retention_due(path, time.time() if now is None else now):
+        _trim_rotated(path, now)
     if info.get("unsealed_waiting") and _held() and config.in_service() and not _queue:
         # 0.1.2 (gatesign): lo que escribieron sin sellar otras órdenes de Arx (la CLI) se ata ya, no con el incidente
         # siguiente (que puede tardar horas)
@@ -3056,7 +3738,35 @@ def head() -> dict:
         k = _read_key_quiet()
         ep = k[0] if k else None
     return {"id": st["id"], "seq": st["seq"], "head": st["head"], "ep": ep, "size": st.get("size"),
-            **({"rekey_ep": st["rekey_ep"]} if type(st.get("rekey_ep")) is int else {})}
+            **({"rekey_ep": st["rekey_ep"]} if type(st.get("rekey_ep")) is int else {}),
+            **({"fs_tree": st["fs_tree"]} if isinstance(st.get("fs_tree"), str) else {})}
+
+
+def confirm() -> bool:
+    """A clean stop: the last lines sealed are in the log, and who holds the per-line keys notes it (after this, their
+    absence is lines missing and not a write that was cut). Did it note anything?"""
+    from arx.modules import fsseal, gatesign
+    with config.locked("logchain"):
+        try:
+            st, k = _load_state(), _read_key()
+            info = _tree_info(st, k) if st and k else None
+            if not info or not info["count"] or fsseal.relation(info, st["seq"], st["head"]) != ("ok", 0):
+                return False
+            if k[1] is REMOTE:
+                return gatesign.ask("lc_seal", body={"ep": k[0], "seq": st["seq"], "head": st["head"], "kd2": None,
+                                                     "id": st["id"], "items": []}).get("ok") is True
+            return _tree_settle(st["id"], st["seq"], st["head"])
+        except (gatesign.Unavailable, OSError):
+            return False                 # the next line confirms it
+
+
+def _tree_settle(cid: str, seq: int, head: str) -> bool:
+    tree, was = _tree_read()
+    _tree_seen.tree = None
+    if tree is None or tree.cid != cid or not tree.settle(seq, head):
+        return False
+    _tree_write(tree, was)
+    return True
 
 
 def _read_key_quiet() -> tuple[int, bytes] | None:
@@ -3091,15 +3801,41 @@ def anchor() -> dict:
                 return {}
             if type(got.get("ep")) is not int or not isinstance(got.get("key"), str):
                 return {}
-            return {"id": st["id"], "ep": got["ep"], "key": got["key"], "seq": st["seq"], "head": st["head"]}
+            return {"id": st["id"], "ep": got["ep"], "key": got["key"], "seq": st["seq"], "head": st["head"],
+                    **_anchor_fs(got.get("fs"), st)}
         k = _read_key_quiet()
         if k is None:
             return {}
-        return {"id": st["id"], "ep": k[0], "key": k[1].hex(), "seq": st["seq"], "head": st["head"]}
+        return {"id": st["id"], "ep": k[0], "key": k[1].hex(), "seq": st["seq"], "head": st["head"],
+                **_anchor_fs(_tree_anchor(), st)}
+
+
+def _tree_anchor() -> dict | None:
+    """0.1.3 (fsseal): what checks the per-line seals from now on."""
+    tree, _raw = _tree_read()
+    return {"cid": tree.cid, "tid": tree.tid, "mark": tree.mark_at, "front": tree.front.dumps()} \
+        if tree is not None else None
+
+
+def _anchor_fs(fs, st: dict) -> dict:
+    if not isinstance(fs, dict) or fs.get("cid") != st.get("id"):
+        return {}
+    return {"fs": {"tid": fs.get("tid"), "front": fs.get("front"), "mark": fs.get("mark")}}
+
+
+def anchor_front(fs) -> tuple | None:
+    """(tree, Frontier) of the `fs` of an anchor, or None if there is none (or it cannot be read)."""
+    from arx.modules import fsseal
+    try:
+        if not re.fullmatch(r"[0-9a-f]{16}", fs["tid"]):
+            return None
+        return fs["tid"], fsseal.Frontier.loads(fs["front"])
+    except (TypeError, KeyError, ValueError):
+        return None
 
 
 # ── en el gate (0.1.2 · gatesign): lo que hace con las llaves del registro para quien se lo pide ──────────────────
-_SEAL_EXTRA = frozenset({"id", "legacy_bytes", "legacy_sha256", "pk", "cont", "unsealed"})
+_SEAL_EXTRA = frozenset({"id", "legacy_bytes", "legacy_sha256", "pk", "cont", "unsealed", "fs_bound"})
 _gate_lock = threading.Lock()
 
 
@@ -3113,7 +3849,11 @@ def gate_state() -> dict:
         sign = {"ep": ep, "next": public_of(nxt) if nxt is not None else None}
         for b in (seed, nxt):
             _wipe(b)
-    return {"ep": k[0] if k else None, "sign": sign}
+    tree, _raw = _tree_read()
+    out = {"ep": k[0] if k else None, "sign": sign}
+    if tree is not None or _tree_room():
+        out["fs"] = tree.info() if tree is not None else {}
+    return out
 
 
 def gate_check(bodies: list) -> dict:
@@ -3135,7 +3875,8 @@ def gate_check(bodies: list) -> dict:
 
 def gate_anchor_key() -> dict | None:
     k = _read_key_file()
-    return {"ep": k[0], "key": k[1].hex()} if k else None
+    fs = _tree_anchor()
+    return {"ep": k[0], "key": k[1].hex(), **({"fs": fs} if fs else {})} if k else None
 
 
 def _items(raw) -> list | None:
@@ -3161,13 +3902,31 @@ def gate_op(op: str, c: dict) -> dict:
                 return {"ok": False, "why": "nokey"}
             if c.get("ep") != k[0]:
                 return {"ok": False, "why": "ep", "ep": k[0]}
-            items = _items(c.get("items"))
+            done = c.get("items") == [] and c.get("id") is not None      # confirm(): nothing to seal
+            items = [] if done else _items(c.get("items"))
             kd2 = c.get("kd2")
             if items is None or type(c.get("seq")) is not int or not isinstance(c.get("head"), str) or \
                     (kd2 is not None and type(kd2) is not int):
                 return {"ok": False, "why": "items"}
             st = {"seq": c["seq"], "head": c["head"], **({"kd2": kd2} if kd2 is not None else {})}
-            return {"ok": True, "chains": [_seal_body(e, st, k, x)[FIELD] for e, x in items]}
+            cid = c.get("id")
+            if cid is None:              # who asks is an Arx from before the per-line keys: it would not know what they are
+                if any("fs_bound" in (x or {}) for _e, x in items):
+                    return {"ok": False, "why": "items"}
+                return {"ok": True, "chains": [_seal_body(e, st, k, x)[FIELD] for e, x in items]}
+            from arx.modules import fsseal
+            if not (isinstance(cid, str) and re.fullmatch(r"[0-9a-f]{32}", cid)) or c["seq"] < -1 or \
+                    not re.fullmatch(r"[0-9a-f]{64}", c["head"]):
+                return {"ok": False, "why": "items"}
+            if done:
+                return {"ok": True, "chains": [], "settled": _tree_settle(cid, c["seq"], c["head"])}
+            if not _tree_room():
+                return {"ok": False, "why": "fs_room"}
+            try:
+                chains, info = _tree_seal(cid, k, st, items)
+            except fsseal.Refused as e:
+                return {"ok": False, "why": e.why, **e.fields}
+            return {"ok": True, "chains": chains, "fs": info}
         if op == "lc_evolve":
             k = _read_key_file()
             ep, kd2 = c.get("ep"), c.get("kd2")
@@ -3180,6 +3939,10 @@ def gate_op(op: str, c: dict) -> dict:
             ep = c.get("ep")
             if k is None or ep != k[0]:
                 return {"ok": False, "why": "ep", "ep": k[0] if k else None}
+            tree, was = _tree_read()
+            if tree is not None:         # 0.1.3 (fsseal): las llaves por línea, de otra semilla. Antes que la llave: un
+                #                          corte entre las dos deja la de antes, que el gate sigue pidiendo sustituir
+                _tree_write(tree.after_rekey(secrets.token_bytes(32)), was, fresh=True)
             _write_key(ep + 1, secrets.token_bytes(32), fresh=True)    # K1: la que sustituye, en un fichero nuevo
             return {"ok": True, "ep": ep + 1}
         if op == "lc_genesis":
@@ -3233,8 +3996,15 @@ class Verifier:
     no por su sello. Sin `keys_for`, las llaves valen para la cadena que se esté leyendo."""
 
     def __init__(self, keys: dict[int, bytes] | None = None, keys_for: str | None = None,
-                 chain_id: str | None = None, seq: int | None = None, head: str | None = None):
+                 chain_id: str | None = None, seq: int | None = None, head: str | None = None,
+                 fs: tuple | None = None, fs_state: dict | None = None, keep_state: dict | None = None):
+        from arx.modules import fsseal
         ks = dict(keys or {})
+        # 0.1.3 (fsseal): los sellos por línea (`fs`: el árbol y la frontera desde la que se pueden comprobar) y la regla
+        # de la retención, que se siguen con las mismas líneas
+        self.judge = fsseal.Judge(fs[1] if fs else None, fs[0] if fs else None, fs_state)
+        self.judge.cid = chain_id or keys_for
+        self.keeper = fsseal.Keeper(keep_state)
         self.keys_for = keys_for
         # la llave conocida más antigua: desde ella se avanza por la propia cadena (cada evolución con su cabeza)
         self.kep = min(ks) if ks else None
@@ -3354,6 +4124,7 @@ class Verifier:
         obj = parse(raw)
         chain = (obj or {}).get(FIELD)
         first, self._first_in_file = self._first_in_file, False
+        jump = False
         if isinstance(chain, dict) and "cont" in chain:
             self._continuation(chain, n, first)
         if self.id is None and not (isinstance(chain, dict) and "id" in chain):
@@ -3386,6 +4157,8 @@ class Verifier:
                                                             or chain.get("legacy_bytes") != self._all_bytes):
                 self._problem(n, seq, tr("the lines before this chain began were edited after it started"))
             self.id, self.seq, self.head, self.ep = chain["id"], -1, genesis_prev(chain["id"]), None
+            self.judge.restart(chain["id"])
+            self.keeper.restart()
             self._pending, self._pending_hash, self.pending_bytes = 0, hashlib.sha256(), 0
             self.keep = keep_genesis(chain["id"])
             self._keep_hist = []
@@ -3399,6 +4172,7 @@ class Verifier:
                 and isinstance(chain.get("prev"), str):
             # L3-7: lo que la compactación quitó (lo dice su log_compacted sellado): se sigue desde el `prev` de esta
             # línea, que su sello y la cadena posterior atan
+            jump = True
             self.gaps += seq - self.seq - 1
             self.seq, self.head = seq - 1, chain["prev"]
         if self.seq is not None and seq != self.seq + 1:
@@ -3430,6 +4204,9 @@ class Verifier:
         if obj.get("kind") in ("log_tamper", "log_chain_restart"):
             self.tampers.append({"line": n, "seq": seq, "at": obj.get("at"), "detail": obj.get("detail")})
         h = head_of(obj)
+        for what in (self.judge.line(obj, chain, h, jump), self.keeper.line(obj, chain)):
+            if what:
+                self._problem(n, seq, what)
         cert = obj.get("cert") if obj.get("kind") == "log_epoch" else None
         if isinstance(cert, dict):
             self._cert(cert, chain, seq, n, obj)
@@ -3521,6 +4298,10 @@ class Verifier:
                 self.mac_unknown += 1
 
     def finish(self) -> None:
+        doubt = self.judge.doubt
+        what = self.judge.finish()
+        if what:
+            self._problem(self.lines, doubt, what)
         if self._pending and self.pending_ok:
             # 0.1.2 (gatesign): con las llaves en el gate, lo que escriben otras órdenes de Arx (la CLI) va sin sellar y
             # lo ata la siguiente línea del guardián (en el repaso de cada minuto): aún no es un problema
@@ -3538,7 +4319,8 @@ class Verifier:
                 "sealed": self.sealed, "unsealed": self.unsealed, "mac_ok": self.mac_ok,
                 "mac_unverifiable": self.mac_unknown, "waiting": self.waiting, "id": self.id, "seq": self.seq,
                 "head": self.head,
-                "ep": self.ep, "problems": self.problems, "tampers": self.tampers, "repaired": self.repaired}
+                "ep": self.ep, "problems": self.problems, "tampers": self.tampers, "repaired": self.repaired,
+                "per_line": {"from_seq": self.judge.first, "checked": self.judge.checked, "notes": self.judge.notes[-200:]}}
 
 
 def lines_of(path: Path, limit: int | None = None):
@@ -3623,7 +4405,7 @@ def verify(path: Path, anchor_key: tuple | None = None, local: bool = True, hist
     como una sola cadena: cada uno tiene que anclar exactamente el anterior, y el más viejo que quede tiene que
     continuar uno que la retención dijo (sellado) que borraba."""
     path = Path(path)
-    st, k, limit, ino = {}, None, None, None
+    st, k, limit, ino, info = {}, None, None, None, None
     opened: list[tuple[str, int]] = []
 
     def _open(p: Path) -> int | None:
@@ -3639,6 +4421,10 @@ def verify(path: Path, anchor_key: tuple | None = None, local: bool = True, hist
                     k = _read_key()
                 except Exception:  # noqa: BLE001 - sin la llave de ahora (el gate no contesta): sin comprobar su época
                     k = None
+                try:
+                    info = _tree_info(st, k) if k and st else None     # 0.1.3 (fsseal): hasta dónde selló
+                except Exception:  # noqa: BLE001 - como la llave: sin quien selle, sin esa comprobación
+                    info = None
                 for f in (rotated_files(path) if history else []):
                     fd = _open(f)
                     if fd is not None:
@@ -3665,9 +4451,9 @@ def verify(path: Path, anchor_key: tuple | None = None, local: bool = True, hist
         mid = _starts_mid_chain(opened)
         keys: dict[int, bytes] = {}
         keys_for = None
-        anchor_note = None
+        anchor_note, fs = None, []
         if anchor_key:
-            keys_for, ep, key = anchor_key
+            keys_for, ep, key, *fs = anchor_key
             covered = any(a <= ep for a, _b, _h in steps) or _v2_from(opened, ep)
             if first_ep is not None and ep < first_ep and not covered and mid:
                 # El ancla es de un fichero que ya no está y no quedan los pasos de su llave: NO se puede aplicar.
@@ -3686,7 +4472,7 @@ def verify(path: Path, anchor_key: tuple | None = None, local: bool = True, hist
                 remote_ep = k[0]            # 0.1.2 (gatesign): la época de ahora la comprueba el gate, al final
             else:
                 keys.setdefault(k[0], k[1])
-        v = Verifier(keys, keys_for=keys_for)
+        v = Verifier(keys, keys_for=keys_for, fs=fs[0] if fs else None)
         v.remote_ep = remote_ep
         # con las llaves en el gate lo del final espera al guardián, también si el gate no contesta a esta orden ahora
         v.pending_ok = remote_ep is not None or (local and k is None and bool(st) and _held())
@@ -3742,6 +4528,13 @@ def verify(path: Path, anchor_key: tuple | None = None, local: bool = True, hist
             # 0.1.2 (gatesign): lo que espera al guardián (sin sellar, tras lo que Arx anotó) es lo único de más
             rep["problems"].append({"line": rep["lines"], "seq": rep["seq"],
                                     "what": tr("the log file is not the one Arx left (size or inode)")})
+        if info and rep["id"] == info["cid"] and isinstance(rep["seq"], int):
+            from arx.modules import fsseal
+            rel, short = fsseal.relation(info, rep["seq"], rep["head"])
+            if rel == "behind":      # lo que sella por línea va por delante del registro y ya lo daba por escrito
+                rep["problems"].append({"line": rep["lines"], "seq": rep["seq"],
+                                        "what": tr("the last {n} line(s) Arx sealed and wrote are not in the log",
+                                                   n=short)})
     rep["ok"] = not rep["problems"] and not rep["tampers"] and anchor_note is None
     rep["anchored"] = bool(anchor_key) and anchor_note is None
     if anchor_note:
@@ -4013,13 +4806,25 @@ def verify_skeleton(certs: list, pk0: str, chain_id: str, points: list | None = 
 
 
 def format_anchor(a: dict) -> str:
-    return f"{a['id']}:{a['ep']}:{a['key']}"
+    fs = anchor_front(a.get("fs"))
+    more = ""
+    if fs:                 # 0.1.3 (fsseal): el árbol y su frontera, para comprobar cada línea desde aquí
+        more = ":" + base64.urlsafe_b64encode(bytes.fromhex(fs[0] + a["fs"]["front"])).decode("ascii").rstrip("=")
+    return f"{a['id']}:{a['ep']}:{a['key']}{more}"
 
 
 def parse_anchor(text: str) -> tuple | None:
-    """«id:época:llave» (o «época:llave») → (id o None, época, llave)."""
+    """«id:época:llave» (o «época:llave») → (id o None, época, llave); con la parte de los sellos por línea, además
+    (árbol, frontera)."""
     parts = str(text).strip().split(":")
+    fs = None
     try:
+        if len(parts) == 4:
+            raw = base64.urlsafe_b64decode(parts[3] + "=" * (-len(parts[3]) % 4)).hex()
+            fs = anchor_front({"tid": raw[:16], "front": raw[16:]})
+            if fs is None:
+                return None
+            parts.pop()
         if len(parts) == 3:
             chain_id, ep, key = parts
         elif len(parts) == 2:
@@ -4031,4 +4836,4 @@ def parse_anchor(text: str) -> tuple | None:
         return None
     if len(raw) != 32 or ep < 0 or (chain_id is not None and not all(c in "0123456789abcdef" for c in chain_id)):
         return None
-    return chain_id, ep, raw
+    return (chain_id, ep, raw, fs) if fs else (chain_id, ep, raw)

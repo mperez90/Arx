@@ -54,7 +54,8 @@ DEFAULT_PORT = 8445
 # Tercera revisión de L3 (T3): lo que este testigo sabe hacer y el servidor necesita saber. «kd2»: verificar la llave
 # del registro con la derivación v2 (0.1.2, sin la cabeza); un servidor no pasa a ella hasta que TODOS sus testigos la
 # anuncian (uno ≤ 0.1.1.1 no la anuncia y daría por falsificada cada línea)
-CAPS = ("kd2", "rekey")   # 0.1.2 (gatesign): «rekey», seguir una llave del registro sustituida (log_rekey)
+CAPS = ("kd2", "rekey", "fs1")   # 0.1.2 (gatesign): «rekey», seguir una llave del registro sustituida (log_rekey);
+# 0.1.3: «fs1», comprobar los sellos por línea (fsseal) con lo que llega en `fs`
 SILENT_FACTOR = 3
 MIN_SILENT_S = life.QUIET_S            # 0.1.3 (A31): las mismas reglas que el relevo (life.py)
 SILENT_HIGH_S = life.QUIET_HIGH_S      # y sube si otros servidores de la misma red siguen contestando
@@ -916,14 +917,20 @@ class Witness:
                 self.event(a, tr("its incident log key was replaced from epoch {ep} on (by its gate)", ep=anc["ep"]))
         if not chain.get("id"):
             return 200, {"ok": True, "ack": {}}
+        self._line_keys(chain, p.get("fs"))
         keys = {}
         if _hex(chain.get("key"), 64):
             keys[int(chain.get("key_ep", chain.get("ep") or 0) or 0)] = bytes.fromhex(chain["key"])
         for e, k in (chain.get("next_keys") or {}).items():
             if str(e).isdigit() and _hex(k, 64):
                 keys.setdefault(int(e), bytes.fromhex(k))
+        fs = chain.get("fs") or {}
         v = logchain.Verifier(keys, keys_for=chain["id"], chain_id=chain["id"], seq=chain.get("seq"),
-                              head=chain.get("head"))
+                              head=chain.get("head"), fs=logchain.anchor_front(fs), fs_state=chain.get("judge"),
+                              keep_state=chain.get("keeper"))
+        for t, front in (chain.get("fs_later") or {}).items():
+            if (got := logchain.anchor_front({"tid": t, "front": front})) is not None:
+                v.judge.later[t] = got[1]
         v.ep = chain.get("ep")
         # revisión C1/C4: los certificados que llegan, con la pública que toca, y la cadena `keep` de lo recibido
         v.pk = chain.get("pk") if _hex(chain.get("pk"), 64) else None
@@ -962,6 +969,11 @@ class Witness:
                 chain["pk"] = v.pk
             if v.keep is not None:
                 chain["keep"] = v.keep
+            chain["judge"], chain["keeper"] = v.judge.state(), v.keeper.state()
+            if v.judge.front is not None:   # la frontera avanza aquí también: lo ya comprobado no se puede rehacer con ella
+                chain["fs"] = {"tid": v.judge.want_tid, "front": v.judge.front.dumps()}
+            if chain.get("fs_later"):
+                chain["fs_later"] = {t: f.dumps() for t, f in v.judge.later.items()}
             for g in accepted:   # revisión C4: una compactación que dice qué conservó, contra la copia de aquí
                 if '"log_compacted"' in g:
                     self._check_compacted(a, g)
@@ -999,9 +1011,34 @@ class Witness:
         reks = [r.get("ep") for r in chain.get("rekeys") or [] if isinstance(r, dict) and isinstance(r.get("ep"), int)]
         if reks:
             ack["rekey_ep"] = max(reks)   # gatesign: la última llave sustituida que tiene este testigo
+        if chain.get("fs_last"):
+            ack["fs"] = chain["fs_last"]   # fsseal: el último árbol del que tiene la frontera
         if gap is not None:
             return 409, {"ok": False, "want_from": gap, "ack": ack}
         return 200, {"ok": True, "ack": ack}
+
+    @staticmethod
+    def _line_keys(chain: dict, fs) -> None:
+        """0.1.3 (fsseal): la frontera de los sellos por línea, que llega en el latido firmado. La de un árbol que ya
+        se tiene no se cambia; la de otro espera a la línea que lo empieza (Judge.later), que solo vale tras una llave
+        nueva del registro. `mark`, la línea que lo empezó: si el testigo ya la tiene, el árbol es el de ahora."""
+        if not isinstance(fs, dict) or fs.get("id") != chain["id"] or type(fs.get("mark")) is not int or \
+                fs["mark"] < 0 or logchain.anchor_front(fs) is None:
+            return
+        tid, later = fs["tid"], chain.setdefault("fs_later", {})
+        if tid in later or tid == (chain.get("fs") or {}).get("tid"):
+            return
+        judge = chain.get("judge") or {}
+        begun = fs["mark"] <= int(chain["seq"] if chain.get("seq") is not None else -1)
+        if begun and judge.get("tid") in (None, tid):
+            chain["fs"] = {"tid": tid, "front": fs["front"]}
+            chain["judge"] = {**judge, "tid": tid, "began": False}
+        elif len(later) < 4:
+            later[tid] = fs["front"]
+        else:
+            return
+        chain["fs_last"] = tid
+        chain.setdefault("fs_from", []).append({"tid": tid, "front": fs["front"], "seq": chain.get("seq")})
 
     @staticmethod
     def _resync(a: dict, v, chain: dict, p: dict, lines: list) -> tuple[int, int] | None:
@@ -1027,6 +1064,8 @@ class Witness:
                 steps.append(st)
         v.key_steps = steps
         v.seq, v.head = rs["seq"], rs["head"]
+        v.judge.skip()
+        v.keeper.skip()
         return have + 1, rs["seq"]
 
     def _check_compacted(self, a: dict, text: str) -> None:
@@ -1364,6 +1403,11 @@ class Witness:
                 keys.setdefault(r["ep"], bytes.fromhex(r["key"]))
         v = logchain.Verifier(keys, keys_for=anc.get("id"), chain_id=anc.get("id"), seq=anc.get("seq"),
                               head=anc.get("head"))
+        fronts = [(f, got) for f in (a.get("chain") or {}).get("fs_from") or []
+                  if (got := logchain.anchor_front(f)) is not None]
+        if fronts and anc.get("id"):   # fsseal: con las fronteras según llegaron, cada una para su árbol
+            v.judge.front, v.judge.want_tid = fronts[0][1][1], fronts[0][1][0]
+            v.judge.later = {got[0]: got[1] for _f, got in fronts[1:]}
         # 0.1.2 (gatesign): en un servidor cuyo gate firma, lo que escribió su CLI llega sin sellar y lo ata la siguiente
         # línea del guardián: al final de la copia, aún no es un problema
         v.pending_ok = a.get("gate_signed") is True

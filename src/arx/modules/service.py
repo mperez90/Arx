@@ -1948,6 +1948,7 @@ def goodbye(why: str) -> None:
     told = _tell_relay(why)
     if why == "memory":
         _final_beat("memory")   # lo demás ya lo registró y avisó el guardián (guard._memory_restart)
+        _log_confirmed()
     else:
         stopped(in_guardian=True, left=why)
     if told is not None:
@@ -1994,8 +1995,25 @@ def report_unsaid() -> dict | None:
     return rec
 
 
+def _log_confirmed() -> None:
+    """0.1.3 (fsseal): lo último de la parada: quien guarda las llaves del registro anota que sus líneas están escritas."""
+    from arx.modules import logchain
+    try:
+        logchain.confirm()
+    except Exception as _err:  # noqa: BLE001 - la parada sigue; lo confirma la línea siguiente
+        from arx.modules import vitals
+        vitals.counted("service.log_confirmed", _err)
+
+
 def stopped(env=None, notify_send=None, in_guardian: bool = False, left: str | None = None) -> int:
     """ExecStopPost: Arx se ha parado. Fuera de su desinstalación o de un apagado, se avisa fuera del host."""
+    try:
+        return _stopped(env, notify_send, in_guardian, left)
+    finally:
+        _log_confirmed()
+
+
+def _stopped(env, notify_send, in_guardian: bool, left: str | None) -> int:
     import socket
     env = os.environ if env is None else env
     try:   # 0.1.2 · lim-red (revisión, ronda 2): lo que una prueba de Landlock cortada dejó en la auditoría del núcleo

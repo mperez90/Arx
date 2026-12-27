@@ -1093,8 +1093,8 @@ ES = {
         "escaneo desde {ip} (≥{SCAN_THRESHOLD} puertos en 10 min, pista kernel)",
     "reconnaissance ahead of an attack: nobody legitimate touches this many ports":
         "reconocimiento previo a un ataque: nadie legítimo toca tantos puertos",
-    "scan from {ip} (≥{SCAN_THRESHOLD} accepted ports in 10 min)":
-        "escaneo desde {ip} (≥{SCAN_THRESHOLD} puertos aceptados en 10 min)",
+    "scan from {ip} (≥{SCAN_THRESHOLD} ports in 10 min)":
+        "escaneo desde {ip} (≥{SCAN_THRESHOLD} puertos en 10 min)",
     "\n▸ Arx baseline":
         "\n▸ Línea base de Arx",
     "  ⚠ integrity    {n} change(s) in critical files during learning:":
@@ -5293,8 +5293,8 @@ ES = {
         'esta cuenta nunca había entrado en este servicio desde esa red',
     '{user} logged into {service} from {ip} right after {n} failed attempts from there':
         '{user} entró en {service} desde {ip} justo después de {n} intentos fallidos desde allí',
-    'a password that was guessed: whoever tried it is now inside with that account':
-        'una contraseña adivinada: quien la probaba ya está dentro con esa cuenta',
+    'a password that was guessed: whoever tried it is now inside with that account. Change that password and close its sessions':
+        'una contraseña adivinada: quien la probaba ya está dentro con esa cuenta. Cambia esa contraseña y cierra sus sesiones',
     'block the source IP in the firewall (temporary, auto-expires) and tell you':
         'bloquear la IP de origen en el cortafuegos (temporal, caduca sola) y avisarte',
     'the password worked after a burst of failures: change it; the block buys time':
@@ -8017,8 +8017,8 @@ ES = {
         '{to} no es anterior a este Arx ({v}): actualizar no necesita permiso',
     "If it wasn't you, someone has that account's key and code.":
         'Si no fuiste tú, alguien tiene la clave y el código de esa cuenta.',
-    ' The self-protection window is open too.':
-        ' La ventana de la autoprotección también está abierta.',
+    ' The self-protection window is open too, while this session lasts.':
+        ' La ventana de la autoprotección también está abierta mientras dure esta sesión.',
     ' ⚠ The gate did not open the self-protection window ({why}): open it too with  sudo arx protect unlock':
         ' ⚠ El gate no abrió la ventana de la autoprotección ({why}): ábrela también con  sudo arx protect unlock',
     ' Now:  sudo apt remove arx  (or dnf remove arx)':
@@ -9968,6 +9968,64 @@ ES = {
         'la retención del registro de incidentes borró {removed} aunque tenía menos de {d} días: alguien puede estar llenando el registro para empujar fuera las pruebas',
     'the incident log retention removed the oldest set-aside file(s): {removed}':
         'la retención del registro de incidentes borró el/los apartado(s) más viejo(s): {removed}',
+    'the per-line seal does not match (the line is not the one Arx wrote)':
+        'el sello de la línea no coincide (la línea no es la que escribió Arx)',
+    'the per-line seal is not readable':
+        'el sello de la línea no se puede leer',
+    'the lines bound without a per-line seal are not the ones there are':
+        'las líneas sin sello propio que se ataron no son las que hay',
+    'the retention of the log does not say why it removed a file':
+        'la retención del registro no dice por qué borró un fichero',
+    'the retention of the log used a rule that is not the sealed one':
+        'la retención del registro usó una regla que no es la sellada',
+    'part of the per-line seal is missing':
+        'falta parte del sello de la línea',
+    'the per-line keys were replaced without the line that says so':
+        'las llaves por línea se cambiaron sin la línea que lo dice',
+    'the per-line keys do not follow (from {a} to {b})':
+        'las llaves por línea no son seguidas (de {a} a {b})',
+    'the binding of the lines without a per-line seal does not match':
+        'el sello que ata las líneas sin sello propio no coincide',
+    'the retention of the log removed {name}, which its rule keeps':
+        'la retención del registro borró {name}, que su regla guarda',
+    '{n} line(s) without a per-line seal are not bound to the chain':
+        '{n} línea(s) sin sello propio no están atadas a la cadena',
+    '{n} sealed line(s) are missing':
+        'faltan {n} línea(s) selladas',
+    'the retention rule of the log is not readable':
+        'la regla de retención del registro no se puede leer',
+    'the incident log keeps {files} set-aside file(s) whole, {mb} MiB of compacted ones, {days} day(s) (0 = no age limit)':
+        'el registro de incidentes guarda {files} apartado(s) enteros, {mb} MiB de compactados, {days} día(s) (0 = sin límite de edad)',
+    'the incident log now keeps less: {files} set-aside file(s) whole, {mb} MiB of compacted ones, {days} day(s) (0 = no age limit). What is less than {d} days old stays under the rule before. If you did not change it, check who edited the Arx configuration':
+        'el registro de incidentes guarda ahora menos: {files} apartado(s) enteros, {mb} MiB de compactados, {days} día(s) (0 = sin límite de edad). Lo que tiene menos de {d} días sigue con la regla de antes. Si no lo cambiaste tú, mira quién editó la configuración de Arx',
+    'the file with the per-line keys of the incident log disappeared or was changed':
+        'el fichero con las llaves por línea del registro de incidentes desapareció o se cambió',
+    'the last {n} line(s) of the incident log are missing: Arx had sealed and written up to line {b}, and the log and its state end at line {a}':
+        'faltan las últimas {n} línea(s) del registro de incidentes: Arx había sellado y escrito hasta la línea {b}, y el registro y su estado acaban en la línea {a}',
+    '{n} line(s) were sealed and did not reach the incident log (the write was cut: a power failure, a stop or a full disk); the log goes on with the next key':
+        '{n} línea(s) se sellaron y no llegaron al registro de incidentes (la escritura se cortó: un corte de luz, una parada o el disco lleno); el registro sigue con la llave siguiente',
+    '{n} line(s) were sealed and did not reach the incident log whole (the write was cut: a power failure, a stop or a full disk); the piece that was left is kept in {file} and the log goes on with the next key':
+        '{n} línea(s) se sellaron y no llegaron enteras al registro de incidentes (la escritura se cortó: un corte de luz, una parada o el disco lleno); el trozo que quedó se guarda en {file} y el registro sigue con la llave siguiente',
+    'the incident log ended in the middle of a line Arx had not sealed; the piece is kept in {file}':
+        'el registro de incidentes acababa a media línea, y no era una que Arx hubiera sellado; el trozo se guarda en {file}',
+    'the incident log has lines without a per-line seal that do not follow the last one Arx sealed':
+        'el registro de incidentes tiene líneas sin sello propio que no siguen a la última que selló Arx',
+    '{n} line(s) of the incident log were written by an earlier version of Arx, without a per-line seal: this line binds them to the chain':
+        '{n} línea(s) del registro de incidentes las escribió una versión anterior de Arx, sin sello propio: esta línea las ata a la cadena',
+    'the last {n} line(s) Arx sealed and wrote are not in the log':
+        'las últimas {n} línea(s) que Arx selló y escribió no están en el registro',
+    '  lines with their own seal: from {seq} on · checked with the anchor {ok}':
+        '  líneas con sello propio: desde la {seq} · comprobadas con el ancla {ok}',
+    '  ⓘ line {seq} says that {n} line(s) before it were sealed and never written (a write that was cut)':
+        '  ⓘ la línea {seq} dice que {n} línea(s) anteriores se sellaron y no se escribieron (una escritura cortada)',
+    'days a set-aside incident log file is kept; 0 removes none because of its age':
+        'días que se guarda un fichero apartado del registro de incidentes; 0 no borra ninguno por su edad',
+    'log retention rule':
+        'regla de retención del registro',
+    'log seal':
+        'sello del registro',
+    'The same anchor with the key of every line (long: for a password manager). It also checks each line on its own:':
+        'La misma ancla con la llave de cada línea (larga: para un gestor de contraseñas). Comprueba además cada línea por separado:',
     'the anchor is older than the oldest log file kept: the seals are checked with the local key only':
         'el ancla es anterior al fichero más viejo que se guarda: los sellos se comprueban solo con la llave local',
     "the oldest log file kept continues {name}, which Arx's retention never removed: something else deleted it":
@@ -11228,6 +11286,8 @@ ES = {
         "Arx no ve aquí con qué argumentos arranca cada Python ({why}): solo cuenta como visto un instalador ejecutado por su nombre (pip, uv)",
     "not loaded yet":
         "aún sin cargar",
+    "which of two programs of the same moment changed a file":
+        "cuál de dos programas del mismo momento cambió un fichero",
     "they match the list next to them (RECORD), but whoever puts files there can write that list too. Python programs of this "
     "server load from there, also the ones of root. If it was you, accept it (arx accept)":
         "casan con la lista que tienen al lado (RECORD), pero quien ponga ficheros ahí también puede escribir esa lista. De "
@@ -12848,6 +12908,8 @@ ES = {
         " (con protect.tpm_strict)",
     '⚠ incident log: a line that is only written sealed waits for the next time ({e})':
         '⚠ registro de incidentes: una línea que solo se escribe sellada espera a la próxima vez ({e})',
+    "the incident log ends in the middle of a line, and Arx's guardian puts it in order within a minute: repeat the command then":
+        "el registro de incidentes acaba a mitad de una línea, y el guardián de Arx lo ordena antes de un minuto: repite entonces la orden",
     '⚠ incident log: the gate is not sealing it now; new lines wait (at most {s} s, then unsealed)':
         '⚠ registro de incidentes: el gate no lo sella ahora; las líneas nuevas esperan (como mucho {s} s, después sin sellar)',
     'the gate did not seal the incident log for {s} s: {w} line(s) waited and {u} were written unsealed (the next sealed line binds them)':
@@ -14053,6 +14115,12 @@ ES = {
         "arx scan como root, fuera de un contenedor que prohíba los espacios de nombres:  sudo arx scan <fichero>",
     "{n} YARA rules file(s), judged by the yara program, without privileges, network or other files":
         "{n} fichero(s) de reglas YARA, juzgados por el programa yara, sin privilegios, red ni más ficheros",
+    "  · Before, also: {files}":
+        "  · Antes, también: {files}",
+    "read {files}, which only Arx's gate opens":
+        "leer {files}, que solo abre el gate de Arx",
+    "only Arx's gate opens the secrets of the accounts' codes and the keys Arx signs with":
+        "solo el gate de Arx abre los secretos de los códigos de las cuentas y las llaves con las que firma Arx",
     # ── 0.1.3 ──
     'Commands:\n/status · /findings · /pending · /report\n/actions [account]: what an account did\n/users · /user <account> · /explain <account> · /window [close <id>]\n/revert <account>: what reverting what it did would do · /revert <account> <fingerprint> <code>: do it\n/operator: your work windows · /operator close <id>\n/mute <hours> <code>: silence non-critical alerts\n/resume: end a maintenance pause\nWith your 6-digit code:\n/authorize <id> <code>\n/unlock <account> <code>\n/accept <id> <code>\n/mode observe|protect <code>\n/pause <30m-4h> <code>: maintenance pause\n/contain <account>: what containing it would do · /contain <account> <code>: do it\nWhat loosens (unlock, accept, observe, pause, mute) is a request: it is done when you confirm it from somewhere else (on the server: sudo arx confirm <id>).\n/confirm <id> <code>: confirm here what was asked from the console\nAny other text goes to the model, if there is one. It cannot act.':
         'Comandos:\n/estado · /hallazgos · /pendientes · /informe\n/acciones [cuenta]: lo que hizo una cuenta\n/usuarios · /usuario <cuenta> · /explicar <cuenta> · /ventana [cerrar <id>]\n/revertir <cuenta>: lo que haría revertir lo que hizo · /revertir <cuenta> <huella> <código>: hacerlo\n/operador: tus ventanas de trabajo · /operador cerrar <id>\n/callar <horas> <código> — silencia las alertas no críticas\n/reanudar — termina la pausa de mantenimiento\nCon tu código de 6 dígitos:\n/autorizar <id> <código>\n/desbloquear <cuenta> <código>\n/aceptar <id> <código>\n/modo observar|proteger <código>\n/pausa <30m-4h> <código> — pausa de mantenimiento\n/contener <cuenta> — lo que haría contenerla · /contener <cuenta> <código> — hacerlo\nLo que afloja (desbloquear, aceptar, observar, pausar, silenciar) es una petición: se hace cuando la confirmas desde otro sitio (en el servidor: sudo arx confirm <id>).\n/confirm <id> <código>: confirmar aquí lo que se pidió desde la consola\nCualquier otro texto se lo pregunto al modelo, si lo hay. Él no puede actuar.',
@@ -16180,6 +16248,50 @@ ES = {
         'el gate de Arx aún está comprobando el programa que lo pide: repite la misma orden dentro de un minuto',
     "Arx's gate did not authorize it: it needs an Arx account (run it again and authorize it, or open the window first:  sudo arx protect unlock)":
         'el gate de Arx no lo autorizó: hace falta una cuenta de Arx (repítela y autorízala, o abre antes la ventana:  sudo arx protect unlock)',
+    "{what} was installed (signed repository; {manager}, started by {who})":
+        'se instaló {what} (repositorio firmado; {manager}, lanzado por {who})',
+    "{what} was installed (signed repository; {manager})":
+        'se instaló {what} (repositorio firmado; {manager})',
+    "{what} was updated (signed repository; {manager}, started by {who})":
+        'se actualizó {what} (repositorio firmado; {manager}, lanzado por {who})',
+    "{what} was updated (signed repository; {manager})":
+        'se actualizó {what} (repositorio firmado; {manager})',
+    "system account {names}":
+        "cuenta de sistema {names}",
+    "system account {names} (it cannot log in)":
+        'cuenta de sistema {names} (sin acceso)',
+    "system account {name} (with the shell {shell}, but with no password or keys to log in with)":
+        'cuenta de sistema {name} (con shell {shell}, pero sin contraseña ni llaves con que entrar)',
+    "{what} was removed ({manager}, started by {who})":
+        'se quitó {what} ({manager}, lanzado por {who})',
+    "{what} was removed ({manager})":
+        'se quitó {what} ({manager})',
+    "port {names}":
+        'puerto {names}',
+    "with it went {names}":
+        'con él se fue: {names}',
+    "{n} watched files":
+        '{n} ficheros vigilados',
+    "only what belonged to the package went with it; anything else that is missing has its own alert":
+        'con él se fue solo lo que era del paquete; cualquier otra cosa que falte tiene su propio aviso',
+    "{names} protects or logs this server: check that somebody here wanted to remove it":
+        '{names} protege o registra este servidor: comprueba que alguien de aquí quería quitarlo',
+    "a package was removed with the package manager: whether it was still needed is your call":
+        'se quitó un paquete con el gestor de paquetes: si aún hacía falta lo decides tú',
+    "service {names}":
+        'servicio {names}',
+    "local port {names}":
+        'puerto local {names}',
+    "port {names} is now open to the network":
+        'queda abierto a la red el puerto {names}',
+    "everything it left on the server belongs to the package and is intact; whatever did not match has its own alert":
+        'todo lo que dejó en el servidor es del paquete y está intacto; lo que no cuadró tiene su propio aviso',
+    "{names} gives remote access or carries traffic elsewhere: check that somebody here wanted it":
+        '{names} da acceso remoto o lleva tráfico a otro sitio: comprueba que alguien de aquí lo quería',
+    "anyone who reaches this server on the network can reach it: if it should not be so, close the port or limit it in its configuration":
+        'cualquiera que llegue a este servidor por la red llega a él: si no debe ser así, cierra el puerto o limítalo en su configuración',
+    "a signed package was installed: whether it belongs here is your call":
+        'se instaló un paquete firmado: si debe estar aquí lo decides tú',
     'the container of {image}':
         'el contenedor de {image}',
     'started by {who} with «{cmd}»':
@@ -16540,4 +16652,187 @@ ES = {
         'está apagado, sin red o parado: ve a mirarlo',
     '{who} saw from outside: {what}':
         '{who} lo vio desde fuera: {what}',
+    # ── quién abrió el puerto, quién cambió el fichero y qué ejecutó lo muy breve ──
+    "a program that is not known":
+        "un programa que no consta",
+    "by a process whose program is not known (pid {pid}, uid {uid}{session})":
+        "por un proceso cuyo programa no consta (pid {pid}, uid {uid}{session})",
+    "IP {ip} is not blocked: it completed no connection, and anyone can send packets with another's address: alert only":
+        "la IP {ip} no se bloquea: no completó ninguna conexión, y cualquiera puede mandar paquetes con la dirección de otro: solo aviso",
+    "log and alert (already closed, opened by a known kind of program)":
+        "registrar y avisar (ya cerrado, de un programa de los habituales)",
+    "a server someone starts and stops looks like this: blocking the port would break it":
+        "así se ve un servidor que alguien arranca y para: bloquear el puerto lo rompería",
+    'a process that had already ended':
+        'un proceso que ya había terminado',
+    '{exe} or {before}':
+        '{exe} o {before}',
+    'it was open for {n} s':
+        'estuvo abierto {n} s',
+    'the arguments of very short programs':
+        'los argumentos de los programas muy breves',
+    'the parent of a process that has ended':
+        'el padre de un proceso que ya ha terminado',
+    'who opens a port':
+        'quién abre un puerto',
+    'who holds a port':
+        'quién tiene un puerto',
+    'calls to closed ports':
+        'las llamadas a puertos cerrados',
+    " · without the kernel's help ({why}): {what}":
+        ' · sin la ayuda del núcleo ({why}): {what}',
+    ' · {n} program(s) or port(s) not noted in detail: too many at once':
+        ' · {n} programa(s) o puerto(s) sin apuntar en detalle: demasiados a la vez',
+    'Arx still saw them, with fewer details; if the number keeps growing, see what starts so many programs:  arx status':
+        'Arx los vio igualmente, con menos detalle; si el número sigue creciendo, mira qué arranca tantos programas:  arx status',
+    ' · who changes files: auditd':
+        ' · quién cambia los ficheros: auditd',
+    ' · who changes files: fanotify, {n} folder(s)':
+        ' · quién cambia los ficheros: fanotify, {n} carpeta(s)',
+    ' · who changes files is not known: neither auditd nor fanotify ({why})':
+        ' · no se sabe quién cambia los ficheros: ni auditd ni fanotify ({why})',
+    ' · {n} folder(s) could not be watched':
+        ' · {n} carpeta(s) no se han podido vigilar',
+    ' · changes that came too fast to note who made them: {n} in Arx, {o} overflow(s) in the kernel':
+        ' · cambios que llegaron demasiado deprisa para apuntar quién los hizo: {n} en Arx, {o} desbordamiento(s) en el núcleo',
+    'Arx closes the open connections of an address in the kernel':
+        'Arx cierra en el núcleo las conexiones abiertas de una dirección',
+    'this kernel cannot close the open connections of an address (CONFIG_INET_DIAG_DESTROY)':
+        'este núcleo no sabe cerrar las conexiones abiertas de una dirección (CONFIG_INET_DIAG_DESTROY)',
+    'by a process that had already ended when Arx looked (pid {pid})':
+        'por un proceso que ya había terminado cuando Arx miró (pid {pid})',
+    'by {exe} (pid {pid}, uid {uid}{session}), or by {before}, which the same process ran until that moment':
+        'por {exe} (pid {pid}, uid {uid}{session}), o por {before}, que el mismo proceso ejecutaba hasta ese momento',
+    'by {exe} (pid {pid}, uid {uid}{session}; it had already ended when Arx looked)':
+        'por {exe} (pid {pid}, uid {uid}{session}; ya había terminado cuando Arx miró)',
+    'the socket was opened by another process: {exe} (pid {pid}, uid {uid})':
+        'el socket lo abrió otro proceso: {exe} (pid {pid}, uid {uid})',
+    'IP {ip} blocked in ufw; open connections of its closed: {n}. Auto-expires in {DEFAULT_TTL_MIN} min':
+        'IP {ip} bloqueada en ufw; conexiones abiertas suyas cerradas: {n}. Caduca sola en {DEFAULT_TTL_MIN} min',
+    'IP {ip} blocked in ufw with no time limit, until you decide (arx blocks); open connections of its closed: {n}':
+        'IP {ip} bloqueada en ufw sin límite de tiempo, hasta que tú decidas (arx blocks); conexiones abiertas suyas cerradas: {n}',
+    'open channel to {ip}:{port} closed in the kernel ({n} connection(s)); without nftables, nothing keeps it from being opened again':
+        'canal abierto hacia {ip}:{port} cerrado en el núcleo ({n} conexión(es)); sin nftables nada impide que se vuelva a abrir',
+    'log and alert (a port the kernel picked, already closed)':
+        'registrar y avisar (un puerto que eligió el núcleo, ya cerrado)',
+    'the program will get another number next time: blocking this one would contain nothing':
+        'el programa recibirá otro número la próxima vez: bloquear este no contendría nada',
+    '90-day record: {who}, a step of {what} ({step})':
+        'registro de 90 días: {who}, un paso de {what} ({step})',
+    '90-day record: {who}, steps that no longer count: {n}':
+        'registro de 90 días: {who}, pasos que ya no cuentan: {n}',
+    '90-day record: a finding that a person accepted will not count as a step':
+        'registro de 90 días: un hallazgo que una persona aceptó no contará como paso',
+    'the date moved {n} days at once: the 90-day record keeps all its steps until the new date has held for a day':
+        'la fecha se movió {n} días de golpe: el registro de 90 días conserva todos sus pasos hasta que la fecha nueva se '
+        'mantenga un día',
+    'a clock that jumps, or a server that was off, must not make the earlier steps expire: if the server was running, look '
+    'at who changed the date':
+        'un reloj que salta, o un servidor que estuvo apagado, no debe hacer caducar los pasos anteriores: si el servidor '
+        'estaba encendido, mira quién cambió la fecha',
+    'log, and nothing is forgotten until the date has held for a day':
+        'se registra, y no se olvida nada hasta que la fecha se mantenga un día',
+    'a date that jumps must not make the earlier steps expire: if the server was running, look at who changed it':
+        'una fecha que salta no debe hacer caducar los pasos anteriores: si el servidor estaba encendido, mira quién la '
+        'cambió',
+    'the 90-day record of steps is gone':
+        'el registro de pasos de 90 días ha desaparecido',
+    'the 90-day record of steps does not carry the seal of Arx':
+        'el registro de pasos de 90 días no lleva el sello de Arx',
+    'the 90-day record of steps is older than what the incident log says':
+        'el registro de pasos de 90 días es anterior a lo que dice el registro de incidentes',
+    '{what}: Arx made it again from the chained incident log ({n} subjects)':
+        '{what}: Arx lo ha rehecho con el registro encadenado de incidentes ({n} sujetos)',
+    'someone who comes back little by little gains if the server forgets the earlier steps: look at who was root when it changed':
+        'a quien vuelve poco a poco le conviene que el servidor olvide los pasos anteriores: mira quién era root cuando cambió',
+    # 0.1.3 (B49): lo que una cuenta no había hecho nunca
+    'as root for the first time: {what}': 'como root por primera vez: {what}',
+    'programs from {folder}': 'programas de {folder}',
+    'many machines on the same day': 'muchas máquinas en un mismo día',
+    'ssh to {host}': 'ssh a {host}',
+    'work at {hour}': 'trabajo a las {hour}',
+    'account {user} did several things it had never done, within a week: {list}. Nothing to do on its own: it is kept with the history of that account':
+        'la cuenta {user} hizo varias cosas que no había hecho nunca, en una misma semana: {list}. Por sí solo no hay que hacer nada: queda en la historia de esa cuenta',
+    'it entered as always, but this is not what it does here: if it is that person, say it is legitimate; if not, contain the account':
+        'entró como siempre, pero esto no es lo que hace aquí: si es esa persona, di que es legítimo; si no, contén la cuenta',
+    'If nobody answers in {n} minutes, its sessions are frozen until someone does':
+        'Si nadie responde en {n} minutos, sus sesiones quedan congeladas hasta que alguien lo haga',
+    'account {user} is doing today what it had never done: {list}':
+        'la cuenta {user} está haciendo hoy lo que no había hecho nunca: {list}',
+    'saying it is legitimate thaws them; contain the account if it is not that person':
+        'decir que es legítimo las descongela; contén la cuenta si no es esa persona',
+    'nobody answered about account {user}: its sessions are frozen, as they were':
+        'nadie respondió sobre la cuenta {user}: sus sesiones están congeladas, tal como estaban',
+    'Its containment stays, because someone added to it: arx users contain {name} --undo':
+        'Su contención se queda, porque alguien le añadió algo: arx users contain {name} --undo',
+    'Its sessions run again.': 'Sus sesiones vuelven a funcionar.',
+    '⚠ Its sessions could not be thawed: arx users contain {name} --undo':
+        '⚠ No se pudieron descongelar sus sesiones: arx users contain {name} --undo',
+    'went with ssh to {host}': 'entró por ssh en {host}',
+    'went with ssh to many different machines': 'entró por ssh en muchas máquinas distintas',
+    'machines it went to with ssh': 'máquinas a las que entró por ssh',
+    'say it is legitimate (with your code), or contain the account':
+        'di que es legítimo (con tu código), o contén la cuenta',
+    'an account that enters as always and does what it never did, as root or being one that administers: keep it in its history (book), ask on the channels too (ask), or also freeze its sessions if nobody answers in 5 minutes (hold, with --enforce)':
+        'una cuenta que entra como siempre y hace lo que nunca hizo, como root o siendo de las que administran: guardarlo en su historia (book), preguntarlo además por los canales (ask), o también congelar sus sesiones si nadie responde en 5 minutos (hold, con --enforce)',
+    '{unit} asked {n} different things about this system within a few minutes, and it had not asked them before: {list}. Nothing to do on its own: it is kept with the history of that service':
+        '{unit} preguntó {n} cosas distintas sobre este sistema en pocos minutos, y no las había preguntado antes: {list}. Por sí solo no pide nada: queda en la historia de ese servicio',
+    'service {unit}: separate steps that together tell one story: {list}':
+        'servicio {unit}: pasos sueltos que juntos cuentan una misma historia: {list}',
+    'each step on its own said little; the same service taking them one by one is how someone who is inside moves slowly: look at what it runs and at its files':
+        'cada paso por sí solo decía poco; que un mismo servicio los dé de uno en uno es como avanza despacio quien ya está dentro: mira qué ejecuta y sus ficheros',
+    'separate steps of the last 90 days that together tell one story: {list}':
+        'pasos sueltos de los últimos 90 días que juntos cuentan una misma historia: {list}',
+    'made again from the incident log, and alert':
+        'se rehace con el registro de incidentes, y aviso',
+    'whoever comes back little by little gains if the earlier steps are forgotten: look at who was root when it changed':
+        'a quien vuelve poco a poco le conviene que se olviden los pasos anteriores: mira quién era root cuando cambió',
+    'separate steps over days need a person: look at what the service runs, or say it is legitimate':
+        'los pasos sueltos a lo largo de días necesitan a una persona: mira qué ejecuta el servicio, o di que es legítimo',
+    '{n} attempts at the login form {path} from {ip} in a few minutes, all answered the same way':
+        '{n} intentos en el formulario de acceso {path} desde {ip} en pocos minutos, todos con la misma respuesta',
+    'passwords are being tried against a form of your website: nobody signs in to the same page so many times in a row. Turn on a second factor there and check that no account got in':
+        'están probando contraseñas en un formulario de tu web: nadie entra tantas veces seguidas en la misma página. Activa ahí el segundo factor y comprueba que ninguna cuenta haya entrado',
+    '{fails} failed logins to {service} from {ip}':
+        '{fails} accesos fallidos a {service} desde {ip}',
+    'many wrong passwords from a network where somebody normally logs in: a program with an old password, or a computer there that is trying them. It is not blocked, so nobody in that place is left out: find which computer it is':
+        'muchas contraseñas malas desde una red de la que alguien entra normalmente: un programa con una contraseña vieja, o un equipo de allí que las está probando. No se bloquea, para no dejar fuera a nadie de ese sitio: busca qué equipo es',
+    'the server writes the name of that computer and not its address, so it cannot be blocked from here: with skip-name-resolve the address is written':
+        'el servidor escribe el nombre de ese equipo y no su dirección, así que no se puede bloquear desde aquí: con skip-name-resolve se escribe la dirección',
+    'a web form':
+        'un formulario web',
+    'after {n} failed attempts at the form {path}, {ip} got the answer of a successful login':
+        'tras {n} intentos fallidos en el formulario {path}, {ip} recibió la respuesta de un acceso correcto',
+    'done: {title}. Undo with:  arx proposals revert {pid}':
+        'hecho: {title}. Se deshace con:  arx proposals revert {pid}',
+    'that computer normally works with this database: its password was probably changed and a program there still has the old one. It is not blocked: check its configuration':
+        'ese equipo trabaja normalmente con esta base de datos: es probable que se cambiara la contraseña y un programa de allí tenga la de antes. No se bloquea: revisa su configuración',
+    '{ip} is working inside {service} right after {n} failed logins from there':
+        '{ip} está trabajando dentro de {service} justo después de {n} accesos fallidos desde allí',
+    'not applied: the database did not let Arx in through its local socket. By hand: write {line} in its configuration and restart it':
+        'sin aplicar: la base de datos no dejó entrar a Arx por su socket local. A mano: escribe {line} en su configuración y reiníciala',
+    'not undone: the database did not let Arx in through its local socket. By hand: remove {line} from its configuration and restart it':
+        'sin deshacer: la base de datos no dejó entrar a Arx por su socket local. A mano: quita {line} de su configuración y reiníciala',
+    'A database should not be open to the internet: let only the computers that use it reach its port':
+        'Una base de datos no debería estar abierta a internet: deja llegar a su puerto solo a los equipos que la usan',
+    'MySQL writes its failed logins, with their address':
+        'MySQL escribe sus accesos fallidos, con su dirección',
+    'PostgreSQL writes the address of each connection':
+        'PostgreSQL escribe la dirección de cada conexión',
+    'a wrong password that arrives encrypted cannot be counted from outside: with this the database writes it with its address, and Arx blocks whoever keeps trying':
+        'una contraseña mala que llega cifrada no se puede contar desde fuera: con esto la base de datos la escribe con su dirección, y Arx bloquea a quien insiste',
+    'it sets {line}; undo with:  arx proposals revert {pid}':
+        'pone {line}; se deshace con:  arx proposals revert {pid}',
+    'log and alert: somebody normally logs in to that service from that address, so it is not blocked':
+        'registrar y avisar: alguien entra normalmente en ese servicio desde esa dirección, así que no se bloquea',
+    'the same login page was sent many times in a row, and its answer does not say whether those logins failed. It may be somebody trying passwords or a program that signs in often, so the address is not blocked: check that no account got in':
+        'la misma página de acceso se envió muchas veces seguidas, y su respuesta no dice si esos accesos fallaron. Puede ser alguien probando contraseñas o un programa que entra a menudo, así que la dirección no se bloquea: comprueba que no entró ninguna cuenta',
+    'the answer of that page changed after many equal ones: a password may have been guessed. Check who signed in from there and, if it was nobody of yours, change that password and close its sessions':
+        'la respuesta de esa página cambió tras muchas iguales: puede que se haya adivinado una contraseña. Comprueba quién entró desde ahí y, si no era nadie tuyo, cambia esa contraseña y cierra sus sesiones',
+    'log and alert: the answer of that page does not say whether those logins failed, so the address is not blocked':
+        'registrar y avisar: la respuesta de esa página no dice si esos accesos fallaron, así que la dirección no se bloquea',
+    'many wrong passwords from an address nobody is known to log in from yet: Arx is still learning who uses this server, so it is not blocked. If it is a program of yours, give it the new password':
+        'muchas contraseñas malas desde una dirección de la que aún no se sabe si entra alguien: Arx todavía está aprendiendo quién usa este servidor, así que no se bloquea. Si es un programa tuyo, dale la contraseña nueva',
+    'log and alert: Arx is still learning who logs in here, so the address is not blocked':
+        'registrar y avisar: Arx todavía está aprendiendo quién entra aquí, así que la dirección no se bloquea',
 }

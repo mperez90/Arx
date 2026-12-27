@@ -149,7 +149,7 @@ def issue(what: str, to: str | None, creds: tuple, cfg: dict | None = None, now:
         if not r.get("ok"):
             return False, tr("the gate did not take the permit ({why}): nothing was allowed", why=r.get("why") or "?")
         if what == "remove":
-            extra = tr(" The self-protection window is open too.")
+            extra = tr(" The self-protection window is open too, while this session lasts.")
         if isinstance(r.get("rehash"), dict):
             # la clave de esta cuenta, con el coste que esa versión lee (la propone el gate; se guarda como cualquier
             # migración de coste)
@@ -180,7 +180,7 @@ def issue(what: str, to: str | None, creds: tuple, cfg: dict | None = None, now:
     _notify("⚠ Arx: " + detail + ". " + tr("If it wasn't you, someone has that account's key and code."))
     if not for_gate.get("grant") and what == "remove" and selfprotect.settings(cfg)["enabled"]:
         r = selfprotect.ask_relaying({"op": "unlock", **for_gate, "minutes": TTL_S // 60}, timeout=15) or {}
-        extra = (tr(" The self-protection window is open too.") if r.get("ok") else
+        extra = (tr(" The self-protection window is open too, while this session lasts.") if r.get("ok") else
                  tr(" ⚠ The gate did not open the self-protection window ({why}): open it too with  sudo arx protect "
                     "unlock", why=r.get("why") or "?"))
     return True, "✓ " + detail + "." + extra + (tr(" Now:  sudo apt remove arx  (or dnf remove arx)")

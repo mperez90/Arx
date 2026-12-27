@@ -5,7 +5,7 @@ Five keys speak for Arx to the outside:
   · witness.key: the heartbeats to the witnesses (witness.py) and the proof of a pairing;
   · node.key: what this node sends to the Arx network and its relay (peers, beacon, canaryecho, extanchor);
   · node.x25519: what the network wraps for this node as a juror (the content key of a sample: sealbox.unwrap_key);
-  · logchain.key and logchain.sign: the seals of the incident log (logchain.py: the evolving HMAC key and the public
+  · logchain.key, logchain.tree and logchain.sign: the seals of the incident log (logchain.py: the evolving HMAC key and the public
     seal of each epoch).
 
 They are read and written only by the gate (arx-gate.service). With self-protection and the BPF LSM the pinned set
@@ -44,7 +44,7 @@ from arx.modules import treeops
 
 WITNESS, NODE, X25519 = "witness", "node", "x25519"
 FILES = {WITNESS: "witness.key", NODE: "node.key", X25519: "node.x25519"}
-LOG_FILES = ("logchain.key", "logchain.sign")
+LOG_FILES = ("logchain.key", "logchain.sign", "logchain.tree")
 KEY_FILES = (FILES[WITNESS], FILES[NODE], FILES[X25519], *LOG_FILES)
 
 # what the gate answers (selfprotect.Keeper._answer hands these to the signer)
@@ -447,14 +447,15 @@ class Signer:
         _SIGNER[0] = self
         from arx.modules import logchain
         logchain._KEY_HOOKS.update(new=self.guard_new, written=self._log_written, listed=self.listed,
-                                   set=self._sec, retire_later=self._retire_later)
+                                   set=self._sec, retire_later=self._retire_later, room=self.tree_room)
 
 
     def close(self) -> None:
         if _SIGNER[0] is self:
             _SIGNER[0] = None
             from arx.modules import logchain
-            logchain._KEY_HOOKS.update(new=None, written=None, listed=None, set=None, retire_later=None)
+            logchain._KEY_HOOKS.update(new=None, written=None, listed=None, set=None, retire_later=None,
+                                       room=None)
         for entry in self._retiring:
             with contextlib.suppress(OSError):
                 os.close(entry[0])
@@ -503,6 +504,14 @@ class Signer:
             sec.add_file(*new)
         self.full = None
         return new
+
+    def tree_room(self) -> bool:
+        """0.1.3 (fsseal): does the pinned set hold every file Arx keeps in it (the accounts' secrets, tpm-auth.key and
+        KEY_FILES) and still leave room to replace one? A set of an earlier version, adopted until the reboot, may be
+        smaller: logchain.tree is not made then."""
+        sec = self._sec()
+        cap = getattr(sec, "files_cap", None)
+        return sec is None or not isinstance(cap, int) or cap >= len(KEY_FILES) + 2 + self.TOTP_ROOM
 
     def listed(self, fd: int) -> bool:
         """Is this one of the key files the pinned set keeps? (only those are written in place, and only those are

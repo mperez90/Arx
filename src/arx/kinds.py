@@ -452,6 +452,11 @@ _PLANS: dict[str, tuple[int, str, bool, str]] = {
     # 0.1.3 (F1, §9-5): cada cuenta nueva (de nivel 0-2) y cada cambio de nivel de una cuenta que ya existía
     "account_new": (0, N_("log and alert"), True,
                     N_("a new account may be one you created: look at it (arx users explain) and decide")),
+    # 0.1.3: what a signed package did when it was installed, in one incident
+    "package_installed": (0, N_("log and alert"), True,
+                          N_("a signed package was installed: whether it belongs here is your call")),
+    "package_removed": (0, N_("log and alert"), True,
+                        N_("a package was removed with the package manager: whether it was still needed is your call")),
     # 0.1.3 (F2): the per-account action log was edited, cut, replaced or lost its chain
     # 0.1.3 (F3): each item of a containment a person ordered (arx users contain), in arx undo
     "account_contained": (0, N_("contained by a person: each item is in arx undo"), True,
@@ -461,6 +466,15 @@ _PLANS: dict[str, tuple[int, str, bool, str]] = {
     "actions_log_tamper": (0, N_("log and alert"), True,
                            N_("whoever hides what an account did edits its record: compare with the anchors "
                               "(arx users actions --verify)")),
+    # 0.1.3 (B48): the book of steps of 90 days, and the story its separate steps tell of a service
+    "risk_book_tamper": (0, N_("made again from the incident log, and alert"), True,
+                         N_("whoever comes back little by little gains if the earlier steps are forgotten: look at who was "
+                            "root when it changed")),
+    "risk_book_clock": (0, N_("log, and nothing is forgotten until the date has held for a day"), True,
+                        N_("a date that jumps must not make the earlier steps expire: if the server was running, look at "
+                           "who changed it")),
+    "slow_story": (0, N_("log and alert"), True,
+                   N_("separate steps over days need a person: look at what the service runs, or say it is legitimate")),
     # 0.1.3 (F2 review): an account went past its daily quota in the action log (a flood pushes nobody out)
     "actions_flood": (0, N_("log and alert"), True,
                       N_("a flood of small actions is how someone tries to bury an intrusion: look at what that "
@@ -471,6 +485,9 @@ _PLANS: dict[str, tuple[int, str, bool, str]] = {
     # 0.1.3 (F5): an account with signals that do not fit: contain it, or a person says it is legitimate
     "account_suspicious": (0, N_("log and alert"), True,
                            N_("contain it, or say it is legitimate (with your code: it is kept in the log)")),
+    # 0.1.3 (B49): a visit that does not look like the account, when the server asks for it (accounts.unusual_visit)
+    "account_unusual": (0, N_("log and alert"), True,
+                        N_("say it is legitimate (with your code), or contain the account")),
     # 0.1.3 (decision 7): the work window of a system operator, said when it opens and summed up when it closes
     "work_window_opened": (0, N_("log and alert"), True,
                            N_("Arx keeps watching as always; if it is not that person, contain the account")),
@@ -549,7 +566,8 @@ _RUNTIME = ("services", "self_config_off_refused", "self_unlock_stale", "self_un
 
 # tipos de hallazgo sin plan propio (reciben el de por defecto)
 _NO_PLAN = (
-    "account_lock_orphan", "account_locked", "ai_hunt", "ai_pending", "ai_shadow", "audit_rules_missing",
+    "account_habit", "account_lock_orphan", "account_locked", "ai_hunt", "ai_pending", "ai_shadow",
+    "audit_rules_missing",
     "audit_rules_unfit", "auditd", "c2_contact", "clock_behind", "cobred_adopted", "confirm", "container_exec",
     "container_image", "dns_window_flushed", "export_test",
     "falco", "flow_overflow", "gate_dirs_capped", "gate_events_dropped", "gate_gave_up", "gate_rounds_stuck",
@@ -558,7 +576,8 @@ _NO_PLAN = (
     "integrity_watch_added", "intrusion",
     "kernel_code_denied", "kernel_code_load", "kernel_shield_degraded", "kubelet_stale", "landlock_healed", "landlock_stale",
     "landlock_suspect", "local_auth_failure", "log_chain_restart", "log_compacted", "log_epoch",
-    "log_gate_late", "log_queue_overflow", "log_rekey", "log_rotated", "log_unsealed_bound", "maintainers_tampered", "manifest_mismatch", "pkg_script_changed", "manifest_tamper",
+    "log_gate_late", "log_keep_rule", "log_queue_overflow", "log_rekey", "log_rotated", "log_seal_bound",
+    "log_seal_gap", "log_unsealed_bound", "maintainers_tampered", "manifest_mismatch", "pkg_script_changed", "manifest_tamper",
     "boot_seal_tampered", "modules_signed", "own_memory", "past_root", "pkg_distro_changed", "pkg_distro_mixed", "pkg_distro_unknown", "pkg_index_unsupported", "pkg_key_revoked", "pkg_manifest_sealed", "pkg_replaced_unsigned", "pkg_seal_tampered", "pkg_seal_unconfirmed", "pkg_unverified",
     "privileged_files", "python_module_new", "recovery", "remote_breakglass", "repo_key_untrusted", "repo_unauthenticated",
     "root_unexplained", "self_accounts", "self_authorized", "self_check_unavailable", "self_guard_incomplete",
@@ -590,7 +609,7 @@ EVENT_KINDS: frozenset[str] = frozenset({
     "console_action_refused", "console_actions", "contained_late", "containment_extended", "containment_extension_undone",
     "crowdsec_off", "crowdsec_on",
     "decided_alone", "detector_failed", "detector_recovered", "disk_full", "disk_low", "disk_recovered",
-    "state_write_failed", "self_rpm_sealed",
+    "state_write_failed", "risk_forgot", "risk_step", "self_rpm_sealed",
     "evidence_hash_only", "evidence_moved", "evidence_neutralized", "evidence_not_neutralized",
     "evidence_overmount_lost", "export_added", "export_gap", "export_removed", "gate_reseal_prepared",
     "gate_state_sealed",
@@ -606,7 +625,7 @@ EVENT_KINDS: frozenset[str] = frozenset({
     "run_overlay_refused", "script_authorized", "self_adopted", "self_down", "self_gate_seen", "self_memory_restart",
     "self_life_back", "self_life_gap", "self_life_quiet", "self_life_twin",
     "self_restarted", "self_restored", "self_stopped",
-    "self_tamper", "sensor_down", "sensor_recovered", "session_closed", "sigma_imported", "sigma_removed",
+    "self_tamper", "sensor_down", "sensor_recovered", "service_recon", "session_closed", "sigma_imported", "sigma_removed",
     "state_corrupt", "story_step_accepted", "sweep_failed", "sweep_recovered", "telegram_command",
     "telegram_migrated", "telegram_nobody",
     "tier2_authorized", "tier2_executed", "tier2_superseded", "trust_confirmed", "trusttime_mark",

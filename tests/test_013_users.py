@@ -289,6 +289,12 @@ class HostWidePaths(Tree):
         inv = self.inv(caps={"/usr/bin/python3": "cap_setuid"})
         self.assertEqual(inv["alice"]["level"], 2)    # no puede ejecutarlo
 
+    def test_the_installed_setuid_is_named_before_its_copies(self):
+        st = os.lstat(self.write("usr/local/bin/x", "", 0o4755))
+        inv = self.inv(suid=[("/tmp/x", st, None), ("/var/tmp/x", st, None), ("/usr/local/bin/x", st, None)])
+        paths = [p["evidence"]["paths"] for p in inv["alice"]["paths"] if p["code"] == "suid_unpackaged"]
+        self.assertEqual(paths, [["/usr/local/bin/x"], ["/tmp/x"], ["/var/tmp/x"]])
+
     def test_a_dangerous_capability_on_a_plain_program_is_high(self):
         self.write("usr/bin/tool", "", 0o755)
         inv = self.inv(caps={"/usr/bin/tool": "cap_dac_read_search,cap_net_raw"})
@@ -1847,6 +1853,262 @@ class Rev013f1e(Tree):
         with open(os.path.join(self.root, "etc/sudoers.d/97-big"), "w") as f:
             f.write("User_Alias BIG = " + ", ".join(f"u{i}" for i in range(2_000_000)) + ", oculta\nBIG ALL=(ALL) ALL\n")
         self.assertTrue(users.sudo_scope(self.root)["unknown"])
+
+
+class InstalledSetuid(Tree):
+    """Un set-uid que acaba de dejar el gestor de paquetes (exim4, bwrap) no cuenta para el nivel de las cuentas hasta
+    saber si su paquete está firmado, con un tope; sin firma, sin cuadrar o de ningún paquete, avisa enseguida."""
+
+    origin: dict = {}
+    extra_status: dict = {}
+    sealed_host = Minor.sealed_host
+    run_guard = GuardAlert.run_guard
+
+    def setUp(self):
+        import time
+        from arx.modules import pkgtx
+        from arx.modules.response import policy
+        super().setUp()
+        self.root = os.path.realpath(self.root)
+        for memo, fresh in ((users._acct, users._ACCT0), (pkgtx._windows_cache, {"sig": None, "windows": {}}),
+                            (pkgtx._running, {"at": float("-inf"), "yes": False})):
+            memo.clear()
+            memo.update(fresh)
+            self.addCleanup(lambda m=memo, f=fresh: (m.clear(), m.update(f)))
+        self.sealed = {"bubblewrap": None}
+        self.bwrap, self.info = self.sealed_host(self.sealed)
+        self.rec = self.store["pkgs"].pop("bubblewrap:arm64")
+        self.store["pkgs"]["coreutils:arm64"] = {"ver": "9", "lvl": "signed", "first": True}
+        self.suid = []
+        self.calls, self.window = 0, None
+        self.log = self.write("var/log/dpkg.log", "")
+        real = time.time
+        self.later = 0
+        for obj, name, value in ((pkgtx, "_logs", lambda: (self.log,)), (time, "time", lambda: real() + self.later),
+                                 (policy, "_package_manager_running", lambda *a, **k: False)):
+            p = mock.patch.object(obj, name, value)
+            p.start()
+            self.addCleanup(p.stop)
+        self.listed = True   # lo sirve un repositorio firmado
+        p = mock.patch.object(users, "_in_lists", lambda st: self.listed)
+        p.start()
+        self.addCleanup(p.stop)
+        self.run_guard("a")   # las cuentas, conocidas de antes
+        self.at = NOW
+
+    def test_what_no_signed_repository_serves_is_said_at_once(self):
+        self.install()
+        self.later = 5
+        for listed in (True, None):                          # lo sirve, o no se puede decir: se espera
+            self.listed = listed
+            self.assertIsNone(users.packaged_setuid(self.bwrap, "bubblewrap"))
+        self.listed = False
+        self.assertIs(users.packaged_setuid(self.bwrap, "bubblewrap"), False)
+        self.assertTrue(any(sev == "crit" for sev, _a, _b in self.levels("b")))
+
+    def fresh(self, owners=None):
+        """Con el último recálculo hecho y sin que cambie nada de lo que mira la firma de las cuentas."""
+        from arx.modules import pkgdb, pkgstory
+        self.runs = []
+        for obj, name, value in ((pkgstory, "installs", lambda now: self.runs),
+                                 (users, "_files_put", lambda name: [self.bwrap, "/etc/passwd"]),
+                                 (pkgdb, "owners", owners or (lambda paths: {}))):
+            p = mock.patch.object(obj, name, value)
+            p.start()
+            self.addCleanup(p.stop)
+        self.addCleanup(users._asked_setuid.clear)
+        self.owned = mock.patch.object(users, "_lstat", lambda p: os.stat_result((*os.lstat(p)[:4], 0, 0, *os.lstat(p)[6:]))
+                                       if os.path.lexists(p) else None)
+        self.owned.start()
+        self.addCleanup(self.owned.stop)
+        users._acct["suid"] = []
+
+    def test_a_new_setuid_is_looked_at_in_the_next_sweep(self):
+        self.fresh()
+        x = self.write("usr/local/bin/x", "x", 0o4755)
+        self.write("usr/local/bin/y", "y", 0o755)
+        self.run_guard("a", self.at + 1)
+        calls = self.calls
+        self.run_guard("a", self.at + 5)
+        self.assertEqual(self.calls, calls)                  # sin pedirlo, nada que rehacer
+        self.suid = [(x, None)]
+        users.ask_setuid([x, None])
+        self.assertTrue(any(f["sev"] == "crit" for f in self.run_guard("a", self.at + 10)))
+        self.assertIn((x, None), users._acct["suid"])
+        calls = self.calls
+        users.ask_setuid([x])                                # ya lo conoce
+        users.ask_setuid([os.path.join(os.path.dirname(x), "y"), "/no/existe"])
+        self.run_guard("a", self.at + 15)
+        self.assertEqual(self.calls, calls)
+
+    def test_a_closed_install_is_looked_at_once(self):
+        self.fresh()
+        calls = self.calls
+        self.runs = [{"key": "1", "t0": 1, "t1": None, "packages": {"bubblewrap": "1"}}]
+        self.run_guard("a", self.at + 5)
+        self.assertEqual(self.calls, calls)                  # aún abierta
+        self.runs[0]["t1"] = 9
+        self.run_guard("a", self.at + 10)
+        self.assertEqual(self.calls, calls + 1)
+        users._acct["suid"] = []
+        self.run_guard("a", self.at + 15)
+        self.assertEqual(self.calls, calls + 1)
+
+    def factory(self):
+        self.calls += 1
+        return self.ctx(known=users.load_known(), escapes=lambda path: True, packaged_setuid=users.packaged_setuid,
+                        suid=[(p, os.lstat(p), pkg) for p, pkg in self.suid])
+
+    def install(self, ver="0.11.0-2"):
+        import time
+        at = lambda s: time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(time.time() + s))   # noqa: E731
+        self.write("var/log/dpkg.log", f"{at(-3)} startup archives unpack\n{at(-3)} install bubblewrap:arm64 <none> {ver}\n"
+                                       f"{at(1)} status unpacked bubblewrap:arm64 {ver}\n"
+                                       f"{at(1)} configure bubblewrap:arm64 {ver} <none>\n"
+                                       f"{at(2)} status installed bubblewrap:arm64 {ver}\n")
+        self.suid = [(self.bwrap, "bubblewrap")]
+
+    def levels(self, sig):
+        self.at += 60
+        return [(f["sev"], f["target"]["previous"], f["target"]["level"]) for f in self.run_guard(sig, self.at)
+                if f["kind"] == "account_level_changed"]
+
+    def seal(self, lvl, ok, **more):
+        self.sealed["bubblewrap"] = ok
+        self.store["pkgs"]["bubblewrap:arm64"] = {**self.rec, "lvl": lvl, **more}
+
+    def test_a_signed_package_says_nothing_going_up_nor_down(self):
+        self.install()
+        self.assertEqual(self.levels("b"), [])
+        self.assertEqual(users.UNCHECKED_WHY[self.bwrap], "transaction")
+        self.seal("pending", None, txn=True)
+        self.assertEqual(self.levels("c"), [])
+        self.seal("signed", True)
+        self.assertEqual(self.levels("d"), [])
+        self.assertIs(users.packaged_setuid(self.bwrap, "bubblewrap"), True)
+        self.suid = []                                       # y al quitarlo, tampoco
+        self.assertEqual(self.levels("e"), [])
+
+    def test_it_is_looked_at_again_on_its_own_while_it_waits(self):
+        self.install()
+        self.assertEqual(self.levels("b"), [])
+        self.seal("local", None)
+        calls = self.calls
+        self.assertEqual(self.run_guard("b", self.at + 5), [])
+        self.assertEqual(self.calls, calls)
+        self.assertIn(("crit", 4), {(f["sev"], f["target"]["level"]) for f in self.run_guard("b", self.at + 90)})
+        self.assertFalse(users._acct["settling"])
+
+    def test_after_the_deadline_it_is_said(self):
+        for state in ({}, {"lvl": "pending", "ok": None}, {"lvl": "pending", "ok": False, "bad": {"kind": "unverified"}}):
+            with self.subTest(state):
+                self.later = 0
+                self.install()
+                if state:
+                    self.seal(**state)
+                self.assertIsNone(users.packaged_setuid(self.bwrap, "bubblewrap"))
+                self.later = users.SETTLE_MAX_S + 30
+                self.assertIs(users.packaged_setuid(self.bwrap, "bubblewrap"), False)
+        self.assertTrue(any(sev == "crit" for sev, _a, _b in self.levels("b")))
+        self.seal("signed", True)                            # se dijo al subir: también al bajar
+        self.assertEqual({sev for sev, _a, _b in self.levels("c")}, {"info"})
+
+    def test_an_unsigned_package_is_said(self):
+        self.install()
+        self.seal("local", None)
+        self.assertTrue(any(sev == "crit" for sev, _a, _b in self.levels("b")))
+        self.assertEqual(self.levels("c"), [])               # y no se desdice sola
+        self.store["pkgs"]["bubblewrap:arm64"]["first"] = True   # ya estaba cuando se instaló Arx: anotado, como siempre
+        self.assertIsNone(users.packaged_setuid(self.bwrap, "bubblewrap"))
+
+    def test_a_package_that_does_not_match_is_said(self):
+        self.install()
+        self.seal("mismatch", False, bad={"kind": "mismatch"})
+        self.assertTrue(any(sev == "crit" for sev, _a, _b in self.levels("b")))
+
+    def test_a_file_that_is_not_the_one_of_the_package_is_said(self):
+        self.install()
+        self.write("usr/bin/bwrap", "otra cosa", 0o4755)
+        self.assertTrue(any(sev == "crit" for sev, _a, _b in self.levels("b")))
+
+    def test_without_a_package_action_that_put_it_it_is_said(self):
+        self.install(ver="0.9")                              # el registro habla de otra versión
+        self.assertIs(users.packaged_setuid(self.bwrap, "bubblewrap"), False)
+        self.write("var/log/dpkg.log", "")
+        self.assertIs(users.packaged_setuid(self.bwrap, "bubblewrap"), False)
+
+    def test_a_file_being_put_in_place_waits_for_its_name(self):
+        from arx.modules.response import policy
+        half = self.write("usr/bin/bwrap.dpkg-new", "x", 0o4755)
+        self.assertFalse(users._half_placed(half))           # sin instalación en marcha
+        self.install()
+        with mock.patch.object(policy, "_package_manager_running", lambda *a, **k: True):
+            self.assertTrue(users._half_placed(half))
+            self.assertFalse(users._half_placed(self.write("usr/local/bin/x", "x", 0o4755)))
+        self.later = 120
+        self.assertFalse(users._half_placed(half))           # se quedó ahí
+
+    def test_a_setuid_of_no_package_is_said(self):
+        self.install()
+        self.suid = [(self.write("usr/local/bin/x", "x", 0o4755), None)]
+        self.assertTrue(any(sev == "crit" for sev, _a, _b in self.levels("b")))
+
+
+class InLists(unittest.TestCase):
+    """Si las listas firmadas del disco sirven justo ese paquete, versión y resumen."""
+
+    ST = {"name": "bubblewrap", "arch": "arm64", "version": "0.11.0-2"}
+
+    def ask(self, records=None, debs=(), certs=(1,), releases=("r",), unsupported=(), unverified=None, seen=None):
+        from arx.modules import aptchain, pkgseal
+        key = ("bubblewrap", "arm64", "0.11.0-2")
+
+        def signed(certs, wanted, unsupported=None):
+            if unsupp and unsupported is not None:
+                unsupported["r"] = {"pkgs": [list(key)]}
+            return {key: records} if records else {}
+        unsupp = unsupported
+        users._listed.clear()
+        self.addCleanup(users._listed.clear)
+        with mock.patch.multiple(aptchain, release_files=lambda: list(releases), signed_records=signed,
+                                 local_debs=lambda *a: list(debs), load_release=lambda p, c: None,
+                                 _release_signatures=lambda p: b"s" if unverified else b"",
+                                 unverified_release=lambda p: "raw", index_files=lambda raw: [("f", "rel")],
+                                 deb_records=lambda f, want, *a: {key: [{}]} if unverified == "trae" else {}), \
+                mock.patch.multiple(pkgseal, load=lambda: {}, anchor_certs=lambda s: list(certs), _lists_sig=lambda: "l",
+                                    _sha256_of=lambda p: p,
+                                    _record_for=lambda s, n: {"seen": {"ver": seen}} if seen else None):
+            return users._in_lists(self.ST)
+
+    def test_served(self):
+        self.assertIs(self.ask([{"sha256": "aa"}]), True)
+        self.assertIs(self.ask([{"sha256": "aa"}], debs=["aa"]), True)
+        self.assertIs(self.ask(seen="0.11.0-2"), True)
+
+    def test_not_served(self):
+        self.assertIs(self.ask(), False)
+        self.assertIs(self.ask([{"sha256": "aa"}], debs=["bb"]), False)   # otro .deb con el mismo nombre y versión
+        self.assertIs(self.ask(seen="0.10"), False)
+        self.assertIs(self.ask(unverified="no lo trae"), False)
+
+    def test_cannot_say(self):
+        self.assertIsNone(self.ask(releases=()))
+        self.assertIsNone(self.ask(certs=()))
+        self.assertIsNone(self.ask(unsupported=True))
+        self.assertIsNone(self.ask(unverified="trae"))
+
+    def test_rpm(self):
+        from arx.modules import rpmtrust
+
+        class H:
+            def __init__(self, signer, at=2000000000):
+                self.signer, self.int = (lambda: signer), (lambda name: at)
+        with mock.patch.object(users, "load_known", lambda: {"sealed_at": "2026-01-01T00:00:00Z"}), \
+                mock.patch.object(rpmtrust, "imported_keys", lambda: {"deadbeef"}):
+            self.assertTrue(users._rpm_unsigned(H(None)))
+            self.assertTrue(users._rpm_unsigned(H("00000000cafecafe")))
+            self.assertFalse(users._rpm_unsigned(H("00000000deadbeef")))
+            self.assertFalse(users._rpm_unsigned(H(None, 1000)))          # ya estaba
 
 
 class VerifyNow(Tree):

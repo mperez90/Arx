@@ -374,7 +374,8 @@ def all_proposals(now: datetime | None = None) -> list[dict]:
         pass
     try:
         from arx.modules import smbwatch   # campo rc3 (H4): que Samba escriba sus inicios de sesión
-        smb = smbwatch.proposals()
+        from arx.modules import authwatch   # 0.1.3 · B51: que las bases de datos escriban los suyos
+        smb = smbwatch.proposals() + authwatch.proposals()
     except Exception:
         smb = []
     try:
@@ -502,6 +503,11 @@ def _smb_owns(pid: str) -> bool:
     return smbwatch.owns(pid)
 
 
+def _db_owns(pid: str) -> bool:
+    from arx.modules import authwatch
+    return authwatch.owns(pid)
+
+
 def run(action: str = "list", pid: str | None = None) -> int:
 
     if action == "list":
@@ -509,9 +515,9 @@ def run(action: str = "list", pid: str | None = None) -> int:
         props = all_proposals()
         from arx.modules import kdoors
         from arx.modules import landlock
-        from arx.modules import smbwatch
+        from arx.modules import authwatch, smbwatch
         applied = _applied() + noexec.applied() + landlock.applied() + hardening.sysctl_applied() + bootlock.applied() \
-            + imaplan.applied() + smbwatch.applied() + kdoors.applied()
+            + imaplan.applied() + smbwatch.applied() + kdoors.applied() + authwatch.applied()
         _print_score()
         if not props and not applied:
             print(tr("Arx has nothing to propose right now."))
@@ -576,6 +582,9 @@ def _carry_out(action: str, pid: str | None, who: str) -> str:
     elif _smb_owns(str(pid)):   # campo rc3 (H4): la auditoría de Samba, y los monitores declarados (R7)
         from arx.modules import smbwatch
         msg = smbwatch.revert(str(pid)) if action == "revert" else smbwatch.apply(str(pid))
+    elif _db_owns(str(pid)):   # 0.1.3 · B51: los fallos de acceso de las bases de datos, en su registro
+        from arx.modules import authwatch
+        msg = authwatch.revert(str(pid)) if action == "revert" else authwatch.apply(str(pid))
     elif action == "revert":
         msg = revert_ssh(str(pid))
     elif pid in _SSH_FIXES:

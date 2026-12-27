@@ -1792,12 +1792,13 @@ RUN_OVERLAY_NAMES = frozenset({
     "own-identity-writes.json", "block-decisions.json", "ssh-peers.json", "watch.json", "guard_mode.json",
     "ai_notices.json", "ai_health_notice.json", "daily_report.json", "llm_usage.json", "learn-auto.json",
     "maturation-hwm.json", "export.json", "export_prom.json", "authsvc-cursors.json", "authsvc-origins.json",
-    "authsvc-pg.json", "integrity_bursts.json", "canaries.json", "crowdsec.json", "exfil.json",
+    "authsvc-pg.json", "authlogs.json", "authwatch.json", "integrity_bursts.json", "canaries.json",
+    "crowdsec.json", "exfil.json",
     "gate_files_cursor.json", "intel.json", "verdict_stats.json", "audit-deferred.json", "rpm-ops.json",
     "profiles.json", "ransomware-touched.json", "rootcheck.json", "profile-gate-last.json", "profile-last.json",
     "audit-tail.json", "cfg-writers.json", "sensor_cursors.json", "tamper-journald.json", "trust.json",
     "webroots.json", "witness_state.json", "deferred-alerts.json", "notify_status.json", "telemetry.json",
-    "secret-readers.json",
+    "secret-readers.json", "riskbook.json",
     "ai_usage.json",   # 0.1.2 · límites (L4-2): la cuenta del modelo, compartida con la CLI también con el disco lleno
 })
 RUN_OVERLAY_PREFIXES = ("sensor-window-", "tier1_actions-")
@@ -2296,7 +2297,9 @@ class Prepared:
     def __init__(self, path: Path, tmp: Path, raw: bytes):
         self.path, self.tmp, self.raw = path, tmp, raw
 
-    def commit(self) -> None:
+    def commit(self, sync: bool = True) -> None:
+        """`sync=False`: sin el fsync del directorio. Tras un corte puede volver el fichero de antes: solo para quien sabe
+        seguir desde él y sincroniza el directorio antes de lo que ya no se podría rehacer."""
         key = str(self.path)
         with _write_lock(key):
             try:
@@ -2305,7 +2308,8 @@ class Prepared:
                 _drop_temp(self.tmp)
                 raise about(e, self.path)
             try:
-                _fsync_dir(self.path.parent)
+                if sync:
+                    _fsync_dir(self.path.parent)
             except OSError as e:
                 _last_written.pop(key, None)
                 raise not_durable(key, e) from e

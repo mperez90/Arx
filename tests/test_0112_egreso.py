@@ -468,6 +468,19 @@ class CgroupNames(unittest.TestCase):
         w.handle(self.event(-1, events.IN_Q_OVERFLOW))                 # se perdieron avisos: se vuelve a mirar todo
         self.assertEqual(cgnames._names[ino], "system.slice/perdido.service")
 
+    def test_it_watches_the_copy_the_open_root_or_the_test_tree(self):
+        seen = []
+        libc = mock.Mock(inotify_init1=lambda flags: 77, inotify_add_watch=lambda fd, path, mask: seen.append(path) or 1)
+        cgnames._Watch(libc).add("a.slice")
+        self.assertEqual(seen.pop(), os.fsencode(f"{cgnames.ROOT}/a.slice"))
+        top, none = selfprotect.CGROUP_ROOT, selfprotect._NO_TREE
+        for tree, root, want in (("/proc/self/fd/7", f"{top}/unified", "/proc/self/fd/7"),
+                                 (none, f"{top}/unified", f"{top}/unified"), (none, top, top), (none, None, top)):
+            with mock.patch.object(cgnames, "ROOT", top), mock.patch.object(selfprotect, "cg_tree_dir", return_value=tree), \
+                    mock.patch.object(selfprotect, "_cg_root", return_value=root and mock.Mock(path=root)):
+                cgnames._Watch(libc).add("a.slice")
+            self.assertEqual(seen.pop(), os.fsencode(f"{want}/a.slice"))
+
     SLICE = "system.slice/system-uwsgi.slice"
 
     def test_the_slice_of_a_template_has_its_services_one_level_down(self):

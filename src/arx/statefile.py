@@ -154,6 +154,9 @@ _ENTRIES = (
     StateFile("authsvc-cursors.json", "authsvc", run_overlay=True, lock="authsvc"),
     StateFile("authsvc-origins.json", "authsvc", run_overlay=True, lock="authsvc"),
     StateFile("authsvc-pg.json", "authsvc", run_overlay=True, lock="authsvc"),
+    StateFile("authlogs.json", "authlogs", run_overlay=True, lock="authlogs"),
+    StateFile("authwatch.json", "authwatch", run_overlay=True, lock="authwatch"),
+    StateFile("authwatch-applied.json", "authwatch", lock="authwatch"),
     StateFile("baseline.json", "baseline", backup=True),
     StateFile("beacon-obs.json", "beacon", lock="beacon"),
     StateFile("block-decisions.json", "response", run_overlay=True, lock="block_decisions"),
@@ -204,6 +207,9 @@ _ENTRIES = (
     StateFile("guard_mode.json", "guard", run_overlay=True),
     StateFile("hardening.json", "hardening", lock="hardening"),
     StateFile("human_cleared.json", "response"),
+    # 0.1.3 (B48): the sealed book of steps of 90 days and its key
+    StateFile("riskbook.json", "riskbook", run_overlay=True, lock="riskbook"),
+    StateFile("riskbook.key", "riskbook", shape="bin"),
     # 0.1.3 (F2): the per-account action log, its closed days, its chain, its key, its collector and its small copies
     StateFile("contained.json", "contain"),   # 0.1.3 (F3): the containments in force and how to undo each item
     StateFile("reverted.json", "revert"),     # 0.1.3 (F4): what was reverted of each account and how to undo it
@@ -240,9 +246,11 @@ _ENTRIES = (
     StateFile("localnet.json", "localnet"),
     StateFile("logchain-certs.jsonl", "logchain", shape="jsonl"),
     StateFile("logchain-keysteps.json", "logchain"),
+    StateFile("logchain-pieces.json", "logchain"),
     StateFile("logchain.json", "logchain"),
     StateFile("logchain.key", "logchain", shape="bin", kernel_guarded=True),
     StateFile("logchain.sign", "logchain", shape="bin", kernel_guarded=True),
+    StateFile("logchain.tree", "logchain", shape="bin", kernel_guarded=True),     # 0.1.3 (fsseal)
     StateFile("maintainers.pinned", "selfprotect", shape="bin"),
     StateFile("maturation-hwm.json", "baseline", run_overlay=True, lock="baseline_hwm"),
     StateFile("memory-restarts.json", "vitals"),   # reinicios por memoria (sobreviven al reinicio)
@@ -264,6 +272,8 @@ _ENTRIES = (
     StateFile("pause.json", "pause"),
     StateFile("pending_tier2.json", "response", locked=True, run_overlay=True),
     StateFile("pkgdebs", "aptchain", shape="dir"),
+    StateFile("pkg-accounts.json", "pkgaccounts"),
+    StateFile("pkg-story.json", "pkgstory"),
     StateFile("pkgdebs-dl", "pkgseal", shape="dir"),
     StateFile("pkgseal-keys.gpg", "pkgseal", shape="bin"),
     StateFile("pkgseal.json", "pkgseal"),
@@ -400,15 +410,15 @@ _GUARDED = tuple(e for e in _ENTRIES if e.kernel_guarded)
 # (gate-totp.json.locked-arx-sec-<ns>: bpflsm.PIN_PREFIX) y sus escrituras a medio hacer, las del gate y tpmseal
 # (.<nombre>.<pid>.tmp y .old) y las de config.write_json (.<nombre>.<pid>.<8 hex>.tmp)
 # 0.1.2 (gatesign): y las llaves de Arx que tiene el gate (witness.key, node.key, node.x25519, logchain.key,
-# logchain.sign) con sus escrituras a medio hacer: las de ahora (.<nombre>.<16 hex>.tmp de gatesign._create_hex y
+# logchain.sign, logchain.tree) con sus escrituras a medio hacer: las de ahora (.<nombre>.<16 hex>.tmp de gatesign._create_hex y
 # .<nombre>.<16 hex>.new de logchain._key_file_new), las de antes (.<nombre>.<pid>.tmp) y el temporal de un gate
 # anterior ya reclamado para ponerlo a ceros (.arx-orphan.<16 hex>). KEY_TEMP es también lo que el gate quita al
 # arrancar (gatesign._drop_orphans): un solo patrón para los dos
-KEY_TEMP_RE = (r"\.(?:witness\.key|node\.key|node\.x25519|logchain\.(?:key|sign))\.(?:[0-9a-f]{16}|[0-9]+)"
+KEY_TEMP_RE = (r"\.(?:witness\.key|node\.key|node\.x25519|logchain\.(?:key|sign|tree))\.(?:[0-9a-f]{16}|[0-9]+)"
                r"\.(?:tmp|new)|\.arx-orphan\.[0-9a-f]{16}")
 KEY_TEMP = re.compile(r"^(?:" + KEY_TEMP_RE + r")$")
 _GUARDED_NAME = re.compile(r"^(?:gate-totp\.json(?:\.locked-arx-sec-\d+)?|tpm-auth\.key|witness\.key|node\.key|"
-                           r"node\.x25519|logchain\.(?:key|sign)|"
+                           r"node\.x25519|logchain\.(?:key|sign|tree)|"
                            r"\.(?:gate-totp\.json|tpm-auth\.key|witness\.key|node\.key|node\.x25519)\.\d+"
                            r"(?:\.[0-9a-f]{8})?"
                            r"\.(?:tmp|old)|" + KEY_TEMP_RE + r")$")

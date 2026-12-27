@@ -28,6 +28,7 @@ def fake_ring(size=64):
     r.cons = bytearray(16)
     r.prod = bytearray(16 + 2 * size)
     r.lost_n = 0
+    r.reading = threading.Lock()
     r.lost = lambda: r.lost_n
     return r
 
@@ -92,7 +93,7 @@ class TheDispatch(unittest.TestCase):
         self.assertEqual(len(seen), 1)
 
     def test_a_failure_of_the_wait_or_the_dispatch_does_not_end_it(self):
-        """Un fallo de select o de dispatch se apunta (vitals.swallowed) y, a los RETRY_S, sigue esperando: el hilo del
+        """Un fallo de la espera o de dispatch se apunta (vitals.swallowed) y, a los RETRY_S, sigue esperando: el hilo del
         ringbuf no muere con él."""
         from arx.modules import vitals
         rd, wr = os.pipe()
@@ -102,21 +103,23 @@ class TheDispatch(unittest.TestCase):
         r.fileno = lambda: rd
         d = bpfring.Dispatcher(r)
         self.addCleanup(d.stop)
-        waits = iter([OSError(5, "Input/output error"), [rd], [rd], [d.wake[0]]])
+        waits = iter([OSError(5, "Input/output error"), {rd}, {rd}, {d.wake[0]}])
         calls, swallowed = [], []
 
-        def select(rl, wl, xl):
+        def ready(own, others):
             got = next(waits)
             if isinstance(got, BaseException):
                 raise got
-            return got, [], []
+            return got
 
         def dispatch():
             calls.append(1)
+            if len(calls) == 2:
+                d.stop_ev.set()
             if len(calls) == 1:
                 raise ValueError("un registro roto")
         d.dispatch = dispatch
-        with mock.patch.object(bpfring.select, "select", select), mock.patch.object(bpfring, "RETRY_S", 0), \
+        with mock.patch.object(d, "_ready", ready), mock.patch.object(bpfring, "RETRY_S", 0), \
                 mock.patch.object(vitals, "swallowed", lambda where, err: swallowed.append((where, type(err).__name__))):
             t = threading.Thread(target=d.loop, daemon=True)
             t.start()

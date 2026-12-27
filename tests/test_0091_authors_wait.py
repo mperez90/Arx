@@ -51,6 +51,17 @@ class AwaitAuthorsTests(unittest.TestCase):
         return {"kind": "integrity", "sev": "crit", "detail": f"{self.path}: APT setting that runs commands",
                 "target": {"file": "apt_sources", "path": self.path}}
 
+    def test_one_that_is_no_longer_there_does_not_stop_the_others(self):
+        from arx.modules import authorwatch
+        gone, f = self._finding(), self._finding()
+        gone["target"]["path"] = self.path + ".gone"
+        self.writers = [{"at": time.time(), "exe": "/usr/bin/bash", "pid": 4242, "uid": 0}]
+        with mock.patch.object(authorwatch, "running", return_value=True), \
+                mock.patch.object(guard.os.path, "lexists", return_value=True):  # estaba, y se fue al ir a leerlo
+            guard._await_authors([gone, f], {})
+        self.assertNotIn("by", gone)
+        self.assertIn("by", f)
+
     def test_a_fresh_change_waits_briefly_and_gets_its_author(self):
         """0.1.2 (04-B9): la espera ya no duerme el barrido: el cambio se aplaza al barrido siguiente, que se adelanta
         a cuando su evento se puede leer, y ahí sale con su autor."""

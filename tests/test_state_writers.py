@@ -37,7 +37,7 @@ APPROVED = {
     "modules/logchain:_key_file_new": "abre la llave que sustituye para borrarla después; la nueva la pone keyfiles.Apart",
     "modules/keyfiles:Apart.__enter__": "una llave que el núcleo guarda desde que está vacía: O_EXCL, y quien la usa la sincroniza",
     "modules/gatesign:_drop_orphans": "una llave a medias de antes: se pone a ceros y se borra",
-    "modules/logchain:append": LOG, "modules/logchain:append_unsealed": LOG, "modules/logchain:_skeleton_add": LOG,
+    "modules/logchain:_append": LOG, "modules/logchain:append_unsealed": LOG, "modules/logchain:_skeleton_add": LOG,
     "modules/logchain:_rotate": "temporal, fsync, rename y fsync del directorio, con la huella por el camino",
     "modules/logchain:_compact_one": "temporal, fsync, rename y fsync del directorio, con la huella por el camino",
     "modules/gate:_event_fd": "la cola del gate: abierto una vez, añade sin esperar nunca y recorta la línea que no "
@@ -46,6 +46,7 @@ APPROVED = {
     # 0.1.3: el registro de acciones de las cuentas, con las mismas reglas que el encadenado
     "modules/actionlog:append": LOG,
     "modules/actionlog:_write_key": "la llave del registro, en su sitio: avanza y la anterior no debe quedar en ningún bloque",
+    "modules/riskbook:_new_key": "la llave del libro de pasos, en su sitio y al disco antes de sellar con ella",
     "modules/actionlog:expired_cli": "lo que se exporta, donde dice quien lo pide: O_EXCL y al disco antes de quitarlo del registro",
     "modules/response/actuators:_write_over": "dentro del directorio ya abierto, y solo si lo que hay sigue siendo lo que se vio: "
                                               "temporal, fsync y rename",

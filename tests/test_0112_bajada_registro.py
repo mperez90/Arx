@@ -318,7 +318,9 @@ class AnEarlierVersionCountsTheSameLines(_Log):
 
     def written(self):
         for i, kind in enumerate(self.newer()):
-            logchain.append(self.p, {"kind": kind, "sev": "info", "detail": kind}, T + i)
+            more = {"rule": logchain.keep_rule()} if kind == "log_keep_rule" else {}   # esa línea siempre lleva la suya
+            logchain.append(self.p, {"kind": kind, "sev": "info", "detail": kind, "at": "2026-01-01T00:00:00+00:00",
+                                     **more}, T + i)
         logchain.append(self.p, {"kind": "x", "sev": "info", "detail": "epoch"}, T + 3700)
         self.assertTrue(any(x.get("kind") == "log_epoch" for x in self.lines()))
 

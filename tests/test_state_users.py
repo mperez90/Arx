@@ -264,6 +264,10 @@ class Witnessed(Isolated):
 
 
 class Rotation(Isolated):
+    def setUp(self):
+        super().setUp()
+        self.enter(mock.patch.dict(logchain._rot_backoff, until=0.0, fails=0))   # la espera tras un fallo es de cada prueba
+
     def test_a_new_log_whose_name_is_not_safe_yet_goes_on_and_is_finished_later(self):
         log = config.state_dir() / "incidents.jsonl"
         self.enter(mock.patch.multiple(logchain, ROTATE_BYTES=1500, ROTATE_MIN_BYTES=600, ROTATE_KEEP=12))
@@ -304,7 +308,8 @@ class Rotation(Isolated):
             response.record({"kind": "incident", "sev": "low", "detail": f"tras el corte {i}"})
         rep = logchain.verify(log, history=True)
         self.assertTrue(rep["ok"], rep["problems"])
-        details = [json.loads(x).get("detail") for x in log.read_bytes().splitlines()]
+        details = [json.loads(x).get("detail") for p in [*logchain.rotated_files(log), log]
+                   for x in p.read_bytes().splitlines()]     # la segunda puede caer ya en el fichero siguiente
         self.assertEqual([d for d in details if str(d).startswith("tras")], ["tras el corte 0", "tras el corte 1"])
 
 

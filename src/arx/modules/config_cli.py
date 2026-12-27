@@ -56,6 +56,11 @@ def _schema() -> dict[str, dict]:
         "accounts.require_key": {"type": "bool", "default": False, "harden": [True],
                                  "doc": tr("what is critical needs the signature of a key for every account (an account "
                                            "without a key then does nothing critical; on for a new install)")},
+        "accounts.unusual_visit": {
+            "type": "choice", "choices": ["book", "ask", "hold"], "default": "book", "harden": ["hold"],
+            "doc": tr("an account that enters as always and does what it never did, as root or being one that "
+                      "administers: keep it in its history (book), ask on the channels too (ask), or also freeze its "
+                      "sessions if nobody answers in 5 minutes (hold, with --enforce)")},
         "channels.loosen": {"type": "choice", "choices": ["confirm", "code"], "default": "confirm",
                             "harden": ["confirm"],
                             "doc": tr("what loosens, asked from Telegram or the console: confirmed from somewhere else "
@@ -165,6 +170,8 @@ def _schema() -> dict[str, dict]:
                              "doc": tr("at most this many incident queries to the model a day")},
         "log_keep_files": {"type": "int", "min": 1, "max": 240, "default": _d("logchain", "ROTATE_KEEP", 12),
                            "doc": tr("set-aside incident log files kept (the log rotates itself, sealed)")},
+        "log_keep_days": {"type": "int", "min": 0, "max": 3650, "default": 0,
+                          "doc": tr("days a set-aside incident log file is kept; 0 removes none because of its age")},
         "log_keep_compact_mb": {"type": "int", "min": 0, "max": 65536,   # 0.1.2 · lim-confianza (L3-7)
                                 "default": _d("logchain", "COMPACT_KEEP_BYTES", 256 << 20) // (1 << 20),
                                 "doc": tr("MiB of compacted incident log files kept (the serious incidents of old "

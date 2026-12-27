@@ -43,6 +43,7 @@ HIGH_SCORE = 75
 CATEGORIES = {
     ("auth_bruteforce", "ssh"): (18, 22), ("auth_bruteforce", "ftp"): (5, 18), ("auth_bruteforce", "http"): (18, 21),
     ("auth_bruteforce", "smb"): (18,), ("auth_bruteforce", "pg"): (18,), ("auth_bruteforce", None): (18,),
+    ("auth_bruteforce", "form"): (18, 21),
     ("credential_guessed", None): (18, 15), ("port_scan", None): (14,),
 }
 COMMENT = {"auth_bruteforce": "brute force against {svc}", "credential_guessed": "brute force against {svc}",

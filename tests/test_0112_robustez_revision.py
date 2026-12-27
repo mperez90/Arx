@@ -168,7 +168,8 @@ class Retention(LogBase):
         with mock.patch.object(logchain, "ROTATE_KEEP", 3):
             for i in range(60):
                 self.add(f"cosa {i:03d}", T0 + 1200 * (i + 1))    # la llave avanza cada hora, con cabezas distintas
-        self.assertEqual(len(logchain.rotated_files(self.log)), 3)
+        # tres, y uno más si la propia línea de la retención llenó el fichero
+        self.assertIn(len(logchain.rotated_files(self.log)), (3, 4))
         rep = logchain.verify(self.log, anchor_key=anchor, history=True)
         self.assertTrue(rep["ok"], rep["problems"][:3])
         self.assertTrue(rep["anchored"])
@@ -719,8 +720,12 @@ class GuardLoop(Base):
 
 
 SOFT_CALLS = {
+    # lo que se junta de una instalación de paquete; sin disco sigue en memoria y, tras un arranque, se avisa por separado
+    "modules/pkgaccounts.py:_save", "modules/pkgstory.py:absorb", "modules/pkgstory.py:told",
     # lo que se sabe de cada web (raíces de aplicación, libro de rutas, páginas); sin disco sigue en memoria y se reintenta
     "modules/webapps.py:note", "modules/webbook.py:flush", "modules/webpages.py:_save",
+    # las ventanas de accesos fallidos y quién trabajaba ya con cada servicio; sin disco siguen en el barrido siguiente
+    "modules/authlogs.py:scan", "modules/authwatch.py:sweep",
     # los reinicios por memoria; sin disco solo se pierde el espaciado entre reinicios
     "modules/vitals.py:memory_restart_done",
     # revisión A6: las credenciales de privwatch al parar; sin disco, el arranque siguiente hace su foto como antes
@@ -783,6 +788,7 @@ SOFT_CALLS = {
     # por cuenta y lo recogido que aún no cupo en el registro): con el disco lleno sigue en memoria y se escribe al
     # volver el sitio; perderlo en un corte con el disco lleno solo hace releer desde lo último guardado
     "modules/actionlog.py:_save_state",
+    "modules/riskbook.py:_save",
     # 0.1.3 (F2): lo que escribió Arx, para no atribuírselo a nadie; sin disco sigue en memoria y nunca detiene el paso
     "modules/actionlog.py:note_arx",
     # 0.1.3: las direcciones físicas vistas de la pasarela y del DHCP; perder lo último solo hace volver a contarlo
