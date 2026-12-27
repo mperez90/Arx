@@ -15297,7 +15297,8 @@ IDS_FILE = "arx-bpf-ids.json"
 
 
 PUBLISH_EVERY_S = 60.0
-_published: dict = {"ids": None, "at": 0.0, "loading": -1e9}
+_published: dict = {"ids": None, "at": 0.0, "loading": -1e9, "last": None}
+_publishing = threading.Lock()
 PUBLISH_LOADING_S = 0.25     # mientras carga: cada escritura llega al disco
 GATE_LOADING_S = 5.0         # entre dos escrituras de un gate que está cargando
 
@@ -15332,12 +15333,32 @@ def _publish_ids(ids, now: float | None = None) -> None:
 
 def publish_loaded() -> None:
     """El gate, según carga sus programas: los suyos de ahora, sin esperar a tenerlos todos (el guardián los mira a la
-    vez). Como mucho una escritura cada PUBLISH_LOADING_S; lo que falte lo pone la siguiente, o _publish_ids al acabar."""
-    from arx.modules import bpflsm
+    vez). Como mucho una escritura cada PUBLISH_LOADING_S, y la última de una tanda la hace otro hilo al cumplirse: lo
+    que hace el gate después de cargar puede tardar más de lo que el guardián espera."""
     now = time.monotonic()
-    if not 0 <= now - _published["loading"] < PUBLISH_LOADING_S:
+    with _publishing:
+        left = PUBLISH_LOADING_S - (now - _published["loading"])
+        if 0 < left <= PUBLISH_LOADING_S:
+            if _published["last"] is None:
+                _published["last"] = last = threading.Timer(left, _publish_last)
+                last.daemon = True
+                last.start()
+            return
         _published["loading"] = now
-        _publish_ids(gate_ids() | bpflsm.loaded)
+    _publish_more()
+
+
+def _publish_last() -> None:
+    with _publishing:
+        _published.update(last=None, loading=time.monotonic())
+    _publish_more()
+
+
+def _publish_more() -> None:
+    """Lo publicado y lo que lleva cargado este proceso."""
+    from arx.modules import bpflsm
+    with contextlib.suppress(OSError, config.LockTimeout):
+        _publish_ids(gate_ids() | set(bpflsm.loaded))
 
 
 def gate_publishing() -> bool:

@@ -31,12 +31,13 @@ class Programs(unittest.TestCase):
         self.gate = False
         for obj, name, new in (
                 (config, "state_dir", lambda: Path(d.name)), (bpflsm, "loaded", set()), (ownprogs, "_checked", set()), (ownprogs, "_waited", set()),
-                (selfprotect, "_published", {"ids": None, "at": 0.0, "loading": -1e9}),
+                (selfprotect, "_published", {"ids": None, "at": 0.0, "loading": -1e9, "last": None}),
                 (bpflsm, "_sys", self.sys), (bpflsm, "obj_info", self.info), (bpflsm, "_prog_load", self.load),
                 (obstime, "_readings", lambda: (0.0, 0.0, self.boot)), (pkgdb, "NO_PROCESSES", False)):
             p = mock.patch.object(obj, name, new)
             p.start()
             self.addCleanup(p.stop)
+        self.addCleanup(lambda: selfprotect._published["last"] and selfprotect._published["last"].cancel())
 
     def fd(self, prog):
         fd = os.open(os.devnull, os.O_RDONLY)
@@ -154,20 +155,37 @@ class Programs(unittest.TestCase):
         """Lo que el gate acaba de cargar y aún no publicó: se le espera un momento, una vez por programa."""
         with mock.patch.object(pkgdb, "NO_PROCESSES", True):
             self.arx()
-        slept = []
+        slept, clock = [], [1000.0]
 
         def later(s):
             slept.append(s)
+            clock[0] += s
             selfprotect._publish_ids({101, 102, 103}, now=1.0)
 
-        with mock.patch.object(bpflsm, "loaded", set()), mock.patch.object(ownprogs.time, "sleep", later):
+        with mock.patch.object(bpflsm, "loaded", set()), mock.patch.object(ownprogs.time, "sleep", later), \
+                mock.patch.object(ownprogs.time, "monotonic", lambda: clock[0]):
             self.assertEqual(ownprogs.settled({102, 103}), {102, 103})
             self.assertEqual(len(slept), 1)
-            old = time.time() - 60                         # un gate que no está cargando: no se espera
+            old = time.time() - 60                         # un gate que no está cargando: solo lo que tarda en apuntarse uno
             os.utime(config.state_dir() / selfprotect.IDS_FILE, (old, old))
             self.assertEqual(ownprogs.settled({103, 900}), {103})
+            self.assertLessEqual(sum(slept[1:]), ownprogs.NOTED_S + 0.2)
+            done = len(slept)
             self.assertEqual(ownprogs.settled({900}), set())
-            self.assertEqual(len(slept), 1)
+            self.assertEqual(len(slept), done)             # ya se esperó por él: se mira, sin esperar
+            selfprotect._publish_ids({101, 900}, now=1.0)
+            self.assertEqual(ownprogs.settled({900}), {900})
+            self.assertEqual(len(slept), done)
+
+    def test_the_last_ones_the_gate_loads_are_published_too(self):
+        """Lo que hace el gate después de cargar puede ser largo: la lista entera no espera a que acabe."""
+        with mock.patch.object(pkgdb, "NO_PROCESSES", True), mock.patch.object(selfprotect, "PUBLISH_LOADING_S", 0.05):
+            self.arx(20)
+            last = selfprotect._published["last"]
+            if last is not None:
+                last.join(10)
+        self.assertEqual(self.other(), set(range(101, 121)))
+        self.assertIsNone(selfprotect._published["last"])
 
     def test_a_file_that_is_not_what_arx_writes(self):
         for d in ([], [1, 2], {"boot": "a"}, {"boot": "a", "programs": [1]}, {"boot": "a", "programs": {"x": 1}},

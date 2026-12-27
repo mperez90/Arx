@@ -22,6 +22,7 @@ FILE = "arx-own-programs.json"
 LOCK = "own_programs"
 WAIT_S = 2.0                 # al cerrojo, como mucho: cargar una protección no espera más por apuntarla
 SETTLE_S = 3.0               # lo que se espera, como mucho, a que un gate que está cargando publique los suyos
+NOTED_S = 0.5                # de cargar un programa a verlo en la lista, con el gate sin nada más que cargar
 BPF_PROG_GET_FD_BY_ID = 13
 _checked: set[tuple[str, int, int]] = set()     # (arranque, id, instante) que este proceso ya comprobó
 _waited: set[int] = set()                       # por los que ya se esperó al gate (settled)
@@ -112,19 +113,23 @@ def _write(prog: int, when: int) -> None:
 
 def settled(unknown: set[int]) -> set[int]:
     """De esos programas, que no se conocían al empezar a mirar, los que son de Arx: la lista se vuelve a leer, y si el
-    gate la acaba de escribir (está cargando los suyos), se le espera hasta SETTLE_S. Por cada programa, una vez."""
+    gate la acaba de escribir (está cargando los suyos), se le espera hasta SETTLE_S; si no, lo que tarda en apuntar uno
+    recién cargado. Por cada programa se espera una vez; leer la lista, siempre."""
     from arx.modules import selfprotect
+    mine = selfprotect.arx_bpf_ids() & unknown
     if unknown <= _waited:
-        return set()
+        return mine
     if len(_waited) > 4096:
         _waited.clear()
     _waited.update(unknown)
-    until = time.monotonic() + SETTLE_S
-    while True:
-        mine = selfprotect.arx_bpf_ids() & unknown
-        if mine == unknown or time.monotonic() >= until or not selfprotect.gate_publishing():
-            return mine
+    start = time.monotonic()
+    while mine != unknown:
+        spent = time.monotonic() - start
+        if spent >= SETTLE_S or spent >= NOTED_S and not selfprotect.gate_publishing():
+            break
         time.sleep(0.2)
+        mine = selfprotect.arx_bpf_ids() & unknown
+    return mine
 
 
 def known() -> set[int]:
