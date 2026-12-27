@@ -3271,8 +3271,36 @@ def registered_gate(pid) -> bool:
     return registered_as(pid, bpflsm.ROLE_GATE)
 
 
+def gate_in_place() -> bool:
+    """¿Hay un gate vivo, conteste o no? El proceso principal de su unidad (de systemd), o uno registrado como gate en
+    algún conjunto fijado: el que systemd ya da por parado y sigue hasta que otro lo releva. Mientras lo haya, lo que
+    tiene clavado es cosa suya y del guardián que él conoce."""
+    from arx.modules import bpflsm
+    if _systemd_main("arx-gate.service"):
+        return True
+    try:
+        sets = bpflsm.secret_sets()
+    except OSError:
+        return False
+    for path in sets:
+        try:
+            fd = bpflsm.obj_get(os.path.join(path, "who"), bpflsm.BPF_F_RDONLY)
+        except OSError:
+            continue
+        try:
+            if any(struct.unpack_from("<I", key, 4)[0] == bpflsm.ROLE_GATE and _who_alive(key)
+                   for key in bpflsm.map_items(fd, 16, 4, bpflsm.MAX_WHO)):
+                return True
+        except OSError:
+            continue
+        finally:
+            with contextlib.suppress(OSError):
+                os.close(fd)
+    return False
+
+
 def registered_as(pid, role: int) -> bool:
-    """Lo mismo, con ese papel."""
+    """Lo mismo que registered_gate, con ese papel."""
     from arx.modules import bpflsm
     st = _stat(pid) if pid else None
     if not st:

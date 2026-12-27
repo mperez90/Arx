@@ -519,7 +519,8 @@ def revive_due(run=None) -> int:
         return 0
     try:
         from arx.modules import unithome
-        unithome.let_go(late=True)     # quien esperaba a un gate que ya no está, sigue
+        if not selfprotect.gate_in_place():
+            unithome.let_go(late=True)     # quien esperaba a un gate que ya no está, sigue (con gate, lo mira el guardián)
     except Exception:  # noqa: BLE001 - lo hace también el gate que vuelve
         pass
     try:
