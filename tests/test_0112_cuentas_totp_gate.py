@@ -23,9 +23,10 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 sys.path.insert(0, os.path.dirname(__file__))
 
 from arx import accounts, config, totp  # noqa: E402
-from arx.modules import bpflsm, selfprotect  # noqa: E402
+from arx.modules import bpflsm, selfprotect, treeops  # noqa: E402
 from test_0112_cuentas_gate import KEY, _Gate, code_at  # noqa: E402
 import _fakeproc  # noqa: E402  (pids inventados: su /proc, simulado)
+from _fakefds import closes_all_but  # noqa: E402
 
 
 def disk_secrets():
@@ -620,7 +621,7 @@ class V0c8_TheGuardianHandsOver(_Held):
                 mock.patch.object(bpflsm, "map_delete", lambda fd, k: True), \
                 mock.patch.object(selfprotect, "probe_outsider", lambda path: None), \
                 mock.patch.object(selfprotect, "set_foreign_why", lambda path, registered=False: None), \
-                mock.patch.object(selfprotect.os, "close", lambda fd: None), \
+                mock.patch.object(selfprotect.os, "close", closes_all_but(50, 51)), \
                 mock.patch.object(selfprotect, "ask_gate", lambda req, **kw: told.append(req) or {"ok": True}), \
                 mock.patch.object(selfprotect, "_guard_registered", lambda path: True), \
                 mock.patch.object(selfprotect, "recorded_set_ok", lambda path, rec: None):   # el anotado (P1)
@@ -642,7 +643,7 @@ class V0c8_TheGuardianHandsOver(_Held):
                 mock.patch.object(bpflsm, "obj_get", lambda p, f=0: 60 if p.endswith("/who") else 61), \
                 mock.patch.object(bpflsm, "map_delete", lambda fd, k: deleted.append(fd) or True), \
                 mock.patch.object(bpflsm, "map_items", lambda fd, ks, vs, n=0: {}), \
-                mock.patch.object(selfprotect.os, "close", lambda fd: None), \
+                mock.patch.object(selfprotect.os, "close", closes_all_but(60, 61)), \
                 mock.patch.object(selfprotect, "_guard_registered", lambda path: True):
             selfprotect.guardian_leave_secrets()
         self.assertEqual(deleted, [60, 61])
@@ -658,7 +659,7 @@ class V0c8_TheGuardianHandsOver(_Held):
                 mock.patch.object(selfprotect, "unit_foreign", lambda u: ([], [])), \
                 mock.patch.object(selfprotect, "_gate_tampered", lambda pid: None), \
                 mock.patch.object(selfprotect, "_relay_holding", lambda: None), \
-                mock.patch.object(selfprotect.os, "close", lambda fd: None):
+                mock.patch.object(selfprotect.os, "close", closes_all_but(60)):
             selfprotect.guardian_leave_secrets()
             selfprotect._try_handover_locked({"started": 5.0, "totp_wait": True})
         self.assertEqual([a for a in asked if not a[1]], [], "nada para escribir")
@@ -914,7 +915,7 @@ class C0d_MapsNoProgramWrites(unittest.TestCase):
                  for i, (n, (ks, vs, _m, _k)) in enumerate(bpflsm.SEC_MAP_SPECS.items(), 1)}
         with mock.patch.object(bpflsm, "obj_get", lambda p, f=0: 9), \
                 mock.patch.object(bpflsm, "map_info", lambda fd, _it=iter(infos.values()): next(_it)), \
-                mock.patch.object(bpflsm.os, "close", lambda fd: None):
+                mock.patch.object(bpflsm.os, "close", closes_all_but(9)):
             with self.assertRaises(bpflsm.BpfError):
                 bpflsm.SecretGuard.adopt("/sys/fs/bpf/arx-sec-1", {n: v["id"] for n, v in infos.items()})
 
@@ -1146,6 +1147,12 @@ class C0d_Small(_Held):
 class E8_AGuardedInodeIsNeverFreedWhileListed(_Held):
     """Verificación de e8f946b (media, sonda vm/inoreuse.py): un conjunto que ya no se puede actualizar lista el inodo
     hasta reiniciar; si el fichero se sustituye, ext4 da ese número a otro fichero cualquiera y nadie puede abrirlo."""
+
+    def setUp(self):
+        super().setUp()
+        p = mock.patch.object(treeops, "_direct", lambda: True)     # aquí es el gate; el de un Arx instalado no se pregunta
+        p.start()
+        self.addCleanup(p.stop)
 
     def test_a_rewrite_keeps_the_old_inode_until_the_kernel_drops_it(self):
         self.held_and_scrubbed()

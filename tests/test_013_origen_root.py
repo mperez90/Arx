@@ -18,7 +18,7 @@ from unittest import mock  # noqa: E402
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path[:0] = [os.path.join(HERE, "..", "src"), HERE]
 
-from arx.modules import authorwatch, bindtrace, bpflsm, flowwatch, integrity, origin, sensors  # noqa: E402
+from arx.modules import authorwatch, bindtrace, bpflsm, bpfring, flowwatch, integrity, origin, sensors  # noqa: E402
 
 
 def _ready() -> bool:
@@ -34,6 +34,7 @@ class Counted(unittest.TestCase):
     parts: tuple = ("exec", "fork", "listen", "files")
 
     def setUp(self):
+        self.addCleanup(bpfring.close)           # es de todo el proceso: después de quien escribe en él
         self.addCleanup(origin.stop)
         self.assertTrue(origin.start(self.parts), origin.status())
         st = origin.status()

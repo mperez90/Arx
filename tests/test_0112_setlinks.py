@@ -18,9 +18,10 @@ import sys  # noqa: E402
 import unittest  # noqa: E402
 from unittest import mock  # noqa: E402
 
-sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
+sys.path[:0] = [os.path.join(os.path.dirname(__file__), "..", "src"), os.path.dirname(__file__)]
 
 from arx.modules import bpflsm, bpflsm_hist, selfprotect  # noqa: E402
+from _fakefds import closes_all_but  # noqa: E402
 
 SET = "/sys/fs/bpf/arx-sec-77"
 FULL_OFF = {"group_leader": 1, "start": 2, "f_inode": 3, "i_ino": 4, "i_sb": 5, "s_dev": 6, "d_inode": 7, "mnt_sb": 8,
@@ -426,7 +427,7 @@ class GuardRegistered(unittest.TestCase):
                 return b"\1\0\0\0"
             raise bpflsm.BpfError(2, "ENOENT")
         with mock.patch.object(bpflsm, "obj_get", lambda path, flags=0: 9), \
-                mock.patch.object(bpflsm, "_elem", elem), mock.patch.object(selfprotect.os, "close", lambda fd: None):
+                mock.patch.object(bpflsm, "_elem", elem), mock.patch.object(selfprotect.os, "close", closes_all_but(9)):
             return selfprotect._guard_registered(SET)
 
     def test_with_the_guardian_role(self):
