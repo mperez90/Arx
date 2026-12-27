@@ -37,7 +37,7 @@ def spread(finding: dict, e: dict) -> dict:
     """El hallazgo de un intento, con contra cuántos destinos distintos fue si fueron varios. Los que ya no cabían por
     separado en lo que apunta el núcleo (`more`) van contados aparte; de esos, el último sí se sabe cuál fue."""
     from arx.modules import bpflsm
-    k, more = len(set(e.get("targets") or ())), int(e.get("more") or 0)
+    k, more = len({repr(t) for t in e.get("targets") or ()}), int(e.get("more") or 0)
     if more:
         said = tr("on more than {k} different targets ({n} of those times on the ones that came after them)",
                   k=max(k - 1, bpflsm.TRY_TARGETS), n=more)
