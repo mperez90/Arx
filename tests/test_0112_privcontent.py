@@ -22,7 +22,7 @@ import unittest  # noqa: E402
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
-from arx.modules import (execfanwatch, fusefence, gate, gaterounds, kcover, privcontent as pc, privwatch, provenance,  # noqa: E402
+from arx.modules import (coreguard, execfanwatch, fusefence, gate, gaterounds, kcover, privcontent as pc, privwatch, provenance,  # noqa: E402
                          rpmtrust, statsig)
 
 
@@ -626,6 +626,7 @@ class Sweep(Base):
             kcover._state.pop(k, None)
         with mock.patch.object(selfprotect, "ask_gate", lambda req, timeout=1.0: sent.append(req) or {"ok": True}), \
                 mock.patch.object(tpmusers, "origins", return_value={}), \
+                mock.patch.object(coreguard, "hibernated", return_value=False), \
                 mock.patch.object(pc, "refs", lambda: [list(r) for r in rows]):
             kcover._send_state(1000.0)
             kcover._send_state(1001.0)                # lo mismo: no se repite

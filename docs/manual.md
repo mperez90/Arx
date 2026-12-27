@@ -674,7 +674,8 @@ their `*_model`, `scope`, `out_of_bounds`,
 `telegram_interactive`, `telegram_keep_key` (`n` = a new 6-digit code key), `webhook_url`, `min_sev`, `life_alerts` (where the relay tells you if
 the server goes silent, 11.10: the command to set it is printed at the end), `ip_response`,
 `llm_actions`, `telemetry`, `network` (join the Arx network), `vulns` (the daily vulnerability check), `review_now`
-(the security review with your model), `start_now` (triage and the service, right away), `require_key` (`false`:
+(the security review with your model), `start_now` (triage and the service, right away), `hibernate` (`true`: it
+hibernates without a window, section 11.16), `require_key` (`false`:
 what is critical keeps the 6-digit code until you turn it on). The daily budget of model
 queries is not asked: `arx config set llm_daily_budget 48`. A value
 `env:NAME` is read from that environment variable. A file that holds a secret written out (not `env:`)
@@ -2190,7 +2191,7 @@ Every alert names a finding id. The full guide is [docs/runbook.md](runbook.md).
 | "… connected to the SSH agent of …" (high; critical from a service whose program is in no package or runs from a temp path; info from an administrator's session) (since 0.1.2) | Recorded; stopped if it was a service whose program is in no package or runs from /tmp or /dev/shm. With `kernel.strict: true` the kernel refuses it to a session that does not administer | Someone used a forwarded agent to reach your other servers: check where those keys are trusted |
 | "… tried to run a program that only exists in memory…", "… through the loader, without execve…" or "… opened its own memory for writing…" (critical from a service or a session that does not administer; info from an administrator's session) (since 0.1.2) | Refused by the kernel and the process stopped; the memory file it still held is kept as evidence | A payload that never touched the disk: find how the intruder got in |
 | "… a set-uid root program running for uid … tried to load code…" or "… holds a root credential it never obtained…" (critical) (since 0.1.2) | Refused by the kernel; the process is stopped (never sshd, systemd or journald) and frozen with what it launched | A local privilege escalation in progress (PwnKit, Looney Tunables, `sudo --chroot`, DirtyCred): patch, and treat the account as compromised |
-| "… asked for the kernel's memory through /proc/kcore", "… kernel memory from a BPF program…" or "… opened the swap… for reading" (critical from a session that does not administer; high or critical from a service; info from an administrator's session) (since 0.1.2) | Refused as in section 10.7, and stopped when refused | Someone with root reading every process's secrets: find how they got root. A tool of yours: `sudo arx accept <id>` |
+| "… asked for the kernel's memory through /proc/kcore", "… kernel memory from a BPF program…" or "… opened the swap… for reading" (critical from a session that does not administer; high or critical from a service; info from an administrator's session, medium when refused for lack of a window) (since 0.1.2) | Refused as in section 10.7, and stopped when refused (never an administrator's session) | Someone with root reading every process's secrets: find how they got root. A tool of yours: `sudo arx accept <id>`; in your own session, with self-protection on: `sudo arx protect modules unlock --minutes 10` and repeat it |
 | "… opened a mounted disk for writing", "… changed the partitions of a mounted disk with BLKPG" or "… opened the pass-through device of a mounted disk" (high; critical from a service whose program is in no package or runs from a temp path; low for disk tools and package transactions) (since 0.1.2) | Recorded; stopped if it was a service whose program is in no package or runs from a temp path. With `kernel.strict: true` the kernel refuses it before the first byte to a session that does not administer | A wiper: keep the evidence and rebuild. grub-install from an update or an administrator resizing a disk: nothing stopped |
 | "… deleted N files in M directories in 20 s while writing little or nothing" or "… overwrote system files with random data or zeros, or emptied them" (critical; high from root or a service; medium from an account not yet checked; info from an administrator's session) (since 0.1.2) | Critical: froze it, what it launched and its scope, also without `--enforce`. That is a session that does not administer, or root or a service when something else backs it up: a bait touched, a program from /tmp, /dev/shm or one anyone can change, or system files destroyed at the same time (a program of no package only counts for a normal account's session: restic or rclone run by root do not). Root or a service alone (rsnapshot, `doveadm expunge`, Puppet purge): alert only. Counted per process and also per session, person and account (`xargs -n39 rm` does not escape). Deleting your own project with `rm -rf` does not count, nor shared folders (Samba, NFS, group-writable), git objects under /etc (etckeeper), LUKS keys or systemd credentials | A wiper: restore from backup. A backup tool pruning its repository: `sudo arx accept <id>` (it accepts that program on that folder, never `rm` or `find` in general) |
 | "… stopped or disabled N services in a minute" (high) (since 0.1.2) | Alerted, with the script that did it (a glob such as `'*.service'` counts what it reaches; `isolate rescue.target` or `emergency` counts as stopping everything; going through `service`, `xargs` or `bash -c` does not excuse it) | Not yours: malware prepares to destroy or encrypt this way |
@@ -2202,6 +2203,15 @@ Every alert names a finding id. The full guide is [docs/runbook.md](runbook.md).
 | "… no longer matches what its package installed" (critical) (since 0.1.2) | Alerted (it checks ~50 critical programs and libraries every hour against their package) | Reinstall that package from your distribution and treat the server as compromised |
 | "the kernel refused … loading a kernel for kexec from … without an open window" (critical), or "… loading a crash kernel (kdump) …" (high) (since 0.1.2) | The kernel refused it. For kdump, the alert says whether a crash kernel is still loaded | Not yours: someone with root tried to swap the kernel, treat the server as compromised. Yours, or an update that restarted kdump: `sudo arx protect modules unlock --minutes 10` from that same session and do it again; if the alert says kdump's configuration or initramfs changed and it was you, add `--kdump` |
 | "…, which starts this server, changed without a package update or anyone rebuilding it: …" (critical if there is code of nobody or a file that is not the one its package brought, high for any other code, medium for data; one level less if Arx was not running at that moment), "… has files that are not the ones of their packages: …" (high), or "… was rebuilt … and has something new: …" (high if a file is not the one its package brought, medium otherwise) (since 0.1.3) | Alert only, said before you reboot. Arx opened that image (the initrd, the kernel, GRUB or a file of the EFI partition) and compared what is inside with your packages; the alert names the files and the command that makes it again from your packages | Yours (a hook you wrote, a module you built, a tool that adds itself to the initrd): `arx accept <id>`. Not yours: do not reboot; run the command the alert gives, see who changed the file with `arx explain <id>`, and treat the server as compromised. A kernel update, or `update-initramfs`, `dracut` or `update-grub` with your own hooks, gives no alert |
+| "the kernel stopped … when it tried to read the swap" (medium), or "… read the kernel's memory…", "… prepare another kernel with kexec", "… load a kernel module without a signature this kernel accepts" (high) (since 0.1.2) | The kernel refused it, also if it happened while Arx's gate was restarting | Not yours: someone with root was after the memory or the kernel; find how they got root. A backup program: leave the swap file out, or `sudo arx accept <id>`. A driver built here: `sudo arx protect modules unlock --minutes 10` and load it; Arx keeps it for this server |
+| "the kernel stopped … when it tried to load a BPF program that can read the kernel's memory", or "… set a probe (kprobe or uprobe)…" (medium in a session, high in a service or a container) (since 0.1.2) | The kernel refused it: nobody loaded it here when self-protection was turned on (section 11.16) | An observability or security agent you just added: `sudo arx accept <id>`, or `sudo arx protect modules unlock --minutes 10` and start it. In your session (bpftrace, bcc): the same window. If you do not know what it is: someone with root wanted to read the kernel's memory |
+| "a BPF program decides or changes what the kernel answers: …" (high if it answers a security check or a system call, medium for another function) (since 0.1.3) | Alerted only. What systemd, a package of the system or a container you accepted loads is recognised, and what is already there while Arx learns is noted as normal | A security sensor of yours (Tetragon, KubeArmor, an agent): `sudo arx accept <id>`. Otherwise `bpftool prog show id N` shows it, and look at who started the program that loaded it |
+| "… opened a whole disk in raw" (medium) or "the kernel stopped … when it tried to open a whole disk in raw" (medium in a session, high in a service or a container) (since 0.1.2) | In the first week of self-protection, alerted; after that, the kernel refuses it (section 11.16) | A backup agent that copies by blocks: `sudo arx accept <id>`. You, with `dd` or `debugfs`: `sudo arx protect modules unlock --minutes 10` and repeat it. If you do not know what it is: someone with root wanted to read or change files without opening them |
+| "… has had … open since before; opening it now waits for a window" (medium; high in the session of someone who does not administer; critical if it is the memory of a process of Arx) (since 0.1.2) | Alerted, once per program and file; `sudo arx protect status` lists them | Yours: nothing to do. If not, end that program or restart its service: opening it again needs the window. If systemd opened it for a unit, the alert says which |
+| "kernel.ftrace_enabled was 0: Arx set it back to 1" (high), or "… is 0 and Arx could not set it to 1" (critical); also with net.core.bpf_jit_enable (since 0.1.2) | Set it to 1. If it could not, the gate goes on with fanotify and the alert gives the command | The alert says what sets it that way at start, a sysctl file or the kernel command line: take it out of there. If neither does, look at who changed it (`sudo journalctl`) |
+| "the kernel stopped … when it tried to change kernel.ftrace_enabled" (critical), "… open … to write" or "… give kernel.sysrq functions it did not have on this server" (high) (since 0.1.2) | The kernel refused it | A program of yours that tunes the kernel (tuned, a start-up script): take that setting out of it. For kernel.sysrq, `sudo arx protect unlock`, change it, and Arx keeps the new value |
+| "the kernel stopped … when it tried to follow a process of Arx with perf" (critical), "… change the limits (or the priority) of a process of Arx", "… write into /proc/sysrq-trigger" (high) (since 0.1.2) | The kernel refused it | If it was you: `sudo arx protect unlock` first; Arx's own limits, with `sudo arx protect limits`. If not, someone with root is after Arx: find how they got it |
+| "Arx's gate ended by the signal …, outside a stop ordered through systemd" (critical) (since 0.1.2) | systemd started it again; the alert says who sent it, if known, and what the kernel stopped against Arx just before | Look at who had root then and at `journalctl -u arx-gate` |
 | "… unloaded the crash kernel (kdump) from …" or "the crash kernel (kdump) was unloaded" (high; info with a window open) (since 0.1.2) | Alerted, with who unloaded it | Not yours: someone with root removed what saves the dump of a crash. Yours: load it again with the window open |
 | "the window closed with a kernel for kexec still loaded" (medium if Arx unloaded it or you asked to keep it; high if it could not) (since 0.1.2) | Unloaded it, unless you asked to keep it | To reboot with it, `sudo systemctl kexec` before the window closes, or open it with `--keep-kexec` |
 | "… made the kernel load X, never loaded on this server before" (high if the running kernel has a known flaw in that module; medium for a rare protocol; low for what containers and tunnels use) (since 0.1.2) | Alerted, with who asked, the program and through what (and via which service, if one asked for an account) | High: update the kernel and reboot, and meanwhile `sudo arx proposals`. Yours: `sudo arx accept <id>` |
@@ -2917,6 +2927,7 @@ channels that go through different parts of the kernel and looks for where they 
 | Hooks | ftrace and kprobes on the functions that list processes, files or connections (`getdents`, `filldir`, `tcp4_seq_show`, `kill`…); a hook whose owner the kernel cannot name is code from a hidden module | every sweep |
 | Kernel memory | the kernel's own memory (`/proc/kcore`): every entry of the system call table must point into the kernel's code; 26 functions that list processes, files or connections must not start with a jump (an inline hook, for rootkits that avoid ftrace), nor carry ftrace's call when ftrace's own list does not show them (a hidden ftrace hook); and kcore taken away after it could be read in this boot is itself an alert | at random, every 2-4 h |
 | BPF programs | each new program's instructions: helpers only a rootkit uses (write another process's memory, change what a kernel function returns, send signals); programs a process holds that the kernel does not list (the `bpf()` call itself hooked) | new ones at once; all every 5 min |
+| BPF programs that decide (since 0.1.3) | the ones that answer for the kernel (LSM) or change what one of its functions or system calls returns: which function, and whose program it is (its service, its container, its package). The ones that only look are not in this list | every 5 min |
 | Files | each system folder (`/etc`, cron, systemd, `/root`, `.ssh`, `/tmp`, `/usr/bin`…) read straight from the disk's blocks (ext2/3/4, read-only) against what the system lists: a name on the disk that every program is told is not there is hidden from inside the kernel | at random, every 2-4 h |
 | Processes | the control groups' process lists against `/proc`, through the C library and the raw system call: hidden in the kernel, or by a library loaded into every program (`/etc/ld.so.preload`) | every 5 min |
 | Processes the kernel announced | every process the kernel announces when it starts and ends (the process connector Arx already listens to): one that started, never ended and that no list, signal or lookup admits exists is hidden | every 5 min |
@@ -3044,11 +3055,15 @@ With the bpf LSM and `kernel.guard: enforce`, the kernel itself also refuses, in
 | Running a file with no name (memfd, `O_TMPFILE`, a deleted file of /dev/shm), also through `ld.so /proc/self/fd/N`, and writing one's own `/proc/self/mem` | **Refused** and stopped | **Refused** and stopped | Recorded |
 | A set-uid root program, running for another account, loading code a non-root user can write (PwnKit, Looney Tunables, `sudo --chroot`) | **Refused** | **Refused** | **Refused** |
 | A root credential that no legitimate path gave (DirtyCred, an exploit's `commit_creds`) | **Refused** and stopped | **Refused** (sshd, systemd and journald are never stopped) | **Refused** |
-| `/proc/kcore`; BPF writing into another process | **Refused** | **Refused** | Recorded |
-| `/dev/mem`, `/dev/port` | **Refused** | Recorded (refused if the kernel lacks `STRICT_DEVMEM`) | Recorded |
-| Loading BPF that reads kernel memory; reading the swap | **Refused** | **Refused** if its program can be written by someone other than root or lives in memory or a tmpfs; otherwise recorded, and refused on the host with `--enforce` and a mature baseline unless learned or accepted | Recorded |
+| `/proc/kcore` | **Refused** | **Refused** | With self-protection on, **refused** without an open window; otherwise recorded |
+| BPF writing into another process | **Refused** | **Refused** | Recorded |
+| `/dev/mem`, `/dev/port` | **Refused** | Recorded (refused if the kernel lacks `STRICT_DEVMEM`) | With self-protection on, **refused** without an open window; otherwise recorded |
+| Loading BPF that reads kernel memory; reading the swap | **Refused** | **Refused** if its program can be written by someone other than root or lives in memory or a tmpfs; otherwise recorded, and refused on the host with `--enforce` and a mature baseline unless learned or accepted. With self-protection on, the swap is **refused** without an open window except to the system's disk tools and what you accepted | With self-protection on, **refused** without an open window (the system's disk tools may read the swap); otherwise recorded |
+| Loading a tracing BPF program, with self-protection on | **Refused** without an open window | **Refused** without an open window, unless this server already loaded it, it is a known agent from its package or you accepted it | **Refused** without an open window |
+| Loading a module without a signature the kernel accepts, with self-protection on | **Refused** without an open window | **Refused** without an open window, unless this server already used such modules | **Refused** without an open window |
 | Loading a kernel for kexec, or a crash kernel other than your distribution's kdump, with self-protection on | **Refused** without an open window | **Refused** without an open window | **Refused** without an open window (`arx protect modules unlock`) |
-| MSR, I/O ports, PCI, hibernation (what kernel lockdown would refuse) | Recorded | Recorded | Recorded |
+| Hibernation | With self-protection on, **refused** without an open window unless this server had already hibernated or an account allowed it (`arx protect hibernate`); otherwise recorded | The same | The same |
+| MSR, I/O ports, PCI (what kernel lockdown would refuse) | Recorded | Recorded | Recorded |
 
 Container runtimes keep working: runc runs a sealed copy of itself from memory, and that copy is let through only once
 Arx has verified it as a runtime; a runtime in another place (k3s, rke2, a snap, /opt) is found next to the running
@@ -4247,6 +4262,21 @@ An intruder with root stops the guard first. With self-protection on, three wall
 
 Every attempt is a critical alert naming who tried (its name and account, taken by the kernel at that moment).
 
+**What surrounds a process of Arx (0.1.2).** The kernel also keeps what changes it without sending it a signal: its limits,
+its priority and its scheduling (the ones its units declare), its files in `/proc/<pid>`, and following it with `perf`. Only
+Arx decides through fanotify whether its files open: in an antivirus, leave its directories out. A profiler of the whole
+server (`perf record -a -g`) works, and is told. Writing into `/proc/sysrq-trigger`, which acts on every process, waits for
+`sudo arx protect unlock`; where a high availability service (pacemaker, sbd, drbd, corosync) was running when
+self-protection was turned on, it passes and is told. If a signal ends the gate outside a stop, it says so when it is back,
+as critical, with who sent it if known.
+
+**Two kernel settings Arx keeps (0.1.2).** Arx's kernel programs are loaded and run with `kernel.ftrace_enabled` at 1 and
+`net.core.bpf_jit_enable` at 1 or 2. The gate leaves them so before it loads the first one, checks every second that its
+programs answer, and with self-protection on the kernel accepts no other value from anyone, with a window or without. If one
+was at another value, the alert says where it comes from: the sysctl file (`/etc/sysctl.d`, `/etc/sysctl.conf`) or the kernel
+command line that sets it at start, so you can take it out of there. `arx status`, `arx protect status` and `arx doctor` say
+if one of them is not so, with the command that sets it.
+
 **The TPM.** Where there is a TPM2, the gate seals its state (used-code counters, waits) with a key that lives in the
 TPM, bound to the measured boot (PCR 7), and a counter that only goes up: an older copy restored or a rewritten state
 is a critical alert, and then every remote channel waits the maximum before accepting a code (the local one does not).
@@ -4323,10 +4353,72 @@ sudo arx protect modules guard enforce|observe|off   # the session rule (observe
    kernel your distribution does not sign, accept them when you open it: `sudo arx protect modules unlock --kdump`. If
    it does not let it load, the alert says why, and `sudo arx protect modules` says how it stands.
 
+   **Reading the kernel's memory from a session needs the window too (0.1.2).** That memory holds the secrets of
+   everything that runs. With self-protection on, `/proc/kcore`, `/dev/mem` and the BPF programs that read it (bpftrace,
+   the bcc tools, trace-cmd, `perf probe`, drgn, crash) are refused to any session, an administrator's included, until
+   you open the window from that session: `sudo arx protect modules unlock --minutes 10`, then repeat the command. The
+   alert says so with the exact command. Network programs (XDP, tc, cgroup) that do not read the kernel's memory need
+   nothing, and the services Arx knows (Falco, Cilium, Docker, systemd) stay as they were. **Hibernating** leaves that memory on the
+   disk: with self-protection on it needs an open window too, whoever opened it (`sudo arx protect modules unlock
+   --minutes 10`, then `sudo systemctl hibernate`), and Arx closes it on waking. A server that had already hibernated
+   when you turned self-protection on keeps doing it by itself, and on a laptop `arx setup` asks you once. To change it:
+   `sudo arx protect hibernate allow` (or `ask`), with an account that has configure.
+
+   **What stays in place while the gate restarts (0.1.2).** The rules above for `/proc/kcore`, `/dev/mem`, kexec and
+   hibernating also live in the programs Arx leaves pinned in the kernel, so an update or a restart of the gate does not
+   lift them. Three more live there. The **swap**, and the disk the computer resumes from, are read with a window, by
+   services and administrators alike: they hold parts of the memory of every process. The system's own tools (udev,
+   blkid, swapon, LVM, fsck…) need nothing; a backup program should leave the swap file out, or you accept it from its
+   alert. And a **module without a signature this kernel accepts** needs a window whoever asks for it, unless this server
+   already used such modules when you turned self-protection on. To add one later (a driver built here), open the window
+   and load it: Arx keeps it for this server and says so. `sudo arx protect status` lists what this server keeps.
+
+   The third one is **BPF programs that can read the kernel's memory** (the tracing ones: kprobe, tracepoint, perf_event,
+   tracing, LSM, struct_ops…). A session loads them with a window. A service, if it already did when you turned
+   self-protection on, if it is a known agent as its package installed it (falco, tetragon, bpftrace, netdata, sysdig,
+   tracee, systemd…) or if you accepted it. The kernel refuses it to the rest and Arx tells you: for a new agent, `sudo arx
+   accept <id>` from its alert, or open the window and start it (`sudo arx protect modules unlock --minutes 10`), and Arx
+   keeps it for this server. In a container they pass if there were already containers here that loaded them, and one with
+   a new image raises an alert; if there were none, the same window. The network ones (XDP, tc, cgroup) need nothing for
+   this. One that writes in the memory of other processes is always refused without a window.
+
+   **Probes** (kprobe and uprobe: `perf probe`, bpftrace, the tracefs files `uprobe_events` and `dynamic_events`) follow the
+   same rule as those programs: a session sets them with a window, and a service or a container, if it already did here, if
+   it is a known agent or if you accepted it.
+
+   **Whole disks in raw.** Whoever opens the disk where Arx or the swap lives by its device (`/dev/sda`, the volume under it,
+   its generic SCSI or NVMe device) reads and changes every file in it without opening any. With self-protection on that needs
+   a window, in a session and in a service. The system's disk tools (udev, fsck, resize2fs, LVM, mdadm, grub-install,
+   cryptsetup, smartctl…) need nothing. During its first week here Arx refuses nothing: it says who opens them, and keeps the
+   services and the containers that do. `sudo arx protect status` says how much of that week is left and who is kept. A
+   backup agent added later, or one that copies with `dd`, waits for `sudo arx accept <id>` from its alert.
+
+   **What was already open.** A program that had `/proc/kcore`, the swap or `/dev/mem` open from before keeps it. Arx looks
+   for them when these rules go in, when a window closes and every hour, and tells you who it is, once; `sudo arx protect
+   status` lists them. And what systemd opens for a unit (`ListenSpecial=` in a `.socket`, `OpenFile=` in a service) is
+   judged as if the unit opened it: the alert says which one it is.
+
+   **Which services Arx knows.** Those that start from an installed systemd unit whose file and drop-ins are from a
+   checked package, or accepted in the baseline. Whatever was there when you installed Arx goes into it, and a package
+   from your distribution or from an accepted repository counts from the moment it is installed. Anything else systemd
+   starts (`systemd-run`, a new unit nobody has accepted) follows the rule of a session for the kernel's memory and
+   modules: it is refused, and the alert says which unit it was, why it is not known, which session started it if that
+   was seen, and what to do:
+
+   | The alert says | What to do if it is yours |
+   |---|---|
+   | it was started on the fly | Run it from your session with the window open, or install its unit and accept it |
+   | its file is from no package, or is not as it was installed | `sudo arx accept <id>` and `sudo systemctl restart <unit>` |
+   | it changed and systemd has not read it again | `sudo systemctl daemon-reload` and `sudo systemctl restart <unit>` |
+   | Arx was still checking its files | Nothing: if that made it fail, Arx starts it again |
+
+   Limits, start order and descriptions in a drop-in (`MemoryMax=`, `After=`) change nothing.
+
    On Linux 6.3 or later `arx proposals` also offers `sysctl:kernel.kexec_load_limit_reboot`: no restart through kexec at
    all until the next reboot, where nothing uses it.
 3. **Arx's own programs can't be taken.** A third program refuses anything that is not Arx a descriptor of Arx's BPF
-   programs, maps or links by their id, the step needed to detach them or empty their maps.
+   programs, maps or links by their id, the step needed to detach them or empty their maps. The kernel answers that they
+   don't exist, so `bpftool prog list` skips them and shows all the others; it is noted as information.
 
 Measured on Debian 13 and Rocky 9: a session's `modprobe` refused, a service's and the kernel's own allowed, the window
 and observe mode as described, another process asking for Arx's ids refused. With «only signed» on, Docker was
@@ -4810,7 +4902,7 @@ admin can remove and re-invite you, or two admins can claim the superadmin role.
 | `arx witness` | `add <URL> --pin <sha256> --key <key> [--code-stdin] [--name N]`, `remove <url\|name>`, `status`, `test`, `deadman [<URL>] [--fail <URL>] [--off]`, `alerts [<URL>\|telegram\|test\|off] [--type webhook\|ntfy\|healthchecks]`, `life [<link>]`, `pause <30m\|2h> [--reason …] \| --end`, `install [--listen IP:PORT]`, `serve`, `isolate [--hetzner ID] [--keep CIDR] [--witness-ip IP] [--witness-port P] [--auto] [--token-stdin] [--now]`, `pair [--url <URL>]`, `agents`, `verify <server>` | external witness (section 11.9) |
 | `arx log` | `verify [--anchor <id:epoch:key>] [--file <path>]`, `anchor` | the sealed incident log (section 11.10) |
 | `arx vulns` | `list`, `on`, `off`, `update`, `review`, `apply`, `undo` | known vulnerabilities: exploited, exposed, installable; a security review with your model (section 11.17) |
-| `arx protect` | `status`, `on`, `off`, `unlock [--minutes N]`, `lock`, `tree-accept <tree>` | self-protection: nobody stops Arx without an account (section 11.16) |
+| `arx protect` | `status`, `on`, `off`, `unlock [--minutes N]`, `lock`, `tree-accept <tree>`, `hibernate allow\|ask` | self-protection: nobody stops Arx without an account (section 11.16) |
 | `arx window` | `open --reason "…" [--for 2h] [--units …] [--paths …] [--packages …]`, `close [<id>]`, `list`, `review <id>`, `accept <id> [1,3 | --all <witness>]`, `confirm <id>` | the work window of a system operator: the daily work of a session, said to whoever looks after security and summed up when it closes (section 7.12) |
 | `arx gate` | `status`, `on`, `prevent [--force]`, `observe`, `off`, `allow <pattern> [--unit U] [--sha256 H] \| --learned`, `immutable <image> [--remove]`, `deny-hash <sha256>`, `log [--n N]` | prevention before exec (section 11.11) |
 | `arx export` | `list`, `add <type> <name> [--min-sev S] [--kinds K] [--exclude-kinds K] [--host H] [--port P] [--transport udp\|tcp\|tls] [--format json\|cef] [--rfc 5424\|3164] [--facility F] [--pen N] [--ca F] [--cert F] [--key F] [--pin H] [--path P] [--url-stdin] [--hmac] [--from A] [--to A] [--user U] [--security starttls\|tls\|none] [--digest S] [--evidence] [--backfill] [--server-name N] [--password-stdin] [--no-test]`, `test <name>`, `rm <name>`, `wazuh-rules [--agent]` | SIEM, chats, webhooks, email, Prometheus, Wazuh (section 11.12) |

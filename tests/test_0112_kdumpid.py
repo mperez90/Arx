@@ -350,6 +350,36 @@ class Judged(Case):
             self.refused("turn")
             self.assertIsNone(self.w.waiting)
 
+    def test_one_that_loaded_before_anyone_looked(self):
+        """No se vio qué era (cargó antes de que el gate mirase): al reiniciar su servicio pasa una vez, con los paquetes
+        que había entonces y comprobada como cualquiera, y lo que carga es lo que queda apuntado."""
+        self.dpkg.install("kexec-tools", "2.0.20", "signed")
+        self.gate.mark, self.gate.turn, self.w.began = bytes(32), False, time.monotonic()
+        self.refused("turn")                                                 # sin saber con qué paquetes fue
+        with mock.patch.object(kd, "edition", lambda: None):
+            self.refused("turn")
+        self.w._note_edition()
+        unseen = self.gate.mark
+        self.assertEqual((unseen[:16], unseen[16:]), (bytes(16), kd.edition_id(kd.edition())))
+        with mock.patch.object(kd, "edition", lambda: None):                 # dpkg a medias: aún no se sabe
+            self.refused("pending")
+        self.w.waiting = None
+        self.unpacked = {"/usr/bin/dash"}
+        self.refused("maps", "/usr/bin/dash")
+        self.unpacked = set()
+        self.dpkg.install("kexec-tools", "2.0.19", "signed")                 # con otros paquetes, como siempre
+        self.refused("turn")
+        self.dpkg.install("kexec-tools", "2.0.20", "local")
+        self.refused("unsigned", "kexec-tools")
+        self.dpkg.install("kexec-tools", "2.0.20", "signed")
+        got = self.judge()
+        self.assertTrue(got["window"])
+        self.assertNotEqual(got["mark"][:16], bytes(16))
+        self.gate.mark = got["mark"]
+        self.judge()
+        self.again()
+        self.refused("turn")                                                 # desde ahí, solo la misma
+
     def test_what_it_runs_is_the_distributions(self):
         """También al arrancar y también si es lo mismo de antes: cada programa, biblioteca y fichero que usa."""
         for turn in (True, False):
@@ -1430,6 +1460,33 @@ class Keeper(Case):
         k = self.keeper(kexec_open=True, mod_unlocked_until=time.time() + 60)
         k._window_kernel()
         self.assertTrue(k.kexec_open)
+
+    def test_one_that_was_there_when_the_gate_started(self):
+        def look(k, loaded, down=False):
+            with mock.patch.object(m, "_first_line", lambda p: loaded if p == m.KEXEC_LOADED else "0"), \
+                    mock.patch.object(selfprotect, "shutting_down", lambda: down):
+                k._kernel_before()
+            return [(e["action"], e.get("before")) for e in k.events]
+        told = [("self_kexec_left", True)]
+        k = self.keeper()
+        self.assertEqual((look(k, "1"), look(k, "1")), (told, told))                # una vez
+        k = self.keeper()
+        self.assertEqual((look(k, "0"), look(k, "1")), ([], []))                    # el de después lo cuenta el núcleo
+        for down in (True, None):
+            k = self.keeper()
+            self.assertEqual((look(k, "1", down), look(k, "1")), ([], told))        # si el apagado se cancela, entonces
+        self.assertEqual(look(self.keeper(kexec_open=True), "1"), [])               # en su ventana: _window_kernel
+        f, ran = self.left(before=True, still="1")
+        self.assertEqual((ran, f["sev"], f["kind"]), (False, "high", "kernel_code_load"))
+        self.assertIn("ya había un núcleo para kexec cargado", f["detail"])
+        self.assertIn("kexec -u", f["why"])
+
+    def test_it_is_looked_at_with_the_rest(self):
+        k = self.keeper(mg=mock.Mock(kdump_ready=False, exe_keys=set()), retry={"kdump": selfprotect.Backoff()})
+        with mock.patch.object(m, "_first_line", lambda p: "1" if p == m.KEXEC_LOADED else "0"), \
+                mock.patch.object(selfprotect, "shutting_down", lambda: False):
+            k._sync_kdump("enforce", True)
+        self.assertEqual([e["action"] for e in k.events], ["self_kexec_left"])
 
     def left(self, unload=True, still="0", at=None, window=0, **kw):
         ran = []

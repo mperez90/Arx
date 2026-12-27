@@ -13,6 +13,7 @@ import ctypes  # noqa: E402
 import errno  # noqa: E402
 import glob  # noqa: E402
 import io  # noqa: E402
+import shutil  # noqa: E402
 import struct  # noqa: E402
 import sys  # noqa: E402
 import tempfile  # noqa: E402
@@ -22,7 +23,7 @@ from unittest import mock  # noqa: E402
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
-from arx.modules import attack, bpflsm, doctor, ftguard, gate, guard, kshield, logchain, procsys, selfprotect  # noqa: E402
+from arx.modules import attack, bpflsm, doctor, ftguard, gate, guard, kshield, logchain, ownprogs, procsys, selfprotect  # noqa: E402
 
 SRC = os.path.join(os.path.dirname(__file__), "..", "src", "arx")
 JIT, FTRACE = ftguard.JIT_KEY, ftguard.FTRACE_KEY
@@ -150,7 +151,8 @@ class EveryLoadGoesThroughIt(Kernel):
             self.calls.append(cmd.value)
             return 7
         for p in (mock.patch.object(bpflsm, "_libc", types.SimpleNamespace(syscall=syscall)),
-                  mock.patch.object(bpflsm.platform, "machine", lambda: "x86_64")):
+                  mock.patch.object(bpflsm.platform, "machine", lambda: "x86_64"),
+                  mock.patch.object(ownprogs, "identity", side_effect=OSError(errno.EBADF, ""))):     # no hay programa
             p.start()
             self.addCleanup(p.stop)
 
@@ -354,6 +356,41 @@ class ItIsTold(unittest.TestCase):
         broken = ftguard.findings([self.event(ok=False, now="0", why="broken")])[0]
         self.assertIn("reinicia el servidor", broken["why"])
         self.assertEqual(ftguard.findings([self.event(key="kernel/otra")]), [])
+
+    def test_where_the_value_comes_from(self):
+        from arx.modules import sysctls
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, True)
+        conf, line = os.path.join(d, "90-x.conf"), os.path.join(d, "cmdline")
+
+        def why(files="", cmdline="ro quiet\n", **e):
+            for path, text in ((conf, files), (line, cmdline)):
+                with open(path, "w", encoding="utf-8", newline="\n") as f:
+                    f.write(text)
+            return ftguard.findings([self.event(**e)])[0]["why"]
+
+        with mock.patch.object(sysctls, "CONF_DIRS", (d,)), mock.patch.object(sysctls, "CONF_LAST", d + "/no"), \
+                mock.patch.object(sysctls, "CMDLINE", line):
+            said = conf + " lo pone en 0 al arrancar el servidor"
+            self.assertIn(said, why("kernel.ftrace_enabled = 0\n", phase="start"))
+            self.assertIn(said, why("kernel/ftrace_enabled=0\n", phase="round"))
+            self.assertIn(said, why("kernel.ftrace_enabled=0\n", ok=False, why="readonly"))
+            self.assertIn("la línea del núcleo lo pone en 0", why(cmdline="ro sysctl.kernel.ftrace_enabled=1 sysctl.kernel/ftrace_enabled=0\n"))
+            # lo que lo deja puesto no es el origen, y un fichero cuenta después de la línea del núcleo
+            for files, cmdline in (("kernel.ftrace_enabled=1\n", "sysctl.kernel.ftrace_enabled=0\n"),
+                                   ("", "sysctl.kernel.ftrace_enabled=0 sysctl.kernel.ftrace_enabled=1\n"),
+                                   ("net.core.bpf_jit_enable=0\n", "sysctl.net.core.bpf_jit_enable=0\n")):
+                self.assertIn("ya estaba así cuando arrancó el gate", why(files, cmdline, phase="start"))
+                self.assertIn("mira quién lo cambia (sudo journalctl)", why(files, cmdline, phase="round"))
+                self.assertNotIn("al arrancar", why(files, cmdline, ok=False, why="readonly"))
+            self.assertIn("la línea del núcleo lo pone en 0", why(key=JIT, cmdline="sysctl.net.core.bpf_jit_enable=0\n"))
+            self.assertIn("mira quién", why("net.core.bpf_jit_enable=2\n", key=JIT, phase="load"))
+            with open(line, "w", encoding="utf-8", newline="\n") as f:
+                f.write("sysctl.kernel.sysrq=0 sysctl.kernel.ftrace_enabled=0\n")
+            self.assertIsNone(ftguard.set_at_boot("kernel/sysrq"))                         # no es de las que Arx mantiene
+            self.assertIsNotNone(ftguard.set_at_boot(FTRACE))
+            os.unlink(line)
+            self.assertIsNone(ftguard.set_at_boot(FTRACE))
 
     def test_the_tables(self):
         self.assertIn("kernel_switch", guard.LEARNING_KINDS)

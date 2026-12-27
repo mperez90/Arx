@@ -143,8 +143,8 @@ def filters(names: dict[int, str]) -> list[tuple[str, int, int, str]]:
 
 
 # ── bpf(2) ───────────────────────────────────────────────────────────────────
-def links() -> list[tuple[str, int, int]]:
-    """[(qué, índice de la interfaz, id del programa)] de los programas enganchados a la red con un bpf_link."""
+def link_infos() -> list[bytes]:
+    """La ficha (struct bpf_link_info) de cada enlace que hay: la misma pasada sirve a la red y a tracehooks."""
     import ctypes
 
     from arx.modules import rootcheck
@@ -172,6 +172,14 @@ def links() -> list[tuple[str, int, int]]:
             continue
         finally:
             os.close(fd)
+        out.append(bytes(info))
+    return out
+
+
+def links(infos=None) -> list[tuple[str, int, int]]:
+    """[(qué, índice de la interfaz, id del programa)] de los programas enganchados a la red con un bpf_link."""
+    out = []
+    for info in link_infos() if infos is None else infos:
         kind, _id, prog, _pad, one, two = struct.unpack_from("<6I", info, 0)
         if kind == LINK_XDP:
             out.append(("xdp", one, prog))
@@ -190,8 +198,8 @@ def _family(name: str) -> str:
     return f"{m.group(1)}*" if m else name
 
 
-def scan(told=()) -> None:
-    """Los programas enganchados a la red ahora. `told`: los ids de los que ya avisó `check_bpf`."""
+def scan(told=(), infos=None) -> None:
+    """Los programas enganchados a la red ahora. `told`: los ids de los que ya avisó `check_bpf`; `infos`: los enlaces, si ya se pidieron."""
     from arx.modules import rootcheck, selfprotect
     try:
         here = interfaces()
@@ -200,7 +208,7 @@ def scan(told=()) -> None:
     except OSError as err:                           # sin netlink: lo de la vez anterior sigue valiendo
         vitals.swallowed("nethooks.scan", err)
         return
-    found += [(what, i, prog, "") for what, i, prog in links()]
+    found += [(what, i, prog, "") for what, i, prog in (links() if infos is None else links(infos))]
     mine = selfprotect.arx_bpf_ids()
     known, now, ids = rootcheck._state["bpf_seen"], {}, {}
     for what, index, prog, name in found:

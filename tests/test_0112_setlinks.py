@@ -12,6 +12,7 @@ os.environ["ARX_LANG"] = "es"
 
 import contextlib  # noqa: E402
 import io  # noqa: E402
+import itertools  # noqa: E402
 import struct  # noqa: E402
 import sys  # noqa: E402
 import unittest  # noqa: E402
@@ -300,7 +301,6 @@ class TheAdoptingGateHoldsTheLinks(unittest.TestCase):
 
     def test_the_same_maps_in_another_order_do_not_count(self):
         """Dos mapas de la misma forma, uno en el sitio del otro (el tag pone a cero sus referencias): otro orden."""
-        import itertools
         for perm in itertools.permutations(SET_MAPS):
             if perm == SET_MAPS:
                 continue
@@ -480,7 +480,7 @@ class TheGuardianHoldsTheSets(unittest.TestCase):
         self.addCleanup(selfprotect._set_holds.clear)
         self.inodes = {n: 10 + i for i, n in enumerate(bpflsm.SEC_LINKS)}
         self.sets, self.closed, self.got = [SET], [], []
-        counter = iter(range(600, 1600))       # descriptores de sobra para todos los enlaces del conjunto
+        counter = itertools.count(600)
 
         def obj_get(path, flags=0):
             fd = next(counter)

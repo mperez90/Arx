@@ -336,16 +336,21 @@ class V0c8_ThePinnedSetAssembles(unittest.TestCase):
     saltos dentro del programa y llevan su marca (el núcleo los verifica en el lab)."""
     OFF = {"group_leader": 1, "start": 2, "f_inode": 3, "i_ino": 4, "i_sb": 5, "s_dev": 6, "d_inode": 7, "mnt_sb": 8,
            "map_id": 9, "tgid": 10, "i_generation": 11, "p_type": 12, "p_len": 13, "p_aux": 14, "p_insns": 15, "a_id": 16,
-           "a_dst": 17,
-           # pinroot
-           "s_magic": 18, "d_name": 19, "qstr_name": 20, "p_dentry": 21, "d_parent": 22, "pid": 23,
-           "real_parent": 24, "f_path": 25, "f_mode": 26, "ia_valid": 27, "setattr_dentry": 1}                     # y los árboles
-    MAPS = {"who": 3, "files": 4, "pins": 5, "ids": 6, "occupied": 7, "tries": 8, "knobs": 9, "judged": 10, "lead": 11,
-            "gone": 12, "left": 13, "roots": 14, "store": 15, "tx": 16, "allow": 17,
-            "code": 18}   # y los árboles
+           "a_dst": 17, "f_mode": 18, "s_magic": 19, "sysctl_entry": -20, "procname": 21, "i_flags": 22, "i_mode": 23,
+           "i_rdev": 24, "loginuid": 25, "mm": 26, "exe_file": 27, "reasons": {"LOCKDOWN_KCORE": 20},
+           **{name: 28 + i for i, name in enumerate((
+               "real_parent", "task_fs", "fs_root", "path_dentry", "thread_pid", "pid_level", "pid_numbers", "upid_ns",
+               "child_reaper", "cgroups", "dfl_cgrp", "cg_level", "kn", "cg_self", "css_parent", "kn_name", "event_attr", "attr_type",
+               "f_path", "d_name", "qstr_name", "p_dentry", "d_parent", "pid", "ia_valid"))},
+           "setattr_dentry": 1}
+    MAPS = {name: 3 + i for i, name in enumerate((
+        "who", "files", "pins", "ids", "occupied", "tries", "knobs", "judged", "lead", "gone",
+        "left", "roots", "store", "tx", "allow", "code",        # los árboles de Arx
+        "core", "coreok", "swaps", "corepid"))}
 
     def test_jumps_stay_inside_and_the_marks_are_there(self):
         import struct
+        from arx.modules import coreguard, procguard
         # gatepin (relevo): task_kill apunta la señal misma (en r7 desde el contexto), no una marca
         marks = {"open": bpflsm.SECRET_MARK, "unlink": bpflsm.PIN_MARK, "rename": bpflsm.PIN_MARK,
                  "umount": bpflsm.PIN_MARK, "map": bpflsm.MAPW_MARK, "kill": -bpflsm.EPERM,
@@ -359,7 +364,9 @@ class V0c8_ThePinnedSetAssembles(unittest.TestCase):
                  "rmdir": bpflsm.PIN_MARK, "mount": bpflsm.PIN_MARK, "mvmount": bpflsm.PIN_MARK,
                  **{h: bpflsm.ROOT_MARK for h in bpflsm.ROOT_NAME_HOOKS}, "free": 0,
                  **{h: bpflsm.TREE_MARK for h in bpflsm.SEC_HOOKS if h.startswith("tree_")},
-                 "tree_free": 0}                  # los árboles de Arx: la muerte del gate, apuntada (no niega)
+                 "tree_free": 0,                  # los árboles de Arx: la muerte del gate, apuntada (no niega)
+                 "sigio": procguard.SIGIO_MARK, "limit": procguard.LIMIT_MARK, "switch": bpflsm.SWITCH_MARK,
+                 **dict.fromkeys(coreguard.HOOKS, coreguard.CORE_MARK)}
         for hook, _link, build, _name in bpflsm.SEC_PROGRAMS:
             code = build(self.OFF, self.MAPS)
             n = len(code) // 8
@@ -884,9 +891,10 @@ class C0d_MapsNoProgramWrites(unittest.TestCase):
         self.assertEqual(made[0], (b"arx_sec_who", bpflsm.BPF_F_RDONLY_PROG))
         self.assertEqual(set(bpflsm.SEC_RDONLY_PROG), {"who", "files", "pins", "ids", "occupied", "episode", "anchors",
                                                        "knobs", "lead", "progs",                          # pinroot
-                                                       "roots", "store", "tx", "code"})   # los árboles de Arx
+                                                       "roots", "store", "tx", "code",                    # los árboles de Arx
+                                                       "core", "coreok", "swaps", "corepid"})
         self.assertEqual(set(bpflsm.SEC_MAP_SPECS) - set(bpflsm.SEC_RDONLY_PROG),
-                         {"tries", "judged", "gone", "left", "allow"},
+                         {"tries", "judged", "gone", "left", "allow", "killed"},
                          "los que escriben sus programas")
         self.assertEqual(bpflsm.SEC_ANY_FD, ("gone", "left"),
                          "y de esos, los que deciden: ni para leer sin estar registrado")

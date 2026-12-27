@@ -827,6 +827,8 @@ def _accept_integrity_path(b: dict, path: str) -> bool:
     """Acepta el estado actual de un fichero vigilado (o su desaparición) y renueva su copia buena."""
     from arx.modules import integrity, response
     group = next((g for g, ps in integrity.groups().items() if path in ps), None)
+    if group is None and integrity.is_unit_file(path):
+        group = "unit_files"          # la de un paquete, cambiada en el disco (knownunits)
     files = b.setdefault("integrity_files", {})
     if group is None and path not in files:
         return False
@@ -909,7 +911,7 @@ COB_RED_SETS = ("imds_access", "imds_posture", "beacons", "dns_tunnel", "doh_cli
 # 0.1.2 · interruptores: lo que calla la auditoría y lo que actúa antes que el cortafuegos
 GROUPED_SETS = ("audit_mutes", "net_hooks_programs", "net_hooks_rules", "net_tunnels", "raw_sockets", "remote_access", "box_addresses", "dep_installs", "image_repos",
                 "kube_token_readers", "kube_clients", "kube_changes", "kube_posture",
-                "data_gathering")
+                "data_gathering", "unit_programs", "unit_images", "bpf_hooks")
 
 
 _seal_sig: list = [None]

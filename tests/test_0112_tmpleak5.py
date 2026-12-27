@@ -16,6 +16,7 @@ import collections  # noqa: E402
 import contextlib  # noqa: E402
 import errno  # noqa: E402
 import io  # noqa: E402
+import itertools  # noqa: E402
 import json  # noqa: E402
 import shutil  # noqa: E402
 import struct  # noqa: E402
@@ -432,7 +433,7 @@ class TheEpisodeMap(unittest.TestCase):
     def test_it_is_made_pinned_and_guarded_like_the_rest(self):
         self.assertIn("episode", bpflsm.SEC_RDONLY_PROG)
         made, pinned, ids = [], [], []
-        n = iter(range(100, 200))
+        n = itertools.count(100)
 
         def fake_create(ks, vs, maxe, name, kind=bpflsm.BPF_MAP_TYPE_HASH, flags=0):
             made.append((name, flags))

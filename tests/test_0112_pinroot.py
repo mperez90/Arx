@@ -335,6 +335,11 @@ class ASetWithLittleRoomInItsIds(unittest.TestCase):
         self.assertFalse([c for c in self.calls if c[0] == "pin"], "nada fijado")
         self.assertIn(("close", 41), self.calls, "el mapa que no cupo se suelta")
 
+    @staticmethod
+    def after():
+        """Los mapas de los esquemas posteriores a sysctlguard, cada uno una vez aunque lo traiga más de un esquema."""
+        return list(dict.fromkeys(n for v, ns in sorted(bpflsm.SEC_NEW_MAPS.items()) if v > bpflsm.SYSCTL_SCHEMA for n in ns))
+
     def test_room_for_one_and_then_for_the_other(self):
         g, ps = self.guard(room=1)
         with self.assertRaises(OSError):
@@ -342,13 +347,13 @@ class ASetWithLittleRoomInItsIds(unittest.TestCase):
         self.assertIn("lead", g.fds)
         self.assertNotIn("gone", g.fds)
         self.assertNotIn(("lead",), self.calls, "sin `gone`, `lead` no se pone a contar")
-        rest = len([n for v, ns in bpflsm.SEC_NEW_MAPS.items() if v > bpflsm.SYSCTL_SCHEMA for n in ns]) - 1
+        after = self.after()
+        rest = len(after) - 1
         self.room, self.calls = rest, []
         g2, ps2 = self.guard(room=rest)
         g2.fds, g2.ids, g2._made_maps = g.fds, g.ids, g._made_maps
         self.run_ensure(g2, ps2)
         made = [c[1] for c in self.calls if c[0] == "create"]
-        after = [n for v, ns in sorted(bpflsm.SEC_NEW_MAPS.items()) if v > bpflsm.SYSCTL_SCHEMA for n in ns]
         self.assertEqual(made, [bpflsm.SEC_MAP_SPECS[n][3] for n in after[1:]], "solo lo que faltaba")
         self.assertEqual(self.calls.count(("lead",)), 1)
 
@@ -376,7 +381,7 @@ class ASetWithLittleRoomInItsIds(unittest.TestCase):
         self.assertEqual((g.fds["lead"], g.fds["gone"]), (21, 22))
 
     def test_each_map_is_listed_before_it_is_pinned(self):
-        after = [n for v, ns in sorted(bpflsm.SEC_NEW_MAPS.items()) if v > bpflsm.SYSCTL_SCHEMA for n in ns]
+        after = self.after()
         n = len(after)
         g, ps = self.guard(room=n)
         self.run_ensure(g, ps)
@@ -428,13 +433,23 @@ class TheSchemaMovesWithTheSetPrograms(unittest.TestCase):
     (upgrade_programs compara por orden). Si los programas o los mapas del conjunto cambian sin subir SET_SCHEMA, un
     conjunto de antes se daría por actualizado y se quedaría con lo de antes: esta huella lo para. Al cambiarlos: el
     esquema de la release + 1, los programas de antes en bpflsm_hist y la huella nueva aquí."""
-    # 6 sysctlguard; 7 pinroot; 8 los árboles de Arx (sus mapas y sus programas); 9 sus programas, los registrados antes
-    PRINTS = {8: "784b629e65204f4d", 9: "06ac0e289f1784a6"}
+    # 6 sysctlguard; 7 pinroot; 8 los árboles de Arx (sus mapas y sus programas); 9 sus programas, los registrados antes;
+    # 10 los de coreguard (sus mapas y sus programas) y quién mandó la última señal al gate; 11 los paquetes comprobados
+    PRINTS = {8: "784b629e65204f4d", 9: "06ac0e289f1784a6",
+              10: "34544dfa341140a7", 11: "94af0d3c0d609cf5"}
     OFF = {"group_leader": 1, "start": 2, "f_inode": 3, "i_ino": 4, "i_sb": 5, "s_dev": 6, "d_inode": 7, "mnt_sb": 8,
            "map_id": 9, "i_generation": 10, "tgid": 11, "pid": 12, "s_magic": 13, "d_name": 14, "qstr_name": 15,
            "p_dentry": 16, "d_parent": 17, "p_type": 18, "p_len": 19, "p_insns": 20, "p_aux": 21, "a_id": 22, "a_dst": 23,
            "real_parent": 24, "f_path": 25, "f_mode": 26, "ia_valid": 27, "setattr_dentry": 1,
-           "m_mnt": 28, "m_id": 29, "m_group": 30, "m_parent": 31}
+           "m_mnt": 28, "m_id": 29, "m_group": 30, "m_parent": 31, "sysctl_entry": 32, "procname": 33, "i_flags": 34,
+           "i_mode": 35, "i_rdev": 36, "loginuid": 37, "sessionid": 38, "mm": 39, "exe_file": 40, "task_fs": 41,
+           "fs_root": 42, "path_dentry": 43, "thread_pid": 44, "pid_level": 45, "pid_numbers": 46, "upid_ns": 47,
+           "child_reaper": 48, "cgroups": 49, "dfl_cgrp": 50, "cg_level": 51, "kn": 52, "cg_self": 53, "css_parent": 54,
+           "kn_name": 55, "event_attr": 56, "attr_type": 57, "swap_calls": (224, 225),
+           "kexec_regs": {"nr": 58, "nr_size": 8, "load_nr": 246, "load_flags": 59, "load_segs": 60, "file_nr": 320,
+                          "file_flags": 61},
+           "reasons": {"LOCKDOWN_KCORE": 20, "LOCKDOWN_DEV_MEM": 2, "LOCKDOWN_MODULE_SIGNATURE": 1, "LOCKDOWN_KPROBES": 22,
+                       "LOCKDOWN_HIBERNATION": 5, "LOCKDOWN_BPF_READ_KERNEL": 23, "LOCKDOWN_BPF_WRITE_USER": 16}}
 
     def fingerprint(self):
         import hashlib

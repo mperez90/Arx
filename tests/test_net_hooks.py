@@ -256,7 +256,7 @@ class WhenItLooks(Kernel):
         with mock.patch.multiple(rootcheck, check_taint=lambda: [], check_hooks=lambda: [], check_processes=lambda: [], check_listeners=lambda: [],
                                  check_born_hidden=lambda: [], _pids=lambda: [], check_bpf=lambda **k: order.append("bpf") or []), \
                 mock.patch.dict(rootcheck._state, medium_at=0.0, deep_next=1e12, runs={"light": 0, "medium": 0, "deep": 0}, bpf_told={3}), \
-                mock.patch.object(nh, "scan", lambda told: order.append(sorted(told))):
+                mock.patch.object(nh, "scan", lambda told, infos=None: order.append(sorted(told))):
             rootcheck.sweep(1e6)
             rootcheck.sweep(1e6 + 30)
         self.assertEqual(order, ["bpf", [3], "bpf"])

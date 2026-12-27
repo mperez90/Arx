@@ -196,7 +196,8 @@ def _sets(ctx: dict) -> str | None:
         except OSError as e:
             return tr("the pinned set {p} could not be removed ({e})", p=p, e=e.strerror or type(e).__name__)
     try:
-        from arx.modules import kshield
+        from arx.modules import kshield, unithome
+        unithome.let_go()                      # antes de soltar lo que les contesta
         kshield.PinStore(create=False).clear()
     except Exception as e:  # noqa: BLE001
         vitals.swallowed("uninstall._sets.kshield", e)

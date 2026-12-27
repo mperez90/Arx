@@ -357,6 +357,8 @@ class Wiring(unittest.TestCase):
         asked = []
 
         def _sys(cmd, attr):
+            if cmd == bpflsm.BPF_OBJ_GET_INFO_BY_FD:         # qué programa es, ya cargado
+                raise bpflsm.BpfError(9, "")
             self.assertEqual((cmd, attr[48:64].rstrip(b"\0")), (bpflsm.BPF_PROG_LOAD, b"arx_x"))
             level, size, buf = struct.unpack_from("<IIQ", attr, 24)
             asked.append((level, size))

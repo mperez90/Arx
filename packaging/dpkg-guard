@@ -34,18 +34,23 @@ for l in /run/arx/package-files /run/arx/package-files.*; do
   read -r _ _ lp lb < "$l" || lb=""
   [ -n "${lb:-}" ] && [ "$(stat_field "$lp" 22)" = "$lb" ] || rm -f -- "$l"
 done
+# Un solo tope para toda la transacción (la orden que lanza a dpkg, que con apt son varias operaciones): si Arx no
+# contestó en una, en las demás no se le vuelve a preguntar.
+tell() {   # tell <qué> <segundos>
+  S=""; command -v timeout >/dev/null 2>&1 && S="timeout -k 1 $2"
+  tx=$(dpkg_pid); tx=$(stat_field "$tx" 4); tx="$tx $(stat_field "$tx" 22)"
+  if [ "$(cat "$SCRIPTS_WAITED" 2>/dev/null)" != "$tx" ] || [ -z "$(find "$SCRIPTS_WAITED" -mmin -30 2>/dev/null)" ]; then
+    rc=0; $S /usr/bin/arx authorize-upgrade --check "$1" </dev/null || rc=$?
+    if [ "$rc" = 124 ] || [ "$rc" = 137 ]; then (umask 077; printf '%s\n' "$tx" > "$SCRIPTS_WAITED") 2>/dev/null || true; fi
+  fi
+}
 if [ -f "$SCRIPTS_STAMP" ] && [ -n "$(find /var/lib/dpkg/info -maxdepth 1 -cnewer "$SCRIPTS_STAMP" \( -name '*.preinst' \
     -o -name '*.postinst' -o -name '*.prerm' -o -name '*.postrm' -o -name '*.config' -o -name '*.triggers' \) \
     -print 2>/dev/null | head -n 1)" ]; then
-  # Un solo tope para toda la transacción (la orden que lanza a dpkg, que con apt son varias operaciones): si Arx no
-  # contestó en una, en las demás no se le vuelve a preguntar.
-  S=""; command -v timeout >/dev/null 2>&1 && S="timeout -k 1 5"
-  tx=$(dpkg_pid); tx=$(stat_field "$tx" 4); tx="$tx $(stat_field "$tx" 22)"
-  if [ "$(cat "$SCRIPTS_WAITED" 2>/dev/null)" != "$tx" ] || [ -z "$(find "$SCRIPTS_WAITED" -mmin -30 2>/dev/null)" ]; then
-    rc=0; $S /usr/bin/arx authorize-upgrade --check scripts </dev/null || rc=$?
-    if [ "$rc" = 124 ] || [ "$rc" = 137 ]; then (umask 077; printf '%s\n' "$tx" > "$SCRIPTS_WAITED") 2>/dev/null || true; fi
-  fi
+  tell scripts 5
 fi
+# Con las protecciones del núcleo puestas, el gate comprueba a este dpkg antes de que lance ningún guion.
+if [ -S /run/arx/gate.sock ] && grep -qsw bpf /sys/kernel/security/lsm; then tell step 10; fi
 case "${DPKG_HOOK_ACTION:-}" in configure|triggers|trigproc) exit 0 ;; esac
 # `apt purge arx` son dos dpkg: marca el paquete para purgar, lo quita (--remove, con Arx aún puesto) y, ya sin él, borra
 # lo suyo (--purge --pending). Así que una retirada se mira solo si arx está marcado para purgar

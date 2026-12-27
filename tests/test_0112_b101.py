@@ -505,7 +505,8 @@ class TheServiceRunsIt(_Tracked):
 class TheGateKeepsWhoOpenedIt(unittest.TestCase):
     def keeper(self):
         return types.SimpleNamespace(unlocked_until=0.0, last_window=0.0, sg=None, word=None, events=[],
-                                     lock=mock.MagicMock(), windows=[], on_window=mock.Mock())
+                                     lock=mock.MagicMock(), windows=[], on_window=mock.Mock(),
+                                     _core_window=lambda: None)
 
     def test_an_account_window_records_its_session_and_closing_it_ends_it(self):
         k = self.keeper()

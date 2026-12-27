@@ -34,7 +34,9 @@ APT_STATE = ("/var/lib/apt/lists", "/etc/apt/sources.list", "/etc/apt/sources.li
              "/etc/apt/preferences.d", "/etc/apt/trusted.gpg", "/etc/apt/trusted.gpg.d", "/etc/apt/keyrings")
 # W9: en un host rpm, lo que cambia la respuesta de la procedencia es la base de rpm y la configuración de dnf
 # (repositorios, sus llaves y sus variables): un repositorio nuevo o una llave importada no deben servir respuestas viejas
-RPM_STATE = ("/etc/yum.repos.d", "/etc/pki/rpm-gpg", "/etc/dnf/vars", "/etc/dnf/dnf.conf", "/etc/yum.conf")
+RPM_STATE = ("/etc/yum.repos.d", "/etc/distro.repos.d", "/usr/share/dnf5/repos.d", "/etc/dnf/repos.override.d",
+             "/usr/share/dnf5/repos.override.d", "/etc/pki/rpm-gpg", "/usr/share/dnf5/vars.d", "/etc/dnf/vars", "/etc/yum/vars",
+             "/etc/dnf/dnf.conf", "/etc/yum.conf")
 MAX_HASH_BYTES = 1024 * 1024 * 1024
 # El código real de un intérprete está en el script: verificar `python3` no dice nada del programa.
 _INTERPRETER_RE = re.compile(r"^(?:python[0-9.]*|perl[0-9.]*|ruby[0-9.]*|node(?:js)?|php[0-9.]*|"
