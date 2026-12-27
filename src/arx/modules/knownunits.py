@@ -29,7 +29,7 @@ from collections import namedtuple
 
 from arx import sdbus
 from arx.i18n import tr
-from arx.modules import unitcheck, vitals
+from arx.modules import snapseal, unitcheck, vitals
 
 ROOT = "/sys/fs/cgroup"
 RUNTIME = "/run/systemd"
@@ -47,6 +47,7 @@ ASK_MAX = 48                     # unidades por pregunta
 FIRST_S = 90.0                   # lo que espera la primera pasada a lo que no se sabe aún
 SLOW_S, AGAIN_S, FIRST_AGAIN_S, TRIES_MAX = 30.0, 1.0, 0.05, 12
 ROUND_S, ALL_S = 60.0, 600.0
+SNAPS_S = 0.1                    # entre una mirada a los montajes de los snaps y la siguiente
 COMING_S = 3600.0
 ACCEPTED_MAX, FILE_MAX = 4096, unitcheck.FILE_MAX
 RESTART_S = 1800.0               # lo que se tardó en saber que una unidad era conocida, para volver a arrancarla
@@ -172,15 +173,17 @@ def packages(paths, fresh: bool = False) -> dict[str, tuple[bool | None, str]]:
     return out
 
 
-Piece = namedtuple("Piece", "names sums asks why", defaults=("", ""))
+Piece = namedtuple("Piece", "names sums asks why snap", defaults=("", "", None))
 #                   `names`: las rutas con que se aceptó; `sums()`: (sha256, md5); `asks`: por cuál se pregunta a los paquetes,
-#                   y si por ninguna, `why` no se conoce
+#                   y si por ninguna, `why` no se conoce; `snap()`: si es de un snap firmado (None: aún no se sabe), o de quién
 
 
-def origin(pieces: dict[str, Piece], accepted: dict, coming: dict[str, str], fresh: bool = False) -> dict[str, tuple[bool | None, str]]:
+def origin(pieces: dict[str, Piece], accepted: dict, coming: dict[str, str], fresh: bool = False,
+           images: dict | None = None) -> dict[str, tuple[bool | None, str]]:
     """Lo único que decide si un fichero de un servicio se conoce, sea de su unidad o de lo que ejecuta: {clave: (¿sí?, por qué
     no)}. Se conoce lo que se aceptó (`accepted`: {ruta: sha256, o varios}), lo que trae un .deb comprobado que se está
-    instalando (`coming`: {ruta: md5}) y lo que es de un paquete comprobado. Un origen nuevo se añade aquí."""
+    instalando (`coming`: {ruta: md5}), lo que es de un snap firmado por la tienda cuyo editor está verificado o se
+    aceptó (snapseal; `images`: {snap:identificador: editores}) y lo que es de un paquete comprobado. Un origen nuevo se añade aquí."""
     def told(one: Piece) -> bool:
         sha, md5 = one.sums()
         have = [accepted.get(n) or () for n in one.names]
@@ -188,6 +191,11 @@ def origin(pieces: dict[str, Piece], accepted: dict, coming: dict[str, str], fre
             bool(md5) and md5 in [coming.get(n) for n in one.names]
 
     out = {} if fresh else {k: (True, "") for k, one in pieces.items() if told(one)}
+    for k, one in pieces.items():
+        if k not in out and one.snap is not None and (ok := one.snap()) is not False:
+            sold = isinstance(ok, snapseal.Seller)
+            out[k] = (True, "") if (ok.known(images) if sold else ok) or told(one) else \
+                (False, "publisher") if sold else (None, "pending")
     left = {k: one for k, one in pieces.items() if k not in out}
     asks = list(dict.fromkeys(one.asks for one in left.values() if one.asks))
     got = {} if not asks else packages(asks, fresh=True) if fresh else packages(asks)
@@ -197,7 +205,7 @@ def origin(pieces: dict[str, Piece], accepted: dict, coming: dict[str, str], fre
     return out
 
 
-def look(paths, accepted: dict[str, str], coming: dict[str, str]) -> dict[str, tuple[bool | None, str]]:
+def look(paths, accepted: dict[str, str], coming: dict[str, str], images: dict | None = None) -> dict[str, tuple[bool | None, str]]:
     """{fichero de una unidad: (¿se conoce?, por qué no)}. `accepted`: {ruta: sha256}; `coming`: {ruta: md5}."""
     from arx.modules import provenance
     out: dict[str, tuple[bool | None, str]] = {}
@@ -221,8 +229,10 @@ def look(paths, accepted: dict[str, str], coming: dict[str, str]) -> dict[str, t
             if made and not script and (by := _generated(text)):
                 gens[p] = by
             one = one._replace(asks=script or "", why="runtime")
+        elif snapseal.UNIT.fullmatch(p):
+            one = one._replace(snap=functools.partial(snapseal.unit, p, text))
         pieces[p] = one
-    out.update(origin(pieces, accepted, coming))
+    out.update(origin(pieces, accepted, coming, images=images))
     for p, made in gens.items():
         if out[p][0] is False:
             out[p] = _by_generator(*made) or out[p]
@@ -291,9 +301,11 @@ class Units:
     def __init__(self, homes, tell=None):
         """`homes`: unithome.Homes. `tell(aviso, **datos)`: lo que hay que decir."""
         self.homes, self.tell = homes, tell
+        self.snaps = snapseal.Snaps(homes)
         self.units: dict[str, Unit] = {}
         self.names: dict[int, str] = {}         # id de cgroup → unidad, también de las que terminaron
         self.accepted: dict[str, str] = {}
+        self.images: dict[str, set[str]] = {}     # snap:identificador → editores aceptados
         self.coming: dict[str, str] = {}
         self.heard = False                      # ¿dijo ya el guardián qué hay aceptado?
         self.began = time.monotonic()
@@ -306,6 +318,8 @@ class Units:
         self.fd = self.rfd = self.wfd = -1
         self.libc = None
         self.next_round = self.next_all = 0.0
+        self.mounts = -1                        # la tabla de montajes, que avisa cuando cambia (los snaps)
+        self.snaps_at, self.snaps_due = 0.0, None
         self.executor: tuple | None = None
         self.rearm = False
         self.kept = homes.known() if self.ready else {}
@@ -315,13 +329,16 @@ class Units:
         self.thread: threading.Thread | None = None
 
     # ── lo que piden los demás ──
-    def told(self, accepted, coming) -> None:
-        """Del guardián: lo aceptado {ruta: sha256} y lo que trae un paquete comprobado que se está instalando {ruta: md5}."""
+    def told(self, accepted, coming, images=None) -> None:
+        """Del guardián: lo aceptado {ruta: sha256}, lo que trae un paquete comprobado que se está instalando {ruta: md5} y los
+        editores aceptados {snap:identificador: [editor]}."""
         def clean(d, n):
             return {str(p): str(h) for p, h in list(d.items())[:ACCEPTED_MAX] if str(p).startswith("/") and len(str(h)) == n} \
                 if isinstance(d, dict) else None
         with self.lock:
-            self.news.append(("told", clean(accepted, 64), clean(coming, 32)))
+            self.news.append(("told", clean(accepted, 64), clean(coming, 32), {
+                str(k): {str(x) for x in v} for k, v in images.items() if str(k).startswith("snap:") and isinstance(v, list)}
+                if isinstance(images, dict) else None))
         self._wake()
 
     def denied(self, cg_id: int | None, name: str = "", launch: int | None = None) -> dict:
@@ -334,7 +351,7 @@ class Units:
         until, since = u.settled or (0, 0)
         fine = u.ok is True and (since == 0 or (launch is not None and (launch <= until or launch >= since)))
         with self.lock:
-            self.news.append(("asked", u.name, fine))
+            self.news.append(("asked", u.name, fine, None))
         self._wake()
         return {"unit": u.name, "unit_why": u.why if u.ok is not True else "late" if fine else "before",
                 "unit_file": u.file if u.ok is not True else ""}
@@ -345,8 +362,8 @@ class Units:
         u, now = self.units.get(self.names.get(cg_id, "")), self.homes.known_as(cg_id)
         if now is not None and (launch <= now[0] or launch >= now[1]):
             return True
-        if u is not None and u.ok is not None and u.mark is None:
-            return False
+        if u is not None and u.ok is not None and u.mark is None and not u.dirty and (now is not None or not u.ok):
+            return False                        # con ficheros nuevos, o en un cgroup recién hecho, aún se está mirando
         if not ask:
             return None
         with self.lock:
@@ -399,13 +416,20 @@ class Units:
         poll.register(self.fd, select.POLLIN)
         poll.register(self.rfd, select.POLLIN)
         try:
+            self.mounts = os.open("/proc/self/mountinfo", os.O_RDONLY | os.O_CLOEXEC)
+            poll.register(self.mounts, select.POLLPRI | select.POLLERR)
+        except OSError:                         # sin /proc: los snaps se miran cada minuto
+            pass
+        try:
             while not self.stop_ev.is_set():
                 try:
                     if lost:                    # al empezar, o si se perdió algún aviso: todo lo que hay
                         self.arm()
                         lost = False
                     self.turn()
-                    if poll.poll(self._wait() * 1000):
+                    if got := poll.poll(self._wait() * 1000):
+                        if any(fd == self.mounts for fd, _ev in got):
+                            self._snaps()
                         lost = self._drain()
                 except Exception as err:  # noqa: BLE001 - se cuenta y se vuelve a mirar todo
                     if self.stop_ev.is_set():
@@ -416,12 +440,24 @@ class Units:
         finally:
             with self.lock:
                 fds, self.fd, self.rfd, self.wfd = (self.fd, self.rfd, self.wfd), -1, -1, -1
-            for fd in fds:
+            for fd in (*fds, *([self.mounts] if self.mounts >= 0 else ())):
                 os.close(fd)
 
     def _wait(self) -> float:
         now = time.monotonic()
-        return max(0.0, min([self.next_round, *(u.due for u in self.units.values() if u.due is not None)]) - now)
+        return max(0.0, min([self.next_round, *([self.snaps_due] if self.snaps_due is not None else ()),
+                             *(u.due for u in self.units.values() if u.due is not None)]) - now)
+
+    def _snaps(self) -> None:
+        """Cambió un montaje o llegó un .snap: se mira ya, y otra vez cuando pare de cambiar (como mucho, una cada SNAPS_S)."""
+        if not self.snaps.held and not os.path.isdir(snapseal.SNAPS):
+            return
+        now = time.monotonic()
+        if now - self.snaps_at >= SNAPS_S:
+            self.snaps_at = now
+            self.snaps.observe()
+        if self.snaps_due is None:
+            self.snaps_due = now + SNAPS_S
 
     def _drain(self) -> bool:
         """Lo que trajo inotify, en su orden. ¿Se perdió algo?"""
@@ -475,6 +511,7 @@ class Units:
                 self._watch(f"{d}/{n}", self._file_mask(), ("drop", n[:-2]))
         self._watch(RUNTIME, events.IN_CREATE | events.IN_DELETE | events.IN_MOVED_TO | events.IN_CLOSE_WRITE, ("run", ""))
         self._watch("/usr/lib/systemd", events.IN_MOVED_TO | events.IN_CLOSE_WRITE, ("exec", ""))
+        self._watch(snapseal.SNAPS, events.IN_CREATE | events.IN_MOVED_TO | events.IN_CLOSE_WRITE, ("snap", ""))
 
     @staticmethod
     def _file_mask() -> int:
@@ -486,6 +523,7 @@ class Units:
         """Las vigilancias, y después lo que ya hay."""
         self._find_tools()
         self._watch_files()
+        self.snaps.observe()
         self._walk("")
         for u in self.units.values():
             u.dirty, u.due, u.tries = True, 0.0, 0
@@ -532,6 +570,8 @@ class Units:
                 self._reloading()
             elif kind == "exec" and name == "systemd-executor":
                 self.homes.executors()
+            elif kind == "snap" and name.endswith(".snap"):
+                self._snaps()
         return False
 
     def _born(self, parent: str, name: str, ino: int) -> None:
@@ -620,7 +660,7 @@ class Units:
         now = time.monotonic() if now is None else now
         with self.lock:
             news, self.news = self.news, []
-        for what, a, coming in news:
+        for what, a, coming, images in news:
             if what == "asked":
                 u = self.units.get(a)
                 if u is not None and u.ok:
@@ -629,15 +669,20 @@ class Units:
                 elif u is not None:
                     u.due, u.tries, u.asked = 0.0, 0, u.asked or (now if u.ok is None else None)
                 continue
+            had = self.accepted, self.images
             if a is not None:
                 self.accepted, self.heard = a, True
+            self.images = self.images if images is None else images
             self.coming = self.coming if coming is None else coming
             for u in self.units.values():
-                if u.ok is not True:
+                if u.ok is not True or had != (self.accepted, self.images):         # también lo que se ha dejado de aceptar
                     u.due, u.tries = 0.0, 0
         if self.rearm:
             self.rearm = False
             self._watch_files()
+        if self.snaps_due is not None and now >= self.snaps_due:
+            self.snaps_at, self.snaps_due = now, None
+            self.snaps.observe()
         if now >= self.next_round:
             self._round(now)
         due = [u for u in self.units.values() if u.due is not None and u.due <= now]
@@ -651,6 +696,7 @@ class Units:
         """Cada minuto: con qué prepara systemd los servicios, lo que ya no está, y lo que no se dio por bueno."""
         self.homes.executors()
         self._find_tools()
+        self.snaps.observe()
         whole = now >= self.next_all
         self.next_round, self.next_all = now + ROUND_S, now + ALL_S if whole else self.next_all
         for u in self.units.values():
@@ -702,7 +748,7 @@ class Units:
                  for u in units}
         every = [p for fs in files.values() for p in fs]
         sigs = {p: signature(p) for p in dict.fromkeys(every)}
-        seen = look(every, self.accepted, self.coming)
+        seen = look(every, self.accepted, self.coming, self.images)
         read, ready = loaded_at(), self._executor()
         for u in units:
             was, now = dict(zip(u.files, u.sig)), files[u.name]
@@ -740,7 +786,7 @@ class Units:
         for want in (False, None):
             for p in u.files:
                 if seen[p][0] is want:
-                    if want is False and seen[p][1] in ACCEPT and not self.heard:
+                    if want is False and seen[p][1] in (*ACCEPT, "publisher") and not self.heard:
                         return None, "pending", p       # puede estar aceptado: falta que lo diga el guardián
                     return want, seen[p][1], p
         return True, "", ""
@@ -974,7 +1020,15 @@ CHECKING = ("pending", "late")                  # Arx aún lo miraba: se arregla
 ACCEPT = ("unpackaged", "changed")              # se acepta su fichero
 
 
+def _why_seller(path: str) -> str:
+    who = snapseal.seller(path)
+    return tr("{snap} is a snap that {publisher} publishes, and the store has not verified who that is", snap=who.name,
+              publisher=who.user) if who else tr("{file} is from a snap whose publisher the store has not verified", file=path)
+
+
 def _why(code: str, path: str) -> str:
+    if code == "publisher":
+        return _why_seller(path)
     texts = {"transient": tr("it was started on the fly (systemd-run, or a program that asked for it), not from an installed "
                              "file"),
              "runtime": tr("a program wrote its file in /run ({file})", file=path),
@@ -991,6 +1045,8 @@ def _why(code: str, path: str) -> str:
 
 def _why_chain(code: str, path: str) -> str:
     """Por qué no vale lo que ha ejecutado un servicio de una unidad conocida (unitprogs.CODES)."""
+    if code == "publisher":
+        return _why_seller(path)
     file = path or tr("one of its files")
     texts = {"unpackaged": tr("{file} is neither from a package nor accepted", file=file),
              "changed": tr("{file} is not as its package installed it, and it is not accepted", file=file),
@@ -1008,12 +1064,22 @@ def _why_chain(code: str, path: str) -> str:
              "image": tr("the image of its container is not accepted ({file})", file=path or "?"),
              "drift": tr("{file} is not from the image of its container: it was mounted in it, or changed later", file=file),
              "env": tr("its environment loads code the unit does not set ({file})", file=path or "?"),
+             "mounted": tr("{file} is the folder of a snap, but it was mounted while Arx was not running, or its file changed or was "
+                           "removed afterwards: Arx cannot tell that it is still what the store signed", file=file),
              "pending": tr("Arx was still checking what it had run")}
     return texts.get(code) or tr("Arx did not see everything it had run")
 
 
 def _order_chain(e: dict, unit: str) -> str:
     code = str(e.get("unit_why") or "")
+    if code == "publisher":
+        return _order(code, unit)
+    if code in ("mounted", "edited") and (site := snapseal.folder(str(e.get("unit_file") or ""))):
+        # `snap disable` no lo desmonta; esto sí, y systemd arranca otra vez los servicios de ese snap
+        return tr("mount it again and Arx checks it:  sudo systemctl restart {path} , which also restarts the services of that snap.  "
+                  "Its next update does the same.  If the notice comes back, or other snaps run on this one (core*, snapd), restart "
+                  "the server", path=site) + \
+            (tr(".  Or accept this version as it is (sudo arx accept  lists this notice with its id)") if e.get("unit_item") else "")
     if e.get("unit_item"):
         return tr("if it is yours, accept it (sudo arx accept  lists this notice with its id) and start it again:  sudo systemctl "
                   "restart {unit}", unit=unit)
@@ -1022,6 +1088,9 @@ def _order_chain(e: dict, unit: str) -> str:
                   "sudo systemctl restart {unit}", unit=unit)
     if code in ("replaced", "edited", "lost", "unknown", "pending", ""):
         return tr("if you updated it, start it again:  sudo systemctl restart {unit}", unit=unit)
+    if code in ("inline", "stdin", "args", "swapped") and str(e.get("unit") or "").startswith("snap."):
+        return tr("the unit of a snap is not yours to change, so what it runs like this cannot be accepted: if you need it, run it "
+                  "from your own session with a window open:  sudo arx protect modules unlock --minutes 10")
     if code in ("inline", "stdin", "args", "swapped"):
         return tr("put what it runs in a script of root, name it in the unit's ExecStart, and accept that file:  sudo arx accept")
     return tr("if it was you, do it from your own session with a window open:  sudo arx protect modules unlock --minutes 10")
@@ -1036,6 +1105,9 @@ def _order(code: str, unit: str) -> str:
     if code in ACCEPT:
         return tr("if it is yours, accept that file (sudo arx accept  lists this notice with its id) and start it again:  sudo "
                   "systemctl restart {unit}", unit=unit)
+    if code == "publisher":
+        return tr("if you trust that publisher, accept it once (sudo arx accept  lists this notice with its id), which covers the "
+                  "next versions of this snap too, and start it again:  sudo systemctl restart {unit}", unit=unit)
     if code == "before":
         return tr("its files are the known ones now:  sudo systemctl restart {unit}", unit=unit)
     if code == "unsigned":
@@ -1060,6 +1132,8 @@ def _updated(e: dict) -> tuple[str, str] | None:
     """(qué cambió desde que se aceptó, qué versión es), si lo que no se conoce es otra versión de lo aceptado."""
     from arx.modules import integrity
     code, path, had = str(e.get("unit_why") or ""), str(e.get("unit_file") or ""), teller.accepted or {}
+    if code in ("publisher", "mounted"):        # no se acepta por versiones, o no es otra
+        return None
     if e.get("unit_chain"):
         path, _, sha = str(e.get("unit_item") or "").rpartition(" sha256:")
         had = teller.latest if code != "image" else {}
@@ -1072,6 +1146,20 @@ def _updated(e: dict) -> tuple[str, str] | None:
             tr("it now uses {file}, and the accepted one is {old}", file=path, old=old[0])), f"{path}|{sha[:16]}"
 
 
+# Agentes que se actualizan solos cuando no se instalan de un paquete, y el paquete de su fabricante
+PACKAGED = (("/opt/netdata/", "Netdata", "netdata"), ("/opt/Elastic/Agent/", "Elastic Agent", "elastic-agent"),
+            ("/usr/local/bin/cloudflared", "cloudflared", "cloudflared"))
+
+
+def _packaged(path: str) -> str:
+    """Si ese programa es de un agente que se actualiza solo y que también viene en .deb y .rpm: que así no hay que aceptarlo."""
+    for at, name, package in PACKAGED:
+        if path.startswith(at) if at.endswith("/") else path == at:
+            return tr("{name} updates itself; installed from its {package} package (.deb or .rpm), its new versions would not have to be "
+                      "accepted one by one", name=name, package=package)
+    return ""
+
+
 def _of_update(e: dict, kind: str, who: str, what: str, target: dict, unit: str, change: str, version: str) -> dict:
     """Un servicio que estaba aceptado y se actualizó: qué cambió y la orden exacta. Uno por versión, pida lo que pida."""
     from arx.modules import response
@@ -1079,6 +1167,8 @@ def _of_update(e: dict, kind: str, who: str, what: str, target: dict, unit: str,
     key = f"unit_update|{'would' if would else 'denied'}|{e.get('unit') or ''}|{version}"
     order = tr("if you updated it, accept this version (sudo arx accept {id}) and start it again:  sudo systemctl restart {unit}",
                id=response.fingerprint({"fp_key": key}), unit=unit)
+    if hint := _packaged(path):
+        order += ".  " + hint
     return {"sev": "med" if would else "high", "kind": kind,
             "detail": tr("{who} did this in {unit}, and Arx will refuse it later: {what} (it is not as it was accepted: {change})",
                          who=who, unit=unit, what=what, change=change) if would else
@@ -1104,6 +1194,7 @@ def finding(e: dict, kind: str, who: str, what: str, target: dict) -> dict:
     """Lo que el núcleo negó a algo que systemd arrancó desde una unidad que Arx no conoce. `what`, detrás de «negó a X»."""
     unit, code, path = str(e.get("unit") or ""), str(e.get("unit_why") or ""), str(e.get("unit_file") or "")
     by, named = _launcher(e), unit or tr("a systemd unit")
+    seller = snapseal.seller(path) if code == "publisher" else None
     if update := _updated(e):
         return _of_update(e, kind, who, what, target, named, *update)
     if e.get("would") or e.get("unit_chain"):
@@ -1114,10 +1205,11 @@ def finding(e: dict, kind: str, who: str, what: str, target: dict) -> dict:
             "detail": detail + (tr("; it was started from a session of {user}", user=by) if by else ""),
             "why": tr("with self-protection on, what systemd starts from a unit Arx does not know follows the same rule as a "
                       "session; {order}", order=_order(code, named)),
-            **({"set": "integrity", "item": path} if code in ACCEPT and path else {}),
+            **({"set": "integrity", "item": path} if code in ACCEPT and path else
+               {"set": "unit_images", "item": seller.item} if seller else {}),
             "target": {**target, "session": "unit", "unit": unit or None, **({"path": path} if path else {}),
                        **({"by": by} if by else {})},
-            "fp_key": f"{kind}|unit|{path or code or unit}|{what}|{e.get('exe') or e.get('comm')}"}
+            "fp_key": f"{kind}|unit|{seller.item if seller else path or code or unit}|{what}|{e.get('exe') or e.get('comm')}"}
 
 
 def _of_chain(e: dict, kind: str, who: str, what: str, target: dict, unit: str) -> dict:
@@ -1133,6 +1225,9 @@ def _of_chain(e: dict, kind: str, who: str, what: str, target: dict, unit: str) 
                     who=who, what=what, unit=unit, why=why)
     named = {"set": "unit_images" if code == "image" else "unit_programs", "item": item} if chain and item else \
         {"set": "integrity", "item": path} if not chain and code in ACCEPT and path else {}
+    seller = snapseal.seller(path) if code == "publisher" else None         # el mismo para su unidad y lo que ejecuta
+    if code == "publisher":
+        named, item = {"set": "unit_images", "item": seller.item} if seller else {}, ""
     checking = code in CHECKING
     return {"sev": "info" if checking or would and not named else "med" if would else "high", "kind": kind, "detail": detail,
             "why": (tr("Arx is still learning which services do this and lets it through for now; {order}",
@@ -1142,5 +1237,5 @@ def _of_chain(e: dict, kind: str, who: str, what: str, target: dict, unit: str) 
             **named,
             "target": {**target, "session": "unit" if not would else "service", "unit": e.get("unit") or None,
                        **({"path": path} if path else {}), **({"would": True} if would else {})},
-            "fp_key": f"{kind}|{'would' if would else 'chain'}|{path or code or unit}|{what}|{e.get('exe') or e.get('comm')}" +
+            "fp_key": f"{kind}|{'would' if would else 'chain'}|{seller.item if seller else path or code or unit}|{what}|{e.get('exe') or e.get('comm')}" +
                       (f"|{item[-64:]}" if chain and item else "")}

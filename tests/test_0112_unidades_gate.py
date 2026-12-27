@@ -1062,7 +1062,7 @@ class Keeper(_Gate):
     def known(self, ready=True):
         self.asked = []
         self.k.known = types.SimpleNamespace(
-            ready=ready, names={}, standing=lambda *a, **k: True, tools=frozenset({b"h"}), told=lambda a, c: self.asked.append((a, c)), stop=lambda: None,
+            ready=ready, names={}, standing=lambda *a, **k: True, tools=frozenset({b"h"}), told=lambda *a: self.asked.append(a), stop=lambda: None,
             status=lambda: {"known": 1, "unknown": []},
             denied=lambda cg, name="", launch=None: self.asked.append((cg, name, launch)) or {"unit": "x.service", "unit_why": "unpackaged",
                                                                          "unit_file": "/etc/x"})
@@ -1178,13 +1178,13 @@ class Keeper(_Gate):
 
     def test_only_the_guardian_says_what_is_accepted(self):
         self.known()
-        req = {"op": "units_state", "accepted": {"/a": "1"}, "coming": {}}
+        req = {"op": "units_state", "accepted": {"/a": "1"}, "coming": {}, "images": {"i": ["1"]}}
         with mock.patch.object(selfprotect, "is_service", lambda pid: False):
             self.assertIn("own_sockets", self.ask_op(req))       # como cualquier otra petición: solo el estado
         self.assertEqual(self.asked, [])
         with mock.patch.object(selfprotect, "is_service", lambda pid: True):
             self.assertTrue(self.ask_op(req)["ok"])
-            self.assertEqual(self.asked, [({"/a": "1"}, {})])
+            self.assertEqual(self.asked, [({"/a": "1"}, {}, {"i": ["1"]})])
             self.k.__dict__.pop("known")
             self.assertFalse(self.ask_op(req)["ok"])           # aún no hay quien lo tome: el guardián lo repite
 
@@ -1495,6 +1495,15 @@ class Notices(unittest.TestCase):
             self.assertIn(word, f["detail"])
         self.assertIn(f"sudo arx accept {response.fingerprint(f)})", f["why"])
         self.assertIn("sudo systemctl restart x.service", f["why"])
+
+    def test_an_agent_that_also_comes_in_a_package(self):
+        for path, package in (("/opt/netdata/usr/sbin/netdata", "netdata"), ("/usr/local/bin/cloudflared", "cloudflared"),
+                              ("/opt/Elastic/Agent/data/elastic-agent-1/elastic-agent", "elastic-agent"),
+                              ("/opt/agent", ""), ("/usr/local/bin/cloudflared2", "")):
+            why = self.updated({path: "a" * 64}, **self.chain(path, "b"))["why"]
+            self.assertIn("sudo arx accept", why)
+            self.assertEqual("se actualiza solo" in why, bool(package), path)
+            self.assertIn(f"su paquete {package} (.deb o .rpm)" if package else "", why)
 
     def test_once_for_each_version(self):
         had = {"/opt/agent": "a" * 64}

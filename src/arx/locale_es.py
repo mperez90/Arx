@@ -14164,6 +14164,8 @@ ES = {
         "ahora usa {file}, y lo aceptado es {old}",
     "if you updated it, accept this version (sudo arx accept {id}) and start it again:  sudo systemctl restart {unit}":
         "si lo has actualizado, acepta esta versión (sudo arx accept {id}) y arráncalo otra vez:  sudo systemctl restart {unit}",
+    "{name} updates itself; installed from its {package} package (.deb or .rpm), its new versions would not have to be accepted one by one":
+        "{name} se actualiza solo; instalado desde su paquete {package} (.deb o .rpm), no habría que aceptar cada versión nueva",
     "{who} did this in {unit}, and Arx will refuse it later: {what} (it is not as it was accepted: {change})":
         "{who} hizo esto en {unit}, y Arx lo negará más adelante: {what} (no está como se aceptó: {change})",
     "the kernel refused {who} {what}: {unit} is not as it was accepted: {change}":
@@ -16905,6 +16907,30 @@ ES = {
         "la imagen de su contenedor no está aceptada ({file})",
     "{file} is not from the image of its container: it was mounted in it, or changed later":
         "{file} no es de la imagen de su contenedor: se montó en él, o se cambió después",
+    "{snap} is a snap that {publisher} publishes, and the store has not verified who that is":
+        "{snap} es un snap que publica {publisher}, y la tienda no ha verificado quién es",
+    "{file} is from a snap whose publisher the store has not verified":
+        "{file} es de un snap cuyo editor no ha verificado la tienda",
+    "{file} is the folder of a snap, but it was mounted while Arx was not running, or its file changed or was removed "
+    "afterwards: Arx cannot tell that it is still what the store signed":
+        "{file} es la carpeta de un snap, pero se montó con Arx parado, o su fichero cambió o se quitó después: Arx no "
+        "puede decir que siga siendo lo que firmó la tienda",
+    "mount it again and Arx checks it:  sudo systemctl restart {path} , which also restarts the services of that snap.  "
+    "Its next update does the same.  If the notice comes back, or other snaps run on this one (core*, snapd), restart "
+    "the server":
+        "móntalo otra vez y Arx lo comprueba:  sudo systemctl restart {path} , que también rearranca los servicios de ese "
+        "snap.  Su próxima actualización hace lo mismo.  Si el aviso vuelve, o es la base de otros snaps (core*, snapd), "
+        "reinicia el servidor",
+    ".  Or accept this version as it is (sudo arx accept  lists this notice with its id)":
+        ".  O acepta esta versión como está (sudo arx accept  muestra este aviso con su id)",
+    "the unit of a snap is not yours to change, so what it runs like this cannot be accepted: if you need it, run it "
+    "from your own session with a window open:  sudo arx protect modules unlock --minutes 10":
+        "la unidad de un snap no la cambias tú, así que lo que ejecuta de esta forma no se puede aceptar: si te hace "
+        "falta, ejecútalo desde tu sesión con una ventana abierta:  sudo arx protect modules unlock --minutes 10",
+    "if you trust that publisher, accept it once (sudo arx accept  lists this notice with its id), which covers the next "
+    "versions of this snap too, and start it again:  sudo systemctl restart {unit}":
+        "si te fías de ese editor, acéptalo una vez (sudo arx accept  muestra este aviso con su id), que vale también "
+        "para las próximas versiones de este snap, y arráncalo otra vez:  sudo systemctl restart {unit}",
     "its environment loads code the unit does not set ({file})":
         "su entorno carga código que la unidad no pone ({file})",
     "Arx was still checking what it had run":
