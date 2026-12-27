@@ -37,6 +37,7 @@ DISK_READERS = {
     "modules.config_cli:official_save": "el fichero de antes, que se vuelve a poner si el gate no toma el cambio",
     "modules.gate:accept_habit": "edita config.json", "modules.gate_cli:_set": "arx gate: edita config.json",
     "modules.intel_cli:_set": "edita config.json", "modules.intel_cli:_crowdsec": "edita config.json",
+    "modules.ownecho:save_zone": "arx canaries own-zone: edita config.json",
     "modules.peers:cli": "edita config.json", "modules.ransomcanary:set_enabled": "edita config.json",
     "modules.selfprotect:run": "arx protect: edita config.json (y su estado enseña lo que no está avalado)",
     "modules.setup:_run": "setup enseña lo que hay en el fichero y lo escribe entero con su pase",

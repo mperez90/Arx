@@ -197,52 +197,94 @@
  ],
  "user_agents": [
   {
+   "client": "scanner",
    "scanner": true,
    "ua": "TruffleHog"
   },
   {
+   "client": "scanner",
    "scanner": true,
    "ua": "trufflehog/3.88.0"
   },
   {
+   "client": "scanner",
    "scanner": true,
    "ua": "gitleaks"
   },
   {
+   "client": "scanner",
    "scanner": true,
    "ua": "ggshield/1.30"
   },
   {
+   "client": "scanner",
    "scanner": true,
    "ua": "GitGuardian-Validity"
   },
   {
+   "client": "aws",
    "scanner": false,
    "ua": "aws-cli/2.15.0"
   },
   {
+   "client": "kubectl",
    "scanner": false,
    "ua": "kubectl/v1.31.0 (linux/amd64) kubernetes/abc"
   },
   {
+   "client": "npm",
    "scanner": false,
    "ua": "npm/10.8.2 node/v22.4.0"
   },
   {
+   "client": "git",
    "scanner": false,
    "ua": "git/2.43.0"
   },
   {
+   "client": "http",
    "scanner": false,
    "ua": "curl/8.5.0"
   },
   {
+   "client": "browser",
    "scanner": false,
    "ua": "Mozilla/5.0"
   },
   {
+   "client": "none",
    "scanner": false,
    "ua": ""
+  },
+  {
+   "client": "aws",
+   "scanner": false,
+   "ua": "Boto3/1.34 Botocore/1.34.0"
+  },
+  {
+   "client": "npm",
+   "scanner": false,
+   "ua": "yarn/1.22.19 npm/? node/v20"
+  },
+  {
+   "client": "http",
+   "scanner": false,
+   "ua": "Go-http-client/2.0"
+  },
+  {
+   "client": "kubectl",
+   "scanner": false,
+   "ua": "Helm/3.14.0"
+  },
+  {
+   "client": "git",
+   "scanner": false,
+   "ua": "JGit/6.8"
+  },
+  {
+   "client": "other",
+   "scanner": false,
+   "ua": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
   }
  ]
 }

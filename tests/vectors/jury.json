@@ -1,245 +1,132 @@
 {
  "note": "jury.bucket(hex, buckets) = int(hex[:8], 16) % buckets; buckets: a power of two from 1 to 256",
  "bucket": [
-  {
-   "hex": "0000000000000000000000000000000000000000000000000000000000000000",
-   "buckets": 1,
-   "bucket": 0
-  },
-  {
-   "hex": "0000000000000000000000000000000000000000000000000000000000000000",
-   "buckets": 2,
-   "bucket": 0
-  },
-  {
-   "hex": "0000000000000000000000000000000000000000000000000000000000000000",
-   "buckets": 4,
-   "bucket": 0
-  },
-  {
-   "hex": "0000000000000000000000000000000000000000000000000000000000000000",
-   "buckets": 16,
-   "bucket": 0
-  },
-  {
-   "hex": "0000000000000000000000000000000000000000000000000000000000000000",
-   "buckets": 64,
-   "bucket": 0
-  },
-  {
-   "hex": "0000000000000000000000000000000000000000000000000000000000000000",
-   "buckets": 256,
-   "bucket": 0
-  },
-  {
-   "hex": "ffffffff00000000000000000000000000000000000000000000000000000000",
-   "buckets": 1,
-   "bucket": 0
-  },
-  {
-   "hex": "ffffffff00000000000000000000000000000000000000000000000000000000",
-   "buckets": 2,
-   "bucket": 1
-  },
-  {
-   "hex": "ffffffff00000000000000000000000000000000000000000000000000000000",
-   "buckets": 4,
-   "bucket": 3
-  },
-  {
-   "hex": "ffffffff00000000000000000000000000000000000000000000000000000000",
-   "buckets": 16,
-   "bucket": 15
-  },
-  {
-   "hex": "ffffffff00000000000000000000000000000000000000000000000000000000",
-   "buckets": 64,
-   "bucket": 63
-  },
-  {
-   "hex": "ffffffff00000000000000000000000000000000000000000000000000000000",
-   "buckets": 256,
-   "bucket": 255
-  },
-  {
-   "hex": "12345678abababababababababababababababababababababababababababab",
-   "buckets": 1,
-   "bucket": 0
-  },
-  {
-   "hex": "12345678abababababababababababababababababababababababababababab",
-   "buckets": 2,
-   "bucket": 0
-  },
-  {
-   "hex": "12345678abababababababababababababababababababababababababababab",
-   "buckets": 4,
-   "bucket": 0
-  },
-  {
-   "hex": "12345678abababababababababababababababababababababababababababab",
-   "buckets": 16,
-   "bucket": 8
-  },
-  {
-   "hex": "12345678abababababababababababababababababababababababababababab",
-   "buckets": 64,
-   "bucket": 56
-  },
-  {
-   "hex": "12345678abababababababababababababababababababababababababababab",
-   "buckets": 256,
-   "bucket": 120
-  },
-  {
-   "hex": "deadbeefcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd",
-   "buckets": 1,
-   "bucket": 0
-  },
-  {
-   "hex": "deadbeefcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd",
-   "buckets": 2,
-   "bucket": 1
-  },
-  {
-   "hex": "deadbeefcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd",
-   "buckets": 4,
-   "bucket": 3
-  },
-  {
-   "hex": "deadbeefcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd",
-   "buckets": 16,
-   "bucket": 15
-  },
-  {
-   "hex": "deadbeefcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd",
-   "buckets": 64,
-   "bucket": 47
-  },
-  {
-   "hex": "deadbeefcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd",
-   "buckets": 256,
-   "bucket": 239
-  },
-  {
-   "hex": "0000000f11111111111111111111111111111111111111111111111111111111",
-   "buckets": 1,
-   "bucket": 0
-  },
-  {
-   "hex": "0000000f11111111111111111111111111111111111111111111111111111111",
-   "buckets": 2,
-   "bucket": 1
-  },
-  {
-   "hex": "0000000f11111111111111111111111111111111111111111111111111111111",
-   "buckets": 4,
-   "bucket": 3
-  },
-  {
-   "hex": "0000000f11111111111111111111111111111111111111111111111111111111",
-   "buckets": 16,
-   "bucket": 15
-  },
-  {
-   "hex": "0000000f11111111111111111111111111111111111111111111111111111111",
-   "buckets": 64,
-   "bucket": 15
-  },
-  {
-   "hex": "0000000f11111111111111111111111111111111111111111111111111111111",
-   "buckets": 256,
-   "bucket": 15
-  },
-  {
-   "hex": "80000000ffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
-   "buckets": 1,
-   "bucket": 0
-  },
-  {
-   "hex": "80000000ffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
-   "buckets": 2,
-   "bucket": 0
-  },
-  {
-   "hex": "80000000ffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
-   "buckets": 4,
-   "bucket": 0
-  },
-  {
-   "hex": "80000000ffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
-   "buckets": 16,
-   "bucket": 0
-  },
-  {
-   "hex": "80000000ffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
-   "buckets": 64,
-   "bucket": 0
-  },
-  {
-   "hex": "80000000ffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
-   "buckets": 256,
-   "bucket": 0
-  },
-  {
-   "hex": "a1b2c3d400000000000000000000000000000000000000000000000000000000",
-   "buckets": 1,
-   "bucket": 0
-  },
-  {
-   "hex": "a1b2c3d400000000000000000000000000000000000000000000000000000000",
-   "buckets": 2,
-   "bucket": 0
-  },
-  {
-   "hex": "a1b2c3d400000000000000000000000000000000000000000000000000000000",
-   "buckets": 4,
-   "bucket": 0
-  },
-  {
-   "hex": "a1b2c3d400000000000000000000000000000000000000000000000000000000",
-   "buckets": 16,
-   "bucket": 4
-  },
-  {
-   "hex": "a1b2c3d400000000000000000000000000000000000000000000000000000000",
-   "buckets": 64,
-   "bucket": 20
-  },
-  {
-   "hex": "a1b2c3d400000000000000000000000000000000000000000000000000000000",
-   "buckets": 256,
-   "bucket": 212
-  },
-  {
-   "hex": "7fffffff99999999999999999999999999999999999999999999999999999999",
-   "buckets": 1,
-   "bucket": 0
-  },
-  {
-   "hex": "7fffffff99999999999999999999999999999999999999999999999999999999",
-   "buckets": 2,
-   "bucket": 1
-  },
-  {
-   "hex": "7fffffff99999999999999999999999999999999999999999999999999999999",
-   "buckets": 4,
-   "bucket": 3
-  },
-  {
-   "hex": "7fffffff99999999999999999999999999999999999999999999999999999999",
-   "buckets": 16,
-   "bucket": 15
-  },
-  {
-   "hex": "7fffffff99999999999999999999999999999999999999999999999999999999",
-   "buckets": 64,
-   "bucket": 63
-  },
-  {
-   "hex": "7fffffff99999999999999999999999999999999999999999999999999999999",
-   "buckets": 256,
-   "bucket": 255
-  }
- ]
+  {"hex": "0000000000000000000000000000000000000000000000000000000000000000", "buckets": 1, "bucket": 0},
+  {"hex": "0000000000000000000000000000000000000000000000000000000000000000", "buckets": 2, "bucket": 0},
+  {"hex": "0000000000000000000000000000000000000000000000000000000000000000", "buckets": 4, "bucket": 0},
+  {"hex": "0000000000000000000000000000000000000000000000000000000000000000", "buckets": 16, "bucket": 0},
+  {"hex": "0000000000000000000000000000000000000000000000000000000000000000", "buckets": 64, "bucket": 0},
+  {"hex": "0000000000000000000000000000000000000000000000000000000000000000", "buckets": 256, "bucket": 0},
+  {"hex": "ffffffff00000000000000000000000000000000000000000000000000000000", "buckets": 1, "bucket": 0},
+  {"hex": "ffffffff00000000000000000000000000000000000000000000000000000000", "buckets": 2, "bucket": 1},
+  {"hex": "ffffffff00000000000000000000000000000000000000000000000000000000", "buckets": 4, "bucket": 3},
+  {"hex": "ffffffff00000000000000000000000000000000000000000000000000000000", "buckets": 16, "bucket": 15},
+  {"hex": "ffffffff00000000000000000000000000000000000000000000000000000000", "buckets": 64, "bucket": 63},
+  {"hex": "ffffffff00000000000000000000000000000000000000000000000000000000", "buckets": 256, "bucket": 255},
+  {"hex": "12345678abababababababababababababababababababababababababababab", "buckets": 1, "bucket": 0},
+  {"hex": "12345678abababababababababababababababababababababababababababab", "buckets": 2, "bucket": 0},
+  {"hex": "12345678abababababababababababababababababababababababababababab", "buckets": 4, "bucket": 0},
+  {"hex": "12345678abababababababababababababababababababababababababababab", "buckets": 16, "bucket": 8},
+  {"hex": "12345678abababababababababababababababababababababababababababab", "buckets": 64, "bucket": 56},
+  {"hex": "12345678abababababababababababababababababababababababababababab", "buckets": 256, "bucket": 120},
+  {"hex": "deadbeefcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd", "buckets": 1, "bucket": 0},
+  {"hex": "deadbeefcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd", "buckets": 2, "bucket": 1},
+  {"hex": "deadbeefcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd", "buckets": 4, "bucket": 3},
+  {"hex": "deadbeefcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd", "buckets": 16, "bucket": 15},
+  {"hex": "deadbeefcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd", "buckets": 64, "bucket": 47},
+  {"hex": "deadbeefcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd", "buckets": 256, "bucket": 239},
+  {"hex": "0000000f11111111111111111111111111111111111111111111111111111111", "buckets": 1, "bucket": 0},
+  {"hex": "0000000f11111111111111111111111111111111111111111111111111111111", "buckets": 2, "bucket": 1},
+  {"hex": "0000000f11111111111111111111111111111111111111111111111111111111", "buckets": 4, "bucket": 3},
+  {"hex": "0000000f11111111111111111111111111111111111111111111111111111111", "buckets": 16, "bucket": 15},
+  {"hex": "0000000f11111111111111111111111111111111111111111111111111111111", "buckets": 64, "bucket": 15},
+  {"hex": "0000000f11111111111111111111111111111111111111111111111111111111", "buckets": 256, "bucket": 15},
+  {"hex": "80000000ffffffffffffffffffffffffffffffffffffffffffffffffffffffff", "buckets": 1, "bucket": 0},
+  {"hex": "80000000ffffffffffffffffffffffffffffffffffffffffffffffffffffffff", "buckets": 2, "bucket": 0},
+  {"hex": "80000000ffffffffffffffffffffffffffffffffffffffffffffffffffffffff", "buckets": 4, "bucket": 0},
+  {"hex": "80000000ffffffffffffffffffffffffffffffffffffffffffffffffffffffff", "buckets": 16, "bucket": 0},
+  {"hex": "80000000ffffffffffffffffffffffffffffffffffffffffffffffffffffffff", "buckets": 64, "bucket": 0},
+  {"hex": "80000000ffffffffffffffffffffffffffffffffffffffffffffffffffffffff", "buckets": 256, "bucket": 0},
+  {"hex": "a1b2c3d400000000000000000000000000000000000000000000000000000000", "buckets": 1, "bucket": 0},
+  {"hex": "a1b2c3d400000000000000000000000000000000000000000000000000000000", "buckets": 2, "bucket": 0},
+  {"hex": "a1b2c3d400000000000000000000000000000000000000000000000000000000", "buckets": 4, "bucket": 0},
+  {"hex": "a1b2c3d400000000000000000000000000000000000000000000000000000000", "buckets": 16, "bucket": 4},
+  {"hex": "a1b2c3d400000000000000000000000000000000000000000000000000000000", "buckets": 64, "bucket": 20},
+  {"hex": "a1b2c3d400000000000000000000000000000000000000000000000000000000", "buckets": 256, "bucket": 212},
+  {"hex": "7fffffff99999999999999999999999999999999999999999999999999999999", "buckets": 1, "bucket": 0},
+  {"hex": "7fffffff99999999999999999999999999999999999999999999999999999999", "buckets": 2, "bucket": 1},
+  {"hex": "7fffffff99999999999999999999999999999999999999999999999999999999", "buckets": 4, "bucket": 3},
+  {"hex": "7fffffff99999999999999999999999999999999999999999999999999999999", "buckets": 16, "bucket": 15},
+  {"hex": "7fffffff99999999999999999999999999999999999999999999999999999999", "buckets": 64, "bucket": 63},
+  {"hex": "7fffffff99999999999999999999999999999999999999999999999999999999", "buckets": 256, "bucket": 255}
+ ],
+ "pool": [
+  {"node": "815a1f4ae04a1bf852675fe9d72de357fb879859b3bcc52d0a097d41d5225fb2", "x25519": "bb9a93e2157a1467892c8fac6f6eedd0d77915c9fedbb8f1cc605a423fdd3c60", "asn": 64500, "country": "ES", "prefix_h": "0426a3b5ebe27a4c5365d1e6da00ceee", "v": "gcp"},
+  {"node": "c0396b94ed60bae669824eb23ac1fab03dbb428fed0751bce9e1286818db58b0", "x25519": "0b788078937c4c6ed6f98b641b7a9129ce9d6cc993f1000bb8024e7adb48c280", "asn": 64501, "country": "FR", "prefix_h": "aba6e55ba496a51cf125b18a9c107010"},
+  {"node": "f6619d9e244288c63f01cd862d31419ede73b78d6bd60b5e097b2a93187b6c23", "x25519": "1c0221056d64120dc265172d0d85c4c855b131477c1402c414dc1a041ef71f19", "asn": 64502, "country": "DE", "prefix_h": "4edd1f569ab20b23e376b0d397180c9f"},
+  {"node": "9188fbe646f33780265c216e6b0345559909d7742be3989b00ea90639122edee", "x25519": "e4bcc385d467a94a6c04926247289c493f1e6cb26619746da2cd2452ef849dd7", "asn": 64503, "country": "US", "prefix_h": "5cf295a9bb96b20adf2380fe03562947"},
+  {"node": "18715253886e06e439c6d872d6a6d1155f45ac3d9cd4abf27d0806566843539f", "x25519": "0b5b4421483e0a3f88049b6e10966101af2780a0e7d0dfb398cc8c47e01f8629", "asn": 64504, "country": "JP", "prefix_h": "887bb720ed1faad02381e2b71268e68a"},
+  {"node": "26ff519f381b17dcd5bdfe0b675c7f00057ae035262355b03a6abd77aaa60667", "x25519": "574676e641c085f947bea6c2e91a82359825063f03ff21f81561091b189bfff7", "asn": 64505, "country": "BR", "prefix_h": "7e519f3c75c1bf49a9ceb2f8159a6d5f"},
+  {"node": "1ae7379d1c1aba97c835174e14b75f40ef37aee9cfd8129ce6739f7cbaee26c6", "x25519": "47c9b2c0cf60b081b113c91ae06e7f06c9429ba67b6f970e73b9b0f8bf377f2c", "asn": 64506, "country": "IN", "prefix_h": "2093c0a5bfd96c3d65192c496bafefd3"},
+  {"node": "78e8b473fb41c2ada6d2f59b871318bc176fa133e8df5f4ff66996ca4fd113b5", "x25519": "a3d20395a470a83f7ceec293c3de1f281265177267d70bb5adc98e45fc2301e0", "asn": 64507, "country": "ES", "prefix_h": "c82216596bf23b9f1152f40bca2bee1d"},
+  {"node": "3b840c12d9c419a52d3c2277bb0df2e53869459649734be7276eefa6d8104245", "x25519": "8f9388caa6dc01afd444b2e35c027eb5feb1bc5b26c291998f59538fcea22759", "asn": 64508, "country": "FR", "prefix_h": "30615a931ab5e077a2dc6c337674af67"},
+  {"node": "e29721304563cca3e56947d9c172aba66e8dc0cf3214771009c4e8ae0153dd93", "x25519": "96e3a68d409a1b9ee5bbbeed8dbd2ee73e0d3464e146fad06158cac0bf566ef3", "asn": 64509, "country": "DE", "prefix_h": "b2f7b932493684abd77458dc42042724", "v": "aws"},
+  {"node": "c01115227254e2e469ebbdaa1a70323603909e9f59629355318041d406f324e4", "x25519": "51d95dbcbdbdf7415aa19c6e454d8144ff8c837e6b377bd0211723ef9e978475", "asn": 64510, "country": "US", "prefix_h": "7428b14c391cc12e3139168dd27d7e44"},
+  {"node": "7ebbdc5206185e7351fc4c68b99976f9eefad29a10c283ae057c548b52e376cb", "x25519": "cdea140e148579642a33e6ba653a63cbdaa3c68ed61aac6b5a7fcdb86c918eff", "asn": 64511, "country": "JP", "prefix_h": "5abd5e19871a7a7690948bb2164be588"},
+  {"node": "2facc4bdd2c11f2af8812bbf2dc8ec318e22f45039fb4752139fa9eca1ff692b", "x25519": "e16c8f9271f1bc728d668a96e548fedb6da230ac3cb15f5b0a813020695e46e9", "asn": 64512, "country": "BR", "prefix_h": "c9c557380cf1c440b4caed08cf7b473b"},
+  {"node": "93c5495ecd04dd094997bd972bde3aa61a3b082d8eff888c940c6f50a145e2ae", "x25519": "d2465e94616167b3b0e609b0095854fffbea00b718e8328beb77185c72c9a9db", "asn": 64513, "country": "IN", "prefix_h": "af3629f36150dbcf1cbcdb13f5cc127c"},
+  {"node": "9e0d4d334e897ecad403fe17f75dc1a58eebde69aaeed48f6f36ecd23db51f50", "x25519": "9ded88723e045c50bd89671a41f50a0dd5549be109ed7b7cc3a9e8626319124a", "asn": 64500, "country": "ES", "prefix_h": "334d5a64137c8be5b43bf79ec15e2fe7"},
+  {"node": "c92eb9ce80301a5f67dd4534d47ab71f347249935dde8526a77a9c6454ad9d90", "x25519": "6f0289f9939505b3b39f2ad06f8093732e5a2ef511ae770de6795d50316224d9", "asn": 64501, "country": "FR", "prefix_h": "6d0d194d62d34fdd56fd5ca6b22457a8"},
+  {"node": "e318d6f6d2f949f9fdc3efa49889cb5506d01b690dc541ebb22d209df6033651", "x25519": "fce47e992b8e59a69c909b08d6e8add00746bf5a0d7fce4429e5e241e8822d4d", "asn": 64502, "country": "DE", "prefix_h": "9e062c1af0d7bb6042f65f82d4ba3d56"},
+  {"node": "3afcaf78361c4f9647c5ab80417c3e80698de463bfa936c8052aa3b85023c14f", "x25519": "2be73c6ce0da0433f4e6b28a471e5b11b5df11d9b8055325764d8daa3111657b", "asn": 64503, "country": "US", "prefix_h": "9b843522909737c4a3213058c6565aa7"},
+  {"node": "ce0e73d696e6a4648b7a81fb6fc1cba3b56dedb12f9c96ecea992999b2f0c678", "x25519": "ae18a157b3a3f36dbdb33b57b4e8ff4f3fa63080f797765dd9e4551a3193be7e", "asn": 64504, "country": "JP", "prefix_h": "b7ded0ddb487964482efaa071713b4d6", "v": "gcp"},
+  {"node": "1c8ee0f91746e022660ebab6c063c7b9037fcac827c61ba3a35ef3f1e681c0f5", "x25519": "325b8948bdb615840f49cd80baa392acd962a105e778ba2a776181ea2acf5dfe", "asn": 64505, "country": "BR", "prefix_h": "5ac933653d3dfe51e362ba76bc76eaf3"},
+  {"node": "194b23bd4ffb132c9a190cac099e31e17ef534cbdad6eeabbc022ed3146220ad", "x25519": "e74d83b7dcc26571a60ac9f17457db44ead0d724fa152b128231a66e5db06982", "asn": 64506, "country": "IN", "prefix_h": "5d384672d66b4902de763a20335594db"},
+  {"node": "7008404fc3a63336dec5d02f75ae35ed052c4b96f620fa6db18b2a654953b9d8", "x25519": "dba77f67d4023ea86da88e0fd5a5eebd6028ecd9f2f558a57c289622b1adab63", "asn": 64507, "country": "ES", "prefix_h": "9cb8d071baeb9887ca9db4b733bafc5c"},
+  {"node": "8a02eda372743655dfbe5f03e83a19ea8b6c35a44be41aea679db02fa4c72a35", "x25519": "1c48fb45470cb5ab89494a97c29200e8e842e8c56ab48d01af1ef9b682ed1492", "asn": 64508, "country": "FR", "prefix_h": "a8259efb17f0d4ecbdfb787dbc9243ba"},
+  {"node": "993d22df20c57eecb68c043ba5694f3a0e86afba19e3a732e6e81abca69a277e", "x25519": "b2d5d0e4ad7a19701be130cb7d1c855eb1684ceed8326cd085a155c81bcfd3a4", "asn": 64509, "country": "DE", "prefix_h": "00eb9e4bacde5a7ea4db2e267629062a"},
+  {"node": "95d84dddd1ac4c11eda7d6bbc5ea94c30fb1b0b128cb80cf278c73563356ce65", "x25519": "a9e004377a7973fd1a3ba5598afc253fb9fbaa186448905e84eaac1457098305", "asn": 64510, "country": "US", "prefix_h": "9995942a65271648a89da2d416e43598"},
+  {"node": "caef07fb0b901f16d8d83d3f4c553a259192e69e5b7a8ce9c90b98961c325bf5", "x25519": "8cc70a9bc6b557a9737f17f6b60093227340bbb87e3266d770a06a7d3e6261ec", "asn": 64511, "country": "JP", "prefix_h": "ef97752df094ce0b9d208ad77bce1271"},
+  {"node": "2f4bd793678d6f354ee379fbfb0b7ac01357e989dca2209750f9218adbfd0164", "x25519": "509ceb6d75af2c0c702386e4aeb087a31a16a1313a3b5a26cad4a882d00a0cf1", "asn": 64512, "country": "BR", "prefix_h": "3c68927da60603b9a3e6445f25eea5bf"},
+  {"node": "21e43a131b8dfa6867da39e30c61822e5ecb603f3d40b50cc38497e2b7848fe4", "x25519": "5caa9703ce5964079e1433332e5430c6566c6c51cbb7c97221a4a9913326c92c", "asn": 64513, "country": "IN", "prefix_h": "c1f089d8343995f11f07f913dd857aa3", "v": "aws"},
+  {"node": "56483ec66daea17cbe2abd9e4ab2aa0c9f33fd5cad312e7ddb4b55e28eb78b5e", "x25519": "80d235ef52d80eb7fcf2fb9dc78fe5a2b51b18ac6902036bed2519b611aa783f", "asn": 64500, "country": "ES", "prefix_h": "493c25529633b8b359452984768facca"},
+  {"node": "3c2656bc4a04bb4e9c522373253fc7d27646c5a8bc088b0b878f08cb8e63402b", "x25519": "8a99575670b3fc5561b96ebc2c41f9fd67527467e3ea7574cdc8d504c7299420", "asn": 64501, "country": "FR", "prefix_h": "16700366be088875a91973030628af1c"},
+  {"node": "59e60ff0cf51e535917d5b46928aeb6fe90b251e83c5f63e5ab8cf187bc787e9", "x25519": "4cb12252a20564b29654a843e4032395b4d721276c8f43413ad7970b9e7b9934", "asn": 64502, "country": "DE", "prefix_h": "21ce3d9a96b4742e6e9b79f8d8a40b71"},
+  {"node": "244f09a88554af7ec4933b9ec525b1d9d47c86b69f67eef7df6ad14a78aa95b7", "x25519": "344871fffb2b6239567e70c34c2cb39bf22cf01be192fdfc916167711ded5677", "asn": 64503, "country": "US", "prefix_h": "d35c3a6427938265267c2f2625d77408"},
+  {"node": "777dc5d981f4133c46944db3d011e19400d0c60d2780661b1048bd0357d0510c", "x25519": "6c0ad3b04b143f79fc602c0dd0cb13267b4457c9cb1bf25f26e187b79b220b99", "asn": 64504, "country": "JP", "prefix_h": "abad2f72708ea97488944c490f65e8c4"},
+  {"node": "aab867db27685d0edb51a8432add66748b838efa6aed34473e6dbf39fcbfb06b", "x25519": "9346ce57c85c6fe225c4e6731be0fe24529a085c94cfb4762c47c9f7971d305e", "asn": 64505, "country": "BR", "prefix_h": "33f427400290101c2b330ba655fa075b"},
+  {"node": "8ac9838cb4513152316f1f969082167242441ee6d817009f676e9b3a47106fbe", "x25519": "6cafe129d221bc1eab25df26ad65cb8467051a9efd91cd8c140786fc6b4ddd2e", "asn": 64506, "country": "IN", "prefix_h": "8379b405f450c4e7659daa51be1fca39"},
+  {"node": "5094c09743f7186c2a4e624b802174a13bd7b948280b01948e82d0a60fd409f6", "x25519": "4fe0d1faddc3c7e7d8c6bb982bff0746e13027372b1e406544cb34f33c80712b", "asn": 64507, "country": "ES", "prefix_h": "0426a3b5ebe27a4c5365d1e6da00ceee"},
+  {"node": "ee03386a628d5bbfe41b7123fe7034517a03cd8c514f0a2257856eb8e6dea9b9", "x25519": "906f441c96d24629ab291ef3967001ab7a8f46d086c25b4549aca50f795199fb", "asn": 64508, "country": "FR", "prefix_h": "aba6e55ba496a51cf125b18a9c107010", "v": "gcp"},
+  {"node": "cb54e857c59dc75ddff6a2c7e35e46a845f17ba859669750f83a9fa6e3b03df8", "x25519": "16019e8856fca3eb8b3ba4daca2ef90c50edb24e6721a729d58d127d32211c2f", "asn": 64509, "country": "DE", "prefix_h": "4edd1f569ab20b23e376b0d397180c9f"},
+  {"node": "08cdd9b530185fe0ee69df9e21b733ba85c74c9d6d9b17f6af7fde2842928c74", "x25519": "06f5ad03661d8271cfbd1e825f88bf98e6de296d6eef1ff2a1d69e19e2ec4a98", "asn": 64510, "country": "US", "prefix_h": "5cf295a9bb96b20adf2380fe03562947"},
+  {"node": "5228ad0a19a5c4c94e314535ec1ef8add2483e85e7af745e1de7f4f4fb6e7a9a", "x25519": "fd28cba5a1d7c1e58b3f33034ce725c4d6b045099f86443cc1cdf31326adb81e", "asn": 64511, "country": "JP", "prefix_h": "887bb720ed1faad02381e2b71268e68a"}
+ ],
+ "pool_root": "4e3f65e5ba9a10e261a1fc748816f778591e130bd13f347e9a4b7130bb4bc6a4",
+ "draw": [
+  {"cid": "5094cef7c71650fcf6f98cc4ba4e8e087d047caf0b02fda7a4278782848f7152", "round": 12000000, "randomness": "8246a40ebf77a4426207f8ffc0834c8489455255955f086f0a9412f0bad3e8b9", "net": "prod", "reporter": {"node": "60804377708cfc73709098755b5491810bb52687feed753e672bbe490bac87ab", "asn": 1, "country": "ZZ", "prefix_h": "1df64131f752b2a61fac9f55f22a4a03"}, "others": [], "recused": [], "keep": null, "panel": ["777dc5d981f4133c46944db3d011e19400d0c60d2780661b1048bd0357d0510c", "5094c09743f7186c2a4e624b802174a13bd7b948280b01948e82d0a60fd409f6", "244f09a88554af7ec4933b9ec525b1d9d47c86b69f67eef7df6ad14a78aa95b7", "9188fbe646f33780265c216e6b0345559909d7742be3989b00ea90639122edee", "c01115227254e2e469ebbdaa1a70323603909e9f59629355318041d406f324e4", "194b23bd4ffb132c9a190cac099e31e17ef534cbdad6eeabbc022ed3146220ad", "caef07fb0b901f16d8d83d3f4c553a259192e69e5b7a8ce9c90b98961c325bf5"]},
+  {"cid": "b73effc99586db05595ecf994cb99234563ef7f1fb2f9878a13a01d8c8f63552", "round": 12000001, "randomness": "c4d9e029003da20b851708b53dfa0c0c189d4c8d12dc8a75cae758dafa6e45a4", "net": "prod", "reporter": {"node": "c0396b94ed60bae669824eb23ac1fab03dbb428fed0751bce9e1286818db58b0", "asn": 64501, "country": "FR", "prefix_h": "aba6e55ba496a51cf125b18a9c107010"}, "others": [], "recused": [], "keep": null, "panel": ["18715253886e06e439c6d872d6a6d1155f45ac3d9cd4abf27d0806566843539f", "21e43a131b8dfa6867da39e30c61822e5ecb603f3d40b50cc38497e2b7848fe4", "9e0d4d334e897ecad403fe17f75dc1a58eebde69aaeed48f6f36ecd23db51f50", "1ae7379d1c1aba97c835174e14b75f40ef37aee9cfd8129ce6739f7cbaee26c6", "9188fbe646f33780265c216e6b0345559909d7742be3989b00ea90639122edee", "78e8b473fb41c2ada6d2f59b871318bc176fa133e8df5f4ff66996ca4fd113b5", "5094c09743f7186c2a4e624b802174a13bd7b948280b01948e82d0a60fd409f6"]},
+  {"cid": "a8bd609a80e2b8d338bb0c3c9469e0cb5f29b80fe25bbabd752862597b597bdf", "round": 12000002, "randomness": "5460aeba01ed55abb485e64b6c1e6cb9b78d0e965b437ec9b58545679577406c", "net": "prod", "reporter": {"node": "d35bc23666215b8c63cbe2ee2a293d491d87c703e8e9a7121e00d0c0879374b1", "asn": 1, "country": "ZZ", "prefix_h": "9b35f7d1a2a318a90d7caa945d4a085e"}, "others": [{"node": "8a02eda372743655dfbe5f03e83a19ea8b6c35a44be41aea679db02fa4c72a35", "asn": 64508, "country": "FR", "prefix_h": "a8259efb17f0d4ecbdfb787dbc9243ba"}], "recused": [], "keep": null, "panel": ["56483ec66daea17cbe2abd9e4ab2aa0c9f33fd5cad312e7ddb4b55e28eb78b5e", "993d22df20c57eecb68c043ba5694f3a0e86afba19e3a732e6e81abca69a277e", "9e0d4d334e897ecad403fe17f75dc1a58eebde69aaeed48f6f36ecd23db51f50", "cb54e857c59dc75ddff6a2c7e35e46a845f17ba859669750f83a9fa6e3b03df8", "194b23bd4ffb132c9a190cac099e31e17ef534cbdad6eeabbc022ed3146220ad", "3afcaf78361c4f9647c5ab80417c3e80698de463bfa936c8052aa3b85023c14f", "c01115227254e2e469ebbdaa1a70323603909e9f59629355318041d406f324e4"]},
+  {"cid": "f431cf42b7fcf87496bc229f640bd07116b75d454575723829fbe2cee88affa7", "round": 12000003, "randomness": "7fc95a77880135bac44d20429de317b0449cfdc914ef5ff631c4603e8ab50a8d", "net": "prod", "reporter": {"node": "9188fbe646f33780265c216e6b0345559909d7742be3989b00ea90639122edee", "asn": 64503, "country": "US", "prefix_h": "5cf295a9bb96b20adf2380fe03562947"}, "others": [{"node": "993d22df20c57eecb68c043ba5694f3a0e86afba19e3a732e6e81abca69a277e", "asn": 64509, "country": "DE", "prefix_h": "00eb9e4bacde5a7ea4db2e267629062a"}], "recused": ["2facc4bdd2c11f2af8812bbf2dc8ec318e22f45039fb4752139fa9eca1ff692b"], "keep": null, "panel": ["26ff519f381b17dcd5bdfe0b675c7f00057ae035262355b03a6abd77aaa60667", "93c5495ecd04dd094997bd972bde3aa61a3b082d8eff888c940c6f50a145e2ae", "21e43a131b8dfa6867da39e30c61822e5ecb603f3d40b50cc38497e2b7848fe4", "194b23bd4ffb132c9a190cac099e31e17ef534cbdad6eeabbc022ed3146220ad", "2f4bd793678d6f354ee379fbfb0b7ac01357e989dca2209750f9218adbfd0164", "3b840c12d9c419a52d3c2277bb0df2e53869459649734be7276eefa6d8104245", "5094c09743f7186c2a4e624b802174a13bd7b948280b01948e82d0a60fd409f6"]},
+  {"cid": "7601accf3a79f97b7650223695b1695c0f893f02d905cbfbd018858cc6716112", "round": 12000004, "randomness": "1c4c1b015abe9e9aa68d2185dca8f70d6313e25f54b2487e3c56af5c44aaeb17", "net": "prod", "reporter": {"node": "8b5acfbf75247fa4d1e942bb9011bc01b83f76e091e2271b8c8cb20727cf03fd", "asn": 1, "country": "ZZ", "prefix_h": "3136b35884c5b4c03f6ec69ab4bacdf0"}, "others": [], "recused": ["56483ec66daea17cbe2abd9e4ab2aa0c9f33fd5cad312e7ddb4b55e28eb78b5e"], "keep": null, "panel": ["f6619d9e244288c63f01cd862d31419ede73b78d6bd60b5e097b2a93187b6c23", "3afcaf78361c4f9647c5ab80417c3e80698de463bfa936c8052aa3b85023c14f", "2f4bd793678d6f354ee379fbfb0b7ac01357e989dca2209750f9218adbfd0164", "21e43a131b8dfa6867da39e30c61822e5ecb603f3d40b50cc38497e2b7848fe4", "c01115227254e2e469ebbdaa1a70323603909e9f59629355318041d406f324e4", "78e8b473fb41c2ada6d2f59b871318bc176fa133e8df5f4ff66996ca4fd113b5", "815a1f4ae04a1bf852675fe9d72de357fb879859b3bcc52d0a097d41d5225fb2"]},
+  {"cid": "f274a6460f9ed005e8dbf22538f665ae8b86c42afe1758eefe43eb685d43a91e", "round": 12000005, "randomness": "bdcecae6e33a73200c7d1563a4e2c6106db8891dfd97ad66004f0e7f7a15a206", "net": "prod", "reporter": {"node": "26ff519f381b17dcd5bdfe0b675c7f00057ae035262355b03a6abd77aaa60667", "asn": 64505, "country": "BR", "prefix_h": "7e519f3c75c1bf49a9ceb2f8159a6d5f"}, "others": [], "recused": ["18715253886e06e439c6d872d6a6d1155f45ac3d9cd4abf27d0806566843539f"], "keep": ["59e60ff0cf51e535917d5b46928aeb6fe90b251e83c5f63e5ab8cf187bc787e9", "18715253886e06e439c6d872d6a6d1155f45ac3d9cd4abf27d0806566843539f", "7ebbdc5206185e7351fc4c68b99976f9eefad29a10c283ae057c548b52e376cb", "5094c09743f7186c2a4e624b802174a13bd7b948280b01948e82d0a60fd409f6", "e318d6f6d2f949f9fdc3efa49889cb5506d01b690dc541ebb22d209df6033651", "8a02eda372743655dfbe5f03e83a19ea8b6c35a44be41aea679db02fa4c72a35", "95d84dddd1ac4c11eda7d6bbc5ea94c30fb1b0b128cb80cf278c73563356ce65"], "panel": ["59e60ff0cf51e535917d5b46928aeb6fe90b251e83c5f63e5ab8cf187bc787e9", "7ebbdc5206185e7351fc4c68b99976f9eefad29a10c283ae057c548b52e376cb", "5094c09743f7186c2a4e624b802174a13bd7b948280b01948e82d0a60fd409f6", "e318d6f6d2f949f9fdc3efa49889cb5506d01b690dc541ebb22d209df6033651", "8a02eda372743655dfbe5f03e83a19ea8b6c35a44be41aea679db02fa4c72a35", "95d84dddd1ac4c11eda7d6bbc5ea94c30fb1b0b128cb80cf278c73563356ce65", "5228ad0a19a5c4c94e314535ec1ef8add2483e85e7af745e1de7f4f4fb6e7a9a"]},
+  {"cid": "1b01de55370750af6e0ecaa9184828b8ec63b8cfd795a635fdda6fc5ebe5672f", "round": 7, "randomness": "31585c64dd134b9ff3f6055acd8dfa182b57fe28e0f9cf658f39fc7ea6b40a74", "net": "lab", "reporter": {"node": "aa0dfc907b1c8411f396fb3cf5aa93f1adf58c0ad66e0857c19b4e7e359ea00f"}, "others": [], "recused": [], "keep": null, "panel": ["26ff519f381b17dcd5bdfe0b675c7f00057ae035262355b03a6abd77aaa60667"]},
+  {"cid": "1b01de55370750af6e0ecaa9184828b8ec63b8cfd795a635fdda6fc5ebe5672f", "round": 7, "randomness": "31585c64dd134b9ff3f6055acd8dfa182b57fe28e0f9cf658f39fc7ea6b40a74", "net": "prod", "reporter": {"node": "aa0dfc907b1c8411f396fb3cf5aa93f1adf58c0ad66e0857c19b4e7e359ea00f", "asn": null, "country": "ES", "prefix_h": "x"}, "others": [], "recused": [], "keep": null, "panel": null}
+ ],
+ "times": [
+  {"at": 1700000000, "draw_time": 1700001600, "round": 2399412, "pool_hour": 472221},
+  {"at": 1700000399, "draw_time": 1700001600, "round": 2399412, "pool_hour": 472221},
+  {"at": 1700000400, "draw_time": 1700002200, "round": 2399612, "pool_hour": 472221},
+  {"at": 1796371200, "draw_time": 1796373000, "round": 34523212, "pool_hour": 498991},
+  {"at": 1796374799, "draw_time": 1796376000, "round": 34524212, "pool_hour": 498991}
+ ],
+ "sizes": [
+  {"pool": 0, "n": 7, "need": 5},
+  {"pool": 40, "n": 7, "need": 5},
+  {"pool": 999, "n": 7, "need": 5},
+  {"pool": 1000, "n": 15, "need": 9},
+  {"pool": 9999, "n": 15, "need": 9},
+  {"pool": 10000, "n": 25, "need": 15}
+ ],
+ "verified_pool": {"pool": [
+   {"node": "ec839c00d9c3eb741d67c65a18b40dc218a51be171926f6ffb9850b0b6c55041", "x25519": "5334f747c22d96871ebf97801dc3c400cd6fe98795f7c8cc28a9a5f3a06d3fb2", "asn": 64600, "country": "C0", "prefix_h": "ea0bb7bf02171435", "v": "aws"},
+   {"node": "3c7cbc9005611aaed79d00a2636cc6613a10deb8b0ccdecf8ca2f8f13f14dbee", "x25519": "101e0c7d9dba545203d5db8170b2a7c6715d8533e66d790026acb83c28f7f915", "asn": 64601, "country": "C1", "prefix_h": "1ff72504b665a939", "v": "gcp"},
+   {"node": "6f7aef96e1923088a97c17a355d5c586eabe7b096665eb2a643abaa44f2c52cb", "x25519": "4a6242b490db38b86b55134e29ae88b10e3df7761922f299d4fa08d60ea30d6d", "asn": 64602, "country": "C2", "prefix_h": "f9cf36bdfb97aeb2", "v": "azure"},
+   {"node": "4395d7096c96f1dd9f6540951cca4f3cd06383e51d7160403781e010dbbb242e", "x25519": "cd8fa65e52e54e903ec040ba15facfb926ff163909f053693cae5164a6d68b1c", "asn": 64603, "country": "C3", "prefix_h": "98670b833c26f665", "v": "oracle"},
+   {"node": "42b450b0b942a4018d5ad3ecb13f5cd8d67090ffa2b5067057aea84bd3fc0387", "x25519": "69896e480b2dc19131ace3200744d5a369a3c612bce1a1d7a8b6f4ce717bf583", "asn": 64604, "country": "C4", "prefix_h": "cd49fa61edc95c07", "v": "alibaba"},
+   {"node": "5c08759280ff700f8800fe17cba3c7d6ca9de6d6f763daa0fcd2a4594bd8fedb", "x25519": "681d54a4eda18bae0175d1dfcd4795e88a225f8739d2a8b0cf14dc2e275eeab3", "asn": 64605, "country": "C5", "prefix_h": "c6aff608b0e2afb0", "v": "tpm"},
+   {"node": "875d101e7af7b29bfb7d46cf5a07250a1bdc29af1e19acf8dadb9be905343f29", "x25519": "d2958f8bd5e3cd6b1554b46b8e186694334f2a0419b99c877c42a13142673b95", "asn": 64606, "country": "C6", "prefix_h": "d36eadb234a0cf09", "v": "other"}
+  ],
+  "shown": ["aws", "gcp", "azure", "oracle", "alibaba", "tpm", null],
+  "pool_root": "53878823befb3f56eb8f99a9643ad5ee482c6da0cb8943fe45ac61e16cbb7743"}
 }

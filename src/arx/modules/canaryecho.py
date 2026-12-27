@@ -177,19 +177,27 @@ def hostname(kind: str, token: str, zone: str) -> str:
     return f"{prefix}{token}.{zone}"
 
 
-def content(kind: str, key: bytes, token: str, zone: str) -> str:
-    """El contenido del cebo de eco: verosímil, inerte y sin ninguna marca de Arx (diseño §10)."""
-    host = hostname(kind, token, zone)
+def content(kind: str, key: bytes, token: str, zone: str, ports: dict | None = None) -> str:
+    """El contenido del cebo de eco: verosímil, inerte y sin ninguna marca de Arx (diseño §10). Con `ports` lleva el
+    nombre propio del cliente (ownecho) y los puertos en que escucha su testigo."""
+    if ports is None:
+        host = web = hostname(kind, token, zone)
+        db = f"{host}:5432"
+    else:
+        from arx.modules import ownecho
+        host = f"{ownecho.own_label(kind, token)}.{zone}"
+        web = f"{host}:{ports['es' if kind == 'env' else kind]}"
+        db = f"{host}:{ports['pg']}" if kind == "env" else ""
     if kind == "s3":   # R2/MinIO: el endpoint es parte de la credencial (con una AKIA, la probarían contra AWS)
         return ("[backup]\n"
                 f"aws_access_key_id = {_cred(key, token, 'akid', 32, _HEXDIGITS)}\n"
                 f"aws_secret_access_key = {_cred(key, token, 'secret', 64, _HEXDIGITS)}\n"
-                f"endpoint_url = https://{host}\n"
+                f"endpoint_url = https://{web}\n"
                 "region = auto\n")
     if kind == "env":
         return ("NODE_ENV=production\n"
-                f"DATABASE_URL=postgres://app:{_cred(key, token, 'dbpw', 24, _ALNUM)}@{host}:5432/app?sslmode=require\n"
-                f"SEARCH_URL=https://elastic:{_cred(key, token, 'espw', 20, _ALNUM)}@{host}\n"
+                f"DATABASE_URL=postgres://app:{_cred(key, token, 'dbpw', 24, _ALNUM)}@{db}/app?sslmode=require\n"
+                f"SEARCH_URL=https://elastic:{_cred(key, token, 'espw', 20, _ALNUM)}@{web}\n"
                 f"SECRET_KEY_BASE={_cred(key, token, 'skb', 64, _HEXDIGITS)}\n")
     if kind == "kube":
         jwt = ".".join((_b64url({"alg": "RS256", "kid": _cred(key, token, 'kid', 43, _B64URL)}),
@@ -199,16 +207,16 @@ def content(kind: str, key: bytes, token: str, zone: str) -> str:
                                  "sub": "system:serviceaccount:kube-system:deploy-admin"}),
                         _cred(key, token, 'jwtsig', 342, _B64URL)))
         return ("apiVersion: v1\nkind: Config\nclusters:\n- cluster:\n"
-                f"    server: https://{host}\n  name: prod\n"
+                f"    server: https://{web}\n  name: prod\n"
                 "contexts:\n- context:\n    cluster: prod\n    user: deploy-admin\n  name: prod\n"
                 "current-context: prod\npreferences: {}\nusers:\n- name: deploy-admin\n  user:\n"
                 f"    token: {jwt}\n")
     if kind == "npm":
-        return (f"@internal:registry=https://{host}/\n"
-                f"//{host}/:_authToken=npm_{_cred(key, token, 'npm', 36, _ALNUM)}\n"
+        return (f"@internal:registry=https://{web}/\n"
+                f"//{web}/:_authToken=npm_{_cred(key, token, 'npm', 36, _ALNUM)}\n"
                 "always-auth=true\n")
     if kind == "git":
-        return f"https://deploy-bot:glpat-{_cred(key, token, 'glpat', 20, _B64URL)}@{host}\n"
+        return f"https://deploy-bot:glpat-{_cred(key, token, 'glpat', 20, _B64URL)}@{web}\n"
     raise ValueError(f"unknown echo canary kind: {kind}")
 
 
@@ -283,7 +291,10 @@ def settings(cfg: dict | None) -> dict:
     zones = [z for z in ([c.get("echo_zone")] + list(c.get("echo_zones") or []) if isinstance(c.get("echo_zones"), list)
                          else [c.get("echo_zone")]) if valid_zone(z)]   # un laboratorio; si no, las del índice
     url = str(c.get("echo_url") or ECHO_URL).rstrip("/")
-    return {"enabled": c.get("echo", True) is not False and (cfg or {}).get("vaccines_enabled") is not False,
+    listen = c.get("echo", True) is not False
+    relay = listen and (cfg or {}).get("vaccines_enabled") is not False
+    own = c.get("own_zone") if listen and valid_zone(c.get("own_zone")) else None   # B67: un nombre tuyo (ownecho)
+    return {"enabled": relay or bool(own), "listen": listen, "relay": relay, "own": own,
             "url": url, "zones": zones, "net": net, "trust": _trust_list(c),
             "pow_bits": c.get("echo_pow_bits") if type(c.get("echo_pow_bits")) is int else None}
 
@@ -1128,12 +1139,13 @@ def _tracked(st: dict, cs: dict, now: float) -> dict[str, dict]:
         e = c["echo"]
         out[e["pubid"]] = {"kid": e.get("kid"), "epoch": e.get("epoch"), "slot": e.get("slot"), "path": c["path"],
                            "kind": e.get("kind"), "planted_at": c.get("planted_at"), "local": c.get("local") or [],
-                           "box": e.get("box")}
+                           "box": e.get("box"), "own": e.get("own"), "registered_at": e.get("registered_at")}
     for r in st.get("retired") or []:
         if isinstance(r, dict) and now - float(r.get("retired_at") or 0) < RETIRED_KEEP_S and r.get("pubid") not in out:
             out[r["pubid"]] = {"kid": r.get("kid"), "epoch": r.get("epoch"), "slot": r.get("slot"),
                                "path": r.get("path"), "kind": r.get("kind"), "planted_at": r.get("planted_at"),
-                               "local": r.get("local") or [], "retired": True, "box": r.get("box")}
+                               "local": r.get("local") or [], "retired": True, "box": r.get("box"),
+                               "own": r.get("own"), "registered_at": r.get("registered_at")}
     return out
 
 
@@ -1223,7 +1235,7 @@ def _reset_for_clone(st: dict, cs: dict) -> None:
         treeops.remove(_keys_path(), missing_ok=False)
     except OSError:
         pass
-    for f in ("pending", "retired", "seen", "hits", "hijacked", "rejected", "page_cache"):
+    for f in ("pending", "retired", "seen", "hits", "hijacked", "rejected", "page_cache", "own"):
         st.pop(f, None)
     st["epoch"], st["next_slot"], st["machine"] = int(st.get("epoch") or 0) + 1, 0, _machine()
     st["replant"] = sorted({h for h in homes if h})
@@ -1265,7 +1277,7 @@ def sync(cfg: dict | None = None, post=None, fetch=None, now: float | None = Non
     s = settings(cfg)
     now = time.time() if now is None else now
     out = {"ok": False, "registered": 0, "planted": 0, "echoes": 0, "why": []}
-    if not s["enabled"]:
+    if not s["listen"]:
         out["why"].append("disabled (canaries.echo)")
         return out
     canaries = _canaries()
@@ -1280,6 +1292,10 @@ def sync(cfg: dict | None = None, post=None, fetch=None, now: float | None = Non
         tracked = _tracked(st, cs, now)
         st["last_sync"] = now
         _save(st)
+    owned = any(t.get("own") for t in tracked.values())   # también los ya rotados, con la zona propia quitada
+    if not s["enabled"] and not owned:
+        out["why"].append("disabled (canaries.echo)")
+        return out
     if not tracked and not st.get("pending") and not st.get("replant"):
         out["ok"] = True
         return out
@@ -1289,6 +1305,19 @@ def sync(cfg: dict | None = None, post=None, fetch=None, now: float | None = Non
             st = load()
             st.pop("replant", None)
             _save(st)
+    if s["own"] or owned:   # B67: los cebos con un nombre tuyo; lo que no se pueda plantar así va con la zona del relevo
+        from arx.modules import ownecho
+        mine = ownecho.turn(cfg, s, now)
+        out["planted"], out["echoes"] = mine["planted"], mine["echoes"]
+        with config.locked(canaries.LOCK):
+            st = load()
+            needed = bool(st.get("pending")) or any(not t.get("own") for t in tracked.values())
+            if not needed and st.pop("fresh_at", None):   # nada que escuchar en el canal: su frescura deja de contar
+                _save(st)
+        if not s["relay"] or not needed:
+            _prune_keys(_used_kids())
+            out["ok"] = not mine["own"].get("why")
+            return out
     fetch = fetch or _get
     lab_master = vaccines.network_settings(cfg)["lab_master"]
     master = (lab_master or vaccines.ASL_PUBKEY) if master is None else master
@@ -1339,7 +1368,7 @@ def sync(cfg: dict | None = None, post=None, fetch=None, now: float | None = Non
         renew = []
         for e in [c["echo"] for c in _live(cs)] + [r for r in st.get("retired") or [] if isinstance(r, dict) and
                                                   now - float(r.get("retired_at") or 0) < RETIRED_KEEP_S]:
-            if now >= float(e.get("renew_at") or 0):
+            if not e.get("own") and now >= float(e.get("renew_at") or 0):
                 kr = _rec_r(e)
                 if kr is not None:
                     renew.append({"pubid": e["pubid"], "r": kr[1], "box": e["box"]})
@@ -1365,17 +1394,7 @@ def sync(cfg: dict | None = None, post=None, fetch=None, now: float | None = Non
             if res == "ok" and zones and kr is not None:
                 zone = zones[zone_index(kr[0], p["epoch"], p["slot"], len(zones))]
                 text = content(p["kind"], kr[0], token_of(kr[1]), zone)
-                rec = write_decoy(p["home"], p["kind"], text)
-                if rec is None:
-                    continue   # el sitio dejó de valer: no se planta (el registro caduca solo)
-                cs.setdefault("canaries", []).append({
-                    "path": p["path"], "sha256": hashlib.sha256(text.encode()).hexdigest(),
-                    "planted_at": datetime.fromtimestamp(now, timezone.utc).isoformat(timespec="seconds"), **rec,
-                    "home": p["home"],
-                    "echo": {"kind": p["kind"], "kid": p["kid"], "epoch": p["epoch"], "slot": p["slot"],
-                             "tid": p["tid"], "pubid": p["pubid"], "box": p["box"], "registered_at": now,
-                             "renew_at": now + random.uniform(RENEW_MIN_S, RENEW_MAX_S), "zone": zone}})
-                out["planted"] += 1
+                out["planted"] += plant_one(cs, p, text, now, zone)
             elif res == "conflict" or kr is None:
                 continue
             else:
@@ -1391,16 +1410,12 @@ def sync(cfg: dict | None = None, post=None, fetch=None, now: float | None = Non
         out["registered"] = sum(1 for v in status.values() if v == "ok")
         canaries._save(cs)
         if out["planted"]:
-            try:   # H18: sin poder poner la regla de auditd, el cebo queda igual (el atime sigue mirando)
-                from arx.modules import sensors
-                sensors.ensure_audit_rules([c["path"] for c in cs.get("canaries", [])])
-            except Exception:  # noqa: BLE001
-                pass
+            watch_paths(cs)
         _save(st)
     if doc:
         with config.locked(canaries.LOCK):
             st = load()
-            tracked = _tracked(st, canaries._load(), now)
+            tracked = {k: t for k, t in _tracked(st, canaries._load(), now).items() if not t.get("own")}
             cache = dict(st.get("page_cache") or {})
         entries, drops, why = open_pages(doc, set(tracked), sr, fetch, cache) if tracked else ([], [], "")
         if entries is None:
@@ -1416,13 +1431,40 @@ def sync(cfg: dict | None = None, post=None, fetch=None, now: float | None = Non
                                                                                  "n": d["n"], "at": now}
                 st["drops"] = {k: v for k, v in (st.get("drops") or {}).items() if now - v.get("at", 0) < 8 * 86400}
                 _save(st)
-            out["echoes"] = len(new)
+            out["echoes"] += len(new)
             if new:
                 response.record({"kind": "canary_echo_received", "sev": "info",
                                  "detail": tr("canary echo: {n} new use(s) of bait credentials", n=len(new))})
     _prune_keys(_used_kids())
     out["ok"] = doc is not None
     return out
+
+
+def plant_one(cs: dict, p: dict, text: str, now: float, zone: str, own: dict | None = None) -> int:
+    """Escribe un cebo pendiente y lo apunta en `cs` (lo guarda quien llama). 0 si el sitio dejó de valer: no se planta
+    (su registro caduca solo)."""
+    rec = write_decoy(p["home"], p["kind"], text)
+    if rec is None:
+        return 0
+    echo = {"kind": p["kind"], "kid": p["kid"], "epoch": p["epoch"], "slot": p["slot"], "tid": p["tid"],
+            "pubid": p["pubid"], "box": p["box"], "registered_at": now,
+            "renew_at": now + random.uniform(RENEW_MIN_S, RENEW_MAX_S), "zone": zone}
+    if own:
+        echo["own"] = own
+    cs.setdefault("canaries", []).append({
+        "path": p["path"], "sha256": hashlib.sha256(text.encode()).hexdigest(),
+        "planted_at": datetime.fromtimestamp(now, timezone.utc).isoformat(timespec="seconds"), **rec,
+        "home": p["home"], "echo": echo})
+    return 1
+
+
+def watch_paths(cs: dict) -> None:
+    """H18: sin poder poner la regla de auditd, el cebo queda igual (el atime sigue mirando)."""
+    try:
+        from arx.modules import sensors
+        sensors.ensure_audit_rules([c["path"] for c in cs.get("canaries", [])])
+    except Exception:  # noqa: BLE001
+        pass
 
 
 def _used_kids() -> set[str]:
@@ -1437,9 +1479,12 @@ def _used_kids() -> set[str]:
 
 
 def due(cfg: dict | None, now: float | None = None) -> bool:
-    if _running.is_set() or not settings(cfg)["enabled"]:
+    s = settings(cfg)
+    if _running.is_set() or not s["listen"]:
         return False
     st = load()
+    if not s["enabled"] and not isinstance(st.get("own"), dict):
+        return False   # sin relevo ni nombre propio; con cebos propios ya rotados se sigue preguntando al testigo
     if not st.get("pending") and not st.get("retired") and not st.get("replant") and not _live_count():
         return False   # sin cebos de eco: ni una petición
     now = time.time() if now is None else now
@@ -1595,6 +1640,8 @@ def _when(ts: float) -> str:
 
 
 def _where(h: dict) -> str:
+    if h.get("via") == "own":   # lo contó tu testigo: la dirección, sin más
+        return h.get("ip") or tr("an unknown network")
     if h.get("via") == "dns":
         return tr("a DNS resolver (via Cloudflare {colo})", colo=h.get("colo") or "?")
     parts = []
@@ -1648,21 +1695,27 @@ def findings(now: float | None = None) -> list[dict]:
     for h in hits:
         if h.get("via") == "dns" and any(abs(h["at"] - t) <= DNS_ABSORB_S for t in http_at.get(h["pubid"], [])):
             continue   # el mismo uso visto también por HTTP: uno solo
-        net = h.get("asn") if h.get("origin") in ("outside", "scanner", "self", "trusted") else "dns"
+        if h.get("via") == "own":
+            net = h.get("ip")
+        else:
+            net = h.get("asn") if h.get("origin") in ("outside", "scanner", "self", "trusted") else "dns"
         groups.setdefault((h["pubid"], h.get("origin"), net), []).append(h)
     for (pubid, origin, net), hs in sorted(groups.items(), key=lambda kv: str(kv[0])):
         for ep in _episodes(hs):
-            if now - ep[-1]["at"] > ECHO_LIVE_S:
+            # lo que cuenta tu testigo pudo esperar a que este servidor volviera: vale desde que llegó
+            if now - max(h.get("rx") or 0 if h.get("via") == "own" else h["at"] for h in ep) > ECHO_LIVE_S:
                 continue
             out.append(_echo_finding(pubid, origin, net, ep, tracked.get(pubid) or {}))
     return out
 
 
 def _channel_findings(st: dict, tracked: dict, now: float) -> list[dict]:
-    out = []
-    if tracked:
+    from arx.modules import ownecho
+    out = ownecho.findings(st, tracked, now)
+    relayed = {k: t for k, t in tracked.items() if not t.get("own")}
+    if relayed:
         # H8: sin un índice fresco el canal no avisa de nada; que se sepa
-        fresh = float(st.get("fresh_at") or 0) or min((float(t.get("registered_at") or now) for t in tracked.values()),
+        fresh = float(st.get("fresh_at") or 0) or min((float(t.get("registered_at") or now) for t in relayed.values()),
                                                       default=now)
         age = now - fresh
         if age > STALE_MED_S:
@@ -1673,9 +1726,11 @@ def _channel_findings(st: dict, tracked: dict, now: float) -> list[dict]:
                                   "server (relay or authority down, a network filter, or someone holding the channel "
                                   "back). Check:  sudo arx canaries echo", when=_when(fresh)),
                         "fp_key": f"canary_echo_stale|{sev}|{int(fresh)}"})
+    if tracked:
         # H6: la llave de algún cebo ya no está o ya no es la suya; o llegan sobres nuestros que no abren. Se recalcula
-        # solo si cambió el llavero o los cebos (X25519 en Python: unos ms por cebo, en cada barrido no)
-        broken = _broken_keys(tracked)
+        # solo si cambió el llavero o los cebos (X25519 en Python: unos ms por cebo, en cada barrido no). Los del nombre
+        # propio no la necesitan para avisar: su uso lo cuenta el testigo
+        broken = _broken_keys(relayed)
         failed = st.get("rotate_failed_at")
         if failed and now - float(failed) <= ECHO_LIVE_S:   # X5: se pidió una llave nueva y no se pudo sellar
             out.append({"sev": "high", "kind": "canary_echo_key", "target": {"rotation": "failed"},
@@ -1704,9 +1759,13 @@ def _channel_findings(st: dict, tracked: dict, now: float) -> list[dict]:
             name = label({"pubid": d["pubid"], "kind": tracked[d["pubid"]].get("kind")})
             out.append({"sev": "high", "kind": "canary_echo_flooded",
                         "target": {"canary": d["pubid"][:16], "dropped": d["n"]},
-                        "detail": tr("relay flooded: {n} use(s) of {path} were not recorded", n=d["n"], path=name),
-                        "why": tr("the first uses of a bait always arrive; these came after them, while someone was "
-                                  "flooding the relay's limits. The bait is in use: treat it as an intrusion"),
+                        "detail": tr("your witness counted {n} more use(s) of {path} than it could keep", n=d["n"],
+                                     path=name) if d.get("own") else
+                        tr("relay flooded: {n} use(s) of {path} were not recorded", n=d["n"], path=name),
+                        "why": tr("the first uses of a bait always arrive; these came after them. The bait is in use: treat "
+                                  "it as an intrusion") if d.get("own") else
+                        tr("the first uses of a bait always arrive; these came after them, while someone was "
+                           "flooding the relay's limits. The bait is in use: treat it as an intrusion"),
                         "fp_key": f"canary_echo_flooded|{d['pubid'][:16]}|{d.get('day')}"})
     for h in st.get("hijacked") or []:
         if now - float(h.get("at") or 0) <= ECHO_LIVE_S:
@@ -1775,7 +1834,8 @@ def _echo_finding(pubid: str, origin: str, net, hs: list[dict], rec: dict) -> di
     else:
         story.append(tr("no access to it was seen here: the file may have left in a copy of the disk or a backup; "
                         "check Arx's log (arx log verify)"))
-    story.append(tr("used {n} time(s) from {where} between {first} and {last} UTC, with {client}{ua}", n=len(hs),
+    story.append(tr("used {n} time(s) from {where} between {first} and {last} UTC, with {client}{ua}",
+                    n=sum(h.get("n") or 1 for h in hs),
                     where=where, first=_when(first["at"]), last=_when(last["at"]), client=client, ua=ua))
     ip = last.get("ip")
     links, linked_ip = [], None
@@ -1819,7 +1879,7 @@ def _echo_finding(pubid: str, origin: str, net, hs: list[dict], rec: dict) -> di
     if origin in ("outside", "scanner", "dns") or (origin == "self" and not read_near):
         story.append(tr("change the real credentials of that account and find how the file left; then:  "
                         "sudo arx canaries rotate"))
-    target = {"canary": pubid[:16], "kind": rec.get("kind"), "origin": origin, "uses": len(hs)}
+    target = {"canary": pubid[:16], "kind": rec.get("kind"), "origin": origin, "uses": sum(h.get("n") or 1 for h in hs)}
     for f, v in (("from_ip", ip), ("asn", last.get("asn")), ("country", last.get("country"))):
         if v is not None:
             target[f] = v   # `from_ip`, no `ip`: nada automático bloquea ni comparte por un eco (doctrina)
@@ -1869,6 +1929,7 @@ def rotate(new_key: bool = False, now: float | None = None) -> dict:
                 "kid": e.get("kid"), "epoch": e.get("epoch"), "slot": e.get("slot"), "tid": e.get("tid"),
                 "pubid": e.get("pubid"), "box": e.get("box"), "path": c["path"], "kind": e.get("kind"),
                 "planted_at": c.get("planted_at"), "retired_at": now, "registered_at": e.get("registered_at"),
+                "own": e.get("own"),
                 "renew_at": e.get("renew_at"), "local": c.get("local") or []})
         cs["canaries"] = stay
         st["retired"] = [r for r in st.get("retired") or [] if now - float(r.get("retired_at") or 0) < RETIRED_KEEP_S]
@@ -1926,6 +1987,8 @@ def status_lines(cfg: dict | None = None, now: float | None = None) -> list[str]
     if st.get("last_sync"):
         lines.append(tr("  last check     {when} UTC · channel serial {serial}", when=_when(float(st["last_sync"])),
                         serial=st.get("feed_serial", "-")))
+    from arx.modules import ownecho
+    lines += ownecho.lines(st.get("own"), s["own"])
     hits = [h for h in st.get("hits") or [] if now - float(h.get("rx") or 0) <= SEEN_KEEP_S]
     lines.append(tr("  echoes (30 d)  {n}", n=len(hits)))
     for h in hits[-5:]:

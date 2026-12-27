@@ -1,5 +1,7 @@
 # Red de Arx (rc11): el relevo de los nodos hacia el NAS. Ver README.md.
 # Secreto (no va aquí ni en D1):  wrangler secret put PREFIX_KEY   (y con --env staging, el suyo)
+# 0.1.3, la segunda firma de lo publicado:   wrangler secret put RELAY_SIGN_KEY < …/arx-relay.key   (ver README, «Second
+# signature»). Sin él, el relevo sirve lo de la autoridad tal cual
 name = "arx-network"
 main = "src/index.js"
 compatibility_date = "2026-12-01"

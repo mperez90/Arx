@@ -266,6 +266,7 @@ _ENTRIES = (
     StateFile("net_strikes.json", "response", locked=True, run_overlay=True),
     StateFile("netmemory.json", "response"),
     StateFile("netnew.json", "netnew"),
+    StateFile("network_log.json", "relaylog", lock="network-log"),
     StateFile("network_peer.json", "peers"),
     StateFile("nft-migration.json", "response", lock="nft_migration"),
     StateFile("node.key", "consensus", shape="bin", kernel_guarded=True),

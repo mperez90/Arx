@@ -120,7 +120,7 @@ class PoolEntry(unittest.TestCase):
         base = {"node": "a" * 64, "x25519": "b" * 64, "asn": 1, "country": "DE", "prefix_h": "c" * 64}
         self.assertNotIn("v", jury.pool_entry(base))
         self.assertNotIn("v", jury.pool_entry({**base, "v": None}))
-        self.assertNotIn("v", jury.pool_entry({**base, "v": "azure"}))
+        self.assertNotIn("v", jury.pool_entry({**base, "v": "other"}))
         self.assertEqual(jury.pool_entry({**base, "v": "gcp"})["v"], "gcp")
         self.assertEqual(jury.pool_root([base]), jury.pool_root([{**base, "v": None}]))
 

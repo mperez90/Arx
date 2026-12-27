@@ -3205,10 +3205,12 @@ ES = {
         'esperando la llave de la autoridad (llega con los paneles firmados)',
     '{p} signs this instance; the proof goes sealed for the authority with each beat':
         '{p} firma esta instancia; la prueba va cifrada para la autoridad en cada latido',
-    'no: its provider does not sign its identity (only Google Cloud and AWS do); it takes part the same, with the '
-    'same weight':
-        'no: su proveedor no firma su identidad (solo lo hacen Google Cloud y AWS); participa igual y con el mismo '
-        'peso',
+    'the factory key of its TPM identifies this server; the proof goes sealed for the authority with each beat':
+        'la llave de fábrica de su TPM identifica este servidor; la prueba va cifrada para la autoridad en cada latido',
+    'no: its provider does not sign its identity and it has no TPM with a factory certificate; it takes part the same, '
+    'with the same weight':
+        'no: su proveedor no firma su identidad y no tiene un TPM con certificado de fábrica; participa igual y con el '
+        'mismo peso',
     'not checked yet (next beat)': 'aún sin mirar (en el próximo latido)',
     'the profile failed: {e}': 'el perfilado falló: {e}',
     'saved in {path}': 'guardado en {path}',
@@ -7076,6 +7078,8 @@ ES = {
         'llave de la red retirada por ASL',
     '  Arx network    package {serial}  ·  last check {v}':
         '  red de Arx     paquete {serial}  ·  última comprobación {v}',
+    '                 still to arrive: page(s) {pages} (what they brought before stays in force)':
+        '                 por llegar: página(s) {pages} (lo que trajeron antes sigue en vigor)',
     'signed object that is not a vaccine package: discarded':
         'objeto firmado que no es un paquete de vacunas: descartado',
     'network channel package rejected: {why}':
@@ -17784,4 +17788,130 @@ ES = {
         'una auditoría dejó en el proveedor algo que no se pudo borrar (se paga): {e}. Se vuelve a intentar solo; si sigue, bórralo en su consola',
     'this server warned about its own kernel ({what}): from inside it cannot be checked. Check its disk from here: arx witness audit {host} {how}':
         'este servidor avisó sobre su propio núcleo ({what}): desde dentro no se puede comprobar. Comprueba su disco desde aquí: arx witness audit {host} {how}',
+    # relaylog (0.1.3 · la segunda firma de la red y su registro)
+    "the Arx network's public log has two different histories at entry {n} (known here {a}, now shown {b}): someone may be showing this server a different network from the one the others see. Nothing already applied changes. Compare the entry with another of your servers (arx network status) and report it to ASL: both signed heads are kept in {path}":
+        'el registro público de la red de Arx tiene dos historias distintas en la entrada {n} (conocida aquí {a}, ahora se enseña {b}): alguien puede estar enseñando a este servidor una red distinta de la que ven los demás. Lo ya aplicado no cambia. Compara la entrada con otro de tus servidores (arx network status) y avisa a ASL: las dos cabezas firmadas quedan en {path}',
+    "the Arx network's public log does not show entries {a} to {b}, so this server cannot check that what it knew continues in what it sees now. Nothing already applied changes. Compare with another of your servers (arx network status); if they differ, report it to ASL":
+        'el registro público de la red de Arx no enseña las entradas {a} a {b}, así que este servidor no puede comprobar que lo que conocía continúa en lo que ve ahora. Lo ya aplicado no cambia. Compáralo con otro de tus servidores (arx network status); si no coinciden, avisa a ASL',
+    "it lacks the relay's signature, required since {date}":
+        'le falta la firma del relevo, exigida desde el {date}',
+    "the network's public log shows two histories":
+        'el registro público de la red enseña dos historias',
+    "the relay's own data does not back it":
+        'los datos del propio relevo no lo sostienen',
+    "the relay's signature is not valid":
+        'la firma del relevo no es válida',
+    'relay key revoked by ASL':
+        'llave del relevo revocada por ASL',
+    'two different histories at entry {n}: see arx status':
+        'dos historias distintas en la entrada {n}: mira arx status',
+    'not seen yet':
+        'aún no visto',
+    'entry {n} ({h}), checked {t}':
+        'entrada {n} ({h}), comprobada {t}',
+    'two signatures required':
+        'dos firmas exigidas',
+    'two signatures required from {date}':
+        'dos firmas exigidas desde el {date}',
+    '{n} stretch(es) still to check':
+        '{n} tramo(s) por comprobar',
+    '  public log     {v}':
+        '  registro       {v}',
+    "this server and {other} see two different histories of the Arx network's public log (entry {n}): someone may be showing one of them a different network. What they had applied does not change. Compare arx network status on both and report it to ASL":
+        'este servidor y {other} ven dos historias distintas del registro público de la red de Arx (entrada {n}): alguien puede estar enseñando a uno de ellos una red distinta. Lo que ya habían aplicado no cambia. Compara arx network status en los dos y avisa a ASL',
+    # los cebos con un nombre del dominio del cliente (0.1.3)
+    'baits with a name of your domain, heard by your witness: set the zone (account), off, or check it now':
+        'cebos con un nombre de tu dominio, que oye tu testigo: poner la zona (cuenta), off, o comprobarla ahora',
+    'Not a domain name: {v}':
+        'No es un nombre de dominio: {v}',
+    'Nothing changed: baits only get a name that works.':
+        'No ha cambiado nada: los cebos solo llevan un nombre que funciona.',
+    '✓ new baits no longer carry a name of your domain (the old ones keep listening)':
+        '✓ los cebos nuevos ya no llevan un nombre de tu dominio (los de antes siguen escuchando)',
+    '✓ new baits carry a name under {zone}':
+        '✓ los cebos nuevos llevan un nombre de {zone}',
+    'your witness':
+        'tu testigo',
+    '  own name       {zone} → {addr} · witness {who} · checked {when} UTC':
+        '  nombre propio  {zone} → {addr} · testigo {who} · comprobado {when} UTC',
+    '  its baits      {kinds}':
+        '  sus cebos      {kinds}',
+    '  own name       no (arx canaries own-zone <zone>: baits with a name of your domain)':
+        '  nombre propio  no (arx canaries own-zone <zona>: cebos con un nombre de tu dominio)',
+    '  own name       {zone} · not checked yet':
+        '  nombre propio  {zone} · sin comprobar todavía',
+    '  own name       ⚠ {zone} does not work: {reason}':
+        '  nombre propio  ⚠ {zone} no funciona: {reason}',
+    '  ⚠ without it   {kinds}: port(s) {ports} of the witness do not answer':
+        '  ⚠ sin él       {kinds}: el puerto o puertos {ports} del testigo no contestan',
+    '  ⚠ {addr} is a private address: only uses from inside your network will be seen':
+        '  ⚠ {addr} es una dirección privada: solo se verán los usos desde dentro de tu red',
+    'the name of your echo baits ({zone}) has not worked for {h} h':
+        'el nombre de tus cebos con eco ({zone}) lleva {h} h sin funcionar',
+    '{n} bait(s) carry it, and a use of them would not reach you: {reason}. Arx tries again on its own; to check now:  sudo arx canaries own-zone':
+        '{n} cebo(s) lo llevan, y su uso no te llegaría: {reason}. Arx lo vuelve a intentar solo; para comprobarlo ahora:  sudo arx canaries own-zone',
+    'nobody from outside has reached port(s) {ports} of your witness in {d} days':
+        'nadie de fuera ha llegado al puerto o puertos {ports} de tu testigo en {d} días',
+    "this server reaches them, but an open port on the internet gets visits every day: the witness's firewall probably lets in only some addresses, and a use of a bait from another machine would not be heard. Open them to everyone on {addr}":
+        'este servidor sí llega, pero un puerto abierto en internet recibe visitas a diario: seguramente el cortafuegos del testigo solo deja entrar a algunas direcciones, y el uso de un cebo desde otra máquina no se oiría. Ábrelos para todos en {addr}',
+    'The echo is busy with another round: try again in a minute':
+        'El eco está ocupado con otra vuelta: prueba de nuevo en un minuto',
+    'this server has no witness, and it is the witness that listens for these baits. Pair one:  arx witness add':
+        'este servidor no tiene testigo, y es el testigo quien oye estos cebos. Empareja uno:  arx witness add',
+    'the witness {who} does not answer: check that it is running and reachable from here (arx witness status)':
+        'el testigo {who} no contesta: mira que esté en marcha y que se llegue a él desde aquí (arx witness status)',
+    'the witness {who} does not show the certificate it was paired with: check it is yours before anything else (arx witness status)':
+        'el testigo {who} no enseña el certificado con el que se emparejó: antes que nada, comprueba que es el tuyo (arx witness status)',
+    'the witness {who} did not accept the request: check it with  arx witness test':
+        'el testigo {who} no aceptó la petición: compruébalo con  arx witness test',
+    'the witness {who} no longer knows this server: pair it again (arx witness pair there, arx witness add here)':
+        'el testigo {who} ya no conoce este servidor: vuelve a emparejarlo (arx witness pair allí, arx witness add aquí)',
+    "the key that signs for the witness is held by Arx's gate and it did not sign: start Arx (systemctl start arx) and try again":
+        'la llave que firma para el testigo la guarda el gate de Arx y no firmó: arranca Arx (systemctl start arx) y prueba de nuevo',
+    'the witness {who} runs an earlier Arx that cannot listen for baits: update Arx there':
+        'el testigo {who} tiene un Arx anterior que no sabe escuchar cebos: actualiza Arx allí',
+    'the witness {who} is not listening for baits: on it, run  arx witness echo on':
+        'el testigo {who} no está escuchando cebos: en él, ejecuta  arx witness echo on',
+    'the witness {who} could not open any of its ports: on it, run  arx witness echo status':
+        'el testigo {who} no pudo abrir ninguno de sus puertos: en él, ejecuta  arx witness echo status',
+    '{name} does not resolve: in the DNS of your domain, point *.{zone} to the address of the witness ({ip})':
+        '{name} no resuelve: en el DNS de tu dominio, apunta *.{zone} a la dirección del testigo ({ip})',
+    "*.{zone} leads to {addr}, but port(s) {ports} do not answer there: open them in the witness's firewall, to everyone":
+        '*.{zone} lleva a {addr}, pero allí no contestan los puertos {ports}: ábrelos para todos en el cortafuegos del testigo',
+    '*.{zone} leads to {addr}, and something answers there, but it is not the witness {who}: correct the DNS entry (or the port forwarding) so it reaches the witness':
+        '*.{zone} lleva a {addr} y allí contesta algo, pero no es el testigo {who}: corrige la entrada del DNS (o el reenvío de puertos) para que llegue al testigo',
+    '▸ The witness listens for the baits of its servers':
+        '▸ El testigo escucha los cebos de sus servidores',
+    "  1. open those ports in this machine's firewall, to everyone":
+        '  1. abre esos puertos para todos en el cortafuegos de esta máquina',
+    '  2. in the DNS of your domain, one entry:  *.echo.example.com → the public address of this machine':
+        '  2. en el DNS de tu dominio, una entrada:  *.eco.ejemplo.com → la dirección pública de esta máquina',
+    '  3. on each server:  sudo arx canaries own-zone echo.example.com':
+        '  3. en cada servidor:  sudo arx canaries own-zone eco.ejemplo.com',
+    'Not valid: --port takes {names} and a port from 1024 up, or off (--port es=9201, --port git=off)':
+        'No vale: --port admite {names} y un puerto desde el 1024, u off (--port es=9201, --port git=off)',
+    '▸ The witness does not listen for baits (arx witness echo on)':
+        '▸ El testigo no escucha cebos (arx witness echo on)',
+    '  ⚠ the witness service is not running with this yet: systemctl restart arx-witness':
+        '  ⚠ el servicio del testigo aún no está en marcha con esto: systemctl restart arx-witness',
+    'someone used the credentials of a bait of this server ({kind} · {id}) from {ip} ({client}): they were read there and taken away. Look on that server for who read it (sudo arx canaries echo) and treat it as broken into':
+        'alguien usó las credenciales de un cebo de este servidor ({kind} · {id}) desde {ip} ({client}): se leyeron allí y se las llevaron. Mira en ese servidor quién lo leyó (sudo arx canaries echo) y trátalo como intervenido',
+    'the credentials of a bait of this server ({kind} · {id}) were used from the server itself ({ip}, {client}): someone on it is trying what they find. Look there: sudo arx canaries echo':
+        'las credenciales de un cebo de este servidor ({kind} · {id}) se usaron desde el propio servidor ({ip}, {client}): alguien dentro está probando lo que encuentra. Míralo allí: sudo arx canaries echo',
+    'a bait of this server ({kind} · {id}) was used from {ip} ({client}), a source you trust':
+        'un cebo de este servidor ({kind} · {id}) se usó desde {ip} ({client}), un origen de tu confianza',
+    'Two services cannot share a port. Nothing changed.':
+        'Dos servicios no pueden compartir puerto. No ha cambiado nada.',
+    'could not open: {e}':
+        'no se pudo abrir: {e}',
+    'waiting for the witness service':
+        'esperando al servicio del testigo',
+    'your witness counted {n} more use(s) of {path} than it could keep':
+        'tu testigo contó {n} uso(s) de {path} más de los que pudo guardar',
+    'the first uses of a bait always arrive; these came after them. The bait is in use: treat it as an intrusion':
+        'los primeros usos de un cebo llegan siempre; estos vinieron después. El cebo se está usando: trátalo como una intrusión',
+    'listen here for the baits that carry a name of your domain (arx canaries own-zone, on each server)':
+        'escuchar aquí los cebos que llevan un nombre de tu dominio (arx canaries own-zone, en cada servidor)',
+    'another port for a service (pg, es, s3, kube, npm, git), or off; repeat for several':
+        'otro puerto para un servicio (pg, es, s3, kube, npm, git), u off; repítelo para varios',
 }

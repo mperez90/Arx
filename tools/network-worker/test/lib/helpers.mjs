@@ -53,9 +53,14 @@ export function makeEnv(over = {}) {
   return { DB: new D1(), NET: "lab", NAS_PUBKEY: "", PREFIX_KEY, ...over };
 }
 
+// `run(petición)` envuelve cada una: así las mide bench/cpu.mjs sin contar lo que cuesta prepararlas
+export const probe = { run: null };
+
 export async function call(env, req, now = NOW) {
-  const res = await handle(req, env, {}, now);
-  return { status: res.status, body: await res.json(), headers: res.headers };
+  const answer = () => handle(req, env, {}, now);
+  const res = await (probe.run ? probe.run(answer) : answer());
+  const text = (res.headers.get("content-type") || "").startsWith("text/plain");
+  return { status: res.status, body: await (text ? res.text() : res.json()), headers: res.headers };
 }
 
 export async function post(env, path, obj, kp, opts = {}) {

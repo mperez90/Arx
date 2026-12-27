@@ -347,6 +347,30 @@ test("healthchecks: caído solo mientras calla, y en marcha en cada contacto", a
   assert.deepEqual(paths(), []);
 });
 
+test("una base que ya trae el canal de un servidor lo une en su primer contacto", async () => {
+  net();
+  const env = env1();
+  const [b, c] = [await box(), await box("c2")];
+  for (const x of [b, c]) await x.beat(env, NOW);
+  await setUrl(env, b, NOW, HC);
+  await setUrl(env, c, NOW);
+  const rows = env.DB.db.prepare("SELECT node, owner, box, at FROM life_alerts").all();
+  const next = async (over) => {
+    const e = env1(over);
+    for (const r of rows) e.DB.db.prepare("INSERT INTO life_alerts VALUES (?, ?, ?, ?)").run(r.node, r.owner, r.box, r.at);
+    out = [];
+    const said = [];
+    for (const x of [b, c]) said.push((await x.beat(e, NOW + 600)).body.alerts);
+    await b.beat(e, NOW + 900);
+    return [said, paths(), e.DB.db.prepare("SELECT owner, ping FROM life ORDER BY node").all().map((r) => ({ ...r }))];
+  };
+  const [said, calls, lives] = await next();
+  assert.deepEqual([said, calls], [[true, true], ["/uuid-1"]]);
+  assert.deepEqual(lives.map((r) => r.owner).sort(), rows.map((r) => r.owner).sort());
+  const [other, none] = await next({ ALERT_KEY: "z".repeat(40) });       // con otro secreto no se abre: hay que darlo otra vez
+  assert.deepEqual([other, none], [[false, false], []]);
+});
+
 test("un silencio que no salió no se dice cuando el servidor ya ha vuelto", async () => {
   net();
   const env = env1();

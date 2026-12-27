@@ -32,7 +32,17 @@ export function hex(bytes) {
 
 // Base64 estricto (como `b64decode(validate=True)`): sin espacios ni relleno de más. null si no lo es.
 export function b64decode(s) {
-  if (typeof s !== "string" || !B64.test(s)) return null;
+  if (typeof s !== "string") return null;
+  if (Uint8Array.fromBase64) {
+    try {
+      const out = Uint8Array.fromBase64(s, { lastChunkHandling: "strict" });
+      // con espacios por medio salen menos bytes de los que dice la longitud
+      return out.length === (s.length / 4) * 3 - (s.endsWith("==") ? 2 : s.endsWith("=") ? 1 : 0) ? out : null;
+    } catch {
+      return null;
+    }
+  }
+  if (!B64.test(s)) return null;
   const bin = atob(s);
   const out = new Uint8Array(bin.length);
   for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
@@ -127,8 +137,8 @@ export async function openEnvelope(body, env, ctx, now, signer = "node", only = 
 
 // 0.1.2 · lim-confianza (L3-3): abre un objeto firmado como `consensus.seal` ({payload, sig}) con una llave concreta, sin
 // las reglas de un sobre de petición (ctx, net, at): lo firmado por la maestra o por la autoridad dentro de lo que se
-// publica. null si la firma no es de esa llave o no se entiende.
-export async function unsealWith(sealed, pubHex) {
+// publica. null si la firma no es de esa llave o no se entiende. En `more`, si se da, quedan los bytes firmados.
+export async function unsealWith(sealed, pubHex, more = null) {
   if (!isObj(sealed) || typeof sealed.payload !== "string" || !HEX128.test(sealed.sig || "") || !HEX64.test(pubHex || "")) {
     return null;
   }
@@ -138,6 +148,7 @@ export async function unsealWith(sealed, pubHex) {
   if (!bytes || !(await verify(pub, unhex(sealed.sig), bytes))) return null;
   try {
     const obj = JSON.parse(utf8(bytes));
+    if (more) more.bytes = bytes;
     return isObj(obj) ? obj : null;
   } catch {
     return null;

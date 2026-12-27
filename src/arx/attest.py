@@ -1,7 +1,7 @@
 """Arx · attest: el «nodo verificado» de la red de Arx (rc12), solo con la biblioteca estándar.
 
 Lo que un nodo declara de sí mismo no prueba nada: quien monta una red ficticia es root en sus máquinas y Arx es código
-abierto. Lo que sí prueba algo es una firma de un tercero que el nodo no puede falsificar. Dos proveedores la dan:
+abierto. Lo que sí prueba algo es una firma de un tercero que el nodo no puede falsificar. La dan:
 
   · Google Cloud: el servidor de metadatos entrega un token JWT (RS256) firmado por Google con el destinatario que se
     le pida y una vida de una hora. Arx pide como destinatario «arx-network:<red>:<llave del nodo>»: el token solo
@@ -9,11 +9,12 @@ abierto. Lo que sí prueba algo es una firma de un tercero que el nodo no puede 
   · AWS: el documento de identidad de la instancia (región, id de instancia, cuenta) con su firma RSA-SHA256, que se
     comprueba con el certificado público de AWS de su región. No lleva destinatario ni fecha: lo protege la unicidad
     (una instancia, un nodo) y la coherencia con la red desde la que llega.
+  · Azure, Oracle Cloud, Alibaba Cloud y, en un servidor propio, la llave de fábrica de su TPM: en attest_x509.
 
 Este módulo solo juzga (lo usa la autoridad del NAS, que es quien recibe la prueba cifrada para ella): firma, quién la
 pide, frescura, y coherencia con lo que ve Cloudflare (el ASN del proveedor y el país de la región). El resultado:
 
-  · verified    firma buena y coherente: el nodo es una instancia real de ese proveedor en ese país.
+  · verified    firma buena y coherente: el nodo es una instancia real de ese proveedor en ese país (o un TPM real).
   · unverified  sin prueba, o con una prueba buena que no cuadra con la red (una VPN, la geolocalización de una IP de
                 nube que falla): no se excluye a nadie por eso; la verificación no da más peso en el sorteo.
   · invalid     firma falsa o manipulada, o un token para otro nodo: eso es mentir, y el nodo no es elegible.
@@ -31,6 +32,8 @@ import re
 
 # ── RSA PKCS#1 v1.5 (RFC 8017, 8.2.2) ────────────────────────────────────────
 _DIGESTINFO = {"sha256": bytes.fromhex("3031300d060960864801650304020105000420"),
+               "sha384": bytes.fromhex("3041300d060960864801650304020205000430"),
+               "sha512": bytes.fromhex("3051300d060960864801650304020305000440"),
                "sha1": bytes.fromhex("3021300906052b0e03021a05000414")}
 
 
@@ -215,7 +218,7 @@ PROVIDER_ASNS = {
     "gcp": {396982, 15169, 19527, 139070, 139190},
     "aws": {16509, 14618, 8987, 38895, 39111, 7224, 10124, 17493, 9059, 135630, 58588},
 }
-PROVIDERS = ("aws", "gcp")
+PROVIDERS = ("aws", "gcp", "azure", "oracle", "alibaba", "tpm")      # los cuatro últimos, en attest_x509
 
 
 def _inst(provider: str, *parts: str) -> str:
@@ -229,13 +232,17 @@ def _result(state: str, provider: str | None = None, country: str | None = None,
 
 
 def assess(att, net: str, node: str, beat_at: int, asn, country, jwks: dict | None = None,
-           aws_certs: dict | None = None) -> dict:
+           aws_certs: dict | None = None, trust=None) -> dict:
     """El juicio de la prueba de un nodo, desde su último latido (`beat_at`, lo que firmó) y lo que Cloudflare vio de
-    su conexión (`asn`, `country`). `att`: {"p": "gcp", "t": token} o {"p": "aws", "doc": texto, "sig": base64}."""
+    su conexión (`asn`, `country`). `att`: {"p": "gcp", "t": token} o {"p": "aws", "doc": texto, "sig": base64}.
+    Las de Azure, Oracle, Alibaba y TPM las juzga attest_x509 con `trust` (su Trust)."""
     if att is None:
         return _result("unverified", why="none")
     if not isinstance(att, dict) or att.get("p") not in PROVIDERS:
         return _result("invalid", why="shape")
+    if att["p"] not in ("gcp", "aws"):
+        from arx import attest_x509
+        return attest_x509.assess(att, net, node, beat_at, asn, country, trust)
     if att["p"] == "gcp":
         verdict, claims = jwt_claims(att.get("t"), jwks or {})
         if verdict == "unknown_key":

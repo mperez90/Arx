@@ -1762,7 +1762,7 @@ Las claves:
 | `log_keep_compact_mb` | 0–65536 | 256 | MiB de ficheros compactados del registro de incidentes que se guardan (sus incidentes graves); 0 borra enteros los ficheros viejos |
 | `log_keep_days` | 0–3650 | 0 | días que se guarda un fichero apartado del registro de incidentes; 0 no borra ninguno por su edad |
 | `log_keep_files` | 1–240 | 12 | ficheros apartados del registro de incidentes que se guardan enteros |
-| `network.attest` | auto / off | auto | enviar la prueba firmada por la nube de esta instancia (nodo verificado) cuando la haya |
+| `network.attest` | auto / off | auto | enviar la prueba firmada por la nube de esta instancia, o por su TPM (nodo verificado) cuando la haya |
 | `network.max_reviews_day` | 0–100 | 10 | como mucho, cuántas revisiones al día para la red de Arx (como jurado) |
 | `network.share_samples` | off / elf / all | elf | qué muestras en cuarentena comparte un informe, cifradas, con sus jurados |
 | `observe_only` | true / false | false | modo de prueba: nada automático, ni siquiera lo inequívoco |
@@ -1774,6 +1774,7 @@ Las claves:
 | `ransomware.canaries` | true / false | true | ficheros cebo que un cifrador encuentra primero |
 | `ransomware.canary_max_dirs` | 10–5000 | 500 | como mucho, cuántos directorios reciben un cebo |
 | `canaries.echo` | true / false | true | canarios con eco externo (11.1.1) |
+| `canaries.own_zone` | nombre de dominio | — | cebos con eco con un nombre de tu dominio, que oye tu testigo (`arx canaries own-zone`, 11.1.1) |
 | `canaries.trust` | lista de `AS…` / redes | [] | orígenes tuyos cuyos ecos de canarios son medios (`arx canaries trust`) |
 | `canaries.known_readers` | lista de rutas de programas | [] | programas tuyos (un respaldo) cuyas lecturas de la llave de los canarios no avisan (`arx canaries known-reader`) |
 | `ransomware.kernel_brake` | auto / off | auto | el freno del núcleo que le niega toda escritura a un cifrador (bpf-lsm) |
@@ -3274,6 +3275,7 @@ sudo arx canaries rotate                         # tokens nuevos; los cebos viej
 sudo arx canaries rotate --new-key               # también llave nueva (si pudieron leer el estado)
 sudo arx canaries trust AS64512                  # un escáner de secretos tuyo: sus ecos son medios (pide tu cuenta)
 sudo arx canaries known-reader /usr/bin/restic   # un respaldo tuyo que lee la llave de los canarios: sin aviso (pide tu cuenta)
+sudo arx canaries own-zone eco.ejemplo.com       # cebos con un nombre de tu dominio, que oye tu testigo (pide tu cuenta)
 ```
 
 **Qué se planta, sin romper nada tuyo.** Un cebo con eco por sitio (el home de cada usuario y `/root`), en turno:
@@ -3296,6 +3298,31 @@ del disco, un respaldo o el registro de eventos no dicen qué ficheros son cebos
 como cualquier fichero). `sudo arx canaries list` dice qué fichero es cada id. Un eco lleva la hora, la red (número y nombre del AS), el país y la IP de quien usó la
 credencial, el tipo de cliente, su agente de usuario (100 caracteres) y el método; nada más. Se sella al llegar: ni la
 base del relevo ni la autoridad lo tienen nunca en claro.
+
+**Cebos con un nombre de tu dominio.** De serie, la dirección de un cebo es de la zona del eco de la red de Arx. Si tienes un
+testigo (sección 11.9), los cebos pueden llevar un nombre de tu propio dominio y es tu testigo quien los oye: el nombre
+parece el de otra máquina tuya y no sale en ninguna lista pública, el uso te llega sin pasar por el relevo, y no hay
+nada que pagar ni cuenta que abrir. Tres pasos, una vez:
+
+1. En el testigo: `sudo arx witness echo on`. Abre el puerto habitual de cada servicio: 5432 (PostgreSQL), 9200
+   (Elasticsearch), 9000 (S3), 6443 (Kubernetes), 4873 (npm) y 8443 (Git). Ábrelos para todos en su cortafuegos. Si la
+   máquina ya usa alguno, `--port es=9201` lo cambia y `--port git=off` deja fuera ese servicio.
+2. En el DNS de tu dominio, una entrada: `*.eco.ejemplo.com` → la dirección pública del testigo. Cada cebo usa un nombre
+   debajo de ella; ninguno tiene entrada propia.
+3. En cada servidor: `sudo arx canaries own-zone eco.ejemplo.com`. Arx comprueba antes todo el camino (pregunta al DNS
+   por un nombre que nadie ha usado, llama a cada puerto y confirma que quien contestó es tu testigo, por una palabra que
+   solo saben los dos). Si falta algo, dice qué, y no cambia nada. Si todo está bien, rota los cebos.
+
+`sudo arx canaries own-zone` sin nombre lo comprueba ahora y enseña el estado; `own-zone off` vuelve a la zona de la
+red. Arx repite la comprobación cada 6 horas. Si el nombre deja de funcionar, los cebos nuevos vuelven a la zona de la
+red hasta que funcione otra vez, y Arx te dice qué falló y cómo arreglarlo (`canary_echo_stale`: medio a las 6 horas,
+alto a las 24). Un servicio cuyo puerto no contesta recibe su cebo de la zona de la red. Los cebos ya plantados siguen
+escuchando, también después de rotar.
+
+El testigo contesta lo que ese servicio contestaría a una credencial que no vale, y apunta la hora, la dirección, el
+tipo de cliente y su agente de usuario. También avisa él, por sus propios canales, así que el uso te llega aunque el
+servidor esté caído. De cada cebo solo guarda un resumen, el tipo y parte de su número público: ni su sitio ni sus
+credenciales. En `canaries.trust`, usa redes (`203.0.113.0/24`) para estos cebos.
 
 **Gravedad.**
 
@@ -3332,7 +3359,7 @@ El relevo guarda los ecos 7 días.
 
 Configuración: `canaries.echo` (true/false, por defecto true) lo apaga; `canaries.trust` (lista de `AS…` o redes no
 más anchas que un /16 o un /32 de IPv6); `canaries.known_readers` (programas, por su ruta completa: `arx canaries
-known-reader`);
+known-reader`); `canaries.own_zone` (un nombre de tu dominio: `arx canaries own-zone`);
 `canaries.echo_zone`, `canaries.echo_url` y `canaries.echo_pow_bits` son solo para un laboratorio.
 
 ### 11.2 `arx scan`: ¿es malicioso este fichero?
@@ -3473,20 +3500,25 @@ jurados sean diversos, el relevo (un Worker de Cloudflare) guarda el proveedor d
 con llave de su rango /16, nunca la dirección entera. Oposición y retirada: el contacto de `SECURITY.md`.
 
 **Nodo verificado.** Lo que un host dice de sí mismo no prueba nada: quien monta una red ficticia es root en esas
-máquinas y Arx es código abierto. Una firma de un tercero, sí. En Google Cloud y AWS el proveedor firma la identidad
-de cada instancia (Google: un token de identidad para el destinatario `arx-network:<red>:<llave del nodo>`, válido una
-hora; AWS: el documento de identidad de la instancia y su firma RSA, comprobada con el certificado de AWS de su
-región). Con `network.attest` en `"auto"` (por defecto), un host que participa pide esa prueba a su propio servidor de
-metadatos en cada latido y la manda **cifrada para la autoridad de la red** (el relevo solo ve texto cifrado). La
-autoridad guarda solo lo que concluye: el proveedor, el país y un resumen del id de la instancia; nunca el token, la
-cuenta, el proyecto ni el nombre de la máquina. Un nodo está *verificado* cuando la firma es buena, el proveedor es
-aquel desde el que Cloudflare lo ve conectarse y la región está en el país que ve Cloudflare; una instancia verifica
-un solo nodo. Un nodo verificado **no tiene más peso** en el sorteo: el peso premiaría alquilar máquinas en la nube
-(la forma más barata de falsificar muchos hosts) y concentraría los jurados en dos proveedores. Se muestra en cada
-jurado de un panel, así cada host ve cuántos de los que confirmaron estaban verificados. Un nodo que presenta una
-prueba falsificada, o hecha para otro nodo, no puede informar ni juzgar. Los hosts de otros sitios (Hetzner, OVH, tu
-propio hardware) participan exactamente igual que antes. `arx network status` dice qué
-manda tu host.
+máquinas y Arx es código abierto. Una firma de un tercero, sí. En Google Cloud, AWS, Azure, Oracle Cloud y Alibaba Cloud
+el proveedor firma la identidad de cada instancia (Google: un token de identidad para el destinatario
+`arx-network:<red>:<llave del nodo>`, válido una hora; AWS: el documento de identidad de la instancia y su firma RSA,
+comprobada con el certificado de AWS de su región; Azure y Alibaba: un documento firmado que lleva un número sacado de
+este nodo y este latido; Oracle: el certificado de la instancia y una firma hecha con su llave, que no sale de la
+máquina). Donde nadie firma nada, vale el certificado que el fabricante grabó en el TPM del servidor: la autoridad deja
+un reto que solo ese chip puede abrir. Con `network.attest` en `"auto"` (por defecto), un host que participa pide esa
+prueba a su propio servidor de metadatos en cada latido y la manda **cifrada para la autoridad de la red** (el relevo
+solo ve texto cifrado). La autoridad guarda solo lo que concluye: el proveedor, el país y un resumen del id de la
+instancia; nunca el token, la cuenta, el proyecto, el certificado del TPM ni el nombre de la máquina. En Oracle Cloud,
+cuando la autoridad necesita las raíces de tu región, el host habla además con el servicio de identidad de Oracle
+(`auth.<región>.oraclecloud.com`). Un nodo está *verificado* cuando la firma es buena, el proveedor es aquel desde el
+que Cloudflare lo ve conectarse y la región está en el país que ve Cloudflare (con un TPM, cuando el chip contesta a su
+reto); una instancia, o un chip, verifica un solo nodo. Un nodo verificado **no tiene más peso** en el sorteo: el peso
+premiaría alquilar máquinas en la nube (la forma más barata de falsificar muchos hosts) y concentraría los jurados en
+unos pocos proveedores. Se muestra en cada jurado de un panel, así cada host ve cuántos de los que confirmaron estaban
+verificados. Un nodo que presenta una prueba falsificada, o hecha para otro nodo, no puede informar ni juzgar. Los hosts
+de otros sitios sin TPM (Hetzner, OVH, tu propio hardware) participan exactamente igual que antes. `arx network status`
+dice qué manda tu host.
 
 Un host informa desde el proveedor y el país desde los que lleva 7 días o más enviando latidos (un informe desde
 otro sitio se rechaza).
@@ -3759,6 +3791,7 @@ sudo arx witness install                     # servicio arx-witness en el puerto
 sudo arx witness pair                        # un código de un solo uso (15 min) y la orden exacta para el servidor
 sudo arx witness agents                      # los servidores que vigila y su último latido
 sudo arx witness verify <servidor>           # comprobar su copia del registro de ese servidor, desde el ancla
+sudo arx witness echo on                     # oír también los cebos con un nombre de tu dominio (sección 11.1.1)
 ```
 
 En cada servidor a proteger:
@@ -5033,7 +5066,7 @@ superadmin. En un servidor todavía sin cuentas, `sudo arx setup` pone una palab
 | `arx config` | `show [--all]`, `keys`, `get <clave>`, `set <clave> <valor>`, `unset <clave>`, `tree-budget <árbol> <n\|auto>`, `--json` | toda la configuración por consola (sección 7.11) |
 | `arx remote` | `status`, `init`, `add <nombre> --key\|--key-file … [--trusted] [--breakglass]`, `remove <id>`, `enable <id>`, `cancel <id>`, `queue`, `log`, `off` | administrar Arx desde otra terminal por SSH (sección 11.19) |
 | `arx verify-disk` | `[<disco>] [--manifest F] [--make-manifest F] [--view] [--json]` | el disco comprobado desde fuera del servidor (sección 11.18) |
-| `arx canaries` | `plant [--in <dir>]…`, `list`, `check`, `echo`, `rotate [--new-key]`, `trust <AS\|CIDR>`, `known-reader <path>`, `baits [place\|remove]` | señuelos (con eco externo); cebos contra ransomware |
+| `arx canaries` | `plant [--in <dir>]…`, `list`, `check`, `echo`, `rotate [--new-key]`, `trust <AS\|CIDR>`, `known-reader <path>`, `own-zone [<zona>\|off]`, `baits [place\|remove]` | señuelos (con eco externo); cebos contra ransomware |
 | `arx scan` | `<ruta>` | análisis estático, nunca ejecuta el fichero |
 | `arx forensics` | `--since <iso>`, `--verify <ruta>`, `--indicators` | informe sellado |
 | `arx vaccines` | `list`, `update`, `remove <id>` | vacunas firmadas |
@@ -5046,7 +5079,7 @@ superadmin. En un servidor todavía sin cuentas, `sudo arx setup` pone una palab
 | `arx telemetry` | `status`, `show`, `enable`, `disable`, `send`, `ask` | programa de mejora |
 | `arx license` | `activate [--key-stdin]`, `status`, `deactivate` | licencia |
 | `arx fleet` | `enroll --console <URL> [--token-stdin]`, `status`, `sync` | consola de flota (Business) |
-| `arx witness` | `add <URL> --pin <sha256> --key <llave> [--code-stdin] [--name N]`, `remove <url\|nombre>`, `status`, `test`, `deadman [<URL>] [--fail <URL>] [--off]`, `alerts [<URL>\|telegram\|test\|off] [--type webhook\|ntfy\|healthchecks]`, `life [<enlace>]`, `pause <30m\|2h> [--reason …] \| --end`, `install [--listen IP:PUERTO]`, `serve`, `pair [--url <URL>]`, `agents`, `verify <servidor>`, `audit <servidor> [--disk RUTA] [--fetch ORDEN] [--undo ORDEN] [--hetzner ID] [--from CIDR] [--yes] [--weekly] [--auto] [--now] [--off] [--reboot [--hard]] [--reboot-with ORDEN] [--json]` | testigo externo (secciones 11.9 y 11.18) |
+| `arx witness` | `add <URL> --pin <sha256> --key <llave> [--code-stdin] [--name N]`, `remove <url\|nombre>`, `status`, `test`, `deadman [<URL>] [--fail <URL>] [--off]`, `alerts [<URL>\|telegram\|test\|off] [--type webhook\|ntfy\|healthchecks]`, `life [<enlace>]`, `pause <30m\|2h> [--reason …] \| --end`, `install [--listen IP:PUERTO]`, `serve`, `pair [--url <URL>]`, `agents`, `verify <servidor>`, `echo [on\|off\|status] [--port <servicio>=<puerto\|off>]…`, `audit <servidor> [--disk RUTA] [--fetch ORDEN] [--undo ORDEN] [--hetzner ID] [--from CIDR] [--yes] [--weekly] [--auto] [--now] [--off] [--reboot [--hard]] [--reboot-with ORDEN] [--json]` | testigo externo (secciones 11.9 y 11.18) |
 | `arx log` | `verify [--anchor <id:época:llave>] [--file <ruta>]`, `anchor` | el registro de incidentes sellado (sección 11.10) |
 | `arx vulns` | `list`, `on`, `off`, `update`, `review`, `apply`, `undo` | vulnerabilidades conocidas: explotadas, expuestas, instalables; una revisión de seguridad con tu modelo (sección 11.17) |
 | `arx protect` | `status`, `on`, `off`, `unlock [--minutes N]`, `lock`, `tree-accept <árbol>`, `hibernate allow\|ask` | autoprotección: nadie para Arx sin una cuenta (sección 11.16) |

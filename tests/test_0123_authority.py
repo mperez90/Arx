@@ -30,13 +30,14 @@ sys.path.insert(0, os.path.join(HERE, "..", "src"))
 sys.path.insert(0, os.path.join(HERE, "..", "tools", "network"))
 
 import authority  # noqa: E402
+import overrule  # noqa: E402
 
 from arx import consensus, ed25519, jury  # noqa: E402
 
 DAY, HOUR = 86400, 3600
 # lo que el relevo publica: los tres de siempre y las páginas 1…256 de los paneles y de la piscina, sin ceros a la izquierda
 PUBLISHED_NAME = re.compile(r"network\.json|network-panels\.json|network-pool\.json|"
-                            r"network-(?:panels|pool)-(?:[1-9]|[1-9][0-9]|1[0-9][0-9]|2[0-4][0-9]|25[0-6])\.json")
+                            r"network-(?:panels-|pool-|(?!1\.))(?:[1-9]|[1-9][0-9]|1[0-9][0-9]|2[0-4][0-9]|25[0-6])\.json")
 T0 = 1_766_000_000 - 1_766_000_000 % DAY + 12 * HOUR      # mediodía UTC
 NOWHERE = lambda *a, **k: []  # noqa: E731 - las pruebas no resuelven nombres
 
@@ -49,6 +50,7 @@ MASTER = secret("master")
 MASTER_PUB = ed25519.public_key(MASTER).hex()
 NAS = secret("nas")
 NAS_PUB = ed25519.public_key(NAS).hex()
+REVIEWER = secret("reviewer")
 
 
 class Node:
@@ -81,6 +83,7 @@ class Relay:
         self.seq = {"nodes": 0, "reports": 0, "votes": 0, "samples": 0}
         self.limit, self.requests = None, []
         self.published, self.uploads, self.publish_fails = {}, [], False
+        self.prepared: list = []              # (índice, trozo) que se le pidió comprobar antes de publicarlo
         self.fail_names: set = set()          # nombres que el relevo rechaza (los demás suben)
 
     def _next(self, table):
@@ -108,7 +111,7 @@ class Relay:
         if self.publish_fails:
             raise urllib.error.HTTPError(url, 500, "no", {}, io.BytesIO(b"boom"))
         body = request["body"].encode()
-        assert envelope["node"] == request["node"] == NAS_PUB and request["ctx"] == "arx-publish-v1"
+        assert envelope["node"] == request["node"] == NAS_PUB and request["ctx"] in ("arx-publish-v1", "arx-put-v1")
         assert request["net"] == self.net and PUBLISHED_NAME.fullmatch(request["name"]), request["name"]
         assert request["sha256"] == hashlib.sha256(body).hexdigest() and abs(request["at"] - self.clock()) <= 300
         assert len(body) <= 1_900_000, "the real relay answers 413"
@@ -122,10 +125,19 @@ class Relay:
         return b'{"ok": true}'
 
     def post(self, url: str, body: bytes) -> bytes:
-        envelope = json.loads(body)
+        head, _, doc = body.partition(b"\n")
+        envelope = json.loads(head)
         request = consensus.unseal(envelope, NAS_PUB)
+        if url.endswith("/network/v1/put"):
+            return self.publish(url, envelope, {**request, "body": doc.decode("ascii")})
+        if url.endswith("/network/v1/prepare"):
+            assert request["sha256"] == hashlib.sha256(doc).hexdigest()
+            self.prepared.append((request["name"], json.loads(doc)))
+            return b'{"ok": true}'
         if url.endswith("/network/v1/publish"):
             return self.publish(url, envelope, request)
+        if url.endswith("/network/v1/copy"):   # este no saca copias (test_013_relay_copy.py)
+            raise urllib.error.HTTPError(url, 404, "no", {}, io.BytesIO(b'{"error":"not found"}'))
         self.requests.append(request)
         if not (url.endswith("/network/v1/export") and envelope["node"] == NAS_PUB and request
                 and request["ctx"] == "arx-req-v1" and request["net"] == self.net and request["node"] == NAS_PUB
@@ -193,6 +205,17 @@ class World:
                                  "not_after": end.isoformat(timespec="seconds")}, master)
         with open(self.delegation, "w") as f:
             json.dump(sealed, f)
+
+    def reviewed(self, cid, key=REVIEWER, over=None):
+        """Lo que firma quien revisa ese caso en su máquina, con su delegación ya en la autoridad."""
+        self.authority.reviewer_path = os.path.join(self.root, "reviewer-delegation.json")
+        start = datetime.fromtimestamp(self.t - DAY, timezone.utc)
+        with open(self.authority.reviewer_path, "w") as f:
+            json.dump(consensus.seal({
+                "kind": "reviewer-delegation", "net": self.net, "reviewer_key": ed25519.public_key(REVIEWER).hex(),
+                "serial": 1, "not_before": start.isoformat(), "not_after": (start + timedelta(days=30)).isoformat(),
+                **(over or {})}, MASTER), f)
+        return overrule.sign(json.loads(json.dumps(self.authority.review(cid))), key, int(self.t))
 
     # ── el tiempo y los latidos ──────────────────────────────────────────────
     def beat_all(self, nodes=None):
@@ -1001,7 +1024,9 @@ class Review(unittest.TestCase):
 
     def test_approving_a_vetoed_case_publishes_it_without_the_veto_and_costs_the_vetoer(self):
         cid, members = self.judged(verdicts=lambda m: {m[0]: "veto"})
-        self.w.authority.approve(cid)
+        with self.assertRaisesRegex(ValueError, "authority.py review"):
+            self.w.authority.approve(cid)
+        self.w.authority.approve(cid, self.w.reviewed(cid))
         self.w.cycle()
         (item,) = self.w.items()
         self.assertNotIn(members[0], [v["node"] for v in item["votes"]])
@@ -1273,7 +1298,7 @@ class Publishing(unittest.TestCase):
         for name, field in (("network.json", "feed"), ("network-panels.json", "panels"), ("network-pool.json", "pool")):
             self.assertLessEqual(epoch(self.w.published(name, field)["issued"]), self.w.t, name)   # ISO en UTC
 
-    def test_the_channel_carries_only_the_newest_items_the_hosts_will_read(self):
+    def test_each_page_carries_the_items_the_hosts_will_read(self):
         from arx.modules import vaccines
         self.assertEqual(authority.MAX_ITEMS, getattr(vaccines, "NETWORK_MAX_ITEMS", authority.MAX_ITEMS))
         self.w.ready_for_a_report()
@@ -1289,7 +1314,8 @@ class Publishing(unittest.TestCase):
             self.w.ready_for_a_report()
         with mock.patch.object(authority, "MAX_ITEMS", 2):
             self.w.cycle()
-        self.assertEqual(sorted(i["case_id"] for i in self.w.items()), sorted(cases[1:]))
+        self.assertEqual(sorted(i["case_id"] for i in self.w.items()), sorted(cases[:2]))
+        self.assertEqual([i["case_id"] for i in self.w.published("network-2.json", "feed")["items"]], cases[2:])
 
 
 # ── delegación, llave, modos y CLI ───────────────────────────────────────────
@@ -1988,7 +2014,7 @@ class PagedPublishing(unittest.TestCase):
         self.w.cycle()
         index, pages = self.w.pages("panels")
         self.assertEqual(set(index), {"ctx", "kind", "net", "serial", "issued", "buckets", "pages",
-                                      "attest_x25519"})   # rc12: la llave para la prueba de instancia
+                                      "attest_x25519", "attest_more"})   # la llave para la prueba y qué se admite
         self.assertEqual((index["ctx"], index["kind"], index["net"]), ("arx-panels-v1", "network-panels", "prod"))
         self.assertGreater(index["buckets"], 1)
         self.assertIn(index["buckets"], jury.BUCKETS)

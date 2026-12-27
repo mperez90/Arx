@@ -86,6 +86,7 @@ MONITOR_EVERY_S = 10
 # rc10 (4b): la vista desde fuera. Cada 6 h ± 30 % llama a los 65.535 puertos TCP del servidor y avisa de los que
 # contestan sin que el servidor los declare; lo sospechoso se confirma tras el latido siguiente.
 SCAN_EVERY_S = 6 * 3600
+NETLOG_KEEP = 48                 # cabezas del registro de la red que se guardan de cada servidor
 SCAN_FIRST_S = (600, 1800)       # el primero, entre 10 y 30 min después de verlo (no todos a la vez al arrancar)
 HIDDEN_REALERT_S = 24 * 3600
 _HEX = re.compile(r"^[0-9a-f]+$")
@@ -524,6 +525,28 @@ class Witness:
             out["caps"] = list(CAPS)   # T3: lo que sabe este testigo (el servidor pasa a kd2 cuando todos lo saben)
         return status, out
 
+    def _netlog_check(self, a: dict, head) -> None:
+        """0.1.3 (B69): la cabeza del registro público de la red de Arx que ve cada servidor. Dos servidores con otra
+        cabeza en la misma entrada están viendo dos redes distintas."""
+        n, h = (head.get("n"), head.get("head")) if isinstance(head, dict) else (None, None)
+        if type(n) is not int or not 0 < n < 2**48 or not _hex(h, 64):
+            return
+        key = str(head.get("key"))[:16]   # la llave del relevo: con otra, el registro empieza de nuevo
+        if not isinstance(a.get("netlog"), dict) or a.get("netlog_key") != key:
+            a["netlog"], a["netlog_key"] = {}, key
+        mine = a["netlog"]
+        mine[str(n)] = h
+        for old in sorted(mine, key=int)[:-NETLOG_KEEP]:
+            del mine[old]
+        for b in self.agents.values():
+            other = (b.get("netlog") or {}).get(str(n)) if b is not a and b.get("netlog_key") == key else None
+            if other and other != h:
+                self.alert(a, "high", f"netlog|{n}", tr(
+                    "this server and {other} see two different histories of the Arx network's public log (entry {n}): "
+                    "someone may be showing one of them a different network. What they had applied does not change. "
+                    "Compare arx network status on both and report it to ASL", other=printable(b.get("host") or "?"), n=n))
+                return
+
     def _beat(self, body: dict, ip: str | None = None) -> tuple[int, dict]:
         aid = body.get("agent")
         with self.lock:
@@ -581,6 +604,7 @@ class Witness:
                 except (OSError, config.LockTimeout) as e:
                     print(f"witness audit: {type(e).__name__}: {printable(e)[:200]}", file=sys.stderr, flush=True)
             self._gate_transition(a, p)
+            self._netlog_check(a, p.get("netlog"))
             a["last"] = self._keep_gate(a, p, {k: p.get(k) for k in (
                 "boot_id", "pid", "started", "state", "why", "version", "enforce", "sensors", "watch", "guard", "pause",
                 "at", "chain", "uptime_s", "unsealed_waiting", "gate")})
@@ -1734,6 +1758,9 @@ class _Handler(http.server.BaseHTTPRequestHandler):
                 status, out = w.pair(obj, self.client_address[0])
             elif self.path == "/v1/beat":
                 status, out = w.beat(obj, self.client_address[0])
+            elif self.path == "/v1/echo":   # B67: los cebos con un nombre del cliente
+                from arx.modules import witness_echo
+                status, out = witness_echo.exchange(w, obj, self.client_address[0])
             else:
                 status, out = 404, {"ok": False}
         except Exception as e:  # una petición rara nunca tumba al testigo
@@ -1838,6 +1865,8 @@ def serve(listen: str | None = None, base: Path | None = None, ready=None) -> in
 
     threading.Thread(target=vitals.keep, args=(monitor,), name="arx-witness-monitor", daemon=True).start()
     threading.Thread(target=vitals.keep, args=(scanner_loop, w, stop), name="arx-witness-scanner", daemon=True).start()
+    from arx.modules import witness_echo
+    threading.Thread(target=vitals.keep, args=(witness_echo.loop, w, stop), name="arx-witness-echo", daemon=True).start()
     if ready is not None:
         ready(srv)
     try:

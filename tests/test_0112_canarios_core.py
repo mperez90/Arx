@@ -15,7 +15,7 @@ import sys  # noqa: E402
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "src"))
 
 from arx import consensus, sealbox  # noqa: E402
-from arx.modules import canaryecho as ce  # noqa: E402
+from arx.modules import canaryecho as ce, witness_echo  # noqa: E402
 
 VECTORS = Path(__file__).parent / "vectors" / "canary.json"
 KEY = hashlib.sha256(b"arx-canary-test-key (solo pruebas)").digest()
@@ -47,10 +47,11 @@ def build_vectors() -> dict:
         blob = sealbox.seal_to(bytes.fromhex(tv["box"]), plain, aad, _eph=eph)
         seals.append({"box": tv["box"], "eph_secret": eph.hex(), "net": "lab", "pubid": tv["pubid"], "hid": hid,
                       "aad": aad.decode(), "plain": plain.decode(), "sealed": base64.b64encode(blob).decode()})
-    uas = [{"ua": ua, "scanner": bool(ce.SCANNER_RE.search(ua))} for ua in (
+    uas = [{"ua": ua, "scanner": bool(ce.SCANNER_RE.search(ua)), "client": witness_echo.client_of(ua)} for ua in (
         "TruffleHog", "trufflehog/3.88.0", "gitleaks", "ggshield/1.30", "GitGuardian-Validity", "aws-cli/2.15.0",
         "kubectl/v1.31.0 (linux/amd64) kubernetes/abc", "npm/10.8.2 node/v22.4.0", "git/2.43.0", "curl/8.5.0",
-        "Mozilla/5.0", "")]
+        "Mozilla/5.0", "", "Boto3/1.34 Botocore/1.34.0", "yarn/1.22.19 npm/? node/v20", "Go-http-client/2.0",
+        "Helm/3.14.0", "JGit/6.8", "x" * 40)]
     pows = []
     for i, bits in enumerate((0, 4, 8, 12)):
         r = ce.reg_secret(KEY, 9, i)

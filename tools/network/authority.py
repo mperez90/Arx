@@ -27,11 +27,14 @@ Uso:  authority.py run --state DIR --worker URL --key FILE --delegation FILE --o
                        [--cf-dns-token FILE --cf-zone-tag TAG]
       authority.py status|rewind --state DIR           authority.py pool --state DIR [--source DIR|URL] [--master HEX]
       authority.py approve CASO --state DIR            authority.py reject CASO --reason TEXTO --state DIR
+      authority.py review CASO --state DIR --file FICHERO      un caso con vetos, para firmarlo en la Mac de quien revisa
+      authority.py approve CASO --state DIR --review FICHERO   y aplicar lo que firmó (tools/vaccines/feed.py review)
 """
 from __future__ import annotations
 
 import argparse
 import base64
+import calendar
 import collections
 import contextlib
 import hashlib
@@ -50,16 +53,30 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-sys.path.insert(0, os.path.join(HERE, "..", "..", "src"))
+sys.path[:0] = [os.path.join(HERE, "..", "..", "src"), HERE]
 
-from arx import attest, attest_aws, consensus, ed25519, jury, sealbox  # noqa: E402
+import attest_roots  # noqa: E402
+import overrule  # noqa: E402
+import publiclog  # noqa: E402
+import relaycopy  # noqa: E402
+from arx import attest, attest_aws, attest_x509, consensus, ed25519, jury, relaylog, sealbox, tpmek, x509min  # noqa: E402
 
 HOUR, DAY = 3600, 86400
 CYCLE_S = 600
 EXPORT_PATH = "/network/v1/export"
 PUBLISH_PATH = "/network/v1/publish"
+PUT_PATH, PREPARE_PATH = "/network/v1/put", "/network/v1/prepare"   # 0.1.3: el documento va en crudo detrás del sobre
+PREPARE_CASES = 8                    # los casos de cada trozo que el relevo comprueba antes de publicar un índice
+PREPARE_AGAIN, PREPARE_CALLS = 12, 120   # peticiones por trozo y por índice; lo que quede, en el ciclo siguiente
 PUBLISH_REFRESH_S = 6 * 3600          # aunque nada cambie: si el relevo pierde lo guardado, vuelve en horas
-MAX_ITEMS = 200                       # los hosts leen como mucho estos (vaccines.NETWORK_MAX_ITEMS): los más recientes
+MAX_FEED_BYTES = 800_000              # lo que ocupa cada página del feed: el relevo comprueba una llena en una petición
+MAX_ITEMS = 200                       # y sus resultados: los hosts leen como mucho estos (vaccines.NETWORK_MAX_ITEMS)
+FEED_PAGES = 128                      # páginas del feed (vaccines.NETWORK_MAX_PAGES)
+FEED_WAIT_S = 14 * DAY                # lo que un resultado aprobado espera a publicarse
+FEED_FAILS = 3                        # páginas que pueden fallar en un ciclo antes de dejar el resto para el siguiente
+URGENCY = {"c2": 0, "beacon": 1, "origin": 2, "repeat": 3}
+FIRST_PAGE = ("c2", "beacon")         # tienen reservada una cuarta parte de la primera página, la única que lee un Arx < 0.1.3
+OVERRULE_ROOM = 1024                  # lo que ocupa, como mucho, la firma de quien revisó un caso con vetos
 PAGE = 500
 MAX_PAGES = 200                      # por ciclo: lo que no quepa, al siguiente (el cursor no se pierde)
 MAX_RESPONSE = 32 * 1024 * 1024
@@ -77,7 +94,7 @@ MAX_DELEGATION = timedelta(days=30)
 # la pública maestra que lleva cada Arx (vaccines.ASL_PUBKEY): la delegación tiene que estar firmada con su privada
 PAGE_MAX = 1_500_000                  # toda página pesa menos que esto (estricto); el relevo admite 1,9 MB por fichero
 PANELS_PAGE, POOL_PAGE = "network-panels-{}.json", "network-pool-{}.json"
-_PAGE_FILE = re.compile(r"(?:network-(panels|pool)|(canary))-([1-9][0-9]*)\.json")
+_PAGE_FILE = re.compile(r"(?:network-(panels|pool)|(canary)|network)-([1-9][0-9]*)\.json")
 # 0.1.2 · canarios con eco externo (DevelopDocs/coord/0.1.2-canarios-diseno.md): el relevo sella cada eco para la caja de
 # su canario; aquí se exporta (sin poder abrir nada), se firma el índice y se publica por cubos del tid
 CANARY_EXPORT_PATH = "/canary/v1/export"
@@ -135,7 +152,7 @@ CREATE TABLE IF NOT EXISTS cases(case_id TEXT PRIMARY KEY, node TEXT NOT NULL, r
   at INTEGER NOT NULL, seen_at INTEGER NOT NULL, target TEXT, kind TEXT, reporter TEXT, status TEXT NOT NULL,
   report TEXT, reason TEXT, drawn_at INTEGER, round INTEGER, randomness TEXT, pool_h INTEGER, pool_root TEXT, pool_size INTEGER,
   pool_asns INTEGER, n INTEGER, panel TEXT, recused TEXT, deadline INTEGER, approved_at INTEGER, drand_failed_at INTEGER,
-  corroboration TEXT);
+  corroboration TEXT, published_at INTEGER, feed_page INTEGER, item TEXT);
 CREATE INDEX IF NOT EXISTS cases_status ON cases(status);
 CREATE INDEX IF NOT EXISTS cases_target ON cases(target);
 CREATE TABLE IF NOT EXISTS votes(case_id TEXT NOT NULL, juror TEXT NOT NULL, verdict TEXT NOT NULL, body TEXT NOT NULL,
@@ -148,14 +165,22 @@ CREATE TABLE IF NOT EXISTS canary_tickets(node TEXT NOT NULL, h TEXT NOT NULL, s
   sent INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(node, h));
 CREATE TABLE IF NOT EXISTS penalties(node TEXT NOT NULL, case_id TEXT NOT NULL, why TEXT NOT NULL, at INTEGER NOT NULL,
   PRIMARY KEY(node, case_id, why));
+CREATE TABLE IF NOT EXISTS overruled(case_id TEXT PRIMARY KEY, sealed TEXT NOT NULL, at INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS obs(node TEXT NOT NULL, at INTEGER NOT NULL, root TEXT NOT NULL, rx_at INTEGER NOT NULL,
   PRIMARY KEY(node, at));
+CREATE TABLE IF NOT EXISTS ek_challenges(node TEXT NOT NULL, id TEXT NOT NULL, ek_h TEXT NOT NULL, name TEXT NOT NULL,
+  secret TEXT NOT NULL, blob TEXT NOT NULL, hidden TEXT NOT NULL, created INTEGER NOT NULL, answered INTEGER,
+  PRIMARY KEY(node, id));
 """
 # 0.1.2 · lim-confianza (L3-3): `obs` guarda el compromiso de las series de latidos que cada nodo publica en su latido
 # (beaconstats), con la hora de llegada al relevo. Un beacon_here solo cuenta si su serie estaba comprometida ANTES de
 # que la autoridad viera el caso (inventarla después ya no vale). Se guardan 4 días.
 OBS_KEEP_S = 4 * DAY
 # estados de un caso: waiting (esperando su sorteo) → drawn (jurado votando) → approved | escalated | rejected
+
+
+def _item_ttl(kind: str) -> int:
+    return jury.BEACON_ITEM_TTL_S if kind == "beacon" else jury.ITEM_MAX_TTL_S
 
 
 def _iso(t: int) -> str:
@@ -190,8 +215,9 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
 _OPENER = urllib.request.build_opener(_NoRedirect)
 
 
-def http(url: str, data: bytes | None = None, timeout: int = 30) -> bytes:
-    headers = {"User-Agent": "arx-authority", **({"Content-Type": "application/json"} if data is not None else {})}
+def http(url: str, data: bytes | None = None, timeout: int = 30, more: dict | None = None) -> bytes:
+    headers = {"User-Agent": "arx-authority", **({"Content-Type": "application/json"} if data is not None else {}),
+               **(more or {})}
     with _OPENER.open(urllib.request.Request(url, data=data, headers=headers), timeout=timeout) as r:  # noqa: S310
         body = r.read(MAX_RESPONSE + 1)
     if len(body) > MAX_RESPONSE:
@@ -473,6 +499,11 @@ class Store:
         if not any(c["name"] == "corroboration" for c in self.db.execute("PRAGMA table_info(cases)")):
             # 0.1.2 · el jurado de latidos: los informes que corroboran un caso «beacon» (case_id y hash)
             self.db.execute("ALTER TABLE cases ADD COLUMN corroboration TEXT")
+        if not any(c["name"] == "item" for c in self.db.execute("PRAGMA table_info(cases)")):
+            # 0.1.3 · las páginas del feed: lo ya aprobado cuenta como publicado entonces, y conserva su caducidad
+            for column, kind in (("published_at", "INTEGER"), ("feed_page", "INTEGER"), ("item", "TEXT")):
+                self.db.execute(f"ALTER TABLE cases ADD COLUMN {column} {kind}")
+            self.db.execute("UPDATE cases SET published_at = approved_at WHERE status = 'approved'")
         have = {c["name"] for c in self.db.execute("PRAGMA table_info(nodes)")}
         for column, kind in (("att_state", "TEXT NOT NULL DEFAULT 'unverified'"), ("att_provider", "TEXT"),
                              ("att_country", "TEXT"), ("att_inst", "TEXT"), ("att_why", "TEXT")):
@@ -514,8 +545,8 @@ class Authority:
                  delegation: str = "", out: str = "", master: str = MASTER_PUBKEY,
                  never_block: str = NEVER_BLOCK_FILE, relay_publish: bool = True, clock=time.time, post=None, get=None,
                  resolve=socket.getaddrinfo, log=_log, attest_secret: bytes | None = None, attest_judge=None,
-                 revocations: str = "", canary_zone: str | list = "", cf_dns: dict | None = None, cf_post=None,
-                 canary_pow_bits: int = CANARY_POW_BITS, ticket_key: dict | None = None, canary_worker: str = ""):
+                 revocations: str = "", reviewer: str = "", canary_zone: str | list = "", cf_dns: dict | None = None, cf_post=None,
+                 canary_pow_bits: int = CANARY_POW_BITS, ticket_key: dict | None = None, canary_worker: str = "", get_auth=None):
         self.worker = worker.rstrip("/")
         self.store = Store(state)
         try:
@@ -536,17 +567,25 @@ class Authority:
         self.secret = secret
         self.pub = ed25519.public_key(secret).hex() if secret else ""
         self.delegation_path, self.out, self.master = delegation, out, master
+        self.reviewer_path = reviewer         # 0.1.3 (B69): la delegación de la llave de quien revisa los casos con vetos
         self.revocations_path = revocations   # 0.1.2, 02-H6: la lista de la maestra, tal cual, dentro de network.json
         self.never_block_file, self.resolve, self.relay_publish = never_block, resolve, relay_publish
         self.clock, self.log = clock, log
         self.post = post or (lambda url, body: http(url, body))
         self.get = get or (lambda url: http(url, timeout=15))
         self._never: NeverBlock | None = None
+        self.public_log = publiclog.PublicLog(self.store, self.net, self.worker, self.get, clock, log)   # 0.1.3 (B69)
+        self.copies = relaycopy.Copies(self.store, self.public_log, self.net, self.worker, self.post, secret, self.pub,
+                                       clock, log)
         # rc12: la llave X25519 con la que los nodos cifran su prueba de instancia (solo la autoridad la abre)
         self.attest_secret = attest_secret if attest_secret is not None else load_or_create_attest_key(
             os.path.join(state, ATTEST_KEY_FILE))
         self.attest_pub = sealbox.x25519(self.attest_secret, sealbox.BASE).hex()
         self.attest_judge = attest_judge or attest.assess
+        # 0.1.3 (B68): lo que las cadenas piden de fuera (autoridades intermedias, raíces de Oracle)
+        self.get_auth = get_auth or (lambda url, headers: http(url, timeout=15, more=headers))
+        self.roots = {k: x509min.load(map(base64.b64decode, getattr(attest_roots, k.upper())))
+                      for k in ("azure", "alibaba", "tpm")}
         # 0.1.2 · canarios: la zona del eco (vacía = sin canal de ecos) y, opcional, la analítica DNS de esa zona
         from arx.modules import canaryecho
         zones = [canary_zone] if isinstance(canary_zone, str) else list(canary_zone or [])
@@ -580,6 +619,10 @@ class Authority:
             self.pull()
         except (OSError, ValueError, KeyError, TypeError) as e:  # el relevo caído no detiene lo que ya está en marcha
             self.log(f"pull failed: {type(e).__name__}: {e}")
+        try:
+            self.refresh_trust()   # lo que pidieron los latidos recién leídos; vale para los siguientes
+        except (OSError, ValueError, KeyError, TypeError, AttributeError) as e:
+            self.log(f"trust not refreshed: {type(e).__name__}: {e}")
         if self.canary_zone:   # 0.1.2 · canarios: cada parte por su cuenta; ninguna para lo demás
             for step in (self.pull_canary, self.poll_dns, self.post_tickets):
                 try:
@@ -590,6 +633,14 @@ class Authority:
         self.draw_due()
         self.close_due()
         self.publish()
+        try:
+            self.public_log.audit()
+        except (OSError, ValueError, KeyError, TypeError, IndexError) as e:
+            self.log(f"public log not checked: {type(e).__name__}: {e}")
+        try:
+            self.copies.daily()
+        except (OSError, ValueError, KeyError, TypeError) as e:
+            self.log(f"relay copy not taken (it is tried again in an hour): {type(e).__name__}: {e}")
         self.purge()
         with self.store.tx():
             self.store.set_meta("last_cycle", int(self.clock()))
@@ -694,6 +745,8 @@ class Authority:
         self.store.db.execute("UPDATE nodes SET att_state = ?, att_provider = ?, att_country = ?, att_inst = ?, "
                               "att_why = ? WHERE node = ?", (r["state"], r.get("provider"), r.get("country"),
                                                              r.get("inst_h"), str(r.get("why") or "")[:64], node))
+        if isinstance(beat.get("log"), dict):   # 0.1.3 (B69): la cabeza del registro que ve ese nodo
+            self.public_log.head(node, beat["log"].get("n"), beat["log"].get("head"), beat["log"].get("key"))
         return None
 
     # ── nodo verificado (rc12) ───────────────────────────────────────────────
@@ -728,11 +781,148 @@ class Authority:
         except ValueError:
             return {"state": "invalid", "why": "shape"}
         try:
-            att = json.loads(sealbox.open_from(self.attest_secret, blob, attest.attest_aad(self.net, node, at)))
+            plain = sealbox.open_from(self.attest_secret, blob, attest.attest_aad(self.net, node, at))
         except ValueError:
             return {"state": "unverified", "why": "sealed for another key"}
+        try:
+            att = attest_x509.unpack(plain)
+        except (ValueError, RecursionError):
+            return {"state": "unverified", "why": "not understood"}
         jwks = {"keys": (self.store.meta("google_jwks") or {}).get("keys") or []}
-        return self.attest_judge(att, self.net, node, at, asn, country, jwks=jwks, aws_certs=attest_aws.KEYS)
+        more = {"trust": self._trust(node)} if isinstance(att, dict) and att.get("p") in attest_x509.PROVIDERS else {}
+        r = self.attest_judge(att, self.net, node, at, asn, country, jwks=jwks, aws_certs=attest_aws.KEYS, **more)
+        if r.get("answered"):
+            self.store.db.execute("UPDATE ek_challenges SET answered = ? WHERE node = ? AND id = ? AND answered IS NULL",
+                                  (int(self.clock()), node, r["answered"]))
+        if isinstance(r.get("need"), dict):
+            self._want(node, r["provider"], r["need"])
+        return r
+
+    # ── 0.1.3 (B68): con qué se juzgan Azure, Oracle, Alibaba y los TPM ──────
+    def _trust(self, node: str) -> attest_x509.Trust:
+        now = int(self.clock())
+        return attest_x509.Trust(
+            **self.roots,
+            pool=x509min.load(base64.b64decode(c["der"]) for c in self.store.meta("trust_pool") or []),
+            oracle={region: x509min.load(map(base64.b64decode, r["certs"]))
+                    for region, r in (self.store.meta("oracle_roots") or {}).items()},
+            ek=[{"id": r["id"], "ek": r["ek_h"], "secret": bytes.fromhex(r["secret"])} for r in self.store.all(
+                "SELECT * FROM ek_challenges WHERE node = ? AND created > ?", node, now - EK_KEEP_S)])
+
+    def _want(self, node: str, provider: str, need: dict) -> None:
+        """Apunta lo que le faltó a un juicio. Dentro de la transacción del latido: la red, después (`refresh_trust`)."""
+        now, want = int(self.clock()), self.store.meta("trust_want") or {}
+        aia, oracle = want.setdefault("aia", {}), want.setdefault("oracle", {})
+        if need.get("aia") and (node in aia or len(aia) < 32):
+            aia[node] = {"url": need["aia"], "p": provider}
+        elif need.get("ok") and need["oracle"] not in oracle:
+            return                                            # nadie las ha pedido: las que hay valen
+        elif need.get("oracle"):
+            row = oracle.setdefault(need["oracle"], {"at": now, "get": {}})
+            row["at"] = now
+            if need.get("get") and (node in row["get"] or len(row["get"]) < 8):
+                row["get"][node] = need["get"]
+        elif need.get("ek"):
+            self._challenge(node, need, now)
+            return
+        self.store.set_meta("trust_want", want)
+
+    def _challenge(self, node: str, need: dict, now: int) -> None:
+        """Un reto para el TPM de este nodo si no tiene uno en curso: sale en el índice firmado y solo lo abre ese chip."""
+        last = self.store.one("SELECT created, answered FROM ek_challenges WHERE node = ? AND ek_h = ? AND name = ? "
+                              "ORDER BY created DESC LIMIT 1", node, need["ek"], need["name"])
+        if last and now - last["created"] < (EK_RENEW_S if last["answered"] else EK_RETRY_S):
+            return
+        if len(self._challenges(now)) >= EK_OPEN_MAX:
+            return                                            # el índice no crece sin fin: en otro latido
+        secret = os.urandom(32)
+        try:
+            blob, hidden = tpmek.make_credential(need["key"], bytes.fromhex(need["name"]), secret)
+        except ValueError:                                    # una llave de otro tamaño
+            return
+        self.store.db.execute("INSERT INTO ek_challenges(node, id, ek_h, name, secret, blob, hidden, created) "
+                              "VALUES(?,?,?,?,?,?,?,?)", (node, os.urandom(8).hex(), need["ek"], need["name"],
+                                                          secret.hex(), attest_x509.b64(blob), attest_x509.b64(hidden), now))
+
+    def _challenges(self, now: int) -> dict:
+        """Los retos que se publican: los que nadie ha contestado aún."""
+        return {r["node"]: {"id": r["id"], "b": r["blob"], "s": r["hidden"]} for r in self.store.all(
+            "SELECT * FROM ek_challenges WHERE answered IS NULL AND created > ? ORDER BY created", now - EK_OPEN_S)}
+
+    def _attest_extra(self) -> dict:
+        """Lo que el índice firmado dice a los nodos para probar su identidad, además de la llave de la autoridad."""
+        regions = sorted((self.store.meta("trust_want") or {}).get("oracle") or {})
+        retos = self._challenges(int(self.clock()))
+        return {"attest_more": list(attest_x509.PROVIDERS), **({"oci_roots_want": regions} if regions else {}),
+                **({"ek": retos} if retos else {})}
+
+    def refresh_trust(self) -> None:
+        """Baja lo que los latidos dejaron pedido: las autoridades intermedias que faltaban (solo de los servidores de
+        cada emisor y solo si acaban en una raíz fijada) y las raíces de Oracle de una región, con la petición que firmó
+        un nodo de allí. Fuera de toda transacción."""
+        want, now = self.store.meta("trust_want") or {}, int(self.clock())
+        roots = {region: r for region, r in (self.store.meta("oracle_roots") or {}).items()
+                 if now - r["at"] < 3 * ORACLE_ROOTS_S}      # de una región donde ya no queda nadie
+        old = [region for region, r in roots.items() if now - r["at"] > ORACLE_ROOTS_S]
+        if not want and not old:
+            return
+        pool = self.store.meta("trust_pool") or []
+        failed = {u: t for u, t in (self.store.meta("trust_failed") or {}).items() if now - t < DAY}
+        urls = {w["url"]: w["p"] for w in (want.get("aia") or {}).values() if w["url"] not in failed}
+        for url, provider in list(urls.items())[:TRUST_URLS]:
+            try:
+                got = attest_x509.intermediate(self.get(url), provider, self.roots[provider],
+                                               x509min.load(base64.b64decode(c["der"]) for c in pool), self.get, now)
+            except (OSError, ValueError, KeyError, TypeError, IndexError) as e:
+                self.log(f"intermediate not read: {type(e).__name__}")
+                got = []
+            known = {c["der"] for c in pool}
+            pool += [{"der": d} for d in map(attest_x509.b64, got) if d not in known]
+            if not got:
+                failed[url] = now
+        regions = want.get("oracle") or {}
+        for region in old:
+            regions.setdefault(region, {"at": now, "get": {}})
+        for region, row in list(regions.items()):
+            tries = sorted((q for asked in row["get"].values() for q in asked), key=lambda q: abs(_http_date(q["d"]) - now))
+            row["get"] = {}
+            for q in tries[:TRUST_URLS]:
+                if abs(_http_date(q["d"]) - now) > ORACLE_WINDOW_S:
+                    break
+                try:
+                    found = _root_list(self.get_auth(f"https://{attest_x509.oracle_host(region)}"
+                                                     f"{attest_x509.OCI_ROOTS_PATH}",
+                                                     {"Date": q["d"], "Authorization": q["a"]}), now)
+                except (OSError, ValueError, KeyError, TypeError) as e:
+                    self.log(f"oracle roots of {region} not read: {type(e).__name__}")
+                    continue
+                if found:
+                    roots[region] = {"at": now, "certs": found}
+                    del regions[region]
+                    self.log(f"oracle roots of {region}: {len(found)}")
+                    break
+            if region in regions and now - row["at"] > 7 * DAY:     # nadie de allí ha vuelto a pedirlas
+                del regions[region]
+        with self.store.tx():
+            self.store.set_meta("trust_pool", pool[-64:])
+            self.store.set_meta("trust_failed", dict(sorted(failed.items(), key=lambda kv: kv[1])[-256:]))
+            self.store.set_meta("oracle_roots", roots)
+            self.store.set_meta("trust_want", {"aia": {}, "oracle": regions})
+
+    def _shown(self) -> set[str]:
+        """Los proveedores que la piscina publicada puede nombrar. Los de 0.1.3, desde la fecha `relay_from` que firmó la
+        maestra: antes hay versiones en la red que no los conocen, y con ellos les saldría otra raíz de la piscina."""
+        return set(jury.VERIFIED) if self._two_signatures() else {"aws", "gcp"}
+
+    def _two_signatures(self) -> bool:
+        """¿Los Arx piden ya las dos firmas? (`relay_from`, en la delegación de la maestra)"""
+        try:
+            with open(self.delegation_path, encoding="utf-8") as f:
+                d = consensus.unseal(json.load(f), self.master) or {}
+        except (OSError, ValueError, TypeError):
+            d = {}
+        since = consensus._parse(d.get("relay_from")) if d.get("relay_from") else None
+        return bool(since and since.timestamp() <= self.clock())
 
     def _reporter_ok(self, node: str, now: int) -> bool:
         row = self.store.one("SELECT * FROM nodes WHERE node = ?", node)
@@ -897,9 +1087,11 @@ class Authority:
             # fuera de la foto la entrada que no vale, y el nodo conserva su plaza
             chosen = members + newcomers[:room]
             # rc12: verificado solo si su instancia no la presenta otro nodo (una instancia, un nodo); sin más peso
+            shown = self._shown()
             checked = attest.unique({r["node"]: {"state": r["att_state"], "inst_h": r["att_inst"]} for r in chosen})
             entries = sorted((jury.pool_entry({**dict(r), "v": r["att_provider"]
-                                               if checked[r["node"]]["state"] == "verified" else None})
+                                               if checked[r["node"]]["state"] == "verified"
+                                               and r["att_provider"] in shown else None})
                               for r in chosen if self._entry_ok(r)), key=lambda p: p["node"])
             last = self.store.one("SELECT root FROM pools ORDER BY h DESC LIMIT 1")
             self.store.db.execute("INSERT INTO pools(h, root, prev, size, asns, entries) VALUES(?,?,?,?,?,?)",
@@ -1075,7 +1267,8 @@ class Authority:
         return {r["juror"]: json.loads(r["body"]) for r in self.store.all("SELECT * FROM votes WHERE case_id = ?", case_id)}
 
     def _close(self, case_id: str, status: str, reason: str | None) -> None:
-        self.store.db.execute("UPDATE cases SET status = ?, reason = ?, approved_at = ? WHERE case_id = ?",
+        self.store.db.execute("UPDATE cases SET status = ?, reason = ?, approved_at = ?, published_at = NULL, "
+                              "feed_page = NULL, item = NULL WHERE case_id = ?",
                               (status, reason, int(self.clock()) if status == "approved" else None, case_id))
         self.log(f"case {case_id[:12]}: {status}{f' ({reason})' if reason else ''}")
 
@@ -1209,18 +1402,77 @@ class Authority:
                                   (now + SUSPEND_FOR, node))
             self.log(f"node {node[:12]} suspended for 30 days ({count} {why} strikes)")
 
-    def approve(self, case_id: str) -> None:
-        """La revisión humana aprueba un caso escalado. Un veto descartado por la revisión cuesta un castigo."""
+    def _vetoes(self, case_id: str, jurors: list[str]) -> list[dict]:
+        """Los votos de veto de esos jurados, tal como los firmaron, en el orden de sus resúmenes."""
+        rows = self.store.all("SELECT juror, sealed FROM votes WHERE case_id = ?", case_id)
+        return sorted((json.loads(r["sealed"]) for r in rows if r["juror"] in jurors), key=overrule.digest)
+
+    def reviewer(self) -> tuple[dict, str] | None:
+        """La delegación vigente de la llave de quien revisa (tal como la firmó la maestra) y esa llave, o None. La ruta
+        la dice `run --reviewer-delegation`; `approve`, que es otro proceso, la lee del estado."""
+        path = self.reviewer_path or self.store.meta("reviewer_path")
+        if not path:
+            return None
+        try:
+            with open(path, encoding="utf-8") as f:
+                outer = json.load(f)
+        except (OSError, ValueError) as e:
+            self.log(f"reviewer delegation unreadable ({type(e).__name__})")
+            return None
+        master = self.master if self.secret else self.store.meta("master") or self.master
+        rev = self.revocations() if self.revocations_path else None
+        revoked = (consensus.unseal(rev, master) or {}).get("reviewer_revoked") if rev else None
+        key = overrule.delegated(outer, master, self.net, int(self.clock()), revoked)
+        if key is None:
+            self.log("reviewer delegation not in force: renew it (tools/vaccines/renew-delegation.sh)")
+            return None
+        return outer, key
+
+    def review(self, case_id: str) -> dict:
+        """Un caso con vetos, para quien lo revisa: lo que dijo cada jurado y sus vetos firmados. No cambia nada."""
+        case = self.store.one("SELECT * FROM cases WHERE case_id = ?", case_id)
+        if not case or case["status"] not in ("escalated", "approved"):
+            raise ValueError("no escalated or published case with that id")
+        keys = [p["node"] for p in json.loads(case["panel"])]
+        against = [k for k, v in self._votes(case_id).items() if k in keys and v["verdict"] == "veto"]
+        if not against:
+            raise ValueError("that case has no vetoes: approve it directly")
+        return {"ctx": overrule.CASE_CTX, "net": self.net, "case_id": case_id, "why": case["reason"], "panel": keys,
+                "evidence": self.evidence(case_id), "vetoes": self._vetoes(case_id, against)}
+
+    def approve(self, case_id: str, signed: dict | None = None) -> None:
+        """La revisión humana aprueba un caso escalado. Si tiene vetos, con la firma de quien revisa sobre esos mismos
+        vetos (`signed`): viaja con lo publicado. Un veto descartado por la revisión cuesta un castigo. Uno ya publicado con
+        vetos se vuelve a firmar igual (otra llave de revisión): cambia la firma y nada más."""
+        who = self.reviewer() if signed is not None else None
         with self.store.tx():
             case = self.store.one("SELECT * FROM cases WHERE case_id = ?", case_id)
-            if not case or case["status"] != "escalated":
-                raise ValueError("no escalated case with that id")
+            if not case or case["status"] not in ("escalated", "approved"):
+                raise ValueError("no escalated or published case with that id")
+            again = case["status"] == "approved"
             keys = [p["node"] for p in json.loads(case["panel"])]
             votes = {k: v for k, v in self._votes(case_id).items() if k in keys}
             result = jury.tally(keys, votes, case["n"], self.net, case["kind"], self._period(case),
                                 obs_ok=self._obs_ok(case, votes, strict=not self._review_relaxed(case)))
             if result["confirms"] < result["need"]:
                 raise ValueError(f"only {result['confirms']} of {result['need']} confirmations: every Arx would reject it")
+            if result["vetoes"]:
+                if signed is None:
+                    raise ValueError(f"{len(result['vetoes'])} veto(es): authority.py review {case_id} --file CASE, sign it "
+                                     "on the reviewer's machine (feed.py review CASE -o SIGNED), and then approve it "
+                                     "again with --review SIGNED")
+                if who is None:
+                    raise ValueError("no reviewer delegation in force (run --reviewer-delegation)")
+                if (why := overrule.problem(signed, who[1], self.net, case_id,
+                                            self._vetoes(case_id, result["vetoes"]))):
+                    raise ValueError(f"the review does not match this case: {why}")
+                self.store.db.execute("INSERT OR REPLACE INTO overruled(case_id, sealed, at) VALUES(?, ?, ?)",
+                                      (case_id, json.dumps(signed, sort_keys=True), int(self.clock())))
+            elif again:
+                raise ValueError("that case is already published and has no vetoes to sign")
+            if again:
+                self._escalation_log({"case_id": case_id, "decision": "sign again"})
+                return
             self._close(case_id, "approved", f"review: {case['reason']}")
             for juror in result["vetoes"]:
                 self._strike(juror, case_id, "vote")
@@ -1300,34 +1552,131 @@ class Authority:
             with contextlib.suppress(FileNotFoundError):
                 os.unlink(tmp)
 
-    def _relay(self, name: str, data: bytes) -> bool:
+    def _upload(self, path: str, ctx: str, name: str, data: bytes, **more) -> dict:
+        """Un documento en crudo: en la primera línea, el sobre firmado con su resumen; detrás, sus bytes."""
+        head = consensus.seal({"ctx": ctx, "net": self.net, "path": path, "at": int(self.clock()), "node": self.pub,
+                               "name": name, "sha256": hashlib.sha256(data).hexdigest(), **more}, self.secret)
+        head["node"] = self.pub
+        answer = json.loads(self.post(self.worker + path, json.dumps(head).encode() + b"\n" + data))
+        if not isinstance(answer, dict) or answer.get("ok") is not True:
+            raise ValueError("the relay did not accept it")
+        return answer
+
+    def _prepare(self, name: str, parts: list[tuple[dict, dict]]) -> None:
+        """Antes de publicar un índice, el relevo comprueba sus casos por trozos, uno en cada petición, y recuerda lo
+        comprobado: publicarlo es entonces cotejar resúmenes. `parts`: los trozos, cada uno con el resumen de sus casos.
+        Lo que no quepa en este ciclo o no conteste se repite en el siguiente."""
+        kept = {c: d for c, d in (self.store.meta(f"relay:kept:{name}") or {}).items()
+                if any(digests.get(c) == d for _, digests in parts)}
+        calls = 0
+        try:
+            for part, digests in parts:
+                if digests and all(kept.get(c) == d for c, d in digests.items()):
+                    continue
+                for _ in range(PREPARE_AGAIN):
+                    if calls >= PREPARE_CALLS:
+                        return
+                    calls += 1
+                    said = self._upload(PREPARE_PATH, "arx-prepare-v1", name, self._json(part)).get("relay")
+                    if not isinstance(said, dict) or said.get("ok") is not True:
+                        return                      # el porqué lo dice al publicar
+                    kept.update((c, digests[c]) for c in said.get("kept") or () if c in digests)
+                    if not said.get("pending"):
+                        break
+        except (OSError, ValueError) as e:
+            self.log(f"prepare {name} failed: {type(e).__name__}: {e}")
+            if isinstance(e, urllib.error.HTTPError):
+                e.close()
+        finally:
+            with self.store.tx():
+                self.store.set_meta(f"relay:kept:{name}", kept)
+
+    def _parts(self, delegation: dict, name: str, body: dict, field: str, cases: list[dict],
+               signed: dict | None = None) -> list[tuple[dict, dict]]:
+        """Los trozos de un índice (`body` sin sus casos), de PREPARE_CASES en PREPARE_CASES."""
+        out = []
+        by, extra = (signed or {}).get("cases") or {}, (signed or {}).get("delegation")
+        for i in range(0, len(cases), PREPARE_CASES):
+            some = cases[i:i + PREPARE_CASES]
+            mine = {c["case_id"]: by[c["case_id"]] for c in some if c["case_id"] in by}
+            part = {**body, field: some, **({"overruled": {"delegation": extra, "cases": mine}} if mine else {})}
+            out.append(({"delegation": delegation, publiclog.part_of(name): consensus.seal(part, self.secret)},
+                        {c["case_id"]: hashlib.sha256(_canonical([c, mine.get(c["case_id"])])).hexdigest() for c in some}))
+        return out
+
+    def _send(self, name: str, data: bytes, parts) -> dict:
+        """Al relevo, en crudo si ya se sabe que lo entiende (lo dijo al firmar un índice); si no, dentro del sobre."""
+        index, canary = publiclog.part_of(name) is not None, name.startswith("canary-")
+        if self.store.meta("relay:raw") and not canary:
+            if index:
+                self._prepare(name, parts() if parts else [])
+            try:
+                return self._upload(PUT_PATH, "arx-put-v1", name, data,
+                                    **({"signed": True} if index and self._two_signatures() else {}))
+            except urllib.error.HTTPError as e:
+                if e.code != 404:
+                    raise
+                e.close()                                       # un relevo anterior: por la ruta de siempre
+                with self.store.tx():
+                    self.store.db.execute("DELETE FROM meta WHERE k = 'relay:raw'")
+        base, path = (self.canary_worker, CANARY_PUBLISH_PATH) if canary else (self.worker, PUBLISH_PATH)
+        request = consensus.seal({"ctx": "arx-publish-v1", "net": self.net, "path": path, "at": int(self.clock()),
+                                  "node": self.pub, "name": name, "body": data.decode("ascii"),
+                                  "sha256": hashlib.sha256(data).hexdigest(),
+                                  **({"signed": True} if index and self._two_signatures() else {})}, self.secret)
+        request["node"] = self.pub
+        answer = json.loads(self.post(base + path, json.dumps(request).encode()))
+        if not isinstance(answer, dict) or answer.get("ok") is not True:
+            raise ValueError("the relay did not accept it")
+        if index and isinstance(answer.get("relay"), dict):
+            with self.store.tx():
+                self.store.set_meta("relay:raw", 1)
+        return answer
+
+    def _relay(self, name: str, data: bytes, parts=None) -> bool:
         """Sube un fichero al relevo si cambió (o toca refrescarlo). True si el relevo ya lo tiene; False si no pudo
         (se dice, y el ciclo siguiente lo repite). Las páginas de los ecos, al relevo del eco y por su ruta (W2); su
-        índice, al de la red (X3: los hosts lo bajan de ahí y en él leen la dirección del relevo del eco)."""
+        índice, al de la red (X3: los hosts lo bajan de ahí y en él leen la dirección del relevo del eco).
+
+        Cuando los Arx piden las dos firmas (0.1.3), un índice se sube con `signed`: el relevo lo guarda solo si pone la
+        suya; si no, conserva el anterior y contesta 503."""
         canary = bool(re.fullmatch(r"canary-[1-9][0-9]*\.json", name))
-        base, path = (self.canary_worker, CANARY_PUBLISH_PATH) if canary else (self.worker, PUBLISH_PATH)
-        if not (self.relay_publish and base):
+        if not (self.relay_publish and (self.canary_worker if canary else self.worker)):
             return True
         digest, now = hashlib.sha256(data).hexdigest(), int(self.clock())
         last = self.store.meta(f"relay:{name}") or {}
         if last.get("sha256") == digest and 0 <= now - last.get("at", 0) < PUBLISH_REFRESH_S:
             return True
-        request = consensus.seal({"ctx": "arx-publish-v1", "net": self.net, "path": path, "at": now,
-                                  "node": self.pub, "name": name, "body": data.decode("ascii"), "sha256": digest},
-                                 self.secret)
-        request["node"] = self.pub
+        self.public_log.published(name, data)
         try:
-            answer = json.loads(self.post(base + path, json.dumps(request).encode()))
-            if not isinstance(answer, dict) or answer.get("ok") is not True:
-                raise ValueError("the relay did not accept it")
+            answer = self._send(name, data, parts)
         except (OSError, ValueError) as e:
-            self.log(f"publish {name} failed: {type(e).__name__}: {e}")
-            if isinstance(e, urllib.error.HTTPError):
-                e.close()
+            self.log(f"publish {name} failed: {type(e).__name__}: {e}{self._second(e)}")
+            return False
+        # lo guardó, pero su firma aún no lo sostiene
+        if not self.public_log.answered(name, answer.get("relay"), self._two_signatures()):
+            with self.store.tx():
+                self.store.db.execute("DELETE FROM meta WHERE k = ?", (f"relay:kept:{name}",))
             return False
         with self.store.tx():
             self.store.set_meta(f"relay:{name}", {"sha256": digest, "at": now})
         return True
+
+    @staticmethod
+    def _second(e: Exception) -> str:
+        """Por qué el relevo no puso su firma, si esa fue la respuesta."""
+        if not isinstance(e, urllib.error.HTTPError):
+            return ""
+        with contextlib.closing(e):
+            try:
+                said = json.loads(e.read(4096)) if e.code == 503 else None
+            except (OSError, ValueError):
+                return ""
+        if not isinstance(said, dict) or said.get("error") != "second signature":
+            return ""
+        relay = said.get("relay")
+        why = str(relay.get("why") or "?")[:80] if isinstance(relay, dict) else "RELAY_SIGN_KEY or its delegation"
+        return f" (no second signature: {why}; the relay keeps serving the previous one)"
 
     def panels(self) -> list[dict]:
         out = []
@@ -1343,45 +1692,135 @@ class Authority:
         return out
 
     def items(self) -> list[dict]:
+        """Lo que se publica, entero y sin sus páginas."""
+        return sorted((i for page in self.feed_pages() for i in page), key=lambda i: i["case_id"])
+
+    def _item(self, c) -> dict | None:
+        """Lo que se publica de un caso aprobado, sin su caducidad. Se decide una vez, con los datos de su aprobación; None
+        si los nodos no lo aceptarían."""
+        if c["item"]:
+            return json.loads(c["item"])
+        drawn = json.loads(c["panel"])
+        keys = [p["node"] for p in drawn]
+        verified = sorted(p["node"] for p in drawn if p.get("v") in jury.VERIFIED)
+        votes = {r["juror"]: r for r in self.store.all("SELECT * FROM votes WHERE case_id = ?", c["case_id"])}
+        obs_ok = self._obs_ok(c, {k: json.loads(r["body"]) for k, r in votes.items()}, strict=not self._review_relaxed(c))
+        item = {"ctx": "arx-network-item-v1", "net": self.net, "case_id": c["case_id"],
+                "target": {"type": "ip", "value": c["target"]}, "kind": c["kind"],
+                "reporter": {"node": c["node"], "report_hash": c["report_hash"]},
+                "draw": {"chain": jury.DRAND_CHAIN, "round": c["round"], "randomness": c["randomness"],
+                         "pool_root": c["pool_root"], "pool_size": c["pool_size"], "n": c["n"],
+                         "need": jury.need(c["n"], self.net),
+                         # rc12: qué jurados eran nodos verificados (solo si alguno: lo de antes no cambia)
+                         **({"verified": verified} if verified else {}),
+                         # L3-3: en un «beacon», qué beacon_here estaban comprometidos antes del caso (cada Arx
+                         # que recibe el ítem solo cuenta esos)
+                         **({"obs_ok": sorted(obs_ok)} if obs_ok is not None else {})},
+                "panel": keys,
+                # un veto descartado por la revisión humana no viaja: quien lo dio cuenta como «no confirmó»
+                "votes": [json.loads(votes[k]["sealed"]) for k in keys
+                          if k in votes and votes[k]["verdict"] != "veto"]}
         now = int(self.clock())
-        out = []
-        newest = self.store.all("SELECT * FROM cases WHERE status = 'approved' AND approved_at > ? "
-                                "ORDER BY approved_at DESC, case_id LIMIT ?", now - jury.ITEM_MAX_TTL_S, MAX_ITEMS)
-        for c in sorted(newest, key=lambda r: r["case_id"]):
-            if c["target"] in self.never:
+        ip, why = jury.verify_item({**item, "expires": now + _item_ttl(c["kind"])}, self.net, now, consensus.unseal)
+        if not ip:  # nunca se publica lo que los propios nodos rechazarían
+            self.log(f"case {c['case_id'][:12]} not published: {why}")
+            return None
+        with self.store.tx():
+            self.store.db.execute("UPDATE cases SET item = ? WHERE case_id = ?",
+                                  (json.dumps(item, sort_keys=True), c["case_id"]))
+        return item
+
+    def _feed_rows(self, never=()) -> tuple[list, list]:
+        """Los casos aprobados que cuentan hoy (salvo los de `never`): los publicados que no han caducado y los que
+        esperan sitio, en su orden."""
+        now = int(self.clock())
+        rows = [c for c in self.store.all("SELECT * FROM cases WHERE status = 'approved' AND "
+                                          "COALESCE(published_at, approved_at) > ?", now - FEED_WAIT_S)
+                if c["target"] not in never
+                and (c["published_at"] is None or c["published_at"] + _item_ttl(c["kind"]) > now)]
+        # los que ya tienen página, primero: conservan la suya. Los demás (de antes de las páginas), del más reciente al
+        # más antiguo, como se publicaban
+        return (sorted((c for c in rows if c["published_at"] is not None),
+                       key=lambda c: (c["feed_page"] is None, -c["published_at"], c["case_id"])),
+                sorted((c for c in rows if c["published_at"] is None),
+                       key=lambda c: (URGENCY.get(c["kind"], len(URGENCY)), c["approved_at"], c["case_id"])))
+
+    def feed_pages(self) -> list[list[dict]]:
+        """Lo que se publica, repartido en páginas. Un resultado publicado sigue en su página hasta que caduca, y su
+        caducidad cuenta desde que se publicó; uno nuevo entra en la primera con sitio, los más urgentes antes, y la
+        primera página les guarda una parte (FIRST_PAGE). La primera página existe siempre."""
+        now, limit = int(self.clock()), MAX_FEED_BYTES * 3 // 4  # dentro del sobre va en base64
+        room = [[limit, MAX_ITEMS] for _ in range(FEED_PAGES)]
+        pages: list[list[dict]] = [[] for _ in range(FEED_PAGES)]
+        published, waiting = self._feed_rows(self.never)
+        placed = []
+        for c in published + waiting:
+            item = self._item(c)
+            if item is None:
                 continue
-            drawn = json.loads(c["panel"])
-            keys = [p["node"] for p in drawn]
-            verified = sorted(p["node"] for p in drawn if p.get("v") in jury.VERIFIED)
-            votes = {r["juror"]: r for r in self.store.all("SELECT * FROM votes WHERE case_id = ?", c["case_id"])}
-            obs_ok = self._obs_ok(c, {k: json.loads(r["body"]) for k, r in votes.items()},
-                                  strict=not self._review_relaxed(c))
-            item = {"ctx": "arx-network-item-v1", "net": self.net, "case_id": c["case_id"],
-                    "target": {"type": "ip", "value": c["target"]}, "kind": c["kind"],
-                    "expires": c["approved_at"] + (jury.BEACON_ITEM_TTL_S if c["kind"] == "beacon"
-                                                   else jury.ITEM_MAX_TTL_S),
-                    "reporter": {"node": c["node"], "report_hash": c["report_hash"]},
-                    "draw": {"chain": jury.DRAND_CHAIN, "round": c["round"], "randomness": c["randomness"],
-                             "pool_root": c["pool_root"], "pool_size": c["pool_size"], "n": c["n"],
-                             "need": jury.need(c["n"], self.net),
-                             # rc12: qué jurados eran nodos verificados (solo si alguno: lo de antes no cambia)
-                             **({"verified": verified} if verified else {}),
-                             # L3-3: en un «beacon», qué beacon_here estaban comprometidos antes del caso (cada Arx
-                             # que recibe el ítem solo cuenta esos)
-                             **({"obs_ok": sorted(obs_ok)} if obs_ok is not None else {})},
-                    "panel": keys,
-                    # un veto descartado por la revisión humana no viaja: quien lo dio cuenta como «no confirmó»
-                    "votes": [json.loads(votes[k]["sealed"]) for k in keys
-                              if k in votes and votes[k]["verdict"] != "veto"]}
-            ip, why = jury.verify_item(item, self.net, now, consensus.unseal)
-            if not ip:  # nunca se publica lo que los propios nodos rechazarían
-                self.log(f"case {c['case_id'][:12]} not published: {why}")
+            since = c["published_at"] if c["published_at"] is not None else now
+            item["expires"] = since + _item_ttl(c["kind"])
+            size = len(_canonical(item)) + OVERRULE_ROOM
+            if size > limit:
+                self.log(f"case {c['case_id'][:12]} not published: {size} bytes")
                 continue
-            out.append(item)
-        return out
+            own = [c["feed_page"]] if c["feed_page"] is not None and c["feed_page"] <= FEED_PAGES else []
+            kept = (0, 0) if c["kind"] in FIRST_PAGE or own == [1] else (limit // 4, MAX_ITEMS // 4)
+            k = next((k for k in (*own, *range(1, FEED_PAGES + 1))
+                      if room[k - 1][0] - size >= (kept[0] if k == 1 else 0)
+                      and room[k - 1][1] > (kept[1] if k == 1 else 0)), None)
+            if k is None:
+                self.log(f"feed full: {len(waiting)} result(s) waiting for a place")
+                break
+            room[k - 1][0] -= size
+            room[k - 1][1] -= 1
+            pages[k - 1].append(item)
+            if (since, k) != (c["published_at"], c["feed_page"]):
+                placed.append((since, k, c["case_id"]))
+        with self.store.tx():
+            self.store.db.executemany("UPDATE cases SET published_at = ?, feed_page = ? WHERE case_id = ? "
+                                      "AND status = 'approved'", placed)
+            self.store.db.execute("UPDATE cases SET item = NULL WHERE item IS NOT NULL AND "
+                                  "COALESCE(published_at, approved_at) <= ?", (now - FEED_WAIT_S,))
+        while len(pages) > 1 and not pages[-1]:
+            pages.pop()
+        return [sorted(page, key=lambda i: i["case_id"]) for page in pages]
+
+    def _publish_feed(self, delegation: dict) -> None:
+        """Las páginas del feed, cada una con sus dos firmas. La primera (`network.json`) lleva además el serial de las
+        otras, si las hay, y va la última y siempre: cada Arx baja solo las páginas que cambiaron, y una que no subió se
+        repite en el ciclo siguiente."""
+        docs, serials = [], []
+        for k, items in reversed(list(enumerate(self.feed_pages(), 1))):
+            signed = self._overruled(items)
+            kind = {"ctx": "arx-network-feed-v1", "net": self.net,
+                    **({"kind": "network-feed"} if k == 1 else {"kind": "network-feed-page", "page": k})}
+            feed = self._sealed("feed" if k == 1 else f"feed-{k}", {
+                **kind, "items": items, **({"overruled": signed} if signed else {}),
+                **({"pages": serials[::-1]} if k == 1 and serials else {})})
+            serials.append(self.store.meta(f"signed:feed-{k}")["serial"] if k > 1 else 0)
+            rev = self.revocations() if k == 1 else None
+            docs.append((relaylog.feed_name(k), {"delegation": delegation, "feed": feed,
+                                                 **({"revocations": rev} if rev else {})}, kind, items, signed))
+        failed = 0
+        for name, doc, kind, items, signed in docs:
+            data = self._json(doc)
+            self._write(name, data)
+            if name != "network.json" and failed >= FEED_FAILS:  # un relevo caído: el resto, al ciclo siguiente
+                continue
+            failed += not self._relay(name, data, lambda n=name, k=kind, i=items, s=signed: self._parts(
+                delegation, n, k, "items", i, s))
+        self._drop_pages("feed", len(docs))
+
+    def _overruled(self, items: list[dict]) -> dict:
+        """Lo que firmó quien revisó los casos con vetos que se publican, con su delegación; vacío si no hay ninguno."""
+        rows = {r["case_id"]: json.loads(r["sealed"]) for r in self.store.all("SELECT case_id, sealed FROM overruled")}
+        cases = {i["case_id"]: rows[i["case_id"]] for i in items if i["case_id"] in rows}
+        who = self.reviewer() if cases else None
+        return {"delegation": who[0], "cases": cases} if who else {}
 
     def publish(self) -> None:
-        """Lo publicado, por familias y en este orden: el feed (acotado por MAX_ITEMS, por su cuenta); las páginas de los
+        """Lo publicado, por familias y en este orden: el feed (sus páginas y, después, la primera); las páginas de los
         paneles y, solo si subieron todas, su índice; las de la piscina y, solo si subieron todas, su índice. Si una
         familia falla se dice y se repite en el ciclo siguiente, sin detener a las demás.
 
@@ -1395,19 +1834,22 @@ class Authority:
         if self.store.meta("out") != self.out:                  # para que `pool` sepa qué auditar sin que se lo digan
             with self.store.tx():
                 self.store.set_meta("out", self.out)
-        feed = self._sealed("feed", {"ctx": "arx-network-feed-v1", "kind": "network-feed", "net": self.net,
-                                     "items": self.items()})
-        rev = self.revocations()
-        data = self._json({"delegation": delegation, "feed": feed, **({"revocations": rev} if rev else {})})
-        self._write("network.json", data)
-        self._relay("network.json", data)
+        for key, value in (("reviewer_path", os.path.abspath(self.reviewer_path) if self.reviewer_path else ""),
+                           ("master", self.master)):            # para `approve`, que es otro proceso
+            if self.store.meta(key) != value:
+                with self.store.tx():
+                    self.store.set_meta(key, value)
+        self._publish_feed(delegation)
         if self.canary_zone:   # 0.1.2 · canarios: el canal de los ecos, su propia familia
             self.publish_canary(delegation)
         sealed, pages, held = self._panels()
         if held:
             self.log(f"panels overflow: {held} case(s) held")
         self._family("panels", {PANELS_PAGE.format(b + 1): raw for b, raw in enumerate(pages)}, "network-panels.json",
-                     {"delegation": delegation, "panels": sealed})
+                     {"delegation": delegation, "panels": sealed},
+                     lambda: self._parts(delegation, "network-panels.json",
+                                         {"ctx": "arx-panels-v1", "kind": "network-panels", "net": self.net}, "entries",
+                                         [p for raw in pages for p in json.loads(raw)["panels"]]))
         pool = self.store.one("SELECT * FROM pools ORDER BY h DESC LIMIT 1")
         if pool:
             try:
@@ -1419,7 +1861,7 @@ class Authority:
                                            "pool_root": pool["root"], "prev": pool["prev"], "size": pool["size"],
                                            "asns": pool["asns"], "pages": [hashlib.sha256(r).hexdigest() for r in raws]})
             self._family("pool", {POOL_PAGE.format(k): raw for k, raw in enumerate(raws, 1)}, "network-pool.json",
-                         {"delegation": delegation, "pool": sealed})
+                         index := {"delegation": delegation, "pool": sealed}, lambda: [(index, {})])
 
     def revocations(self) -> dict | None:
         """La lista de revocaciones firmada por la maestra (02-H6), si hay una y la firma vale; si no, nada (el
@@ -1446,8 +1888,9 @@ class Authority:
         """El índice firmado de los paneles, sus páginas y cuántos casos quedaron retenidos. Las páginas llevan el serial
         del índice, así que el serial se decide antes: no cambia mientras no cambien los casos, y entonces ni un byte."""
         panels = self.panels()
-        digest = hashlib.sha256(jury.canonical({"net": self.net, "panels": panels,
-                                                "attest_x25519": self.attest_pub})).hexdigest()
+        extra = self._attest_extra()
+        digest = hashlib.sha256(jury.canonical({"net": self.net, "panels": panels, "attest_x25519": self.attest_pub,
+                                                **extra})).hexdigest()
         last = self.store.meta("signed:panels") or {}
         if last.get("digest") == digest:
             buckets, pages, held = panel_pages(panels, self.net, int(last["serial"]))
@@ -1462,11 +1905,11 @@ class Authority:
             buckets, pages, held = panel_pages(panels, self.net, serial)
             sealed = consensus.seal({"ctx": "arx-panels-v1", "kind": "network-panels", "net": self.net, "serial": serial,
                                      "issued": _iso(now), "buckets": buckets, "attest_x25519": self.attest_pub,
-                                     "pages": [hashlib.sha256(r).hexdigest() for r in pages]}, self.secret)
+                                     **extra, "pages": [hashlib.sha256(r).hexdigest() for r in pages]}, self.secret)
             self.store.set_meta("signed:panels", {"digest": digest, "serial": serial, "sealed": sealed})
         return sealed, pages, held
 
-    def _family(self, family: str, pages: dict[str, bytes], index_name: str, index: dict) -> None:
+    def _family(self, family: str, pages: dict[str, bytes], index_name: str, index: dict, parts=None) -> None:
         """Escribe las páginas y el índice y sube al relevo primero las páginas y, solo si todas están arriba, el índice:
         el relevo nunca sirve un índice cuyas páginas no tiene. Tras un fallo, el resto de la familia espera al ciclo
         siguiente (sin esperar 256 veces a un relevo caído); lo que ya subió no se vuelve a subir."""
@@ -1474,13 +1917,17 @@ class Authority:
         for name, data in pages.items():
             self._write(name, data)
         self._write(index_name, index_data)
-        for name in os.listdir(self.out):                       # las páginas que sobran de un reparto mayor
+        self._drop_pages(family, len(pages))
+        if all(self._relay(name, data) for name, data in pages.items()):
+            self._relay(index_name, index_data, parts)
+
+    def _drop_pages(self, family: str, last: int) -> None:
+        """Las páginas que sobran de un reparto mayor."""
+        for name in os.listdir(self.out):
             found = _PAGE_FILE.fullmatch(name)
-            if found and (found.group(1) or found.group(2)) == family and int(found.group(3)) > len(pages):
+            if found and (found.group(1) or found.group(2) or "feed") == family and int(found.group(3)) > last:
                 with contextlib.suppress(FileNotFoundError):
                     os.unlink(os.path.join(self.out, name))
-        if all(self._relay(name, data) for name, data in pages.items()):
-            self._relay(index_name, index_data)
 
     # ── limpieza ─────────────────────────────────────────────────────────────
     def purge(self) -> None:
@@ -1495,7 +1942,9 @@ class Authority:
                        (now - KEEP_S,))
             db.execute("DELETE FROM cases WHERE seen_at < ? AND status IN ('rejected', 'approved')", (now - KEEP_S,))
             db.execute("DELETE FROM penalties WHERE at < ?", (now - 2 * SUSPEND_WINDOW,))
+            db.execute("DELETE FROM overruled WHERE case_id NOT IN (SELECT case_id FROM cases WHERE status = 'approved')")
             db.execute("DELETE FROM obs WHERE rx_at < ?", (now - OBS_KEEP_S,))
+            db.execute("DELETE FROM ek_challenges WHERE created < ?", (now - EK_KEEP_S,))
             db.execute("DELETE FROM seen_days WHERE day < ?", (now // DAY - 2 * self.policy.seen_window,))
             db.execute("DELETE FROM nodes WHERE last_seen < ?", (now - KEEP_S,))
             db.execute("DELETE FROM pools WHERE h < ? AND h NOT IN (SELECT pool_h FROM cases WHERE status = 'drawn' "
@@ -1503,6 +1952,7 @@ class Authority:
             db.execute("DELETE FROM canary_echoes2 WHERE seen_at < ?", (now - CANARY_KEEP_S,))
             db.execute("DELETE FROM canary_drops WHERE seen_at < ?", (now - CANARY_KEEP_S,))
             db.execute("DELETE FROM canary_tickets WHERE at < ?", (now - 14 * DAY,))
+            self.public_log.purge(db, now)
 
     # ── 0.1.2 · canarios con eco externo ─────────────────────────────────────
     def _ticket_key(self) -> dict:
@@ -1726,14 +2176,38 @@ class Authority:
                      for r in self.store.all("SELECT * FROM cases WHERE status = 'escalated' ORDER BY seen_at")]
         attested = {f"{r['att_state']}:{r['att_provider'] or '-'}": r["n"] for r in self.store.all(
             "SELECT att_state, att_provider, COUNT(*) AS n FROM nodes GROUP BY att_state, att_provider")}
+        published, waiting = self._feed_rows(self.never)
+        feed = {"published": len(published), "waiting": len(waiting),
+                "oldest_waiting": min((c["approved_at"] for c in waiting), default=None)}
         return {"net": self.net, "last_cycle": self.store.meta("last_cycle"),
                 "nodes": self.store.one("SELECT COUNT(*) FROM nodes")[0], "attest": attested,
-                "pool": dict(pool) if pool else None, "cases": counts, "escalated": escalated}
+                "versions": {r["version"]: r["n"] for r in self.store.all(
+                    "SELECT version, COUNT(*) AS n FROM nodes WHERE last_seen > ? GROUP BY version ORDER BY version",
+                    int(self.clock()) - 7 * DAY)},
+                "pool": dict(pool) if pool else None, "cases": counts, "feed": feed, "escalated": escalated,
+                "public_log": self.public_log.status(), "relay_copy": self.copies.status()}
 
 
 ATTEST_KEY_FILE = "attest.key"
 ATTEST_MAX_B64 = 24 * 1024
 JWKS_EVERY_S = 6 * HOUR
+# 0.1.3 (B68). El reto de un TPM: se publica 12 h (los nodos leen el índice cada hora), se repite a la semana si nadie lo
+# contestó, se renueva al mes y su secreto vale 45 días
+EK_OPEN_S, EK_RETRY_S, EK_RENEW_S, EK_KEEP_S, EK_OPEN_MAX = 12 * HOUR, 7 * DAY, 30 * DAY, 45 * DAY, 32
+TRUST_URLS = 4             # direcciones distintas por ciclo
+ORACLE_WINDOW_S = 290      # Oracle admite cinco minutos entre la fecha de la petición y su reloj
+ORACLE_ROOTS_S = 30 * DAY  # y cambia sus raíces: se vuelven a pedir
+
+
+def _http_date(text: str) -> int:
+    return calendar.timegm(time.strptime(text, "%a, %d %b %Y %H:%M:%S GMT"))
+
+
+def _root_list(raw: bytes, at: int) -> list[str]:
+    """Las raíces de la respuesta de Oracle ({"certificates": [DER en base64]}): solo autoridades firmadas por sí mismas."""
+    said = json.loads(raw)["certificates"]
+    certs = x509min.load(attest_x509.unb64(c, 8000) for c in said[:32] if isinstance(c, str))
+    return [attest_x509.b64(c.der) for c in certs if c.ca is not None and c.valid_at(at) and c.signed_by(c)]
 
 
 def load_or_create_ticket_key(path: str) -> dict:
@@ -1799,6 +2273,8 @@ def main(argv: list[str] | None = None, **deps) -> int:
     run.add_argument("--master", default=MASTER_PUBKEY, help="master public key (lab only)")
     run.add_argument("--never-block", default=NEVER_BLOCK_FILE)
     run.add_argument("--revocations", default="", help="the master's signed revocations file, carried in network.json")
+    run.add_argument("--reviewer-delegation", default="",
+                     help="0.1.3: the master's delegation of the reviewer key (needed to approve a case with vetoes)")
     run.add_argument("--canary-zone", action="append", default=[],
                      help="0.1.2: a canary echo zone (repeatable); publishes canary.json (none: off)")
     run.add_argument("--canary-worker", default="", help="0.1.2: the canary echo relay (its own Worker; default: --worker)")
@@ -1807,16 +2283,26 @@ def main(argv: list[str] | None = None, **deps) -> int:
     run.add_argument("--cf-dns-token", default="", help="0.1.2: a file (0600) with a Cloudflare API token that can only "
                                                         "read the echo zone's analytics (optional DNS echoes)")
     run.add_argument("--cf-zone-tag", default="", help="0.1.2: the echo zone's id, for the DNS echoes")
-    for name in ("status", "pool", "approve", "reject", "rewind", "canary-ticket-key"):
+    for name in ("status", "pool", "review", "approve", "reject", "rewind", "canary-ticket-key", "forget-log"):
         s = sub.add_parser(name)
-        if name in ("approve", "reject"):
+        if name in ("review", "approve", "reject"):
             s.add_argument("case_id")
+        if name == "review":
+            s.add_argument("--file", required=True, help="where the case goes, to be signed with feed.py review")
+        if name == "approve":
+            s.add_argument("--review", help="what the reviewer signed (needed if the case has vetoes)")
         if name == "reject":
             s.add_argument("--reason", required=True)
         if name == "pool":
             s.add_argument("--source", help="audit what a directory or a relay URL (https://…/vaccines) serves "
                                             "(default: the directory this state last published to)")
             s.add_argument("--master", default=MASTER_PUBKEY, help="master public key (lab only)")
+    restore = sub.add_parser("restore", help="0.1.3: put a copy of the relay back into its new database")
+    restore.add_argument("--worker", required=True, help="base URL of the relay")
+    restore.add_argument("--key", required=True, help="the network key file (0600)")
+    restore.add_argument("--net", required=True, choices=list(jury.NETS))
+    restore.add_argument("--copy", default="", help="a file name in <state>/copies (default: the newest)")
+    restore.add_argument("--order", help="what feed.py restore-order signed (a copy of the previous key, or an older one)")
     for s in sub.choices.values():
         s.add_argument("--state", required=True)
     a = p.parse_args(argv)
@@ -1838,12 +2324,15 @@ def _dispatch(a: argparse.Namespace, deps: dict) -> int:
             cf_dns = {"token": load_secret_text(a.cf_dns_token), "zone_tag": a.cf_zone_tag}
         authority = Authority(a.state, a.net, worker=a.worker, secret=load_key(a.key), delegation=a.delegation,
                               out=a.out, master=a.master, never_block=a.never_block, relay_publish=a.publish,
-                              revocations=a.revocations, canary_zone=a.canary_zone, cf_dns=cf_dns,
+                              revocations=a.revocations, reviewer=a.reviewer_delegation,
+                              canary_zone=a.canary_zone, cf_dns=cf_dns,
                               canary_pow_bits=a.canary_pow_bits, canary_worker=a.canary_worker, **deps)
         with contextlib.closing(authority):
             return _serve(authority, a.once)
     if not os.path.exists(os.path.join(a.state, "authority.db")):
         raise SystemExit(f"no authority state in {a.state}")
+    if a.cmd == "restore":
+        deps = {**deps, "net": a.net, "worker": a.worker, "secret": load_key(a.key)}
     authority = Authority(a.state, **deps)
     with contextlib.closing(authority):
         return _command(authority, a)
@@ -1862,6 +2351,11 @@ def _serve(authority: Authority, once: bool) -> int:
         if once:
             return 0
         time.sleep(max(1.0, CYCLE_S - (time.monotonic() - started)))
+
+
+def _read_json(path: str):
+    with open(path, encoding="utf-8") as f:
+        return json.load(f)
 
 
 def _command(authority: Authority, a: argparse.Namespace) -> int:
@@ -1890,10 +2384,27 @@ def _command(authority: Authority, a: argparse.Namespace) -> int:
         with authority.store.tx():
             authority.store.db.execute("DELETE FROM meta WHERE k = 'cursor'")
         print("cursor rewound: the next cycle pulls the relay from the beginning (nothing is counted twice)")
+    elif a.cmd == "forget-log":                            # tras rehacer la base del relevo con otra llave de firma
+        authority.public_log.forget()
+        print("public log forgotten: the next cycle reads the relay's log from its first entry")
+    elif a.cmd == "restore":
+        try:
+            done = authority.copies.restore(a.copy, _read_json(a.order) if a.order else None)
+        except (OSError, ValueError) as e:
+            raise SystemExit(str(e)) from None
+        print(f"restore: {done['name']} is back in the relay ({done['rows'].get('nodes', 0)} nodes)")
     else:
         try:
-            authority.approve(a.case_id) if a.cmd == "approve" else authority.reject(a.case_id, a.reason)
-        except ValueError as e:
+            if a.cmd == "review":
+                with open(a.file, "w", encoding="utf-8") as f:
+                    json.dump(authority.review(a.case_id), f, sort_keys=True)
+                print(f"review: {a.case_id} written to {a.file}: sign it with feed.py review")
+                return 0
+            if a.cmd == "approve":
+                authority.approve(a.case_id, _read_json(a.review) if a.review else None)
+            else:
+                authority.reject(a.case_id, a.reason)
+        except (OSError, ValueError) as e:
             raise SystemExit(str(e)) from None
         print(f"{a.cmd}: {a.case_id} (published in the next cycle)")
     return 0

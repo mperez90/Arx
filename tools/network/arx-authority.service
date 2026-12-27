@@ -14,6 +14,7 @@ StateDirectoryMode=0700
 ExecStart=/usr/bin/python3 -I /opt/arx-authority/tools/network/authority.py run --once \
     --state /var/lib/arx-authority --worker https://telemetry.adsyslabs.com \
     --key /etc/arx-authority/arx-network.key --delegation /srv/arx-delegation/network-delegation.json \
+    --reviewer-delegation /srv/arx-delegation/reviewer-delegation.json \
     --out /srv/arx-network --net prod
 ReadWritePaths=/srv/arx-network
 UMask=0077

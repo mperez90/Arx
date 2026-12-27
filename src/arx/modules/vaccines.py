@@ -58,7 +58,9 @@ FP_ROLLBACK = 3              # desmentida tantas veces por el operador, se retir
 NETWORK_FEED_URL = "https://telemetry.adsyslabs.com/vaccines/network.json"
 NETWORK_EVERY_S = 1800
 NETWORK_MAX_DELEGATION_DAYS = 30
-NETWORK_MAX_ITEMS = 200
+NETWORK_MAX_ITEMS = 200               # por página
+NETWORK_MAX_PAGES = 128
+NETWORK_PAGE_FAILS = 3                # páginas seguidas que no llegan antes de dejar el resto para la próxima vuelta
 NETWORK_MAX_TTL_S = 7 * 86400
 _NETWORK_ATTACK = {"c2": ["TA0011", "T1071"], "origin": ["TA0001", "T1110", "T1078"], "repeat": ["TA0001", "T1110"]}
 # Canal de los señuelos (D2, «B»): lo que confirma un señuelo de ASL llega a todos en minutos. Lo firma el NAS con una
@@ -960,7 +962,8 @@ def apply_revocations(sealed, master: str, st: dict, now: datetime) -> list[str]
     decoy, network = items("decoy_revoked", _SHA_RE, REVOCATIONS_MAX_KEYS), items("network_revoked", _SHA_RE,
                                                                                   REVOCATIONS_MAX_KEYS)
     ids = items("revoked", _ID_RE, REVOCATIONS_MAX_IDS)
-    if decoy is None or network is None or ids is None:
+    relay = items("relay_revoked", _SHA_RE, REVOCATIONS_MAX_KEYS)   # 0.1.3: las del relevo, que cofirma la red
+    if decoy is None or network is None or ids is None or relay is None:
         response.record({"kind": "vaccine_rejected", "sev": "high",
                          "detail": tr("revocation list rejected: malformed or larger than allowed")})
         return []
@@ -973,6 +976,11 @@ def apply_revocations(sealed, master: str, st: dict, now: datetime) -> list[str]
     st["decoy_revoked"] = sorted(set(st.get("decoy_revoked") or []) | set(decoy))
     st["network_revoked"] = sorted(set(st.get("network_revoked") or []) | set(network))
     st["revoked_ids"] = sorted(set(st.get("revoked_ids") or []) | set(ids))
+    if relay:
+        st["relay_revoked"] = sorted(set(st.get("relay_revoked") or []) | set(relay))
+    since = [d for d in (consensus._parse(v) for v in (r.get("relay_from"), st.get("relay_from")) if v) if d]
+    if since:   # desde cuándo hace falta la segunda firma de la red (relaylog): solo se adelanta
+        st["relay_from"] = _iso(min(since))
     applied = st.setdefault("applied", {})
     gone = [vid for vid, a in applied.items()
             if vid in ids or (a.get("channel") == "decoy" and a.get("key") in decoy)
@@ -1010,8 +1018,10 @@ def _network_vaccine(item: dict, ip: str, issued: datetime, key: str, now: datet
 def update_network(fetch=None, pubkey: str | None = None, cfg: dict | None = None,
                    now: datetime | None = None) -> dict:
     """El canal «red»: lo que aprobó un jurado de pares, vuelto a contar aquí y con los límites de este host. Lo que
-    deja de venir en el paquete deja de aplicarse (la autoridad retiró el caso). Nunca lanza."""
-    from arx import jury
+    deja de venir en el paquete deja de aplicarse (la autoridad retiró el caso). 0.1.3: si no cabe en un paquete, el
+    primero anuncia los demás (`pages`, el serial de cada uno) y solo se bajan los que cambiaron; lo aplicado de uno que
+    no llegó se conserva hasta que caduca. Nunca lanza."""
+    from arx import jury, relaylog
     fetch = fetch or _fetch
     cfg = cfg if cfg is not None else config.load_config()
     now = now or _now()
@@ -1061,33 +1071,173 @@ def update_network(fetch=None, pubkey: str | None = None, cfg: dict | None = Non
                              "detail": tr("old package (serial {serial} < {serial2}): possible "
                                           "replay", serial=serial, serial2=st.get("network_serial"))})
             return {"ok": False, "reason": tr("package older than the one applied: possible replay attack")}
-        out = {"ok": True, "serial": serial, "applied": [], "rejected": [], "skipped_ips": [], "withdrawn": []}
-        if serial == st.get("network_serial") and st.get("network_delegation_serial") == d["serial"]:
-            return out
-        applied, disabled = st.setdefault("applied", {}), st.setdefault("disabled", {})
-        legit_ips, legit_nets = _legit_sources()
-        cache = st.get("network_verified") if isinstance(st.get("network_verified"), dict) else {}
-        fresh, keep = {}, set()
-        items = feed.get("items") if isinstance(feed.get("items"), list) else []
-        for item in items[:NETWORK_MAX_ITEMS]:
-            ih = hashlib.sha256(jury.canonical(item)).hexdigest() if isinstance(item, dict) else ""
-            vconf = 0
-            if ih and ih in cache:
-                hit = cache[ih]   # rc12: [ip, confirmaciones de verificados]; antes, solo la ip
-                ip, why = (hit[0], "") if isinstance(hit, list) and hit else (hit, "")
-                vconf = int(hit[1]) if isinstance(hit, list) and len(hit) > 1 and type(hit[1]) is int else 0
-            else:
-                bodies: dict = {}
-                ip, why = jury.verify_item(item, s["net"], int(issued.timestamp()), consensus.unseal, bodies=bodies)
-                vconf = jury.verified_confirms(item, bodies) if ip else 0
-            if not ip:
-                out["rejected"].append({"id": printable(str((item or {}).get("case_id", "?")))[:16] if
-                                        isinstance(item, dict) else "?", "status": "hostile", "reason": why})
+        # 0.1.3: la segunda firma (el relevo) y el registro público, desde la fecha que diga la maestra
+        second = relaylog.check(outer, "network.json", "feed", d, master, s["net"], st, now)
+        if not second.ok:
+            if st.get("network_second_noted") != second.why:   # mientras siga por lo mismo, se dice una vez
+                st["network_second_noted"] = second.why
+                _save(st)
                 response.record({"kind": "vaccine_rejected", "sev": "high",
-                                 "detail": tr("network channel item rejected: {why}", why=why)})
-                continue
-            fresh[ih] = [ip, vconf]
-            vid, v = _network_vaccine(item, ip, issued, d["network_key"], now, vconf)
+                                 "fp_key": f"network_second_signature|{second.why}",
+                                 "detail": tr("network channel package rejected: {why}", why=second.why)})
+            return {"ok": False, "reason": second.why}
+        if st.pop("network_second_noted", None):
+            _save(st)
+    out = {"ok": True, "serial": serial, "applied": [], "rejected": [], "skipped_ips": [], "withdrawn": []}
+    unbacked, known = _unbacked(second), _network_pages(st)
+    same = serial == st.get("network_serial") and st.get("network_delegation_serial") == d["serial"]
+    read: dict[int, dict] = {}   # página → lo leído de ella en esta vuelta
+    if not same or unbacked != (st.get("network_unbacked") or []):
+        cache = st.get("network_verified") if isinstance(st.get("network_verified"), dict) else {}
+        read[1] = {"serial": serial, "unbacked": unbacked,
+                   **_network_read(feed, issued, second, s["net"], d["network_key"], now, cache, out)}
+    wanted = _announced(feed.get("pages"))
+    noted, failed = {}, 0
+    for k, at in enumerate(wanted, 2):
+        had = known.get(k) or {}
+        if had.get("serial", 0) >= at and had.get("delegation") == d["serial"] and not had.get("unbacked"):
+            continue
+        if failed >= NETWORK_PAGE_FAILS:   # el relevo no contesta: el resto, a la próxima
+            out.setdefault("pending", []).append(k)
+            continue
+        got, why = _network_page(fetch, s, k, max(at, had.get("serial", 0)), d, master, st, now, had, out)
+        if got:
+            read[k], failed = got, 0
+            continue
+        out.setdefault("pending", []).append(k)
+        failed += why is None
+        if why and had.get("noted") != why:
+            response.record({"kind": "vaccine_rejected", "sev": "high", "fp_key": f"network_page|{k}|{why}",
+                             "detail": tr("network channel package rejected: {why}", why=why)})
+        noted[k] = why or had.get("noted")
+    gone = [k for k in known if k > len(wanted) + 1]
+    pending = out.get("pending") or []
+    if not read and not gone and pending == (st.get("network_pending") or []) \
+            and all(n == (known.get(k) or {}).get("noted") for k, n in noted.items()):
+        return out
+    with config.locked("vaccines"):
+        st = _load()   # leer y comprobar las páginas fue sin el cerrojo: lo que otro proceso retiró entretanto manda
+        if d["network_key"] in (st.get("network_revoked") or []):
+            return {"ok": False, "reason": tr("network key revoked by ASL")}
+        if serial < st.get("network_serial", 0) or d["serial"] < st.get("network_delegation_serial", 0):
+            return {"ok": False, "reason": tr("package older than the one applied: possible replay attack")}
+        applied = _network_apply(st, read, len(wanted) + 1, now, out)
+        fresh = _tell_applied(st, out, now, applied, tr("network channel"))
+        if fresh or out["withdrawn"]:
+            response.record({"kind": "vaccine_applied", "detail": tr("network channel: {n} applied, {w} withdrawn",
+                                                                     n=len(fresh), w=len(out["withdrawn"]))})
+        if 1 in read:
+            st["network_verified"] = read[1]["verified"]
+            st["network_serial"], st["network_delegation_serial"] = serial, d["serial"]
+            st["network_issued"] = _iso(issued)
+            if unbacked or st.get("network_unbacked"):
+                st["network_unbacked"] = unbacked
+        pages = {k: p for k, p in _network_pages(st).items() if k <= len(wanted) + 1}
+        for k, why in noted.items():
+            pages[k] = {**pages.get(k, {}), "noted": why}
+        for k, p in read.items():
+            if k > 1:
+                pages[k] = {"serial": p["serial"], "delegation": d["serial"], "unbacked": p["unbacked"],
+                            "verified": p["verified"]}
+        if pages or st.get("network_pages"):
+            st["network_pages"] = {str(k): p for k, p in sorted(pages.items())}
+        if pending or st.get("network_pending"):
+            st["network_pending"] = pending
+        _save(st)
+    _reset_index()
+    return out
+
+
+def _unbacked(second) -> list:
+    """Lo que la firma del relevo deja fuera, para saber si cambió."""
+    return sorted(second.out) + ([] if second.only is None else ["only", *sorted(second.only)])
+
+
+def _announced(pages) -> list[int]:
+    """El serial de cada página siguiente del canal «red» (la 2, la 3…), tal como lo anuncia la primera."""
+    if not isinstance(pages, list) or not all(type(n) is int and n > 0 for n in pages):
+        return []
+    return pages[:NETWORK_MAX_PAGES - 1]
+
+
+def _network_pages(st: dict) -> dict[int, dict]:
+    """Lo que se sabe de cada página del canal «red» a partir de la segunda."""
+    pages = st.get("network_pages") if isinstance(st.get("network_pages"), dict) else {}
+    return {int(k): p for k, p in pages.items() if str(k).isdecimal() and isinstance(p, dict)}
+
+
+def _network_page(fetch, s: dict, k: int, at: int, d: dict, master: str, st: dict, now: datetime, had: dict,
+                  out: dict) -> tuple[dict | None, str | None]:
+    """La página `k` del canal «red», con las mismas comprobaciones que la primera: (lo leído, "") o (None, por qué).
+    Sin por qué: no llegó, o es anterior a la anunciada, y se vuelve a pedir en la próxima vuelta."""
+    from arx import jury, relaylog
+    name = relaylog.feed_name(k)
+    try:
+        outer = json.loads(fetch(relaylog.feed_url(s["url"], k)))
+    except (urllib.error.URLError, OSError, ValueError, TimeoutError):
+        return None, None
+    outer = outer if isinstance(outer, dict) else {}
+    theirs = consensus.unseal(outer.get("delegation") or {}, master)
+    if theirs is not None and theirs.get("serial") != d["serial"]:   # de antes o de después de un cambio de delegación
+        return None, None
+    feed = consensus.unseal(outer.get("feed") or {}, d["network_key"])
+    if feed is None or feed.get("kind") != "network-feed-page" or feed.get("net") != s["net"] or feed.get("page") != k:
+        return None, tr("invalid signature: discarded unopened")
+    serial, issued = feed.get("serial"), consensus._parse(feed.get("issued"))
+    if type(serial) is not int or issued is None or issued > now + timedelta(seconds=jury.CLOCK_SKEW_S):
+        return None, tr("invalid signature: discarded unopened")
+    if serial < at:
+        return None, None
+    second = relaylog.check(outer, name, "feed", d, master, s["net"], st, now)
+    if not second.ok:
+        return None, second.why
+    cache = had.get("verified") if isinstance(had.get("verified"), dict) else {}
+    return {"serial": serial, "unbacked": _unbacked(second),
+            **_network_read(feed, issued, second, s["net"], d["network_key"], now, cache, out)}, ""
+
+
+def _network_read(feed: dict, issued: datetime, second, net: str, key: str, now: datetime, cache: dict,
+                  out: dict) -> dict:
+    """Los resultados de una página que pasan el recuento de este host: `vaccines`, [(id, ip, vacuna)], y `verified`,
+    lo ya comprobado, para no repetirlo mientras el resultado no cambie."""
+    from arx import jury
+    verified, found = {}, []
+    items = feed.get("items") if isinstance(feed.get("items"), list) else []
+    for item in items[:NETWORK_MAX_ITEMS]:
+        if isinstance(item, dict) and second.leaves_out(item.get("case_id")):   # sus datos no están en el relevo
+            out["rejected"].append({"id": printable(str(item["case_id"]))[:16], "status": "unbacked",
+                                    "reason": tr("the relay's own data does not back it")})
+            continue
+        ih = hashlib.sha256(jury.canonical(item)).hexdigest() if isinstance(item, dict) else ""
+        vconf = 0
+        if ih and ih in cache:
+            hit = cache[ih]   # rc12: [ip, confirmaciones de verificados]; antes, solo la ip
+            ip, why = (hit[0], "") if isinstance(hit, list) and hit else (hit, "")
+            vconf = int(hit[1]) if isinstance(hit, list) and len(hit) > 1 and type(hit[1]) is int else 0
+        else:
+            bodies: dict = {}
+            ip, why = jury.verify_item(item, net, int(issued.timestamp()), consensus.unseal, bodies=bodies)
+            vconf = jury.verified_confirms(item, bodies) if ip else 0
+        if not ip:
+            out["rejected"].append({"id": printable(str((item or {}).get("case_id", "?")))[:16] if
+                                    isinstance(item, dict) else "?", "status": "hostile", "reason": why})
+            response.record({"kind": "vaccine_rejected", "sev": "high",
+                             "detail": tr("network channel item rejected: {why}", why=why)})
+            continue
+        verified[ih] = [ip, vconf]
+        vid, v = _network_vaccine(item, ip, issued, key, now, vconf)
+        found.append((vid, ip, v))
+    return {"vaccines": found, "verified": verified}
+
+
+def _network_apply(st: dict, read: dict[int, dict], last: int, now: datetime, out: dict) -> dict:
+    """Aplica lo leído y retira lo del canal «red» que ya no viene: lo de una página leída que no está en ninguna de
+    las leídas, y lo de las páginas que ya no existen. Cada vacuna sabe su página (sin ella, la primera)."""
+    applied, disabled = st.setdefault("applied", {}), st.setdefault("disabled", {})
+    legit_ips, legit_nets = _legit_sources()
+    keep = set()
+    for k, page in read.items():
+        for vid, ip, v in page["vaccines"]:
             keep.add(vid)
             addr = ipaddress.ip_address(ip)
             if ip in legit_ips or any(addr.version == n.version and addr in n for n in legit_nets):
@@ -1096,6 +1246,8 @@ def update_network(fetch=None, pubkey: str | None = None, cfg: dict | None = Non
                     out["withdrawn"].append(vid)
                 keep.discard(vid)
                 continue
+            if vid in applied and applied[vid].get("page", 1) != k:   # el mismo resultado, ahora en otra página
+                applied[vid] = {**applied[vid], "page": k}
             if vid in disabled or vid in (st.get("revoked_ids") or []) or \
                     (vid in applied and applied[vid].get("expires") == v["expires"]):
                 continue
@@ -1107,21 +1259,13 @@ def update_network(fetch=None, pubkey: str | None = None, cfg: dict | None = Non
                 continue
             if vid in applied:
                 out.setdefault("renewed", []).append(vid)
-            applied[vid] = v
+            applied[vid] = {**v, "page": k} if k > 1 else v
             out["applied"].append(vid)
-        for vid in [k for k, a in applied.items() if a.get("channel") == "network" and k not in keep]:
-            del applied[vid]
-            out["withdrawn"].append(vid)
-        fresh = _tell_applied(st, out, now, applied, tr("network channel"))
-        if fresh or out["withdrawn"]:
-            response.record({"kind": "vaccine_applied", "detail": tr("network channel: {n} applied, {w} withdrawn",
-                                                                     n=len(fresh), w=len(out["withdrawn"]))})
-        st["network_verified"] = fresh
-        st["network_serial"], st["network_delegation_serial"] = serial, d["serial"]
-        st["network_issued"] = _iso(issued)
-        _save(st)
-    _reset_index()
-    return out
+    for vid in [i for i, a in applied.items() if a.get("channel") == "network" and i not in keep
+                and (a.get("page", 1) in read or a.get("page", 1) > last)]:
+        del applied[vid]
+        out["withdrawn"].append(vid)
+    return applied
 
 
 def network_due(now: datetime | None = None) -> bool:
@@ -1371,7 +1515,7 @@ def update_safely() -> None:
             # L3-3: antes que los canales delegados, la lista de la maestra por la vía que no pasa por el NAS
             steps.append((update_revocations, "revocations_checked"))
         if network_due():
-            steps.append((update_network, "network_last_check"))
+            steps += [(update_network, "network_last_check"), (_catch_up_log, "network_last_check")]
         if decoy_due():
             steps.append((update_decoy, "decoy_last_check"))
         for step, key in steps:
@@ -1384,6 +1528,14 @@ def update_safely() -> None:
     finally:
         _running.clear()
         _run_lock.release()
+
+
+def _catch_up_log() -> None:
+    """0.1.3: lo que pasó en el registro de la red con este host apagado (solo pide algo si le falta un tramo)."""
+    from arx import relaylog
+    s = network_settings(config.load_config())
+    if s["enabled"]:
+        relaylog.catch_up(s["url"], s["net"], _fetch)
 
 
 def _mark_checked(key: str) -> None:
@@ -1670,6 +1822,9 @@ def run(action: str = "list", vid: str | None = None) -> int:
     if st.get("network_serial") or st.get("network_last_check"):
         print(tr("  Arx network    package {serial}  ·  last check {v}", serial=st.get("network_serial", "—"),
                  v=str(st.get("network_last_check") or "—")[:16]))
+        if st.get("network_pending"):
+            print(tr("                 still to arrive: page(s) {pages} (what they brought before stays in force)",
+                     pages=", ".join(str(k) for k in st["network_pending"])))
     if st.get("decoy_serial") or st.get("decoy_last_check"):
         print(tr("  decoys         package {serial}  ·  last check {v}", serial=st.get("decoy_serial", "—"),
                  v=str(st.get("decoy_last_check") or "—")[:16]))

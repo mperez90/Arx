@@ -447,12 +447,16 @@ export async function life({ env, now, e, a, cx, json, bad, caps }) {
       await env.DB.prepare("UPDATE life SET rec = ?2, quiet = 2, due = 0, tok = tok + 1 WHERE node = ?1 AND tok = ?3")
         .bind(twin.node, JSON.stringify(was), twin.tok).run();
     }
-    const r = await env.DB.prepare("INSERT INTO life (node, chain, read_h, owner, prefix_h, seen, quiet, due, tok, rec) " +
-      "VALUES (?1, ?2, ?3, NULL, ?4, ?5, 0, ?6, 1, ?7) ON CONFLICT(node) DO NOTHING").bind(e.node, m.log.id, o.read,
-      a.prefix_h, now, dueOf(rec, run.every, run.up), JSON.stringify(rec)).run();
+    // una base que viene de una copia ya sabe su canal: sirve si aquí se puede abrir
+    const chan = await env.DB.prepare("SELECT owner, box FROM life_alerts WHERE node = ?1").bind(e.node).first();
+    const to = chan && configured(env) ? await open(env, e.node, chan.box) : null;
+    const r = await env.DB.prepare("INSERT INTO life (node, chain, read_h, owner, prefix_h, seen, quiet, due, tok, ping, " +
+      "rec) VALUES (?1, ?2, ?3, ?8, ?4, ?5, 0, ?6, 1, ?9, ?7) ON CONFLICT(node) DO NOTHING").bind(e.node, m.log.id, o.read,
+      a.prefix_h, now, dueOf(rec, run.every, run.up), JSON.stringify(rec), to ? chan.owner : null,
+      to?.type === "healthchecks" ? 1 : 0).run();
     if (!r.meta.changes) return answer({ nonce: "", n: -1 }, { again: true });
     await later(cx, job);
-    return answer(rec);
+    return answer(rec, { alerts: Boolean(to) });
   }
   note(rec, evs);
   if (row.owner) {
@@ -682,6 +686,9 @@ export async function purgeLife(env, now) {
     await env.DB.batch([
       env.DB.prepare("DELETE FROM life_alerts WHERE node IN (SELECT node FROM life WHERE seen < ?1)").bind(now - KEEP_S),
       env.DB.prepare("DELETE FROM life WHERE seen < ?1").bind(now - KEEP_S),
+      // los que trajo una copia y cuyo servidor no ha vuelto en lo que se recuerda a un nodo
+      env.DB.prepare("DELETE FROM life_alerts WHERE node NOT IN (SELECT node FROM life) AND " +
+        "node NOT IN (SELECT node FROM nodes)"),
       env.DB.prepare("DELETE FROM life_codes WHERE exp < ?1").bind(now),
       env.DB.prepare("DELETE FROM life_out WHERE at < ?1").bind(now - 2 * DAY),
     ]);
