@@ -56,7 +56,7 @@ LOOKING = {"BPF_MAP_LOOKUP_ELEM", "BPF_MAP_UPDATE_ELEM", "BPF_MAP_DELETE_ELEM", 
 SYSCALLS = {"_sys", "_bpf", "_elem"}
 # quien conoce el número de bpf(2): por aquí pasa toda petición al núcleo
 NUMBER = {("modules/bpflsm.py", ""), ("modules/bpflsm.py", "_sys"), ("modules/bpflsm.py", "next_id"),
-          ("modules/bpflsm.py", "available"), ("modules/resumeguard.py", "possible"),
+          ("modules/bpflsm.py", "available"),
           ("modules/rootcheck.py", ""), ("modules/rootcheck.py", "_bpf"),
           ("modules/uprobes.py", "_bpf"), ("modules/selfprotect.py", "probe_outsider")}
 
