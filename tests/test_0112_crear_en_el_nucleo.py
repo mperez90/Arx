@@ -34,7 +34,7 @@ OF_THE_GATE = {
     ("modules/readerlog.py", "ReaderLog"), ("modules/selfprotect.py", "Keeper"), ("modules/gate.py", "Gate"),
     ("modules/sysctlguard.py", "SysctlGuard"), ("modules/sealedcopy.py", "Answers"),
     ("modules/dnsasked.py", "Asked"), ("modules/procguard.py", "ProcGuard"),
-    ("modules/unitprogs.py", "Programs"),
+    ("modules/unitprogs.py", "Programs"), ("modules/resumeguard.py", "Still"),
 }
 ONLY_INHERITED = {("modules/execscript.py", "Kept")}  # la base de Scripts y de Homes: nadie la construye
 NOT_BUILDING = {"selfprotect.Keeper._mine"}          # se le pregunta a la clase, sin construirla
@@ -56,7 +56,8 @@ LOOKING = {"BPF_MAP_LOOKUP_ELEM", "BPF_MAP_UPDATE_ELEM", "BPF_MAP_DELETE_ELEM", 
 SYSCALLS = {"_sys", "_bpf", "_elem"}
 # quien conoce el número de bpf(2): por aquí pasa toda petición al núcleo
 NUMBER = {("modules/bpflsm.py", ""), ("modules/bpflsm.py", "_sys"), ("modules/bpflsm.py", "next_id"),
-          ("modules/bpflsm.py", "available"), ("modules/rootcheck.py", ""), ("modules/rootcheck.py", "_bpf"),
+          ("modules/bpflsm.py", "available"),
+          ("modules/rootcheck.py", ""), ("modules/rootcheck.py", "_bpf"),
           ("modules/uprobes.py", "_bpf"), ("modules/selfprotect.py", "probe_outsider")}
 
 

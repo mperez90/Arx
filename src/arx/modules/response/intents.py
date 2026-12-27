@@ -12,7 +12,7 @@ import subprocess
 from arx import config, obstime, runcmd
 from arx.i18n import tr
 from arx.modules import procsig, vitals
-from arx.modules.response import _base, actuators, blocking, confinement, nft
+from arx.modules.response import _base, actuators, blocking, confinement, intentmap, nft
 from arx.modules import treeops
 
 
@@ -63,7 +63,11 @@ def _own_birth() -> int | None:
 #   · y, si la acción sobrevive a un reinicio (una cuenta, un confinamiento con sus drop-ins, una regla de ufw, un
 #     paquete), también <estado>/intents/<marca>.json (verificación final N3: en disco, o al menos en /run).
 # Cada uno de los dos sistemas de ficheros guarda una reserva (`.reserve`, posix_fallocate: 256 KiB en /run, 1 MiB en
-# el disco de estado) que se suelta para escribir una intención cuando no cabe, y se repone en la vuelta siguiente.
+# el disco de estado) que se suelta para escribir una intención cuando no cabe, y se repone en la vuelta siguiente. Si
+# aun así no cabe en ninguno, va a un mapa del núcleo con su memoria apartada desde el principio (intentmap).
+# Lo ya registrado puede estar solo en la memoria del servicio (ni disco ni copia en /run): mientras sea así su intención
+# se conserva (`_retire`), para que otro servicio la encuentre si este muere; en cuanto el registro queda escrito,
+# `settle` la retira.
 # Una intención nunca cuenta como bloqueo: lo que evita que dos procesos actúen a la vez es la reserva por huella
 # (revisión H, `_reserve_fp`). Las herramientas que sobreviven a un reinicio llevan `persistent` en actuators.REGISTRY.
 
@@ -101,7 +105,8 @@ def _reserve_path(d):
 
 
 def ensure_reserves() -> None:
-    """Repone las reservas (posix_fallocate: espacio de verdad, no un fichero disperso) si faltan."""
+    """Repone las reservas (posix_fallocate: espacio de verdad, no un fichero disperso) y el mapa si faltan."""
+    intentmap.ensure()
     if not hasattr(os, "posix_fallocate"):
         return
     rd = config.run_dir()
@@ -167,6 +172,8 @@ def _write_intent(finding: dict, revert, ttl_min: int | None, decision: str | No
     disk = config.state_dir() / "intents"
     if not any(wrote) and disk not in dirs:   # /run/arx no admite nada (no existe, sin sitio): el disco de estado
         wrote.append(_write_excl(disk, f"{token}.json", raw, durable=True))
+    if not any(wrote):
+        wrote.append(intentmap.put(token, raw))
     return token if any(wrote) else None
 
 
@@ -177,10 +184,53 @@ def _drop_intent(token: str) -> None:
     for d in _intent_dirs():
         with contextlib.suppress(OSError):
             treeops.remove(d / f'{token}.json', missing_ok=False)
+    intentmap.drop(token)
+
+
+_waiting: dict[str, tuple] = {}   # marca → (huella, herramienta) de su bloqueo: ya registrado, aún solo en memoria
+_orphaned: set[str] = set()       # las que esperaban y su bloqueo ya no está: se comprueban como las de otro proceso
+
+
+def _registered_as(finding: dict, revert) -> tuple:
+    from arx.modules.response import policy
+    return policy.fingerprint(finding), _tool_of(revert)
+
+
+def _retire(tokens, where: tuple) -> None:
+    """Lo de estas intenciones ya está en el registro de bloqueos (`where`: su huella y su herramienta). Se retiran si el
+    registro sobrevive a este proceso; si aún está solo en su memoria, cuando deje de estarlo (`settle`)."""
+    wait = config.only_in_memory(blocking.BLOCKS_FILE.path())
+    for t in tokens:
+        if wait and isinstance(t, str):
+            _waiting[t] = where
+        else:
+            _waiting.pop(t, None)
+            _drop_intent(t)
+
+
+def settle() -> None:
+    """Retira las intenciones que esperaban a que su bloqueo quedara escrito. Las de un bloqueo que ya no está (se
+    levantó, o el registro cambió por fuera) se comprueban en `reconcile_intents`."""
+    if not _waiting:
+        return
+    wait = config.only_in_memory(blocking.BLOCKS_FILE.path())
+    there = {(b.get("fp"), _tool_of(b.get("revert"))) for b in blocking._load_blocks() if isinstance(b, dict)}
+    for t, where in list(_waiting.items()):
+        if where not in there:
+            _waiting.pop(t, None)
+            _orphaned.add(t)
+        elif not wait:
+            _waiting.pop(t, None)
+            _drop_intent(t)
 
 
 def _load_intents() -> list[dict]:
-    """Las intenciones que hay (de los dos sitios, sin repetir): solo ficheros normales de este dueño."""
+    """Las intenciones que hay y aún no están en el registro de este proceso."""
+    return [b for b in _all_intents() if b["intent"] not in _waiting]
+
+
+def _all_intents() -> list[dict]:
+    """Las intenciones de los tres sitios, sin repetir: solo ficheros normales de este dueño, y el mapa."""
     out, seen = [], set()
     for d in _intent_dirs():
         try:
@@ -201,7 +251,7 @@ def _load_intents() -> list[dict]:
             if isinstance(rec, dict) and rec.get("intent") == name[:-5]:
                 seen.add(name)
                 out.append(rec)
-    return out
+    return out + [rec for rec in intentmap.load() if f"{rec['intent']}.json" not in seen]
 
 
 def _self_expiring(revert) -> bool:
@@ -255,12 +305,15 @@ class _WriteAhead:
         grp = self.group if group is _KEEP else group
         try:
             blocking.register_block(self.finding, rv, ttl_min=ttl, now=now, decision=dec, group=grp)
-        except OSError:
+        except OSError as e:
             if self.recorded:
-                raise   # la intención sigue en su sitio: la reconcilia reconcile_intents
+                if e.errno not in config.UNWRITABLE_ERRNOS:
+                    raise   # la intención sigue en su sitio: la reconcilia reconcile_intents
+                self.done = True   # hecho y sin sitio para el registro (la CLI): su intención lo lleva, y el servicio
+                return             # la registra en cuanto este proceso acaba
             # sin registro posible (la CLI con el disco lleno): lo hecho caduca solo en el kernel
         if self.token:
-            _drop_intent(self.token)
+            _retire([self.token], _registered_as(self.finding, rv))
         self.done = True
 
 
@@ -336,8 +389,8 @@ def under_way() -> list[dict]:
     return [it for it in _load_intents() if not _hot_stop(it) and _intent_writer_alive(it)]
 
 
-def drop_stop_intents(stopped: dict) -> None:
-    """Retira las intenciones de SIGSTOP en caliente de esos procesos (registrados ya, o soltados)."""
+def drop_stop_intents(stopped: dict, where: tuple | None = None) -> None:
+    """Retira las intenciones de SIGSTOP en caliente de esos procesos (soltados, o registrados ya: `where`)."""
     if not stopped:
         return
     for it in _load_intents():
@@ -346,7 +399,10 @@ def drop_stop_intents(stopped: dict) -> None:
             mine = _stopped_of(rv)
             if mine and all(p in stopped and (stopped[p] is None or b is None or stopped[p] == b)
                             for p, b in mine.items()):
-                _drop_intent(it.get("intent"))
+                if where is None:
+                    _drop_intent(it.get("intent"))
+                else:
+                    _retire([it.get("intent")], where)
 
 
 def _intent_writer_alive(b: dict) -> bool:
@@ -450,7 +506,10 @@ def reconcile_intents(now=None) -> list[dict]:
     Devuelve [{"what": adopted|unconfirmed|dropped, "block"}]."""
     now = now or _base._now()
     ensure_reserves()
-    stale = [b for b in _load_intents() if _intent_stale(b, now)]
+    settle()
+    lost, there = set(_orphaned), _load_intents()
+    _orphaned.difference_update(lost - {b["intent"] for b in there})
+    stale = [b for b in there if b["intent"] in lost or _intent_stale(b, now)]
     if not stale:
         return []
     view = nft._NftView()
@@ -460,13 +519,15 @@ def reconcile_intents(now=None) -> list[dict]:
         applied, rv = _intent_applied(b, view)
         nb = {k: v for k, v in b.items() if k not in ("intent", "intent_pid", "intent_birth", "intent_boot")}
         left = _beyond(rv, registered)
+        _orphaned.discard(b["intent"])
         if left is None:
-            _drop_intent(b["intent"])   # ya está registrado (el barrido llegó antes): nada que adoptar ni que decir
+            _retire([b["intent"]], (b.get("fp"), _tool_of(rv)))   # ya está registrado (el barrido llegó antes): nada que adoptar ni que decir
             continue
         rv = left
         if applied is False:
             _drop_intent(b["intent"])
-            out.append({"what": "dropped", "block": nb})
+            if b["intent"] not in lost:   # de las que esperaban: su bloqueo ya se levantó, no hay nada que decir
+                out.append({"what": "dropped", "block": nb})
             continue
         nb["revert"] = rv
         if applied is None:
@@ -482,7 +543,7 @@ def reconcile_intents(now=None) -> list[dict]:
             blocks.append(nb)
             blocking._save_blocks(blocks)
         registered.append(rv)   # otra nota de lo mismo (dos caídas seguidas) tampoco lo adopta dos veces
-        _drop_intent(b["intent"])
+        _retire([b["intent"]], (nb.get("fp"), _tool_of(rv)))
         if hot:
             try:
                 blocking._hold_pending(nb)

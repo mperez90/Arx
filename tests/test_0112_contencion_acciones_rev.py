@@ -232,6 +232,7 @@ class SharedOnlyInSystemDirs(Isolated):
                                  (response, "_can_confine", lambda: False),
                                  (response, "_can_freeze", lambda: False),
                                  (response, "_signal", lambda pid, sig, **k: self.sent.append((pid, sig)) or True),
+                                 (response, "end", lambda who: [self.sent.append((p, signal.SIGKILL)) or p for p in who]),
                                  (response, "_pids_for_exe", lambda e, births=None: [4194405]),
                                  (response, "quarantine_file", lambda *a, **k: None),
                                  # fusión con contención-identidad: shared_exe es procid.shared (dueño root)
@@ -445,7 +446,7 @@ class Messages(Isolated):
         target = response._load_pending()[0]["target"]
         self.assertEqual((target["pids"], target["births"]), ([4194409], {"4194409": 55}))
         sent = []
-        with mock.patch.object(response, "_signal", lambda pid, sig, **k: sent.append((pid, sig, k)) or True), \
+        with mock.patch.object(response, "end", lambda who: [sent.append((p, signal.SIGKILL, k)) or p for p, k in who.items()]), \
                 mock.patch.object(response, "_pids_for_exe", side_effect=AssertionError("por su nombre")):
             out = response._kill_and_quarantine({**f, "target": target})
         self.assertEqual(sent, [(4194409, signal.SIGKILL, {"exe": "/usr/local/bin/tool", "birth": 55})])

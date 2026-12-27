@@ -152,6 +152,10 @@ test_013_coldfs_root.Xfs.test_a_pending_journal_is_not_replayed  # corre en el t
 test_013_coldfs_root.Xfs.test_an_image_with_its_boot_and_its_esp  # corre en el trabajo root
 test_013_coldfs_root.Xfs.test_one_in_use_is_left_alone  # corre en el trabajo root
 test_013_coldfs_root.Xfs.test_the_folder_is_private_and_nothing_runs_from_it  # corre en el trabajo root
+test_013_contencion2.ForReal.test_in_a_cgroup_of_its_own_nobody_is_left  # corre en el trabajo root, en la VM Debian 13 (núcleo de Debian al día)
+test_013_contencion2.ForReal.test_in_a_shared_cgroup_nobody_is_left_and_the_other_goes_on  # corre en el trabajo root, en la VM Debian 13 (núcleo de Debian al día)
+test_013_contencion2.ForReal.test_the_processes_of_an_account_that_start_again_all_the_time_end  # corre en el trabajo root, en la VM Debian 13 (núcleo de Debian al día)
+test_013_contencion2.NoRoomForReal.test_a_service_killed_with_everything_full_leaves_what_the_next_one_needs  # corre en el trabajo root, en la VM Debian 13 (núcleo de Debian al día)
 test_013_corevouch_root.AnInstallationAfterTheWeek.test_nothing_of_it_is_refused  # corre en el trabajo root, en la VM Debian 13 (núcleo de Debian al día)
 test_013_corevouch_root.WhoReadsTheMemory.test_a_program_of_a_package_in_the_first_week  # corre en el trabajo root, en la VM Debian 13 (núcleo de Debian al día)
 test_013_corevouch_root.WhoReadsTheMemory.test_the_script_of_a_service  # corre en el trabajo root, en la VM Debian 13 (núcleo de Debian al día)
@@ -167,6 +171,9 @@ test_013_escucha_root.TheFilterOfASocket.test_from_the_dump  # corre en el traba
 test_013_escucha_root.TheRulesThatCount.test_the_calls_of_a_witness  # corre en el trabajo root, en la VM Debian 13 (núcleo de Debian al día)
 test_013_escucha_root.TheRulesThatCount.test_with_the_cgroup  # corre en el trabajo root, en la VM Debian 13 (núcleo de Debian al día)
 test_013_escucha_root.TheRulesThatCount.test_without_it  # corre en el trabajo root, en la VM Debian 13 (núcleo de Debian al día)
+test_013_landtrace.ForReal.test_a_confined_child  # corre en el trabajo root, en la VM Debian 13 (núcleo de Debian al día)
+test_013_landtrace.ForReal.test_a_unit_of_systemd  # corre en el trabajo root, en la VM Debian 13 (núcleo de Debian al día)
+test_013_landtrace.ForReal.test_another_group_is_not_watched  # corre en el trabajo root, en la VM Debian 13 (núcleo de Debian al día)
 test_013_memint.OnLinux.test_this_interpreter_is_as_its_files_say  # corre en el trabajo root
 test_013_origen_root.ClosedPorts.test_the_one_of_this_kernel  # corre en el trabajo root, en la VM Debian 13 (núcleo de Debian al día)
 test_013_origen_root.ClosedPorts.test_with_a_kprobe  # corre en el trabajo root, en la VM Debian 13 (núcleo de Debian al día)
@@ -189,6 +196,12 @@ test_013_origen_root.WhoWroteIt.test_what_arx_writes_is_not_told  # corre en el 
 test_013_origen_root.WhoWroteIt.test_who_of_each_way_of_changing_a_file  # corre en el trabajo root, en la VM Debian 13 (núcleo de Debian al día)
 test_013_origen_root.WhoWroteIt.test_who_without_the_clock_of_the_dates  # corre en el trabajo root, en la VM Debian 13 (núcleo de Debian al día)
 test_013_ownprogs.ARealKernel.test_a_program_of_another_process  # corre en el trabajo root, en la VM Debian 13 (núcleo de Debian al día)
+test_013_resumeguard.WithRealProcesses.test_arx_lets_it_go  # corre en el trabajo root, en la VM Debian 13 (núcleo de Debian al día)
+test_013_resumeguard.WithRealProcesses.test_its_own_timer_does_not_keep_it_running  # corre en el trabajo root, en la VM Debian 13 (núcleo de Debian al día)
+test_013_resumeguard.WithRealProcesses.test_its_service_stops_at_once  # corre en el trabajo root, en la VM Debian 13 (núcleo de Debian al día)
+test_013_resumeguard.WithRealProcesses.test_nobody_attaches_to_it  # corre en el trabajo root, en la VM Debian 13 (núcleo de Debian al día)
+test_013_resumeguard.WithRealProcesses.test_nobody_resumes_it_and_it_can_be_ended  # corre en el trabajo root, en la VM Debian 13 (núcleo de Debian al día)
+test_013_resumeguard.WithRealProcesses.test_what_a_person_stopped_is_resumed_as_always  # corre en el trabajo root, en la VM Debian 13 (núcleo de Debian al día)
 test_040_vault_selinux.RealSelinux.test_replace_file_sets_the_label_it_was_given  # SELinux en enforcing: corre en kernels.yml (Fedora y Rocky)
 test_040_vault_selinux.RealSelinux.test_the_policy_default_for_etc_shadow  # SELinux en enforcing: corre en kernels.yml (Fedora y Rocky)
 test_nftnl.AgainstARealKernel.test_a_big_set_is_read_whole  # corre en el trabajo root

@@ -1670,6 +1670,8 @@ ES = {
         "observado y registrado",
     "protected ({reason}): observed only":
         "protegido ({reason}) — solo se observa",
+    "Arx is already containing this (pid {pid}): not repeated":
+        "Arx ya lo está conteniendo (pid {pid}): no se repite",
     "already contained (active block {blk})":
         "ya contenido (bloqueo activo {blk})",
     "{action}: REAPPEARED after the block expired":
@@ -6955,6 +6957,28 @@ ES = {
         "el freno del núcleo negó {n} escrituras a procesos que Arx había parado por ransomware (pid {p}): algo los reanudó",
     "a stopped encryptor only writes again if someone sends it SIGCONT or thaws its cgroup: an accomplice, or someone with its account":
         "un cifrador parado solo vuelve a escribir si alguien le manda SIGCONT o descongela su cgroup: un cómplice, o alguien con su cuenta",
+    "▸ gate: what Arx stops stays stopped until Arx lets it go":
+        "▸ gate: lo que Arx para sigue parado hasta que Arx lo suelte",
+    "⚠ gate: the kernel could not take over keeping stopped processes stopped ({e}); SIGSTOP and the cgroup freezer as before":
+        "⚠ gate: el núcleo no pudo encargarse de mantener parado lo parado ({e}); SIGSTOP y el congelador de cgroups, como antes",
+    "this kernel has no BTF or no bpf() for this machine":
+        "este núcleo no trae BTF o no tiene bpf() para esta máquina",
+    "this kernel's BTF lacks what keeping stopped processes stopped needs":
+        "al BTF de este núcleo le falta lo necesario para mantener parado lo parado",
+    "  kept stopped   on · {d} attempts to resume denied":
+        "  sigue parado   activo · {d} intentos de reanudar negados",
+    "  kept stopped   not in the kernel: {why}":
+        "  sigue parado   no en el núcleo: {why}",
+    "keeping stopped processes stopped: this kernel lacks the hooks {h}":
+        "mantener parado lo parado: a este núcleo le faltan los ganchos {h}",
+    "the kernel denied {n} attempts to resume or trace processes Arx had stopped (pid {p}); the last one came from pid {by}, account {who}":
+        "el núcleo negó {n} intentos de reanudar o depurar procesos que Arx había parado (pid {p}); el último, del pid {by}, cuenta {who}",
+    "they stay stopped. If it was you, let them go with: sudo arx undo; if not, look at what that account is running":
+        "siguen parados. Si fuiste tú, suéltalos con: sudo arx undo; si no, mira qué está ejecutando esa cuenta",
+    "a process Arx had stopped (pid {p}) was resumed {n} times and Arx stopped it again each time":
+        "un proceso que Arx había parado (pid {p}) se reanudó {n} veces y Arx lo volvió a parar cada vez",
+    "it had arranged beforehand to be resumed: look at what it is (sudo arx blocks) and end it, or let it go with: sudo arx undo":
+        "había dejado preparado que lo reanudaran: mira qué es (sudo arx blocks) y termínalo, o suéltalo con: sudo arx undo",
     "account {user} opened new connections to {h} machines (and {p} ports of {top}) in {s} s: it is looking for where to jump ({sample})":
         "la cuenta {user} abrió conexiones nuevas a {h} máquinas (y a {p} puertos de {top}) en {s} s: busca adónde saltar ({sample})",
     "no account of a person connects to dozens of machines or ports in two minutes: that is a scan or a password sprayer running under it (lateral movement)":
@@ -9848,12 +9872,22 @@ ES = {
         "Arx quita el confinamiento por su cuenta solo con la auditoría de Landlock del núcleo para ese mismo "
         "proceso (Linux 6.15+), nunca por lo que imprime el servicio. Si es Landlock:  arx proposals revert "
         "landlock:{unit}",
-    "this kernel cannot prove that Landlock caused it (its Landlock audit needs Linux 6.15+), and what the service "
-    "prints is not proof, so Arx never removes it by itself here. Look at journalctl -u {unit}; if it is Landlock: "
-    " arx proposals revert landlock:{unit}":
-        "este núcleo no puede probar que lo causó Landlock (su auditoría de Landlock necesita Linux 6.15+), y lo "
-        "que imprime el servicio no es una prueba, así que aquí Arx nunca lo quita por su cuenta. Mira journalctl "
-        "-u {unit}; si es Landlock:  arx proposals revert landlock:{unit}",
+    "Arx tries one start a day watching what Landlock denies, and only widens the confinement with what the package "
+    "or root's configuration declares; what the service prints is not proof. Look at journalctl -u {unit}; if it is "
+    "Landlock:  arx proposals revert landlock:{unit}":
+        "Arx prueba un arranque al día mirando lo que niega Landlock, y solo amplía el confinamiento con lo que declaran "
+        "el paquete o la configuración de root; lo que imprime el servicio no es una prueba. Mira journalctl -u {unit}; "
+        "si es Landlock:  arx proposals revert landlock:{unit}",
+    "{unit}, confined by Landlock, was failing. Arx started it once more while watching what Landlock answers: it "
+    "denied nothing, and the service is running":
+        "{unit}, confinado por Landlock, fallaba. Arx lo arrancó una vez más mirando lo que responde Landlock: no negó "
+        "nada, y el servicio está en marcha",
+    "{unit}, confined by Landlock, is failing for another reason: in a trial start, watched at Landlock itself, "
+    "Landlock denied nothing":
+        "{unit}, confinado por Landlock, falla por otra causa: en un arranque de prueba, mirado en el propio Landlock, "
+        "Landlock no negó nada",
+    "removing the confinement would not fix it. The service says why in:  journalctl -u {unit}":
+        "quitar el confinamiento no lo arreglaría. El servicio dice por qué en:  journalctl -u {unit}",
     'that address brings a large share of the traffic: if it is a proxy of yours, add it to web.trusted_proxies':
         'esa dirección trae una parte grande del tráfico: si es un proxy tuyo, añádelo a web.trusted_proxies',
     'the caller is not blocked ({why}): only a 2xx answer from an address that really connected to the web (conntrack), never a CDN or a configured proxy, is trusted for that':
@@ -11166,14 +11200,14 @@ ES = {
         "UDP y las direcciones IP las limita el perfil de salida de Arx de este servicio, que ya corta.",
     "UDP (before Linux with Landlock ABI 10) and IP addresses are limited by Arx's outbound profile of this service once it finishes learning; Landlock only knows ports.":
         "UDP (antes de un Linux con Landlock ABI 10) y las direcciones IP las limita el perfil de salida de Arx de este servicio cuando acabe de aprender; Landlock solo sabe de puertos.",
-    "It takes effect the next time it restarts. If it then fails to start, Arx never removes it on a hunch: with the kernel's Landlock audit (Linux 6.15+) it removes it once; otherwise it runs a trial start under the kernel's audit and only widens it with what the package or root's configuration declares":
-        "Se aplica en su próximo reinicio. Si entonces no arranca, Arx nunca lo quita por intuición: con la auditoría de Landlock del núcleo (Linux 6.15+) lo quita una vez; si no, hace un arranque de prueba bajo la auditoría del núcleo y solo lo amplía con lo que declaran el paquete o la configuración de root",
-    "{unit} did not start confined: a trial start under the kernel's audit showed Landlock denied {what}, which its package or root's configuration declares. Arx widened the confinement with exactly that (it stays confined) and started it again ({state})":
-        "{unit} no arrancaba confinado: un arranque de prueba bajo la auditoría del núcleo mostró que Landlock negaba {what}, que declaran su paquete o la configuración de root. Arx amplió el confinamiento con eso exactamente (sigue confinado) y lo arrancó otra vez ({state})",
+    "It takes effect the next time it restarts. If it then fails to start, Arx never removes it on a hunch: with the kernel's Landlock audit (Linux 6.15+) it removes it once; otherwise it runs a trial start watched in the kernel and only widens it with what the package or root's configuration declares":
+        "Se aplica en su próximo reinicio. Si entonces no arranca, Arx nunca lo quita por intuición: con la auditoría de Landlock del núcleo (Linux 6.15+) lo quita una vez; si no, hace un arranque de prueba mirado en el núcleo y solo lo amplía con lo que declaran el paquete o la configuración de root",
+    "{unit} did not start confined: a trial start watched in the kernel showed Landlock denied {what}, which its package or root's configuration declares. Arx widened the confinement with exactly that (it stays confined) and started it again ({state})":
+        "{unit} no arrancaba confinado: un arranque de prueba mirado en el núcleo mostró que Landlock negaba {what}, que declaran su paquete o la configuración de root. Arx amplió el confinamiento con eso exactamente (sigue confinado) y lo arrancó otra vez ({state})",
     "an update needed something new; nothing was removed from the confinement":
         "una actualización necesitaba algo nuevo; no se quitó nada del confinamiento",
-    "{unit} does not start confined. A trial start under the kernel's audit shows Landlock denied: {what}; neither its package nor root's configuration declares it, so the confinement stays":
-        "{unit} no arranca confinado. Un arranque de prueba bajo la auditoría del núcleo muestra que Landlock negó: {what}; ni su paquete ni la configuración de root lo declaran, así que el confinamiento se queda",
+    "{unit} does not start confined. A trial start watched in the kernel shows Landlock denied: {what}; neither its package nor root's configuration declares it, so the confinement stays":
+        "{unit} no arranca confinado. Un arranque de prueba mirado en el núcleo muestra que Landlock negó: {what}; ni su paquete ni la configuración de root lo declaran, así que el confinamiento se queda",
     "an intruder with the service's account can make it fail and ask for anything, but not make a package or root's configuration declare it. If it is legitimate:  arx proposals revert landlock:{unit}":
         "un intruso con la cuenta del servicio puede hacer que falle y pedir cualquier cosa, pero no que un paquete o la configuración de root lo declaren. Si es legítimo:  arx proposals revert landlock:{unit}",
     "process and mount namespaces; it was born in the container (its parent's fork, as the kernel reported it), whatever it did afterwards":
@@ -17280,4 +17314,8 @@ ES = {
         'muchas contraseñas malas desde una dirección de la que aún no se sabe si entra alguien: Arx todavía está aprendiendo quién usa este servidor, así que no se bloquea. Si es un programa tuyo, dale la contraseña nueva',
     'log and alert: Arx is still learning who logs in here, so the address is not blocked':
         'registrar y avisar: Arx todavía está aprendiendo quién entra aquí, así que la dirección no se bloquea',
+    'on more than {k} different targets ({n} of those times on the ones that came after them)':
+        'en más de {k} destinos distintos ({n} de esas veces, en los que vinieron después)',
+    'on {k} different targets':
+        'en {k} destinos distintos',
 }

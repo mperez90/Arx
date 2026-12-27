@@ -109,7 +109,7 @@ class Sweep(_Units):
         self._failed()
         (f,) = self._run(evidence=True, abi=6)
         self.assertEqual(f["kind"], "landlock_suspect")
-        self.assertIn("6.15", f["why"])
+        self.assertIn("arx proposals revert landlock:", f["why"])
         self.assertTrue(landlock.applied())
 
     def test_the_audit_of_another_process_is_not_evidence(self):

@@ -14,7 +14,7 @@ from arx import config, memo, runcmd, statefile
 from arx.i18n import tr
 from arx.modules import admins, procsig, selfnet, statsig, vitals
 from arx.redact import printable
-from arx.modules.response import _base, actors, actuators, blocking, confinement, findings_store, identity, intents, nft, policy, tier1, tier2
+from arx.modules.response import _base, actors, actuators, blocking, confinement, ending, findings_store, freezer, identity, intents, nft, policy, tier1, tier2
 from arx.textio import textlines
 
 
@@ -103,6 +103,7 @@ def sweep_orphans() -> list[dict]:
     out += _sweep_ufw()
     out += _sweep_exfil()
     out += actors.sweep_frozen_accounts()
+    out += freezer.sweep_moving()
     for o in out:
         _base.record({"kind": "orphan_released", "sev": "high", "detail": tr(
             "something Arx had left in the system without a record was removed ({what}: {who}); if it was needed, "
@@ -542,6 +543,17 @@ def _is_zombie(pid: int) -> bool:
         return True  # ya no está
 
 
+def _of_account(pid: int, uid: int) -> bool:
+    """¿Corre con esa cuenta, o nació de su sesión (loginuid)?"""
+    if _proc_uid(pid) == uid:
+        return True
+    try:
+        with open(f"/proc/{pid}/loginuid", encoding="ascii", newline="\n") as f:
+            return int(f.read().strip() or -1) == uid
+    except (OSError, ValueError):
+        return False
+
+
 def _account_processes(uid: int) -> list[dict]:
     """Procesos de la cuenta: los suyos y los nacidos de su sesión (loginuid), como un `sudo -i`."""
     out = []
@@ -554,12 +566,7 @@ def _account_processes(uid: int) -> list[dict]:
             continue
         pid = int(name)
         birth = procsig.birth_of(pid)  # lo primero: el nacimiento del proceso que se enumera, para señalar a ESE
-        try:
-            with open(f"/proc/{name}/loginuid", encoding="ascii", newline="\n") as f:
-                loginuid = int(f.read().strip() or -1)
-        except (OSError, ValueError):
-            loginuid = -1
-        if (_proc_uid(pid) != uid and loginuid != uid) or _is_zombie(pid):
+        if not _of_account(pid, uid) or _is_zombie(pid):
             continue
         try:
             with open(f"/proc/{name}/cmdline", "rb") as f:
@@ -592,21 +599,38 @@ def _stop_and_kill(targets: dict) -> None:
 def _close_sessions(uid: int) -> tuple[list[dict], list[int]]:
     """Cierra todo lo que corre bajo la cuenta. Devuelve (procesos cerrados, supervivientes).
 
-    SIGSTOP antes de SIGKILL para que nada se reproduzca mientras se recorre la lista. Nunca
-    con uid < 1000: compartirlo con root o con un servicio mataría lo que no toca.
+    Donde el cgroup es entero de la cuenta (su porción, un servicio suyo), `cgroup.kill`: también lo que esté naciendo.
+    Lo demás, SIGSTOP y SIGKILL por descriptor. Se repasa hasta que dos vueltas seguidas no encuentren a nadie, con
+    plazo; si solo quedan los ya señalados (uno que no puede morir aún), se deja y se dice. Nunca con uid < 1000:
+    compartirlo con root o con un servicio mataría lo que no toca.
     """
     if uid < 1000:
         return [], []
     spared = {1, os.getpid(), os.getppid()}
     closed: dict[int, dict] = {}
-    for _ in range(3):
+    signalled: set = set()
+    quiet, stuck, alive = 0, 0, []
+    deadline = time.monotonic() + ending.BUDGET_S
+    while True:
         procs = [p for p in _account_processes(uid) if p["pid"] not in spared]
+        alive = [p["pid"] for p in procs]
         if not procs:
+            quiet += 1
+            if quiet >= ending.QUIET:
+                break
+            time.sleep(ending.PAUSE_S)
+            continue
+        quiet = 0
+        now = {(p["pid"], p.get("birth")) for p in procs}
+        stuck = stuck + 1 if now <= signalled else 0
+        if stuck >= ending.STUCK or time.monotonic() > deadline:
             break
+        signalled |= now
+        ending.kill_own([actors._slice_path(uid), *(confinement._cgroup_of(p) for p in alive)],
+                        lambda pid: pid not in spared and _of_account(pid, uid))
         _stop_and_kill({p["pid"]: p.get("birth") for p in procs if "birth" not in p or p["birth"] is not None})
         closed.update({p["pid"]: p for p in procs})
         time.sleep(0.2)
-    alive = [p["pid"] for p in _account_processes(uid) if p["pid"] not in spared]
     return [p for pid, p in closed.items() if pid not in alive], alive
 
 

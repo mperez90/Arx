@@ -533,6 +533,11 @@ def frozen_path():
     return config.state_dir() / "kbrake-frozen.json"
 
 
+def still_path():
+    """Los tgid que el gate retiene parados (resumeguard): para reanudarlos hay que pedirlo y esperar, como con el freno."""
+    return config.state_dir() / "kbrake-still.json"
+
+
 def request_thaw(pids, births: dict | None = None, wait_s: float = THAW_WAIT_S) -> bool:
     """Estos procesos ya no deben quedar frenados. Con el freno activo, espera (hasta `wait_s`) a que el gate confirme
     que los soltó: llámese ANTES de mandarles SIGCONT. Devuelve si quedó confirmado (o si no hacía falta)."""
@@ -552,8 +557,8 @@ def request_thaw(pids, births: dict | None = None, wait_s: float = THAW_WAIT_S) 
             config.write_json(thaw_path(), cur[-THAW_MAX:])
     except OSError:
         return False
-    # se escribe siempre (el estado del gate puede ir por detrás); se espera solo si alguno está frenado de verdad
-    braked = set(config.read_json(frozen_path(), []) or [])
+    # se escribe siempre (el estado del gate puede ir por detrás); se espera solo si alguno está frenado o retenido
+    braked = {*(config.read_json(frozen_path(), []) or []), *(config.read_json(still_path(), []) or [])}
     if not braked & set(pids):
         return True
     end = time.monotonic() + max(0.0, wait_s)

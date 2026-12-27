@@ -211,10 +211,11 @@ def register_block(finding: dict, revert: dict, ttl_min: int | None = _base.DEFA
             blocks = [b for b in blocks if b.get("intent") != replaces]
         blocks.append(rec)
         _save_blocks(blocks)
+    where = (rec["fp"], intents._tool_of(revert))
     if replaces:
-        intents._drop_intent(replaces)   # la intención es un fichero suelto (revisión E/F)
+        intents._retire([replaces], where)   # la intención es un fichero suelto (revisión E/F)
     if (st := intents._stopped_of(revert)):
-        intents.drop_stop_intents(st)    # lo que un vigía paró en caliente ya está registrado
+        intents.drop_stop_intents(st, where)    # lo que un vigía paró en caliente ya está registrado
 
 
 def _obs_for(dt) -> dict | None:
@@ -259,6 +260,7 @@ def _block_record_wall(finding: dict, revert: dict, ttl_min: int | None, now, de
             **({"cause": {"set": finding["set"], "item": str(finding["item"])}}
                if finding.get("set") and finding.get("item") is not None else {}),
             "applied_at": _base._iso(now),
+            "applied_t": now.timestamp(),
             "expires_at": None if ttl_min is None else _base._iso(now + timedelta(minutes=ttl_min)),
             # 03-H5: hasta cuándo lo guarda el kernel por su cuenta (Arx lo renueva mientras siga vigente)
             **({"native_until": _base._iso(now + timedelta(minutes=_base.LONG_NATIVE_MIN))}
@@ -660,7 +662,7 @@ def ensure_permanent(now=None) -> int:
         back = [e for e in perm if repr(e["revert"]) not in have]
         for e in back:
             blocks.append({**{k: v for k, v in e.items() if k != "exp_o"}, "decision": "permanent",
-                           "applied_at": _base._iso(now), "expires_at": None,
+                           "applied_at": _base._iso(now), "applied_t": now.timestamp(), "expires_at": None,
                            "restored_from": "permanent"})
         if back:
             _save_blocks(blocks)

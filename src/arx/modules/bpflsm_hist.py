@@ -12,9 +12,16 @@ from arx.modules.bpflsm import (  # noqa: F401
     IDS_ANY_FD, MAPW_MARK, NSEC_PER_TICK, PIN_MARK, PTRACE_MARK, PTRACE_MODE_ATTACH, RELAY_OK_SIGNALS, ROLE_GATE,
     ROLE_GUARD, ROLE_RELAY, SECRET_MARK, _sec_pinned, _sec_target_relay, _sec_vacant, _sec_who, _tree_gate_down,
     _tree_granted, add_imm, and_imm, assemble, atomic_add_dw, call, div_imm, exit_, ld_map_fd, ldx_dw, ldx_w, mov_imm,
-    mov_reg, rsh_imm, st_dw, st_w, stx_dw, stx_w, tree_code_program, tree_rename_program, tree_trunc_program,
+    mov_reg, one_target, rsh_imm, st_dw, st_w, stx_dw, stx_w, tree_code_program, tree_rename_program, tree_trunc_program,
     tree_unlink_program)
-from arx.modules.bpflsm import _sec_tail as _sec_tail_4  # la cola del esquema 4 (la de ahora)
+from arx.modules.bpflsm import SEC_PROGRAMS
+from arx.modules.bpflsm import _sec_tail as _sec_tail_now
+
+
+@one_target()
+def _sec_tail_4(tries_fd: int) -> list:
+    """La cola de los esquemas 4 a 11: una entrada por proceso y clase."""
+    return _sec_tail_now(tries_fd)
 
 
 def _sec_tail(tries_fd: int) -> list:
@@ -633,36 +640,43 @@ def _tree_rule_8(off: dict, m: dict, deny: str, allow: str) -> list:
             *_tree_granted(off, m, allow)]
 
 
+@one_target()
 def _v_tree_unlink_55369835(off: dict, m: dict) -> bytes:
     """Del esquema 8 (l_tree_unlink, l_tree_rmdir)."""
     return tree_unlink_program(off, m, rule=_tree_rule_8)
 
 
+@one_target()
 def _v_tree_rename_895f9ad5(off: dict, m: dict) -> bytes:
     """Del esquema 8 (l_tree_rename)."""
     return tree_rename_program(off, m, rule=_tree_rule_8)
 
 
+@one_target()
 def _v_tree_ptrunc_ea983fe2(off: dict, m: dict) -> bytes:
     """Del esquema 8 (l_tree_ptrunc)."""
     return tree_trunc_program(off, m, rule=_tree_rule_8)
 
 
+@one_target()
 def _v_tree_ftrunc_42915276(off: dict, m: dict) -> bytes:
     """Del esquema 8 (l_tree_ftrunc)."""
     return tree_trunc_program(off, m, file=True, rule=_tree_rule_8)
 
 
+@one_target()
 def _v_tree_link_640cf1e5(off: dict, m: dict) -> bytes:
     """Del esquema 8 (l_tree_link)."""
     return tree_trunc_program(off, m, link=True, rule=_tree_rule_8)
 
 
+@one_target()
 def _v_tree_open_69d08f6f(off: dict, m: dict) -> bytes:
     """Del esquema 8 (l_tree_open)."""
     return tree_code_program(off, m, rule=_tree_rule_8)
 
 
+@one_target()
 def _v_tree_setattr_2ec722bf(off: dict, m: dict) -> bytes:
     """Del esquema 8 (l_tree_setattr)."""
     return tree_code_program(off, m, setattr=True, rule=_tree_rule_8)
@@ -709,7 +723,7 @@ OLD_BUILDS = {
     "l_tree_setattr": (_v_tree_setattr_2ec722bf,),
 }
 # resumen (sha1, 8) del código de cada uno con DIGEST_OFF/DIGEST_MAPS: lo comprueban las pruebas
-DIGEST_OFF = {'group_leader': 1, 'start': 2, 'f_inode': 3, 'i_ino': 4, 'i_sb': 5, 's_dev': 6, 'd_inode': 7, 'mnt_sb': 8, 'map_id': 9, 'i_generation': 10, 'tgid': 11, 'pid': 12,
+DIGEST_OFF = {'s_magic': 20, 'group_leader': 1, 'start': 2, 'f_inode': 3, 'i_ino': 4, 'i_sb': 5, 's_dev': 6, 'd_inode': 7, 'mnt_sb': 8, 'map_id': 9, 'i_generation': 10, 'tgid': 11, 'pid': 12,
               'd_name': 21, 'qstr_name': 22, 'p_dentry': 23, 'd_parent': 24, 'real_parent': 26, 'f_path': 27,
               'f_mode': 28, 'ia_valid': 29, 'setattr_dentry': 1}
 DIGEST_MAPS = {'who': 3, 'files': 4, 'pins': 5, 'ids': 6, 'occupied': 7, 'tries': 8, 'episode': 9, 'gone': 10,
@@ -747,3 +761,25 @@ DIGESTS = {
     "_v_tree_open_69d08f6f": "69d08f6f",
     "_v_tree_setattr_2ec722bf": "2ec722bf",
 }
+
+
+# los del esquema 11 (0.1.3rc1) que apuntan lo que niegan: los constructores de ahora, como apuntaban entonces
+# (one_target). Con el resumen de cada uno, para que quien cambie uno de los de ahora deje aquí el de antes
+SCHEMA_11 = {
+    "l_open": "4ff3c0ec", "l_unlink": "924cf598", "l_rename": "19569dc9", "l_umount": "7c22cc8f",
+    "l_map": "3031ccfe", "l_kill": "9fe70cd1", "l_ptrace": "06bc7aa5", "l_ioctl": "4ff3c0ec", "l_lock": "4ff3c0ec",
+    "l_ioctl32": "4ff3c0ec", "l_bpf": "fbff9347", "l_rmdir": "924cf598", "l_mkdir": "ba78cb9d",
+    "l_symlink": "ba78cb9d", "l_create": "ba78cb9d", "l_link": "198f5907", "l_renin": "065f600c",
+    "l_mount": "d010e3d4", "l_mvmount": "d010e3d4", "l_tree_unlink": "8be75f6c", "l_tree_rmdir": "8be75f6c",
+    "l_tree_rename": "8cd070e3", "l_tree_ptrunc": "830c388d", "l_tree_ftrunc": "2250b3e3",
+    "l_tree_link": "bb7b6029", "l_tree_open": "474c0b2e", "l_tree_setattr": "b5c5a94d", "l_sigio": "cce092b6",
+    "l_limit": "f57b5daf",
+}
+
+
+def schema_11(link: str) -> tuple:
+    """El programa del esquema 11 de ese enlace, si es de los que apuntan lo que niegan."""
+    return (_SCHEMA_11[link],) if link in _SCHEMA_11 else ()
+
+
+_SCHEMA_11 = {link: one_target()(build) for _hook, link, build, _name in SEC_PROGRAMS if link in SCHEMA_11}

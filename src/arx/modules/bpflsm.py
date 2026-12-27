@@ -24,6 +24,8 @@ servicio) este backend no se activa: no puede casar rutas en el núcleo.
 """
 from __future__ import annotations
 
+import contextlib
+import contextvars
 import ctypes
 import errno
 import os
@@ -81,6 +83,7 @@ GATE_GRACE_NS = GATE_GRACE_S * 1_000_000_000
 GATE_PINS = ("g_link",)
 BY_MAP = b"arx_denied_by"  # lo negado, por (cgroup, cuenta). El de un gate anterior a la 0.1.2 no lo tiene: no se sabe la cuenta
 GATE_DENIED = ("g_denied", "g_denied_by")
+KEPT_IDS = ("intents",)    # mapas fijados fuera del conjunto que siguen en «ids» de un gate a otro (keep_pinned)
 IDS_ANY_FD = 2             # valor en «ids»: ningún descriptor (ni para leer) a quien no esté registrado
 
 
@@ -790,6 +793,8 @@ PROGRAM_COVERS = {
     "arx_self_cgf": "freezing, killing or limiting Arx through its cgroups", "arx_self_own": "Arx's own sealed files",
     "arx_self_tpm": "the TPM Arx seals with", "arx_self_mkdir": "cgroups created inside Arx's",
     "arx_self_mount": "mounts over Arx's cgroup tree", "arx_self_move_m": "mounts moved over Arx's cgroup tree",
+    "arx_still_kill": "resuming what Arx stopped", "arx_still_sigio": "resuming what Arx stopped",
+    "arx_still_trace": "tracing what Arx stopped", "arx_still_told": "noticing at once that what Arx stopped was resumed",
     "arx_self_attr": "changes to the times of Arx's cgroups", "arx_cgmv": "Arx's processes moved out of their cgroup",
 }
 
@@ -1528,29 +1533,116 @@ def self_offsets(btf: BTF) -> dict | None:
     return out
 
 
-# La clave de `tries` lleva el tgid en los 22 bits de abajo (PID_MAX_LIMIT es 2^22) y encima la clase del intento (r7: la
-# señal o la marca): lo que un proceso intenta de una clase no tapa lo de otra. La clave 0 (ningún intento la da: la señal
-# 0 no se niega) cuenta los que no cupieron: la pone quien crea o adopta el mapa. Hasta el esquema 3 la clave era el tgid
-# solo: el mapa es el mismo y quien lee entiende las dos (drain_tries).
-TRY_CLASS_SHIFT = 22
-TRY_PID_MASK = (1 << TRY_CLASS_SHIFT) - 1
+# La clave de `tries` lleva el tgid en los 22 bits de abajo (PID_MAX_LIMIT es 2^22), encima la clase del intento (los 7
+# bits de abajo de r7: la señal, 1-64, o la marca, 234-255) y en los 3 de arriba el hueco: un proceso tiene, por clase,
+# TRY_TARGETS huecos con un destino distinto cada uno, y el último para los destinos que no cupieron en ellos. La señal o
+# la marca enteras van en el valor. La clave 0 (ningún intento la da: la señal 0 no se niega) cuenta los que no cupieron:
+# la pone quien crea o adopta el mapa. Hasta el esquema 3 la clave era el tgid solo, y hasta el 11 la clase tenía 8 bits y
+# no había huecos (una marca ponía el bit del primero): el mapa es el mismo y quien lee entiende las tres (drain_tries).
+TRY_CLASS_SHIFT, TRY_SLOT_SHIFT = 22, 29
+TRY_PID_MASK, TRY_CLASS_MASK = (1 << TRY_CLASS_SHIFT) - 1, 0x7F
+TRY_TARGETS = 7
 TRIES_LOST = 0
+# mientras se construye un programa de los de antes (one_target): con una entrada por proceso y clase, y el último destino
+_ONE_TARGET: contextvars.ContextVar = contextvars.ContextVar("arx_one_target", default=False)
 
 
-def try_key(tgid: int, kind: int) -> bytes:
-    """La clave de `tries` de lo que ese proceso intentó de esa clase (una señal o una marca)."""
-    return struct.pack("<I", int(tgid) | int(kind) << TRY_CLASS_SHIFT)
+@contextlib.contextmanager
+def one_target():
+    """Lo que se construya dentro, como hasta el esquema 11. También como decorador de un constructor."""
+    was = _ONE_TARGET.set(True)
+    try:
+        yield
+    finally:
+        _ONE_TARGET.reset(was)
+
+
+def try_key(tgid: int, kind: int, slot: int = 0) -> bytes:
+    """La clave de `tries` de lo que ese proceso intentó de esa clase (una señal o una marca), en ese hueco."""
+    return struct.pack("<I", int(tgid) | (int(kind) & TRY_CLASS_MASK) << TRY_CLASS_SHIFT | int(slot) << TRY_SLOT_SHIFT)
+
+
+def note_in_slot(tries_fd: int, slot: int, first: list, again: list) -> list:
+    """Cuenta un intento en el hueco de su destino: el tgid de quien lo hace en [r10+slot], la clase en r7 y el destino en
+    r8; sigue en la etiqueta «deny», que va al final. `first` deja en [r10-88, r10-40) el valor de un destino nuevo;
+    `again` pone al día el que ya estaba (r6). Conserva r7-r9."""
+    def look() -> list:
+        return [ld_map_fd(1, tries_fd), mov_reg(2, 10), add_imm(2, slot), call(HELPER_MAP_LOOKUP)]
+
+    def put(flags: int) -> list:
+        return [ld_map_fd(1, tries_fd), mov_reg(2, 10), add_imm(2, slot), mov_reg(3, 10), add_imm(3, -88),
+                mov_imm(4, flags), call(HELPER_MAP_UPDATE), ("jeq_imm", 0, 0, "deny")]
+    out = [
+        ldx_w(1, 10, slot),
+        mov_reg(2, 7),
+        and_imm(2, TRY_CLASS_MASK),
+        lsh_imm(2, TRY_CLASS_SHIFT),
+        or_reg(1, 2),
+        stx_w(10, 1, slot),
+    ]
+    for _ in range(TRY_TARGETS):
+        out += [
+            *look(),
+            ("jeq_imm", 0, 0, "t_first"),
+            mov_reg(6, 0),                      # r6 (el ctx ya no hace falta) = el valor del mapa
+            ldx_dw(1, 6, 16),
+            ("jeq_reg", 1, 8, "t_again"),
+            ldx_w(1, 10, slot),
+            add_imm(1, 1 << TRY_SLOT_SHIFT),
+            stx_w(10, 1, slot),
+        ]
+    return out + [
+        *look(),                                # el de los demás destinos
+        mov_reg(6, 0),
+        ("jne_imm", 0, 0, "t_again"),
+        "t_first",
+        *first,
+        *put(BPF_NOEXIST),
+        *look(),                                # no se pudo: ¿lo acaba de poner otro hilo?
+        ("jeq_imm", 0, 0, "t_rest"),
+        mov_reg(6, 0),
+        ldx_dw(1, 6, 16),
+        ("jeq_reg", 1, 8, "t_again"),
+        "t_rest",                               # el hueco es de otro destino, o el mapa está lleno: con los demás
+        ldx_w(1, 10, slot),
+        mov_imm(2, TRY_TARGETS),
+        lsh_imm(2, TRY_SLOT_SHIFT),
+        or_reg(1, 2),
+        stx_w(10, 1, slot),
+        *look(),
+        mov_reg(6, 0),
+        ("jne_imm", 0, 0, "t_again"),
+        *put(BPF_ANY),
+        st_w(10, slot, TRIES_LOST),             # no cupo: se cuenta aparte
+        *look(),
+        ("jeq_imm", 0, 0, "deny"),
+        mov_imm(1, 1),
+        atomic_add_dw(0, 1, 0),
+        ("ja", "deny"),
+        "t_again",
+        mov_imm(1, 1),
+        atomic_add_dw(6, 1, 0),
+        *again,
+        "deny",
+    ]
 
 
 def _note_try(tries_fd: int, slot: int, label: str | None = "record", comm: int | None = None) -> list:
-    """Anota un intento negado, con el tgid de quien lo hace en [r10+slot], su clase en r7 y el destino en r8; sigue en la
-    etiqueta «deny». Gasta r1-r6, [r10+slot] y [r10-88, r10-40). `comm`: el desplazamiento de task_struct.comm, para los
-    tipos de programa que no tienen bpf_get_current_comm (el nombre se lee de la tarea)."""
+    """Anota un intento negado, con el tgid de quien lo hace en [r10+slot], su clase en r7 y el destino en r8, uno por
+    destino distinto hasta TRY_TARGETS y los demás juntos (note_in_slot); sigue en la etiqueta «deny». Gasta r1-r6,
+    [r10+slot] y [r10-88, r10-40). `comm`: el desplazamiento de task_struct.comm, para los tipos de programa que no tienen
+    bpf_get_current_comm (el nombre se lee de la tarea)."""
     def name(base: int, at: int) -> list:
         if comm is None:
             return [mov_reg(1, base), add_imm(1, at), mov_imm(2, 16), call(HELPER_COMM)]
         return [call(HELPER_CURRENT_TASK), mov_reg(3, 0), add_imm(3, comm), mov_reg(1, base), add_imm(1, at),
                 mov_imm(2, 16), call(HELPER_PROBE_READ_KERNEL)]
+    if not _ONE_TARGET.get():
+        return ([label] if label else []) + note_in_slot(
+            tries_fd, slot,
+            [st_dw(10, -88, 1), stx_dw(10, 7, -80), stx_dw(10, 8, -72), call(HELPER_UID_GID), stx_dw(10, 0, -64),
+             *name(10, -56)],
+            [stx_dw(6, 7, 8), stx_dw(6, 8, 16), call(HELPER_UID_GID), stx_dw(6, 0, 24), *name(6, 32)])
     return ([label] if label else []) + [
         ldx_w(1, 10, slot),
         mov_reg(2, 7),
@@ -1808,7 +1900,8 @@ TREE_WHO_SCHEMA = 9        # los mismos árboles; sus programas miran a los regi
 # mapas `core`, `coreok` y `swaps` (coreguard)
 CORE_SCHEMA = 10
 VOUCH_SCHEMA = 11          # los mismos de coreguard, con los paquetes comprobados: el mapa `corepid`, y `coreok` más grande
-SET_SCHEMA = VOUCH_SCHEMA
+TRY_SCHEMA = 12            # los intentos en `tries`, uno por destino distinto (note_in_slot): el mapa es el mismo
+SET_SCHEMA = TRY_SCHEMA
 ROOT_MARK = 246            # 246 = crear en bpffs algo con el nombre de un conjunto de los secretos (247 es EXEW_MARK)
 LEAD_GATE, LEAD_RELAY = 0, 1
 MAX_GONE = 64
@@ -3583,7 +3676,7 @@ def old_builds(link: str) -> tuple:
     """Los constructores de los programas de versiones anteriores de Arx para ese enlace (bpflsm_hist): un conjunto que
     los lleve se reconoce como de Arx y recibe los de esta versión (mend)."""
     from arx.modules import bpflsm_hist
-    return tuple(bpflsm_hist.OLD_BUILDS.get(link, ()))
+    return (*bpflsm_hist.OLD_BUILDS.get(link, ()), *bpflsm_hist.schema_11(link))
 
 
 MEND_SUFFIX = "-new"        # el nombre temporal al reponer un enlace fijado (bpffs niega los nombres con punto)
@@ -4446,7 +4539,8 @@ def seed_tries(fd: int) -> bool:
 
 def drain_tries(fd: int, seen: dict) -> tuple[list[dict], int | None]:
     """Lo anotado en un mapa de intentos, leído y borrado (leído: fuera; un mapa lleno no anota los siguientes):
-    ([{sender, n, sig, target, uid, comm}], cuántos no cupieron). `seen`: lo ya contado de lo que no se pudo borrar.
+    ([{sender, n, sig, target, uid, comm}], cuántos no cupieron); `more`, si lo hay, cuántas de esas n fueron contra
+    destinos que ya no cabían por separado (el que se da es el último). `seen`: lo ya contado de lo que no se pudo borrar.
     El segundo es None si el mapa estaba lleno y sin contador (los programas de un esquema anterior): no se sabe."""
     import errno as _errno
     out = []
@@ -4466,7 +4560,8 @@ def drain_tries(fd: int, seen: dict) -> tuple[list[dict], int | None]:
             seen[key] = n
         if n > before:
             out.append({"sender": key & TRY_PID_MASK, "n": n - before, "sig": int(sig), "target": int(target),
-                        "uid": int(ugid & 0xFFFFFFFF), "comm": v[32:48].split(b"\0", 1)[0].decode("utf-8", "replace")})
+                        "uid": int(ugid & 0xFFFFFFFF), "comm": v[32:48].split(b"\0", 1)[0].decode("utf-8", "replace"),
+                        **({"more": n - before} if key >> TRY_SLOT_SHIFT == TRY_TARGETS else {})})
     if counter is None:
         seed_tries(fd)
         return out, None if len(items) >= MAX_DENIED else 0
@@ -5536,10 +5631,23 @@ class SecretGuard:
                 self.ids.pop(name, None)
             raise
 
+    def keep_pinned(self, name: str, mid: int, dev: int, ino: int) -> None:
+        """Un mapa de Arx fijado fuera del conjunto, que dura más que un gate (KEPT_IDS): solo el registrado lo pide para
+        escribir (su id, en «ids») y solo el gate quita su nombre (su inodo, en `pins`). Lo de uno anterior, fuera."""
+        old = self.__dict__.setdefault("kept", {}).get(name)
+        key = file_key(kernel_dev(dev), ino)
+        map_update(self.fds["pins"], key, struct.pack("<I", 1))
+        self.guard_ids({name: mid})
+        self.kept[name] = (int(mid), key)
+        if old is not None and old[0] != int(mid):
+            map_delete(self.fds["ids"], struct.pack("<I", old[0]))
+        if old is not None and old[1] != key:
+            map_delete(self.fds["pins"], old[1])
+
     def prune_ids(self, keep=()) -> int:
         """Revisión de gatepin (G2): fuera de «ids» todo lo que no es del conjunto ni está en `keep` (lo del backend
         de ahora): los de backends anteriores, de este gate o de otro, no se acumulan hasta llenarlo. Cuántos quitó."""
-        own = {int(v) for k, v in self.ids.items() if k in SEC_MAPS + SEC_OPTIONAL}
+        own = {int(v) for k, v in self.ids.items() if k in SEC_MAPS + SEC_OPTIONAL + KEPT_IDS}
         want = own | {int(x) for x in keep}
         gone = 0
         for k in list(map_items(self.fds["ids"], 4, 4, MAX_IDS)):
@@ -5547,7 +5655,8 @@ class SecretGuard:
             if mid not in want:
                 map_delete(self.fds["ids"], k)
                 gone += 1
-        for name in [n for n, v in self.ids.items() if n not in SEC_MAPS + SEC_OPTIONAL and int(v) not in want]:
+        for name in [n for n, v in self.ids.items() if n not in SEC_MAPS + SEC_OPTIONAL + KEPT_IDS and
+                     int(v) not in want]:
             self.ids.pop(name, None)
         return gone
 

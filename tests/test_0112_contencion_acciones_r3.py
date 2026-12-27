@@ -289,7 +289,7 @@ class UndoWithoutOrigin(Isolated):
                                  (response, "_ours_frozen_path", lambda path: path.startswith(self.AREA + "/")),
                                  (response, "_cgroup_of", lambda pid: self.cell),
                                  (response, "_live_tasks", lambda pid: [pid]),
-                                 (response, "_brake_thaw", lambda pids: None),
+                                 (response, "_brake_thaw", lambda pids, births=None: None),
                                  (response, "_signal", lambda pid, sig, **k: self.cont.append((pid, sig)) or True),
                                  (procsig, "acquire", lambda pid, **k: P(pid))):
             p = mock.patch.object(obj, name, value)

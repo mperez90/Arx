@@ -417,6 +417,18 @@ class EarlierProgramsAreKnown(unittest.TestCase):
             code = getattr(h, name)(h.DIGEST_OFF, h.DIGEST_MAPS)
             self.assertEqual(hashlib.sha1(code).hexdigest()[:8], digest, name)
 
+    def test_schema_11_noted_one_entry_per_process_and_class(self):
+        """Los de ahora que apuntan lo que niegan, construidos como en el esquema 11: byte a byte los de entonces."""
+        import hashlib
+        from arx.modules import bpflsm_hist as h
+        noting = {link for _hook, link, build, _n in bpflsm.SEC_PROGRAMS
+                  if build(h.DIGEST_OFF, h.DIGEST_MAPS) != bpflsm.one_target()(build)(h.DIGEST_OFF, h.DIGEST_MAPS)}
+        self.assertEqual(noting, set(h.SCHEMA_11))
+        for link, digest in h.SCHEMA_11.items():
+            [build] = h.schema_11(link)
+            self.assertIn(build, bpflsm.old_builds(link), link)
+            self.assertEqual(hashlib.sha1(build(h.DIGEST_OFF, h.DIGEST_MAPS)).hexdigest()[:8], digest, link)
+
     def test_the_links_know_them(self):
         from arx.modules import bpflsm_hist as h
         for link in ("l_open", "l_ioctl", "l_lock", "l_rename", "l_unlink", "l_umount", "l_map"):

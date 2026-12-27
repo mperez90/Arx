@@ -35,6 +35,7 @@ KIND_CGROUP_ATTACH = 1          # cgmoves: un proceso de Arx movido de cgroup
 KIND_CG2_OPTIONS = 2            # cgvista4: montar o volver a montar el cgroup2 del sistema (sus opciones son de todos)
 KIND_EXEC = 3                   # origin: un programa que se acaba de ejecutar, con su padre y sus argumentos
 KIND_LISTEN = 4                 # origin: un socket TCP que empieza a escuchar, o que deja de hacerlo
+KIND_RESUMED = 5                # resumeguard: un SIGCONT que el núcleo entregó a algo que Arx retiene
 
 
 def emit(ring_fd: int, lost_fd: int, at: int, size: int) -> list:

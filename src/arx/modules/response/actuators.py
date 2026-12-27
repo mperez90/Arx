@@ -788,7 +788,7 @@ class _Sigstop(Actuator):
                 and all(isinstance(p, int) and p > 1 for p in pids)):
             return None
         births = rv.get("births") if isinstance(rv.get("births"), dict) else {}
-        confinement._brake_thaw(pids)   # primero fuera del freno del núcleo (lo confirma el gate), después SIGCONT
+        confinement._brake_thaw(pids, births)   # primero fuera del freno del núcleo (lo confirma el gate), después SIGCONT
         # 03-H10: fuera del congelador y de vuelta a su cgroup de origen (o terminado, si ese ya no existe)
         ended = freezer._release_cells(rv) if rv.get("frozen") else set()
         done = 0

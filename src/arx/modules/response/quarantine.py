@@ -7,7 +7,6 @@ import hashlib
 import os
 import re
 import secrets
-import signal
 import stat
 import subprocess
 import sys
@@ -17,7 +16,7 @@ from arx import config, i18n, runcmd
 from arx.i18n import tr
 from arx.modules import procsig
 from arx.redact import printable
-from arx.modules.response import _base, actuators, confinement, policy, vault
+from arx.modules.response import _base, actuators, confinement, ending, policy, vault
 from arx.statelock import serialized
 from arx.modules import treeops
 
@@ -1217,7 +1216,7 @@ def _unneutralize(dest: str, meta: dict) -> str | None:
 
 
 def _kill_and_quarantine(finding: dict) -> str:
-    """Termina un proceso y guarda su binario como evidencia. Lo autoriza un humano: es lo que
+    """Termina un proceso, con lo que haya lanzado, y guarda su binario como evidencia. Lo autoriza un humano: es lo que
     queda cuando suspenderlo no bastó (reapareció). El fichero se recupera con `arx restore`.
 
     Revisión 0.1.2: si el hallazgo trae sus procesos (lo retenido los trae, con su nacimiento), se terminan ESOS y
@@ -1270,7 +1269,7 @@ def _kill_and_quarantine(finding: dict) -> str:
             parts.append(kept_text(q, exe))
         else:
             parts.append(tr("copy kept in quarantine: {q}", q=os.path.basename(q)))
-    killed = sum(_base._signal(pid, signal.SIGKILL, **actuators._identity_of(exe, births, pid)) for pid in pids)
+    killed = len(ending.end({pid: actuators._identity_of(exe, births, pid) for pid in pids}))
     parts.insert(0, tr("{killed} process(es) terminated", killed=killed) if pids else tr("no process left alive"))
     return " · ".join(parts)
 

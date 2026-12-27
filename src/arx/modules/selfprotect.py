@@ -5468,9 +5468,32 @@ class Keeper:
                 vitals.counted("selfprotect.Keeper._sync_set", _err)
         if self.totp_wait:
             self._load_held()
+        self._keep_intents()
         self._kernel_record()                  # tmpleak5: un episodio de antes de tener conjunto
         if getattr(self, "_kernel_due", False):
             self._kernel_settle()
+
+    def _keep_intents(self) -> None:
+        """El mapa de las intenciones (intentmap), entre lo que guarda el conjunto: una vez por conjunto y por mapa."""
+        from arx.modules.response import intentmap
+        keep = getattr(self.sec, "keep_pinned", None)
+        path = intentmap.path()
+        if path is None or not callable(keep) or not self._registered():
+            return
+        try:
+            ino = os.lstat(path).st_ino
+        except OSError:
+            return
+        if getattr(self, "_intents_kept", None) == (self.sec.path, ino):
+            return
+        got = intentmap.where()
+        if got is None:
+            return
+        try:
+            keep("intents", *got)
+            self._intents_kept = (self.sec.path, ino)
+        except OSError as e:
+            vitals.counted("selfprotect.Keeper._keep_intents", e)
 
     def _trees_shut(self) -> bool:
         """¿Tiene cerrados los árboles a este gate un conjunto en el que no está (el del gate anterior, hasta que se lo
@@ -11000,7 +11023,7 @@ class Keeper:
                     continue
                 out.append({"at": time.time(), "action": "self_denied", "sender": a["sender"],
                             "comm": a.get("comm") or _comm(a["sender"]), "exe": _exe(a["sender"]), "uid": a.get("uid"),
-                            "sig": a["sig"], "n": a["n"], "target": a["target"],
+                            "sig": a["sig"], "n": a["n"], "target": a["target"], **_more(a),
                             **({"soft": True} if a["sig"] == bpflsm_dev_mark() and soft else {}),
                             **({"shutdown": True} if a["sender"] == 1 and a["sig"] == bpflsm.CG_MARK
                                and self._in_shutdown() else {}), **_procguard_extra(self.sg, a)})
@@ -11008,7 +11031,7 @@ class Keeper:
         if (cg := _sysctl_guard(self)) is not None:      # los de antes de tener conjunto
             out += [{"at": time.time(), "action": "self_denied", "sender": a["sender"],
                      "comm": a.get("comm") or _comm(a["sender"]), "exe": _exe(a["sender"]), "uid": a.get("uid"),
-                     "sig": a["sig"], "n": a["n"], "target": a["target"]} for a in cg.attempts()]
+                     "sig": a["sig"], "n": a["n"], "target": a["target"], **_more(a)} for a in cg.attempts()]
         if self.sec is not None:     # los del conjunto fijado: también los de mientras el gate estaba parado
             try:
                 got = self.__dict__.pop("_attempts_carry", []) + self.sec.attempts()
@@ -11064,7 +11087,7 @@ class Keeper:
                 exe = _exe(a["sender"])
                 out.append({"at": time.time(), "action": "self_denied", "sender": a["sender"],
                             "comm": a.get("comm") or _comm(a["sender"]), "exe": exe, "uid": a.get("uid"),
-                            "sig": a["sig"], "n": a["n"], "target": a["target"],
+                            "sig": a["sig"], "n": a["n"], "target": a["target"], **_more(a),
                             **({"relay_cg": True} if a.get("relay_cg") else {}),
                             **({"exe_id": _exe_ident(a["sender"], exe)} if a["sig"] == bpflsm.SECRET_MARK else {}),
                             **({**_whose_login(a["sender"]), **coreguard.known(a)} if a["sig"] == coreguard.CORE_MARK else {})})
@@ -18241,12 +18264,40 @@ def _ended(e: dict) -> bool:
     return isinstance(e.get("start"), int) and (_stat(int(e.get("pid") or 0)) or (0, None))[1] != e["start"]
 
 
+def _more(a: dict) -> dict:
+    return {"more": a["more"]} if a.get("more") else {}
+
+
+def _by_program(events: list[dict]) -> list[dict]:
+    """Los eventos, con lo que un mismo proceso intentó de la misma clase contra varios destinos en uno solo (`n`, las
+    veces en total; `targets`, contra cuáles). Los que se cuentan según el destino, como están."""
+    from arx.modules import bpflsm, coreguard, procguard, secretreads
+    apart = {*secretreads.MARKS, *procguard.MARKS, coreguard.CORE_MARK, bpflsm.SWITCH_MARK, bpflsm.SYSRQ_MARK,
+             bpflsm.CGBPF_MARK}
+    out: list[dict] = []
+    at: dict[tuple, int] = {}
+    for e in events:
+        if e.get("action") != "self_denied" or e.get("soft") or e.get("shutdown") or e.get("sig") in apart or \
+                (e.get("sender") == 1 and e.get("sig") == bpflsm.CG_MARK):
+            out.append(e)
+            continue
+        k = (e.get("sender"), str(e.get("comm")), str(e.get("exe")), e.get("uid"), e.get("sig"))
+        if k not in at:
+            at[k] = len(out)
+            out.append({**e, "targets": [e.get("target")]})
+            continue
+        was = out[at[k]]
+        out[at[k]] = {**was, "n": int(was.get("n") or 1) + int(e.get("n") or 1), "targets": [*was["targets"], e.get("target")],
+                      **_more({"more": int(was.get("more") or 0) + int(e.get("more") or 0)})}
+    return out
+
+
 def findings(events: list[dict]) -> list[dict]:
     """Los intentos que negó el núcleo y las ventanas abiertas, como hallazgos del guardián."""
     from arx import accounts
     from arx.modules import coreguard, gateexit, heldfds, procguard, secretreads
     out, secret_reads = [], []
-    for e in events:
+    for e in _by_program(events):
         a = e.get("action")
         if a == "self_denied" and e.get("soft"):
             # T1: el TPM abierto por alguien que no es Arx ni un usuario legítimo conocido (sin protect.tpm_strict, se
@@ -18366,13 +18417,13 @@ def findings(events: list[dict]) -> list[dict]:
                         "fp_key": f"self_tamper|shutdown_pid1|{int(float(e.get('at') or 0)) // 3600}"})
         elif a == "self_denied" and e.get("sig") in (241, 244, 245):
             from arx.modules import sysctlguard
-            out.append(sysctlguard.denied_finding(e))
+            out.append(gateexit.spread(sysctlguard.denied_finding(e), e))
         elif a == "self_denied" and e.get("sig") in procguard.MARKS:
             if not e.get("noted"):
                 gateexit.note(e)
-            out.append(procguard.denied_finding(e))
+            out.append(gateexit.spread(procguard.denied_finding(e), e))
         elif a == "self_denied" and e.get("sig") == coreguard.CORE_MARK:
-            out.append(coreguard.denied_finding(e))
+            out.append(gateexit.spread(coreguard.denied_finding(e), e))
         elif a == "self_host_ha":
             out.append(procguard.learned_finding(e))
         elif a == "self_host_core":
@@ -18417,7 +18468,8 @@ def findings(events: list[dict]) -> list[dict]:
                         "in /etc/fstab), nothing is lost: those options are already set; the line can go from "
                         "/etc/fstab") if e.get("sig") == bpflsm.CGOPTS_MARK \
                 else tr("nobody legitimate kills or traces the guard without the word")
-            out.append({"sev": "crit", "kind": "self_tamper",
+            out.append(gateexit.spread({
+                        "sev": "crit", "kind": "self_tamper",
                         "detail": tr("the kernel stopped {comm} (pid {pid}, uid {uid}) when it tried to {what} "
                                      "({n} time(s))", comm=e.get("comm") or "?", pid=e.get("sender"),
                                      uid=e.get("uid") if e.get("uid") is not None else "?", what=what, n=e.get("n")),
@@ -18425,7 +18477,7 @@ def findings(events: list[dict]) -> list[dict]:
                         "target": {"pid": e.get("sender"), "exe": e.get("exe"), "comm": e.get("comm")},
                         # si el proceso ya no está no hay ruta: por su nombre y su cuenta, que dos programas distintos no
                         # sean el mismo aviso
-                        "fp_key": f"self_tamper|kernel|{e.get('exe') or (e.get('comm'), e.get('uid'))}|{e.get('sig')}"})
+                        "fp_key": f"self_tamper|kernel|{e.get('exe') or (e.get('comm'), e.get('uid'))}|{e.get('sig')}"}, e))
         elif a == "self_tries_full":
             out.append({"sev": "crit", "kind": "self_tamper",
                         "detail": tr("the kernel stopped {n} more attempt(s) against Arx than its record holds between two "

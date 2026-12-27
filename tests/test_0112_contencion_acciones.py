@@ -468,7 +468,7 @@ class HeldInTheFreezer(Isolated):
                 (response, "_move_into", self.move_into),
                 (response, "_cgroup_of", lambda pid: self.where.get(pid, "user.slice/user-1000.slice/session-3.scope")),
                 (response, "_signal", lambda pid, sig, **k: self.events.append(("sig", pid, sig)) or True),
-                (response, "_brake_thaw", lambda pids: None),
+                (response, "_brake_thaw", lambda pids, births=None: None),
                 (procsig, "birth_of", lambda pid: 777)):
             p = mock.patch.object(obj, name, value)
             p.start()
@@ -656,6 +656,8 @@ class ConcreteProcesses(Isolated):
                                  (response, "_can_confine", lambda: False),
                                  (response, "_can_freeze", lambda: False),
                                  (response, "_signal", lambda pid, sig, **k: self.sent.append((pid, sig, k)) or True),
+                                 (response, "end", lambda who: [self.sent.append((p, signal.SIGKILL, k)) or p
+                                                                for p, k in who.items()]),
                                  # fusión con contención-identidad: shared_exe es procid.shared (lo puso root donde solo
                                  # root escribe); aquí los binarios del sistema de la prueba no existen en el disco
                                  (procid, "trusted_file", _system_binary_is_trusted)):
