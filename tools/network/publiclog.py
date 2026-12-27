@@ -65,6 +65,7 @@ class PublicLog:
             self.log(f"{name}: the relay stored it without its signature (check RELAY_SIGN_KEY and its delegation)")
             return False
         self._signs_with(said.get("key"))
+        self._told(said.get("entry"), said.get("log"))
         self.head("relay", said.get("n"), said.get("head"))
         if said.get("ok") is not True:
             self.log(f"{name}: the relay does not back it ({str(said.get('why') or '?')[:80]}): servers that need two "
@@ -74,6 +75,18 @@ class PublicLog:
             self.log(f"{name}: the relay leaves out {said['out']} case(s) that its own data does not back")
         return not said.get("pending") and not said.get("out")
 
+    def _told(self, entry, signed) -> None:
+        """La entrada que el relevo acaba de apuntar, si sigue a la última de aquí, y la cabeza que firmó: lo que hace
+        falta para que su registro continúe en una base nueva (relaycopy.py). Las demás las trae el repaso."""
+        last = self.store.one("SELECT n, h FROM log_entries ORDER BY n DESC LIMIT 1")
+        n, h = (last["n"], last["h"]) if last else (0, relaylog.genesis(self.net))
+        heads = relaylog.walk(n, h, [entry]) if entry else None
+        if heads:
+            self._store([entry], heads)
+        if isinstance(signed, dict):
+            with self.store.tx():
+                self.store.set_meta("log_signed", signed)
+
     def _signs_with(self, key) -> None:
         """La llave con la que el relevo firma (sus 16 primeros hex). Al cambiar, las cabezas de los nodos empiezan otra
         vez: las suyas son de la anterior."""
@@ -82,8 +95,8 @@ class PublicLog:
             return
         with self.store.tx():
             if last:
-                self.log(f"the relay signs with another key ({key}, before {last}): if its database was rebuilt, run "
-                         "authority.py forget-log")
+                self.log(f"the relay signs with another key ({key}, before {last}): if its database was rebuilt and "
+                         "authority.py restore did not put a copy back, run authority.py forget-log")
             self.store.db.execute("DELETE FROM log_heads WHERE src <> 'relay'")
             self.store.set_meta("log_key", key)
 
@@ -199,5 +212,5 @@ class PublicLog:
             for table in ("log_entries", "log_heads"):
                 self.store.db.execute(f"DELETE FROM {table}")  # noqa: S608
             # y lo publicado se sube otra vez: esa base no lo tiene, y se vuelve a mirar qué sabe hacer ese relevo
-            self.store.db.execute("DELETE FROM meta WHERE k LIKE 'relay:%' OR k = 'log_key'")
+            self.store.db.execute("DELETE FROM meta WHERE k LIKE 'relay:%' OR k IN ('log_key', 'log_signed')")
             self.store.set_meta("log_audit", 0)

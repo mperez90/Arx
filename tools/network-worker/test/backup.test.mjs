@@ -2,7 +2,7 @@
 
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { sealWith, signer } from "../src/cosign.js";
+import { link, sealWith, signer } from "../src/cosign.js";
 import { D1 } from "./lib/d1.mjs";
 import { keypair, post, seal } from "./lib/helpers.mjs";
 import { DAY, H, HOUR, T0, castVotes, inner, itemOf, makeCase, setup, sha, withDrand } from "./lib/network.mjs";
@@ -169,6 +169,23 @@ test("el registro se repone hasta la última cabeza que firmó", async () => {
   assert.equal((await last({ entries })).body.error, "log");
   assert.equal((await last({ entries, log: said.at(-2).log })).body.error, "log");
   assert.equal((await last({ entries, log })).body.done, true);
+});
+
+test("un día con muchas publicaciones detrás de la copia también cabe", async () => {
+  const { s, drand, said, t } = await living();
+  drand.restore();
+  const pages = await s.copy(t + HOUR);
+  let { n, head } = inner(said.at(-1).log);
+  const entries = [];
+  for (let i = 0; i < 1500; i += 1) {
+    const e = { n: n += 1, name: "network.json", doc: sha(`d${i}`), at: t + HOUR + i };
+    head = await link(head, e);
+    entries.push([e.n, e.name, e.doc, e.at]);
+  }
+  const log = await sealWith(await signer(s.env), { ctx: "arx-relay-head-v1", net: "prod", n, head, at: t + 3 * HOUR });
+  await rise(s);
+  assert.equal((await s.restore(pages, t + 4 * HOUR, { entries, log })).body.done, true);
+  assert.deepEqual(all(s, "SELECT MAX(n) AS n, COUNT(*) AS c FROM netlog"), [{ n, c: n }]);
 });
 
 test("la orden de la maestra pone una copia de la llave anterior, también en una base con historia", async () => {

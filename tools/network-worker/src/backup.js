@@ -135,8 +135,8 @@ async function ending(env, rows, o, key, bad) {
 }
 
 // POST /network/v1/restore: el sobre de la autoridad en la primera línea y, detrás, una página de la copia. Contesta cuál
-// es la siguiente. Con la última van `log` y `entries` (el registro posterior a la copia) y `floors` (hasta dónde leyó la
-// autoridad de cada tabla: lo que entre en la base nueva se numera detrás).
+// es la siguiente y con qué llave firma. Con la última van `log` y `entries` (el registro posterior a la copia) y
+// `floors` (hasta dónde leyó la autoridad de cada tabla: lo que entre en la base nueva se numera detrás).
 export const restore = ({ env, now, e, bad }) => ready(env, async (s) => {
   const o = e.obj;
   const cut = e.raw.indexOf(10);
@@ -158,7 +158,8 @@ export const restore = ({ env, now, e, bad }) => ready(env, async (s) => {
   if (order && order.pages[p.k] !== mine) throw bad("order: another copy");
   if (p.at > now + CLOCK_SKEW_S || (!order && now - p.at > RESTORE_MAX_AGE_S)) throw new HttpError(409, { error: "old copy" });
   const st = await kept(env, "restore");
-  if (st && st.done === p.id) return Response.json({ ok: true, done: true });
+  const signs = s.pub.slice(0, 16);
+  if (st && st.done === p.id) return Response.json({ ok: true, done: true, key: signs });
   if (st && p.at < st.at) throw new HttpError(409, { error: "older than the last one" });
   if (!order && await env.DB.prepare("SELECT 1 AS x FROM netlog LIMIT 1").first()) {
     throw new HttpError(409, { error: "this database has its own log" });
@@ -185,5 +186,5 @@ export const restore = ({ env, now, e, bad }) => ready(env, async (s) => {
     todo.push(put(part.write(), rows), keep(env, "restore", { id: p.id, k: p.k + 1, prev: mine, at: st ? st.at : 0 }));
   }
   await env.DB.batch(todo);
-  return Response.json({ ok: true, ...(p.last ? { done: true } : { k: p.k + 1 }) });
+  return Response.json({ ok: true, key: signs, ...(p.last ? { done: true } : { k: p.k + 1 }) });
 });

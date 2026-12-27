@@ -58,6 +58,7 @@ sys.path[:0] = [os.path.join(HERE, "..", "..", "src"), HERE]
 import attest_roots  # noqa: E402
 import overrule  # noqa: E402
 import publiclog  # noqa: E402
+import relaycopy  # noqa: E402
 from arx import attest, attest_aws, attest_x509, consensus, ed25519, jury, sealbox, tpmek, x509min  # noqa: E402
 
 HOUR, DAY = 3600, 86400
@@ -560,6 +561,8 @@ class Authority:
         self.get = get or (lambda url: http(url, timeout=15))
         self._never: NeverBlock | None = None
         self.public_log = publiclog.PublicLog(self.store, self.net, self.worker, self.get, clock, log)   # 0.1.3 (B69)
+        self.copies = relaycopy.Copies(self.store, self.public_log, self.net, self.worker, self.post, secret, self.pub,
+                                       clock, log)
         # rc12: la llave X25519 con la que los nodos cifran su prueba de instancia (solo la autoridad la abre)
         self.attest_secret = attest_secret if attest_secret is not None else load_or_create_attest_key(
             os.path.join(state, ATTEST_KEY_FILE))
@@ -620,6 +623,10 @@ class Authority:
             self.public_log.audit()
         except (OSError, ValueError, KeyError, TypeError, IndexError) as e:
             self.log(f"public log not checked: {type(e).__name__}: {e}")
+        try:
+            self.copies.daily()
+        except (OSError, ValueError, KeyError, TypeError) as e:
+            self.log(f"relay copy not taken (it is tried again in an hour): {type(e).__name__}: {e}")
         self.purge()
         with self.store.tx():
             self.store.set_meta("last_cycle", int(self.clock()))
@@ -2074,7 +2081,7 @@ class Authority:
         return {"net": self.net, "last_cycle": self.store.meta("last_cycle"),
                 "nodes": self.store.one("SELECT COUNT(*) FROM nodes")[0], "attest": attested,
                 "pool": dict(pool) if pool else None, "cases": counts, "escalated": escalated,
-                "public_log": self.public_log.status()}
+                "public_log": self.public_log.status(), "relay_copy": self.copies.status()}
 
 
 ATTEST_KEY_FILE = "attest.key"
@@ -2186,6 +2193,12 @@ def main(argv: list[str] | None = None, **deps) -> int:
             s.add_argument("--source", help="audit what a directory or a relay URL (https://…/vaccines) serves "
                                             "(default: the directory this state last published to)")
             s.add_argument("--master", default=MASTER_PUBKEY, help="master public key (lab only)")
+    restore = sub.add_parser("restore", help="0.1.3: put a copy of the relay back into its new database")
+    restore.add_argument("--worker", required=True, help="base URL of the relay")
+    restore.add_argument("--key", required=True, help="the network key file (0600)")
+    restore.add_argument("--net", required=True, choices=list(jury.NETS))
+    restore.add_argument("--copy", default="", help="a file name in <state>/copies (default: the newest)")
+    restore.add_argument("--order", help="what feed.py restore-order signed (a copy of the previous key, or an older one)")
     for s in sub.choices.values():
         s.add_argument("--state", required=True)
     a = p.parse_args(argv)
@@ -2214,6 +2227,8 @@ def _dispatch(a: argparse.Namespace, deps: dict) -> int:
             return _serve(authority, a.once)
     if not os.path.exists(os.path.join(a.state, "authority.db")):
         raise SystemExit(f"no authority state in {a.state}")
+    if a.cmd == "restore":
+        deps = {**deps, "net": a.net, "worker": a.worker, "secret": load_key(a.key)}
     authority = Authority(a.state, **deps)
     with contextlib.closing(authority):
         return _command(authority, a)
@@ -2268,6 +2283,12 @@ def _command(authority: Authority, a: argparse.Namespace) -> int:
     elif a.cmd == "forget-log":                            # tras rehacer la base del relevo con otra llave de firma
         authority.public_log.forget()
         print("public log forgotten: the next cycle reads the relay's log from its first entry")
+    elif a.cmd == "restore":
+        try:
+            done = authority.copies.restore(a.copy, _read_json(a.order) if a.order else None)
+        except (OSError, ValueError) as e:
+            raise SystemExit(str(e)) from None
+        print(f"restore: {done['name']} is back in the relay ({done['rows'].get('nodes', 0)} nodes)")
     else:
         try:
             if a.cmd == "review":

@@ -9,6 +9,7 @@ import os
 os.environ["ARX_LANG"] = "es"
 
 import base64
+import contextlib
 import hashlib
 import io
 import json
@@ -506,19 +507,24 @@ class RealRelay(unittest.TestCase):
         self.addCleanup(env.stop)
         os.makedirs(self.d + "/s")
         os.makedirs(self.d + "/c")
-        self.proc = subprocess.Popen(["node", "--no-warnings", SERVE, NAS_PUB, "example-echo.net", "4"],
-                                     stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
-                                     env={**os.environ, "TEST_MASTER_PUBKEY": MASTER_PUB, "TEST_RELAY_SIGN_KEY": RELAY.hex() + "\n"})
+        self.start()
         self.addCleanup(self.stop)
-        line = self.proc.stdout.readline().strip()
-        if not line.isdigit():
-            self.skipTest("el Worker local no arrancó")
-        self.url = f"http://127.0.0.1:{int(line)}"
         self.delegation = self.d + "/delegation.json"
         config.write_json(Path(self.delegation), feed.delegate(
             MASTER, NAS_PUB, 20, 1, now=datetime.now(timezone.utc) - DAY, kind="network", net="lab",
             relay_from=(datetime.now(timezone.utc) - timedelta(hours=1)).isoformat()))
         self.logs = []
+
+    def start(self, key=RELAY):
+        """Un relevo con su base recién creada."""
+        self.proc = subprocess.Popen(["node", "--no-warnings", SERVE, NAS_PUB, "example-echo.net", "4"],
+                                     stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
+                                     env={**os.environ, "TEST_MASTER_PUBKEY": MASTER_PUB, "TEST_RELAY_SIGN_KEY": key.hex() + "\n"})
+        line = self.proc.stdout.readline().strip()
+        if not line.isdigit():
+            self.stop()
+            self.skipTest("el Worker local no arrancó")
+        self.url = f"http://127.0.0.1:{int(line)}"
 
     def stop(self):
         self.proc.terminate()
@@ -542,20 +548,94 @@ class RealRelay(unittest.TestCase):
         return vaccines.update_network(fetch=fetch, pubkey=MASTER_PUB,
                                        cfg={"network": {"net": "lab", "feed_url": self.url + "/vaccines/network.json"}})
 
-    def test_both_signatures_and_one_history(self):
-        nodes = [Node(i) for i in range(3)]
+    def beats(self, nodes):
         for n in nodes:
             req = urllib.request.Request(self.url + "/network/v1/beat", method="POST",
                                          data=json.dumps(n.beat(int(time.time()), "lab")).encode(),
                                          headers={"X-Arx-Lab-Attrs": "64500,NL,203.0.113.9"})
             with urllib.request.urlopen(req, timeout=10) as r:  # noqa: S310 - 127.0.0.1
                 self.assertEqual(r.status, 200)
+
+    def delegate_relay(self, pub=RELAY_PUB, serial=1):
+        sealed = feed.delegate(MASTER, pub, 20, serial, now=datetime.now(timezone.utc) - DAY, kind="relay", net="lab")
+        status, out = feed.post_json(self.url + "/network/v1/relay-delegation", feed.relay_request(MASTER, sealed, net="lab"))
+        self.assertEqual(status, 200, out)
+
+    def one_relay(self):
+        """Tres nodos, un ciclo con las dos firmas publicado y un Arx al día; la autoridad ya guardó la copia."""
+        self.delegate_relay()
+        self.beats([Node(i) for i in range(3)])
+        a = self.authority("one")
+        a.cycle()
+        self.assertTrue(self.update()["ok"], self.logs)
+        return a
+
+    def test_a_new_database_goes_on_from_the_copy(self):
+        a = self.one_relay()
+        self.assertEqual(a.status()["relay_copy"]["rows"].get("nodes"), 3, self.logs)
+        before = relaylog.load()["heads"]
+        self.stop()
+        self.start()
+        a.worker = a.copies.worker = a.public_log.worker = self.url
+        done = a.copies.restore()
+        self.assertEqual(done["rows"].get("nodes"), 3)
+        self.delegate_relay()
+        late = Node(7)
+        self.beats([late])
+        self.logs.clear()
+        time.sleep(1.1)
+        a.cycle()
+        self.assertEqual([m for m in self.logs if "history" in m or "back it" in m or "leaves out" in m], [], self.logs)
+        self.assertIsNotNone(a.store.one("SELECT 1 FROM nodes WHERE node = ?", late.pub))   # lo nuevo se numera detrás
+        got = self.update()
+        self.assertTrue(got["ok"], (got, self.logs))
+        now = relaylog.load()["heads"]
+        self.assertGreater(max(map(int, now)), max(map(int, before)))
+        mine = {str(r["n"]): r["h"] for r in a.store.all("SELECT n, h FROM log_entries")}
+        for heads in (before, now):                                            # una sola historia, antes y después
+            both = set(heads) & set(mine)
+            self.assertTrue(both)
+            self.assertEqual({n: mine[n] for n in both}, {n: heads[n] for n in both})
+        st = a.status()["public_log"]
+        self.assertEqual((st["not_ours"], st["other_histories"]), ([], []))
+        with a.store.tx():
+            a.store.set_meta("log_audit", 0)
+        a.public_log.audit()                                                   # y el repaso la lee entera
+        self.assertEqual(a.status()["public_log"]["other_histories"], [])
+
+    def test_with_a_new_key_the_master_orders_it(self):
+        a = self.one_relay()
+        name = a.copies.names()[-1]
+        self.stop()
+        other = secret("relay-two")
+        pub = ed25519.public_key(other).hex()
+        self.start(other)
+        a.worker = a.copies.worker = a.public_log.worker = self.url
+        with self.assertRaises(OSError):
+            a.copies.restore()                                                 # la firmó la llave anterior
+        order, path = self.d + "/order.json", os.path.join(a.copies.directory, name)
+        args = ["restore-order", path, "-o", order, "--net", "lab"]
+        with mock.patch("sys.stdin", io.StringIO(MASTER.hex() + "\nyes\n")), contextlib.redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(feed.main([*args, "--relay-pub", RELAY_PUB]), 0)
+        self.assertIn("nodes: 3", out.getvalue())
+        with self.assertRaises(SystemExit):
+            feed.main([*args, "--relay-pub", pub])
+        a.copies.restore(name, json.loads(Path(order).read_text()))
+        self.assertIsNone(a.store.one("SELECT 1 FROM log_entries"))
+        self.delegate_relay(pub, 2)
+        time.sleep(1.1)
+        self.logs.clear()
+        a.cycle()
+        got = self.update()
+        self.assertTrue(got["ok"], (got, self.logs))
+        self.assertEqual(a.status()["public_log"]["other_histories"], [], self.logs)
+
+    def test_both_signatures_and_one_history(self):
+        self.beats([Node(i) for i in range(3)])
         a = self.authority("one")
         a.cycle()
         self.assertFalse(self.update()["ok"])                                  # el relevo aún no tiene su delegación
-        sealed = feed.delegate(MASTER, RELAY_PUB, 20, 1, now=datetime.now(timezone.utc) - DAY, kind="relay", net="lab")
-        status, out = feed.post_json(self.url + "/network/v1/relay-delegation", feed.relay_request(MASTER, sealed, net="lab"))
-        self.assertEqual(status, 200, out)
+        self.delegate_relay()
         with a.store.tx():
             a.store.db.execute("DELETE FROM meta WHERE k LIKE 'relay:%'")      # lo mismo, otra vez, ya con las dos llaves
         time.sleep(1.1)

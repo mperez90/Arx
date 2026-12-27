@@ -136,6 +136,8 @@ class Relay:
             return b'{"ok": true}'
         if url.endswith("/network/v1/publish"):
             return self.publish(url, envelope, request)
+        if url.endswith("/network/v1/copy"):   # este no saca copias (test_013_relay_copy.py)
+            raise urllib.error.HTTPError(url, 404, "no", {}, io.BytesIO(b'{"error":"not found"}'))
         self.requests.append(request)
         if not (url.endswith("/network/v1/export") and envelope["node"] == NAS_PUB and request
                 and request["ctx"] == "arx-req-v1" and request["net"] == self.net and request["node"] == NAS_PUB

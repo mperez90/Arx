@@ -547,6 +547,14 @@ def main(argv: list[str] | None = None) -> int:
     rw.add_argument("case")
     rw.add_argument("-o", "--out", required=True, help="the signed review, for authority.py approve --review")
     rw.add_argument("--keychain", action="store_true", help="read the reviewer key from the keychain (else stdin)")
+    ro = sub.add_parser("restore-order", help="let the relay, with a new signing key, take a copy signed with the "
+                                              "previous one (authority.py restore --order)")
+    ro.add_argument("copy", help="the .copy file the authority kept")
+    ro.add_argument("-o", "--out", required=True)
+    ro.add_argument("--net", required=True)
+    ro.add_argument("--relay-pub", required=True, help="the public key the master delegated to the relay that made it")
+    ro.add_argument("--hours", type=int, default=24, help="how long the order is good for (default 24, at most 168)")
+    ro.add_argument("--keychain", action="store_true", help="read the master key from the keychain (else stdin)")
     rn = sub.add_parser("renew", help="every delegation with a single read of the master key")
     rn.add_argument("--keychain", action="store_true", help="read the master key from the keychain (else stdin)")
     rn.add_argument("--days", type=int, default=MAX_DELEGATION_DAYS)
@@ -702,6 +710,26 @@ def main(argv: list[str] | None = None) -> int:
             return 1
         secret = secret or keychain_secret(REVIEWER_SERVICE, REVIEWER_ACCOUNT)
         _write_json(a.out, overrule.sign(case, secret, int(_now().timestamp())))
+        print(f"signed: {a.out}")
+        return 0
+    if a.cmd == "restore-order":
+        sys.path.append(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "network"))
+        import relaycopy
+        if not 1 <= a.hours <= 168:
+            raise SystemExit("--hours: from 1 to 168")
+        try:
+            reader, _ = relaycopy.read(a.copy, a.net, a.relay_pub)
+        except (ValueError, KeyError, TypeError) as e:
+            raise SystemExit(f"{a.copy}: {e}") from None
+        secret = None if a.keychain else _read_secret()
+        made = datetime.fromtimestamp(reader.at, timezone.utc)
+        print(f"copy {reader.id} ({a.net}) of {made:%Y-%m-%d %H:%M} UTC")
+        print("\n".join(f"  {part}: {n}" for part, n in sorted(reader.rows.items())))
+        print("Let the relay start from it? Type yes to sign: ", end="", flush=True)
+        if sys.stdin.readline().strip().lower() not in ("yes", "sí", "si"):
+            print("nothing signed")
+            return 1
+        _write_json(a.out, relaycopy.order(reader, secret or keychain_secret(), int(_now().timestamp()), a.hours * 3600))
         print(f"signed: {a.out}")
         return 0
     if a.cmd == "decoy-feed":
