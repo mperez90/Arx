@@ -5,12 +5,15 @@ elegibles) y firma la cabeza. La autoridad la repasa una vez por hora: encadena 
 que cada entrada es algo que ella publicó. Una entrada que no salió de aquí quiere decir que alguien más publica con la
 llave de la red; una cabeza que no cuadra con la suya (la de un nodo o la de la respuesta del relevo), que hay dos
 historias. Lo primero y lo segundo se dicen en el registro y en `authority.py status`; no deciden nada solos.
+
+Las cabezas que traen los nodos se comparan solo si son de la llave con la que el relevo firma hoy.
 """
 from __future__ import annotations
 
 import base64
 import hashlib
 import json
+import urllib.error
 
 from arx import relaylog
 
@@ -18,6 +21,7 @@ HOUR, DAY = 3600, 86400
 AUDIT_EVERY_S = HOUR
 PAGES_PER_AUDIT = 16
 KEEP_S = 400 * DAY            # como el relevo
+KEPT = 1000                   # y las últimas entradas que él conserva siempre
 SAID_MAX = 512
 PARTS = {"network.json": "feed", "network-panels.json": "panels", "network-pool.json": "pool"}
 
@@ -49,11 +53,18 @@ class PublicLog:
                 self.store.db.execute("INSERT INTO log_mine(doc, name, at) VALUES(?, ?, ?) ON CONFLICT(doc) DO UPDATE SET "
                                       "at = excluded.at", (doc, name, int(self.clock())))
 
-    def answered(self, name: str, said) -> bool:
+    def answered(self, name: str, said, required: bool = False) -> bool:
         """Lo que el relevo dijo de un índice. False si aún no lo sostiene entero: se vuelve a subir al ciclo siguiente
-        (sus datos se completan solos: una ronda de drand que no pudo bajar, un voto que está entrando)."""
-        if not isinstance(said, dict):               # un relevo sin segunda firma
+        (sus datos se completan solos: una ronda de drand que no pudo bajar, un voto que está entrando). Un índice sin
+        esa respuesta vale mientras este relevo no haya firmado nunca y las dos firmas no se pidan (`required`)."""
+        if name not in PARTS:
             return True
+        if not isinstance(said, dict):
+            if not required and not self.store.one("SELECT 1 FROM log_heads WHERE src = 'relay'"):
+                return True
+            self.log(f"{name}: the relay stored it without its signature (check RELAY_SIGN_KEY and its delegation)")
+            return False
+        self._signs_with(said.get("key"))
         self.head("relay", said.get("n"), said.get("head"))
         if said.get("ok") is not True:
             self.log(f"{name}: the relay does not back it ({str(said.get('why') or '?')[:80]}): servers that need two "
@@ -63,8 +74,24 @@ class PublicLog:
             self.log(f"{name}: the relay leaves out {said['out']} case(s) that its own data does not back")
         return not said.get("pending") and not said.get("out")
 
-    def head(self, src: str, n, head) -> None:
-        """La última cabeza que alguien dice ver. Se coteja en el repaso, cuando esa entrada ya está aquí."""
+    def _signs_with(self, key) -> None:
+        """La llave con la que el relevo firma (sus 16 primeros hex). Al cambiar, las cabezas de los nodos empiezan otra
+        vez: las suyas son de la anterior."""
+        last = self.store.meta("log_key")
+        if not isinstance(key, str) or key == last:
+            return
+        with self.store.tx():
+            if last:
+                self.log(f"the relay signs with another key ({key}, before {last}): if its database was rebuilt, run "
+                         "authority.py forget-log")
+            self.store.db.execute("DELETE FROM log_heads WHERE src <> 'relay'")
+            self.store.set_meta("log_key", key)
+
+    def head(self, src: str, n, head, key=None) -> None:
+        """La última cabeza que alguien dice ver. Se coteja en el repaso, cuando esa entrada ya está aquí. `key`: la del
+        relevo que la firmó, según quien la trae."""
+        if key is not None and key != self.store.meta("log_key", key):
+            return
         if type(n) is int and 0 < n < 2**48 and relaylog._hex64(head):
             self.store.db.execute("INSERT INTO log_heads(src, n, head, at) VALUES(?, ?, ?, ?) ON CONFLICT(src) DO UPDATE "
                                   "SET n = excluded.n, head = excluded.head, at = excluded.at",
@@ -78,11 +105,13 @@ class PublicLog:
             return
         for _ in range(PAGES_PER_AUDIT):
             last = self.store.one("SELECT n, h FROM log_entries ORDER BY n DESC LIMIT 1")
-            n0, h0 = (last["n"], last["h"]) if last else (0, relaylog.genesis(self.net))
-            if n0 >= top:
+            if last and last["n"] >= top:
                 break
-            k = n0 // relaylog.PAGE + 1
-            page = json.loads(self.get(f"{self.worker}/vaccines/network-log-{k}.json"))
+            if last:
+                n0, h0 = last["n"], last["h"]
+                page = self._page(k := n0 // relaylog.PAGE + 1)
+            else:
+                k, page, n0, h0 = self._start(top)
             rows = [e for e in page["entries"] if e[0] > n0]
             heads = relaylog.walk(n0, h0, rows) if page.get("net") == self.net and page.get("page") == k else None
             if heads is None:
@@ -93,6 +122,29 @@ class PublicLog:
         with self.store.tx():
             self.store.set_meta("log_audit", now)
         self._say()
+
+    def _page(self, k: int) -> dict:
+        return json.loads(self.get(f"{self.worker}/vaccines/network-log-{k}.json"))
+
+    def _start(self, top: int) -> tuple[int, dict, int, str]:
+        """La página por la que empezar sin nada apuntado, y la entrada de la que parte: la primera de la historia o, si
+        el relevo ya limpió las viejas, la primera que sirve de las que siempre conserva."""
+        try:
+            page = self._page(1)
+            if page["entries"][0][0] == 1:
+                return 1, page, 0, relaylog.genesis(self.net)
+        except urllib.error.HTTPError as e:
+            e.close()
+            if e.code != 404:
+                raise
+        page = self._page(k := max(1, (top - KEPT - 1) // relaylog.PAGE + 1))
+        n, h = page["first"]
+        if [n] != page["entries"][0][:1] or not relaylog._hex64(h):
+            raise ValueError(f"public log page {k} does not say where it starts")
+        _, name, doc, at = page["entries"][0]
+        self._store([[n, name, doc, at]], {n: h})
+        self.log(f"public log: read from entry {n}, the oldest one the relay serves")
+        return k, page, n, h
 
     def _store(self, rows: list, heads: dict) -> None:
         since = int(self.store.meta("log_since"))
@@ -146,4 +198,6 @@ class PublicLog:
         with self.store.tx():
             for table in ("log_entries", "log_heads"):
                 self.store.db.execute(f"DELETE FROM {table}")  # noqa: S608
+            # y lo publicado se sube otra vez: esa base no lo tiene, y se vuelve a mirar qué sabe hacer ese relevo
+            self.store.db.execute("DELETE FROM meta WHERE k LIKE 'relay:%' OR k = 'log_key'")
             self.store.set_meta("log_audit", 0)

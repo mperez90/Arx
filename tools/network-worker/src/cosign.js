@@ -26,8 +26,7 @@ const DELEGATION_MAX_S = 30 * DAY;
 const DOCS = { "network.json": "feed", "network-panels.json": "panels", "network-pool.json": "pool" };
 export const isCosigned = (name) => Object.hasOwn(DOCS, name);
 
-// Las reglas de antigüedad de jury/authority, vistas con los datos del relevo. Un día de margen en los días vistos: el
-// relevo cuenta el día en que llegó el latido y la autoridad el día en que lo leyó.
+// Las reglas de antigüedad de jury/authority, con los datos del relevo: cuenta los días por la llegada de cada latido.
 const RULES = { prod: { age: 14 * DAY, days: 9 }, lab: { age: 600, days: 1 } };
 const WINDOW_BITS = 0x3fff;          // 14 días
 // Lo que se comprueba en una petición: sorteos (uno con 1000 nodos, ocho con 125 o menos) y resultados; lo demás, en la
@@ -619,7 +618,7 @@ export async function cosign(env, name, body, authority, now) {
       log: { n: head.n, head: head.h } });
     return { relay: { delegation, sign, log: { from, entries: rows.filter((r) => r.n > from.n)
       .map((r) => [r.n, r.name, r.doc, r.at]) } }, add,
-      said: { ok, out: out.length, pending: res.pending || 0, n: head.n, head: head.h,
+      said: { ok, out: out.length, pending: res.pending || 0, n: head.n, head: head.h, key: s.pub.slice(0, 16),
         ...(ok ? {} : { why: res.why }) } };
   } catch (err) {
     if (missing(err)) return null;   // sin la migración 0007 todavía
@@ -645,12 +644,13 @@ export async function signedHead(env, now) {
   return value;
 }
 
-// GET /vaccines/network-log-<k>.json: las entradas de 512 en 512, para quien estuvo apagado más de lo que cubre la cola
+// GET /vaccines/network-log-<k>.json: las entradas de 512 en 512, para quien estuvo apagado más de lo que cubre la cola.
+// `first`: el resumen de la primera, de donde parte quien empieza a leer ahí.
 export async function logPage(env, k) {
   try {
-    const rows = (await env.DB.prepare("SELECT n, name, doc, at FROM netlog WHERE n > ?1 AND n <= ?2 ORDER BY n")
+    const rows = (await env.DB.prepare("SELECT n, name, doc, at, h FROM netlog WHERE n > ?1 AND n <= ?2 ORDER BY n")
       .bind((k - 1) * LOG_PAGE, k * LOG_PAGE).all()).results;
-    return rows.length ? JSON.stringify({ ctx: "arx-netlog-page-v1", net: env.NET, page: k,
+    return rows.length ? JSON.stringify({ ctx: "arx-netlog-page-v1", net: env.NET, page: k, first: [rows[0].n, rows[0].h],
       entries: rows.map((r) => [r.n, r.name, r.doc, r.at]) }) : null;
   } catch (err) {
     if (missing(err)) return null;

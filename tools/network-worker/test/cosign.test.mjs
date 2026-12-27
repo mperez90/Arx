@@ -209,3 +209,131 @@ test("una publicación cabe en las 50 consultas del plan gratuito", async () => 
     drand.restore();
   }
 });
+
+// lo que firma quien revisa un caso con vetos, y su delegación
+async function reviewed(s, c, vetoes, over = {}, delegation = {}) {
+  const key = await keypair();
+  const sealed = await seal({ ctx: "arx-overrule-v1", net: "prod", case_id: c.entry.case_id, at: NOW,
+    vetoes: vetoes.map((v) => sha(Buffer.from(v.payload, "base64"))).sort(), ...over }, key);
+  return { delegation: await seal({ kind: "reviewer-delegation", ctx: "arx-delegation-v1", net: "prod", serial: 1,
+    reviewer_key: key.pub, not_before: iso(NOW - DAY), not_after: iso(NOW + 20 * DAY), ...delegation }, s.asl),
+  cases: { [c.entry.case_id]: sealed } };
+}
+
+async function voted(verdicts, i = 0) {
+  const s = await setup();
+  await s.delegate();
+  await s.poolAt(H - 1, s.pool, T0 + 60);
+  const c = await makeCase(s, i);
+  const t = drawTime(c.at) + 30;
+  await s.panels([c.entry], t);
+  const votes = castVotes(s, c, verdicts);
+  const item = itemOf(c, votes.filter((_, k) => verdicts[k] === "confirm"), t + 600);
+  return { s, c, votes, item, vetoes: votes.filter((_, k) => verdicts[k] === "veto"), end: c.entry.deadline + 60 };
+}
+const FIVE = Array(5).fill("confirm");
+
+test("un caso con el veto de una red se sostiene con la firma de quien lo revisó sobre ese mismo veto", async () => {
+  const drand = withDrand();
+  try {
+    const { s, c, item, vetoes, end } = await voted([...FIVE, "veto"]);
+    let at = end;
+    const out = async (overruled) => {
+      const r = await s.feed([item], (at += 600), overruled ? { overruled } : {});
+      return r.body.relay.out;
+    };
+    assert.equal(await out(), 1);
+    const other = sha("otro");
+    for (const wrong of [await reviewed(s, c, []), await reviewed(s, c, vetoes, { vetoes: [other] }),
+      await reviewed(s, c, vetoes, { case_id: other }), await reviewed(s, c, vetoes, { net: "lab" }),
+      await reviewed(s, c, vetoes, {}, { net: "lab" }), await reviewed(s, c, vetoes, {}, { kind: "relay-delegation" }),
+      await reviewed(s, c, vetoes, {}, { not_after: iso(NOW + 60 * DAY) }), { delegation: null, cases: null }]) {
+      assert.equal(await out(wrong), 1);
+    }
+    const good = await reviewed(s, c, vetoes);
+    assert.equal(await out(good), 0);
+    assert.equal(await out(good), 0);
+    // la llave de quien revisa, retirada por la maestra: su firma ya no cuenta
+    const key = inner(good.delegation).reviewer_key;
+    const rev = JSON.stringify(await seal({ kind: "network-revocations", reviewer_revoked: [key] }, s.asl));
+    s.env.DB.db.prepare("INSERT INTO published (name, body, sha256, at, rx_at) VALUES ('network-revocations.json', ?, ?, 1, 1)")
+      .run(rev, sha(rev));
+    assert.equal(await out(good), 1);
+  } finally {
+    drand.restore();
+  }
+});
+
+test("los vetos de dos redes cierran el caso, con firma o sin ella", async () => {
+  const drand = withDrand();
+  try {
+    const { s, c, item, vetoes, end } = await voted([...FIVE, "veto", "veto"]);
+    assert.equal((await s.feed([item], end)).body.relay.out, 1);
+    assert.equal((await s.feed([item], end + 600, { overruled: await reviewed(s, c, vetoes) })).body.relay.out, 1);
+  } finally {
+    drand.restore();
+  }
+});
+
+test("antes del plazo se espera a todos los votos, y uno que llega pasado el plazo no cuenta", async () => {
+  const drand = withDrand();
+  try {
+    const { s, c, item, end } = await voted(FIVE);
+    assert.equal((await s.feed([item], T0 + 2 * HOUR)).body.relay.out, 1);
+    const late = { ...c, entry: { ...c.entry, panel: c.entry.panel.slice(5) } };
+    castVotes(s, late, ["veto"], end);
+    assert.equal((await s.feed([item], end + 600)).body.relay.out, 0);
+  } finally {
+    drand.restore();
+  }
+});
+
+test("con `signed`, un índice sin segunda firma no se guarda y se sigue sirviendo el anterior", async () => {
+  const s = await setup();
+  await s.delegate();
+  assert.equal((await s.poolAt(H - 1, s.pool, T0 + 60)).status, 200);
+  const before = await s.served("network-pool.json");
+  s.more = { signed: true };
+  const bad = await s.poolAt(H, s.pool.slice(10), T0 + HOUR + 60);
+  assert.deepEqual([bad.status, bad.body.error, bad.body.relay.why], [503, "second signature", "pool omissions"]);
+  assert.deepEqual(await s.served("network-pool.json"), before);
+  assert.equal((await s.poolAt(H, s.pool, T0 + HOUR + 90)).status, 200);
+  delete s.env.RELAY_SIGN_KEY;
+  assert.equal((await s.poolAt(H + 1, s.pool, T0 + 2 * HOUR + 60)).status, 503);
+});
+
+test("una foto que aún no se sostiene se vuelve a cotejar con los datos del momento", async () => {
+  const s = await setup();
+  await s.delegate();
+  const some = s.pool.slice(0, 4).map((p) => p.node);
+  const days = s.env.DB.db.prepare("UPDATE nodes SET day = ? WHERE node = ?");
+  const day = s.env.DB.db.prepare("SELECT day FROM nodes LIMIT 1").get().day;
+  for (const n of some) days.run(day - 20, n);
+  assert.equal((await s.poolAt(H - 1, s.pool, T0 + 60)).body.relay.why, "pool members");
+  for (const n of some) days.run(day, n);
+  assert.equal((await s.poolAt(H - 1, s.pool, T0 + 700)).body.relay.ok, true);
+});
+
+test("cuando lo que queda fuera es más que lo que entra, la firma nombra lo que entra", async () => {
+  const drand = withDrand();
+  try {
+    const { s, item, end } = await voted(FIVE);
+    const others = Array.from({ length: 230 }, (_, i) => ({ ...item, case_id: sha(`caso${i}`) }));
+    const r = await s.feed([item, ...others], end);
+    const sign = inner((await s.served("network.json")).relay.sign);
+    assert.deepEqual([r.body.relay.out, sign.out, sign.only], [230, [], [item.case_id]]);
+  } finally {
+    drand.restore();
+  }
+});
+
+test("el registro dice de qué entrada parte cada página", async () => {
+  const s = await setup();
+  await s.delegate();
+  await s.poolAt(H - 1, s.pool, T0 + 60);
+  await s.poolAt(H, s.pool, T0 + HOUR + 60);
+  s.env.DB.db.exec("DELETE FROM netlog WHERE n = 1");
+  const page = await s.served("network-log-1.json");
+  assert.deepEqual(page.first, [2, s.env.DB.db.prepare("SELECT h FROM netlog WHERE n = 2").get().h]);
+  assert.equal(page.entries[0][0], 2);
+});
