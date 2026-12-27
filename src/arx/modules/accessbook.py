@@ -1218,6 +1218,7 @@ def sweep(now: float | None = None) -> list[dict]:
         _safely(_take, now)
         for step in (_settle, _judge_core, _judge_keys, _judge_crypt):
             _safely(_gather, step, now, out)
+        _safely(cryptprobe.sift)
         _safely(_save)
     return out
 

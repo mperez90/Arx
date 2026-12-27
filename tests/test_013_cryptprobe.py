@@ -13,6 +13,7 @@ from unittest import mock  # noqa: E402
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
 from arx import config, locale_es  # noqa: E402
+from arx.modules import bpflsm, users  # noqa: E402
 from arx.modules import cryptprobe as c  # noqa: E402
 
 FIELD = b"$y$j9T$abcdefgh$0123456789012345678901234567890123456789012"
@@ -154,6 +155,86 @@ class WhatWasSeen(unittest.TestCase):
             self.assertFalse(c.covered(1000.0))
             c._live.update(libs=[(f.name, key)], why="attach")
             self.assertFalse(c.covered(1000.0))
+
+
+class RoomInTheMap(unittest.TestCase):
+    def setUp(self):
+        self.now, self.map, self.calls = 5000.0, {}, []
+        self.stored = "$y$j9T$" + "a" * 50
+        c.close()
+        c._live.update(map=9, why=None, seeds=c.new_seeds(), libs=[], hooks={})
+        self.addCleanup(lambda: c._live.update(map=None, seeds=None, why="starting", stored=None, dropped=0.0))
+        self.reads = 0
+
+        def rows(path, *a, **k):
+            self.reads += 1
+            return iter(["root:*:1::::::", f"ana:{self.stored}:1::::::"])
+        self.age = 1
+        sign = mock.Mock(st_dev=1, st_ino=2, st_size=3, st_mtime_ns=4)
+        real = os.stat
+
+        def stat(p, *a, **k):
+            if str(p) != "/etc/shadow":
+                return real(p, *a, **k)
+            sign.st_ctime_ns = self.age
+            if self.age is None:
+                raise PermissionError(13, "no")
+            return sign
+        for p in (mock.patch.object(c, "boot_s", lambda: self.now), mock.patch.object(users, "_open_lines", rows),
+                  mock.patch.object(c.os, "stat", stat),
+                  mock.patch.object(bpflsm, "map_items", lambda *a, **k: dict(self.map)),
+                  mock.patch.object(bpflsm, "map_delete", lambda fd, k: self.map.pop(k))):
+            p.start()
+            self.addCleanup(p.stop)
+
+    def put(self, text, pid, at):
+        self.map[struct.pack("<QII", c.digest(text.encode(), c._live["seeds"]), pid, 0)] = \
+            struct.pack("<QII", int(at * 1e9), 1, 1)
+
+    def pids(self):
+        return sorted(struct.unpack_from("<I", k, 8)[0] for k in self.map)
+
+    def test_failed_attempts_leave_at_once(self):
+        """Una hora de fuerza bruta a 100 por segundo, con un barrido cada 30: nunca se llena."""
+        pid = 100
+        for _ in range(120):
+            for n in range(3000):
+                self.put("$y$j9T$" + f"{pid:050d}", pid, self.now + n / 100)
+                pid += 1
+            self.put(self.stored, pid, self.now + 29)
+            pid += 1
+            self.assertLess(len(self.map), c.MAP_MAX)
+            self.now += 30
+            c.sift()
+        self.assertEqual(len(self.map), 20)          # los aciertos de los últimos diez minutos
+        self.assertEqual(self.reads, 1)
+        self.assertLess(c._live["dropped"], self.now - c.KEEP_S)
+
+    def test_what_is_taken_out_is_not_counted_as_seen(self):
+        self.put(self.stored, 1, self.now - 700)
+        self.put(self.stored, 2, self.now - 500)
+        c.sift()
+        self.assertEqual(self.pids(), [2])
+        self.assertFalse(c.covered(self.now - 701))
+        self.assertTrue(c.covered(self.now - 699))
+        for n in range(c.MAP_MAX // 2):              # aciertos a mansalva: se quedan los más nuevos
+            self.put(self.stored, 10 + n, self.now - 100 + n / 100)
+        c.sift()
+        self.assertNotIn(2, self.pids())
+        self.assertFalse(c.covered(self.now - 501))
+
+    def test_a_new_password_and_a_file_that_cannot_be_read(self):
+        self.put("$y$new", 1, self.now + 0.1)        # la respuesta es posterior a lo que se leyó
+        c.sift()
+        self.assertEqual(self.pids(), [1])
+        self.stored, self.age = "$y$new", 2
+        self.now += 30
+        c.sift()
+        self.assertEqual(self.pids(), [1])
+        self.put("$y$other", 2, self.now - 1)
+        self.age = None
+        c.sift()
+        self.assertEqual(self.pids(), [1, 2])
 
 
 class WhereItGoes(unittest.TestCase):

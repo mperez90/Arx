@@ -34,8 +34,7 @@ TEXT_MAX = 128            # el más largo de los conocidos (sha512 con «rounds=
 WORDS = TEXT_MAX // 8
 KEY_SIZE, VAL_SIZE = 16, 16   # {resumen u64, tgid u32, 0} → {boot_ns u64, padre u32, abuelo u32}
 MAP_MAX = 4096
-KEEP_S, KEEP_BUSY_S = 600.0, 180.0
-CLEAN_S, RESCAN_S, RETRY_S = 60.0, 600.0, 600.0
+KEEP_S, RESCAN_S, RETRY_S = 600.0, 600.0, 600.0
 HELPER_PROBE_READ_USER_STR, HELPER_KTIME_BOOT = 114, 125
 STATE = "cryptprobe.json"
 MASK = (1 << 64) - 1
@@ -57,7 +56,7 @@ WHY = {
 }
 
 _live: dict = {"map": None, "lost": None, "prog": None, "hooks": {}, "seeds": None, "why": "starting", "args": {},
-               "next": 0.0, "clean": 0.0, "scan": 0.0, "libs": []}
+               "next": 0.0, "scan": 0.0, "libs": [], "stored": None, "dropped": 0.0}
 
 # Llama a la función una vez, con una contraseña y una sal de prueba. Con un número de llamada al sistema, pone antes un
 # filtro que no la deja hacer. Lo que imprime es el resultado de esa prueba, no de ninguna cuenta.
@@ -186,7 +185,7 @@ def close() -> None:
                 os.close(fd)
             except OSError:
                 pass
-    _live.update(map=None, lost=None, prog=None, hooks={}, seeds=None)
+    _live.update(map=None, lost=None, prog=None, hooks={}, seeds=None, stored=None, dropped=0.0)
 
 
 def stop(why: str = "notneeded") -> None:
@@ -197,7 +196,7 @@ def stop(why: str = "notneeded") -> None:
 
 
 def _child(path: str, nr: int, sample: str):
-    return runcmd.run([sys.executable, "-I", "-c", CHILD, path, str(nr), sample], timeout=30, capture_output=True,
+    return runcmd.run([sys.executable, "-I", "-c", CHILD, path, str(nr), sample], timeout=10, capture_output=True,
                       text=True, check=False)
 
 
@@ -300,7 +299,6 @@ def ensure(now: float | None = None) -> bool:
         return _fail("nolib", now=now)
     fresh = [(p, k) for p, k in libs if k not in _live["hooks"]]
     if _live["map"] is not None and not fresh:
-        _clean(now)
         return True
     why, args = _safe(libs[0][0], offsets(libs[0][0])[0])
     if why:
@@ -382,22 +380,53 @@ def answered(field: bytes, pids: set[int] | None, since: float, got: list, until
 
 def covered(since: float) -> bool:
     """¿Se ha visto todo lo que respondieron las bibliotecas en uso desde ese momento (segundos de arranque)?"""
-    if not active() or any(_key(p) != k for p, k in _live["libs"]):
+    if not active() or since < _live["dropped"] or any(_key(p) != k for p, k in _live["libs"]):
         return False
     return all(k in _live["hooks"] and _live["hooks"][k]["since"] <= since for _p, k in _live["libs"])
 
 
-def _clean(now: float) -> None:
-    """Fuera lo de hace rato: vacío, una llamada al sistema por minuto."""
-    if now < _live["clean"]:
-        return
-    _live["clean"] = now + CLEAN_S
+def _wanted() -> tuple[float, set[int] | None]:
+    """(desde cuándo vale, los resúmenes de lo que guarda /etc/shadow). None: no se pudo leer. Solo se vuelve a leer si
+    el fichero o las semillas cambian."""
+    from arx.modules import users
+    then = boot_s()
+    try:
+        st = os.stat("/etc/shadow")
+    except OSError:
+        return then, None
+    sign = (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns, tuple(_live["seeds"]))
+    if _live["stored"] is None or _live["stored"][0] != sign:
+        rows = users._open_lines("/etc/shadow")
+        if rows is None:
+            return then, None
+        fields = {f[1] for f in (str(row).split(":", 2) for row in rows) if len(f) > 1 and f[1][:1] == "$"}
+        _live["stored"] = (sign, {digest(f.encode(), _live["seeds"]) for f in fields})
+    return then, _live["stored"][1]
+
+
+def sift() -> None:
+    """Una vez por barrido, ya juzgados los accesos: deja sitio en el mapa. Fuera las respuestas que no son ninguna
+    contraseña guardada (los intentos fallidos) y, de las que sí, las de hace rato. Vacío, una llamada al sistema."""
     from arx.modules import bpflsm
-    got = bpflsm.map_items(_live["map"], KEY_SIZE, VAL_SIZE, limit=MAP_MAX)
-    limit = boot_s() - (KEEP_S if len(got) < MAP_MAX // 2 else KEEP_BUSY_S)
+    if not active():
+        return
+    got = bpflsm.map_items(_live["map"], KEY_SIZE, VAL_SIZE, limit=2 * MAP_MAX)
+    if not got:
+        return
+    then, stored = _wanted()
+    kept = []
     for k, v in got.items():
-        if struct.unpack_from("<Q", v)[0] / 1e9 < limit:
+        at = struct.unpack_from("<Q", v)[0] / 1e9
+        if stored is not None and struct.unpack_from("<Q", k)[0] not in stored:
+            if at < then:
+                bpflsm.map_delete(_live["map"], k)
+        else:
+            kept.append((at, k))
+    kept.sort(reverse=True)
+    for n, (at, k) in enumerate(kept):
+        if n >= MAP_MAX // 2 or at < then - KEEP_S:
             bpflsm.map_delete(_live["map"], k)
+            _live["dropped"] = max(_live["dropped"], at)
 
 
 def status() -> dict:

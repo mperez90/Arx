@@ -86,7 +86,7 @@ class World(unittest.TestCase):
                 (book, "_oldest", lambda: self.oldest), (book, "_limits", lambda: dict(self.limits)),
                 (book, "_listeners", self._listeners), (cryptprobe, "boot_s", lambda: self.now),
                 (cryptprobe, "ensure", lambda now=None: True), (cryptprobe, "stop", lambda why="": None),
-                (cryptprobe, "lost", lambda: 0), (sensors, "journald", lambda: True),
+                (cryptprobe, "lost", lambda: 0), (cryptprobe, "sift", lambda: None), (sensors, "journald", lambda: True),
                 (sensors, "sshd_exes", lambda: ["/usr/sbin/sshd"]), (sensors, "AUTH_LOGS", [str(self.dir / "auth.log")]),
                 (users, "read_passwd", lambda root="": self.accounts), (integrity, "SSHD_CONFIG", str(self.conf)),
                 (integrity, "SSHD_DIR", str(self.dir)), (keys, "MOUNTINFO", str(self.dir / "mountinfo")),
