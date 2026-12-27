@@ -2260,6 +2260,9 @@ resumen:
 | «… ejecuta … (…), que da acceso a este servidor desde fuera sin abrir un puerto» (desde 0.1.3) | Solo avisa: Cloudflare Tunnel, el túnel de VS Code, tmate, ngrok, AnyDesk, RustDesk, TeamViewer, Tailscale, frp, chisel y otros, reconocidos por lo que es el programa, por a quién llama y por lo que hace, se llame como se llame su fichero. Instalado desde su paquete por quien administra: informativo, una vez, y desde entonces es lo normal. Medio si el programa no es de ningún paquete; alto desde la cuenta de un servicio, desde una carpeta temporal, con otro nombre o dentro de un contenedor hecho para otra cosa | Uno tuyo: `sudo arx accept <id>`. Si no, para el programa, y mira quién lo puso y qué hizo |
 | «… tiene un socket que escribe sus propios paquetes (…), abierto por …» (medio) (desde 0.1.3) | Solo avisa, de un servicio, un contenedor o un trabajo programado que no lo tenía, y de un programa que una sesión dejó corriendo. Los servicios que llevan la red del servidor se reconocen por su paquete | Un monitor de red tuyo: `sudo arx accept <id>`. Si no, mira qué lo abrió |
 | «hay un socket abierto que escribe sus propios paquetes (…) y ningún proceso lo enseña como suyo» (medio) (desde 0.1.3) | Solo avisa. Lo buscó varias veces antes de decirlo | Mira qué se instaló o arrancó hace poco y los procesos de root que no reconozcas |
+| «sshd dejó entrar a … desde … con una llave que nada en este servidor autoriza» (crítico) (desde 0.1.3) | Solo avisa, en la siguiente pasada de la guardia. La llave se busca donde la busca ese sshd: los ficheros de la cuenta, `AuthorizedKeysCommand` y las autoridades de confianza (sección 10.8) | Cierra esa sesión, comprueba el paquete de sshd (`sudo arx doctor`, `dpkg -V openssh-server` o `rpm -V openssh-server`) y reinstálalo desde el repositorio |
+| «se abrió una sesión de … dentro de sshd y sshd no anotó ningún acceso» (crítico) (desde 0.1.3) | Solo avisa. El núcleo vio empezar la sesión, y el registro del sistema, comprobado en ese momento con una línea del propio Arx, no tiene ningún acceso para ella | Mira quién está conectado (`who`, `ss -tnp`), cierra esa sesión y comprueba el paquete de sshd |
+| «sshd aceptó para … una contraseña que no corresponde a la guardada» (crítico) (desde 0.1.3) | Solo avisa, con el nombre de los módulos PAM que no instaló ningún paquete. La biblioteca de contraseñas no dio en toda esa conexión el resultado que guarda `/etc/shadow`, y nada más en PAM puede aceptarla | Cierra esa sesión, compara `/etc/pam.d` y los módulos PAM con sus paquetes, y después cambia la contraseña de la cuenta |
 | «… y … usan la misma dirección de red en …» o «… usa N direcciones de red» (medio) (desde 0.1.3) | Solo avisa, de contenedores en la misma red. Lo que manda una dirección repetida cuenta para la red entera | Una copia hecha a mano, o un contenedor con otros dentro: dale su dirección, o `sudo arx accept <id>`. Si no, mira cuál arrancó el último |
 | «… abre más destinos de los que Arx anota por cuenta» (medio), o «se llegó al límite de lo que Arx anota de todo el servidor» (alto) (desde 0.1.2) | Avisa. Cada cuenta tiene su sitio en lo que anota el núcleo, y hay una reserva para quien abre poco, así que las demás conservan el suyo. De cada cuenta se aprende hasta cuánto abre, y se avisa cuando pasa del doble | Un proxy, un rastreador o un servidor de correo: `sudo arx accept <id>`. Si no, mira qué abre tantas conexiones |
 | «La cuenta … preguntó por N nombres distintos bajo dominio en 5 min» (alto: nombres codificados o TXT/NULL; medio: casi todo NXDOMAIN) | Lo apuntó en la historia de esa cuenta. También se vigilan el resolutor local y el correo, solo por nombres codificados (un correo a x@<datos>.evil.com hace que el servidor de correo resuelva ese dominio); un túnel codificado o por TXT nunca se aprende en silencio | Busca qué corre con esa cuenta; una herramienta legítima: `sudo arx accept <id>` |
@@ -3197,6 +3200,38 @@ ruta. El `strace` de root de un administrador sobre la sesión SSH de un usuario
 dura. `systemctl stop '<patrón>'` se expande en el instante en que se ejecuta, antes de que se paren las unidades.
 
 Salida de emergencia: la misma que en la sección 10.6 (`kernel.guard observe` con la ventana de una cuenta de Arx).
+
+### 10.8 El libro de accesos: cada acceso SSH, visto desde tres sitios (desde 0.1.3)
+
+Un acceso SSH deja rastro en tres sitios: lo que sshd escribe en el registro del sistema, la sesión que el núcleo ve
+empezar y la respuesta de la biblioteca de contraseñas. Arx pone los tres juntos en cada acceso, solo y sin nada que
+configurar, y avisa cuando dos se contradicen.
+
+| Comprobación | Qué compara | Aviso |
+|---|---|---|
+| Llaves | La llave que sshd dice que aceptó, con lo que autoriza llaves en este servidor: los ficheros de la cuenta, `AuthorizedKeysCommand`, las autoridades de confianza y sus principales, con las opciones del sshd que está en marcha | `access_key_unknown` |
+| Sesiones | Cada sesión que el núcleo ve abrirse dentro de sshd, con los accesos del registro del sistema. Arx escribe antes una línea propia en el registro y la vuelve a leer, así sabe que el registro está anotando | `access_unlogged` |
+| Contraseñas | Cada acceso con contraseña, con el resultado que dio la `libcrypt` del sistema entre el principio de esa conexión y el acceso | `access_password_unmatched` |
+
+Los tres avisos son críticos y llegan por los canales de siempre; Arx no cierra nada por su cuenta. Las contraseñas se
+comparan dentro de la puerta del núcleo de Arx: ni la contraseña ni su resultado guardado se escriben, se imprimen ni se
+envían.
+
+Un acceso solo se juzga con datos sanos por los dos lados. Los usuarios de un directorio (sssd, winbind), los códigos de
+un solo uso y los módulos PAM de un paquete, o que ya estaban al sellar el servidor, cuentan como lo que son: otra forma
+de entrar que pusiste tú. Un acceso cuyos ficheros cambiaron entretanto se cuenta aparte, con el motivo.
+
+`arx status` y `arx doctor` enseñan una línea por comprobación, con cuántos accesos cuadran, cuántos no y cuántos se
+contaron aparte y por qué:
+
+```
+llaves con lo que autoriza sshd: 41 cuadran, 0 no
+sesiones con el registro del sistema: 44 cuadran, 0 no
+contraseñas con la biblioteca de contraseñas: 3 cuadran, 0 no
+```
+
+Los módulos PAM compilados en este servidor (los de `/usr/local` y los que `/etc/pam.d` nombra con su ruta) se sellan con
+la base como los de los paquetes: uno nuevo o cambiado es un aviso crítico, y `arx accept` toma el tuyo como conocido.
 
 ## 11. Herramientas
 
