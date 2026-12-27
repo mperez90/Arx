@@ -718,6 +718,17 @@ class TheThreadsThatWaitForAFile(Tmp):
         idle, one = ("wait", selfprotect.TPM_IDLE_S), ("sleep", selfprotect.TPM_WATCH_S)
         self.assertEqual(did, ["arm", idle, "arm", one, "arm", one, "arm", idle, one, "arm", idle])
 
+    def test_with_a_tpm_the_executables_are_looked_at_every_second(self):
+        made, stop = [], threading.Event()
+        stop.set()
+        self.patch(sweepwatch, "Bell", lambda paths: made.append(paths))
+        self.patch(pkgdb, "backend", lambda: "dpkg")
+        with mock.patch.object(selfprotect.time, "sleep", lambda s: None):
+            selfprotect.guardian_tpm_watch(stop, sleep=selfprotect.time.sleep, tpm=True)
+            self.assertEqual(made, [])
+            selfprotect.guardian_tpm_watch(stop, sleep=selfprotect.time.sleep, tpm=False)
+            self.assertEqual(made, [pkgdb.generation_paths])
+
 
 class TheRunsOfPackages(Tmp):
     def setUp(self):
