@@ -3217,9 +3217,10 @@ Los tres avisos son críticos y llegan por los canales de siempre; Arx no cierra
 comparan dentro del gate de Arx: ni la contraseña ni su resultado guardado se escriben, se imprimen ni se
 envían.
 
-Un acceso solo se juzga con datos sanos por los dos lados. Los usuarios de un directorio (sssd, winbind), los códigos de
-un solo uso y los módulos PAM de un paquete, o que ya estaban al sellar el servidor, cuentan como lo que son: otra forma
-de entrar que pusiste tú. Un acceso cuyos ficheros cambiaron entretanto se cuenta aparte, con el motivo.
+Un acceso solo se juzga con datos sanos por los dos lados. Los usuarios de un directorio (sssd, winbind) se reconocen
+por la línea que su módulo PAM escribe en el registro del sistema al aceptarlos. Los códigos de un solo uso y los módulos
+PAM de un paquete, o que ya estaban al sellar el servidor, cuentan como lo que son: otra forma de entrar que pusiste tú.
+Un acceso cuyos ficheros cambiaron entretanto se cuenta aparte, con el motivo.
 
 `arx status` y `arx doctor` enseñan una línea por comprobación, con cuántos accesos cuadran, cuántos no y cuántos se
 contaron aparte y por qué:

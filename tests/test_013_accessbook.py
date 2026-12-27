@@ -153,10 +153,11 @@ class World(unittest.TestCase):
 
     def _journal(self, argv, timeout=0):
         want = {a.partition("=")[2] for a in argv if a.startswith("_PID=")}
+        names = {a.partition("=")[2] for a in argv if a.startswith("SYSLOG_IDENTIFIER=sshd")}
         if "-n" in argv and not want:
             return [{**e, "__MONOTONIC_TIMESTAMP": self.mono(e["at"]) * 1e6} for e in self.journal][-int(argv[-1]):]
         return [{**e, "__MONOTONIC_TIMESTAMP": self.mono(e["at"]) * 1e6} for e in self.journal
-                if e["_PID"] in want or "checking" in e["MESSAGE"] or "MESSAGE_ID" in e]
+                if e["_PID"] in want or e.get("SYSLOG_IDENTIFIER") in names or "checking" in e["MESSAGE"] or "MESSAGE_ID" in e]
 
     def connect(self, pid=500, uid=1000, ses=7, listener=LISTENER, tell=True, start=None):
         """Lo que se ve de un acceso normal: nace el sshd de la conexión, se identifica y nace el de la cuenta."""
@@ -756,16 +757,59 @@ class CryptTests(World):
                                  if str(p) == "/etc/shadow" else real(p, *a, **k))
         self.shadow_time = 0.0
         self.gave = []
-        self.outside = (None, [])
+        self.outside, self.asks = (None, []), False
         for p in (shadow, fake, mock.patch.object(cryptprobe, "active", lambda: True),
                   mock.patch.object(cryptprobe, "covered", lambda at: self.covered),
                   mock.patch.object(cryptprobe, "self_test", lambda: self.covered),
                   mock.patch.object(cryptprobe, "answers", lambda: list(self.gave)),
                   mock.patch.object(cryptprobe, "answered", lambda f, pids, since, got, until=None: any(
                       f == g and since <= at <= until for g, at in got)),
-                  mock.patch.object(book, "outside_authority", lambda env=None, opts=(), since=0: self.outside)):
+                  mock.patch.object(book, "outside_authority", lambda env=None, opts=(), since=0, said=None:
+                                    ("external" if said("winbind") else None, []) if self.asks else self.outside)):
             p.start()
             self.addCleanup(p.stop)
+
+    def told(self, *lines, pid=500, opened=True, **more):
+        """Entra alguien con contraseña mientras contesta el servicio de un módulo, que escribe `lines` (pid, texto)."""
+        self.asks = True
+        self.log(pid, "Accepted password for ana from 1.2.3.4 port 5 ssh2", **more)
+        for who, text in lines:
+            self.log(who, text, SYSLOG_IDENTIFIER="sshd")
+        if opened:
+            self.log(pid, "pam_unix(sshd:session): session opened for user ana(uid=1000) by (uid=0)")
+        before = dict(self.counts("crypt")["skipped"])
+        found = [f["kind"] for f in self.enter(pid=pid)]
+        return found or {k: n for k, n in self.counts("crypt")["skipped"].items() if n != before.get(k)}
+
+    def test_a_module_that_writes_down_who_it_accepts(self):
+        yes, no = "pam_winbind(sshd:auth): user 'ana' granted access", "pam_winbind(sshd:auth): user 'ana' denied access"
+        bad = ["access_password_unmatched"]
+        self.assertEqual(self.told(), bad)                                  # no dijo nada: no fue él
+        self.assertEqual(self.told((510, no), pid=510), bad)
+        self.assertEqual(self.told((520, yes), pid=520), {"external": 1})
+        self.assertEqual(self.told((9999, yes), pid=530), {"external": 2})   # no se sabe de quién es ese proceso
+        self.journal.clear()
+        self.now += 300
+        self.born(541, self.now - 3)
+        self.assertEqual(self.told((541, yes), pid=540), bad)                # el de otra conexión
+        self.assertNotIn("told", book._st["recent"][-1])
+
+    def test_a_log_that_cannot_tell_what_the_module_wrote(self):
+        self.limits["quiet"] = True
+        self.assertEqual(self.told(), {"external": 1})
+        self.limits["quiet"] = False
+        self.now += 300
+        self.log(1, "Suppressed 20 messages", MESSAGE_ID=book.SUPPRESSED)
+        self.assertEqual(self.told(pid=510), {"external": 2})
+        self.journal.clear()
+        self.oldest = self.mono(self.now)
+        self.assertEqual(self.told(pid=520, opened=False), {"external": 3})   # no conserva el principio
+        with mock.patch.object(book, "_journal", lambda argv: None):
+            self.assertEqual(self.told(pid=530), {"external": 4})
+        with mock.patch.object(book, "_journal", mock.Mock(side_effect=keys.Late("nolog"))):
+            self.assertEqual(self.told(pid=540), {})                          # se mira otra vez
+        self.oldest = 0.0
+        self.assertEqual([f["kind"] for f in self.sweeps(2)], ["access_password_unmatched"])
 
     def test_a_probe_test_that_does_not_finish_is_repeated(self):
         answers = [subprocess.TimeoutExpired("x", 1), keys.Late("noprobe"), True]
@@ -893,13 +937,16 @@ class CryptTests(World):
 
 class PamTests(unittest.TestCase):
     def outside(self, sshd, packaged=("pam_sss", "pam_oath"), cfg=None, served=None, since=100.0,
-                sealed=None):
+                sealed=None, said=None, conf=None):
         """`served`: hasta cuándo contestó cada servicio; `sealed`: {módulo: lo que había al sellar}."""
         with tempfile.TemporaryDirectory() as d:
             for f in ("etc/pam.d", "lib/security", "run"):
                 os.makedirs(f"{d}/{f}")
             Path(d, "etc/pam.d/sshd").write_text(sshd)
             Path(d, "etc/pam.d/common-auth").write_text(COMMON)
+            if conf is not None:
+                os.makedirs(f"{d}/etc/security")
+                Path(d, "etc/security/pam_winbind.conf").write_text(conf)
             for m in ("unix", "deny", "permit", "cap", "sss", "winbind", "oath", "extra", "succeed_if", "env",
                       "faillock"):
                 Path(d, f"lib/security/pam_{m}.so").write_text("")
@@ -912,7 +959,7 @@ class PamTests(unittest.TestCase):
                         os.path.realpath(f"{d}/lib/security/pam_{m}.so"):
                             {"g": "pam_modules_local", "sha": hashlib.sha256(was).hexdigest()}
                         for m, was in sealed.items()}}):
-                return book.outside_authority(doors.Env(root=d), since=since)
+                return book.outside_authority(doors.Env(root=d), since=since, said=said)
 
     def test_only_the_local_password_can_pass(self):
         self.assertEqual(self.outside("@include common-auth\n"), (None, []))
@@ -934,6 +981,24 @@ class PamTests(unittest.TestCase):
                 self.assertEqual(self.outside(stack, served={name: math.inf}, **kw)[0], "external")
                 self.assertEqual(self.outside(stack, served={name: 150.0}, **kw)[0], "external")   # paró después
                 self.assertEqual(self.outside(stack, served={name: 50.0}, **kw), (None, []))       # y antes
+
+    def test_a_module_that_writes_down_who_it_accepts(self):
+        def ask(name, args="", wrote=False, **kw):
+            stack = f"auth sufficient pam_unix.so\nauth sufficient pam_{name}.so {args}\nauth required pam_deny.so\n"
+            kw.setdefault("packaged", ("pam_" + name,))
+            return self.outside(stack, served={name: math.inf}, said=lambda short: wrote, **kw)
+
+        for name, args in (("winbind", "krb5_auth krb5_ccache_type=FILE cached_login try_first_pass"),
+                           ("sss", "use_first_pass forward_pass retry=2")):
+            with self.subTest(name):
+                self.assertEqual(ask(name, args), (None, []))
+                self.assertEqual(ask(name, args, wrote=True)[0], "external")
+                for quiet in ("silent", "quiet", "config=/etc/x.conf", "another"):
+                    self.assertEqual(ask(name, quiet)[0], "external", quiet)
+                self.assertEqual(ask(name, packaged=()), (None, [name]))
+        for conf, why in (("[global]\nsilent = no\n;silent = yes\n", None), ("[global]\n silent=yes\n", "external"),
+                          ("[global]\nsilent = 1\n", "external")):
+            self.assertEqual(ask("winbind", conf=conf)[0], why, conf)
 
     def test_a_module_that_was_there_when_the_server_was_sealed(self):
         stack = "auth sufficient pam_extra.so\n@include common-auth\n"

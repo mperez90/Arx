@@ -428,6 +428,7 @@ def _relate(data: bytes, body: int, what: int) -> None:
     known = _kin.get(parent)
     if known is not None and known[3] < KIN_STEPS:
         _put(_kin, tgid, (*known[:3], known[3] + 1), SEEN_MAX)
+        _births.pop(tgid, None)
     elif parent in _kin_st["ears"]:
         st, when = _stat(tgid), struct.unpack_from("=Q", data, body + 28)[0]
         born = st[2] / CLK if st else (when / 1e9 or time.monotonic()) + cryptprobe.boot_s() - time.monotonic()
@@ -939,6 +940,16 @@ LOCAL = {"succeed_if", "listfile", "access", "time", "localuser", "usertype", "w
 SERVED = {"sss": (("sssd", "sssd_pam", "sssd_be"), ("sssd.service", "sssd-pam.service", "sssd-pam.socket")),
           "winbind": (("winbindd",), ("winbind.service", "samba-ad-dc.service")),
           "systemd_home": (("systemd-homed",), ("systemd-homed.service",))}
+# los que anotan en el registro cada contraseña que dan por buena: (lo que escriben, las opciones con las que se sabe que
+# lo escriben). Con otra opción cualquiera no se cuenta con ello
+TELLS = {"winbind": ("granted access", {"debug", "debug_state", "use_authtok", "try_authtok", "use_first_pass",
+                                        "try_first_pass", "unknown_ok", "krb5_auth", "krb5_ccache_type", "cached_login",
+                                        "require_membership_of", "require-membership-of", "mkhomedir",
+                                        "warn_pwd_expire"}),
+         "sss": ("authentication success", {"forward_pass", "use_first_pass", "use_authtok", "retry", "domains",
+                                            "ignore_unknown_user", "ignore_authinfo_unavail", "allow_missing_name",
+                                            "prompt_always", "try_cert_auth", "require_cert_auth"})}
+WINBIND_CONF = "/etc/security/pam_winbind.conf"
 
 
 def _serves(short: str) -> float:
@@ -963,9 +974,10 @@ def _serves(short: str) -> float:
     return until
 
 
-def _module(env, name: str, since: float) -> tuple[str, str]:
+def _module(env, name: str, since: float, args: tuple = (), said=None) -> tuple[str, str]:
     """(nombre corto, «unix», «permit», «deny», «local», «outside», «absent», «down»: su servicio no estaba en marcha
-    desde `since`, o «unknown»: ni lo puso un paquete ni estaba cuando se selló este servidor)."""
+    desde `since`, o lo estaba y el módulo no anotó que diera a nadie por bueno, o «unknown»: ni lo puso un paquete ni
+    estaba cuando se selló este servidor). `said(módulo)`: ¿lo anotó, o no se puede saber?"""
     base = os.path.basename(name)
     base = base[:-3] if base.endswith(".so") else base
     short = base[4:] if base.startswith("pam_") else base
@@ -977,11 +989,54 @@ def _module(env, name: str, since: float) -> tuple[str, str]:
         return short, "absent"
     if short in LOCAL:
         return short, "outside" if short == "exec" else "local"
-    if short in SERVED and _serves(short) >= since:
+    if short in SERVED and _serves(short) >= since and (said is None or not _tells(env, short, args) or said(short)):
         return short, "outside"
     if not _expected(env, name):
         return short, "unknown"
     return short, "down" if short in SERVED else "outside"
+
+
+def _tells(env, short: str, args: tuple) -> bool:
+    """¿Escribe ese módulo, con esas opciones, cada contraseña que da por buena?"""
+    if short not in TELLS or {a.partition("=")[0] for a in args} - TELLS[short][1]:
+        return False
+    if short != "winbind":
+        return True
+    try:
+        with open(env.path(WINBIND_CONF), encoding="utf-8", errors="replace") as f:
+            return not re.search(r"^\s*silent\s*=(?!\s*[nNfF0])", f.read(1 << 20), re.M)
+    except FileNotFoundError:
+        return True
+    except OSError:
+        return False
+
+
+def _said(a: dict, since: float, short: str) -> bool:
+    """¿Anotó ese módulo, mientras duró la conexión de `a`, que daba una contraseña por buena? También True si el
+    journal no lo puede asegurar. Lo que se va sabiendo se guarda con el acceso, por si hay que seguir en otro barrido."""
+    try:
+        asked = a.setdefault("told", {"got": None, "limits": None, "old": None, "crowd": None})
+        if asked["got"] is None:
+            ends = [f"--since=@{since + a['offset'] - 1:.6f}", f"--until=@{a['at'] + a['offset'] + CRYPT_AFTER_S:.6f}"]
+            asked["got"] = _journal([*ends, *(f"SYSLOG_IDENTIFIER={n}" for n in ("sshd", "sshd-session", "sshd-auth")),
+                                     "+", f"_PID={a['pid']}", "+", f"MESSAGE_ID={SUPPRESSED}",
+                                     "+", f"MESSAGE_ID={JOURNAL_START}"])
+        if asked["got"] is None:
+            return True
+        lines = [(str(e.get("_PID")), str(e.get("MESSAGE") or "")) for e in asked["got"]]
+        own = [text for pid, text in lines if pid == str(a["pid"])]
+        if not any(text.startswith("Accepted ") for text in own) or \
+                any(TELLS[short][0] in text and not _elsewhere(pid, a["pid"]) for pid, text in lines):
+            return True
+        return _log_gap(asked, since - 1 - (cryptprobe.boot_s() - time.monotonic()), own) is not None
+    except accesskeys.Late:
+        raise accesskeys.Late("external") from None
+
+
+def _elsewhere(pid: str, top: int) -> bool:
+    """¿Es seguro que ese proceso era de otra conexión, y no de la de `top`?"""
+    n = int(pid) if pid.isdigit() else 0
+    return n != top and (_kin[n][0] != top if n in _kin else n in _births)
 
 
 def _expected(env, name: str) -> bool:
@@ -1055,8 +1110,8 @@ def _ends(kind_of, stack: list, begin: tuple, strange: set) -> set:
         if stack[i][0] == "sub":
             todo += [(i + 1, *e) for e in _ends(kind_of, stack[i][1], (imp, by), strange)]
             continue
-        _mod, _silent, acts, name, _args = stack[i]
-        short, kind = kind_of(name)
+        _mod, _silent, acts, name, args = stack[i]
+        short, kind = kind_of(name, tuple(args))
         default = acts.get("default", "bad")
         good = {(acts.get("success", default), True)}
         bad = {(v, False) for k, v in acts.items() if k != "success"} | {(default, False)}
@@ -1089,9 +1144,9 @@ def _unix_in(stack: list) -> bool:
     return any(_unix_in(e[1]) if e[0] == "sub" else "pam_unix" in e[3] for e in stack)
 
 
-def outside_authority(env=None, opts: tuple = (), since: float = math.inf) -> tuple[str | None, list[str]]:
+def outside_authority(env=None, opts: tuple = (), since: float = math.inf, said=None) -> tuple[str | None, list[str]]:
     """(por qué un acceso cuya conexión nació en `since` puede no pasar por libcrypt, o None; los módulos que ni son de
-    un paquete ni estaban al sellar)."""
+    un paquete ni estaban al sellar). `said`: ver _module."""
     from arx.modules import doors
     env = env or doors.Env()
     cfg = accesskeys.effective(opts)
@@ -1106,7 +1161,7 @@ def outside_authority(env=None, opts: tuple = (), since: float = math.inf) -> tu
     if stack is None:
         return "pam", []
     strange: set = set()
-    if ("ok", True) in _ends(functools.cache(lambda name: _module(env, name, since)), stack,
+    if ("ok", True) in _ends(functools.cache(lambda name, args: _module(env, name, since, args, said)), stack,
                              (None, False), strange):
         return "external", sorted(strange)
     return ("external" if not _unix_in(stack) and not strange else None), sorted(strange)
@@ -1139,6 +1194,7 @@ def _judge_crypt(now: float):
             if verdict is None:
                 again.append(a)
                 continue
+            a.pop("told", None)
             _count("crypt", verdict)
             if found:
                 yield found
@@ -1154,7 +1210,7 @@ def _password_verdict(a: dict, got: list | None) -> tuple[str, dict | None]:
     if doubt:
         return doubt, None
     for opts in options:
-        why, names = outside_authority(opts=opts, since=_began(a))
+        why, names = outside_authority(opts=opts, since=_began(a), said=functools.partial(_said, a, _began(a)))
         if why:
             return why, None
         strange += [n for n in names if n not in strange]
@@ -1199,7 +1255,7 @@ def _crypt_verdict(a: dict, got: list | None) -> str:
     return "clock" if abs(time.time() - cryptprobe.boot_s() - a["offset"]) > 1 else "bad"
 
 
-PAM_CONF = ("/etc/pam.d", "/usr/lib/pam.d", "/etc/pam.conf")
+PAM_CONF = ("/etc/pam.d", "/usr/lib/pam.d", "/etc/pam.conf", WINBIND_CONF)
 
 
 def _pam_time() -> float:

@@ -3181,9 +3181,10 @@ configure, and alerts when two of them contradict each other.
 The three alerts are critical and arrive on the usual channels; Arx closes nothing by itself. The passwords are compared
 inside Arx's kernel gate: neither the password nor its stored result is written down, printed or sent.
 
-A login is judged only with sound data on both sides. Users of a directory (sssd, winbind), one-time codes and PAM
-modules of a package, or already there when the server was sealed, count as what they are: another way in that you set
-up. A login whose files changed in the meantime is counted apart, with the reason.
+A login is judged only with sound data on both sides. Users of a directory (sssd, winbind) are recognized by the line
+their PAM module writes in the system log when it accepts them. One-time codes and PAM modules of a package, or already
+there when the server was sealed, count as what they are: another way in that you set up. A login whose files changed in
+the meantime is counted apart, with the reason.
 
 `arx status` and `arx doctor` show one line per check, with how many logins match, how many do not and how many were
 counted apart and why:
