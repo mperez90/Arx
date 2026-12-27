@@ -162,11 +162,31 @@ def _md5_file(path: str) -> str | None:
     return got.get("hex") if got and not got.get("too_big") else None
 
 
+_multiarch: dict = {}   # "kept": (carpeta, su firma, {paquete: [ficheros]})
+
+
+def _with_arch(name: str) -> list[str]:
+    """Los `paquete:arquitectura.md5sums` de ese paquete. La carpeta de dpkg se lista cuando cambia: quien pone, quita o
+    renombra algo en ella le cambia la fecha."""
+    folder = DPKG_INFO
+    try:
+        sig = statsig.sig(os.stat(folder))   # antes de listarla
+    except OSError:
+        return []
+    kept = _multiarch.get("kept")
+    if kept is None or kept[0] != folder or kept[1] != sig:
+        found: dict[str, list[str]] = {}
+        for f in glob.glob(f"{glob.escape(folder)}/*:*.md5sums"):
+            found.setdefault(os.path.basename(f).partition(":")[0], []).append(f)
+        kept = _multiarch["kept"] = (folder, sig, found)
+    return kept[2].get(name, [])
+
+
 def _md5sums_files(pkg: str) -> list[str]:
     """Los `.md5sums` que dpkg puede haber guardado para el paquete (con y sin arquitectura)."""
     name, _, arch = pkg.partition(":")
     return [f"{DPKG_INFO}/{name}:{arch}.md5sums", f"{DPKG_INFO}/{name}.md5sums"] if arch else \
-        [f"{DPKG_INFO}/{name}.md5sums", *glob.glob(f"{DPKG_INFO}/{glob.escape(name)}:*.md5sums")]
+        [f"{DPKG_INFO}/{name}.md5sums", *_with_arch(name)]
 
 
 _MD5_RE = re.compile(r"^[0-9a-f]{32}$")

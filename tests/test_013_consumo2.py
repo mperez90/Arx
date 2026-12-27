@@ -1441,6 +1441,43 @@ class TheListsAnswerForDpkg(unittest.TestCase):
         self.assertEqual(self.searches(), 0)
 
 
+class TheListsOfAnArchitecture(Tmp):
+    def test_the_folder_of_dpkg_is_listed_when_it_changes(self):
+        info = os.path.join(self.d, "info[1]")
+        os.mkdir(info)
+
+        def put(name):
+            with open(os.path.join(info, name), "w") as f:
+                f.write("x\n")
+            return os.path.join(info, name)
+        one = put("libc6:arm64.md5sums")
+        put("bash.md5sums")
+        lists, real = [], provenance.glob.glob
+        later = [10 * 10 ** 9]
+        with mock.patch.object(provenance, "DPKG_INFO", info), mock.patch.dict(provenance._multiarch, clear=True), \
+                mock.patch.object(statsig, "_clock", lambda: time.time_ns() + later[0]), \
+                mock.patch.object(provenance.glob, "glob", lambda p: (lists.append(p), real(p))[1]):
+            for _ in range(3):
+                self.assertEqual(provenance._md5sums_files("libc6"), [f"{info}/libc6.md5sums", one])
+                self.assertEqual(provenance._md5sums_files("bash"), [f"{info}/bash.md5sums"])
+                self.assertEqual(provenance._md5sums_files("libc6:amd64"),
+                                 [f"{info}/libc6:amd64.md5sums", f"{info}/libc6.md5sums"])
+            self.assertEqual(len(lists), 1)
+            time.sleep(0.02)
+            two = put("libc6:amd64.md5sums")                     # uno más: se ve en la pregunta siguiente
+            self.assertEqual(sorted(provenance._md5sums_files("libc6")[1:]), sorted([one, two]))
+            time.sleep(0.02)
+            os.unlink(one)
+            self.assertEqual(provenance._md5sums_files("libc6")[1:], [two])
+            later[0] = 0                                         # recién cambiada: se lista cada vez
+            n = len(lists)
+            provenance._md5sums_files("libc6")
+            provenance._md5sums_files("libc6")
+            self.assertEqual(len(lists), n + 2)
+            os.rename(info, info + "-")
+            self.assertEqual(provenance._md5sums_files("libc6"), [f"{info}/libc6.md5sums"])
+
+
 class TheSecondOfTheKernelCover(unittest.TestCase):
     """Lo que el hilo de la cobertura del núcleo hacía cada segundo: ahora, en el segundo en que algo cambia."""
 
