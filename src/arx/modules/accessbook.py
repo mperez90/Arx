@@ -16,7 +16,9 @@ que puede esperar a journalctl, no los para nunca.
 from __future__ import annotations
 
 import contextlib
+import functools
 import json
+import math
 import os
 import re
 import secrets
@@ -107,7 +109,7 @@ def _fresh() -> dict:
     return {"born": None, "weak": OrderedDict(), "conns": OrderedDict(), "pending": deque(),
             "crypt": deque(), "recent": deque(maxlen=ACCESS_MAX), "dedup": OrderedDict(), "mark": None, "lost": 0,
             "probe_at": None, "probe": False, "saved": None, "lost_seen": None, "lost_at": None,
-            "ears": None, "asked": None, "rest": 0.0,
+            "ears": None, "served": {}, "asked": None, "rest": 0.0,
             "counts": {r: {"ok": 0, "bad": 0, "skipped": {}} for r in RULES}}
 
 
@@ -922,11 +924,37 @@ LOCAL = {"succeed_if", "listfile", "access", "time", "localuser", "usertype", "w
          "faildelay", "faillock", "tally2", "shells", "securetty", "group", "rootok", "keyinit", "selinux", "loginuid",
          "limits", "echo", "motd", "warn", "debug", "umask", "cap", "mount", "mail", "lastlog", "issue", "exec",
          "gnome_keyring", "kwallet5", "ecryptfs", "systemd", "abl", "geoip", "shield"}
-NEEDS = {"sss": "/run/sssd.pid", "systemd_home": "/run/systemd/userdb/io.systemd.Home"}
+# los que preguntan a un servicio de aquí: (sus procesos, sus unidades). Sin él no pueden dar a nadie por bueno
+SERVED = {"sss": (("sssd", "sssd_pam", "sssd_be"), ("sssd.service", "sssd-pam.service", "sssd-pam.socket")),
+          "winbind": (("winbindd",), ("winbind.service", "samba-ad-dc.service")),
+          "systemd_home": (("systemd-homed",), ("systemd-homed.service",))}
 
 
-def _module(env, name: str) -> tuple[str, str]:
-    """(nombre corto, «unix», «permit», «deny», «local», «outside» o «unknown»: el que no puso ningún paquete)."""
+def _serves(short: str) -> float:
+    """Hasta cuándo pudo contestar el servicio de ese módulo (segundos de arranque): infinito si está en marcha o si no
+    hay a quién preguntar, 0 si no lo ha estado desde el arranque. Una vez por barrido."""
+    if short in _st["served"]:
+        return _st["served"][short]
+    names, units = SERVED[short]
+    until = math.inf
+    if not any((st := _stat(int(d))) and st[0] in names and (_uid(int(d)) or 0) < 1000 and not _apart(int(d))
+               for d in (os.listdir("/proc") if os.path.isdir("/proc") else ()) if d.isdigit()):
+        shift, last = cryptprobe.boot_s() - time.monotonic(), []
+        for block in _systemctl(["ActiveState", "InactiveEnterTimestampMonotonic"], units, "external").split("\n\n"):
+            got = dict(ln.partition("=")[::2] for ln in block.splitlines())
+            left = got.get("InactiveEnterTimestampMonotonic", "")
+            if got.get("ActiveState") in ("inactive", "failed") and left.isdigit():
+                last.append(int(left) / 1e6 + shift if int(left) else 0.0)
+            else:
+                last.append(math.inf)
+        until = max(last)
+    _st["served"][short] = until
+    return until
+
+
+def _module(env, name: str, since: float) -> tuple[str, str]:
+    """(nombre corto, «unix», «permit», «deny», «local», «outside», «absent», «down»: su servicio no estaba en marcha
+    desde `since`, o «unknown»: ni lo puso un paquete ni estaba cuando se selló este servidor)."""
     base = os.path.basename(name)
     base = base[:-3] if base.endswith(".so") else base
     short = base[4:] if base.startswith("pam_") else base
@@ -938,27 +966,42 @@ def _module(env, name: str) -> tuple[str, str]:
         return short, "absent"
     if short in LOCAL:
         return short, "outside" if short == "exec" else "local"
-    if short in NEEDS:
-        return short, "outside" if os.path.exists(env.path(NEEDS[short])) else "absent"
-    return short, "outside" if _packaged(env, name) else "unknown"
+    if short in SERVED and _serves(short) >= since:
+        return short, "outside"
+    if not _expected(env, name):
+        return short, "unknown"
+    return short, "down" if short in SERVED else "outside"
 
 
-def _packaged(env, name: str) -> bool:
-    from arx.modules import provenance
+def _expected(env, name: str) -> bool:
+    """¿Cada copia de ese módulo es de un paquete, o la misma que había al sellar (o al aceptarla) este servidor?"""
     import glob
     base = os.path.basename(name if name.endswith(".so") else name + ".so")
-    paths = [name] if os.path.isabs(name) else \
+    paths = [env.path(name)] if os.path.isabs(name) else \
         [p for pat in ("/lib/security", "/lib64/security", "/usr/lib/security", "/usr/lib64/security",
                        "/lib/*/security", "/usr/lib/*/security") for p in glob.glob(env.path(f"{pat}/{base}"))]
+    copies: dict[str, set] = {}
+    for p in paths:
+        copies.setdefault(os.path.realpath(p), set()).update((p, os.path.realpath(p)))
+    return all(_of_a_package(names) or _sealed(real) for real, names in copies.items())
+
+
+def _of_a_package(names: set) -> bool:
+    from arx.modules import provenance
     try:
-        if not provenance.available():
-            return True
-        return any(provenance.package_of(q) for p in paths for q in {p, os.path.realpath(p)})
+        return not provenance.available() or any(provenance.package_of(p) for p in names)
     except provenance.NoAnswer:
         return True
 
 
-def _ends(env, stack: list, begin: tuple, strange: set) -> set:
+def _sealed(real: str) -> bool:
+    from arx.modules import baseline, integrity
+    was = (baseline.load().get("integrity_files") or {}).get(real) or {}
+    now = integrity.cached_state(real, was["g"]) if was.get("sha") and was.get("g") else None
+    return bool(now) and now.get("sha") == was["sha"]
+
+
+def _ends(kind_of, stack: list, begin: tuple, strange: set) -> set:
     """Cómo puede acabar la pila si pam_unix NO dio por buena la contraseña: {(impresión, ¿la dio por buena otro?)}."""
     todo, seen, ends = [(0, *begin)], set(), set()
     while todo:
@@ -971,16 +1014,17 @@ def _ends(env, stack: list, begin: tuple, strange: set) -> set:
             ends.add((imp, by))
             continue
         if stack[i][0] == "sub":
-            todo += [(i + 1, *e) for e in _ends(env, stack[i][1], (imp, by), strange)]
+            todo += [(i + 1, *e) for e in _ends(kind_of, stack[i][1], (imp, by), strange)]
             continue
         _mod, _silent, acts, name, _args = stack[i]
-        short, kind = _module(env, name)
+        short, kind = kind_of(name)
         default = acts.get("default", "bad")
         good = {(acts.get("success", default), True)}
         bad = {(v, False) for k, v in acts.items() if k != "success"} | {(default, False)}
         if kind == "unknown":
             strange.add(short)
-        steps = {"unix": {(acts.get("auth_err", default), False)}, "deny": {(acts.get("auth_err", default), False)},
+        refused = {(acts.get("auth_err", default), False)}
+        steps = {"unix": refused, "deny": refused, "down": bad,
                  "permit": good, "absent": {("ignore" if _silent else acts.get("module_unknown", default), False)},
                  "unknown": {("ignore", False)}}.get(kind, good | bad)
         for act, passed in steps:
@@ -1006,8 +1050,9 @@ def _unix_in(stack: list) -> bool:
     return any(_unix_in(e[1]) if e[0] == "sub" else "pam_unix" in e[3] for e in stack)
 
 
-def outside_authority(env=None, opts: tuple = ()) -> tuple[str | None, list[str]]:
-    """(por qué un acceso con contraseña puede no pasar por libcrypt, o None; los módulos que no puso ningún paquete)."""
+def outside_authority(env=None, opts: tuple = (), since: float = math.inf) -> tuple[str | None, list[str]]:
+    """(por qué un acceso cuya conexión nació en `since` puede no pasar por libcrypt, o None; los módulos que ni son de
+    un paquete ni estaban al sellar)."""
     from arx.modules import doors
     env = env or doors.Env()
     cfg = accesskeys.effective(opts)
@@ -1022,7 +1067,8 @@ def outside_authority(env=None, opts: tuple = ()) -> tuple[str | None, list[str]
     if stack is None:
         return "pam", []
     strange: set = set()
-    if ("ok", True) in _ends(env, stack, (None, False), strange):
+    if ("ok", True) in _ends(functools.cache(lambda name: _module(env, name, since)), stack,
+                             (None, False), strange):
         return "external", sorted(strange)
     return ("external" if not _unix_in(stack) and not strange else None), sorted(strange)
 
@@ -1069,11 +1115,19 @@ def _password_verdict(a: dict, got: list | None) -> tuple[str, dict | None]:
     if doubt:
         return doubt, None
     for opts in options:
-        why, names = outside_authority(opts=opts)
+        why, names = outside_authority(opts=opts, since=_began(a))
         if why:
             return why, None
         strange += [n for n in names if n not in strange]
     return ("bad", _unmatched(a, strange)) if cryptprobe.self_test() else ("noprobe", None)
+
+
+def _began(a: dict) -> float | None:
+    """Cuándo nació su conexión, si alguien lo vio."""
+    if a["born"] is not None or not a["pid"]:
+        return a["born"]
+    return next((c["start"] for c in _st["conns"].values()
+                 if a["pid"] in c["pids"] and c["start"] <= a["at"] + 1), None)
 
 
 def _crypt_verdict(a: dict, got: list | None) -> str:
@@ -1083,10 +1137,7 @@ def _crypt_verdict(a: dict, got: list | None) -> str:
         return "notlocal"
     if field[:1] not in ("$", "!", "*") or field.startswith("$1$") or len(field) >= cryptprobe.TEXT_MAX:
         return "form"
-    pids, since = {a["pid"]} if a["pid"] else None, a["born"]
-    if since is None and a["pid"]:
-        since = next((c["start"] for c in _st["conns"].values() if a["pid"] in c["pids"] and c["start"] <= a["at"] + 1),
-                     None)
+    pids, since = {a["pid"]} if a["pid"] else None, _began(a)
     look = a["at"] - CRYPT_BEFORE_S if since is None else since
     if got is not None and cryptprobe.answered(field.encode(), pids, look, got, until=a["at"] + CRYPT_AFTER_S):
         return "ok"
@@ -1210,6 +1261,7 @@ def sweep(now: float | None = None) -> list[dict]:
         _start()
         now = cryptprobe.boot_s() if now is None else now
         accesskeys.begin()
+        _st["served"] = {}
         _safely(_probe, now)
         gone = _safely(cryptprobe.lost)
         if gone is None or gone != (_st["lost_seen"] or 0):

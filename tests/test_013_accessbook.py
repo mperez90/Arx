@@ -3,6 +3,7 @@ la biblioteca de contraseñas. Aquí, con un /proc, un registro y una configurac
 no se puede comprobar se cuenta y solo dos fuentes sanas que se contradicen dan un hallazgo."""
 import base64
 import hashlib
+import math
 import os
 import struct
 import sys
@@ -17,7 +18,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
 from arx.modules import accessbook as book  # noqa: E402
 from arx.modules import accesskeys as keys  # noqa: E402
-from arx.modules import cryptprobe, doors, integrity, sensors, users  # noqa: E402
+from arx.modules import baseline, cryptprobe, doors, integrity, provenance, sensors, users  # noqa: E402
 
 T0 = 10_000.0
 LISTENER = 100
@@ -694,7 +695,7 @@ class CryptTests(World):
                   mock.patch.object(cryptprobe, "answers", lambda: list(self.gave)),
                   mock.patch.object(cryptprobe, "answered", lambda f, pids, since, got, until=None: any(
                       f == g and since <= at <= until for g, at in got)),
-                  mock.patch.object(book, "outside_authority", lambda env=None, opts=(): self.outside)):
+                  mock.patch.object(book, "outside_authority", lambda env=None, opts=(), since=0: self.outside)):
             p.start()
             self.addCleanup(p.stop)
 
@@ -792,20 +793,27 @@ class CryptTests(World):
 
 
 class PamTests(unittest.TestCase):
-    def outside(self, sshd, packaged=("pam_sss", "pam_oath"), cfg=None, files=()):
+    def outside(self, sshd, packaged=("pam_sss", "pam_oath"), cfg=None, served=None, since=100.0,
+                sealed=None):
+        """`served`: hasta cuándo contestó cada servicio; `sealed`: {módulo: lo que había al sellar}."""
         with tempfile.TemporaryDirectory() as d:
             for f in ("etc/pam.d", "lib/security", "run"):
                 os.makedirs(f"{d}/{f}")
             Path(d, "etc/pam.d/sshd").write_text(sshd)
             Path(d, "etc/pam.d/common-auth").write_text(COMMON)
-            for f in files:
-                Path(d, f).write_text("")
-            for m in ("unix", "deny", "permit", "cap", "sss", "oath", "extra", "succeed_if", "env", "faillock"):
+            for m in ("unix", "deny", "permit", "cap", "sss", "winbind", "oath", "extra", "succeed_if", "env",
+                      "faillock"):
                 Path(d, f"lib/security/pam_{m}.so").write_text("")
             with mock.patch.object(keys, "effective", lambda *a, **k: cfg or {"usepam": ["yes"]}), \
                     mock.patch.object(keys, "says", lambda *a, **k: set()), \
-                    mock.patch.object(book, "_packaged", lambda env, n: Path(n).stem in packaged):
-                return book.outside_authority(doors.Env(root=d))
+                    mock.patch.dict(book._st, served={"sss": 0.0, "winbind": 0.0, **(served or {})}), \
+                    mock.patch.object(provenance, "available", lambda: True), \
+                    mock.patch.object(provenance, "package_of", lambda p: "x" if Path(p).stem in packaged else None), \
+                    mock.patch.object(baseline, "load", lambda: {"integrity_files": {
+                        os.path.realpath(f"{d}/lib/security/pam_{m}.so"):
+                            {"g": "pam_modules_local", "sha": hashlib.sha256(was).hexdigest()}
+                        for m, was in (sealed or {}).items()}}):
+                return book.outside_authority(doors.Env(root=d), since=since)
 
     def test_only_the_local_password_can_pass(self):
         self.assertEqual(self.outside("@include common-auth\n"), (None, []))
@@ -819,13 +827,89 @@ class PamTests(unittest.TestCase):
         self.assertEqual(self.outside("auth [success=2 default=ignore] pam_succeed_if.so uid = 5\n"
                                       + COMMON)[0], "external")
         sss = "auth sufficient pam_unix.so\nauth sufficient pam_sss.so\nauth required pam_deny.so\n"
-        self.assertEqual(self.outside(sss), (None, []))                       # sssd no está en marcha
-        self.assertEqual(self.outside(sss, files=("run/sssd.pid",))[0], "external")
+        for name in ("sss", "winbind"):
+            stack = sss.replace("sss", name)
+            with self.subTest(name):
+                kw = {"packaged": ("pam_" + name,)}
+                self.assertEqual(self.outside(stack, **kw), (None, []))       # su servicio no está en marcha
+                self.assertEqual(self.outside(stack, served={name: math.inf}, **kw)[0], "external")
+                self.assertEqual(self.outside(stack, served={name: 150.0}, **kw)[0], "external")   # paró después
+                self.assertEqual(self.outside(stack, served={name: 50.0}, **kw), (None, []))       # y antes
+
+    def test_a_module_that_was_there_when_the_server_was_sealed(self):
+        stack = "auth sufficient pam_extra.so\n@include common-auth\n"
+        self.assertEqual(self.outside(stack, sealed={"extra": b""})[0], "external")
+        self.assertEqual(self.outside(stack, sealed={"extra": b"antes"}), (None, ["extra"]))
+        sss = "auth sufficient pam_sss.so\n@include common-auth\n"
+        self.assertEqual(self.outside(sss, packaged=()), (None, ["sss"]))
+
+    def test_the_service_is_asked_and_not_its_pid_file(self):
+        def ask(show, procs=(), uid=0):
+            with mock.patch.dict(book._st, served={}), \
+                    mock.patch.object(book.os, "listdir", lambda p: [str(i + 7) for i in range(len(procs))]), \
+                    mock.patch.object(book.os.path, "isdir", lambda p: True), \
+                    mock.patch.object(book, "_stat", lambda pid: (procs[pid - 7], 1, 1)), \
+                    mock.patch.object(book, "_uid", lambda pid: uid), \
+                    mock.patch.object(book, "_apart", lambda pid: False), \
+                    mock.patch.object(book.cryptprobe, "boot_s", lambda: book.time.monotonic() + 10), \
+                    mock.patch.object(book, "_systemctl", lambda *a: show):
+                return book._serves("sss")
+        off = "ActiveState=inactive\nInactiveEnterTimestampMonotonic="
+        self.assertEqual(ask(off + "0\n\n" + off + "0"), 0)
+        self.assertAlmostEqual(ask(off + "0\n\n" + off + "50000000"), 60, places=1)
+        self.assertEqual(ask(off + "0\n\nActiveState=active\nInactiveEnterTimestampMonotonic=5"), math.inf)
+        self.assertEqual(ask(""), math.inf)                                    # aquí no contesta nadie
+        self.assertEqual(ask(off + "0", ("bash", "sssd_pam")), math.inf)
+        self.assertEqual(ask(off + "0", ("sssd",), uid=1000), 0)
 
     def test_a_module_of_no_package_is_named_and_is_no_excuse(self):
         self.assertEqual(self.outside("auth sufficient pam_extra.so\n@include common-auth\n"), (None, ["extra"]))
         self.assertEqual(self.outside("auth sufficient pam_permit.so\n@include common-auth\n"), (None, []))
         self.assertEqual(self.outside("auth what pam_extra.so\n")[0], "pam")
+
+
+class LocalPamModulesTests(unittest.TestCase):
+    """Los módulos de PAM compilados aquí se sellan como los de los paquetes."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.d = os.path.realpath(tmp.name)
+        for f in ("pam.d", "local", "opt"):
+            os.makedirs(f"{self.d}/{f}")
+        for f in ("local/pam_own.so", "opt/pam_named.so", "opt/pam_other.so"):
+            Path(self.d, f).write_bytes(b"\x7fELF-a")
+        self.stack(f"auth required {self.d}/opt/pam_named.so arg\n# auth required {self.d}/opt/pam_other.so\n")
+        for name, value in (("_PAM_LOCAL_GLOBS", (f"{self.d}/local/*.so",)), ("_pam_named_cache", [None]),
+                            ("_PAM_STACKS", (f"{self.d}/pam.d", f"{self.d}/none", f"{self.d}/pam.conf"))):
+            p = mock.patch.object(integrity, name, value)
+            p.start()
+            self.addCleanup(p.stop)
+        self.both = [f"{self.d}/local/pam_own.so", f"{self.d}/opt/pam_named.so"]
+
+    def stack(self, text):
+        Path(self.d, "pam.d/sshd").write_text(text)
+
+    def test_the_ones_in_usr_local_and_the_ones_named_by_path(self):
+        self.assertEqual(integrity._pam_modules_local(["x"]), self.both)
+        self.assertEqual(integrity._pam_modules_local(self.both[:1]), self.both[1:])
+        self.stack(f"auth [success=1 default=ignore] {self.d}/opt/pam_other.so")
+        self.assertEqual(integrity._pam_modules_local(["x"]), [self.both[0], f"{self.d}/opt/pam_other.so"])
+
+    def test_a_server_sealed_before_takes_them_as_known(self):
+        from arx.modules import guard
+        base = {"integrity": {"x": "y"}, "integrity_files": {},
+                "meta": {"integrity_groups": [g for g in integrity.GROUP_NAMES if g != "pam_modules_local"]}}
+        now = lambda: {"pam_modules_local": integrity._pam_modules_local(["x"])}  # noqa: E731
+        with mock.patch.object(integrity, "groups", now), \
+                mock.patch.object(baseline, "adopt_integrity_files", lambda *a, **k: None), \
+                mock.patch.object(baseline, "mark_integrity_pending", lambda g: None):
+            self.assertEqual([(f["kind"], f["sev"]) for f in guard._integrity_drift(base, False)],
+                             [("integrity_watch_added", "med")])
+            self.assertEqual(sorted(base["integrity_files"]), self.both)
+            self.assertEqual(guard._integrity_drift(base, False), [])
+            Path(self.d, "local/pam_new.so").write_bytes(b"\x7fELF-b")
+            self.assertEqual([f["sev"] for f in guard._integrity_drift(base, False)], ["crit"])
 
 
 if __name__ == "__main__":
