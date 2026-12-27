@@ -288,9 +288,10 @@ def drop(b: dict, name: str) -> bool:
 
 
 def existing(b: dict):
-    """Las versiones que siguen ahí de verdad, y de una instantánea también su número (snapkeep): alguien pudo borrarlas, o el
-    sistema de ficheros se rehízo, y el estado no lo sabe. Una lectura por backend: un directorio, o un `lvs` para todo el grupo. None si no se pudo saber (un `lvs`
-    que tarda, un error de E/S): eso NO es «no queda ninguna» (revisión de código: se olvidaban y nadie las podaba)."""
+    """Las versiones que siguen ahí de verdad, y de una instantánea también su número (snapkeep): alguien pudo borrarlas,
+    o el sistema de ficheros se rehízo, y el estado no lo sabe. Una lectura por backend: un directorio, o un `lvs` para
+    todo el grupo. None si no se pudo saber (un `lvs` que tarda, un error de E/S): eso NO es «no queda ninguna»
+    (revisión de código: se olvidaban y nadie las podaba)."""
     kind = b.get("kind")
     try:
         if kind == "btrfs":
@@ -1051,6 +1052,7 @@ def tick(roots: list[str], cfg: dict | None = None, now: float | None = None) ->
     _tools[0] = any(b.get("kind") in ("zfs", "lvm-thin") for b in backs.values())
     made: dict[str, tuple] = {}      # las instantáneas de esta vuelta, por volumen
     seen: dict[str, object] = {}     # lo que hay en cada uno
+    told: set[tuple] = set()
     day = time.strftime("%Y-%m-%d", time.gmtime(now))
 
     def there_in(b: dict):
@@ -1084,7 +1086,8 @@ def tick(roots: list[str], cfg: dict | None = None, now: float | None = None) ->
         had = bool(r.get("versions"))
         there = there_in(b) if had else set()
         lost = _still_there(r, b, there) if there is not None else []   # sin poder listar, lo anotado se queda
-        if lost:
+        if lost and (_store_of(b), *lost) not in told:       # las de un volumen compartido, una vez
+            told.add((_store_of(b), *lost))
             out.append({"sev": "high", "kind": "recovery",
                         "detail": tr("{n} recovery version(s) of {root} are gone or changed, and it was not Arx: {names}",
                                      n=len(lost), root=root, names=", ".join(lost[-5:])),
@@ -1126,6 +1129,7 @@ def tick(roots: list[str], cfg: dict | None = None, now: float | None = None) ->
             if store:
                 made[store] = (name, err)
                 seen.pop(store, None)
+                _strays(d, b, there_in(b), now)
         if name and not same:
             # una copia se hace fichero a fichero: vale desde que TERMINA (lo que cifraran durante el recorrido no es
             # «de antes»); una instantánea es atómica, vale desde que empieza
@@ -1156,6 +1160,14 @@ def tick(roots: list[str], cfg: dict | None = None, now: float | None = None) ->
     return out
 
 
+def _strays(d: dict, b: dict, there, now: float) -> None:
+    """Fuera las instantáneas de Arx de más de KEEP_DAILY días que ya ninguna raíz apunta (_forgotten, para las copias)."""
+    known = {v["name"] for r in d["roots"].values() for v in r.get("versions", [])}
+    for n in there or ():
+        if n not in known and now - _at(n) > KEEP_DAILY * 86400:
+            drop(b, n)
+
+
 def drop_asked(asks: list[dict]) -> list[str]:
     """Las versiones que pidió quitar una cuenta (`arx recover --drop`; lo autorizó el gate): {root, name}, o todas las de la
     raíz con el nombre «all»."""
@@ -1177,6 +1189,8 @@ def drop_asked(asks: list[dict]) -> list[str]:
                 if v["name"] in done or drop(b, v["name"]):
                     other["versions"].remove(v)
                     done += [v["name"]] if v["name"] not in done else []
+        if name == "all" and store:
+            done += [n for n in existing(b) or () if drop(b, n)]      # y las que ya no apuntaba
         _save(d)
     return done
 

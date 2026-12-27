@@ -158,6 +158,21 @@ class TheVersionsOfAVolume(_Volumes):
         self.disk.clear()
         self.assertEqual(recovery.tick(["/srv/a"], {}, T0 + 60), [])
 
+    def test_what_no_root_names_goes_when_it_is_old(self):
+        old, young = "arx-" + recovery._stamp(T0 - 8 * DAY), "arx-" + recovery._stamp(T0 - DAY)
+        recovery.tick(["/srv/a"], {}, T0 - 9 * DAY)
+        self.disk.update({old: "1", young: "2"})
+        recovery.tick(["/srv/a"], {}, T0)
+        self.assertNotIn(old, self.disk)
+        self.assertIn(young, self.disk)
+        recovery.drop_asked([{"root": "/srv/a", "name": "all"}])
+        self.assertEqual(self.disk, {})
+
+    def test_a_loss_in_a_shared_volume_is_said_once(self):
+        recovery.tick(["/srv/a", "/srv/b"], {}, T0)
+        self.disk.clear()
+        self.assertEqual(len(recovery.tick(["/srv/a", "/srv/b"], {}, T0 + 60)), 1)
+
     def test_not_knowing_is_not_that_they_are_gone(self):
         recovery.tick(["/srv/a"], {}, T0)
         with mock.patch.object(recovery, "existing", lambda b: None):
