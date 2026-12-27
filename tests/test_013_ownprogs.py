@@ -15,7 +15,7 @@ os.environ["ARX_LANG"] = "es"
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
 
 from arx import config, obstime
-from arx.modules import bpflsm, ownprogs, pkgdb, selfprotect
+from arx.modules import bpflsm, ownprogs, pkgdb, rootcheck, selfprotect
 
 GET = ownprogs.BPF_PROG_GET_FD_BY_ID
 
@@ -30,12 +30,14 @@ class Programs(unittest.TestCase):
         self.next = 100
         self.gate = False
         for obj, name, new in (
-                (config, "state_dir", lambda: Path(d.name)), (bpflsm, "loaded", set()), (ownprogs, "_checked", set()),
+                (config, "state_dir", lambda: Path(d.name)), (bpflsm, "loaded", set()), (ownprogs, "_checked", set()), (ownprogs, "_waited", set()),
+                (selfprotect, "_published", {"ids": None, "at": 0.0, "loading": -1e9, "last": None}),
                 (bpflsm, "_sys", self.sys), (bpflsm, "obj_info", self.info), (bpflsm, "_prog_load", self.load),
                 (obstime, "_readings", lambda: (0.0, 0.0, self.boot)), (pkgdb, "NO_PROCESSES", False)):
             p = mock.patch.object(obj, name, new)
             p.start()
             self.addCleanup(p.stop)
+        self.addCleanup(lambda: selfprotect._published["last"] and selfprotect._published["last"].cancel())
 
     def fd(self, prog):
         fd = os.open(os.devnull, os.O_RDONLY)
@@ -142,6 +144,101 @@ class Programs(unittest.TestCase):
             self.arx()
         self.assertEqual(bpflsm.loaded, {101})
         self.assertFalse((config.state_dir() / ownprogs.FILE).exists())
+        self.assertEqual(self.other(), {101})               # ya publicado, sin haber acabado de cargar
+
+    def test_the_gate_writes_now_and_then_while_it_loads(self):
+        with mock.patch.object(pkgdb, "NO_PROCESSES", True), mock.patch.object(config, "write_json", wraps=config.write_json) as w:
+            self.arx(50)
+        self.assertLess(w.call_count, 50)
+
+    def test_who_looks_while_the_gate_loads(self):
+        """Lo que el gate acaba de cargar y aún no publicó: se le espera un momento, una vez por programa."""
+        with mock.patch.object(pkgdb, "NO_PROCESSES", True):
+            self.arx()
+        slept, clock = [], [1000.0]
+
+        def later(s):
+            slept.append(s)
+            clock[0] += s
+            selfprotect._publish_ids({101, 102, 103}, now=1.0)
+
+        with mock.patch.object(bpflsm, "loaded", set()), mock.patch.object(ownprogs.time, "sleep", later), \
+                mock.patch.object(ownprogs.time, "monotonic", lambda: clock[0]):
+            self.assertEqual(ownprogs.settled({102, 103}), {102, 103})
+            self.assertEqual(len(slept), 1)
+            old = time.time() - 60                         # un gate que no está cargando: solo lo que tarda en apuntarse uno
+            os.utime(config.state_dir() / selfprotect.IDS_FILE, (old, old))
+            self.assertEqual(ownprogs.settled({103, 900}), {103})
+            self.assertLessEqual(sum(slept[1:]), ownprogs.NOTED_S + 0.2)
+            done = len(slept)
+            self.assertEqual(ownprogs.settled({900}), set())
+            self.assertEqual(len(slept), done)             # ya se esperó por él: se mira, sin esperar
+            selfprotect._publish_ids({101, 900}, now=1.0)
+            self.assertEqual(ownprogs.settled({900}), {900})
+            self.assertEqual(len(slept), done)
+
+    def test_the_last_ones_the_gate_loads_are_published_too(self):
+        """Lo que hace el gate después de cargar puede ser largo: la lista entera no espera a que acabe."""
+        with mock.patch.object(pkgdb, "NO_PROCESSES", True), mock.patch.object(selfprotect, "PUBLISH_LOADING_S", 0.05):
+            self.arx(20)
+            last = selfprotect._published["last"]
+            if last is not None:
+                last.join(10)
+        self.assertEqual(self.other(), set(range(101, 121)))
+        self.assertIsNone(selfprotect._published["last"])
+
+    def test_the_list_says_when_more_are_coming(self):
+        self.assertFalse(selfprotect.gate_loading())
+        with mock.patch.object(pkgdb, "NO_PROCESSES", True):
+            self.arx()
+        self.assertTrue(selfprotect.gate_loading())
+        now = time.monotonic()
+        selfprotect._publish_ids({101}, now=now)           # ya los tiene todos: los mismos, y la lista deja de decirlo
+        self.assertFalse(selfprotect.gate_loading())
+        selfprotect._publish_ids({101}, now=now, more=True)
+        old = time.time() - selfprotect.GATE_LOAD_MAX_S - 1    # un gate que se quedó a medias no aplaza nada
+        os.utime(config.state_dir() / selfprotect.IDS_FILE, (old, old))
+        self.assertFalse(selfprotect.gate_loading())
+        selfprotect._publish_ids({101, 102}, more=True)
+        self.boot = "b"
+        self.assertFalse(selfprotect.gate_loading())
+
+    def test_a_program_is_judged_once_the_gate_has_listed_them_all(self):
+        """Con la lista a medias, uno que no está en ella se mira en la pasada siguiente; con la lista entera, ya."""
+        info = {"type": "lsm", "name": "x", "calls": [1], "uid": 0}
+
+        def look():
+            with mock.patch.object(bpflsm, "loaded", set()):
+                return [f["target"]["id"] for f in rootcheck.check_bpf(held=False)]
+
+        with mock.patch.multiple(rootcheck, bpf_prog_ids=lambda: [102, 900], bpf_prog_info=lambda i: {"id": i, **info},
+                                 kallsyms=lambda _w: {"a": 1}, helper_names=lambda *_a: ["bpf_send_signal"]), \
+                mock.patch.dict(rootcheck._state, {"bpf_seen": {}, "bpf_told": set()}), \
+                mock.patch.object(ownprogs, "SETTLE_S", 0.0):
+            selfprotect._publish_ids({101}, more=True)
+            self.assertEqual(look(), [])
+            selfprotect._publish_ids({101, 102})
+            self.assertEqual(look(), [900])
+            self.assertEqual(look(), [])
+
+    def test_the_list_of_another_gate_says_nothing_of_the_new_one(self):
+        """El que arranca carga los suyos antes de poder escribir su lista: hasta entonces, la que hay es del anterior."""
+        gate, up = {"arx-gate.service": 50}, {"age": 5.0}
+        with mock.patch.multiple(selfprotect, _systemd_main=gate.get, _age=lambda _p: up["age"],
+                                 _stat=lambda p: ("S", {50: 700, 60: 900, os.getpid(): 5}[p])):
+            self.assertTrue(selfprotect.gate_loading())            # recién instalado: aún no hay ninguna
+            selfprotect._publish_ids({101})
+            self.assertEqual(config.read_json(config.state_dir() / selfprotect.IDS_FILE)["gate"], [os.getpid(), 5])
+            self.assertTrue(selfprotect.gate_loading())            # la de otro proceso
+            gate["arx-gate.service"] = os.getpid()
+            self.assertFalse(selfprotect.gate_loading())           # la suya
+            gate[selfprotect.RELAY_UNIT] = 60                      # y el que lo releva
+            self.assertTrue(selfprotect.gate_loading())
+            up["age"] = selfprotect.GATE_UNLISTED_MAX_S + 1        # uno que no llega a escribirla no aplaza nada
+            self.assertFalse(selfprotect.gate_loading())
+            up["age"] = 5.0
+            gate.clear()
+            self.assertFalse(selfprotect.gate_loading())           # sin gate no hay nada que esperar
 
     def test_a_file_that_is_not_what_arx_writes(self):
         for d in ([], [1, 2], {"boot": "a"}, {"boot": "a", "programs": [1]}, {"boot": "a", "programs": {"x": 1}},

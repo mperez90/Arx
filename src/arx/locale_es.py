@@ -1056,6 +1056,10 @@ ES = {
     "against the baseline":
         "escrito dentro de la transacción del paquete firmado dueño de los ficheros; el contenido se sigue "
         "comparando con la línea base",
+    "{exe} opened {files} for writing and changed nothing":
+        "{exe} abrió {files} para escribir y no cambió nada",
+    "the files are as they were before it opened them, and nobody has them open for writing":
+        "los ficheros están como antes de que los abriera, y nadie los tiene abiertos para escribir",
     "auditd · identity: {line}":
         "auditd · identidad: {line}",
     "write/attribute change on an identity or privilege file":
@@ -8667,6 +8671,14 @@ ES = {
         "el gate de Arx volvió tras otra versión o una retirada autorizadas con el permiso de una cuenta y tomó las cuentas de Arx de /etc/arx; cambiaron: {names}",
     "Arx's gate came back after another version or a removal authorized with an account's permit, and took the Arx accounts from /etc/arx; none changed":
         "el gate de Arx volvió tras otra versión o una retirada autorizadas con el permiso de una cuenta y tomó las cuentas de Arx de /etc/arx; no cambió ninguna",
+    "Arx's gate of the version before gave way to the new one, the same version as the guardian, with the same Arx accounts":
+        "el gate de Arx de la versión anterior dejó paso al nuevo, de la misma versión que el guardián, con las mismas cuentas de Arx",
+    "this is how an update of Arx ends: the guardian first, and then the gate":
+        "así acaba una actualización de Arx: primero el guardián y después el gate",
+    "Arx's gate started again and now has its self-protection loaded, which it did not have before (with the same Arx accounts)":
+        "el gate de Arx volvió a arrancar y ahora tiene cargada su autoprotección, que antes no tenía (con las mismas cuentas de Arx)",
+    "this is what turning on the protection does. If nobody did it, look at:  journalctl -u arx-gate":
+        "es lo que hace encender la protección. Si no lo hizo nadie, mira:  journalctl -u arx-gate",
     "the other version could change them. If one of them is not yours, remove it:  sudo arx account remove <name>":
         "la otra versión podía cambiarlas. Si alguna no es tuya, quítala:  sudo arx account remove <nombre>",
     "Arx's gate was restarted and came back with different Arx accounts than it held (it takes them from /etc/arx when it starts)":
@@ -8775,6 +8787,10 @@ ES = {
         'puede que alguien lo parara, o que dejara de contestar. Arreglo:  {cmd}  (mientras, lo que afloja se niega)',
     "arx: {d}. Arx's gate is not answering, and it is the one that holds the permits: fix it ({cmd}) and ask for the permit again":
         'arx: {d}. El gate de Arx no contesta, y es él quien guarda los permisos: arréglalo ({cmd}) y vuelve a pedir el permiso',
+    "arx: {d}. The gate that is running is the one of the version before, and it cannot say whether there is a permit: "
+    "finish the update first ({cmd}) and ask for the permit again":
+        "arx: {d}. El gate que está en marcha es el de la versión anterior y no puede decir si hay permiso: acaba antes "
+        "la actualización ({cmd}) y vuelve a pedir el permiso",
     "arx: {d}. Arx's gate answers, but it has not taken this server's accounts, and without them nobody gives a permit: "
     "start it again (sudo systemctl restart arx-gate) and ask for the permit again":
         "arx: {d}. El gate de Arx contesta, pero no ha tomado las cuentas de este servidor, y sin ellas nadie da un "
@@ -11284,6 +11300,12 @@ ES = {
         "el gate de Arx no puede preguntar a systemd por {units}: hasta que pueda, no toma ningún proceso nuevo por Arx ni barre sus cgroups",
     "systemd not answering on its private socket (/run/systemd/private) for seconds is a systemd in trouble, or someone in the way. Check:  systemctl status":
         "que systemd no conteste en su socket privado (/run/systemd/private) durante segundos es un systemd con problemas, o alguien en medio. Revisa:  systemctl status",
+    "the kernel did not let Arx's previous guard (pid {pid}) open a file that only Arx's gate reads, while it was ending "
+    "({n} time(s))":
+        "el núcleo no dejó al guardián anterior de Arx (pid {pid}) abrir un fichero que solo lee el gate de Arx, mientras "
+        "terminaba ({n} vez/veces)",
+    "the guard is told of each file that changes, and the gate had just written that one: nothing was read":
+        "al guardián se le avisa de cada fichero que cambia, y el gate acababa de escribir ese: no se leyó nada",
     "the kernel did not let {tool} ({path}, pid {pid}) read {file}, which only Arx's gate reads ({n} time(s))":
         "el núcleo no dejó a {tool} ({path}, pid {pid}) leer {file}, que solo lee el gate de Arx ({n} vez/veces)",
     "{tool} (package {pkg}) walks /var/lib to back it up or scan it, and backups never carry those files (after "
@@ -13150,6 +13172,12 @@ ES = {
     "its incident log key was replaced from epoch {ep} on (by its gate)":
         "su llave del registro de incidentes se sustituyó desde la época {ep} (su gate)",
     # gatestop (3): los topes de las unidades de Arx y de los slices de encima, arx protect limits
+    "the DNS watch of the version of Arx before could not save its last state on the way out ({n} time(s)): it wrote it "
+    "in the way of that version":
+        "el vigía del DNS de la versión anterior de Arx no pudo guardar su último estado al irse ({n} vez/veces): lo "
+        "escribía como lo hacía esa versión",
+    "it is once, in an upgrade: the one of this version is already in its place and keeps its own":
+        "pasa una vez, en una actualización: el de esta versión ya está en su sitio y guarda el suyo",
     "systemd tried to apply limits to {file} outside a window of an Arx account; the kernel held it ({n} time(s)): Arx "
     "keeps the ones its unit declares":
         "systemd intentó aplicar topes a {file} fuera de una ventana de una cuenta de Arx; el núcleo lo retuvo ({n} "

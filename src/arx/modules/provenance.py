@@ -208,7 +208,8 @@ def verify_package(pkg: str, root: str | None = None) -> tuple[list[str], list[s
 def verify_package_why(pkg: str, root: str | None = None) -> tuple[tuple[list[str], list[str]] | None, str | None]:
     """(lo de `verify_package`, por qué no se pudo probar): None si se probó; «unverified» si el manifiesto o la cabecera
     están pero no son lo verificado (un `.md5sums` que no es el que Arx selló, una cabecera sin firma comprobada: los
-    escribe root, y `dpkg --verify` o `rpm -V` leerían eso mismo); «unreadable» si la base no se pudo leer. En rpm, el
+    escribe root, y `dpkg --verify` o `rpm -V` leerían eso mismo); «unconfirmed» si el sello está por confirmar (lo dice
+    pkgseal, que verifica todo de nuevo); «unreadable» si la base no se pudo leer. En rpm, el
     de Arx de una versión sin declaración firmada: «self_unsigned» (ver rpmtrust)."""
     if pkgdb.backend() == "rpm":
         from arx.modules import rpmtrust
@@ -217,7 +218,11 @@ def verify_package_why(pkg: str, root: str | None = None) -> tuple[tuple[list[st
     try:
         sums = next(s for s in _md5sums_files(pkg) if os.path.isfile(s))
         if (root in ("/", PKG_ROOT)) and _sealed_manifest(pkg, sums) is False:
-            return None, "unverified"   # 0.1.2 (L3-1): un manifiesto que no es el sellado no prueba nada
+            # 0.1.2 (L3-1): un manifiesto que no es el sellado no prueba nada. Con el sello por confirmar no se sabe aún
+            if _seal_unconfirmed():
+                return None, "unconfirmed"
+            if _sealed_manifest(pkg, sums) is False:   # el guardián pudo acabar de sellar entre las dos preguntas
+                return None, "unverified"
         with open(sums, encoding="utf-8", errors="replace", newline="\n") as f:
             lines = textlines(f.read())
     except (StopIteration, OSError):
@@ -294,6 +299,14 @@ def _sealed_manifest(pkg: str, sums_path: str | None) -> bool | None:
         return pkgseal.manifest_ok(pkg, sums_path)
     except Exception:  # noqa: BLE001 - sin sello legible, como antes
         return None
+
+
+def _seal_unconfirmed() -> bool:
+    try:
+        from arx.modules import pkgseal
+        return pkgseal.unconfirmed()
+    except Exception:  # noqa: BLE001 - sin poder saberlo, no lo explica
+        return False
 
 
 def _seal_generation():

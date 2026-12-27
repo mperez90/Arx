@@ -193,12 +193,12 @@ class TheModuleGuardIsWhatTheKernelHas(unittest.TestCase):
         with mock.patch("builtins.print", lambda *a, **kw: out.append(" ".join(map(str, a)))), \
                 mock.patch.object(selfprotect, "_publish_ids", lambda ids: None), \
                 mock.patch.object(modguard, "user_slice_id", lambda: 3):
-            selfprotect.Keeper._sync_modules(k, ids=set())
+            selfprotect.Keeper._sync_modules_locked(k, ids=set())
             self.assertEqual(out, [])
             self.assertFalse(k._mg_told)
             mg.set.side_effect = None
-            selfprotect.Keeper._sync_modules(k, ids=set())
-            selfprotect.Keeper._sync_modules(k, ids=set())
+            selfprotect.Keeper._sync_modules_locked(k, ids=set())
+            selfprotect.Keeper._sync_modules_locked(k, ids=set())
         self.assertEqual(len(out), 1)
         self.assertIn("ningún código en el kernel", out[0])
 

@@ -291,6 +291,35 @@ class TheGateLooks(unittest.TestCase):
                 self.assertEqual((len(out), getattr(k, "left_guard_tries", 0)), (said, 0 if said else 2),
                                  (pid, birth, args, sig))
 
+    def test_what_the_guardian_did_while_registered(self):
+        """readerlog no apunta a quien está registrado: lo que el guardián intentó en vida y se lee cuando ya no está
+        queda sin apuntar, y no es de nadie más. Lo que llegue tras el primer repaso después de su final, sí se dice."""
+        image = tuple("0" * 6) + ("1000",) + tuple("0" * 3)
+        tried = [{"sender": 70, "sig": 253, "n": 3, "target": INO, "uid": 0, "comm": "python3"}]
+        with mock.patch.dict(selfprotect._mains_seen, {"arx.service": [(70, 555, image)]}, clear=True), \
+                mock.patch.object(selfprotect, "_exe", lambda pid: None), \
+                mock.patch.object(selfprotect, "_stat", lambda pid: None):
+            def after(first=True, lose=False, **kw):
+                k = keeper(rl=Log(), **kw)
+                if first:
+                    k._who_tried([])                             # el repaso anterior, con el programa ya puesto
+                if lose:
+                    k.rl.recs = dict(rec(i) for i in range(200, 200 + readerlog.KEEP // 8))
+                return k
+            k = after()
+            gone = k._guards_gone()
+            self.assertEqual((k._who_tried(tried), k.left_guard_tries, gone), ([], 3, {(70, 555, 1000)}))
+            k._guards_read.update(gone)
+            self.assertEqual(len(k._who_tried(tried)), 1)        # ese pid ya es de otro
+            self.assertEqual(k._guards_gone(), set())
+            for name, k, what in (("sin saber desde cuándo se apunta", after(first=False), tried),
+                                  ("se pudo perder algo", after(lose=True), tried),
+                                  ("el programa no está puesto", after(rl_why="x"), tried),
+                                  ("otro pid", after(), [{**tried[0], "sender": 71}]),
+                                  ("otra cosa", after(), [{**tried[0], "sig": 251}])):
+                with self.subTest(name):
+                    self.assertEqual(len(k._who_tried(what)), 1)
+
     def test_the_next_gate_knows_the_guardians_of_this_boot(self):
         """Los dos reiniciados seguidos: el gate nuevo no llegó a ver al guardián de antes, pero el conjunto lo dice."""
         class Set:

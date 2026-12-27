@@ -566,7 +566,13 @@ class B111b_ArxDoesNotOpenWhatTheKernelGuardsForTheGate(unittest.TestCase):
         """Revisión B5: un enlace duro con un nombre parecido no saca a otro fichero de las huellas."""
         from arx import statefile
         from arx.modules import bpflsm
-        self.assertIn(f"locked-{bpflsm.PIN_PREFIX}", statefile._GUARDED_NAME.pattern.replace("\\", ""))
+        # el fichero que el núcleo cierra para un conjunto lleva su nombre: aquí y en bpflsm se admiten los mismos
+        pre = bpflsm.PIN_PREFIX
+        for name, ok in ((f"{pre}7", True), (f"{pre}12", True), (bpflsm.RC1_SET_NAME, True), ("", False), (pre, False),
+                         (f"{bpflsm.RC1_SET_NAME}2", False), (f"{pre}7x", False), (f"{pre}7\n", False),
+                         (f"{pre}\u0667", False), (f"x{pre}7", False), ("7", False)):
+            with self.subTest(name):
+                self.assertEqual((bpflsm.set_name_ok(name), statefile._guarded_name(f"gate-totp.json.locked-{name}")), (ok, ok))
         for name in (".gate-totp.json.x", "gate-totp.json.bak", ".tpm-auth.key", "gate-totp.json.locked-7"):
             self.assertFalse(statefile._guarded_name(name), name)
             alias = os.path.join(self.state, name)

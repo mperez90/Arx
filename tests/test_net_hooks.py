@@ -46,6 +46,7 @@ class Kernel(unittest.TestCase):
         self.held = {}
         for p in (mock.patch.object(nh, "_dump", self.dump), mock.patch.object(nh, "links", lambda: list(self.bpf)),
                   mock.patch.object(rootcheck, "bpf_prog_info", lambda i: self.progs.get(i)), mock.patch.object(rootcheck, "bpf_held", lambda *a, **k: self.held),
+                  mock.patch.object(rootcheck, "bpf_pinned", lambda *a, **k: {}),       # nada de lo fijado en el servidor de las pruebas
                   mock.patch.object(selfprotect, "arx_bpf_ids", lambda: {90}), mock.patch.dict(nh._now, programs=None, rules=None),
                   mock.patch.dict(nh._ids, clear=True), mock.patch.dict(rootcheck._state, bpf_seen={}, bpf_told=set())):
             p.start()
@@ -224,6 +225,18 @@ class Told(Kernel):
         nh.note_rules({"nftables": [rule({"notrack": None}), rule({"notrack": None}, chain="OUTPUT")]})
         (f,) = self.look()
         self.assertEqual((f["sev"], f["set"], f["item"]), ("med", "net_hooks_rules", "notrack ip raw OUTPUT"))
+
+    def test_until_the_gate_lists_its_programs_they_are_neither_learned_nor_told(self):
+        mine, other = (2, "eth0", 11, "suyo"), (7, "veth1", 12, "ajeno")
+        with mock.patch.object(rootcheck, "_gate_loading", return_value=True), mock.patch.object(rootcheck, "_settled", return_value=set()):
+            self.assertEqual(self.look(mine), [])
+            self.assertEqual(baseline.load()["sets"], {})
+            baseline.save({"sets": {"net_hooks_programs": {}}, "meta": {}})
+            self.assertEqual(self.look(mine, other), [])
+        self.assertEqual(baseline.load()["sets"], {"net_hooks_programs": {}})
+        with mock.patch.object(selfprotect, "arx_bpf_ids", lambda: {90, 11}):
+            (f,) = self.look(mine, other)
+        self.assertEqual((f["sev"], f["item"]), ("high", "xdp veth* ajeno"))
 
     def test_while_it_learns_it_is_normal(self):
         self.look()

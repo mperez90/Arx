@@ -556,6 +556,7 @@ class TheTables(unittest.TestCase):
         self.assertEqual(bpflsm.SEC_NEW_MAPS[bpflsm.CORE_SCHEMA], ("killed", "core", "coreok", "swaps"))
         self.assertEqual(bpflsm.SEC_NEW_MAPS[bpflsm.VOUCH_SCHEMA], ("coreok", "corepid"))
         self.assertLessEqual(bpflsm.TRY_SCHEMA, bpflsm.SET_SCHEMA)
+        self.assertGreaterEqual(bpflsm.SET_SCHEMA, bpflsm.VOUCH_SCHEMA)
         self.assertEqual([bpflsm.SEC_MAP_SPECS[n][:3] for n in cg.MAPS],
                          [(4, cg.RULE.size, cg.MAX_RULES), (16, 4, cg.MAX_OK), (4, 4, cg.MAX_SWAPS), (16, 4, cg.MAX_PIDS)])
         for n in cg.MAPS:

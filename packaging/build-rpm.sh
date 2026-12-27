@@ -150,6 +150,11 @@ install -D -m 0644 $TOP/stage/dnf5-arx.actions %{buildroot}/etc/dnf/libdnf5-plug
 # 0.1.2 (W3): la instalación de este paquete, para el paso de lo vigilado a la forma estricta (arx migrate-state): esta
 # versión, ahora. La quita el %post
 mkdir -p /run/arx 2>/dev/null && printf '%s\n' "$VERSION" > /run/arx/package-transaction 2>/dev/null || :
+# 0.1.3: un relevo del gate que quedó a medias en otra transacción se lee y su marca se quita siempre aquí: más abajo se
+# decide si el gate de ahora espera. Si esto no sigue adelante, se queda como estaba
+arx_pending=""; [ ! -f /run/arx/package-gate-follows ] || arx_pending=1
+rm -f /run/arx/package-gate-follows
+trap 'arx_end=\$?; [ "\$arx_end" = 0 ] || [ -z "\$arx_pending" ] || : > /run/arx/package-gate-follows; exit "\$arx_end"' EXIT
 # la versión que había, para la línea del script post (el rpm no se la pasa)
 T=""; command -v timeout >/dev/null 2>&1 && T="timeout -k 5 20"
 { mkdir -p /run/arx && \$T /usr/bin/arx --version | sed -n 's/^Arx //p' > /run/arx/pkg-old-version; } 2>/dev/null || :
@@ -243,6 +248,10 @@ if [ -d /run/systemd/system ] && { [ "\$1" -ge 2 ] || [ -f /etc/systemd/system/a
       refuse "arx: Arx's gate is under self-protection; open the window first:  sudo arx protect unlock"
     fi
   fi
+  if { [ "\$guard_left" = 1 ] && arx_gate_waits "\${OLD:-}"; } || { [ -n "\$arx_pending" ] && arx_gate_has_set; }; then
+    : > "\$ARX_GATE_FOLLOWS"     # lo releva el %%post, con el guardián nuevo ya en marcha
+    exit 0
+  fi
   arx_gate_settled
   TR=""; command -v timeout >/dev/null 2>&1 && TR="timeout -k 5 200"
   if [ -n "\$OLDGATE" ] && command -v python3 >/dev/null 2>&1 \\
@@ -296,6 +305,7 @@ if [ -n "\$CHANGED" ]; then
   done
 fi
 MARK=/run/arx/package-upgrade-active
+@ARX_PKG_STOP@
 # 0.1.2 (U1): los ficheros que vigila el gate, a la forma que lee el cargador estricto, ANTES de cualquier otra orden
 # de la versión nueva (refresh-maintenance ya lee config.json). Lo que no se pueda pasar se dice aquí.
 if [ -d /etc/arx ]; then
@@ -307,9 +317,19 @@ if [ -d /run/systemd/system ] && [ -f /etc/systemd/system/arx.service ]; then
     echo "arx: refreshing Arx's units after the upgrade failed (they stay as they were; run  sudo arx service refresh-maintenance  again):" >&2
     printf '%s\n' "\$ARXOUT" | tail -n 5 | sed 's/^/arx:   /' >&2
   fi
-  if [ -f "\$MARK" ]; then
-    if systemctl start arx.service; then rm -f "\$MARK"; else
-      echo "arx: arx.service did not start after the upgrade; fix it and start it" >&2
+  if [ -f "\$MARK" ] || [ -f "\$ARX_GATE_FOLLOWS" ]; then
+    systemctl reset-failed arx.service 2>/dev/null || true
+    if ! systemctl start arx.service; then
+      # las marcas se quedan, y el gate de antes si estaba esperando: no se le pide que se vaya
+      echo "arx: arx.service did not start after the upgrade; fix it (journalctl -u arx) and start it:  sudo systemctl start arx" >&2
+      if [ -f "\$ARX_GATE_FOLLOWS" ]; then
+        echo "arx: Arx's gate of the version before keeps running, with its protection. With arx.service running:  sudo arx protect unlock && sudo systemctl restart arx-gate" >&2
+      fi
+    elif [ -f "\$ARX_GATE_FOLLOWS" ]; then
+      arx_gate_follow ||
+        echo "arx: to finish, with arx.service running:  sudo arx protect unlock && sudo systemctl restart arx-gate" >&2
+    else
+      rm -f "\$MARK"
     fi
   fi
 fi
@@ -343,6 +363,25 @@ T=""; command -v timeout >/dev/null 2>&1 && T="timeout -k 5 20"
 governed() { grep -qs '"accounts_since"' /etc/arx/config.json || grep -qs '"accounts": *{ *"' /etc/arx/accounts.json ||
   grep -qsE '"governs": *true|"accounts_since": *[0-9]' /var/lib/arx/gate-auth.json; }   # también lo que selló el gate
 @ARX_PKG_STOP@
+# Antes de que ninguna orden de Arx abra nada: ¿queda algo suyo o ajeno en sus carpetas? Solo no cuentan los candados y
+# la marca de versión, que abre hasta la consulta del permiso. Lo lee %postun
+rm -f /run/arx-nothing-kept
+nothing_kept() {
+  for d in /etc/arx /var/lib/arx; do
+    [ ! -L "\$d" ] || return 1
+    for f in "\$d"/* "\$d"/.[!.]* "\$d"/..?*; do
+      [ -e "\$f" ] || [ -L "\$f" ] || continue
+      [ ! -L "\$f" ] || return 1
+      case "\${f##*/}" in
+        .arx-tmp) [ -d "\$f" ] && [ -z "\$(ls -A "\$f")" ] || return 1 ;;
+        .*.lock) [ -f "\$f" ] && [ ! -s "\$f" ] || return 1 ;;
+        .state-migrated) [ -f "\$f" ] || return 1 ;;
+        *) return 1 ;;
+      esac
+    done
+  done
+}
+if [ "\$1" -eq 0 ] && nothing_kept; then : > /run/arx-nothing-kept; fi
 if [ "\$1" -eq 0 ]; then
   rc=0; \$T /usr/bin/arx authorize-upgrade --check remove || rc=\$?
   if { [ "\$rc" = 124 ] || [ "\$rc" = 137 ]; } && governed; then
@@ -351,12 +390,13 @@ if [ "\$1" -eq 0 ]; then
   [ "\$rc" = 3 ] && exit 1
 fi
 if [ "\$1" -eq 0 ] && [ -d /run/systemd/system ]; then
-  rc=0; ARX_PKG_SCRIPT=1 /usr/bin/arx service uninstall >/dev/null 2>&1 || rc=\$?
+  rc=0; said=\$(ARX_PKG_SCRIPT=1 /usr/bin/arx service uninstall 2>&1) || rc=\$?
   if [ "\$rc" = 3 ]; then
     echo "arx: self-protection is on. Open it with your word first:  sudo arx protect unlock  (or: arx protect off)" >&2
     exit 1
   fi
   if [ "\$rc" = 4 ]; then
+    printf '%s\n' "\$said" | tail -n 1 >&2   # qué unidad sigue
     echo "arx: Arx's guardian did not stop and keeps running: nothing was removed. Open the window first:  sudo arx protect unlock" >&2
     exit 1
   fi
@@ -467,7 +507,11 @@ elif [ "\$1" -eq 0 ]; then
       while IFS= read -r snap; do zfs release arx "\$snap" </dev/null 2>/dev/null || true; done' || true
   fi
   rm -rf /run/arx
+  # Lo que %preun encontró sin nada guardado (después de un arx uninstall) lo han vuelto a abrir las órdenes de esta
+  # retirada: se va con el paquete
+  if [ -f /run/arx-nothing-kept ]; then rm -rf /etc/arx /var/lib/arx; fi
 fi
+rm -f /run/arx-nothing-kept
 if [ "\$1" -eq 0 ] && head -n 1 /etc/yum.repos.d/arx.repo 2>/dev/null | grep -q '^# Arx: signed repository'; then
   rm -f /etc/yum.repos.d/arx.repo /etc/pki/rpm-gpg/RPM-GPG-KEY-arx
 fi
@@ -489,7 +533,7 @@ for t in (helpers, recovery):
     assert "%" not in t and "`" not in t
 with open(path, encoding="utf-8") as f:
     text = f.read()
-assert text.count("@ARX_PKG_STOP@\n") == 3 and text.count("@ARX_RECOVERY_CHECK@\n") == 1
+assert text.count("@ARX_PKG_STOP@\n") == 4 and text.count("@ARX_RECOVERY_CHECK@\n") == 1
 with open(path, "w", encoding="utf-8") as f:
     f.write(text.replace("@ARX_PKG_STOP@\n", helpers).replace("@ARX_RECOVERY_CHECK@\n", recovery))
 PY

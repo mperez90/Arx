@@ -307,6 +307,7 @@ class Tracker:
         self.fd, self.libc = fd, libc
         self.own_pid = os.getpid() if own_pid is None else own_pid
         self.keeper = None
+        self.marking = None        # se llama antes de marcar: quien contesta lo propio con el bucle ocupado (gateown)
         self.lock = threading.Lock()
         self.marked: list[str] = []                       # carpetas marcadas (mientras hay una ventana abierta)
         self.pending: dict[tuple[int, int, int], dict] = {}   # (pid, dev, ino) → quién lo abrió para escribir
@@ -350,6 +351,8 @@ class Tracker:
         now = time.time() if now is None else now
         open_now = bool(self.windows(now))
         # fuera del cerrojo (el bucle del gate lo espera): lee las unidades y abre las carpetas
+        if open_now and self.marking is not None:
+            self.marking()
         dirs = script_dirs() if open_now else []
         held = self._opened([d for d in dirs if d not in self.marked] if open_now else list(self.marked))
         self.not_session = {}   # una ventana nueva (o cerrada): nadie queda descartado de antes

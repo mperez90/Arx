@@ -76,7 +76,7 @@ class TheState(unittest.TestCase):
         self.assertEqual(self.state(exe="/var/tmp/x"), "writable")
         self.assertEqual(self.state(exe="/memfd:x"), "memory")
         self.assertEqual(self.state(deleted=True), "deleted")
-        self.assertEqual(self.state(exe=os.path.abspath(__file__), deleted=True), "changed")
+        self.assertEqual(self.state(exe="/bin/sh", deleted=True), "changed")
 
     def test_not_the_copy_of_its_package(self):
         self.assertEqual(self.state(package="dash", package_copy=False, state="not_package_copy"), "modified")
@@ -204,6 +204,18 @@ class ThePass(Home):
                          units={7: "own.service", 8: "pkg.service"}, packaged=("pkg.service",))
         self.assertEqual([(e["name"].split(" ")[0], e["state"]) for e in got["items"]],
                          [("/opt/a.py", "unpackaged"), ("/usr/bin/python3.12", "inline")])
+
+    def test_the_script_of_the_package_being_configured(self):
+        from arx.modules import kguard
+        sh = {"exe": "/usr/bin/dash", "package": "dash", "package_copy": True}
+        deb, rpm = "/var/lib/dpkg/info/arx.postinst", "/var/tmp/rpm-tmp.a1B2c3"
+        self.patch(kguard, "package_transaction", lambda pid, *a, **k: pid in (5, 6, 9))
+        got = self.world({5: sh, 6: sh, 7: sh, 8: sh, 9: sh},
+                         programs={5: ("file", deb), 6: ("file", rpm), 7: ("file", deb), 8: ("file", rpm),
+                                   9: ("file", "/opt/a.sh")},
+                         states={deb: "foreign", rpm: "foreign", "/opt/a.sh": "foreign"})
+        self.assertEqual(sorted((e["name"], tuple(e["pids"])) for e in got["items"]),
+                         [("/opt/a.sh", (9,)), (deb, (7,)), (rpm, (8,))])
 
     def test_a_script_in_a_directory_anyone_can_write_to(self):
         sh = {"exe": "/usr/bin/dash", "package": "dash", "package_copy": True}

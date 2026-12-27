@@ -147,6 +147,9 @@ GROUPS_0_1_2 = ("sshrc", "python_startup", "logrotate", "net_hooks", "pam_env", 
                 "gitconfig", "net_ifupdown", "sysctl_conf",
                 # las unidades de systemd que no están en /etc ni son de ningún paquete (_unit_file_paths)
                 "unit_files")
+# Donde lo que instaló un paquete, tal cual y dentro de su transacción, se adopta sin autoría de auditd. Los complementos de
+# dnf (los trae dnf-plugins-core, o el propio .rpm de Arx) solo así; lo que no se pueda decir de ellos sigue siendo alto.
+BY_CONTENT = (*GROUPS_0_1_2, "dnf_plugins")
 GROUP_NAMES = ("authorized_keys_root", "authorized_keys_users", "sudoers", "sudoers_d", "passwd", "ld_preload",
                "cron", "systemd", "apt_sources", "apt_conf", "apt_keys", "rc_local", "shell_init", "ld_conf", "ssh_ca",
                *GROUPS_0_1_0, *GROUPS_0_1_2)
@@ -883,6 +886,22 @@ def own_artifacts() -> dict[str, str]:
     return {p: h for p, h in data.items() if isinstance(p, str) and isinstance(h, str)}
 
 
+# Los complementos de dnf que trae el .rpm de Arx: la pregunta a Arx antes de instalar un paquete suyo (packaging/dnf-arx.py
+# y, para dnf5, lo que escribe packaging/dnf5-actions, con y sin `raise_error`). El sha256 de cada fichero, entero.
+DNF_FILES = {"arx.py": ("ee1ddbe148ae4f3bfca4e077b923c23c01d256ab240f9ff507b3834a4d3d0a8e",),
+             "arx.actions": ("920f3306a1d53afb49589e5e250d5ff8f380946a76178e0a623099df0f39c752",
+                             "a49694ad0ff8b0d69c1c5d65157238aadd1d40716ad578dda43a2b23ef0f1ef1")}
+
+
+def package_files(now: dict[str, dict]) -> dict[str, str]:
+    """De lo que hay ahora, los complementos de dnf de esta versión de Arx, por su contenido: {ruta: sha256}. Uno con ese
+    nombre y otro contenido, o que pueda escribir alguien más que root, no es de Arx y se juzga como cualquiera."""
+    return {p: st["sha"] for p, st in now.items()
+            if st.get("g") == "dnf_plugins" and st.get("sha") in DNF_FILES.get(os.path.basename(p), ())
+            and "link" not in st and "special" not in st
+            and st.get("uid") == 0 and not int(st.get("mode") or 0) & 0o022}
+
+
 def register_own(path: str, content: str | bytes) -> None:
     raw = content.encode() if isinstance(content, str) else content
     data = own_artifacts()
@@ -1070,9 +1089,9 @@ def drift(sealed: dict[str, dict], now: dict[str, dict], own: dict[str, str] | N
     (`package_enabled(path, meta)`).
     `vault_read(path) -> bytes|None` da la copia buena para el diff; `writers(path, since)` dice quién escribió
     el fichero según auditd, y eso viaja en la alerta.
-    Revisión O5: en los grupos de 0.1.2 (sin autoría de auditd en muchos hosts), `package_content(path)` dice si el
+    Revisión O5: en los grupos de BY_CONTENT (sin autoría de auditd en muchos hosts), `package_content(path)` dice si el
     contenido es el que registró el paquete (md5sums, conffiles, rpm -V) o pip (RECORD): True se adopta; «user» (el
-    RECORD de un virtualenv de otra cuenta) se dice en bajo.
+    RECORD de un virtualenv de otra cuenta) se dice en bajo (un complemento de dnf, no: corre como root en cada dnf).
     `expected(path, group, before, after, added, removed) -> bool` dice si el cambio es exactamente el que dejó una
     propuesta que aprobó el operador (decisión 0.1.2: `lockdown=integrity` en la línea de arranque, una sola vez); se
     adopta sin aviso.
@@ -1143,7 +1162,7 @@ def drift(sealed: dict[str, dict], now: dict[str, dict], own: dict[str, str] | N
             adopt[path] = {**a, "by_package": True}  # una actualización de paquete firmada y verificada
             continue
         pc = None
-        if package_content is not None and a is not None and group in GROUPS_0_1_2:
+        if package_content is not None and a is not None and group in BY_CONTENT:
             try:
                 pc = package_content(path)
             except Exception:  # noqa: BLE001 - sin respuesta, no se adopta
@@ -1151,6 +1170,8 @@ def drift(sealed: dict[str, dict], now: dict[str, dict], own: dict[str, str] | N
             if pc is True:
                 adopt[path] = {**a, "by_package": True}   # lo que instaló apt, dnf o pip, tal cual
                 continue
+            if group == "dnf_plugins":
+                pc = None
         if b is None and a is not None and group == "user_shell_init" and account_template is not None:
             try:
                 copied = bool(account_template(path, a))

@@ -266,6 +266,16 @@ class WhatIsSaid(Kernel):
         th._whose.clear()
         self.assertEqual(self.look(), [])
 
+    def test_until_the_gate_lists_its_programs_they_are_neither_learned_nor_told(self):
+        self.hook(3, th.LSM_MAC, 11, "loose", kind="lsm")
+        with mock.patch.object(rootcheck, "_gate_loading", return_value=True), mock.patch.object(rootcheck, "_settled", return_value=set()):
+            self.assertEqual(self.look(), [])
+            self.sets = {}
+            self.assertEqual(self.look(), [])
+        self.assertEqual(self.adopted, [])
+        self.sets = {th.SET: {}}
+        self.assertEqual([f["sev"] for f in self.look()], ["high"])
+
     def test_the_first_time_waits_to_know_whose_they_are(self):
         self.sets = {}
         self.owner(8, "unit:falco.service", "falco", packaged=None)

@@ -134,6 +134,33 @@ class Journal(unittest.TestCase):
             got = selfprotect.gate_restart_findings({"started": T + 200, "accounts": "a"})
             self.assertEqual([(f["sev"], f["fp_key"]) for f in got], [("high", f"self_tamper|gate_restart|{T + 200}")])
 
+    def test_a_gate_that_gives_way(self):
+        """El relevo de una actualización y el gate que estrena autoprotección se explican solos; lo demás, no."""
+        old, new = ["a" * 64, "1"], ["b" * 64, "2"]
+
+        def says(before, now, lines=(), mine=new):
+            self.lines = list(lines)
+            with mock.patch.dict(selfprotect._gate_seen, {"started": T, "accounts": "a", "tainted": False, "down": False,
+                                                          "mine": mine, **before}, clear=True), \
+                    mock.patch.object(selfprotect, "_save_seen", lambda: None), \
+                    mock.patch.object(selfprotect, "_tell_distrust", lambda st: None):
+                return [(f["sev"], f["fp_key"].split("|")[1]) for f in selfprotect.gate_restart_findings(
+                    {"started": T + 100, "accounts": "a", **now})]
+
+        relieved, restarted = [("info", "gate_relieved")], [("high", "gate_restart")]
+        on = {"loaded": True}
+        self.assertEqual(says({"program": old, **on}, {"program": new, **on}), relieved)
+        self.assertEqual(says({"program": None, **on}, {"program": new, **on}), relieved)     # no lo decía
+        self.assertEqual(says({"program": new, **on}, {"program": new, **on}), restarted)     # el mismo: no es un relevo
+        self.assertEqual(says({"program": new, **on}, {"program": old, **on}), restarted)
+        self.assertEqual(says({"program": old, **on}, {"program": ["c" * 64, "2"], **on}), restarted)
+        self.assertEqual(says({"program": None, **on}, {"program": None, **on}, mine=None), restarted)
+        self.assertEqual(says({"program": new, "loaded": False}, {"program": new, **on}), relieved)
+        self.assertEqual(says({"program": new, "loaded": False}, {"program": new, "loaded": False}), restarted)
+        self.assertEqual(says({"program": new, "loaded": None}, {"program": new, **on}), restarted)
+        self.assertEqual(says({"program": old, **on}, {"program": new, **on}, [exited(T + 90)]), [("crit", "gate_signal")])
+        self.assertEqual(says({"program": old, **on}, {"program": new, "accounts": "b", **on})[0][0], "crit")
+
     def test_what_the_kernel_stopped_is_kept(self):
         base = {"action": "self_denied", "at": T, "comm": "sh", "exe": None, "uid": 0, "n": 1}
         selfprotect.findings([{**base, "sender": 7, "sig": 9, "target": 5}, {**base, "sender": 8, "sig": 242, "target": 1 << 32},

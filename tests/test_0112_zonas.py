@@ -606,8 +606,9 @@ class FakeLibc:
 
 
 def gate_with(libc, tops, cap=None):
-    from arx.modules import gate
+    from arx.modules import gate, gateown
     g = gate.Gate.__new__(gate.Gate)
+    g.own = gateown.Own(g, gate.parse, gate.PERM_EVENTS)
     g.libc, g.fd, g.dirwatch_fd, g.cfg = libc, 50, 51, {}
     g.tops, g.zones, g.failed, g.counts = list(tops), {}, [], __import__("collections").Counter()
     g.queue, g.dir_marks, g.dir_handles, g.top_fds, g.unlimited = __import__("collections").deque(), 0, {}, {}, False

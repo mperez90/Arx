@@ -18,13 +18,12 @@ import fcntl
 import json
 import os
 import queue
-import select
 import stat
 import threading
 import time
 
 from arx import config
-from arx.modules import fanfd, filecopy, treeops
+from arx.modules import filecopy, treeops
 
 DIR = "first"
 WAIT_S = 0.25                    # lo más que espera una apertura
@@ -39,7 +38,6 @@ KEEP_S = 7 * 86400
 AROUND_S = 20.0                  # lo guardado antes de lo primero que se vio destruido, del mismo ataque
 ORPHAN_S = 600                   # un fichero sin su ficha (el gate se cortó entre los dos)
 QUEUE_MAX = 32
-STUCK_S = 0.03                   # el bucle no leyó lo que espera desde hace esto
 FAN_MARK_ADD, FAN_MARK_REMOVE, FAN_MARK_ONLYDIR = 0x1, 0x2, 0x8
 MASK = 0x00010000 | 0x08000000   # FAN_OPEN_PERM | FAN_EVENT_ON_CHILD
 AT_FDCWD = -100
@@ -73,9 +71,10 @@ def beside(name: str) -> str | None:
 class First:
     """La parte del gate. `take` la llama el bucle, y no lee del disco; lo demás es del hilo `arx-gate-first`."""
 
-    def __init__(self, libc, fd: int, reply, intent, cfg=None, avoid=lambda: (), parse=None):
+    def __init__(self, libc, fd: int, reply, intent, cfg=None, avoid=lambda: (), marking=lambda: None):
         self.libc, self.fd, self.reply, self.intent = libc, fd, reply, intent
-        self.cfg, self.avoid, self.parse = cfg, avoid, parse     # avoid(): donde el grupo ya tiene otras marcas
+        self.cfg, self.avoid = cfg, avoid        # avoid(): donde el grupo ya tiene otras marcas
+        self.marking = marking                   # antes de marcar: quien contesta lo propio con el bucle ocupado (gateown)
         self.roots: list[str] = []               # las carpetas de datos (Gate.mark_data)
         self.suspects: dict[int, dict] = {}      # pid → {start, reads, dirs, at, bytes, files}
         self.parents: dict[tuple, dict] = {}     # (padre, programa) → el sospechoso
@@ -86,8 +85,7 @@ class First:
         self.counts = {"saved": 0, "late": 0, "full": 0, "big": 0, "error": 0}
         self.lock = threading.Lock()
         self.jobs: queue.Queue = queue.Queue()
-        self.thread = self.guard = None
-        self.reads, self.aside = 0, []           # lecturas del bucle, y lo que `_unstick` leyó por él
+        self.thread = None
         self.minute, self.minute_bytes, self.room, self.n = 0.0, 0, 0, 0
 
     # señales
@@ -125,6 +123,7 @@ class First:
     def _mark(self, s: dict | None, d: str) -> None:
         if s is None or self._theirs(d) or not any(d == r or d.startswith(r.rstrip("/") + "/") for r in self.roots):
             return
+        self.marking()
         with self.lock:
             if d in s["dirs"]:
                 return
@@ -134,9 +133,6 @@ class First:
             self.dirs.add(d)
             s["dirs"] = [*s["dirs"], d][-(DIRS_MAX if s["reads"] else READER_DIRS):]
             self._sweep()
-        if self.parse is not None and (self.guard is None or not self.guard.is_alive()):
-            self.guard = threading.Thread(target=self._unstick, name="arx-gate-unstick", daemon=True)
-            self.guard.start()
 
     def _theirs(self, d: str) -> bool:
         return any(d == a or d.startswith(a.rstrip("/") + "/") for a in self.avoid())
@@ -188,43 +184,6 @@ class First:
             return None
         return self.parents.get((_parent_of(pid), _exe(pid)))
 
-    def read(self, ready: bool) -> tuple[bytes, bool]:
-        """Los avisos del grupo, para el bucle (`ready`: había alguno). Con marcas puestas, `_unstick` pudo llevárselos."""
-        self.reads += 1
-        if not self.dirs:
-            return fanfd.read(self.fd) if ready else (b"", False)
-        with self.lock:
-            return fanfd.read(self.fd) if select.select([self.fd], [], [], 0)[0] else (b"", False)
-
-    def left(self) -> list:
-        """Lo que leyó `_unstick` y es del bucle: va antes que lo que lea ahora."""
-        if not self.aside:
-            return []
-        with self.lock:
-            out, self.aside = self.aside, []
-            return out
-
-    def _unstick(self) -> None:
-        """Mientras hay marcas: si el propio gate abre algo en una de esas carpetas, quien le contesta es su bucle, que puede
-        ser quien espera. Lo que nadie lee en STUCK_S se lee aquí: lo del gate se permite, y lo demás se deja al bucle."""
-        while self.dirs:
-            before = self.reads
-            time.sleep(STUCK_S)
-            try:
-                with self.lock:
-                    if not self.dirs or self.reads != before or not select.select([self.fd], [], [], 0)[0]:
-                        continue
-                    mine = []
-                    for mask, efd, pid in self.parse(fanfd.read(self.fd)[0]):
-                        (mine if efd >= 0 and pid == os.getpid() else self.aside).append((mask, efd, pid))
-                    for _mask, efd, _pid in mine:
-                        try:
-                            self.reply(efd, True)
-                        finally:
-                            os.close(efd)
-            except Exception:  # noqa: BLE001 - sin este hilo, el propio gate podría esperarse a sí mismo
-                self.counts["error"] += 1
-
     def _put(self, job) -> None:
         self.jobs.put(job)
         if self.thread is None or not self.thread.is_alive():
@@ -249,10 +208,6 @@ class First:
         """El gate suelta el grupo: contestado lo que esperaba, y nada más que guardar."""
         self.suspects, self.parents = {}, {}
         self.tick(float("inf"))
-        for _mask, efd, _pid in self.left():
-            if efd >= 0:
-                self.reply(efd, True)
-                os.close(efd)
 
     def _done(self, efd: int) -> None:
         with self.lock:

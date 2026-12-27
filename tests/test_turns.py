@@ -642,6 +642,7 @@ class Others(Clean):
         g = gate.Gate.__new__(gate.Gate)
         g.fd, g.bait_fd, g.dirwatch_fd, g.wake_fd, g.authorship = 90, 91, -1, -1, None
         g.readers, g.stopped_pids, g.rewalk_due, g.tops = {}, set(), False, []
+        g.own = gate.gateown.Own(g, gate.parse, gate.PERM_EVENTS)
         asked, now, err = [], [100.0], [OSError(errno.EMFILE, "x")]
 
         def ready(r, w, x, t):

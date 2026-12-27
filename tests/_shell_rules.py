@@ -451,6 +451,8 @@ _BOUND = re.compile(r"--since\b|\s-S\s|_SYSTEMD_INVOCATION_ID=|\bINVOCATION_ID=|
                     r"--cursor-file\b|-n\s*0\b.*--show-cursor|--show-cursor.*-n\s*0\b")
 # un arranque concreto acota la pasada en un lab que reinicia la máquina (lo del arranque no tiene otra marca)
 _BOOT = re.compile(r"\s-b(?:\s+-?\d+)?(?=\s|$)|_BOOT_ID=")
+# lo que un guion le dice a una persona (echo "…  journalctl -u arx") no lee nada; con $(…) o `…` dentro, sí
+_SAID = re.compile(r'\becho\s+"(?:[^"$`\\]|\\[^`]|\$(?!\())*"')
 _REBOOTS = re.compile(r"\breboot\b|limactl\s+stop|soft-reboot|systemctl\s+kexec")
 
 
@@ -463,7 +465,7 @@ def unbounded_journals(text: str) -> list[tuple[int, str]]:
             i += 1
             continue
         body, j = _logical(lines, i)
-        for part in body.split("journalctl")[1:]:
+        for part in _SAID.sub('echo ""', body).split("journalctl")[1:]:
             seg = " " + re.split(r"\||;|&&|\)|\n(?!\s)", part, maxsplit=1)[0] + " "
             if not _BOUND.search(seg) and not (reboots and _BOOT.search(seg)):
                 out.append((i + 1, lines[i].strip()))

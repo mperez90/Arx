@@ -116,6 +116,11 @@ set -e
 # 0.1.2 (W3): la instalación de este paquete, para el paso de lo vigilado a la forma estricta (arx migrate-state): esta
 # versión, ahora. La quita el postinst
 mkdir -p /run/arx 2>/dev/null && printf '%s\n' "@ARX_PY_VERSION@" > /run/arx/package-transaction 2>/dev/null || true
+# 0.1.3: un relevo del gate que quedó a medias en otra transacción se lee y su marca se quita siempre aquí: más abajo se
+# decide si el gate de ahora espera. Si esto no sigue adelante, se queda como estaba
+arx_pending=""; [ ! -f /run/arx/package-gate-follows ] || arx_pending=1
+rm -f /run/arx/package-gate-follows
+trap 'arx_end=$?; [ "$arx_end" = 0 ] || [ -z "$arx_pending" ] || : > /run/arx/package-gate-follows; exit "$arx_end"' EXIT
 # rc14: bajar de versión solo con el permiso de una cuenta (sudo arx authorize-upgrade --to <versión>). Lo comprueba
 # el Arx instalado (aún el anterior); uno anterior a 0.1.0 no sabe de permisos. Solo «negado» (3) aborta.
 # 05-A10: con un tope de 20 s; si no contesta (124/137), no estorba, salvo con cuentas (S-H3): entonces es «negado».
@@ -210,6 +215,10 @@ if [ "$1" = "upgrade" ] && [ -d /run/systemd/system ]; then
       refuse "arx: Arx's gate is under self-protection; open the window first:  sudo arx protect unlock"
     fi
   fi
+  if { [ "$guard_left" = 1 ] && arx_gate_waits "$2"; } || { [ -n "$arx_pending" ] && arx_gate_has_set; }; then
+    : > "$ARX_GATE_FOLLOWS"     # lo releva el postinst, con el guardián nuevo ya en marcha
+    exit 0
+  fi
   arx_gate_settled
   TR=""; command -v timeout >/dev/null 2>&1 && TR="timeout -k 5 200"
   if [ -n "$2" ] && dpkg --compare-versions "$2" lt 0.1.2 2>/dev/null && command -v python3 >/dev/null 2>&1 \
@@ -271,6 +280,7 @@ MARK=/run/arx/package-upgrade-active
 # permiso). Nada se sustituyó, y refresh-maintenance reiniciaba arx-gate: un reinicio sin explicación (aviso alto) y
 # unos segundos en los que el gate no contesta, justo cuando el dueño va a pedir el permiso (lab de systemd, 0.1.2).
 case "$1" in abort-remove|abort-deconfigure) exit 0 ;; esac
+@ARX_PKG_STOP@
 # B1: una bajada que se abortó después de que el gate se fuera (el prerm de esta versión lo paró y algo falló después):
 # esta versión sigue instalada, y su gate vuelve (refresh-maintenance repone además los drop-ins que faltaran)
 if [ "$1" = "abort-upgrade" ] && [ -d /run/systemd/system ] && [ -f /etc/systemd/system/arx-gate.service ]; then
@@ -290,13 +300,25 @@ if [ -d /run/systemd/system ] && [ -f /etc/systemd/system/arx.service ]; then
     echo "arx: refreshing Arx's units after the upgrade failed (they stay as they were; run  sudo arx service refresh-maintenance  again):" >&2
     printf '%s\n' "$ARXOUT" | tail -n 5 | sed 's/^/arx:   /' >&2
   fi
-  if [ -f "$MARK" ]; then
-    # Si no arranca, la marca se queda: `dpkg --configure -a` (o la siguiente actualización) lo reintenta.
+  if [ -f "$MARK" ] || [ -f "$ARX_GATE_FOLLOWS" ]; then
+    # Si no arranca, las marcas se quedan, y el gate de antes si estaba esperando: `dpkg --configure arx` (o la siguiente
+    # actualización) lo reintenta.
+    systemctl reset-failed arx.service 2>/dev/null || true
     if ! systemctl start arx.service; then
-      echo "arx: arx.service did not start after the upgrade; fix it and run: dpkg --configure -a" >&2
+      [ ! -f "$ARX_GATE_FOLLOWS" ] || echo "arx: Arx's gate of the version before keeps running, with its protection" >&2
+      echo "arx: arx.service did not start after the upgrade; fix it (journalctl -u arx) and run:  sudo dpkg --configure arx" >&2
       exit 1
     fi
-    rm -f "$MARK"
+    [ -f "$ARX_GATE_FOLLOWS" ] || rm -f "$MARK"
+  fi
+  if [ -f "$ARX_GATE_FOLLOWS" ]; then
+    rc=0; arx_gate_follow || rc=$?
+    case "$rc" in
+      0) ;;
+      2) echo "arx: to finish, with the window open:  sudo arx protect unlock && sudo systemctl restart arx-gate" >&2 ;;
+      *) echo "arx: the upgrade is not finished; fix it (journalctl -u arx) and run:  sudo dpkg --configure arx" >&2
+         exit 1 ;;
+    esac
   fi
 fi
 rm -f /run/arx/package-transaction
@@ -328,6 +350,17 @@ MSG
 fi
 exit 0
 EOF
+python3 - "$PKG/DEBIAN/postinst" "$ROOT/packaging/pkg-stop.sh" <<'PY'
+import sys
+path, stop = sys.argv[1], sys.argv[2]
+with open(stop, encoding="utf-8") as f:
+    helpers = f.read()
+with open(path) as f:
+    text = f.read()
+assert text.count("@ARX_PKG_STOP@\n") == 1
+with open(path, "w") as f:
+    f.write(text.replace("@ARX_PKG_STOP@\n", helpers))
+PY
 chmod 0755 "$PKG/DEBIAN/postinst"
 
 cat > "$PKG/DEBIAN/prerm" <<'EOF'
@@ -387,12 +420,13 @@ if [ "$1" = "remove" ] || [ "$1" = "purge" ]; then
   { [ "$rc" = 124 ] || [ "$rc" = 137 ]; } && late && rc=3
   [ "$rc" = 3 ] && exit 1
   if [ -d /run/systemd/system ]; then
-    rc=0; ARX_PKG_SCRIPT=1 arx service uninstall >/dev/null 2>&1 || rc=$?
+    rc=0; said=$(ARX_PKG_SCRIPT=1 arx service uninstall 2>&1) || rc=$?
     if [ "$rc" = 3 ]; then
       echo "arx: self-protection is on. Open it with your word first:  sudo arx protect unlock  (or: arx protect off)" >&2
       exit 1
     fi
     if [ "$rc" = 4 ]; then
+      printf '%s\n' "$said" | tail -n 1 >&2   # qué unidad sigue
       echo "arx: Arx's guardian did not stop and keeps running: nothing was removed. Open the window first:  sudo arx protect unlock" >&2
       exit 1
     fi
@@ -505,7 +539,7 @@ if [ "$1" = "abort-upgrade" ] && [ -f /run/arx/package-upgrade-active ] && [ -d 
   # el gate antes que el guardián, como al arrancar
   [ -f /etc/systemd/system/arx-gate.service ] && systemctl start arx-gate.service 2>/dev/null || true
   if systemctl start arx.service; then
-    rm -f /run/arx/package-upgrade-active
+    rm -f /run/arx/package-upgrade-active "$ARX_GATE_FOLLOWS"
   fi
 fi
 # purge: también la configuración (claves de API, la palabra) y el estado, y el repositorio que puso install.sh

@@ -113,6 +113,17 @@ def own(pid, ts) -> bool:
     return any(w["pid"] == pid and float(w["from"]) <= ts <= _end(w) for w in _windows())
 
 
+def guard_was(pid, ts, slack: float = BEAT_S + 10.0) -> bool:
+    """¿Era `pid`, a esa hora, un guardián de antes de este proceso? Su ventana acaba en su último latido, y el siguiente ya
+    no llegó: vale hasta `slack` después."""
+    try:
+        pid, ts = int(pid), float(ts)
+    except (TypeError, ValueError):
+        return False
+    return pid != os.getpid() and any(w.get("guard") and w["pid"] == pid and float(w["from"]) <= ts <= _end(w) + slack
+                                      for w in _windows())
+
+
 def _end(w: dict) -> float:
     """Hasta cuándo cubre una ventana. La de un guardián que no se cerró, hasta su último latido (Y2): pasado eso su pid
     pudo morir y quedar en manos de otro."""

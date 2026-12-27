@@ -257,12 +257,13 @@ def _scan_seal(log) -> dict | None:
     return _seal_from(obj) if obj else None
 
 
-def _remember_seal(entry: dict, saved: bool = False) -> None:
+def _remember_seal(entry: dict, saved: bool = False, first: bool = False) -> None:
     """`saved`: el fichero ya tiene esa raíz; desde ahí la anterior deja de valer (un fichero vuelto atrás un paso no
-    pasa por un corte entre el registro y el fichero)."""
+    pasa por un corte entre el registro y el fichero). `first`: este proceso va a escribir el primero de este host, y
+    hasta que lo escriba no falta ninguno. Solo está en su memoria: una línea del registro no lo dice."""
     from arx.modules import response
     with _lock:
-        _seal_mem[str(response._incidents_path())] = {**_seal_from(entry), "saved": saved}
+        _seal_mem[str(response._incidents_path())] = {**_seal_from(entry), "saved": saved, "first": first}
         _bind.update(key=None)
 
 
@@ -274,7 +275,7 @@ def _say_seal(entry: dict) -> bool:
     from arx.modules import response
     log = str(response._incidents_path())
     before = last_seal()
-    _remember_seal(entry)
+    _remember_seal(entry, first=judge()[1] == "fresh")
     info = response.record(entry, sealed_only=True)
     if not isinstance(info, dict) or "seq" in info:
         _note_line(True)
@@ -322,6 +323,8 @@ def bound(store: dict | None = None) -> str:
         # fichero o la copia de las llaves fijadas); si el registro se borró, eso lo dice logchain (y el testigo)
         kept = (config.state_dir() / "pkgseal-keys.gpg").exists()
         value = "tampered" if (store.get("sealed") or kept) else "fresh"
+    elif not store and seal.get("first"):
+        value = "fresh"   # el primer sello, entre su línea y su fichero: aún no hay nada escrito que comparar
     elif store.get("root") in ({seal.get("root")} | (set() if seal.get("saved") else {seal.get("prev")})) \
             and store.get("root") == root_of(store) \
             and (seal.get("anchors") is None or store.get("root") != seal.get("root")
@@ -2161,6 +2164,12 @@ def _judged(pkg: str) -> tuple[dict | None, bool]:
     if value == "tampered":
         return None, False
     return _record_for(store, pkg), True
+
+
+def unconfirmed() -> bool:
+    """¿El sello no vale solo porque su línea se escribió con el gate parado? (lo dice `findings`: pkg_seal_unconfirmed)"""
+    store, value = judge()
+    return value == "tampered" and _unconfirmed(store)
 
 
 def manifest_ok(pkg: str, md5sums_path: str | None = None) -> bool | None:

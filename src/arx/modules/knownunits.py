@@ -880,6 +880,7 @@ def _md5(path: str) -> str | None:
 GROUPS = ("systemd", "unit_files")              # los de integrity con unidades de systemd
 SPOOL_S, TELL_S = 0.5, 60.0
 FREE_S = 10.0                    # cada cuánto se mira si alguien espera a un gate que ya no contesta
+KNOWN_S = 60.0                   # lo que tarda como mucho el gate en conocer a un guardián nuevo (repasa cada 30 s)
 DEBS_MAX = 512
 _OF_UNITS = re.compile(r"(?:usr/(?:local/)?)?lib/systemd/(?:system/.+|systemd-executor)|etc/systemd/system/.+")
 
@@ -919,6 +920,8 @@ class Teller:
         self.looked: set[str] = set()                               # y los que ya se buscaron en lo guardado
         self.found: dict[str, dict[str, str]] = {}                  # .deb guardado → {ruta: md5} de esos
         self.free_at = 0.0
+        self.known = False                                          # ¿conoce ya el gate a este guardián?
+        self.known_by: float | None = None
 
     def accept(self, base: dict | None) -> None:
         from arx.modules import baseline
@@ -995,13 +998,24 @@ class Teller:
                                  if os.path.basename(f) in wanted and (p := _placed(f)) in self.want}
         return any(self.seen[n][1] or self.found.get(n) for n in got)
 
+    def _known(self, now: float) -> bool:
+        """¿Puede ya este guardián mirar lo que el gate tiene clavado? Cuando el gate lo ha registrado, cuando no hay
+        gate, o pasado el plazo en que lo conoce."""
+        from arx.modules import bpflsm, selfprotect
+        if self.known_by is None:
+            self.known_by = now + KNOWN_S
+        self.known = self.known or now >= self.known_by or selfprotect.registered_as(os.getpid(), bpflsm.ROLE_GUARD) \
+            or not selfprotect.gate_in_place()
+        return self.known
+
     def run(self, stop=None, sleep=time.sleep) -> None:
         from arx.modules import selfprotect, unithome
         while not (stop is not None and stop.is_set()):
             if (now := time.monotonic()) >= self.free_at:
                 self.free_at = now + FREE_S
                 try:
-                    unithome.let_go(late=True)     # quien esperaba a un gate que ya no contesta
+                    if self._known(now):
+                        unithome.let_go(late=True)     # quien esperaba a un gate que ya no contesta
                 except Exception as err:  # noqa: BLE001
                     vitals.swallowed("knownunits.Teller.run", err)
             try:

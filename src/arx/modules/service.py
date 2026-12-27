@@ -521,7 +521,8 @@ def revive_due(run=None) -> int:
         return 0
     try:
         from arx.modules import unithome
-        unithome.let_go(late=True)     # quien esperaba a un gate que ya no está, sigue
+        if not selfprotect.gate_in_place():
+            unithome.let_go(late=True)     # quien esperaba a un gate que ya no está, sigue (con gate, lo mira el guardián)
     except Exception:  # noqa: BLE001 - lo hace también el gate que vuelve
         pass
     try:
@@ -1550,6 +1551,8 @@ def self_check(dropin_dirs=DROPIN_DIRS) -> list[dict]:
                          "fix": "sudo dnf reinstall arx",
                          "fp_key": "self_tamper|rpm-header"})
         return findings
+    if cause == "unconfirmed":      # el sello de los paquetes se rehace ahora (pkg_seal_unconfirmed): la próxima vuelta
+        return findings
     if verified is not None:
         changed = [*verified[0], *verified[1]]
     elif cause == "unverified":
@@ -2198,8 +2201,9 @@ def _taken(path, left: list[str], rmdir: bool = False) -> None:
 
 
 def _in_package_script() -> bool:
-    """¿Lo lanza el script del paquete? dpkg exporta DPKG_MAINTSCRIPT_NAME; el scriptlet rpm pone ARX_PKG_SCRIPT."""
-    return bool(os.environ.get("DPKG_MAINTSCRIPT_NAME") or os.environ.get("ARX_PKG_SCRIPT"))
+    """¿Lo lanza el script del paquete?"""
+    from arx import hostns
+    return hostns.from_package()
 
 
 def _nothing_to_hold() -> bool:
@@ -2349,7 +2353,8 @@ def uninstall() -> int:
         intentmap.remove()
     systemctl("daemon-reload", check=False)
     # ninguna unidad de Arx queda «not-found failed», y sus slices, vacías, se paran (de dentro afuera)
-    systemctl("reset-failed", *UNIT_PATTERNS, *(() if keep_gate else ("arx-gate.service",)), check=False)
+    systemctl("reset-failed", *UNIT_PATTERNS, *(() if keep_gate else ("arx-gate.service",)), check=False,
+              capture_output=True)   # la que systemd ya no conoce no es un fallo que decir
     if not keep_gate:
         _stop_empty_slices()
     left = list(dict.fromkeys(left))

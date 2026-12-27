@@ -35,6 +35,7 @@ SYSTEMD = {("restrict_filesystems"[:15], at) for at in ("file_open", "?")}
 OWNED = ("unit:", "image:", "pod:", "container:")     # lo que no lanzó una persona
 
 _now: dict = {"hooks": None}             # [{"item", "sev", "sure", "who", "learn", "prog"}] de la última vuelta
+_late: set = set()                       # programas que quedaron sin mirar en ella: el gate no había apuntado aún los suyos
 _funcs: dict[int, str] = {}              # número del BTF → función; «» es de un módulo
 _whose: dict[int, dict] = {}             # programa → de quién es, mientras exista
 
@@ -142,6 +143,11 @@ def scan(infos, told=()) -> None:
     from arx.modules import rootcheck, selfprotect
     seen, mine = rootcheck._state["bpf_seen"], selfprotect.arx_bpf_ids()
     found = {p: at for p, at in hooked(infos, seen).items() if p and p not in mine}
+    ours, late = rootcheck.of_arx({p for p in found if p not in _whose and p not in told})
+    for p in ours | late:
+        del found[p]
+    _late.clear()
+    _late.update(late)
     for gone in _whose.keys() - found.keys():
         del _whose[gone]
     _named(func for _how, func in found.values())
@@ -185,7 +191,7 @@ def findings(sets: dict, learning: bool = False) -> list[dict]:
     if _now["hooks"] is None:
         return []
     known, first = sets.get(SET), sets.get(SET) is None
-    if first and any(h["wait"] for h in _now["hooks"]):     # lo que ya estaba se apunta de una vez, sabiendo de quién es
+    if first and (_late or any(h["wait"] for h in _now["hooks"])):     # lo que ya estaba se apunta de una vez, sabiendo de quién es
         return []
     fresh = [h for h in _now["hooks"] if h["item"] not in (known or ()) and not h["told"] and not h["wait"]]
     ours = [h for h in fresh if h["sure"] or (h["learn"] and (learning or first)) or h["ofs"] and all(_accepted(of, sets) for of in h["ofs"])]

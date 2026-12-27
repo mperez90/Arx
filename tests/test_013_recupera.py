@@ -733,6 +733,14 @@ class JustBeforeTheChange(unittest.TestCase):
     def kept(self, f):
         return [Path(m["src"]).read_bytes() for m in firstcopy.rows().get(str(f), [])]
 
+    def test_who_answers_the_gate_itself_is_there_before_the_first_mark(self):
+        seen = []
+        self.first.marking = lambda: seen.append(set(self.libc.on))
+        self.first.reader(self.ME, 1, str(self.docs))
+        self.assertEqual((seen[0], self.libc.on), (set(), {str(self.docs)}))
+        self.first.reader(self.ME, 1, str(self.tmp / "zone"))        # donde ya hay otras marcas: ni una suya
+        self.assertEqual(len(seen), 1)
+
     def test_who_read_a_decoy_has_what_it_opens_to_write_saved(self):
         f = self.file("a.pdf")
         self.assertFalse(self.opens(f))                      # nadie sospechoso: ni una espera

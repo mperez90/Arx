@@ -199,12 +199,14 @@ class TheFourRules(unittest.TestCase):
     def test_rule3_marks_an_unbounded_journal(self):
         self.assertTrue(rules.unbounded_journals('j=$(journalctl -u arx -n 200)\n'))
         self.assertTrue(rules.unbounded_journals('journalctl -b -u arx | grep -q x\n'))   # sin reinicio, -b no acota
+        self.assertTrue(rules.unbounded_journals('echo "$(journalctl -u arx)"\n'))
 
     def test_rule3_takes_since_invocation_cursor_and_the_boot_of_a_rebooting_lab(self):
         for ok in ('journalctl -u arx --since "@$T0"\n',
                    "journalctl _SYSTEMD_INVOCATION_ID=$(systemctl show -p InvocationID --value arx)\n",
                    'journalctl --after-cursor "$C" -u arx\n',
                    'journalctl -u arx -n 0 --show-cursor\n',
+                   'echo "arx: fix it (journalctl -u arx) and start it: \\$X" >&2\n',        # se lo dice a alguien: no lee
                    'limactl stop "$VM"\nlimactl start "$VM"\njournalctl -b 0 -u arx\n'):
             self.assertEqual(rules.unbounded_journals(ok), [], ok)
 

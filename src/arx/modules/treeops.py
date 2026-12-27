@@ -112,6 +112,13 @@ def tmp_dir(path) -> Path | None:
     return d
 
 
+def make_temps() -> None:
+    """Los `.arx-tmp` de la configuración y del estado, antes de que haga falta el primero: los programas del núcleo solo
+    toman por bueno el que ya conocían cuando llega la escritura, y el gate, que se lo dice, no puede crear el de /etc."""
+    for root in (config.standing_config_dir(), config.standing_state_dir()):
+        tmp_dir(Path(root) / TMP_NAME)
+
+
 def temp_for(path, name: str) -> Path:
     """Dónde va el temporal `name` de una escritura de `path`: en el `.arx-tmp` de su árbol, si está en uno (borrarlo
     ahí no pide nada); si no, junto a él, como siempre. Un árbol cuyo `.arx-tmp` no se puede crear, también junto a él."""
@@ -146,14 +153,21 @@ LEAVE_WAIT_S = 2.0
 
 def leaving() -> None:
     """En el guardián que se va, antes de quitar su registro de los conjuntos: desde aquí el núcleo ya no le deja nada por ser
-    quien es. Lo que sus hilos estaban quitando termina antes; lo siguiente se pide al gate, y sin su permiso ni se intenta
-    (lo que quede lo recoge el guardián siguiente)."""
+    quien es. Lo que sus hilos estaban quitando o escribiendo termina antes; lo siguiente se pide al gate, y sin su permiso ni
+    se intenta (lo que quede lo recoge el guardián siguiente); lo que ninguna orden escribe, tampoco (left_to_the_next)."""
     got = _turn.acquire(timeout=LEAVE_WAIT_S)
     try:
         _known[0], _left[0] = 0, os.getpid()
     finally:
         if got:
             _turn.release()
+    config.settle_writes(LEAVE_WAIT_S)
+
+
+def left_to_the_next(path) -> bool:
+    """¿Es algo que solo escriben el gate y el guardián, y este era el guardián y ya se quitó de los conjuntos (leaving)? Con
+    los árboles cerrados el núcleo se lo negaría: lo escribe el guardián siguiente."""
+    return _left[0] == os.getpid() and store_class(path) and _shut()
 
 
 def _direct() -> bool:
@@ -198,15 +212,18 @@ def _awaited() -> bool:
 
 def may_tidy() -> bool:
     """¿Puede este proceso ordenar el estado (rotar un registro, quitar lo recogido) sin que nadie se lo pida? El guardián;
-    una orden de root solo donde nada lo guarda (ni gate ni programas clavados). Quien no es root no llega al de verdad."""
-    from arx import config
+    una orden de root solo donde nada lo guarda (ni gate ni programas clavados). Quien no es root no llega al de verdad. El
+    guardián que ya dejó su registro (leaving), no: lo ordena el siguiente."""
+    if _left[0] == os.getpid():
+        return False
     if config.in_service() or not hasattr(os, "geteuid") or os.geteuid() != 0:
         return True
     from arx.modules import bpflsm, selfprotect
     if os.path.exists(selfprotect.SOCK):
         return False
     try:
-        return not any(n.startswith(bpflsm.PIN_PREFIX) for n in os.listdir(bpflsm.PIN_ROOT))
+        return not any(n.startswith(bpflsm.PIN_PREFIX) for n in os.listdir(bpflsm.PIN_ROOT)) and \
+            not bpflsm._rc1_set(os.path.join(bpflsm.PIN_ROOT, bpflsm.RC1_SET_NAME))
     except FileNotFoundError:
         return True
     except OSError:

@@ -1971,6 +1971,56 @@ def _own_identity_write(ev: list[str]) -> bool:
     return at is not None and response.own_write(sc.get("pid"), sc.get("ppid"), sc.get("exe"), at)
 
 
+LEFT_ALONE_SLACK_S = 0.05   # el reloj con que el núcleo pone el ctime va a saltos de hasta 10 ms
+
+
+def _nobody_writing(fd: int) -> bool:
+    """¿Nadie tiene ese fichero abierto (ni proyectado) para escribir? Lo dice el núcleo: solo concede una reserva de
+    lectura (F_SETLEASE) si no hay ningún escritor. Se suelta en el acto, y su aviso va con una señal que por omisión no
+    hace nada (la de siempre, SIGIO, termina el proceso)."""
+    import fcntl
+    import signal
+    try:
+        fcntl.fcntl(fd, fcntl.F_SETSIG, signal.SIGURG)
+        fcntl.fcntl(fd, fcntl.F_SETLEASE, fcntl.F_RDLCK)
+        fcntl.fcntl(fd, fcntl.F_SETLEASE, fcntl.F_UNLCK)
+        return True
+    except (OSError, AttributeError):
+        return False
+
+
+def _left_alone(ev: list[str]) -> list[str] | None:
+    """Los ficheros de una llamada que los abrió para escribir y no cambió nada: siguen siendo el mismo inodo, sin un
+    cambio (contenido, dueño, permisos o atributos: todos mueven el ctime) desde antes de la llamada, y nadie los tiene
+    abiertos para escribir. None si algo cambió o no se sabe. Es lo que hace una herramienta de cuentas a la que piden
+    lo que ya está (`usermod -aG` de un grupo que la cuenta ya tenía, en cada arranque)."""
+    from arx.modules import fusefence, pkgtx
+    f = pkgtx.facts(ev)
+    if not f or f["sc"].get("success") != "yes":
+        return None
+    items = [p for p in f["paths"] if p.get("nametype") != "PARENT"]
+    if not items or any(p.get("nametype") != "NORMAL" for p in items):
+        return None
+    names = pkgtx._files(f)
+    if not names or len(names) != len(items):
+        return None
+    for p, path in zip(items, names):
+        fd = fusefence.safe_open(path, follow=False)
+        if fd is None:
+            return None
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode) or (pkgtx._dev(st.st_dev), str(st.st_ino)) != (p.get("dev"), p.get("inode")) \
+                    or st.st_ctime > f["at"] - LEFT_ALONE_SLACK_S or not _nobody_writing(fd) \
+                    or os.fstat(fd).st_ctime_ns != st.st_ctime_ns:
+                return None
+        except OSError:
+            return None
+        finally:
+            os.close(fd)
+    return names
+
+
 def read_auditd_events() -> list[dict]:
     from arx.modules import pkgaccounts, pkgtx  # perezoso: pkgtx importa este módulo
     events = []
@@ -2026,8 +2076,9 @@ def read_auditd_events() -> list[dict]:
                    if x.startswith("type=SYSCALL")), {})
         # un acto es una ejecución de un programa (su pid y su ejecutable) en la sesión de alguien
         key = (sc.get("pid"), sc.get("exe"), sc.get("auid"), sc.get("ses")) if sc.get("pid") else (line,)
-        a = acts.setdefault(key, {"line": line, "paths": [], "verbs": [], "n": 0})
+        a = acts.setdefault(key, {"line": line, "paths": [], "verbs": [], "n": 0, "exe": sc.get("exe", "?"), "evs": []})
         a["n"] += 1
+        a["evs"].append(ev)
         a["paths"] += [p for p in paths if p not in a["paths"]][:4 - len(a["paths"])]
         if (m := _AUDIT_VERB.search(line)):
             what = f"{m.group(1)} {paths[0]}" if paths and len(a["paths"]) > 1 else m.group(1)
@@ -2036,6 +2087,26 @@ def read_auditd_events() -> list[dict]:
     for a in acts.values():
         line = a["line"]
         more = a["verbs"][1:]
+        same: list[str] = []
+        for ev in a["evs"]:
+            try:
+                left = _left_alone(ev)
+            except Exception as _err:  # noqa: BLE001 - lo que no se puede comprobar avisa como siempre
+                vitals.swallowed("sensors.read_auditd_events", _err)
+                left = None
+            if left is None:
+                same = []
+                break
+            same += [p for p in left if p not in same]
+        if same:
+            events.append({"sev": "info", "kind": "auditd", "acts": a["n"],
+                           "detail": tr("{exe} opened {files} for writing and changed nothing", exe=a["exe"],
+                                        files=", ".join(same[:6]))[:400],
+                           "why": tr("the files are as they were before it opened them, and nobody has them open for "
+                                     "writing"),
+                           "target": {"paths": same[:4]},
+                           "fp_key": f"auditd|unchanged|{a['exe']}|{','.join(sorted(same))}"[:400]})
+            continue
         detail = tr("auditd · identity: {line}", line=line) + \
             (tr(" (and in the same act: {verbs})", verbs=", ".join(more)) if more else "")
         events.append({"sev": "high", "kind": "auditd", "detail": detail[:400], "acts": a["n"],
@@ -3444,7 +3515,7 @@ def first_accepted_login(ip: str, since: str = "-90d") -> float | None:
 
 
 # ── M5.4b: un solo `journalctl -f` en vez de uno por barrido ──────────────────
-# Cada barrido lanzaba un `journalctl --cursor-file` (u24 0,023 %, d13 0,038 % de un núcleo). En el daemon, un seguidor
+# Cada barrido lanzaba un `journalctl` (u24 0,023 %, d13 0,038 % de un núcleo). En el daemon, un seguidor
 # persistente deja lo nuevo en una cola; el barrido la vacía y solo entonces avanza el cursor, así que una caída no pierde
 # nada (como mucho relee lo que no se llegó a consumir). Si el seguidor falta o muere, se vuelve a la lectura por barrido.
 # Revisión 0.1.2, 04-A2: si moría el HILO lector con `journalctl -f` vivo (o se atascaba), `_follow_drain` devolvía []
@@ -3719,7 +3790,9 @@ def _journal_sshd_lines(follow: bool = True) -> list[str] | None:
             m = re.search(r"^-- cursor: (.+)$", r.stdout or "", re.M)
             config.write_file(cursor if m else fresh, m.group(1) if m else "")
             return []
-        r = runcmd.run(["journalctl", "--no-pager", "-q", "-o", "json", f"--cursor-file={cursor}", *match],
+        # el cursor lo escribe Arx, no journalctl (--cursor-file): en los directorios de Arx no escribe otro programa
+        last = textread(cursor, encoding="utf-8", errors="replace").strip() if cursor.exists() else ""
+        r = runcmd.run(["journalctl", "--no-pager", "-q", "-o", "json", *([f"--after-cursor={last}"] if last else []), *match],
                            capture_output=True, text=True, errors="replace", timeout=15)
     except (OSError, subprocess.TimeoutExpired):
         return None
@@ -3727,7 +3800,26 @@ def _journal_sshd_lines(follow: bool = True) -> list[str] | None:
         treeops.remove(cursor)  # cursor inválido, journal rotado o systemd < 242
         treeops.remove(fresh)
         return None
+    if at := _last_cursor(r.stdout or ""):
+        try:
+            _write_text_atomic(cursor, at)
+        except OSError as err:   # sin apuntar hasta dónde se leyó, no se da por leído: la vuelta siguiente lo trae
+            vitals.swallowed("sensors._journal_sshd_lines", err)
+            return None
+        treeops.remove(fresh)
     return _sshd_entries(r.stdout or "")
+
+
+def _last_cursor(out: str) -> str | None:
+    """El cursor de la última entrada de `journalctl -o json`."""
+    for raw in reversed(textlines(out)):
+        try:
+            at = json.loads(raw).get("__CURSOR")
+        except (ValueError, AttributeError):
+            continue
+        if isinstance(at, str) and at.strip():
+            return at.strip()
+    return None
 
 
 _journal_hold = {"on": False}
@@ -3739,7 +3831,7 @@ def hold_journal(on: bool) -> None:
 
 
 def _cursor_dir():
-    """Dónde va el cursor de journalctl (--cursor-file lo escribe el propio journalctl, un proceso aparte): en el
+    """Dónde va el cursor de journalctl (hasta dónde leyó Arx): en el
     directorio de estado; con el disco en reposo, en /run/arx, empezando por el del directorio de estado (solo se lee).
     Al volver el disco, el de /run pasa al directorio de estado, y se sigue desde él: nada se lee dos veces ni se
     pierde."""

@@ -3182,6 +3182,13 @@ class PinStore:
         return struct.pack("<QQ", st.st_ino, (os.major(st.st_dev) << 20) | os.minor(st.st_dev))
 
 
+def pinned_maps() -> set[str]:
+    """Dónde están clavados los mapas que un gate deja a su siguiente (también con el nombre de mientras se clava)."""
+    from arx.modules import execscript, unitchain, unithome
+    names = {*Lineage.MAPS, *execscript.Scripts.MAPS, *unithome.Homes.MAPS, *unitchain.MAPS}
+    return {os.path.join(PIN_DIR, n + end) for n in names for end in ("", "-new")}
+
+
 def _map_spec_ok(fd: int, kind: int, k: int, v: int, n: int, flags: int) -> bool:
     """¿Es ese mapa clavado como el que se crearía ahora? (tipo, tamaños, entradas, flags, de su fdinfo)."""
     from arx.modules import kguard

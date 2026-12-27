@@ -14,7 +14,7 @@ import unittest  # noqa: E402
 from unittest import mock  # noqa: E402
 
 from arx import accounts, config  # noqa: E402
-from arx.modules import gatesign, logchain, pkgseal, pkgtx, response  # noqa: E402
+from arx.modules import gatesign, logchain, pkgseal, pkgtx, response, service  # noqa: E402
 from test_0112_lim_confianza_manifiestos import SSHD, make_deb  # noqa: E402
 from test_0112_pkgseal_tofu import V, _Base  # noqa: E402
 
@@ -114,6 +114,46 @@ class TheSealWaitsForItsLine(_Line):
         self.assertEqual(self.restart(), "fresh")
 
 
+    def at_the_line(self, look):
+        """Lo que se ve entre la línea del sello y su fichero."""
+        seen, record = [], response.record
+
+        def spy(entry, *a, **k):
+            info = record(entry, *a, **k)
+            if entry.get("kind") == "pkg_manifest_sealed":
+                seen.append(look())
+            return info
+        with mock.patch.object(response, "record", spy):
+            self.passes()
+        return seen
+
+    def test_the_first_seal_misses_no_file_until_it_is_written(self):
+        """Entre la línea del primer sello y su fichero no falta nada: nadie lo borró."""
+        self.sshd()
+        self.assertEqual(self.at_the_line(lambda: (pkgseal.bound(), pkgseal.manifest_ok("openssh-server"))),
+                         [("fresh", None)])
+        self.assertEqual(pkgseal.bound(), "ok")
+        self.assertEqual(self.restart(), "ok")
+        pkgseal._path().unlink()                    # y un fichero borrado después sí falta
+        self.assertEqual(self.restart(), "tampered")
+        self.assertEqual(self.at_the_line(pkgseal.bound), ["tampered"])   # también mientras se rehace
+
+    def test_a_first_seal_cut_before_its_file_is_told_from_the_log(self):
+        self.sshd()
+        self.at_the_line(lambda: None)
+        pkgseal._path().unlink()
+        self.assertNotIn("first", pkgseal._scan_seal(response._incidents_path()))
+        self.assertEqual(self.restart(), "tampered")
+
+    def test_a_seal_that_ends_between_two_questions_is_asked_again(self):
+        from arx.modules import provenance
+        with mock.patch.object(provenance, "_md5sums_files", return_value=[__file__]), \
+                mock.patch.object(provenance, "_seal_unconfirmed", return_value=False), \
+                mock.patch.object(provenance, "_sealed_manifest", side_effect=[False, True]) as ask:
+            self.assertNotEqual(provenance.verify_package_why("arx")[1], "unverified")
+        self.assertEqual(ask.call_count, 2)
+
+
 class AFileWhoseLineIsNotSealed(_Line):
     """El guardián de antes escribió el fichero y su línea quedó sin sellar (el gate estaba parado)."""
 
@@ -131,6 +171,26 @@ class AFileWhoseLineIsNotSealed(_Line):
 
     def kinds(self):
         return [(k, sev) for k, sev, _i in self.findings()]
+
+    def test_the_check_of_arx_itself_waits_for_the_seal(self):
+        """Con el sello por confirmar, el autoexamen no dice que los ficheros de Arx no estén intactos."""
+        from arx.modules import provenance
+        self.sshd()
+        self.passes()
+        self.old_guard(("1.0",))
+        with mock.patch.object(provenance, "_md5sums_files", return_value=[__file__]):
+            self.assertEqual(self.restart(), "tampered")
+            self.assertEqual(provenance.verify_package_why("arx"), (None, "unconfirmed"))
+            for d in ("sealed_units", "_units"):
+                p = mock.patch.object(service, d, return_value={})
+                p.start()
+                self.addCleanup(p.stop)
+            with mock.patch.object(service, "_runs_from_package", return_value=True), \
+                    mock.patch.object(service, "host_pkg_kind", return_value="dpkg"), \
+                    mock.patch.object(provenance, "verify_package_why", return_value=(None, "unconfirmed")):
+                self.assertEqual(service.self_check(dropin_dirs=()), [])
+            with mock.patch.object(pkgseal, "_unconfirmed", return_value=False):
+                self.assertEqual(provenance.verify_package_why("arx"), (None, "unverified"))
 
     def test_it_is_to_be_confirmed_and_everything_is_verified_again(self):
         for versions, bind in ((("1.0",), True), (("2.0", "3.0"), True), (("4.0",), False)):

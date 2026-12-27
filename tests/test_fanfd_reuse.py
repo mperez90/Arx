@@ -207,8 +207,8 @@ class ReadTests(unittest.TestCase):
         import ast
         import inspect
 
-        from arx.modules import gate
-        for mod, where in ((gate, 3), (execfanwatch, 1), (filewatch, 1)):
+        from arx.modules import gate, gateown
+        for mod, where in ((gate, 2), (gateown, 2), (execfanwatch, 1), (filewatch, 1)):
             calls = [ast.unparse(n.func) for n in ast.walk(ast.parse(inspect.getsource(mod))) if isinstance(n, ast.Call)]
             self.assertEqual(calls.count("fanfd.read"), where, mod.__name__)
 

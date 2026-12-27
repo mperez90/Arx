@@ -1914,7 +1914,8 @@ CORE_SCHEMA = 10
 VOUCH_SCHEMA = 11          # los mismos de coreguard, con los paquetes comprobados: el mapa `corepid`, y `coreok` más grande
 TRY_SCHEMA = 12            # los intentos en `tries`, uno por destino distinto (note_in_slot): el mapa es el mismo
 KEEP_SCHEMA = 13           # las versiones de recuperación: el mapa `keep` y los programas de keepguard
-SET_SCHEMA = KEEP_SCHEMA
+LOOK_SCHEMA = 14           # al abrir lo del conjunto, lo negado al guardián registrado no va a `tries`
+SET_SCHEMA = LOOK_SCHEMA
 ROOT_MARK = 246            # 246 = crear en bpffs algo con el nombre de un conjunto de los secretos (247 es EXEW_MARK)
 LEAD_GATE, LEAD_RELAY = 0, 1
 MAX_GONE = 64
@@ -2025,7 +2026,8 @@ def _sec_tail(tries_fd: int) -> list:
 
 def sec_open_program(off: dict, m: dict) -> bytes:
     """file_open: un fichero de `files` solo lo abre el gate registrado, o el relevo de una actualización (ni root, ni
-    pid 1, ni el guardián, ni con la ventana: nadie más los necesita)."""
+    pid 1, ni el guardián, ni con la ventana: nadie más los necesita). Lo negado se cuenta en `tries`, menos lo del
+    guardián registrado: al vigilar los ficheros del sistema, el núcleo le abre también estos."""
     return assemble([
         mov_reg(6, 1),
         ldx_dw(1, 6, 0),                       # file
@@ -2050,8 +2052,13 @@ def sec_open_program(off: dict, m: dict) -> bytes:
         "listed",
         # gatepin (revisión M5): el relevo de una actualización atiende las cuentas con esos secretos mientras no hay gate
         *_sec_who(off, m["who"], (ROLE_GATE, ROLE_RELAY), "allow"),
+        st_w(10, -12, ROLE_GUARD), ld_map_fd(1, m["who"]), mov_reg(2, 10), add_imm(2, -16),
+        call(HELPER_MAP_LOOKUP), ("jne_imm", 0, 0, "guard"),
         mov_imm(7, SECRET_MARK),
         *_sec_tail(m["tries"]),
+        "guard",
+        mov_imm(0, -EPERM),
+        exit_(),
     ])
 
 
@@ -4184,6 +4191,10 @@ class SelfGuard:
 # ── el conjunto fijado de los secretos del gate (verificación de 0c8abc4, punto 2) ─────────────────────────────────
 PIN_ROOT = "/sys/fs/bpf"
 PIN_PREFIX = "arx-sec-"  # bpffs no admite puntos en los nombres (EPERM)
+# 0.1.3 (actualiza): la 0.1.3rc1 creaba su conjunto con el nombre del último de sus mapas en vez del suyo. Es un
+# conjunto como los demás (se comprueba igual: programas, dueño y lo anotado por su gate); sin verlo, el que dejaba ese
+# gate parecía no tener directorio y nadie lo tomaba. Los nuevos nunca se llaman así
+RC1_SET_NAME = "progs"
 # nombre, tamaño de clave, de valor, máximo, nombre en el núcleo. Verificación de c0dbcc0 (alta, medido en 6.12): un
 # programa BPF escribe en un mapa a través de un descriptor de SOLO LECTURA (root lo pedía con OBJ_GET, con el gate
 # parado, y se apuntaba en `who` o borraba `files`/`occupied`). Esos mapas se crean con BPF_F_RDONLY_PROG: ningún
@@ -4297,13 +4308,25 @@ def trees_closed_to(path: str, me: tuple[int, int], roles: tuple[int, ...] = (RO
         return False
 
 
+def set_name_ok(name: str) -> bool:
+    """¿Es el nombre de un conjunto de Arx? arx-sec-<n>, o el que le ponía la 0.1.3rc1."""
+    num = name[len(PIN_PREFIX):] if name.startswith(PIN_PREFIX) else ""
+    return name == RC1_SET_NAME or (num.isascii() and num.isdigit())
+
+
+def _rc1_set(path: str) -> bool:
+    """Un directorio con ese nombre puede ser de otro programa: solo se mira si tiene dentro lo de un conjunto."""
+    return all(os.path.lexists(os.path.join(path, n)) for n in ("who", "occupied", "files", "ids"))
+
+
 def secret_sets(root: str | None = None) -> list[str]:
     """Los conjuntos fijados que hay (del más viejo al más nuevo). pinroot: en pin_root (sin `root`), solo si es un bpffs
     (pin_root_ok) y solo directorios de verdad de ese mismo bpffs (ni un enlace simbólico ni algo montado encima)."""
     real = root is None
     root = root or pin_root()
     try:
-        names = [n for n in os.listdir(root) if n.startswith(PIN_PREFIX)]
+        names = [n for n in os.listdir(root)
+                 if n.startswith(PIN_PREFIX) or (n == RC1_SET_NAME and _rc1_set(os.path.join(root, n)))]
     except OSError:
         return []
     if real and names:
@@ -4322,7 +4345,7 @@ def secret_sets(root: str | None = None) -> list[str]:
             if stat.S_ISDIR(st.st_mode) and st.st_dev == dev:
                 keep.append(n)
         names = keep
-    return [os.path.join(root, n) for n in sorted(names, key=lambda n: (len(n), n))]
+    return [os.path.join(root, n) for n in sorted(names, key=lambda n: (n != RC1_SET_NAME, len(n), n))]
 
 
 def anchor_key(kind: int, aux: int, aid: int) -> bytes:

@@ -18,6 +18,7 @@ import io  # noqa: E402
 import json  # noqa: E402
 import struct  # noqa: E402
 import sys  # noqa: E402
+import tempfile  # noqa: E402
 import unittest  # noqa: E402
 from unittest import mock  # noqa: E402
 
@@ -26,6 +27,17 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 from arx.modules import arxprog, bpflsm, gate, gaterelay, keepguard, modguard, selfprotect  # noqa: E402
 
 SET = "/sys/fs/bpf/arx-sec-77"
+
+
+def setUpModule():
+    """El estado del relevo (/run/arx/gate-relay.json) es del servidor: pasadas como root, estas pruebas dejaban ahí el
+    suyo y el Arx que se instalara después lo leía como el de una actualización de verdad."""
+    d = tempfile.TemporaryDirectory()
+    unittest.addModuleCleanup(d.cleanup)
+    for f in (gaterelay.read_state, gaterelay.write_state):
+        p = mock.patch.object(f, "__defaults__", (os.path.join(d.name, "gate-relay.json"),))
+        p.start()
+        unittest.addModuleCleanup(p.stop)
 
 
 class ByteVM:
@@ -1262,6 +1274,8 @@ class RelayFindings(unittest.TestCase):
     def test_left_without_handing_over(self):
         self.assertEqual(self.findings({"phase": "left", "why": "unlocked", "at": 1}), [("high", "relay_left")])
         self.assertEqual(self.findings({"phase": "left", "why": "remove", "at": 1}), [])
+        self.assertEqual(self.findings({"phase": "left", "why": "shutdown", "at": 1}), [],
+                         "el final de un apagado: tras un soft-reboot el fichero de /run sigue ahí")
 
     def test_no_proof_late_unguarded_failed(self):
         self.assertEqual(self.findings({"phase": "holding", "since": 1, "late": True, "unguarded": True,
@@ -1438,6 +1452,18 @@ class EverythingLoadedBeforeThePackageChanges(unittest.TestCase):
         with mock.patch.object(upgrade_permit, "transaction_packages", lambda strict=False: []), \
                 mock.patch.object(gaterelay, "final_shutdown", lambda: False):
             self.assertEqual(gaterelay.decide(mock.Mock(decide=lambda: "package")), "remove")
+
+
+class TheStateOfTheServer(unittest.TestCase):
+    def test_these_tests_do_not_touch_it(self):
+        def stamp():
+            try:
+                return os.stat(gaterelay.STATE).st_mtime_ns
+            except OSError:
+                return None
+        before = stamp()
+        gaterelay.write_state({"phase": "left", "why": "x"})
+        self.assertEqual((stamp(), gaterelay.read_state().get("why")), (before, "x"))
 
 
 class ModuleGuardWhileArxCreates(unittest.TestCase):
@@ -2476,6 +2502,25 @@ class Lab14InodeGenerationAndOrphans(unittest.TestCase):
         self.assertGreaterEqual(calls, 2, "una con la generación y otra sin ella (cgroupfs)")
         loads = [struct.unpack_from("<h", code, 8 * i + 2)[0] for i in range(len(code) // 8) if code[8 * i] == 0x61]
         self.assertIn(72, loads, "lee inode->i_generation")
+
+    def test_who_is_counted(self):
+        """Solo abren el gate y el relevo. Lo negado se cuenta, menos lo del guardián registrado: por su registro (pid,
+        papel y comienzo), no por su pid."""
+        off = {"group_leader": 8, "start": 16, "i_ino": 64, "i_sb": 40, "s_dev": 16, "f_inode": 32, "i_generation": 72}
+        m = {"who": 3, "files": 4, "tries": 8}
+        code, tick = bpflsm.sec_open_program(off, m), bpflsm.NSEC_PER_TICK
+        for role, pid, start, inode, want in (
+                (bpflsm.ROLE_GATE, 70, 500, 77, ("allow", 0)), (bpflsm.ROLE_RELAY, 70, 500, 77, ("allow", 0)),
+                (bpflsm.ROLE_GUARD, 70, 500, 77, ("deny", 0)), (bpflsm.ROLE_GUARD, 70, 501, 77, ("deny", 1)),
+                (bpflsm.ROLE_GUARD, 71, 500, 77, ("deny", 1)), (bpflsm.ROLE_GUARD, 71, 500, 78, ("allow", 0))):
+            tables = {"who": {bpflsm.who_key(70, role, 500): bytes(4)}, "files": {bpflsm.file_key(8, 77, 5): bytes(4)},
+                      "tries": {}}
+            vm = ByteVM(m, tables, {"who": 16, "files": 16, "tries": 8}, pid, task=(0x5000,))
+            for at, size, value in ((0x1000, 8, 0x2000), (0x2000 + 32, 8, 0x3000), (0x3000 + 64, 8, inode),
+                                    (0x3000 + 40, 8, 0x4000), (0x4000 + 16, 4, 8), (0x3000 + 72, 4, 5),
+                                    (0x5000 + 8, 8, 0x5000), (0x5000 + 16, 8, start * tick)):
+                vm.put(at, size, value)
+            self.assertEqual((vm.run(code, 0x1000), len(tables["tries"])), want, (role, pid, start, inode))
 
     def test_set_files_with_generation(self):
         k = _Maps()

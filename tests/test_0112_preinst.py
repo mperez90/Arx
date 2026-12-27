@@ -267,7 +267,13 @@ case "$1" in
       if [ -f "$FAKE/../etc/systemd/system/$u.d/50-arx-protect.conf" ]; then echo "refused $u" >> "$FAKE/calls"; exit 1; fi
       stop1 "$u"
     done ;;
-  start) for a in "$@"; do [ "$a" = start ] || echo active > "$FAKE/$(unit "$a").state"; done ;;
+  start)
+    for a in "$@"; do
+      [ "$a" = start ] && continue
+      u=$(unit "$a")
+      cat "$FAKE/$u.start.state" 2>/dev/null > "$FAKE/$u.state" || echo active > "$FAKE/$u.state"
+      [ ! -f "$FAKE/$u.start.rc" ] || exit "$(cat "$FAKE/$u.start.rc")"
+    done ;;
   disable)
     case "$*" in *--now*) for a in "$@"; do case "$a" in disable|--now) ;; *) stop1 "$(unit "$a")" ;; esac; done ;; esac ;;
 esac
@@ -280,6 +286,8 @@ case "$*" in
   "--version") echo "Arx 0.1.3"; exit 0 ;;
   "authorize-upgrade --check stop") [ -f "$FAKE/verdict.msg" ] && cat "$FAKE/verdict.msg" >&2
     exit "$(cat "$FAKE/verdict.rc" 2>/dev/null || echo 0)" ;;
+  "authorize-upgrade --check guardian"|"authorize-upgrade --check gate"|"authorize-upgrade --check gate-leaves")
+    exit "$(cat "$FAKE/registered.$3.rc" 2>/dev/null || echo 0)" ;;
   "service uninstall") exit "$(cat "$FAKE/uninstall.rc" 2>/dev/null || echo 0)" ;;
   "service refresh-maintenance") [ -f "$FAKE/refresh.msg" ] && cat "$FAKE/refresh.msg" >&2
     exit "$(cat "$FAKE/refresh.rc" 2>/dev/null || echo 0)" ;;
@@ -807,7 +815,7 @@ class TheSharedHelpers(unittest.TestCase):
         self.assertNotIn("`", helpers)
         self.assertEqual(deb_script("preinst").count("arx_unit_gone() {"), 1)
         self.assertEqual(rpm_scriptlet("pre", "post").count("arx_unit_gone() {"), 1)
-        self.assertEqual(read("packaging/build-rpm.sh").count("@ARX_PKG_STOP@\n"), 3)   # %pre, %preun y %triggerprein (B1)
+        self.assertEqual(read("packaging/build-rpm.sh").count("@ARX_PKG_STOP@\n"), 4)   # %pre, %post, %preun y %triggerprein (B1)
 
     def test_no_script_trusts_the_exit_code_of_a_stop(self):
         for text in (deb_script("preinst"), deb_script("prerm"), rpm_scriptlet("pre", "post"),

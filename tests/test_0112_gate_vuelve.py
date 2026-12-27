@@ -119,6 +119,46 @@ class AStopWithTheWindowLastsAsLongAsTheWindow(unittest.TestCase):
             self.assertFalse(selfprotect.window_return(start=lambda u: self.fail("ya está")))
         self.assertEqual(service.revive_due(run=lambda argv: 0), 0)       # en fallo, como siempre
 
+    def test_revive_leaves_what_a_living_gate_has_pinned(self):
+        """arx-revive suelta a quien esperaba solo sin gate: ni el de su unidad, ni otro registrado que siga vivo."""
+        from arx.modules import service, unithome
+        me, went = selfprotect._stat(os.getpid()) or (0, 1), []
+        who = {}
+        fd = os.open(os.devnull, os.O_RDONLY)
+        self.addCleanup(os.close, fd)
+        mine = {(os.getpid(), 1): (0, me[1])}
+        with mock.patch.object(unithome, "let_go", lambda **kw: went.append(kw) or 0), \
+                mock.patch.object(bpflsm, "secret_sets", lambda root=None: ["/s/arx-sec-1"]), \
+                mock.patch.object(bpflsm, "obj_get", lambda path, flags=0: os.dup(fd)), \
+                mock.patch.object(bpflsm, "map_items", lambda *a, **k: dict(who)), \
+                mock.patch.object(selfprotect, "_stat", lambda pid: mine.get((pid, 1))):
+            for main, entry, want in ((4242, None, 0), (None, (bpflsm.ROLE_GATE, me[1]), 0),
+                                      (None, (bpflsm.ROLE_GATE, me[1] + 1), 1), (None, (bpflsm.ROLE_GUARD, me[1]), 1),
+                                      (None, None, 1)):
+                who.clear(), went.clear()
+                if entry:
+                    who[bpflsm.who_key(os.getpid(), *entry)] = bytes(4)
+                with mock.patch.object(selfprotect, "_systemd_main", lambda unit: main):
+                    service.revive_due(run=lambda argv: 1)
+                self.assertEqual(len(went), want, (main, entry))
+        self.assertEqual(went, [{"late": True}])
+
+    def test_a_new_guard_waits_until_the_gate_knows_it(self):
+        from arx.modules import knownunits
+        t, gate, known = knownunits.Teller(), [True], [False]
+        with mock.patch.object(selfprotect, "gate_in_place", lambda: gate[0]), \
+                mock.patch.object(selfprotect, "registered_as", lambda pid, role: known[0]
+                                  and (pid, role) == (os.getpid(), bpflsm.ROLE_GUARD)):
+            self.assertFalse(t._known(100.0))
+            known[0] = True
+            self.assertTrue(t._known(110.0))
+            known[0] = False
+            self.assertTrue(t._known(120.0))                    # ya lo conocía: el gate que venga también
+            t = knownunits.Teller()
+            self.assertEqual([t._known(100.0), t._known(100.0 + knownunits.KNOWN_S)], [False, True])
+            gate[0] = False
+            self.assertTrue(knownunits.Teller()._known(100.0))
+
 
 class OnlyStartsThatDieBeforeReadyCount(unittest.TestCase):
     def setUp(self):

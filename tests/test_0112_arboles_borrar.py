@@ -28,6 +28,73 @@ from _cuentas_fake import CLI, GUARD, KEY, _Gate  # noqa: E402
 import _fakeproc  # noqa: E402,F401  (pids inventados: su /proc, simulado)
 
 
+class WhatTheGuardThatLeavesDoesNotWrite(_Gate):
+    """El guardián que se va deja su registro en los conjuntos fijados antes de terminar: desde ese momento, lo que solo
+    escriben él y el gate se lo deja al siguiente."""
+    def setUp(self):
+        super().setUp()
+        self.addCleanup(treeops._left.__setitem__, 0, treeops._left[0])
+        self.addCleanup(treeops._known.__setitem__, 0, treeops._known[0])
+        self.seen = config.state_dir() / selfprotect.GATE_SEEN
+
+    def test_before_leaving_it_writes_and_after_it_does_not_try(self):
+        config.write_json(self.seen, {"started": 1})
+        treeops.leaving()
+        with mock.patch.object(treeops, "_shut", lambda: True), mock.patch.object(os, "replace") as put:
+            with self.assertRaises(config.NotYet):
+                config.write_json(self.seen, {"started": 2})
+            put.assert_not_called()
+        self.assertEqual(config.read_json(self.seen, None), {"started": 1})
+
+    def test_what_an_order_may_write_it_still_writes(self):
+        treeops.leaving()
+        with mock.patch.object(treeops, "_shut", lambda: True):
+            config.write_json(config.state_dir() / "baseline.json", {"a": 1})
+            config.write_json(config.state_dir() / "baseline.json", {"a": 2})
+        self.assertEqual(config.read_json(config.state_dir() / "baseline.json", None), {"a": 2})
+
+    def test_with_nothing_guarding_the_trees_it_writes(self):
+        config.write_json(self.seen, {"started": 1})
+        treeops.leaving()
+        with mock.patch.object(treeops, "_shut", lambda: False):
+            config.write_json(self.seen, {"started": 2})
+        self.assertEqual(config.read_json(self.seen, None), {"started": 2})
+
+    def test_another_process_is_not_the_one_that_left(self):
+        config.write_json(self.seen, {"started": 1})
+        treeops._left[0] = os.getpid() + 1
+        with mock.patch.object(treeops, "_shut", lambda: True):
+            config.write_json(self.seen, {"started": 2})
+        self.assertEqual(config.read_json(self.seen, None), {"started": 2})
+
+    def test_it_no_longer_tidies_the_state(self):
+        with mock.patch.object(config, "in_service", lambda: True):
+            self.assertTrue(treeops.may_tidy())
+            treeops.leaving()
+            self.assertFalse(treeops.may_tidy())
+
+    def test_a_write_in_progress_ends_before_it_leaves(self):
+        import threading
+        inside, order = threading.Event(), []
+        real = os.replace
+
+        def slow(a, b):
+            inside.set()
+            time.sleep(0.3)
+            real(a, b)
+            order.append("escrito")
+        with mock.patch.object(os, "replace", slow):
+            t = threading.Thread(target=config.write_json, args=(self.seen, {"started": 3}))
+            t.start()
+            self.assertTrue(inside.wait(5))
+            treeops.leaving()
+            order.append("fuera")
+            t.join(5)
+        self.assertEqual(order, ["escrito", "fuera"])
+        self.assertTrue(config._WRITE_STRIPES[0].acquire(timeout=1))      # y no deja nada cerrado
+        config._WRITE_STRIPES[0].release()
+
+
 class ThePlacesOfArx(_Gate):
     def test_the_trees_their_units_and_what_has_no_sealed_copy(self):
         state, cfg = config.state_dir(), config.config_dir()

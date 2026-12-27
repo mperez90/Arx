@@ -14,7 +14,7 @@ from arx.modules.bpflsm import (  # noqa: F401
     _tree_granted, add_imm, and_imm, assemble, atomic_add_dw, call, div_imm, exit_, ld_map_fd, ldx_dw, ldx_w, mov_imm,
     mov_reg, one_target, rsh_imm, st_dw, st_w, stx_dw, stx_w, tree_code_program, tree_rename_program, tree_trunc_program,
     tree_unlink_program)
-from arx.modules.bpflsm import SEC_PROGRAMS
+from arx.modules.bpflsm import SEC_PROGRAMS, sec_open_program
 from arx.modules.bpflsm import _sec_tail as _sec_tail_now
 
 
@@ -607,6 +607,66 @@ def _v_open_0f8ed0e5(off: dict, m: dict) -> bytes:
     ])
 
 
+def _v_open_4ff3c0ec(off: dict, m: dict) -> bytes:
+    """El open de 0.1.3rc1 (variante 4ff3c0ec): lo del guardián registrado también se cuenta en `tries`."""
+    return assemble([
+        mov_reg(6, 1),
+        ldx_dw(1, 6, 0),                       # file
+        ldx_dw(2, 1, off["f_inode"]),
+        ("jeq_imm", 2, 0, "allow"),
+        ldx_dw(8, 2, off["i_ino"]),
+        stx_dw(10, 8, -40),
+        ldx_dw(3, 2, off["i_sb"]),
+        ldx_w(9, 3, off["s_dev"]),
+        stx_w(10, 9, -32),
+        ldx_w(4, 2, off["i_generation"]),
+        stx_w(10, 4, -28),
+        ld_map_fd(1, m["files"]),
+        mov_reg(2, 10), add_imm(2, -40),
+        call(HELPER_MAP_LOOKUP),
+        ("jne_imm", 0, 0, "listed"),
+        st_w(10, -28, 0),
+        ld_map_fd(1, m["files"]),
+        mov_reg(2, 10), add_imm(2, -40),
+        call(HELPER_MAP_LOOKUP),
+        ("jeq_imm", 0, 0, "allow"),
+        "listed",
+        *_sec_who(off, m["who"], (ROLE_GATE, ROLE_RELAY), "allow"),
+        mov_imm(7, SECRET_MARK),
+        *_sec_tail_4(m["tries"]),
+    ])
+
+
+def _v_open_c21920dc(off: dict, m: dict) -> bytes:
+    """El open de los esquemas 12 y 13 (variante c21920dc): como el de 0.1.3rc1, con lo negado apuntado por destino."""
+    return assemble([
+        mov_reg(6, 1),
+        ldx_dw(1, 6, 0),                       # file
+        ldx_dw(2, 1, off["f_inode"]),
+        ("jeq_imm", 2, 0, "allow"),
+        ldx_dw(8, 2, off["i_ino"]),
+        stx_dw(10, 8, -40),
+        ldx_dw(3, 2, off["i_sb"]),
+        ldx_w(9, 3, off["s_dev"]),
+        stx_w(10, 9, -32),
+        ldx_w(4, 2, off["i_generation"]),
+        stx_w(10, 4, -28),
+        ld_map_fd(1, m["files"]),
+        mov_reg(2, 10), add_imm(2, -40),
+        call(HELPER_MAP_LOOKUP),
+        ("jne_imm", 0, 0, "listed"),
+        st_w(10, -28, 0),
+        ld_map_fd(1, m["files"]),
+        mov_reg(2, 10), add_imm(2, -40),
+        call(HELPER_MAP_LOOKUP),
+        ("jeq_imm", 0, 0, "allow"),
+        "listed",
+        *_sec_who(off, m["who"], (ROLE_GATE, ROLE_RELAY), "allow"),
+        mov_imm(7, SECRET_MARK),
+        *_sec_tail_now(m["tries"]),
+    ])
+
+
 def _v_kill_b5114a90(off: dict, m: dict) -> bytes:
     """El kill del esquema 4 hasta 77904260 (variante b5114a90)."""
     return assemble([
@@ -705,11 +765,11 @@ OLD_BUILDS = {
     "l_free": (_v_free_2c8f2019, _v_free_238f02b5,),
     "l_ptrace": (_v_ptrace_a2d824ca, _v_ptrace_7340bf5a,),
     "l_kill": (_v_kill_21fb7237, _v_kill_b5114a90, _v_kill_bc1302a5,),
-    "l_ioctl": (_v_open_ce9c4381, _v_open_24807a19, _v_open_0f8ed0e5,),
-    "l_ioctl32": (_v_open_24807a19, _v_open_0f8ed0e5,),
-    "l_lock": (_v_open_ce9c4381, _v_open_24807a19, _v_open_0f8ed0e5,),
+    "l_ioctl": (_v_open_ce9c4381, _v_open_24807a19, _v_open_0f8ed0e5, _v_open_4ff3c0ec, _v_open_c21920dc),
+    "l_ioctl32": (_v_open_24807a19, _v_open_0f8ed0e5, _v_open_4ff3c0ec, _v_open_c21920dc),
+    "l_lock": (_v_open_ce9c4381, _v_open_24807a19, _v_open_0f8ed0e5, _v_open_4ff3c0ec, _v_open_c21920dc),
     "l_map": (_v_map_047bf4da, _v_map_25536b52, _v_map_3ff39c5a, _v_map_7a8e1e6b, _v_map_97b756e2, _v_map_f811ca94,),
-    "l_open": (_v_open_ce9c4381, _v_open_c5c46f5e, _v_open_24807a19, _v_open_0f8ed0e5,),
+    "l_open": (_v_open_ce9c4381, _v_open_c5c46f5e, _v_open_24807a19, _v_open_0f8ed0e5, _v_open_4ff3c0ec, _v_open_c21920dc),
     "l_rename": (_v_pin_1054d671, _v_pin_40243182, _v_pin_c7b24251, _v_rename_082b6510,),
     "l_umount": (_v_umount_af1a6ffb, _v_umount_1d745d7d, _v_umount_a7892f18,),
     "l_unlink": (_v_pin_40243182, _v_pin_c7b24251, _v_pin_1054d671,),
@@ -750,6 +810,8 @@ DIGESTS = {
     "_v_pin_c7b24251": "c7b24251",
     "_v_umount_1d745d7d": "1d745d7d",
     "_v_open_0f8ed0e5": "0f8ed0e5",
+    "_v_open_4ff3c0ec": "4ff3c0ec",
+    "_v_open_c21920dc": "c21920dc",
     "_v_kill_b5114a90": "b5114a90",
     "_v_kill_bc1302a5": "bc1302a5",
     "_v_ptrace_7340bf5a": "7340bf5a",
@@ -782,4 +844,6 @@ def schema_11(link: str) -> tuple:
     return (_SCHEMA_11[link],) if link in _SCHEMA_11 else ()
 
 
-_SCHEMA_11 = {link: one_target()(build) for _hook, link, build, _name in SEC_PROGRAMS if link in SCHEMA_11}
+# el de abrir cambió en el esquema 14: el de entonces sale del de los esquemas 12 y 13
+_SCHEMA_11 = {link: one_target()(_v_open_c21920dc if build is sec_open_program else build)
+              for _hook, link, build, _name in SEC_PROGRAMS if link in SCHEMA_11}

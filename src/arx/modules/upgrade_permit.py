@@ -518,6 +518,10 @@ def _check(what: str, to: str | None, now: float | None, background: bool = Fals
         return False, tr("arx: {d}. Arx's gate answers, but it has no accounts and this server had them, and without them "
                          "nobody gives a permit. Get them back with  sudo arx setup  (it asks for the 12 words of the "
                          "superadmin, or says how to start over) and ask for the permit again", d=detail)
+    if _gate_of_before(what, to, ask):
+        return False, tr("arx: {d}. The gate that is running is the one of the version before, and it cannot say whether "
+                         "there is a permit: finish the update first ({cmd}) and ask for the permit again", d=detail,
+                         cmd="sudo arx protect unlock && sudo systemctl restart arx-gate")
     if silent:
         return False, tr("arx: {d}. Arx's gate is not answering, and it is the one that holds the permits: fix it "
                          "({cmd}) and ask for the permit again", d=detail, cmd=accounts.gate_fix())
@@ -531,6 +535,16 @@ def _gate_without_accounts(what: str, to: str | None, ask=None) -> bool:
     from arx.modules import selfprotect
     r = (ask or selfprotect.ask_relaying)({"op": "permit_check", "what": what, "to": to})
     return isinstance(r, dict) and r.get("accounts") is False
+
+
+def _gate_of_before(what: str, to: str | None, ask=None) -> bool:
+    """¿Contesta el gate a su estado y a esto no? Es el de la versión anterior con el paquete ya cambiado: lo que tenía
+    por cargar para contestar ya no está en el archivo (gaterelay.hold_archive, en los de ahora). Se arregla
+    acabando la actualización, no con otro permiso."""
+    from arx.modules import selfprotect
+    if ask is not None or selfprotect.ask_relaying({"op": "permit_check", "what": what, "to": to}) is not None:
+        return False
+    return isinstance(selfprotect.ask_gate({"op": "status"}, timeout=5.0), dict)
 
 
 def _record(kind: str, sev: str, detail: str, **extra) -> None:

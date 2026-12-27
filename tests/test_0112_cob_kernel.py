@@ -1455,7 +1455,8 @@ class Audit(unittest.TestCase):
         self.assertEqual([f["sev"] for f in got], ["med"])
 
     def test_the_rules_and_their_presence(self):
-        rules = kcover.audit_rules("b64")
+        with mock.patch.object(kcover, "ptrace_lsm", lambda: False):   # sin lo que diga el gate de este equipo
+            rules = kcover.audit_rules("b64")
         self.assertEqual({r[-1] for r in rules}, {kcover.AUDIT_PROCMEM, kcover.AUDIT_USERNS})
         listed = "-a always,exit -F arch=b64 -S process_vm_readv -F success=1 -F key=arx_procmem"
         self.assertTrue(kcover.rule_present(rules[0], listed))

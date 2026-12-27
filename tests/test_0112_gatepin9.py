@@ -436,6 +436,8 @@ class EarlierProgramsAreKnown(unittest.TestCase):
             self.assertTrue(bpflsm.old_builds(link), link)
         self.assertIn(h._v_open_ce9c4381, bpflsm.old_builds("l_open"), "el open del esquema 1, con relevo")
         self.assertIn(h._v_open_c5c46f5e, bpflsm.old_builds("l_open"), "y el de release")
+        for link in ("l_open", "l_ioctl", "l_ioctl32", "l_lock"):
+            self.assertIn(h._v_open_4ff3c0ec, bpflsm.old_builds(link), "el de 0.1.3rc1")
         off = {**h.DIGEST_OFF, "s_magic": 20, "d_name": 21, "qstr_name": 22, "p_dentry": 23, "d_parent": 24, "pid": 25,
                "real_parent": 26, "f_path": 27, "f_mode": 28, "ia_valid": 29, "setattr_dentry": 1,
                "m_mnt": 30, "m_id": 31, "m_group": 32, "m_parent": 33,

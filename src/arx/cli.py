@@ -281,6 +281,26 @@ def cmd_authorize_upgrade(args: argparse.Namespace) -> int:
             up._say("⚠ Arx: " + f["detail"] + ". " + f["why"], True)
             print("arx: " + f["detail"], file=sys.stderr)
         return 0
+    if args.check in ("guardian", "gate", "gate-runs"):
+        # 0.1.3: el guion del paquete, al relevar al gate: ¿está en marcha y consta en el conjunto? Espera por dentro.
+        # 4: el guardián está, y el gate que hay no consta: no tiene nada que pasar («gate-runs»: que siga en marcha)
+        import sys
+        from arx.modules import selfprotect
+        missing = selfprotect.wait_registered("arx.service" if args.check == "guardian" else "arx-gate.service",
+                                              in_set=args.check != "gate-runs")
+        if missing == selfprotect.NOT_HELD:
+            return 4
+        if missing:
+            print("arx: " + missing, file=sys.stderr)
+        return 1 if missing else 0
+    if args.check == "gate-leaves":
+        # 0.1.3: antes de pedir al gate que se vaya, lo que contestaría: lo que va a negar no se le pide
+        import sys
+        from arx.modules import selfprotect
+        why = selfprotect.gate_would_stay()
+        if why:
+            print("arx: " + why, file=sys.stderr)
+        return 1 if why else 0
     if args.check == "stop":
         # 0.1.2: lo que decidiría el guardián en marcha si el paquete que se instala ahora le pidiera parar (el preinst
         # y el %pre lo preguntan antes de parar nada). 3 = lo negaría; 1 = no se pudo saber (el paquete sigue y el
@@ -1439,7 +1459,8 @@ def build_parser(only: str | None = None) -> argparse.ArgumentParser:
     p_aup.add_argument("--to", default=None, help=tr("the exact older version to go back to, or the installed one to "
                                                       "install it again"))
     p_aup.add_argument("--remove", action="store_true", help=tr("allow removing Arx"))
-    p_aup.add_argument("--check", choices=["upgrade", "remove", "stop", "scripts", "step", "opened", "after"], default=None,
+    p_aup.add_argument("--check", choices=["upgrade", "remove", "stop", "scripts", "step", "opened", "after", "guardian",
+                                             "gate", "gate-runs", "gate-leaves"], default=None,
                        help=tr("for the package scripts: exit 0 if it is allowed"))
     p_aup.add_argument("--file", default=None, help=argparse.SUPPRESS)   # L3-5: el paquete que se va a instalar
     p_aup.add_argument("--mark-refused", action="store_true", help=argparse.SUPPRESS)   # B1: el prerm de una bajada
@@ -1836,7 +1857,8 @@ def entry() -> None:
     """Punto de entrada del zipapp: su __main__ ignora lo que devuelve la función llamada, y
     `arx` terminaría siempre en 0 (un informe alterado "pasaría" para cualquier script)."""
     atexit.register(_settle_objects)   # antes que nada de lo que registre la orden: así corre después de ello
-    from arx import state_migrate
+    from arx import hostns, state_migrate
+    hostns.join()                            # los guiones de un paquete pueden correr apartados del servidor (rpm)
     if sys.argv[1:2] == ["migrate-state"]:   # el postinst, antes de cualquier otra orden (U1)
         raise SystemExit(state_migrate.command())
     state_migrate.ensure()                   # y cualquier proceso como root, una vez por versión, antes de leer nada

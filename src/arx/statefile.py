@@ -416,7 +416,7 @@ def outside(filename: str) -> str | None:
 # los recorridos de Arx no los abren. Se reconocen por su inodo, sea cual sea la ruta por la que se llegue.
 _GUARDED = tuple(e for e in _ENTRIES if e.kernel_guarded)
 # Solo los nombres que escribe Arx (revisión B5): los dos ficheros, el apartado con el nombre de su conjunto fijado
-# (gate-totp.json.locked-arx-sec-<ns>: bpflsm.PIN_PREFIX) y sus escrituras a medio hacer, las del gate y tpmseal
+# (gate-totp.json.locked-arx-sec-<ns>: bpflsm.set_name_ok) y sus escrituras a medio hacer, las del gate y tpmseal
 # (.<nombre>.<pid>.tmp y .old) y las de config.write_json (.<nombre>.<pid>.<8 hex>.tmp)
 # 0.1.2 (gatesign): y las llaves de Arx que tiene el gate (witness.key, node.key, node.x25519, logchain.key,
 # logchain.sign, logchain.tree) con sus escrituras a medio hacer: las de ahora (.<nombre>.<16 hex>.tmp de gatesign._create_hex y
@@ -426,7 +426,7 @@ _GUARDED = tuple(e for e in _ENTRIES if e.kernel_guarded)
 KEY_TEMP_RE = (r"\.(?:witness\.key|node\.key|node\.x25519|logchain\.(?:key|sign|tree))\.(?:[0-9a-f]{16}|[0-9]+)"
                r"\.(?:tmp|new)|\.arx-orphan\.[0-9a-f]{16}")
 KEY_TEMP = re.compile(r"^(?:" + KEY_TEMP_RE + r")$")
-_GUARDED_NAME = re.compile(r"^(?:gate-totp\.json(?:\.locked-arx-sec-\d+)?|tpm-auth\.key|witness\.key|node\.key|"
+_GUARDED_NAME = re.compile(r"^(?:gate-totp\.json(?:\.locked-(?:arx-sec-[0-9]+|progs))?|tpm-auth\.key|witness\.key|node\.key|"
                            r"node\.x25519|logchain\.(?:key|sign|tree)|"
                            r"\.(?:gate-totp\.json|tpm-auth\.key|witness\.key|node\.key|node\.x25519)\.\d+"
                            r"(?:\.[0-9a-f]{8})?"
@@ -435,7 +435,7 @@ _GUARDED_NAME = re.compile(r"^(?:gate-totp\.json(?:\.locked-arx-sec-\d+)?|tpm-au
 
 def _guarded_name(filename: str) -> bool:
     """¿Es uno de ellos, o su escritura a medio hacer?"""
-    return bool(_GUARDED_NAME.match(filename))
+    return bool(_GUARDED_NAME.fullmatch(filename))
 
 
 def kernel_guarded_ids() -> set[tuple[int, int]]:

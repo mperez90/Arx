@@ -25,6 +25,7 @@ REVIEWED = {
     "modules.selfprotect:_in_force_cache": "lo avalado por el gate, por la firma de config.json y su generación; sin "
                                            "respuesta se reintenta con espera creciente y no se guarda nada",
     "modules.selfprotect:_unit_code_seen": KEYED,
+    "modules.selfprotect:_limits_seen": KEYED,
     "modules.doors:_cache": KEYED,
     "modules.profile:_kind_cache": "cómo está hecha una instancia, solo la que systemd contestó; la que no, falta",
     "modules.tablewatch:_seen": STATE,
@@ -101,6 +102,7 @@ REVIEWED = {
     "modules.selfprotect:_gate_seen": STATE,
     "modules.selfprotect:_identity_seen": STATE,
     "modules.selfprotect:_jobs_seen": STATE,
+    "modules.selfprotect:_late_seen": STATE,
     "modules.selfprotect:_main_cache": KEYED,
     "modules.selfprotect:_mains_seen": STATE,
     "modules.selfprotect:_memory": STATE,
@@ -142,6 +144,7 @@ RULE_EXCEPTIONS = {
     "modules.selfprotect:_in_force_cache:client_in_force": "desde cuándo va sin nada avalado, no una respuesta",
     "modules.selfprotect:_gate_seen:gate_restart_findings": "el estado de lo avisado del gate",
     "modules.selfprotect:_gate_seen:secrets_handover": "el estado del traspaso de los secretos",
+    "modules.selfprotect:_late_seen:_seen_late": "a quién se admitió ya una vez, y cuándo",
     "modules.selfprotect:_memory:lock_memory": "si este proceso pudo fijar su memoria (mlock): su estado",
     "modules.sensors:_audit_seen:_audit_poll": "la marca de lo leído, vaciada antes de leer: sin ella se vuelve a leer",
     "modules.sensors:_drift_seen:_container_scan_now": "el estado de lo visto de un contenedor",
