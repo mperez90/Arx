@@ -11,6 +11,7 @@ import mmap  # noqa: E402
 import shutil  # noqa: E402
 import sys  # noqa: E402
 import tempfile  # noqa: E402
+import threading  # noqa: E402
 import time  # noqa: E402
 import unittest  # noqa: E402
 from unittest import mock  # noqa: E402
@@ -19,7 +20,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
 from arx import cgroupfs, config  # noqa: E402
 from arx.modules import actionlog, canaryops, dnsearly, dnstunnel, events, gatecalm, kdumpid, modguard, peerid  # noqa: E402
-from arx.modules import pkgstory, pkgtx, sweepcache  # noqa: E402
+from arx.modules import pkgdb, pkgstory, pkgtx, provenance, sweepcache  # noqa: E402
 from arx.modules import selfprotect, statsig, sweepwatch, tpmusers, users, vitals  # noqa: E402
 from arx.modules.response import blocking  # noqa: E402
 
@@ -391,6 +392,166 @@ class ThePlacesOfArx(Tmp):
         self.table = None
         config._raw_away(), config._raw_away()
         self.assertEqual(len(self.asked), 2)
+
+
+class TheWayToThePlaces(Tmp):
+    def test_what_they_share_is_looked_at_once(self):
+        for name in ("a/x", "a/y"):
+            os.makedirs(os.path.join(self.d, name))
+        looked, real = [], os.lstat
+        with mock.patch.object(config.os, "lstat", lambda p, **k: looked.append(p) or real(p, **k)):
+            stood = {}
+            got = [config._route(os.path.join(self.d, n), stood) for n in ("a/x", "a/y", "a/x")]
+            self.assertEqual(looked.count(os.path.join(self.d, "a")), 1)
+            self.assertEqual(got[0], got[2])
+            self.assertNotEqual(got[0], got[1])
+            self.assertEqual(got[0][1:], got[1][1:])
+            self.assertEqual(got, [config._route(os.path.join(self.d, n)) for n in ("a/x", "a/y", "a/x")])
+            self.assertGreater(looked.count(os.path.join(self.d, "a")), 1, "sin recuerdo, cada vez")
+
+    def test_a_link_or_a_hole_in_the_way(self):
+        os.makedirs(os.path.join(self.d, "a/x"))
+        os.symlink("a", os.path.join(self.d, "b"))
+        for name in ("b/x", "c/x", "a/z"):
+            self.assertIsNone(config._route(os.path.join(self.d, name), {}), name)
+
+    def test_each_look_starts_afresh(self):
+        homes = [os.path.join(self.d, n) for n in ("a/x", "a/y")]
+        for h in homes:
+            os.makedirs(h)
+        self.patch(config, "mount_table", lambda info=None: self.__dict__.setdefault("table", [{"point": "/"}]))
+        self.patch(config, "inner_foreign", lambda path, table, **k: [])
+        self.patch(config, "_fs_id", lambda p: {"id": 1})
+        same = [True]
+        self.patch(config, "_same_place", lambda got, want: same[0])
+        self.patch(config, "_places", {**config._places, "ref": {h: {"id": 1} for h in homes}})
+        self.patch(config, "_in_place", {})
+        self.assertEqual(config._raw_away(), [])
+        os.rename(self.d + "/a", self.d + "/a2")
+        for h in homes:
+            os.makedirs(h)
+        same[0] = False
+        self.assertEqual(config._raw_away(), homes)
+
+
+class TheThreadsThatWaitForAFile(Tmp):
+    """`Bell`: de quien espera a que cambie un fichero."""
+
+    def bell(self, *paths):
+        if LINUX:
+            fs = config.mount_at(self.d)[0]["fstype"]
+            self.patch(sweepwatch, "LOCAL_FS", sweepwatch.LOCAL_FS | {fs})
+        self.patch(sweepwatch, "STORES", ("/nada/",))
+        b = sweepwatch.Bell(lambda: paths)
+        self.addCleanup(b.close)
+        return b
+
+    def test_without_a_watch_nobody_waits(self):
+        b = sweepwatch.Bell(lambda: [self.d], libc=False)
+        b.libc = None
+        self.assertFalse(b.arm())
+        t = time.monotonic()
+        self.assertFalse(b.wait(5))
+        self.assertLess(time.monotonic() - t, 1)
+
+    @unittest.skipUnless(LINUX, "Linux")
+    def test_a_file_that_is_not_there_or_not_local(self):
+        self.assertFalse(self.bell(self.d + "/no").arm())
+        f = self.put("f")
+        b = self.bell(f)
+        self.patch(sweepwatch, "LOCAL_FS", frozenset())
+        self.assertFalse(b.arm())
+        self.patch(sweepwatch, "LOCAL_FS", frozenset({config.mount_at(self.d)[0]["fstype"]}))
+        self.assertFalse(b.arm(), "no se intenta en cada vuelta")
+        with mock.patch.object(sweepwatch.time, "monotonic", lambda t=time.monotonic(): t + sweepwatch.BELL_AGAIN_S + 1):
+            self.assertTrue(b.arm())
+
+    @unittest.skipUnless(LINUX, "Linux")
+    def test_every_change_wakes_and_the_next_one_too(self):
+        f = self.put("f")
+        sub = os.path.join(self.d, "updates")
+        os.mkdir(sub)
+        b = self.bell(f, sub)
+
+        def replace():
+            os.rename(self.put("g", "y"), f)
+        for what in (replace, replace, lambda: self.put("f", "z"), lambda: os.chmod(f, 0o600),
+                     lambda: self.put("updates/0001"), lambda: os.unlink(sub + "/0001")):
+            self.assertTrue(b.arm())
+            b._again = 0.0
+            what()          # antes de esperar: ya está avisado
+            t = time.monotonic()
+            self.assertTrue(b.wait(20))
+            self.assertLess(time.monotonic() - t, 5)
+            self.assertEqual(b.fd, -1, "el fichero puede ser ya otro")
+        self.assertTrue(b.arm())
+        self.put("otro")
+        t = time.monotonic()
+        self.assertTrue(b.wait(0.3), "sin aviso, al pasar el plazo")
+        self.assertGreater(time.monotonic() - t, 0.25)
+        self.assertGreaterEqual(b.fd, 0)
+
+    @unittest.skipUnless(LINUX, "Linux")
+    def test_a_request_to_the_guardian_wakes_it(self):
+        self.bell()
+        self.patch(canaryops, "_path", lambda: sweepwatch.os.path.join(self.d, "ops.json"))
+        self.patch(canaryops, "_prune", lambda ws, now: [])
+        self.patch(canaryops, "POLL_S", 0.05)
+        self.patch(canaryops, "IDLE_S", 30.0)
+        served, looks = threading.Event(), []
+        real = canaryops._stamp
+        self.patch(canaryops, "_stamp", lambda: looks.append(1) or real())
+        self.patch(canaryops, "_claim_all", lambda: served.set() or [])
+        config.write_json(canaryops._path(), {"requests": []})
+        stop = canaryops.serve(lambda op, args: (0, []), _stop_for_tests=True)
+        self.addCleanup(stop)
+        self.assertTrue(served.wait(5))
+        time.sleep(0.5)
+        quiet = len(looks)
+        time.sleep(1)
+        self.assertEqual(len(looks), quiet, "sin peticiones no se mira")
+        served.clear()
+        config.write_json(canaryops._path(), {"requests": [{"id": "x"}]})
+        self.assertTrue(served.wait(5))
+
+    def test_the_watch_of_dpkg_waits_only_when_it_is_quiet(self):
+        """Con la base recién escrita (sin generación) o con un fallo se mira al segundo; tranquila, cuando avise."""
+        gens = ["g1", None, OSError(), "g2", "g3"]
+        did, stop = [], threading.Event()
+
+        class Bell:
+            armed = True
+
+            def __init__(self, paths):
+                assert paths is pkgdb.generation_paths
+
+            def arm(self):
+                did.append("arm")
+
+            def wait(self, s):
+                did.append(("wait", s))
+                if len(gens) == 1:
+                    return False     # donde no se puede vigilar
+                return True
+
+        def generation():
+            g = gens.pop(0)
+            if not gens:
+                stop.set()
+            if isinstance(g, OSError):
+                raise g
+            return g
+        self.patch(sweepwatch, "Bell", Bell)
+        self.patch(pkgdb, "backend", lambda: "dpkg")
+        self.patch(pkgdb, "generation", generation)
+        self.patch(provenance, "_pkg_mark", lambda p: None)
+
+        def slept(s):
+            did.append(("sleep", s))
+        with mock.patch.object(selfprotect.time, "sleep", slept):
+            selfprotect.guardian_tpm_watch(stop, sleep=slept, tpm=False)
+        idle, one = ("wait", selfprotect.TPM_IDLE_S), ("sleep", selfprotect.TPM_WATCH_S)
+        self.assertEqual(did, ["arm", idle, "arm", one, "arm", one, "arm", idle, one, "arm", idle])
 
 
 class TheRunsOfPackages(Tmp):

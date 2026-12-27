@@ -154,6 +154,11 @@ def generation() -> str | None:
     return _dpkg_generation()
 
 
+def generation_paths() -> list[str]:
+    """Los ficheros de los que sale `generation()` en un host dpkg."""
+    return [str(STATUS), str(UPDATES), str(DIVERSIONS)]
+
+
 def _dpkg_generation() -> str | None:
     """Identidad de la base de dpkg, o None si no se puede asegurar (entonces nada se guarda).
 

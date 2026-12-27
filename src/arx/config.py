@@ -1271,11 +1271,11 @@ def _raw_away() -> list[str]:
     if not ref:
         return []
     table = mount_table()
-    away = []
+    away, stood = [], {}   # (los directorios de Arx comparten casi todo el camino: cada uno se mira una vez por llamada)
     for path, want in ref.items():
         if not isinstance(want, dict):
             continue
-        route = _route(path) if table is not None else None   # (después de la tabla: lo que cambie entre medias se ve luego)
+        route = _route(path, stood) if table is not None else None   # (después de la tabla: lo que cambie entre medias se ve luego)
         seen = _in_place.get(path)
         if route is not None and seen is not None and seen[0] is table and seen[1] is want and seen[2] == route:
             continue
@@ -1293,22 +1293,24 @@ def _raw_away() -> list[str]:
 _in_place: dict = {}
 
 
-def _route(path) -> tuple | None:
-    """Los directorios por los que se llega a `path`, de la raíz a él: (dispositivo, inodo) de cada uno. None si alguno
-    falta, es un enlace o no se puede mirar."""
-    p, out = os.path.normpath(os.path.abspath(str(path))), []
-    while True:
-        try:
-            st = os.lstat(p)
-        except (OSError, ValueError):
-            return None
-        if not stat.S_ISDIR(st.st_mode):
-            return None
-        out.append((st.st_dev, st.st_ino))
+def _route(path, stood: dict | None = None) -> tuple | None:
+    """Los directorios por los que se llega a `path`, de él a la raíz: (dispositivo, inodo) de cada uno. None si alguno
+    falta, es un enlace o no se puede mirar. `stood`: lo que ya se miró en esta misma llamada."""
+    p = os.path.normpath(os.path.abspath(str(path)))
+    if stood is not None and p in stood:
+        return stood[p]
+    got = None
+    try:
+        st = os.lstat(p)
+    except (OSError, ValueError):
+        st = None
+    if st is not None and stat.S_ISDIR(st.st_mode):
         parent = os.path.dirname(p)
-        if parent == p:
-            return tuple(out)
-        p = parent
+        rest = () if parent == p else _route(parent, stood)
+        got = None if rest is None else ((st.st_dev, st.st_ino), *rest)
+    if stood is not None:
+        stood[p] = got
+    return got
 
 
 # lo montado dentro de un directorio de Arx que /etc/fstab declara ahí (fstab_matches: su origen y su tipo): es de este

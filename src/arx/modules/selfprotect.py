@@ -20746,6 +20746,7 @@ def _drop_set_hold(path: str) -> None:
 
 
 TPM_WATCH_S = 1.0           # el vigía del guardián mira las listas de dpkg de los paquetes del TPM cada esto
+TPM_IDLE_S = 5.0            # sin TPM lo despierta el aviso de la base de dpkg; sin aviso, la mira cada esto
 TPM_OWNERS_EVERY_S = 300.0  # y qué paquetes son cada esto (y en cuanto cambia un ejecutable o la base de dpkg)
 TPM_SETTLE_S = 2.0          # con sus listas quietas esto, los orígenes otra vez: lo que dejó la transacción
 TPM_SEAL_WAIT_S = 300.0     # el sello del refresco espera esto a la pasada de pkgseal que vaya
@@ -20772,11 +20773,16 @@ def guardian_tpm_watch(stop=None, sleep=time.sleep, tpm: bool = True) -> None:
     después, en su hilo, cuando dpkg termina. Lo espera `arx protect tpm-sync`, que corre al terminar cada operación de
     dpkg. Lo mismo con los de WATCH_PKGS: su versión nueva (o la primera, al instalarse), sellada en cuanto dpkg
     termina. `tpm`: sin TPM, solo eso (nada que decir al gate)."""
-    from arx.modules import pkgdb, provenance, tpmusers
+    from arx.modules import pkgdb, provenance, sweepwatch, tpmusers
     last, pkgs, pkgs_at, seen, settle, sealer, gate = None, [], -1e9, None, None, None, None
     watched: dict = {}   # las marcas de WATCH_PKGS: solo se miran cuando cambia la base de dpkg, no cada segundo
+    # sin TPM no hay nada más que mirar que la base de dpkg: se espera a que cambie
+    bell = sweepwatch.Bell(pkgdb.generation_paths) if not tpm and sleep is time.sleep and pkgdb.backend() == "dpkg" else None
     while not (stop is not None and stop.is_set()):
+        now_seen = None
         try:
+            if bell is not None:
+                bell.arm()
             now_seen = (tpmusers.exe_stats() if tpm else None, pkgdb.generation())
             if now_seen != seen or time.monotonic() - pkgs_at >= TPM_OWNERS_EVERY_S:
                 owners = tpmusers.owner_pkgs() if tpm else []
@@ -20801,7 +20807,10 @@ def guardian_tpm_watch(stop=None, sleep=time.sleep, tpm: bool = True) -> None:
             last = marks
         except Exception as _err:  # noqa: BLE001 - un fallo no para al vigía
             vitals.swallowed("selfprotect.guardian_tpm_watch", _err)
-        sleep(TPM_WATCH_S)
+            now_seen = None
+        # con la base recién escrita (o sin poder leerla) no hay generación: se vuelve a mirar al segundo
+        if bell is None or now_seen is None or now_seen[1] is None or not bell.wait(TPM_IDLE_S):
+            sleep(TPM_WATCH_S)
 
 
 def _sock_print() -> tuple | None:

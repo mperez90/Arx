@@ -1,11 +1,13 @@
 """Arx · sweepwatch: qué partes del barrido hace falta repetir
 
-El barrido mira muchas cosas que casi nunca cambian. Aquí están las dos piezas para no volver a mirarlas enteras:
+El barrido mira muchas cosas que casi nunca cambian. Aquí están las piezas para no volver a mirarlas enteras:
 
   · `Paths`: un conjunto de rutas vigilado con inotify. Preguntar si algo cambió es una lectura, no un stat por ruta.
   · `run`: una fase del barrido con su firma. Con la misma firma que la vez anterior se devuelve lo que dijo entonces.
 
-Las reglas son las mismas en las dos:
+  · `Bell`: para los hilos que solo esperan a que cambie un fichero.
+
+Las reglas son las mismas en todas:
 
   · Lo que decide es una señal que quien cambia el fichero no elige: el ctime y el inodo, un aviso del núcleo o la tabla
     de montajes.
@@ -17,6 +19,7 @@ from __future__ import annotations
 
 import copy
 import os
+import select
 import stat
 import struct
 import time
@@ -31,6 +34,7 @@ WATCHES_SHARE = 4       # como mucho, una de cada tantas de las vigilancias que 
 LINKS_MAX = 40          # los enlaces que sigue el núcleo en una ruta
 NOISY = 3               # con tantas miradas seguidas con cambios, durante NOISY_REST no se vuelve a vigilar: se mira
 NOISY_REST = 10
+BELL_AGAIN_S = 60.0     # donde no se pudo esperar un aviso, se intenta otra vez cada esto
 
 # donde el núcleo avisa de todo lo que cambia: lo que no pasa por él (un disco de red, un FUSE, las capas de abajo de un
 # overlay) se mira siempre
@@ -240,6 +244,57 @@ class Paths:
             self.close()
         except Exception:  # noqa: BLE001 - al cerrar el intérprete
             pass
+
+
+class Bell:
+    """Esperar a que pueda haber cambiado alguno de unos ficheros (o carpetas), en vez de mirarlos cada poco. Se vigila
+    el inodo de cada uno: sustituirlo por otro (rename), escribirlo, borrarlo o cambiarle los permisos avisa. Primero
+    `arm()`, después se mira, y después `wait()`: lo que cambie entre medias ya está avisado. Si alguno falta o no está
+    en un sistema de ficheros local, `wait` dice False y quien espera sigue mirando a su ritmo."""
+
+    def __init__(self, paths, libc=None):
+        self.paths, self.libc = paths, events._libc() if libc is None else libc     # `paths()`: las de ahora
+        self.fd, self._again = -1, 0.0
+
+    def arm(self) -> bool:
+        if self.fd >= 0:
+            return True
+        now = time.monotonic()
+        if now < self._again:
+            return False
+        self._again = now + BELL_AGAIN_S      # si no se puede, no se intenta en cada vuelta
+        table = config.mount_table()
+        if self.libc is None or not table:
+            return False
+        fd = self.libc.inotify_init1(os.O_NONBLOCK | os.O_CLOEXEC)
+        if fd < 0:
+            return False
+        for path in self.paths():
+            path = os.path.realpath(path)
+            on = max((m for m in table if m["point"] == "/" or path == m["point"]
+                      or path.startswith(m["point"].rstrip("/") + "/")), key=lambda m: len(m["point"]), default=None)
+            mask = _FILE_MASK | (_NAMES if os.path.isdir(path) else 0)
+            if on is None or on["fstype"] not in LOCAL_FS or path.startswith(STORES) \
+                    or self.libc.inotify_add_watch(fd, os.fsencode(path), mask) < 0:
+                os.close(fd)
+                return False
+        self.fd, self._again = fd, 0.0
+        return True
+
+    def wait(self, seconds: float) -> bool:
+        """True: hubo aviso o pasaron `seconds`. False, sin esperar: no se puede vigilar."""
+        if self.fd < 0:
+            return False
+        p = select.poll()
+        p.register(self.fd, select.POLLIN)
+        if p.poll(max(0, int(seconds * 1000))):
+            self.close()        # el que avisó puede ser ya otro inodo: se vigila de nuevo
+        return True
+
+    def close(self) -> None:
+        fd, self.fd = self.fd, -1
+        if fd >= 0:
+            os.close(fd)
 
 
 class Watched:
