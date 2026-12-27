@@ -417,7 +417,7 @@ _GUARDED = tuple(e for e in _ENTRIES if e.kernel_guarded)
 KEY_TEMP_RE = (r"\.(?:witness\.key|node\.key|node\.x25519|logchain\.(?:key|sign|tree))\.(?:[0-9a-f]{16}|[0-9]+)"
                r"\.(?:tmp|new)|\.arx-orphan\.[0-9a-f]{16}")
 KEY_TEMP = re.compile(r"^(?:" + KEY_TEMP_RE + r")$")
-_GUARDED_NAME = re.compile(r"^(?:gate-totp\.json(?:\.locked-(?:arx-sec-\d+|progs))?|tpm-auth\.key|witness\.key|node\.key|"
+_GUARDED_NAME = re.compile(r"^(?:gate-totp\.json(?:\.locked-(?:arx-sec-[0-9]+|progs))?|tpm-auth\.key|witness\.key|node\.key|"
                            r"node\.x25519|logchain\.(?:key|sign|tree)|"
                            r"\.(?:gate-totp\.json|tpm-auth\.key|witness\.key|node\.key|node\.x25519)\.\d+"
                            r"(?:\.[0-9a-f]{8})?"
@@ -426,7 +426,7 @@ _GUARDED_NAME = re.compile(r"^(?:gate-totp\.json(?:\.locked-(?:arx-sec-\d+|progs
 
 def _guarded_name(filename: str) -> bool:
     """¿Es uno de ellos, o su escritura a medio hacer?"""
-    return bool(_GUARDED_NAME.match(filename))
+    return bool(_GUARDED_NAME.fullmatch(filename))
 
 
 def kernel_guarded_ids() -> set[tuple[int, int]]:
