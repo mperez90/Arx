@@ -78,7 +78,7 @@ def _load() -> dict:
     if _state["data"] is None:
         d = config.read_json(_path(), {})
         d = d if isinstance(d, dict) else {}
-        for k, kind in (("runs", dict), ("ports", dict), ("own", dict), ("held", list)):
+        for k, kind in (("runs", dict), ("ports", dict), ("warned", dict), ("own", dict), ("held", list)):
             if not isinstance(d.get(k), kind):
                 d[k] = kind()
         _state["data"] = d
@@ -483,31 +483,51 @@ def _mover(item: str) -> tuple[str, dict]:
         return "no", {}
     v, by = _port(target, packages)
     # en un intérprete, el mismo ejecutable no dice qué se ejecuta
-    if v == "ok" and any(_INTERPRETER.match(os.path.basename(exe)) for exe in by["exes"]):
+    if v != "no" and any(_INTERPRETER.match(os.path.basename(exe)) for exe in by.get("exes", ())):
         return "no", {}
-    return v, {**by, "packages": sorted(packages), "born": born} if v == "ok" else {}
+    return v, {**by, "packages": sorted(packages), "born": born} if v != "no" and by else {}
 
 
-def _keep_port(item: str, rec: dict, now: float) -> None:
-    ports = _load()["ports"]
+def _keep_port(item: str, rec: dict, now: float, where: str = "ports") -> None:
+    ports = _load()[where]
     ports[item] = {**rec, "at": now}
     for old in sorted(ports, key=lambda p: ports[p]["at"])[:-MAX_PORTS]:
         del ports[old]
 
 
+def _owner(item: str, now: float) -> dict | None:
+    """El apunte del servicio de paquete que escucha en ese puerto, si lo hay; de lo que no es de uno no se vuelve a
+    preguntar en un rato."""
+    asked = _state.setdefault("movers", {})
+    if 0 <= now - asked.get(item, 0) < MOVER_AGAIN_S:
+        return None
+    v, rec = _mover(item)
+    if v != "pending":
+        asked[item] = now
+    # «pending» con dueño: falta saber si es de fiar, y eso se exige al reconocer el número nuevo; de quién era este
+    # solo se puede apuntar mientras escucha (un reinicio puede llegar antes que la respuesta)
+    return rec if rec.get("born") else None
+
+
 def _note_movers(base: dict, now: float) -> None:
     """De quién es cada puerto conocido de los que cambian de número: cuando su servicio vuelva a arrancar, el nuevo se
     reconoce por el servicio y no por el número."""
-    ports, asked = _load()["ports"], _state.setdefault("movers", {})
+    ports = _load()["ports"]
     known = {str(i) for i in (base.get("sets") or {}).get("listen_ports") or ()} | set(ports)
     for item in sorted(i for i in known if (ports.get(i) or {}).get("born") is None and _moving(i))[:MAX_PORTS]:
-        if 0 <= now - asked.get(item, 0) < MOVER_AGAIN_S:
-            continue
-        v, rec = _mover(item)
-        if v != "pending":
-            asked[item] = now
-        if v == "ok" and rec["born"]:
+        if (rec := _owner(item, now)) is not None:
             _keep_port(item, rec, now)
+
+
+def _note_warned(f: dict, now: float) -> None:
+    """De quién es un puerto de esos del que se acaba de avisar. El aviso sigue su camino; cuando su servicio vuelva a
+    arrancar con otro número, es el mismo puerto y no otro aviso."""
+    item, warned = str(f.get("item")), _load()["warned"]
+    if (f.get("target") or {}).get("gone") or f.get("postponed") or item in warned or not _moving(item):
+        return
+    rec = _owner(item, now)
+    if rec is not None and not any(_harm(e, f) for e in rec["exes"]):
+        _keep_port(item, rec, now, "warned")
 
 
 def _moved_port(f: dict, now: float) -> bool:
@@ -515,10 +535,10 @@ def _moved_port(f: dict, now: float) -> bool:
     programa y misma unidad, intactos; procesos nuevos, y el número de antes ya no escucha. Se toma en su lugar. Sin
     alguna de esas cosas, avisa como cualquier puerto nuevo."""
     from arx.modules import provenance
-    item, ports = str(f.get("item")), _load()["ports"]
+    item, ports, warned = str(f.get("item")), _load()["ports"], _load()["warned"]
     if (f.get("target") or {}).get("gone") or not _moving(item):
         return False
-    before = {k: r for k, r in ports.items() if r.get("born") and k != item and _moving(k)}
+    before = {k: r for k, r in {**warned, **ports}.items() if r.get("born") and k != item and _moving(k)}
     if not before:
         return False
     v, rec = _mover(item)
@@ -530,7 +550,8 @@ def _moved_port(f: dict, now: float) -> bool:
         if was["exes"] == rec["exes"] and was["units"] == rec["units"] and \
                 not any(b in was["born"] for b in rec["born"]) and \
                 not provenance._listener_pids("tcp", int(old.split()[1])) and not any(_harm(e, f) for e in rec["exes"]):
-            del ports[old]
+            ports.pop(old, None)
+            warned.pop(old, None)
             _keep_port(item, rec, now)
             return True
     return False
@@ -860,6 +881,8 @@ def absorb(findings: list[dict], base: dict) -> list[dict]:
                 continue
             if v == "pending":
                 f["postponed"] = True
+            if f.get("kind") == "listen_ports":
+                _note_warned(f, now)
             out.append(f)
         for r in runs:
             if (told := _tell(r, runs, now)) is not None:

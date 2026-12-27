@@ -627,7 +627,7 @@ class TheGateKeepsTheTreesInStep(unittest.TestCase):
         self.sec = self.new_sec()
         k.sec = self.sec
         self.roots = [(1, 2, bpflsm.TREE_ROOT)]
-        p = mock.patch.object(selfprotect, "tree_roots", lambda make=False: list(self.roots))
+        p = mock.patch.object(selfprotect, "tree_roots", lambda: list(self.roots))
         p.start()
         self.addCleanup(p.stop)
 

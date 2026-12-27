@@ -3643,6 +3643,7 @@ def run(once: bool = False, interval: int = 30, chat: bool = False, enforce: boo
         _quietly(_auditnl.restore_held, 0)   # y un «-a task,never» que una prueba cortada dejó quitado
         if not resting:   # 0.1.2 · apagado: temporales de una salida a mitad de una escritura
             _quietly(config.clean_orphan_temps, 0)
+            _quietly(treeops.make_temps, None)   # 0.1.3 (23): antes de la primera orden que escriba
         # 0.1.2 · lim-red (L2-8): la memoria de pares entrantes, puertos públicos y flujos, la de antes del reinicio
         _quietly(response.load_net_memory, 0)
         _quietly(_netnew.load_memory, 0)

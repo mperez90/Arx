@@ -305,7 +305,7 @@ class TheGateWritesTheStoreBeforeTheRoots(unittest.TestCase):
         sec.fds = {"left": 1, "store": 2}
         sec.set_roots.return_value = sec.set_store.return_value = True
         k.sec = sec
-        with mock.patch.object(selfprotect, "tree_roots", lambda make=False: [(1, 2, bpflsm.TREE_ROOT)]):
+        with mock.patch.object(selfprotect, "tree_roots", lambda: [(1, 2, bpflsm.TREE_ROOT)]):
             k._tree_sync()
             names = [c[0] for c in sec.method_calls]
             self.assertLess(names.index("set_store"), names.index("set_roots"))

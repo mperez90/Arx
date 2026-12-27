@@ -248,13 +248,17 @@ def command() -> int:
     if not in_package_transaction():
         print("arx migrate-state: only while the Arx package is being installed", file=sys.stderr)
         return 1
+    from arx.modules import treeops, vitals
+    try:
+        treeops.make_temps()   # antes de que arranque el gate nuevo, que se los da a los programas del núcleo
+    except Exception as e:  # noqa: BLE001 - se vuelve a intentar al arrancar el guardián
+        vitals.swallowed("state_migrate.make_temps", e)
     rc = run()
     try:   # alta12 (5): el resumen tras actualizar propone accounts.require_key a quien no lo tiene, con la orden
         from arx import accounts
         if (adv := accounts.require_key_advice()):
             print("arx: " + adv)
     except Exception as e:  # noqa: BLE001 - decirlo nunca impide actualizar
-        from arx.modules import vitals
         vitals.swallowed("state_migrate.command", e)
     return rc
 

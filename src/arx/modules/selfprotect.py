@@ -615,24 +615,11 @@ TREE_PERMITTED_EXITS = ("off", "remove", "window", "package")   # las salidas de
 _ROOT_SEEN: dict = {}        # ruta → (st_dev, st_ino, dispositivo del núcleo): mientras sea la misma carpeta, no se abre
 
 
-def _root_stat(p: str, make: bool):
-    """os.stat(p). Con `make`, el temporal de un árbol que aún no lo tiene se hace antes (0700): así el gate lo da a los
-    programas con los demás, y lo primero que una orden de Arx escribe en ese árbol ya sale de un sitio que conocen."""
-    try:
-        return os.stat(p)
-    except FileNotFoundError:
-        if not make:
-            raise
-    os.mkdir(p, 0o700)
-    return os.stat(p)
-
-
-def tree_roots(make: bool = False) -> list[tuple[int, int, int]]:
+def tree_roots() -> list[tuple[int, int, int]]:
     """Las raíces que guardan los programas de los árboles de Arx, como (inodo, dispositivo del núcleo, clase): los árboles
     de Arx (/etc/arx, el directorio de estado, /usr/lib/arx), los directorios de unidades de systemd, el temporal de
     cada árbol (<raíz>/.arx-tmp) y, al final, el directorio de estado otra vez como TREE_STATE (donde vive lo que no
-    tiene copia sellada). Lo que no está, no va (un árbol que aún no existe no ocupa sitio); con `make` (el gate), el
-    temporal de los dos árboles donde escriben las órdenes de Arx se hace si falta."""
+    tiene copia sellada). Lo que no está, no va (un árbol que aún no existe no ocupa sitio)."""
     from arx.modules import bpflsm
     trees = [str(config.standing_config_dir()), str(config.standing_state_dir()), "/usr/lib/arx"]
     out: list[tuple[int, int, int]] = []
@@ -641,7 +628,7 @@ def tree_roots(make: bool = False) -> list[tuple[int, int, int]]:
                         (bpflsm.TREE_STATE, [str(config.standing_state_dir())])):
         for p in paths:
             try:
-                st, seen = _root_stat(p, make and kind == bpflsm.TREE_TMP and p != "/usr/lib/arx/.arx-tmp"), _ROOT_SEEN.get(p)
+                st, seen = os.stat(p), _ROOT_SEEN.get(p)
                 if seen is not None and seen[:2] == (st.st_dev, st.st_ino):
                     out.append((st.st_ino, seen[2], kind))
                     continue
@@ -5606,7 +5593,7 @@ class Keeper:
                 put["store"] = sec.set_store(tree_store())
             if "tx" in fds:
                 self._sync_tx()
-            roots = tree_roots(make=True)
+            roots = tree_roots()
             if "code" in fds:
                 self._sync_code(put, roots)
             if roots != put.get("roots") and sec.set_roots(roots):

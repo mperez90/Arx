@@ -1,4 +1,5 @@
 """0.1.3: actualizar y reiniciar sin perder el sello ni avisar de lo que no pasó."""
+import inspect
 import os
 import sys
 import tempfile
@@ -11,7 +12,8 @@ from unittest import mock
 os.environ["ARX_LANG"] = "es"
 ROOT = Path(__file__).resolve().parent.parent
 sys.path[:0] = [str(ROOT / "src"), str(ROOT / "tests")]
-from arx.modules import arxprog, baseline, bpflsm, exeid, guard, pkgstory, pkgtx, provenance, selfprotect, sensors  # noqa: E402
+from arx import state_migrate  # noqa: E402
+from arx.modules import arxprog, baseline, bpflsm, exeid, guard, pkgstory, pkgtx, provenance, selfprotect, sensors, treeops  # noqa: E402
 from test_0112_cuentas_rev_identidad import _Base as Unidades  # noqa: E402
 from test_0112_preinst import _Scripts, deb_script, rpm_scriptlet  # noqa: E402
 from test_013_package_story import StoryBase  # noqa: E402
@@ -151,6 +153,57 @@ class PuertoQueCambia(StoryBase):
         self.sweep()
         self.restart()
         self.assertEqual(self.kinds(), [])
+
+    def test_se_apunta_de_quien_es_antes_de_saber_si_es_de_fiar(self):
+        pkgstory._load()["ports"].clear()
+        pkgstory._state.pop("movers", None)
+        verdict = ["pending"]
+        self.patch(pkgstory, "_port", lambda target, packages: (verdict[0], dict(self.by)))
+        self.sweep()
+        self.restart()                                  # la máquina se reinicia antes de la respuesta
+        self.assertEqual(self.sweep(self.listen(self.NEW))[0].get("postponed"), True)     # se espera, no se adopta
+        self.assertEqual(list(pkgstory._load()["ports"]), [self.OLD])
+        verdict[0] = "ok"
+        self.assertEqual(self.kinds(), [])
+        self.restart()
+        pkgstory._keep_port(self.OLD, pkgstory._load()["ports"].pop(self.NEW) | {"born": [["b", 1, 1]]}, 1)
+        verdict[0] = "no"
+        self.assertEqual(self.kinds(), ["listen_ports"])                                  # y si no es de fiar, avisa
+
+    def test_del_que_la_base_no_supo_de_quien_era_se_avisa_una_vez(self):
+        pkgstory._load()["ports"].clear()               # el número de la base ya no lo escuchaba nadie
+        self.restart()
+        self.assertEqual(self.kinds(), ["listen_ports"])
+        self.assertEqual(self.kinds(), ["listen_ports"])          # mientras siga ahí, el aviso no se calla
+        self.assertEqual(pkgstory._load()["ports"], {})
+        self.listening, self.start = {50123: [30]}, {30: 2}
+        self.assertEqual(self.kinds("tcp 50123 local"), [])
+        self.assertEqual(pkgstory._load()["warned"], {})
+        self.listening, self.start = {41000: [31]}, {31: 3}
+        self.assertEqual(self.kinds("tcp 41000 local"), [])
+
+    def test_del_avisado_otro_programa_vuelve_a_avisar(self):
+        for name, change in (("otro programa", lambda: self.by.update(exes=["/usr/bin/nc"])),
+                             ("otra unidad", lambda: self.by.update(units=["x.service"])),
+                             ("el de antes sigue", lambda: self.listening.update({37711: [812]})),
+                             ("con señales de daño", lambda: self.patch(pkgstory, "_harm", lambda e, f: True))):
+            with self.subTest(name):
+                by = dict(self.by)
+                pkgstory.clear()
+                pkgstory._load()["ports"].clear()
+                self.restart()
+                self.assertEqual(self.kinds(), ["listen_ports"])
+                self.listening, self.start = {50123: [30]}, {30: 2, 812: 9}
+                change()
+                self.assertEqual(self.kinds("tcp 50123 local"), ["listen_ports"])
+                self.by = by
+
+    def test_uno_con_senales_de_dano_no_se_apunta(self):
+        pkgstory._load()["ports"].clear()
+        self.restart()
+        with mock.patch.object(pkgstory, "_harm", lambda e, f: True):
+            self.assertEqual(self.kinds(), ["listen_ports"])
+        self.assertEqual(pkgstory._load()["warned"], {})
 
     def test_lo_que_no_es_eso_avisa(self):
         def same_process():
@@ -307,28 +360,46 @@ class LoQueSeNegoYYaNoEsta(unittest.TestCase):
 
 
 class ElPrimerTemporal(unittest.TestCase):
-    """El sitio de donde sale lo que escriben las órdenes de Arx, dado a los programas antes de la primera."""
+    """El sitio de donde sale lo que escriben las órdenes de Arx, dado a los programas antes de la primera. El gate se lo
+    da, pero no puede crear el de la configuración: systemd le deja /etc de solo lectura."""
 
-    def test_el_gate_lo_hace_donde_falta(self):
-        with tempfile.TemporaryDirectory() as d:
-            etc, state = Path(d) / "etc", Path(d) / "state"
-            etc.mkdir()
-            with mock.patch.object(selfprotect.config, "standing_config_dir", lambda: etc), \
-                    mock.patch.object(selfprotect.config, "standing_state_dir", lambda: state):
-                self.assertNotIn(bpflsm.TREE_TMP, [k for _i, _d, k in selfprotect.tree_roots()])
-                self.assertFalse((etc / ".arx-tmp").exists())             # quien solo mira no hace nada
-                roots = selfprotect.tree_roots(make=True)
-            st = (etc / ".arx-tmp").stat()
-            self.assertIn((st.st_ino, bpflsm.TREE_TMP), [(i, k) for i, _d, k in roots])
-            self.assertEqual(st.st_mode & 0o777, 0o700)
-            self.assertFalse(state.exists())                              # un árbol que no está sigue sin estar
+    def setUp(self):
+        d = tempfile.TemporaryDirectory()
+        self.addCleanup(d.cleanup)
+        self.etc, self.state = Path(d.name) / "etc", Path(d.name) / "state"
+        self.etc.mkdir()
+        for name, path in (("standing_config_dir", self.etc), ("standing_state_dir", self.state)):
+            p = mock.patch.object(selfprotect.config, name, lambda path=path: path)
+            p.start()
+            self.addCleanup(p.stop)
 
-    def test_el_del_codigo_no(self):
-        made = []
-        with mock.patch.object(selfprotect, "_root_stat", lambda p, make: made.append((p, make)) or os.stat("/")):
-            selfprotect.tree_roots(make=True)
-        self.assertEqual([m for p, m in made if p == "/usr/lib/arx/.arx-tmp"], [False])
-        self.assertEqual(sum(m for _p, m in made), 2)
+    def temps(self):
+        return [i for i, _d, k in selfprotect.tree_roots() if k == bpflsm.TREE_TMP]
+
+    def test_se_hace_donde_falta(self):
+        before = self.temps()
+        self.assertFalse((self.etc / ".arx-tmp").exists())            # quien solo mira no hace nada
+        with mock.patch.object(treeops.os, "mkdir", side_effect=os.mkdir) as mkdir:
+            treeops.make_temps()
+        st = (self.etc / ".arx-tmp").stat()
+        self.assertEqual([i for i in self.temps() if i not in before], [st.st_ino])
+        self.assertEqual(st.st_mode & 0o777, 0o700)
+        self.assertFalse(self.state.exists())                         # un árbol que no está sigue sin estar
+        self.assertFalse([c for c in mkdir.call_args_list if str(c.args[0]).startswith("/usr/lib/arx")])
+        treeops.make_temps()                                          # la segunda vez no cambia nada
+        self.assertEqual((self.etc / ".arx-tmp").stat().st_ino, st.st_ino)
+
+    def test_el_paquete_antes_de_arrancar_el_gate_y_el_guardian_al_arrancar(self):
+        seen = []
+        with mock.patch.object(state_migrate, "in_package_transaction", lambda: True), \
+                mock.patch.object(state_migrate, "run", lambda: seen.append((self.etc / ".arx-tmp").is_dir()) or 0):
+            self.assertEqual(state_migrate.command(), 0)
+        self.assertEqual(seen, [True])
+        for name in ("build-deb.sh", "build-rpm.sh"):
+            text = (ROOT / "packaging" / name).read_text(encoding="utf-8")
+            at = text.index("arx migrate-state")
+            self.assertGreater(text.index("arx service refresh-maintenance", at), at)
+        self.assertIn("_quietly(treeops.make_temps, None)", inspect.getsource(guard.run))
 
 
 class ElConjuntoDeLaRc1(unittest.TestCase):

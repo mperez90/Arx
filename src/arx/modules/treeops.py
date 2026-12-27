@@ -112,6 +112,13 @@ def tmp_dir(path) -> Path | None:
     return d
 
 
+def make_temps() -> None:
+    """Los `.arx-tmp` de la configuración y del estado, antes de que haga falta el primero: los programas del núcleo solo
+    toman por bueno el que ya conocían cuando llega la escritura, y el gate, que se lo dice, no puede crear el de /etc."""
+    for root in (config.standing_config_dir(), config.standing_state_dir()):
+        tmp_dir(Path(root) / TMP_NAME)
+
+
 def temp_for(path, name: str) -> Path:
     """Dónde va el temporal `name` de una escritura de `path`: en el `.arx-tmp` de su árbol, si está en uno (borrarlo
     ahí no pide nada); si no, junto a él, como siempre. Un árbol cuyo `.arx-tmp` no se puede crear, también junto a él."""
