@@ -62,6 +62,8 @@ OUTSIDE = {
     ("arx/modules/coldfs.py", "Mounts.mount", "os.rmdir", "top"): "un punto de montaje vacío, fuera de Arx",
     ("arx/modules/coldfs.py", "Mounts.close", "os.rmdir", "top"): "un punto de montaje vacío, fuera de Arx",
     ("arx/modules/coldfs.py", "Mounts.close", "os.rmdir", "self.base"): "la carpeta de esos puntos, fuera de Arx",
+    ("arx/modules/coldfs.py", "_sweep", "os.rmdir", "sub"): "un punto de montaje vacío que dejó una lectura cortada, fuera de Arx",
+    ("arx/modules/coldfs.py", "_sweep", "os.rmdir", "path"): "la carpeta de esos puntos, ya vacía, fuera de Arx",
     ("arx/modules/coldaudit.py", "finish", ".unlink", "p"): "la carpeta del testigo, de su usuario",
     ("arx/modules/coldcloud.py", "clean", ".unlink", "_journal(base, aid)"): "la carpeta del testigo, de su usuario",
     ("arx/modules/coldcloud.py", "clean", "shutil.rmtree", "p"): "la carpeta del testigo, de su usuario",
