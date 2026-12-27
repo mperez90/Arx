@@ -387,7 +387,7 @@ async function revocations({ env, now, e }) {
   if (!r || r.kind !== "revocations" || !Number.isSafeInteger(r.serial)) throw bad("revocations");
   const issued = isoSeconds(r.issued);
   if (issued === null || issued > now + 300) throw bad("issued");
-  for (const f of ["decoy_revoked", "network_revoked", "relay_revoked", "revoked"]) {
+  for (const f of ["decoy_revoked", "network_revoked", "relay_revoked", "reviewer_revoked", "revoked"]) {
     if (r[f] !== undefined && (!Array.isArray(r[f]) || r[f].length > 20000)) throw bad(f);
   }
   const body = JSON.stringify(o.revocations);

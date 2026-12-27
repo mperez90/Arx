@@ -8,6 +8,8 @@ import os
 
 os.environ["ARX_LANG"] = "es"
 
+import contextlib
+import io
 import json
 import shutil
 import stat
@@ -15,6 +17,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.join(HERE, "..")
@@ -29,6 +32,7 @@ from arx import consensus, ed25519  # noqa: E402
 MASTER = bytes(range(32))
 MASTER_PUB = ed25519.public_key(MASTER).hex()
 DECOY_PUB = ed25519.public_key(b"d" * 32).hex()
+REVIEWER_PUB = ed25519.public_key(b"\x07" * 32).hex()
 NETWORK = b"n" * 32
 NETWORK_PUB = ed25519.public_key(NETWORK).hex()
 
@@ -65,6 +69,58 @@ class Producer(unittest.TestCase):
                          ((NETWORK_PUB, 30, 1), dict(kind="network", net="staging"))):
             with self.assertRaises(ValueError, msg=(args, kw)):
                 feed.delegate(MASTER, *args, **kw)
+
+
+class NetworkKeys(unittest.TestCase):
+    """El alta de las llaves del relevo y de quien revisa, con un llavero de mentira."""
+
+    def setUp(self):
+        self.d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.d, ignore_errors=True)
+        self.chain = {}
+        for patch in (mock.patch.object(feed.subprocess, "run", self.security),
+                      mock.patch.object(feed.sys, "platform", "darwin")):
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def security(self, argv, **kw):
+        item = argv[argv.index("-s") + 1], argv[argv.index("-a") + 1]
+        if argv[1] == "add-generic-password":
+            self.chain[item] = argv[argv.index("-w") + 1]
+        found = item in self.chain
+        return subprocess.CompletedProcess(argv, 0 if found else 44, self.chain.get(item, "") + "\n", "")
+
+    def run_it(self):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(feed.main(["network-keys", "--out", self.d]), 0)
+        return out.getvalue()
+
+    def test_one_command_makes_both_and_repeating_it_shows_the_same(self):
+        first = self.run_it()
+        path = os.path.join(self.d, "arx-relay.key")
+        self.assertEqual(stat.S_IMODE(os.stat(path).st_mode), 0o600)
+        with open(path) as f:
+            relay = f.read().strip()
+        reviewer = self.chain[("arx-network-review", "reviewer")]
+        for name, key in (("RELAY_PUB", relay), ("REVIEWER_PUB", reviewer)):
+            self.assertIn(f"{name}={ed25519.public_key(bytes.fromhex(key)).hex()}\n", first)
+            self.assertNotIn(key, first)
+        self.assertEqual(self.run_it(), first)
+        os.remove(path)                                                  # y si falta una, hace solo esa
+        again = self.run_it()
+        self.assertEqual(again.splitlines()[-1], first.splitlines()[-1])
+        self.assertNotEqual(again.splitlines()[-2], first.splitlines()[-2])
+
+    def test_a_withdrawn_reviewer_key_is_listed_and_not_delegated_again(self):
+        sealed = feed.revocations(MASTER, reviewer_revoked=[REVIEWER_PUB])
+        after = feed.revocations(MASTER, previous=sealed)
+        self.assertEqual(consensus.unseal(after, MASTER_PUB)["reviewer_revoked"], [REVIEWER_PUB])
+        path, ledger = os.path.join(self.d, "rev.json"), os.path.join(self.d, "ledger.json")
+        feed._write_json(path, after)
+        revoked = feed.revoked_keys(ledger, path, MASTER_PUB)
+        with self.assertRaisesRegex(ValueError, "revoked"):
+            feed.delegate(MASTER, REVIEWER_PUB, 30, 1, kind="reviewer", revoked=revoked)
 
 
 class Renewal(unittest.TestCase):
@@ -145,6 +201,21 @@ class Renewal(unittest.TestCase):
                                    delegation=os.path.join(self.nas, "network-delegation.json"), log=lambda m: None)
         self.addCleanup(made.close)
         self.assertIsNotNone(made.delegation())
+
+    def test_the_reviewer_key_is_renewed_in_the_same_read(self):
+        self.conf(NETWORK_PUB=NETWORK_PUB, NETWORK_PATH=f'"{self.nas}/network-delegation.json"',
+                  REVIEWER_PUB=REVIEWER_PUB, REVIEWER_PATH=f'"{self.nas}/reviewer-delegation.json"')
+        self.assertEqual(self.renew(), 0, self.log())
+        self.assertEqual(self.renew(), 0, self.log())
+        self.assertEqual(len(self.called("security")), 2)
+        d = self.delegation("reviewer-delegation.json")
+        self.assertEqual((d["kind"], d["reviewer_key"], d["net"], d["serial"]),
+                         ("reviewer-delegation", REVIEWER_PUB, "prod", 2))
+        self.assertEqual([x for x in os.listdir(self.conf_dir) if "delegation" in x], [])
+        # sin ruta, se dice y lo demás sigue
+        self.conf(REVIEWER_PUB=REVIEWER_PUB)
+        self.assertEqual(self.renew(), 1, self.log())
+        self.assertEqual(self.delegation("delegation.json")["serial"], 3)
 
     def test_the_network_can_live_on_another_server(self):
         self.conf(NETWORK_PUB=NETWORK_PUB, NETWORK_PATH=f'"{self.nas}/network-delegation.json"',

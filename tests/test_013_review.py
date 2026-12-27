@@ -11,13 +11,16 @@ import contextlib
 import io
 import json
 import sys
+import tempfile
 import unittest
+from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 for part in ("src", os.path.join("tools", "vaccines"), os.path.join("tools", "network")):
     sys.path.insert(0, os.path.join(HERE, "..", part))
 
 import authority  # noqa: E402
+import feed  # noqa: E402
 import overrule  # noqa: E402
 import test_0123_authority as base  # noqa: E402
 from test_0123_authority import MASTER_PUB, NOWHERE, REVIEWER, mature, secret  # noqa: E402
@@ -83,6 +86,28 @@ class TwoSteps(Case):
                       {**case, "panel": members[1:]}, {**case, "vetoes": [{**vote, "node": members[1]}]}, [], None):
             with self.assertRaises(ValueError):
                 overrule.sign(wrong, REVIEWER, 1)
+
+    def test_the_reviewer_reads_the_case_and_signs_it(self):
+        cid, members = self.judged()
+        case = self.w.authority.review(cid)
+        case["evidence"]["timeline"] = "a\x1b[2Jb\nc"
+        with tempfile.TemporaryDirectory() as d:
+            src, out = os.path.join(d, "case.json"), os.path.join(d, "signed.json")
+            feed._write_json(src, case)
+            for answer, rc in (("no", 1), ("yes", 0)):
+                text = io.StringIO()
+                with contextlib.redirect_stdout(text), \
+                        mock.patch.object(feed.sys, "stdin", io.StringIO(f"{REVIEWER.hex()}\n{answer}\n")):
+                    self.assertEqual(feed.main(["review", src, "-o", out]), rc)
+                self.assertEqual(os.path.exists(out), rc == 0)
+            shown = text.getvalue()
+            self.assertIn(members[0][:16], shown)
+            self.assertIn("a?[2Jb?c", shown)
+            self.assertNotIn(REVIEWER.hex(), shown)
+            with open(out, encoding="utf-8") as f:
+                signed = json.load(f)
+        self.w.reviewed(cid)                                   # deja la delegación en su sitio
+        self.w.authority.approve(cid, signed)
 
     def test_a_case_without_vetoes_needs_no_signature(self):
         cid, _ = self.judged(veto=False)

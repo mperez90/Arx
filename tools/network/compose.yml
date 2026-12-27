@@ -20,6 +20,7 @@ services:
       - --worker=https://telemetry.adsyslabs.com
       - --key=/app/arx-network.key
       - --delegation=/delegation/network-delegation.json
+      - --reviewer-delegation=/delegation/reviewer-delegation.json
       - --out=/public
       - --net=prod
     user: "1001:100"
