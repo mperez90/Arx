@@ -3328,17 +3328,12 @@ def _name_local_auth(e: dict) -> bool:
     return True
 
 
-_boot_id: list = [None]
-
-
 def _exe_when_sent(e: dict) -> str | None:
     """El programa que escribió esa entrada, por su `_PID` y su hora. La hora es la que puso el núcleo al enviarla
     (`_SOURCE_REALTIME_TIMESTAMP`), pasada al reloj monotónico con las dos de cuando journald la recibió."""
     from arx.modules import origin
     try:
-        if _boot_id[0] is None:
-            _boot_id[0] = textread("/proc/sys/kernel/random/boot_id").strip().replace("-", "")
-        if e.get("_BOOT_ID") != _boot_id[0]:
+        if e.get("_BOOT_ID") != _boot_id().replace("-", ""):     # journald lo escribe sin guiones
             return None
         sent = int(e["_SOURCE_REALTIME_TIMESTAMP"]) - int(e["__REALTIME_TIMESTAMP"]) + int(e["__MONOTONIC_TIMESTAMP"])
         return origin.ran_by(int(e["_PID"]), sent * 1000)

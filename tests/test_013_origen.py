@@ -105,7 +105,7 @@ class SudoThatEnded(WithOrigin):
         for pid in (100, 101):
             self.born(pid, self.now - 6 * SEC)
         patch(self, origin, "_same_file", lambda e: e["path"])
-        patch(self, sensors, "_boot_id", ["b00t"])
+        patch(self, sensors, "_boot_id", lambda: "b0-0t")     # el núcleo lo escribe con guiones; journald, sin ellos
         patch(self, sensors, "sshd_exes_filter", lambda: None)
         patch(self, sensors, "_service_account", lambda u: u == "www-data")
         self.addCleanup(sensors._local_auth.clear)
@@ -137,6 +137,8 @@ class SudoThatEnded(WithOrigin):
     def test_the_follower_wakes_and_keeps_only_those(self):
         woken = []
         patch(self, sensors, "_follow_wake", [woken.append])
+        patch(self, sensors, "_win_read", lambda _name, new: new)     # su ventana, no la que dejó otra pasada
+        patch(self, sensors, "_win_write", lambda _name, _win: None)
         saved = dict(sensors._follow)
         self.addCleanup(sensors._follow.update, saved)
         sensors._follow.update(proc=None, lines=[], lost=0, cursor=None, lock=threading.Lock())
