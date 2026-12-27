@@ -16,6 +16,7 @@ Sin `rpmdb.sqlite` (EL8: Berkeley DB; SUSE: ndb) no se adivina nada: quien pregu
 from __future__ import annotations
 
 import base64
+import contextlib
 import hashlib
 import os
 import sqlite3
@@ -542,15 +543,15 @@ def db() -> Db | None:
 
 
 # ── un fichero .rpm: su cabecera principal (la que firma el distribuidor) ─────
-def rpm_file_header(path: str, max_bytes: int = HEADER_MAX) -> Header:
-    """La cabecera principal de un .rpm."""
+def rpm_file_header(path, max_bytes: int = HEADER_MAX) -> Header:
+    """La cabecera principal de un .rpm (su ruta, o ya abierto)."""
     return rpm_file_headers(path, max_bytes)[1]
 
 
-def rpm_file_headers(path: str, max_bytes: int = HEADER_MAX) -> tuple[Header, Header]:
+def rpm_file_headers(path, max_bytes: int = HEADER_MAX) -> tuple[Header, Header]:
     """(la cabecera de firma, la principal) de un .rpm: tras la «lead» (96 bytes) va la cabecera de firma, rellenada a 8 bytes, y
     luego la principal. Con sus digests se compara lo instalado sin fiarse de la base local."""
-    with open(path, "rb") as f:
+    with (open(path, "rb") if isinstance(path, (str, os.PathLike)) else contextlib.nullcontext(path)) as f:
         lead = f.read(96)
         if len(lead) != 96 or lead[:4] != b"\xed\xab\xee\xdb":
             raise HeaderError("not an rpm file")

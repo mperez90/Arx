@@ -662,26 +662,49 @@ def _control_files(name: str, blob: bytes) -> dict[str, bytes] | None:
     return out
 
 
+def _deb_control(fh) -> dict[str, bytes] | None:
+    """Lo de control.tar (_control_files) de un .deb abierto, sin leer más allá. None si no se entiende."""
+    try:
+        if fh.read(8) != b"!<arch>\n":
+            return None
+        for _ in range(4):
+            hdr = fh.read(60)
+            name, size = hdr[:16].decode("ascii", "replace").strip().rstrip("/"), int(hdr[48:58].decode("ascii").strip())
+            if size < 0:
+                return None
+            if name.startswith("control.tar"):
+                return _control_files(name, fh.read(size)) if size <= MAX_CONTROL else None
+            fh.seek(size + size % 2, 1)
+    except (OSError, EOFError, lzma.LZMAError, tarfile.TarError, ValueError):
+        pass
+    return None
+
+
+def deb_name(fh) -> str | None:
+    """El paquete que dice ser un .deb abierto (el campo Package de su control), sin leer más que su control.tar."""
+    got = _deb_control(fh)
+    for line in textlines((got or {}).get("control", b"").decode("utf-8", "replace")):
+        k, sep, v = line.partition(":")
+        if sep and k.strip().lower() == "package":
+            return v.strip() or None
+    return None
+
+
 def deb_files(path: str) -> set[str] | None:
     """Los ficheros que dice traer un .deb, sin leer más que su control.tar: para saber si interesa comprobarlo
     (deb_manifest). None si no se entiende o no trae md5sums."""
     try:
         with open(path, "rb") as fh:
-            if fh.read(8) != b"!<arch>\n":
-                return None
-            for _ in range(4):
-                hdr = fh.read(60)
-                name, size = hdr[:16].decode("ascii", "replace").strip().rstrip("/"), int(hdr[48:58].decode("ascii").strip())
-                if name.startswith("control.tar"):
-                    got = _control_files(name, fh.read(size)) if size <= MAX_CONTROL else None
-                    md5 = parse_md5sums(got["md5sums"].decode("utf-8", "replace")) if got and "md5sums" in got else None
-                    return None if md5 is None else \
-                        set(md5) | {ln.split()[-1].lstrip("/") for ln in textlines(got.get("conffiles", b"").decode("utf-8", "replace"))
-                                    if ln.strip()}
-                fh.seek(size + size % 2, 1)
-    except (OSError, EOFError, lzma.LZMAError, tarfile.TarError, ValueError):
-        pass
-    return None
+            got = _deb_control(fh)
+    except OSError:
+        return None
+    try:
+        md5 = parse_md5sums(got["md5sums"].decode("utf-8", "replace")) if got and "md5sums" in got else None
+        return None if md5 is None else \
+            set(md5) | {ln.split()[-1].lstrip("/") for ln in textlines(got.get("conffiles", b"").decode("utf-8", "replace"))
+                        if ln.strip()}
+    except ValueError:
+        return None
 
 
 def deb_manifest(path: str, need_conffiles: bool = True) -> dict | None:

@@ -852,17 +852,10 @@ def transaction_targets(proc: str = "/proc", run=None, strict: bool = False, wit
         idents = _manager_idents() if idents is None else idents
         if not _real_manager(proc, p, argv, idents):
             continue
-        cwd = None
-        for a in argv[1:]:
-            if selfprotect._PKG_EXT.search(a):
-                if not a.startswith("/"):
-                    try:
-                        cwd = cwd or os.readlink(f"{proc}/{p}/cwd")
-                    except OSError:
-                        continue
-                    a = os.path.join(cwd, a)
-                if selfprotect.arx_package_file(a):      # por lo que dice dentro, no por el nombre del fichero
-                    paths.add(a)
+        named, _others, whole = selfprotect.order_packages(proc, p, argv)   # por lo que dicen dentro, no por su nombre
+        if strict and not whole:
+            raise ValueError("too many packages")
+        paths.update(named)
         try:
             fds = os.listdir(f"{proc}/{p}/fd")
         except OSError:

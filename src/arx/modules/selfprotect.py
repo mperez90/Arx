@@ -16902,37 +16902,126 @@ def exit_now(code: int = 0, budget: float = EXIT_BUDGET_S, first=None) -> None:
 
 
 _PKG_EXT = re.compile(r"\.(?:rpm|deb)$")
-_pkg_memo = memo.Memo(ttl=3600.0, retry=1.0, retry_max=30.0, size=64)   # (disco, inodo, tamaño, fecha) → ¿es el paquete arx?
+_ARX_WORD = re.compile(r"(?:^|[/_\s])arx(?:[_.:=\s-]|$)")   # «arx:amd64»: apt le da a dpkg el paquete con su arquitectura
+_RECURSIVE = re.compile(r"--recursive|-[A-Za-z]*R[A-Za-z]*")
+_ERASES = re.compile(r"--(?:remove|purge|erase)|-[A-Za-z]*[reP][A-Za-z]*")
+ORDER_ARGS = 4096
+ORDER_DIRS = 256
+_pkg_memo = memo.Memo(ttl=3600.0, retry=1.0, retry_max=30.0, size=512)   # (disco, inodo, tamaño, fecha) → el paquete que dice ser
 
 
-def arx_package_file(path: str) -> bool:
-    """0.1.2: ¿Es ese fichero un paquete de Arx? Por lo que dice dentro (el campo Package del control de un .deb, el
-    NAME de la cabecera de un .rpm), nunca por su nombre: un paquete autorizado puede llamarse como quiera (arx.deb,
-    paquete.deb) y uno llamado arx_… puede no serlo. Sin lanzar nada (también en el gate): los lectores de aptchain y
-    rpmdb. Lo leído se recuerda por inodo, tamaño y fecha; lo que no se entendió se vuelve a leer."""
-    if not isinstance(path, str) or not path.startswith("/") or not _PKG_EXT.search(path):
-        return False
-    try:
-        st = os.stat(path)
-    except OSError:
-        return False
-    import stat as _st
-    if not _st.S_ISREG(st.st_mode):
-        return False
+def package_name(path: str) -> str | None:
+    """El paquete que dice ser ese fichero por dentro (el campo Package del control de un .deb, el NAME de la cabecera de
+    un .rpm), sea cual sea su nombre; "" si no es un paquete, None si no se sabe (no está, no se deja leer, no se
+    entiende). Sin lanzar nada (también en el gate) ni leer más que su cabecera. Lo leído se recuerda por inodo, tamaño y
+    fecha; lo que no se entendió se vuelve a leer."""
+    from arx.modules import fusefence
+    if not isinstance(path, str) or not path.startswith("/"):
+        return None
+    st = fusefence.safe_stat(path)
+    if st is None or not stat.S_ISREG(st.st_mode):
+        return None
     key = (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)
 
     def read():
-        try:
-            if path.endswith(".deb"):
-                from arx.modules import aptchain
-                m = aptchain.deb_manifest(path, need_conffiles=False)
-                return memo.UNKNOWN if m is None else m.get("package") == "arx"
-            from arx.modules import rpmdb
-            return rpmdb.rpm_file_header(path).str("NAME") == "arx"
-        except Exception as _err:  # noqa: BLE001 - lo que no se entiende no es un paquete de Arx (se cuenta, y no se recuerda)
-            vitals.swallowed("selfprotect.arx_package_file", _err)
+        fd = fusefence.safe_open(path)
+        if fd is None:
             return memo.UNKNOWN
-    return bool(_pkg_memo.get(key, read, False))
+        with os.fdopen(fd, "rb") as f:
+            st = os.fstat(f.fileno())
+            if (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns) != key:
+                return memo.UNKNOWN
+            head = f.read(8)
+            f.seek(0)
+            try:
+                if head == b"!<arch>\n":
+                    from arx.modules import aptchain
+                    return aptchain.deb_name(f) or memo.UNKNOWN
+                if head[:4] == b"\xed\xab\xee\xdb":
+                    from arx.modules import rpmdb
+                    return rpmdb.rpm_file_header(f).str("NAME") or memo.UNKNOWN
+            except Exception as _err:  # noqa: BLE001 - lo que no se entiende no es un paquete de Arx (se cuenta, y no se recuerda)
+                vitals.swallowed("selfprotect.package_name", _err)
+                return memo.UNKNOWN
+        return ""
+    return _pkg_memo.get(key, read, None)
+
+
+def arx_package_file(path: str) -> bool:
+    """0.1.2: ¿Es ese fichero un paquete de Arx? Por lo que dice dentro (package_name), nunca por su nombre: un paquete
+    autorizado puede llamarse como quiera (arx.deb, paquete.deb, sin extensión) y uno llamado arx_… puede no serlo."""
+    return package_name(path) == "arx"
+
+
+def order_packages(proc: str, p: str, argv: list[str]) -> tuple[list[str], set[str], bool]:
+    """0.1.3: lo que nombra la orden de un gestor de paquetes, por lo que dice dentro cada fichero: (las rutas reales de
+    los paquetes de Arx, los argumentos que son el fichero de otro paquete, ¿se miró todo?). Una ruta relativa, desde el
+    directorio de ese proceso; con `dpkg --recursive`, los .deb de cada carpeta (así da apt los suyos a dpkg cuando son
+    muchos). Una palabra suelta («paquete») es un fichero solo para dpkg y rpm, y si no están quitando."""
+    from arx.modules import fusefence
+    mine: dict[str, None] = {}
+    others, whole = set(), len(argv) <= ORDER_ARGS
+    deep = any(_RECURSIVE.fullmatch(a) for a in argv[1:])
+    loose = bool(argv) and os.path.basename(argv[0]) in ("dpkg", "rpm") and \
+        not any(_ERASES.fullmatch(a) for a in argv[1:])
+    cwd = None
+
+    def add(path: str) -> str | None:
+        name = package_name(path)
+        if name == "arx":
+            mine[os.path.realpath(path)] = None
+        return name
+
+    for a in argv[1:ORDER_ARGS]:
+        if not a or a.startswith("-") or not (loose or "/" in a or _PKG_EXT.search(a)):
+            continue
+        path = a
+        if not path.startswith("/"):
+            if cwd is None:
+                try:
+                    cwd = os.readlink(f"{proc}/{p}/cwd")
+                except OSError:
+                    cwd = ""
+            if not cwd:
+                continue
+            path = os.path.join(cwd, a)
+        name = add(path)
+        if name and name != "arx":
+            others.add(a)
+        elif name is None and deep and (st := fusefence.safe_stat(path)) is not None and stat.S_ISDIR(st.st_mode):
+            whole &= _packages_below(path, add)
+    return list(mine), others, whole
+
+
+def _packages_below(top: str, add) -> bool:
+    """Los .deb de una carpeta, como los busca dpkg (siguiendo enlaces, cada carpeta una vez). False si no cupo todo."""
+    from arx import fswalk
+    from arx.modules import fusefence
+    left, seen, files = [], set(), 0
+    for d, dirs, names in fswalk.tree(top, limit=ORDER_DIRS, followlinks=True, left=left):
+        for n in list(dirs):
+            st = fusefence.safe_stat(os.path.join(d, n))
+            if st is None or (st.st_dev, st.st_ino) in seen:
+                dirs.remove(n)
+            else:
+                seen.add((st.st_dev, st.st_ino))
+        for n in names:
+            if n.endswith(".deb"):
+                files += 1
+                if files > ORDER_ARGS:
+                    return False
+                add(os.path.join(d, n))
+    return not left
+
+
+def _handles_arx(proc: str, p: str, argv: list[str]) -> bool:
+    """¿Instala, actualiza o quita Arx esa orden de un gestor de paquetes? El fichero de un paquete cuenta por lo que dice
+    dentro; lo demás (el nombre de un paquete, un fichero que ya no está), por la palabra."""
+    said = [a for a in argv[1:] if _ARX_WORD.search(a)]
+    if any("/" not in a and not _PKG_EXT.search(a) for a in said):
+        return True
+    mine, others, _whole = order_packages(proc, p, argv)
+    return bool(mine) or any(a not in others for a in said) or _holds_arx_package(proc, p)
 
 
 def _holds_arx_package(proc: str, pid: str) -> bool:
@@ -16973,7 +17062,7 @@ def _is_arx_manager(proc: str, p: str) -> bool:
         return False
     if not _named_manager(argv):
         return False
-    return any(re.search(r"(?:^|[/_\s])arx(?:[_.:=\s-]|$)", a) for a in argv[1:]) or _holds_arx_package(proc, p)
+    return _handles_arx(proc, p, argv)
 
 
 def _true_manager(proc: str, pid: int, idents=None) -> bool:
@@ -17019,8 +17108,8 @@ def _boot_ticks() -> int | None:
 
 
 def package_transaction(proc: str = "/proc") -> bool:
-    """¿Se está instalando, actualizando o quitando el paquete de Arx ahora? (un gestor de paquetes con «arx» en sus
-    argumentos, o con un paquete de Arx abierto). Un paquete llamado arx que se instala es una actualización, y se
+    """¿Se está instalando, actualizando o quitando el paquete de Arx ahora? (un gestor de paquetes con «arx» o un
+    paquete de Arx en sus argumentos, o con uno abierto). Un paquete llamado arx que se instala es una actualización, y se
     juzga como tal."""
     return package_manager(proc) is not None
 
@@ -17041,20 +17130,7 @@ def package_manager(proc: str = "/proc", strict: bool = False) -> int | None:
         # una transacción es una cadena de gestores (apt y el dpkg que lanza): cuenta el de fuera, que vive toda ella
         tops = {_outer_manager(p, proc, idents) for p in found}
         return next(iter(tops)) if len(tops) == 1 else None
-    for p in pids:
-        try:
-            with open(f"{proc}/{p}/cmdline", "rb") as f:
-                argv = [a.decode("utf-8", "replace") for a in f.read().split(b"\0") if a]
-        except OSError:
-            continue
-        if not argv:
-            continue
-        if not _named_manager(argv):
-            continue
-        # «arx:amd64»: apt le da a dpkg el paquete con su arquitectura (--remove, --purge)
-        if any(re.search(r"(?:^|[/_\s])arx(?:[_.:=\s-]|$)", a) for a in argv[1:]) or _holds_arx_package(proc, p):
-            return int(p)
-    return None
+    return next((int(p) for p in pids if _is_arx_manager(proc, p)), None)
 
 
 class StopPolicy:
