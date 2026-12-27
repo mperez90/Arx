@@ -414,11 +414,13 @@ class ForReal(unittest.TestCase):
             with open(f"{base}/cgroup.procs") as f:
                 return [int(x) for x in f.read().split() if other is None or int(x) != other.pid]
         time.sleep(1)
-        for _ in range(200):   # el de ahora, que cambia cada 20 ms
-            pids = [x for x in inside() if procsig.birth_of(x)]
-            ended = ending.end({x: {"birth": b} for x in pids if (b := procsig.birth_of(x))}) if pids else []
-            if ended:
+        for _ in range(200):   # el de ahora, que cambia cada 20 ms: se parte del que esté vivo hasta que no hay ninguno
+            pids = inside()
+            if not pids:
                 break
+            if (now := {x: {"birth": b} for x in pids if (b := procsig.birth_of(x))}):
+                ending.end(now)
+            time.sleep(0.005)
         p.wait(10)
         time.sleep(0.5)
         left = inside()
@@ -437,10 +439,6 @@ class ForReal(unittest.TestCase):
     def test_in_a_shared_cgroup_nobody_is_left_and_the_other_goes_on(self):
         self.assertEqual(self.one(True), [])
 
-
-if __name__ == "__main__":
-    unittest.main()
-
     def test_the_processes_of_an_account_that_start_again_all_the_time_end(self):
         uid = 61234
         subprocess.Popen([sys.executable, "-c", self.CODE], user=uid, group=uid, extra_groups=[], start_new_session=True)
@@ -450,3 +448,7 @@ if __name__ == "__main__":
         self.assertEqual(alive, [])
         time.sleep(0.5)
         self.assertEqual(accounts_lock._account_processes(uid), [])
+
+
+if __name__ == "__main__":
+    unittest.main()
