@@ -2518,7 +2518,7 @@ def _kernel_dev(st_dev: int) -> int:
 def forget_identity() -> None:
     """Olvida lo que se sabe de quién es Arx (un gate que arranca de cero; las pruebas)."""
     for d in (_main_cache, _forged, _ambiguous, _unresolved, _doubt, _ident_known, _refused, _images, _unit_code_seen,
-              _mains_seen, _launched, _unit_at, _leaving_since):
+              _mains_seen, _launched, _unit_at, _leaving_since, _late_seen, _launch_susp):
         d.clear()
     _unit_silent[0] = float("-inf")
     _dns_known["gate"] = None
@@ -2639,21 +2639,37 @@ def _launch_anchor(unit: str) -> float | None:
     return anchor
 
 
-def _born_early(pid: int, times: tuple, anchor: float | None = None) -> bool:
+def _born_early(pid: int, times: tuple, anchor: float | None = None, susp: float = 0.0) -> bool:
     """¿Nació, seguro, antes de que systemd empezara este lanzamiento de la unidad? Contra el ancla de antes del fork
     (`_launch_anchor`); sin ella, más de LAUNCH_TOL_S antes de la salida de «inactive». Sin corregir la suspensión: el
     comienzo en /proc (CLOCK_BOOTTIME) nunca es anterior al del reloj de systemd, así que lo que ya es anterior sin
-    corregir lo es seguro; una suspensión después del lanzamiento no convierte al de verdad en «de antes»."""
+    corregir lo es seguro; una suspensión después del lanzamiento no convierte al de verdad en «de antes». `susp`: lo que
+    el sistema llevaba suspendido en este lanzamiento, si se sabe (_launch_suspended): las dos horas, en el mismo reloj."""
     st = _stat(pid)
     if not st:
         return False
     tick = 1.0 / _clk_tck()
     if anchor is not None:
-        return (st[1] + 1) * tick < anchor
+        return (st[1] + 1) * tick < anchor + susp
     began = times[0] if times else None
     if began is None:
         return False
-    return (st[1] + 1) * tick < began - LAUNCH_TOL_S
+    return (st[1] + 1) * tick < began - LAUNCH_TOL_S + susp
+
+
+_launch_susp: dict = {}        # unidad → (hora del lanzamiento, lo que el sistema llevaba suspendido al verlo por primera vez)
+
+
+def _launch_suspended(unit: str, times: tuple, anchor: float | None) -> float:
+    """Lo que el sistema llevaba suspendido cuando systemd hizo este lanzamiento de la unidad: lo que había la primera vez
+    que se vio. Una suspensión de después no lo cambia."""
+    at = anchor if anchor is not None else times[0] if times else None
+    if at is None:
+        return 0.0
+    known = _launch_susp.get(unit)
+    if known is None or abs(known[0] - at) > LAUNCH_SLACK_S:
+        known = _launch_susp[unit] = (at, _suspended())
+    return known[1]
 
 
 def _candidates(unit: str, times: tuple | None = None) -> list[int]:
@@ -2717,11 +2733,26 @@ def _not_this_launch(pid: int, times: tuple) -> bool:
     return st[0] != 1 or times[0] is not None and st[1] / _clk_tck() < times[0] - LAUNCH_SLACK_S
 
 
-def _seen_late(unit: str, claimed: int, times: tuple) -> bool:
+LATE_KEEP = 64
+_late_seen: dict = {}          # unidad → {(pid, comienzo): cuándo se admitió que salía tarde}
+
+
+def _seen_late(unit: str, claimed: int, times: tuple, asked: float) -> bool:
     """El que nombra systemd no salió en la lista de `_candidates`, pero ahora lleva la orden de la unidad y nada dice
-    que no sea de este lanzamiento: nació o hizo su exec mientras se miraba. La pregunta siguiente lo ve entero."""
-    return _stat(claimed) is not None and _looks_like_arx(claimed, unit) \
-        and claimed not in _refused.get(unit, {}) and not _not_this_launch(claimed, times)
+    que no sea de este lanzamiento: nació o hizo su exec mientras se miraba. La pregunta siguiente lo ve entero: cada
+    proceso (pid y comienzo) se admite así una vez. `asked`: cuándo empezó esta pregunta (otro hilo que ya estaba mirando
+    cuando se admitió es la misma vez)."""
+    st = _stat(claimed)
+    if st is None or not _looks_like_arx(claimed, unit) or claimed in _refused.get(unit, {}) \
+            or _not_this_launch(claimed, times):
+        return False
+    seen, key = _late_seen.setdefault(unit, {}), (claimed, st[1])
+    if key in seen:
+        return asked < seen[key]
+    seen[key] = time.monotonic()
+    for old in list(seen)[:-LATE_KEEP]:
+        seen.pop(old, None)
+    return True
 
 
 def _standing_by(unit: str, kept: int, claimed: int) -> bool:
@@ -2731,11 +2762,11 @@ def _standing_by(unit: str, kept: int, claimed: int) -> bool:
     if _systemd_newborn(claimed):
         return True                                    # aún sin exec: se sabe en la comprobación siguiente
     times, anchor = _unit_times(unit), _launch_anchor(unit)
-    st = _stat(claimed)
+    st, susp = _stat(claimed), _launch_suspended(unit, times, anchor)
     if st is None:
         return _gone(claimed)
-    if st[0] != 1 or _not_this_launch(claimed, times) or _born_early(claimed, times, anchor) \
-            or not _born_early(kept, times, anchor) or not _looks_like_arx(claimed, unit):
+    if st[0] != 1 or _not_this_launch(claimed, times) or _born_early(claimed, times, anchor, susp) \
+            or not _born_early(kept, times, anchor, susp) or not _looks_like_arx(claimed, unit):
         return False
     why, refused = _refusal(claimed, unit), _refused.setdefault(unit, {})
     if why == arxprog.PENDING:
@@ -2895,7 +2926,8 @@ def _was_guard(rec: dict, guards: set[tuple[int, int, int]]) -> bool:
 
 def _main_pid(unit: str, now: float | None = None) -> int | None:
     """El proceso principal de la unidad, comprobado (ver arriba); None si no hay ninguno o si hay más de uno."""
-    now = time.monotonic() if now is None else now
+    asked_at = time.monotonic()
+    now = asked_at if now is None else now
     hit = _main_cache.get(unit)
     if hit:
         pid, start, asked = hit
@@ -2955,14 +2987,14 @@ def _main_pid(unit: str, now: float | None = None) -> int | None:
     if cands:
         _ambiguous[unit] = cands                   # dos que pueden ser Arx, o uno de antes del lanzamiento: la duda
         _doubt[unit] = "early" if early else "many"
-        forged = claimed not in cands and not _seen_late(unit, claimed, times)
+        forged = claimed not in cands and not _seen_late(unit, claimed, times, asked_at)
     else:
         _ambiguous.pop(unit, None)                 # nadie: rearrancando (aún sin exec), otro ExecStart o un falso de antes
         _doubt.pop(unit, None)
         refused = _refused.setdefault(unit, {})
         carries = _stat(claimed) is not None and _looks_like_arx(claimed, unit)
         # parece Arx y no se tomó: solo es un falso si consta por qué (es de antes, o no lo lanzó systemd)
-        forged = carries and claimed not in refused and not _seen_late(unit, claimed, times)
+        forged = carries and claimed not in refused and not _seen_late(unit, claimed, times, asked_at)
         if not carries and _stat(claimed) is not None and _age(claimed) >= NEWBORN_S and not _leaving(unit, claimed, now):
             got = _exe_argv(claimed)
             if got is not None and got[1] or not _leaving(unit, claimed, now):      # pudo empezar a irse mientras se miraba

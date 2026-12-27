@@ -259,10 +259,20 @@ def _file(path: str, packages) -> str:
 LINK_LAID_S = 600.0        # lo que tarda como mucho un paquete en poner un enlace después del fichero al que lleva
 
 
+def _link_moved(path: str, real: str, pkg: str) -> bool:
+    """¿Se puso el enlace fuera de la instalación? Si no es de una transacción de su paquete, pero tampoco lo es el
+    fichero al que lleva, y están puestos a la vez (un sistema copiado o restaurado de una imagen: las horas son las de la
+    copia), la hora no dice nada, y se decide por de quién son y si están intactos."""
+    from arx.modules import pkgtx
+    laid, made = os.lstat(path).st_ctime, os.stat(real).st_ctime
+    return pkgtx.transaction(pkg, laid) is None and \
+        (laid - made > LINK_LAID_S or pkgtx.transaction(pkg, made) is not None)
+
+
 def _program(path: str, packages) -> str:
     """Lo que ejecuta una unidad. Un enlace (redis-server → redis-check-rdb) vale si lo puso la instalación en su propia
     transacción y lleva a un fichero de ella."""
-    from arx.modules import guard, pkgtx, provenance
+    from arx.modules import guard, provenance
     if not os.path.islink(path):
         return guard._pkg_file_strict(path)
     real = os.path.realpath(path)
@@ -272,11 +282,11 @@ def _program(path: str, packages) -> str:
         if pkg and pkg.partition(":")[0] not in packages and provenance.package_of(real) == pkg and \
                 os.lstat(path).st_ctime - os.stat(real).st_ctime <= LINK_LAID_S:
             return guard._pkg_file_strict(real)
+        if not pkg or pkg.partition(":")[0] not in packages or _link_moved(path, real, pkg):
+            return "no"
     except provenance.NoAnswer:
         return "pending"
     except OSError:
-        return "no"
-    if not pkg or pkg.partition(":")[0] not in packages or pkgtx.transaction(pkg, os.lstat(path).st_ctime) is None:
         return "no"
     return _file(real, packages)
 
@@ -499,11 +509,15 @@ def _owner(item: str, now: float) -> dict | None:
     """El apunte del servicio de paquete que escucha en ese puerto, si lo hay; de lo que no es de uno no se vuelve a
     preguntar en un rato."""
     asked = _state.setdefault("movers", {})
-    if 0 <= now - asked.get(item, 0) < MOVER_AGAIN_S:
+    for old in [i for i, at in asked.items() if not 0 <= now - at < MOVER_AGAIN_S]:
+        del asked[old]
+    if item in asked:
         return None
     v, rec = _mover(item)
     if v != "pending":
         asked[item] = now
+        for old in sorted(asked, key=lambda i: asked[i])[:-MAX_PORTS]:
+            del asked[old]
     # «pending» con dueño: falta saber si es de fiar, y eso se exige al reconocer el número nuevo; de quién era este
     # solo se puede apuntar mientras escucha (un reinicio puede llegar antes que la respuesta)
     return rec if rec.get("born") else None

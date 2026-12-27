@@ -33,7 +33,8 @@ class Principal(unittest.TestCase):
             p = mock.patch.object(selfprotect, name, value)
             p.start()
             self.addCleanup(p.stop)
-        for d in (selfprotect._main_cache, selfprotect._unresolved, selfprotect._forged, selfprotect._ambiguous):
+        for d in (selfprotect._main_cache, selfprotect._unresolved, selfprotect._forged, selfprotect._ambiguous,
+                  selfprotect._late_seen):
             p = mock.patch.dict(d, clear=True)
             p.start()
             self.addCleanup(p.stop)
@@ -47,6 +48,27 @@ class Principal(unittest.TestCase):
         self.assertIsNone(self.forged())
 
     def test_uno_de_antes_o_que_no_lanzo_systemd_si(self):
+    def test_cada_uno_se_admite_una_vez(self):
+        self.assertIsNone(self.forged())
+        self.assertEqual(self.forged(), 500)
+        self.st[500] = (1, 101 * selfprotect._clk_tck())     # otro proceso con ese número
+        self.assertIsNone(self.forged())
+        selfprotect.forget_identity()
+        self.assertIsNone(self.forged())
+
+    def test_dos_preguntas_a_la_vez_son_la_misma_vez(self):
+        asked = time.monotonic()
+        times = (99.0, 100.5, "simple")
+        self.assertTrue(selfprotect._seen_late(self.UNIT, 500, times, asked))
+        self.assertTrue(selfprotect._seen_late(self.UNIT, 500, times, asked))
+        self.assertFalse(selfprotect._seen_late(self.UNIT, 500, times, time.monotonic()))
+
+    def test_los_admitidos_no_crecen_sin_fin(self):
+        for i in range(3 * selfprotect.LATE_KEEP):
+            self.st[1000 + i] = (1, 100 * selfprotect._clk_tck())
+            selfprotect._seen_late(self.UNIT, 1000 + i, (99.0, 100.5, "simple"), time.monotonic())
+        self.assertEqual(len(selfprotect._late_seen[self.UNIT]), selfprotect.LATE_KEEP)
+
         tck = selfprotect._clk_tck()
         for st in ((1, 50 * tck), (77, 100 * tck)):
             self.st[500] = st
@@ -155,6 +177,17 @@ class PuertoQueCambia(StoryBase):
         self.assertEqual(self.kinds(), [])
 
     def test_se_apunta_de_quien_es_antes_de_saber_si_es_de_fiar(self):
+    def test_los_mirados_se_olvidan_y_no_crecen_sin_fin(self):
+        now, keep = time.time(), pkgstory.MAX_PORTS
+        for asked, left in (({f"tcp {i} local": now - pkgstory.MOVER_AGAIN_S - 1 for i in range(9)}, 0),
+                            ({"tcp 1 local": now + 999}, 0), ({"tcp 1 local": now - 5}, 1),
+                            ({f"tcp {i} local": now - 5 for i in range(3 * keep)}, keep - 1)):
+            pkgstory._state["movers"] = dict(asked)
+            with mock.patch.object(pkgstory, "_mover", lambda item: ("no", {})):
+                pkgstory._owner("tcp 65000 local", now)
+            self.assertEqual(len(pkgstory._state["movers"]), left + 1)
+            self.assertIn("tcp 65000 local", pkgstory._state["movers"])
+
         pkgstory._load()["ports"].clear()
         pkgstory._state.pop("movers", None)
         verdict = ["pending"]
@@ -258,7 +291,10 @@ class LaUnidadQueEjecutaUnEnlace(unittest.TestCase):
                 self.assertEqual(pkgstory._program(self.link, {"containerd"}), verdict)
 
     def test_el_de_la_propia_instalacion_sigue_siendo_de_su_transaccion(self):
-        self.assertEqual(pkgstory._program(self.link, {"kmod"}), "no")
+        with mock.patch.object(pkgtx, "transaction", lambda n, ts: {} if ts == os.stat(self.real).st_ctime else None), \
+                mock.patch.object(pkgstory.os, "lstat", lambda p, real=os.lstat, **k: mock.Mock(st_ctime=1.0, st_mode=real(p).st_mode)
+                                  if p == self.link else real(p, **k)):
+            self.assertEqual(pkgstory._program(self.link, {"kmod"}), "no")
 
 
 class Relanzado(Unidades):
@@ -286,6 +322,21 @@ class Relanzado(Unidades):
         self.assertEqual(selfprotect._refused["arx.service"], {})
 
     def test_otro_nombre_sin_otro_lanzamiento_si(self):
+    def test_con_el_equipo_suspendido_antes_o_despues(self):
+        for name, before, after in (("antes del lanzamiento", 3600.0, 3600.0), ("después", 0.0, 7200.0)):
+            with self.subTest(name):
+                self.setUp()
+                self.f.add(520, 1, start=9000 + int(before * 100))      # /proc cuenta la suspensión; systemd no
+                with mock.patch.object(selfprotect, "_suspended", lambda: before):
+                    self.assertIsNone(self.forged())
+                with mock.patch.object(selfprotect, "_suspended", lambda: after):
+                    self.assertIsNone(self.forged(2))
+
+    def test_uno_de_antes_de_este_lanzamiento_con_el_equipo_suspendido(self):
+        with mock.patch.object(selfprotect, "_suspended", lambda: 3600.0):
+            self.f.add(520, 1, start=7000 + 360000)
+            self.assertEqual(self.forged(), 520)
+
         for name, change in (("la unidad no se relanzó", lambda: self.f.started.update({"arx.service": 50.0})),
                              ("otro programa", lambda: self.f.add(520, 1, "/usr/bin/sleep", ["sleep", "9"], 9000)),
                              ("no lo lanzó systemd", lambda: self.f.add(520, 77, start=9000)),

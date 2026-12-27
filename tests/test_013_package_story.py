@@ -575,8 +575,8 @@ class Story(StoryBase):
         os.symlink(real, link)
         real = os.path.realpath(link)
         self.owner.update({real: "redis-tools", link: "redis-tools"})
-        inside = [True]
-        self.patch(pkgtx, "transaction", lambda n, ts: {} if inside[0] else None)
+        inside, made = [True], os.stat(real).st_ctime
+        self.patch(pkgtx, "transaction", lambda n, ts: {} if inside[0] is True or inside[0] == ts else None)
         self.assertEqual(pkgstory._program(link, {"redis-tools"}), "ok")
         # la unidad de otro paquete lo ejecuta: vale como cualquier programa intacto de un paquete, si no se cambió después
         self.assertEqual(pkgstory._program(link, {"other"}), "ok")
@@ -587,9 +587,19 @@ class Story(StoryBase):
         self.strict.clear()
         self.owner[real] = "bash"                  # lleva a un fichero de otro paquete
         self.assertEqual(pkgstory._program(link, {"redis-tools"}), "no")
-        self.owner[real], inside[0] = "redis-tools", False   # el enlace se cambió después
+        self.owner[real], lstat, later = "redis-tools", os.lstat, [0]
+        self.patch(pkgstory, "LINK_LAID_S", 600.0)
+        self.patch(pkgstory.os, "lstat", lambda p, **k: mock.Mock(st_ctime=made + later[0], st_mode=lstat(p).st_mode)
+                   if p == link else lstat(p, **k))
+        for txn, after, verdict in ((made, 5, "no"),       # el fichero es de la instalación, y el enlace se cambió después
+                                    (made + 5, 5, "ok"),
+                                    (False, 5, "ok"),      # ninguno de los dos lo es (un sistema restaurado): intacto y suyo
+                                    (False, 3600, "no")):
+            inside[0], later[0] = txn, after
+            with self.subTest(txn=txn, after=after):
+                self.assertEqual(pkgstory._program(link, {"redis-tools"}), verdict)
+        self.strict[real], later[0] = "no", 5
         self.assertEqual(pkgstory._program(link, {"redis-tools"}), "no")
-
 
     def test_a_service_from_an_init_script(self):
         from arx.modules import provenance
