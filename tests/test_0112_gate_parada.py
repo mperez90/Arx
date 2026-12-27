@@ -21,6 +21,7 @@ import sys
 import tempfile
 import time
 import unittest
+from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
@@ -28,7 +29,7 @@ os.environ["ARX_LANG"] = "es"
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
 from arx import config  # noqa: E402
-from arx.modules import bpflsm, selfprotect  # noqa: E402
+from arx.modules import bpflsm, gate, selfprotect  # noqa: E402
 
 ROOT = os.path.join(os.path.dirname(__file__), "..")
 
@@ -920,6 +921,31 @@ class ASecondGate(_Env):
                 p.stop()
         self.assertEqual(len(self.asked), 1)
 
+    def test_the_gate_of_a_unit_that_systemd_gave_for_stopped_still_answers(self):
+        d, path = self.listen()
+        now = {"cgroup": "/arx.slice/arx-gate.service", "unit": "", "pid": 4242}
+        ps = self.gate_behind() + [
+            mock.patch.object(selfprotect, "SOCK", path),
+            mock.patch.object(selfprotect, "_main_pid", lambda unit, now=None: None),
+            mock.patch.object(selfprotect, "capless_main_pid", lambda unit: None, create=True),
+            mock.patch.object(selfprotect, "_proc_cgroup", lambda pid: now["cgroup"]),
+            mock.patch.object(selfprotect, "systemd_unit_cgroup", lambda unit: now["unit"]),
+            mock.patch.object(selfprotect, "registered_gate", lambda pid: pid == now["pid"])]
+        for p in ps:
+            p.start()
+        try:
+            self.assertEqual(selfprotect.ask_gate({"op": "status"}, path=path), {"ok": True})
+            for wrong in ({"pid": 1}, {"cgroup": "/system.slice/otro.service"}, {"unit": "/arx.slice/otra"},
+                          {"unit": None, "cgroup": "/system.slice/otro.service"}):
+                was = dict(now)
+                now.update(wrong)
+                self.assertIsNone(selfprotect.ask_gate({"op": "status"}, path=path), wrong)
+                now.update(was)
+        finally:
+            for p in reversed(ps):
+                p.stop()
+        self.assertEqual(len(self.asked), 1)
+
     def test_anything_else_behind_the_socket_is_not_a_gate(self):
         d, path = self.listen()
         for patches in (self.gate_behind(arx=False), self.gate_behind(cgroup="/system.slice/otro.service")):
@@ -1451,6 +1477,82 @@ class TheGateIsWhoIsRegistered(_Env):
             self.assertFalse(selfprotect.registered_gate(5555))
         with mock.patch.object(bpflsm, "secret_sets", lambda root=None: []):
             self.assertFalse(selfprotect.registered_gate(4242))     # sin conjunto: ninguno queda vivo al arrancar
+
+
+class TheGateOfBefore(_Env):
+    """Con la autoprotección apagada, el gate que negó una parada deja su sitio al siguiente, que es ya el de la unidad."""
+
+    def setUp(self):
+        super().setUp()
+        self.k = selfprotect.Keeper({"auth_word": config.hash_word("w")})
+        self.k.give_way = mock.Mock()
+        self.k._start_units = mock.Mock(return_value=True)
+        self.sh = {"MainPID": str(os.getpid()), "ActiveState": "active"}
+        self.cg, self.t = "/arx.slice/arx-gate.service", 1000.0
+        for name, value in {"_systemd_show": lambda u, props: dict(self.sh), "_proc_cgroup": lambda pid: self.cg,
+                            "_unit_cgroup": lambda u, *a: f"/arx.slice/{u}", "refresh_soon": lambda *a: None,
+                            "_stat": lambda pid: (1, 77)}.items():
+            p = mock.patch.object(selfprotect, name, value)
+            p.start()
+            self.addCleanup(p.stop)
+        p = mock.patch.object(selfprotect.time, "monotonic", lambda: self.t)
+        p.start()
+        self.addCleanup(p.stop)
+
+    def test_the_one_of_its_unit_stays(self):
+        self.assertIsNone(self.k._pass_on())
+        self.sh = {}                                    # systemd no contesta: no se sabe, no se va
+        self.assertIsNone(self.k._pass_on())
+        self.sh, self.cg = {"MainPID": "5555", "ActiveState": "active"}, "/user.slice/x"      # lanzado a mano
+        self.assertIsNone(self.k._pass_on())
+        self.sh, self.cg, self.k.give_way = {"MainPID": "5555", "ActiveState": "active"}, "/arx.slice/arx-gate.service", None
+        self.assertIsNone(self.k._pass_on())
+
+    def test_it_leaves_only_with_the_next_one_waiting(self):
+        self.sh = {"MainPID": "5555", "ActiveState": "activating"}
+        self.assertEqual(self.k._pass_on(), "wait")
+        self.k.next_gate = (5555, 76)                   # otro proceso que tuvo ese número
+        self.assertEqual(self.k._pass_on(), "wait")
+        self.k.next_gate = (5555, 77)
+        self.assertEqual(self.k._pass_on(), "leave")
+        self.k._start_units.assert_not_called()
+
+    def test_a_stopped_unit_is_started_once_and_the_wait_has_an_end(self):
+        self.sh = {"MainPID": "0", "ActiveState": "failed"}
+        self.assertEqual([self.k._pass_on(), self.k._pass_on()], ["wait", "wait"])
+        self.k._start_units.assert_called_once_with(["arx-gate.service"], "replace")
+        self.t += selfprotect.PASS_ON_S + 1
+        self.assertIsNone(self.k._pass_on())
+
+    def test_the_set_stays_until_it_leaves(self):
+        way = ["wait", "leave", None]
+        did = []
+        self.k.give_way = lambda why: did.append("way")
+        with mock.patch.object(self.k, "_pass_on", lambda: way.pop(0)), \
+                mock.patch.object(self.k, "leave_secrets", lambda why: did.append("set")), \
+                mock.patch.object(selfprotect, "settings", lambda *a, **k: {"enabled": False}):
+            self.k.sync({"protect": {"enabled": False}})
+            self.assertEqual(did, [])
+            self.k.sync({"protect": {"enabled": False}})
+            self.assertEqual(did, ["set", "way"])
+            self.k.sync({"protect": {"enabled": False}})
+            self.assertEqual(did, ["set", "way", "set"])
+
+    def test_protect_off_waits_for_the_gate_of_the_unit(self):
+        d = tempfile.mkdtemp(prefix="g")
+        self.addCleanup(shutil.rmtree, d, True)
+        here = os.path.join(d, "x")
+        Path(here).touch()
+        there = [False, False, True]
+        slept = []
+        with mock.patch.object(gate, "UNIT_PATH", here), mock.patch.object(selfprotect, "SOCK", here), \
+                mock.patch.object(selfprotect, "_gate_in_place", lambda: there.pop(0)):
+            self.assertTrue(selfprotect._wait_gate_in_place(sleep=slept.append))
+            self.assertEqual(len(slept), 2)
+            there[:] = [False] * 9
+            self.assertFalse(selfprotect._wait_gate_in_place(2.0, sleep=lambda s: setattr(self, "t", self.t + 1)))
+        with mock.patch.object(gate, "UNIT_PATH", here + "no"):
+            self.assertTrue(selfprotect._wait_gate_in_place())
 
 
 class AGateThatDoesNotAnswer(_Env):

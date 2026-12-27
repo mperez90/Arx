@@ -4258,6 +4258,7 @@ def _stop_policy(g: Gate, keeper) -> None:
                                             on_leave=leave)
         policy.install()
         g.stop_policy = policy
+        keeper.give_way = policy.leave   # el que ya no es el de su unidad, al apagar la autoprotección (Keeper._pass_on)
     except Exception as _err:  # noqa: BLE001 - sin política, el SIGTERM para como antes (_stop_on_signals)
         vitals.swallowed("gate._stop_policy", _err)
 

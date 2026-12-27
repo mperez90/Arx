@@ -3299,10 +3299,17 @@ def registered_as(pid, role: int) -> bool:
 
 
 def _still_the_gate(pid: int) -> bool:
-    """¿Es ese proceso el gate que sigue haciendo el trabajo, aunque systemd nombre ya al siguiente? Con el programa de
-    Arx, en el cgroup de la unidad y registrado como gate en un conjunto fijado."""
-    return _looks_like_arx(pid, "arx-gate.service") \
-        and in_unit_cgroup(_proc_cgroup(pid), "arx-gate.service", unsure=True) and registered_gate(pid)
+    """¿Es ese proceso el gate que sigue haciendo el trabajo, aunque systemd nombre ya al siguiente, o a ninguno (dio la
+    unidad por parada y él negó la parada)? Con el programa de Arx, en el cgroup de la unidad y registrado como gate en
+    un conjunto fijado."""
+    unit = "arx-gate.service"
+    if not _looks_like_arx(pid, unit):
+        return False
+    cg = _proc_cgroup(pid)
+    if not in_unit_cgroup(cg, unit, unsure=True) and \
+            (cg not in (_unit_cgroup(unit), _unit_cgroup(unit, LEGACY_CGROUP)) or systemd_unit_cgroup(unit) != ""):
+        return False
+    return registered_gate(pid)
 
 
 def other_gate(path: str = SOCK, timeout: float = GATE_PROBE_S) -> int | None:
@@ -3327,6 +3334,8 @@ def other_gate(path: str = SOCK, timeout: float = GATE_PROBE_S) -> int | None:
 
 
 STANDBY_EVERY_S = 1.0
+GATE_PLACE_WAIT_S = 60.0   # lo que `arx protect off` espera a que ese siguiente atienda
+PASS_ON_S = 20.0     # lo que un gate que ya no es el de su unidad espera al siguiente al apagarse la autoprotección
 
 
 def other_guard(timeout: float = GATE_PROBE_S) -> int | None:
@@ -8669,12 +8678,19 @@ class Keeper:
             with self.lock:
                 self.events.append({"at": time.time(), "action": "self_config_off_refused"})
             want = True
-        if not want:
+        if want:
+            self._pass_since = None
+        else:
+            way = self._pass_on()
+            if way == "wait":
+                return                       # la unidad es ya de otro gate, que aún no ha llegado: todo sigue puesto
             if self.sg is not None:
                 self.sg.close()
                 self.sg = None
             self.leave_secrets("off")        # verificación de 0c8abc4: sin protección, sin el conjunto fijado
             self.why, self.why_code = tr("off (arx protect on)"), "off"
+            if way == "leave":
+                self.give_way("off")
             return
         if self.sg is None:
             ok, why = bpflsm.available()
@@ -11739,6 +11755,7 @@ class Keeper:
             return
         if op == "status" and req.get("from_gate") and _second_gate(pid):
             st = _stat(pid)
+            self.next_gate = (pid, st[1]) if st else None
             with self.lock:
                 self.events.append({"at": time.time(), "action": "self_gate_second", "pid": pid,
                                     "start": st[1] if st else None})
@@ -14305,6 +14322,33 @@ class Keeper:
             return without_loosening(raw)
         return with_vouched(held, raw, config_suspicious(held, raw))
 
+    def _pass_on(self) -> str | None:
+        """Al apagarse la autoprotección: ¿sigue siendo este gate el de su unidad? Uno que negó una parada sigue vivo,
+        pero para systemd la unidad es ya del siguiente, que espera a que este se vaya, o de nadie. Sin el conjunto fijado
+        nada diría que quien contesta es el gate: «leave», se va y el siguiente toma su sitio; «wait», aún no hay
+        siguiente (se pide arrancarlo si systemd la dio por parada), con tope (PASS_ON_S); None, es el suyo."""
+        unit, me = "arx-gate.service", os.getpid()
+        if getattr(self, "give_way", None) is None:
+            return None
+        sh = _systemd_show(unit, ("MainPID", "ActiveState"))
+        main, state = str(sh.get("MainPID") or "0"), sh.get("ActiveState")
+        if main == str(me) or not state or \
+                _proc_cgroup(me) not in (_unit_cgroup(unit), _unit_cgroup(unit, LEGACY_CGROUP)):
+            self._pass_since = None
+            return None
+        nxt, st = getattr(self, "next_gate", None), _stat(int(main)) if main.isdigit() and int(main) > 0 else None
+        if nxt and st and nxt == (int(main), st[1]):
+            return "leave"
+        now = time.monotonic()
+        if getattr(self, "_pass_since", None) is None:
+            self._pass_since, self._pass_asked = now, False
+        if now - self._pass_since > PASS_ON_S:
+            return None
+        if state in STOPPED and not self._pass_asked:
+            self._pass_asked = bool(self._start_units([unit], "replace"))
+        refresh_soon()
+        return "wait"
+
     def off_vouched(self) -> bool:
         """¿Está apagada la autoprotección en la configuración que este gate tiene avalada por una cuenta (`arx protect
         off`)? Lo que diga config.json por su cuenta no cuenta; ni la foto provisional, mientras no se comprueba."""
@@ -16088,14 +16132,15 @@ def ask_gate(req: dict, timeout: float = 3.0, path: str = SOCK, limit: int = REP
             # el vigía del DNS no puede leer el programa del gate (no se deja volcar y tiene más capacidades que él): lo
             # que sí puede comprobar, que es el proceso principal que systemd tiene en el cgroup del gate
             gate = capless_main_pid("arx-gate.service")
-        if gate is None:
+        if gate is None and relay:
             return None
         try:
             with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
                 s.settimeout(timeout)
                 s.connect(path)
                 peer = _peer_pid(s)
-                # el siguiente (el que nombra systemd) puede estar esperando a que el anterior se vaya: contesta el anterior
+                # el siguiente (el que nombra systemd) puede estar esperando a que el anterior se vaya: contesta el
+                # anterior. Y sin ninguno (la unidad parada para systemd), el que negó la parada: consta en el núcleo
                 if peer is None or (peer != gate and (relay or not _still_the_gate(peer))) \
                         or (relay and not relay_holds_secrets(peer, timeout)):
                     return None
@@ -20631,6 +20676,8 @@ def run(args) -> int:
         print(tr("⚠ Self-protection is off, but the systemd drop-in that keeps Arx from being stopped could not be removed: "
                  "run the same order again"))
         return 1
+    if not _wait_gate_in_place():
+        print(tr("The gate did not answer."))
     print(tr("✓ Self-protection off. Arx can be stopped like any service; it still reports who stops it."))
     return 0
 
@@ -21715,6 +21762,32 @@ def _wait_gate_set(timeout: float = GUARD_REGISTER_WAIT_S, sleep=time.sleep) -> 
         if time.monotonic() >= deadline:
             return False
         sleep(0.5)
+
+
+def _gate_in_place() -> bool:
+    """¿Atiende el socket el gate que systemd tiene por suyo? (Tras negar una parada, el que atiende es el anterior.)"""
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+            s.settimeout(GATE_PROBE_S)
+            s.connect(SOCK)
+            return _peer_pid(s) == _systemd_main("arx-gate.service")
+    except OSError:
+        return False
+
+
+def _wait_gate_in_place(timeout: float = GATE_PLACE_WAIT_S, sleep=time.sleep) -> bool:
+    """`arx protect off`: si el gate que atiende no es ya el de su unidad, se va al apagarla y el siguiente toma su
+    sitio (Keeper._pass_on); la orden siguiente lo encuentra atendiendo. Sin unidad o sin nadie en el socket, nada que
+    esperar."""
+    from arx.modules import gate
+    if not os.path.exists(gate.UNIT_PATH) or not os.path.exists(SOCK):
+        return True
+    deadline = time.monotonic() + timeout
+    while not _gate_in_place():
+        if time.monotonic() >= deadline:
+            return False
+        sleep(0.5)
+    return True
 
 
 def _wait_guard_registered(timeout: float = GUARD_REGISTER_WAIT_S, sleep=time.sleep) -> bool:
