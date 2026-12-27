@@ -12,6 +12,7 @@ import base64
 import hashlib
 import json
 import secrets
+import stat
 import threading
 import time
 import zlib
@@ -39,6 +40,10 @@ RESTART_S = 1800.0
 REPEAT_S, REPEATS_MAX = 1200.0, 2
 RENEW_S = 1800.0            # lo que tarda en llegar la referencia nueva tras una actualización, con margen
 UPGRADE_S, AFTER_S = 3600.0, 120.0      # lo que dura una actualización, y lo que escribe después de su base
+ACCEPTED_MAX = 2000
+PRELOAD = "/etc/ld.so.preload"
+GONE = "gone"
+SINCE = ("added", "removed", "changed")     # lo que se dice comparando con la referencia
 _finishing: set[str] = set()
 
 
@@ -358,21 +363,42 @@ def found(rep: dict) -> list[dict]:
     p = rep["persistence"]
     out = [{"what": "package", "path": c["path"], "note": c.get("package")} for c in rep["packages"]["changed"]]
     out += [{"what": "boot", "path": c["image"], "note": c["text"]} for c in rep["boot"]["changed"]]
-    out += [{"what": "preload", "path": "/etc/ld.so.preload", "note": str(p["preload"])}] if p["preload"] else []
+    out += [{"what": "preload", "path": PRELOAD, "note": str(p["preload"])}] if p["preload"] else []
     return out + [{"what": k, "path": x, "note": None} for k in ("modules", "suid", "pam") for x in p[k]]
 
 
 def _short(r: dict) -> dict:
-    return {k: r.get(k) for k in ("path", "what", "key", "since", "note", "now") if r.get(k) is not None}
+    return {k: r.get(k) for k in ("path", "what", "key", "since", "note", "now", "seal") if r.get(k) is not None}
 
 
-def _now(path: str, view: dict, more: dict) -> str:
+def _seal(what: str, path: str, view: dict, more: dict | None = None, loads: dict | None = None) -> str:
+    """La huella entera de esa ruta: tipo, permisos y resumen. `gone` si ahí no hay nada, y vacía si no se pudo leer. Lo que se
+    señala por sí mismo lleva además lo que hay al otro lado de un enlace y las bibliotecas de ld.so.preload."""
+    row, m = view["files"].get(path), (more or {}).get(path)
+    if row is None and not m:
+        return GONE if coldref.gone(view, path) else ""
+    kind, sha, mode = (row[0], row[1], row[5]) if row else ("f", None, m[2])
+    sha = "-" if kind in ("d", "p", "s") else sha or (m[0] if m and kind == "f" else None)
+    if not sha or kind not in ("f", "l", "d", "p", "s"):
+        return ""
+    out = f"{kind} {stat.S_IMODE(mode):04o} {sha}"
+    if kind == "l" and what not in SINCE:
+        if not m:
+            return ""
+        out += f" {stat.S_IMODE(m[2]):04o} {m[0]}"
+    if what == "preload":
+        if loads is None:
+            return ""
+        out += " " + hashlib.sha256(json.dumps(sorted((p, x[::2]) for p, x in loads.items())).encode("ascii")).hexdigest()
+    return out
+
+
+def _now(path: str, seal: str, view: dict, more: dict) -> str:
     """Un resumen corto de lo que hay ahora en esa ruta del disco."""
     row = view["files"].get(path)
-    if row is None and path not in more:
-        return "gone"
-    row = row or [None] * 6
-    what = [row[0], row[1] or (more.get(path) or [None])[0] or row[2:4], row[5]]
+    if seal == GONE or row is None and path not in more:
+        return GONE
+    what = seal or [row and (row[0], *row[1:4], row[5]), more.get(path)]
     return hashlib.sha256(json.dumps(what).encode("ascii", "backslashreplace")).hexdigest()[:16]
 
 
@@ -471,7 +497,18 @@ def conclude(base: Path, aid: str, rid: str, got: dict, how: str, err: str | Non
     if blind := [p for p in blind if p not in skipped]:
         left.append(tr("not compared with the earlier list: {some}", some=_some(blind)))
     for r in rows + changes:
-        r["now"] = _now(r["path"], cold, more)
+        seal = _seal(r["what"], r["path"], cold, more, got.get("loads"))
+        r["now"], r["seal"] = _now(r["path"], seal, cold, more), [_seal("added", r["path"], old) if old else "", seal]
+    # lo aceptado vale mientras siga igual; lo retirado se vuelve a decir aunque la referencia ya lo traiga
+    kept = [e for e in st.get("accepted") or [] if _seal(e["what"], e["path"], cold, more, got.get("loads")) in ("", e["disk"])]
+    ended = [e for e in st.get("accepted") or [] if e not in kept]
+    known = {akey(e) for e in kept if not e.get("off")}
+    rows, changes = ([r for r in part if akey(r) not in known] for part in (rows, changes))
+    for e in kept:
+        if e.get("off") and e["what"] in SINCE and not any(r["path"] == e["path"] for r in changes):
+            changes.append({"path": e["path"], "what": e["what"], "seal": [e["ref"], e["disk"]],
+                            "now": _now(e["path"], e["disk"], cold, more)})
+    res["accepted"], res["ended"] = len(known), sorted({e["path"] for e in ended if not e.get("off")})[:LIST_MAX]
     res["found"], res["changes"] = ([_short(r) for r in part[:LIST_MAX]] for part in (rows, changes))
     res["os"], res["packages"] = rep.get("os"), rep["packages"].get("checked")
     left += [tr("cannot be read on the disk: {some}", some=_some([_text(u) for u in rep["unread"]]))] if rep["unread"] else []
@@ -486,7 +523,7 @@ def conclude(base: Path, aid: str, rid: str, got: dict, how: str, err: str | Non
     told = set(st.get("told") or ())
     res["news"] = sum(_key(r) not in told for r in res["found"] + res["changes"])       # solo decide si se avisa otra vez
     res["verdict"] = "lies" if res["lies"] else "review" if rows or changes else "incomplete" if left else "clean"
-    return _keep(base, aid, res, pending, st, bool(moving or renewed or res["pending"]), repeats)
+    return _keep(base, aid, res, pending, st, bool(moving or renewed or res["pending"]), repeats, ended)
 
 
 def _text(u) -> str:
@@ -502,9 +539,12 @@ def _key(r: dict) -> str:
     return f"{r['what']}|{r.get('now') or ''}|{r['path']}|{r.get('note') or r.get('key') or ''}"[:300]
 
 
-def _keep(base: Path, aid: str, res: dict, pending: list[str], was: dict, moved: bool = False, repeats: bool = False) -> dict:
+def _keep(base: Path, aid: str, res: dict, pending: list[str], was: dict, moved: bool = False, repeats: bool = False,
+          ended: list[dict] | tuple = ()) -> dict:
     with edit(base, aid) as st:
         st.pop("run", None)
+        if ended:
+            st["accepted"] = [e for e in st.get("accepted") or [] if e not in ended]
         if res["verdict"] != "failed":
             n = int((st.pop("again", None) or {}).get("n") or 0)
             if moved and n < REPEATS_MAX:
@@ -521,6 +561,96 @@ def _keep(base: Path, aid: str, res: dict, pending: list[str], was: dict, moved:
         if res["verdict"] != "review" or res["news"]:
             st["tell"] = [*(st.get("tell") or []), res["rid"]][-4:]
     return res
+
+
+# ── aceptar lo que es tuyo ───────────────────────────────────────────────────
+def akey(r: dict) -> tuple:
+    """Lo que se acepta: esa ruta, por ese motivo, con esa huella exacta (y, si es un cambio, desde esa otra)."""
+    ref, disk = r["seal"] if "seal" in r else (r["ref"], r["disk"])
+    return r["what"], r["path"], ref if r["what"] in SINCE else "", disk
+
+
+def _whole(r: dict) -> bool:
+    """¿Se leyó y se comparó del todo?"""
+    ref, disk = r.get("seal") or ("", "")
+    return bool(ref and disk) if r["what"] in SINCE else disk not in ("", GONE)
+
+
+def _open(st: dict) -> list[dict]:
+    """Lo que sigue por comprobar de la última auditoría."""
+    last, known = st.get("last") or {}, {akey(e) for e in st.get("accepted") or [] if not e.get("off")}
+    return [r for r in (last.get("found") or []) + (last.get("changes") or []) if not r.get("seal") or akey(r) not in known]
+
+
+def acceptable(st: dict, rid: str, paths: list[str]) -> tuple[list[dict], list[dict]]:
+    """(lo que se puede aceptar de esa auditoría, lo que no porque no se leyó o no se comparó del todo)."""
+    last = st.get("last") or {}
+    if not rid or last.get("rid") != rid:
+        raise AuditError(tr("that is not the identifier of the last audit of this server: look at its result again"))
+    if last["verdict"] != "review":
+        raise AuditError(tr("there is nothing to accept in that audit: {v}", v=words(last["verdict"])))
+    if other := sorted(set(paths) - {r["path"] for r in last["found"] + last["changes"]}):
+        raise AuditError(tr("that audit says nothing of {some}", some=_some(other)))
+    rows = [r for r in _open(st) if not paths or r["path"] in paths]
+    good, bad = [r for r in rows if _whole(r)], [r for r in rows if not _whole(r)]
+    if bad and (paths or not good):
+        raise AuditError(tr("not read or not compared in full, so it is not accepted: {some}", some=_some([r["path"] for r in bad])))
+    if not good:
+        raise AuditError(tr("all of it was accepted already"))
+    return good, bad
+
+
+def offer(base: Path, aid: str, rid: str, paths: list[str]) -> dict:
+    st = load(base, aid)
+    good, bad = acceptable(st, rid, paths)
+    return {"at": st["last"]["at"], "rows": good, "bad": bad}
+
+
+def _log(base: Path, aid: str, host: str, text: str, rows: list[dict]) -> None:
+    """En el registro del testigo, antes de que valga: sin apuntarlo no se acepta ni se retira nada."""
+    at = time.strftime("%Y-%m-%dT%H:%M:%S+00:00", time.gmtime())
+    for i in range(0, len(rows), 50):
+        part = rows[i:i + 50]
+        rec = {"at": at, "agent": aid, "host": host, "sev": "info", "key": None,
+               "text": f"{text}: {_some(list(dict.fromkeys(r['path'] for r in part)))}", "rows": [akey(r) for r in part]}
+        config.append_line(Path(base) / "events.jsonl", json.dumps(rec), sync=True)
+
+
+def accept(base: Path, aid: str, host: str, rid: str, seen: list, by: str) -> int:
+    """Acepta lo que se enseñó (`seen`, sus claves), si la última auditoría sigue siendo esa."""
+    with edit(base, aid) as st:
+        want = {tuple(k) for k in seen}
+        rows = list({akey(r): r for r in acceptable(st, rid, [])[0] if akey(r) in want}.values())
+        if len(rows) != len(want):
+            raise AuditError(tr("what that audit says changed meanwhile: look at its result again"))
+        had = [e for e in st.get("accepted") or [] if akey(e) not in want]
+        if len(had) + len(rows) > ACCEPTED_MAX:
+            raise AuditError(tr("there are already {n} accepted changes of this server: withdraw the ones no longer needed", n=len(had)))
+        _log(base, aid, host, tr("{who} accepted in the audit {rid}", who=by, rid=rid), rows)
+        st["accepted"] = had + [{"what": r["what"], "path": r["path"], "ref": r["seal"][0], "disk": r["seal"][1], "at": time.time(),
+                                 "by": by, "rid": rid} for r in rows]
+    return len(rows)
+
+
+def accepted(base: Path, aid: str, paths: list[str]) -> list[dict]:
+    """Lo aceptado que sigue valiendo, de esas rutas."""
+    return _accepted(load(base, aid), paths)
+
+
+def _accepted(st: dict, paths: list[str]) -> list[dict]:
+    rows = [e for e in st.get("accepted") or [] if not e.get("off") and e["path"] in paths]
+    if other := sorted(set(paths) - {e["path"] for e in rows}):
+        raise AuditError(tr("nothing accepted of {some}", some=_some(other)))
+    return rows
+
+
+def withdraw(base: Path, aid: str, host: str, paths: list[str], by: str) -> int:
+    with edit(base, aid) as st:
+        rows = _accepted(st, paths)
+        _log(base, aid, host, tr("{who} withdrew what was accepted", who=by), rows)
+        for e in rows:
+            e["off"] = {"at": time.time(), "by": by}
+    return len(rows)
 
 
 # ── cómo se cuenta ───────────────────────────────────────────────────────────
@@ -560,7 +690,15 @@ def _again(res: dict) -> str:
         tr("repeat it in half an hour to finish it")
 
 
-def words(verdict: str) -> str:
+def seals(r: dict) -> list[str]:
+    """Las dos huellas de una fila: la de la referencia y la del disco."""
+    ref, disk = (tr("nothing there") if x == GONE else x or tr("not known") for x in r.get("seal") or ("", ""))
+    return [tr("reference  {x}", x=ref), tr("disk       {x}", x=disk)]
+
+
+def words(verdict: str, n: int = 0) -> str:
+    if n and verdict == "clean":
+        return tr("clean, with accepted changes: {n}", n=n)
     return {"lies": tr("THE SERVER IS LYING"), "review": tr("changes to check"), "failed": tr("not done"),
             "incomplete": tr("nothing found, but not everything was looked at"), "clean": tr("clean")}[verdict]
 
@@ -578,9 +716,9 @@ def message(res: dict, host: str) -> tuple[str, str]:
         rows = res["found"] or res["changes"]
         hard = any(r["what"] in ("package", "boot", "preload", "modules", "pam") for r in res["found"])
         return "high" if hard else "med", tr(
-            "the audit of its disk found changes to check: {some}. If you made them, there is nothing to do; if not, treat the "
-            "server as broken into. Everything: arx witness audit {host}{copy}", some=_some([line(r) for r in rows], 4),
-            host=host, copy=copy)
+            "the audit of its disk found changes to check: {some}. If you did not make them, treat the server as broken into; if "
+            "you did, accept them: arx witness audit {host} --accept {rid}. Everything: arx witness audit {host}{copy}",
+            some=_some([line(r) for r in rows], 4), host=host, rid=res["rid"], copy=copy)
     if v == "failed":
         return "med", tr("the audit of its disk could not be done: {e}", e=printable(res.get("error") or "?")[:300].rstrip(".")) + ("." + copy if copy else "")
     if v == "incomplete":
@@ -588,13 +726,25 @@ def message(res: dict, host: str) -> tuple[str, str]:
                           some=_some(res["left"], 3)) + ("." + copy if copy else "")
     return "info", tr("the audit of its disk is clean: {n} files say the same on the disk and in the running server. What only "
                       "lives in memory is not on the disk: arx witness audit {host} --reboot", n=res["compared"],
-                      host=host) + copy
+                      host=host) + (tr(". Changes of it accepted before: {n}", n=res["accepted"]) if res.get("accepted") else "") + copy
+
+
+def _known(res: dict) -> list[str]:
+    """Lo aceptado de ese servidor, con quién y cuándo."""
+    rows = res.get("acceptances") or []
+    out = [tr("  accepted:")] if rows else []
+    for e in rows[-40:]:
+        out.append(tr("    · {p}: {who}, {d}", p=printable(e["path"])[:200], who=printable(e["by"])[:80], d=day(e["at"])) + (
+            tr(" (withdrawn: {who}, {d})", who=printable(e["off"]["by"])[:80], d=day(e["off"]["at"])) if e.get("off") else ""))
+    return out + ([f"    … +{len(rows) - 40}"] if len(rows) > 40 else [])
 
 
 def report(res: dict, host: str) -> str:
-    out = [tr("▸ audit of the disk of {h} · {t} ({how}): {v}", h=host, t=day(res["at"]), how=res["how"], v=words(res["verdict"]))]
+    on = {akey(e) for e in res.get("acceptances") or [] if not e.get("off")}
+    out = [tr("▸ audit of the disk of {h} · {t} ({how}): {v}", h=host, t=day(res["at"]), how=res["how"], v=words(res["verdict"], res.get("accepted") or 0))]
     if res.get("error"):
-        return "\n".join([*out, "  " + printable(res["error"])[:400]])
+        return "\n".join([*out, "  " + printable(res["error"])[:400], *_known(res)])
+    out.append(tr("  identifier       {rid}", rid=res["rid"]))
     out.append(tr("  compared         {n} files with what the running server says", n=res["compared"]) if res["live"]
                else tr("  compared         not with the running server: it did not answer"))
     if res.get("packages") is not None:
@@ -605,9 +755,15 @@ def report(res: dict, host: str) -> str:
                               (tr("on the disk:"), res["found"], "✗"),
                               (tr("changed since the reference (check each one is yours):"), res["changes"], "·")):
         if rows:
-            out += [f"  {title}", *(f"    {mark} {line(r)}" for r in rows[:40])]
+            out += [f"  {title}", *(f"    {mark} {line(r)}" + (tr(" (accepted)") if r.get("seal") and akey(r) in on else "")
+                                    for r in rows[:40])]
             if len(rows) > 40:
                 out.append(f"    … +{len(rows) - 40}")
+    if res["verdict"] == "review" and any(_whole(r) and akey(r) not in on for r in res["found"] + res["changes"]):
+        out.append(tr("  if it is yours   arx witness audit {h} --accept {rid}  (--path PATH for only some)", h=host, rid=res["rid"]))
+    if res.get("ended"):
+        out.append(tr("  accepted earlier and changed since: {some}", some=_some(res["ended"])))
+    out += _known(res)
     if res["left"]:
         out += [tr("  not looked at:"), *(f"    · {x}" for x in res["left"])]
     out += [f"  {x}" for x in (_again(res), res.get("copy")) if x]

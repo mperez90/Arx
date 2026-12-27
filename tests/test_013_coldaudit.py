@@ -31,9 +31,9 @@ def report(**kw):
 class Src:
     """Un origen de mentira: lo que hay en el disco y si lleva la marca."""
 
-    def __init__(self, cold, rep=None, apart=False, marked=True, fails=""):
+    def __init__(self, cold, rep=None, apart=False, marked=True, fails="", now=None, loads=None):
         self.cold, self.rep, self.apart, self.marked, self.fails, self.did = cold, rep or report(), apart, marked, fails, []
-        self.rid = ""
+        self.rid, self.now, self.loads = "", now or {}, loads
 
     def _step(self, what):
         self.did.append(what)
@@ -45,7 +45,7 @@ class Src:
 
     def look(self):
         self._step("look")
-        body = json.dumps({"view": self.cold, "rep": self.rep})
+        body = json.dumps({"view": self.cold, "rep": self.rep, "now": self.now, "loads": self.loads})
         return {"body": body, "tag": coldsource._tag(self.rid if self.marked else "", body)}
 
     def done(self, verdict):
@@ -53,7 +53,7 @@ class Src:
         return ""
 
 
-class Audit(unittest.TestCase):
+class Desk(unittest.TestCase):
     def setUp(self):
         d = tempfile.TemporaryDirectory()
         self.addCleanup(d.cleanup)
@@ -100,6 +100,8 @@ class Audit(unittest.TestCase):
         self.live[1] = {**self.live[1], "at": self.now + 60, "end": self.now + 60}
         return coldaudit.perform(self.base, AID, self.src, "a mano", repeats=repeats)
 
+
+class Audit(Desk):
     def test_the_same_is_clean_and_ends_the_doubt(self):
         self.ref(-5000, self.files)
         coldaudit.suspect(self.base, AID, "algo", self.now)
@@ -419,6 +421,157 @@ class Order(unittest.TestCase):
         h.close()
 
 
+class Accepted(Desk):
+    """Lo que su dueño da por suyo."""
+    ANA = "ana (uid 1000)"
+
+    def of(self, sha="e", mode=None, **kw):
+        ls = f(sha * 64, int(self.now) - 2000, **({"mode": mode} if mode else {}))
+        both = {**self.files, "/usr/bin/ls": ls}
+        return self.run_(cold=self.view(30, both), live1=self.view(0, both), live2=self.view(60, both), **kw)
+
+    def accept(self, res, *paths, base=None, aid=AID, by=ANA):
+        got = coldaudit.offer(base or self.base, aid, res["rid"], list(paths))
+        return coldaudit.accept(base or self.base, aid, "web1", res["rid"], [coldaudit.akey(r) for r in got["rows"]], by)
+
+    def log(self):
+        return [json.loads(x) for x in (self.base / "events.jsonl").read_text(encoding="utf-8").split("\n") if x]
+
+    def setUp(self):
+        super().setUp()
+        self.ref(-5000, self.files)
+        coldaudit.suspect(self.base, AID, "algo", self.now - 3000)
+
+    def test_accepted_it_is_clean_and_says_how_many(self):
+        res = self.of()
+        self.assertEqual((res["verdict"], res["accepted"]), ("review", 0))
+        self.assertEqual(self.accept(res), 1)
+        self.assertIn("doubt", coldaudit.load(self.base, AID))                     # la duda la quita la auditoría, no la orden
+        res = self.of()
+        self.assertEqual((res["verdict"], res["changes"], res["accepted"]), ("clean", [], 1))
+        self.assertNotIn("doubt", coldaudit.load(self.base, AID))
+        self.assertIn("aceptados antes: 1", coldaudit.message(res, "web1")[1])
+        self.assertIn("limpio, con cambios aceptados: 1", coldaudit.report(res, "web1"))
+
+    def test_only_that_content_and_those_permissions(self):
+        for kw in ({"sha": "d"}, {"mode": stat.S_IFREG | 0o4755}):
+            self.accept(self.of())
+            res = self.of(**kw)
+            self.assertEqual((res["verdict"], res["ended"], res["accepted"]), ("review", ["/usr/bin/ls"], 0), kw)
+            self.assertEqual(self.of()["verdict"], "review")                       # y no revive al volver al de antes
+            self.assertFalse(coldaudit.load(self.base, AID)["accepted"])
+
+    def test_only_that_server(self):
+        self.accept(self.of())
+        other = "b2" * 16
+        with coldaudit.edit(self.base, other) as st:
+            self.assertFalse(st.get("accepted"))
+            st["last"] = {**coldaudit.load(self.base, AID)["last"], "rid": "otra"}
+        with self.assertRaises(coldaudit.AuditError):
+            coldaudit.offer(self.base, other, coldaudit.load(self.base, AID)["last"]["rid"], [])
+        self.assertEqual(len(coldaudit.offer(self.base, other, "otra", [])["rows"]), 1)
+
+    def test_only_the_last_audit_and_what_was_shown(self):
+        first = self.of()
+        seen = [coldaudit.akey(r) for r in coldaudit.offer(self.base, AID, first["rid"], [])["rows"]]
+        last = self.of("d")
+        for rid in (first["rid"], "", last["rid"][:8], last["rid"]):               # la última, pero con lo de la primera, tampoco
+            with self.assertRaises(coldaudit.AuditError):
+                coldaudit.accept(self.base, AID, "web1", rid, seen, self.ANA)
+        self.assertFalse((self.base / "events.jsonl").exists())
+        self.assertEqual(self.of("d")["verdict"], "review")
+
+    def test_only_to_be_checked_and_read_in_full(self):
+        res = self.of()
+        for verdict in ("lies", "failed", "incomplete", "clean"):
+            with coldaudit.edit(self.base, AID) as st:
+                st["last"]["verdict"] = verdict
+            with self.assertRaises(coldaudit.AuditError):
+                self.accept(res)
+        full, disk = coldaudit.load(self.base, AID)["last"]["changes"][0]["seal"]
+        for seal in (["", disk], [full, ""], None):
+            with coldaudit.edit(self.base, AID) as st:
+                st["last"].update(verdict="review")
+                st["last"]["changes"][0]["seal"] = seal
+            with self.assertRaises(coldaudit.AuditError):
+                self.accept(res)
+        self.assertFalse(coldaudit.load(self.base, AID).get("accepted"))
+
+    def test_what_the_server_hides_is_told_whatever_was_accepted(self):
+        self.accept(self.of())
+        both = {**self.files, "/usr/bin/ls": f("e" * 64, int(self.now) - 2000)}
+        self.assertEqual(self.run_(cold=self.view(30, both), live1=self.view(0, self.files))["verdict"], "lies")
+
+    def test_one_of_two_leaves_the_other(self):
+        pam = "/etc/pam.d/sshd"
+        rep = report(persistence={"preload": None, "modules": [], "suid": [], "pam": [pam]})
+        now = {pam: ["b" * 64, 5, stat.S_IFREG | 0o644]}
+        self.accept(self.of(rep=rep, now=now), "/usr/bin/ls")
+        res = self.of(rep=rep, now=now)
+        self.assertEqual((res["verdict"], [r["path"] for r in res["found"]], res["changes"]), ("review", [pam], []))
+        with self.assertRaises(coldaudit.AuditError):
+            self.accept(res, "/etc/otro")
+        self.accept(res)
+        self.assertEqual((self.of(rep=rep, now=now)["verdict"], len(self.log())), ("clean", 2))
+        now[pam][0] = "c" * 64
+        self.assertEqual(self.of(rep=rep, now=now)["verdict"], "review")
+        self.assertEqual(self.of(rep=rep)["verdict"], "review")                    # sin poder leerlo, tampoco
+
+    def test_a_preloaded_library_counts_with_its_contents(self):
+        row = ["f", "a" * 64, 9, 5, 7, stat.S_IFREG | 0o644]
+        rep = report(persistence={"preload": "/usr/lib/x.so", "modules": [], "suid": [], "pam": []})
+        self.files[coldaudit.PRELOAD] = row
+        with coldaudit.edit(self.base, AID) as st:
+            st["refs"] = []
+        self.ref(-5000, self.files)
+        lib = lambda c: {"/usr/lib/x.so": [c * 64, 5, stat.S_IFREG | 0o644]}       # noqa: E731
+        with self.assertRaises(coldaudit.AuditError):
+            self.accept(self.run_(rep=rep), coldaudit.PRELOAD)
+        self.accept(self.run_(rep=rep, loads=lib("b")))
+        self.assertEqual(self.run_(rep=rep, loads=lib("b"))["verdict"], "clean")
+        self.assertEqual(self.run_(rep=rep, loads=lib("c"))["verdict"], "review")
+
+    def test_it_is_written_down_with_who_and_when_before_it_counts(self):
+        res = self.of()
+        with mock.patch.object(config, "append_line", side_effect=OSError("lleno")), self.assertRaises(OSError):
+            self.accept(res)
+        self.assertFalse(coldaudit.load(self.base, AID).get("accepted"))
+        self.accept(res)
+        rec = self.log()[0]
+        self.assertEqual((rec["host"], rec["agent"], rec["sev"]), ("web1", AID, "info"))
+        for told in (self.ANA, res["rid"], "/usr/bin/ls"):
+            self.assertIn(told, rec["text"])
+        self.assertEqual(rec["rows"][0][:2], ["changed", "/usr/bin/ls"])
+        self.assertTrue(rec["at"].startswith(time.strftime("%Y-", time.gmtime())))
+
+    def test_withdrawn_it_is_to_check_again(self):
+        self.accept(self.of())
+        self.assertEqual(self.of()["verdict"], "clean")
+        self.ref(-10, {"/usr/bin/ls": f("e" * 64, int(self.now) - 2000)})          # la referencia ya lo trae
+        self.assertEqual(coldaudit.withdraw(self.base, AID, "web1", ["/usr/bin/ls"], "eva (uid 1001)"), 1)
+        self.assertIn("eva", self.log()[-1]["text"])
+        with self.assertRaises(coldaudit.AuditError):
+            coldaudit.withdraw(self.base, AID, "web1", ["/usr/bin/ls"], self.ANA)
+        res = self.of()
+        self.assertEqual((res["verdict"], [r["what"] for r in res["changes"]], res["accepted"]), ("review", ["changed"], 0))
+        self.accept(res)
+        self.assertEqual(self.of()["verdict"], "clean")
+
+    def test_there_is_a_limit(self):
+        with mock.patch.object(coldaudit, "ACCEPTED_MAX", 0), self.assertRaises(coldaudit.AuditError):
+            self.accept(self.of())
+
+
+class Libraries(unittest.TestCase):
+    def test_which_files_a_name_may_be(self):
+        got = coldsource._libraries(b"/usr/lib/a.so:b.so\n/usr/$LIB/c.so")
+        self.assertEqual(got[0], ["/usr/lib/a.so"])
+        self.assertIn("/usr/lib/x86_64-linux-gnu/b.so", got[1])
+        self.assertIn("/usr/lib64/c.so", got[2])
+        for raw in (b"", b"/x/$ORIGIN/a.so", b"rel/a.so", b"a.so " * 99):
+            self.assertIsNone(coldsource._libraries(raw), raw)
+
+
 class Cli(Base):
     def order(self, *argv):
         import argparse
@@ -487,6 +640,41 @@ class Cli(Base):
             last("clean")
             self.assertEqual(self.order(host, "--reboot", "--yes")[0], 0)
             self.assertEqual(did.call_args.args[1:], (42, False))
+
+    def test_what_is_yours_is_shown_and_accepted_by_its_identifier(self):
+        aid = self.pair()
+        host, rid, base = self.w.agents[aid]["host"], "9" * 24, self.d / "w"
+        ref, disk = "f 0755 " + "a" * 64, "f 0755 " + "e" * 64
+        row = {"path": "/usr/bin/ls", "what": "changed", "seal": [ref, disk], "now": "x"}
+        blind = {"path": "/etc/pam.d/x", "what": "pam", "seal": ["", ""], "now": "y"}
+        with coldaudit.edit(base, aid) as st:
+            st["last"] = {"rid": rid, "verdict": "review", "at": time.time(), "how": "a mano", "source": "x", "live": True, "ref": None,
+                          "found": [blind], "changes": [row], "lies": [], "left": [], "compared": 1, "moving": 0, "pending": 0,
+                          "accepted": 0, "ended": [], "news": 2, "again": None}
+        self.assertIn(f"--accept {rid}", self.order(host)[1])
+        code, text = self.order(host, "--accept", rid)
+        self.assertEqual((code, coldaudit.load(base, aid).get("accepted")), (1, None))
+        for told in (host, coldaudit.day(time.time())[:10], "/usr/bin/ls", ref, disk, "cambi", "/etc/pam.d/x", "--yes"):
+            self.assertIn(told, text)
+        for argv in (("--accept", "otra", "--yes"), ("--accept", rid, "--path", "/etc/pam.d/x", "--yes"), ("--path", "/usr/bin/ls"),
+                     ("--accept", rid, "--reboot", "--yes"), ("--accept", rid, "--withdraw", "/usr/bin/ls", "--yes"),
+                     ("--accept", rid, "--weekly", "--yes"), ("--accept", "", "--yes")):
+            self.assertEqual(self.order(host, *argv)[0], 1, argv)
+        with mock.patch("arx.accounts.exist", return_value=True), mock.patch("arx.accounts.authorize", return_value=None) as asked:
+            self.assertEqual(self.order(host, "--accept", rid, "--yes")[0], 1)     # sin su cuenta y su código, no
+            self.assertEqual(asked.call_args.args[0], "decide")
+            self.assertFalse(coldaudit.load(base, aid).get("accepted"))
+            asked.return_value = "mperez"
+            self.assertEqual(self.order(host, "--accept", rid, "--yes")[0], 0)
+        self.assertEqual([(e["path"], e["by"]) for e in coldaudit.load(base, aid)["accepted"]], [("/usr/bin/ls", "mperez")])
+        text = self.order(host)[1]
+        self.assertIn("(aceptado)", text)
+        self.assertIn("/usr/bin/ls: mperez, ", text)
+        self.assertEqual(self.order(host, "--withdraw", "/usr/bin/ls")[0], 1)
+        self.assertFalse(coldaudit.load(base, aid)["accepted"][0].get("off"))
+        self.assertEqual(self.order(host, "--withdraw", "/usr/bin/ls", "--yes")[0], 0)
+        self.assertIn("retirado: ", self.order(host)[1])
+        self.assertEqual(self.order(host, "--withdraw", "/usr/bin/ls", "--yes")[0], 1)
 
     def test_a_warning_about_the_kernel_gives_the_order(self):
         aid = self.pair()

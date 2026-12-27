@@ -4555,6 +4555,8 @@ sudo arx witness audit <server> --fetch '/root/copy.sh web1' --undo /root/remove
 sudo arx witness audit <server> --hetzner <server-id> [--weekly] [--auto]   # says what it costs; with --yes, accepts it
 sudo arx witness audit <server> --now      # audit it now, the way it was set up
 sudo arx witness audit <server>            # the last result
+sudo arx witness audit <server> --accept <audit> [--path <file>]   # those changes are yours: shows them; with --yes, accepts them
+sudo arx witness audit <server> --withdraw <file>                  # no longer accepted (with --yes)
 sudo arx witness audit <server> --reboot   # after an audit: says what it will do; with --yes, restarts it from outside
 ```
 
@@ -4579,6 +4581,15 @@ the witness's alerts. The order of `--fetch` runs on the witness as root: it rec
 `ARX_AUDIT_SERVER`, prints the path of the copy on its last line, and the order of `--undo` receives that path at the end.
 `--weekly` audits every week and `--auto` when the server warns about its kernel; without them, the warning carries the
 exact command. One audit at a time per server.
+
+**If the changes are yours, accept them on the witness.** The result carries the identifier of the audit. `--accept` with it
+shows the server, the date and, for each file, why it is asked about and both fingerprints, the one of the reference and the one
+on the disk; with `--yes` it accepts them (`--path`, repeatable, only some). If the witness has accounts, it asks for the
+account and the second factor, like its other decisions. An acceptance is for that server, that file and that exact content and
+permissions: if the file changes again, it is back to "changes to check". Only an audit that ended in "changes to check" can be
+accepted, and only the files that were read and compared in full. Who accepted it and when goes into the witness's log and is
+shown with the result. Once everything has been accepted, the next audit says "clean" and how many accepted changes there are.
+`--withdraw` takes an acceptance back, and the next audit asks about that file again.
 
 With `--hetzner`, the witness takes a snapshot, creates from it a temporary server that starts in the provider's rescue
 system and only accepts SSH from the witness with a key used once, reads the disk there and deletes the server, the key,

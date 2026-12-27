@@ -4628,6 +4628,8 @@ sudo arx witness audit <servidor> --fetch '/root/copia.sh web1' --undo /root/qui
 sudo arx witness audit <servidor> --hetzner <id-servidor> [--weekly] [--auto]   # dice lo que cuesta; con --yes, lo acepta
 sudo arx witness audit <servidor> --now      # audítalo ahora, como quedó configurado
 sudo arx witness audit <servidor>            # el último resultado
+sudo arx witness audit <servidor> --accept <auditoría> [--path <fichero>]   # esos cambios son tuyos: los enseña; con --yes, los acepta
+sudo arx witness audit <servidor> --withdraw <fichero>                      # deja de estar aceptado (con --yes)
 sudo arx witness audit <servidor> --reboot   # tras una auditoría: dice lo que va a hacer; con --yes, lo reinicia desde fuera
 ```
 
@@ -4651,6 +4653,15 @@ resultado te llega también por los avisos del testigo. La
 orden de `--fetch` corre en el testigo como root: recibe el nombre del servidor en `ARX_AUDIT_SERVER`, escribe la ruta de
 la copia en su última línea, y la de `--undo` recibe esa ruta al final. `--weekly` audita cada semana y `--auto` cuando el
 servidor avisa sobre su núcleo; sin ellas, el aviso trae la orden exacta. Una auditoría a la vez por servidor.
+
+**Si los cambios son tuyos, acéptalos en el testigo.** El resultado trae el identificador de la auditoría. `--accept` con él
+enseña el servidor, la fecha y, de cada fichero, por qué se pregunta y las dos huellas, la de la referencia y la del disco; con
+`--yes` los acepta (`--path`, que se puede repetir, solo algunos). Si el testigo tiene cuentas, pide la cuenta y el segundo
+factor, como sus otras decisiones. Lo aceptado vale para ese servidor, ese fichero y ese contenido y permisos exactos: si el
+fichero vuelve a cambiar, vuelve a «cambios por comprobar». Solo se acepta lo de una auditoría que acabó en «cambios por
+comprobar», y solo los ficheros que se leyeron y compararon del todo. Quién lo aceptó y cuándo queda en el registro del testigo
+y sale con el resultado. Cuando está todo aceptado, la siguiente auditoría dice «limpio» y cuántos cambios aceptados hay.
+`--withdraw` retira lo aceptado, y la siguiente auditoría vuelve a preguntar por ese fichero.
 
 Con `--hetzner`, el testigo hace un snapshot, crea con él un servidor temporal que arranca en el sistema de rescate del
 proveedor y solo acepta SSH del testigo con una llave de un solo uso, lee allí el disco y borra el servidor, la llave, el

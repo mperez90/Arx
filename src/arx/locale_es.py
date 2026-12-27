@@ -17383,6 +17383,74 @@ ES = {
         'no se puede leer en el disco: {some}',
     'changed since the reference (check each one is yours):':
         'cambió desde la referencia (comprueba que cada uno es tuyo):',
+    'nothing there':
+        'ahí no hay nada',
+    'not known':
+        'no se sabe',
+    'reference  {x}':
+        'referencia  {x}',
+    'disk       {x}':
+        'disco       {x}',
+    'clean, with accepted changes: {n}':
+        'limpio, con cambios aceptados: {n}',
+    '. Changes of it accepted before: {n}':
+        '. Cambios suyos aceptados antes: {n}',
+    '  identifier       {rid}':
+        '  identificador    {rid}',
+    ' (accepted)':
+        ' (aceptado)',
+    '  accepted:':
+        '  aceptado:',
+    '    · {p}: {who}, {d}':
+        '    · {p}: {who}, {d}',
+    ' (withdrawn: {who}, {d})':
+        ' (retirado: {who}, {d})',
+    '  if it is yours   arx witness audit {h} --accept {rid}  (--path PATH for only some)':
+        '  si es tuyo       arx witness audit {h} --accept {rid}  (--path RUTA para solo algunos)',
+    '  accepted earlier and changed since: {some}':
+        '  aceptado antes y cambiado después: {some}',
+    'that is not the identifier of the last audit of this server: look at its result again':
+        'ese no es el identificador de la última auditoría de este servidor: vuelve a mirar su resultado',
+    'there is nothing to accept in that audit: {v}':
+        'en esa auditoría no hay nada que aceptar: {v}',
+    'that audit says nothing of {some}':
+        'esa auditoría no dice nada de {some}',
+    'not read or not compared in full, so it is not accepted: {some}':
+        'no se leyó o no se comparó del todo, así que no se acepta: {some}',
+    'all of it was accepted already':
+        'ya estaba todo aceptado',
+    'what that audit says changed meanwhile: look at its result again':
+        'lo que dice esa auditoría cambió entretanto: vuelve a mirar su resultado',
+    'there are already {n} accepted changes of this server: withdraw the ones no longer needed':
+        'ya hay {n} cambios aceptados de este servidor: retira los que ya no hagan falta',
+    '{who} accepted in the audit {rid}':
+        '{who} aceptó en la auditoría {rid}',
+    'nothing accepted of {some}':
+        'no hay nada aceptado de {some}',
+    '{who} withdrew what was accepted':
+        '{who} retiró lo aceptado',
+    'the changes of that audit are yours (its identifier): it shows them and asks for --yes':
+        'los cambios de esa auditoría son tuyos (su identificador): los enseña y pide --yes',
+    'with --accept: only this file (repeatable)':
+        'con --accept: solo este fichero (se puede repetir)',
+    'this file is no longer accepted (it asks for --yes)':
+        'este fichero deja de estar aceptado (pide --yes)',
+    '{user} (uid {uid})':
+        '{user} (uid {uid})',
+    'changes on the disk of {h}, from its audit of {d}:':
+        'cambios en el disco de {h}, según su auditoría del {d}:',
+    'not read or not compared in full, so these are not accepted:':
+        'no se leyeron o no se compararon del todo, así que estos no se aceptan:',
+    'Accept only what you know who changed and why: it counts for these files as they are now, on this server':
+        'Acepta solo lo que sepas quién lo cambió y por qué: vale para estos ficheros tal como están ahora, en este servidor',
+    '✓ {n} accepted by {who}. The next audit no longer asks about them':
+        '✓ {n} aceptados por {who}. La próxima auditoría ya no pregunta por ellos',
+    'no longer accepted on {h}:':
+        'deja de estar aceptado en {h}:',
+    '✓ {n} withdrawn by {who}. The next audit asks about them again':
+        '✓ {n} retirados por {who}. La próxima auditoría vuelve a preguntar por ellos',
+    '--path goes with --accept':
+        '--path va con --accept',
     'changes to check':
         'cambios por comprobar',
     'every week':
@@ -17407,8 +17475,8 @@ ES = {
         'otros sistemas de ficheros de ese disco sin mirar: {some}',
     'the audit of its disk could not be done: {e}':
         'la auditoría de su disco no se pudo hacer: {e}',
-    'the audit of its disk found changes to check: {some}. If you made them, there is nothing to do; if not, treat the server as broken into. Everything: arx witness audit {host}{copy}':
-        'la auditoría de su disco encontró cambios por comprobar: {some}. Si los hiciste tú, no hay nada que hacer; si no, da el servidor por asaltado. Todo: arx witness audit {host}{copy}',
+    'the audit of its disk found changes to check: {some}. If you did not make them, treat the server as broken into; if you did, accept them: arx witness audit {host} --accept {rid}. Everything: arx witness audit {host}{copy}':
+        'la auditoría de su disco encontró cambios por comprobar: {some}. Si no los hiciste tú, da el servidor por asaltado; si son tuyos, acéptalos: arx witness audit {host} --accept {rid}. Todo: arx witness audit {host}{copy}',
     'the audit of its disk found nothing, but it could not look at everything: {some}':
         'la auditoría de su disco no encontró nada, pero no pudo mirarlo todo: {some}',
     'the audit of its disk is clean: {n} files say the same on the disk and in the running server. What only lives in memory is not on the disk: arx witness audit {host} --reboot':
@@ -17465,12 +17533,12 @@ ES = {
         'Aún no hay ninguna auditoría del disco de {h}. Ahora, con una imagen o un volumen suyo: arx witness audit {h} --disk RUTA',
     '  ⚠ the snapshot {n} of its disk is still kept at the provider and is paid for until you delete it':
         '  ⚠ el snapshot {n} de su disco sigue guardado en el proveedor y se paga hasta que lo borres',
-    '--reboot goes in an order of its own':
-        '--reboot va en su propia orden',
+    '{o} goes in an order of its own':
+        '{o} va en su propia orden',
     'a restart leaves it in a known state only if its disk was checked first: audit it now, then restart it':
         'un reinicio solo lo deja en un estado conocido si antes se comprobó su disco: audítalo ahora y reinícialo después',
-    'accept what the order says before doing it: the cost, the restart':
-        'acepta lo que la orden dice antes de hacerlo: el coste, el reinicio',
+    'accept what the order says before doing it: the cost, the restart, the changes':
+        'acepta lo que la orden dice antes de hacerlo: el coste, el reinicio, los cambios',
     'each audit: at most {a:.2f} {c} ({h} hours of a {t} and the snapshot for a day). One that is cut short because something was changing is repeated on its own, {r} times at most, with the same cost':
         'cada auditoría: {a:.2f} {c} como mucho ({h} horas de un {t} y el snapshot un día). Una que queda a medias porque algo cambiaba se repite sola, {r} veces como mucho, con el mismo coste',
     'every week: at most {m:.2f} {c} a month if none has to be repeated':
@@ -17531,8 +17599,8 @@ ES = {
         'audítalo cuando avise sobre su núcleo (por defecto: solo la orden)',
     'by hand':
         'a mano',
-    'check the disk of a server from here, without counting on it, against what it says of itself: the last result, --disk, --fetch, --hetzner, --now, --reboot, --off':
-        'comprueba desde aquí el disco de un servidor, sin contar con él, contra lo que dice de sí mismo: el último resultado, --disk, --fetch, --hetzner, --now, --reboot, --off',
+    'check the disk of a server from here, without counting on it, against what it says of itself: the last result, --disk, --fetch, --hetzner, --now, --accept, --reboot, --off':
+        'comprueba desde aquí el disco de un servidor, sin contar con él, contra lo que dice de sí mismo: el último resultado, --disk, --fetch, --hetzner, --now, --accept, --reboot, --off',
     'check this image, device or volume of the server now':
         'comprueba ahora esta imagen, dispositivo o volumen del servidor',
     'forget how to reach its disk':

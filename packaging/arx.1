@@ -447,8 +447,11 @@ On a witness,
 does it with a copy of the disk of that server
 .RB ( \-\-disk ,
 .BR \-\-fetch " or " \-\-hetzner )
-and compares it with what the running server says of itself. What costs money and
-.B \-\-reboot
+and compares it with what the running server says of itself. The changes that are yours are accepted there with
+.BR \-\-accept " and the identifier of that audit (" \-\-path " for only some), and taken back with " \-\-withdraw .
+What costs money,
+.BR \-\-reboot ,
+.BR \-\-accept " and " \-\-withdraw
 say first what they will do and need
 .BR \-\-yes .
 Read\-only. Exit code 0 nothing out of place, 1 something to look at, 2 the disk could not be read.

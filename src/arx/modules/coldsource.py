@@ -27,6 +27,10 @@ FETCH_S, UNDO_S, REBOOT_S = 6 * 3600, 1800, 600
 BODY_MAX = 32 << 20
 
 
+LIB_DIRS = ("lib", "lib64", "lib32", "lib/x86_64-linux-gnu", "lib/aarch64-linux-gnu", "lib/i386-linux-gnu")
+LIBS_MAX = 200
+
+
 # ── leer ─────────────────────────────────────────────────────────────────────
 def look(path: str) -> dict:
     """El disco, leído en frío: `body` (la vista, lo que dice verify-disk y la fecha de la marca) y `tag`, su HMAC con el reto
@@ -43,33 +47,65 @@ def look(path: str) -> dict:
     finally:
         disk.close()                     # antes de volver a abrirlo: un XFS o btrfs montado no se monta otra vez
     rep = verifydisk.verify(path, None)
-    now = _contents(path, rep, view)
+    now, loads = _contents(path, rep, view)
     rid = mark.get("id") if isinstance(mark, dict) and coldref._hex(mark.get("id"), 32) else ""
-    body = json.dumps({"view": view, "rep": rep, "now": now}, default=sorted)
+    body = json.dumps({"view": view, "rep": rep, "now": now, "loads": loads}, default=sorted)
     return {"body": body, "tag": _tag(rid, body)}
 
 
-def _contents(path: str, rep: dict, view: dict) -> dict[str, list]:
-    """[resumen, fecha] de cada fichero que se señala y no está ya resumido en la vista: el mismo aviso con otro contenido es
-    otro aviso."""
+def _contents(path: str, rep: dict, view: dict) -> tuple[dict[str, list], dict[str, list] | None]:
+    """[resumen, fecha, permisos] de cada fichero que se señala y no está ya resumido en la vista (de un enlace, el de aquello a
+    lo que lleva): el mismo aviso con otro contenido es otro aviso. Y lo mismo de cada biblioteca de ld.so.preload, con [] si
+    ahí no hay nada, o None si de alguna no se sabe."""
     from arx.modules import verifydisk
-    from arx.modules.coldaudit import found
-    left = [p for p in dict.fromkeys(r["path"] for r in found(rep)) if not (view["files"].get(p) or [None, None])[1]]
-    if not left:
-        return {}
-    disk, out = verifydisk.Disk(path), {}
+    from arx.modules.coldaudit import PRELOAD, found
+    rows, files = found(rep), view["files"]
+    left = [p for p in dict.fromkeys(r["path"] for r in rows) if not (files.get(p) or [None, None])[1] or files[p][0] == "l"]
+    pre = any(r["path"] == PRELOAD for r in rows)
+    if not left and not pre:
+        return {}, None
+    disk = verifydisk.Disk(path)
     try:
         src = coldref.Cold(disk)
-        for p in left:
-            try:
-                st = src.stat(p)
-                if st and stat.S_ISREG(st["mode"]) and st["size"] <= coldref.HASH_MAX:
-                    out[p] = [src.hash(p, st), st["ctime_ns"]]
-            except coldref.DAMAGED:
-                continue
+        now = {p: x for p in left if (x := _whole(src, disk, p))}
+        raw = disk.read(PRELOAD, coldref.SECRET_MAX) if pre else None
+        libs = _libraries(raw) if raw else None
+        loads = None if libs is None else {p: _whole(src, disk, p) for many in libs for p in many}
     finally:
         disk.close()
-    return out
+    known = loads and None not in loads.values() and all(any(loads[p] for p in many) for many in libs)
+    return now, loads if known else None
+
+
+def _whole(src, disk, path: str) -> list | None:
+    """[resumen, fecha, permisos] de lo que se lee en esa ruta; [] si no hay nada, None si no se sabe."""
+    v = coldref._View(src, None)
+    try:
+        v.one(path)
+        if path in v.absent:
+            return []
+        if path not in v.files:
+            return None
+        st = src.stat(path) if v.files[path][0] == "f" else disk._resolve(path)
+        if st and stat.S_ISREG(st["mode"]) and st["size"] <= coldref.HASH_MAX:
+            sha = src.hash(path, st) if v.files[path][0] == "f" else disk.hash(path)
+            return [sha, st["ctime_ns"], st["mode"]] if sha else None
+    except coldref.DAMAGED:
+        pass
+    return None
+
+
+def _libraries(raw: bytes) -> list[list[str]] | None:
+    """De cada nombre de ese ld.so.preload, los ficheros que puede ser. None si de alguno no se sabe."""
+    out: list[list[str]] = []
+    for name in raw.decode("utf-8", "surrogateescape").replace(":", " ").split():
+        name = name.replace("${LIB}", "$LIB")
+        many = [f"{top}/{d}/{name}" for top in ("", "/usr", "/usr/local") for d in LIB_DIRS] if "/" not in name else \
+            [name.replace("$LIB", d) for d in LIB_DIRS] if "$LIB" in name else [name]
+        if any("$" in p or not p.startswith("/") for p in many):
+            return None
+        out.append(many)
+    return out if 0 < sum(map(len, out)) <= LIBS_MAX else None
 
 
 def _tag(rid: str, body: str) -> str:
@@ -86,13 +122,17 @@ def opened(out, rid: str) -> dict:
                            (rep["persistence"], ("preload", "modules", "suid", "pam")), (rep["boot"], ("changed", "unread"))):
             if not all(k in part for k in keys):
                 raise ValueError("report")
-        now = got.get("now") if isinstance(got.get("now"), dict) else {}
+        now, loads = (x if isinstance(x, dict) else {} for x in (got.get("now"), got.get("loads")))
         marked = hmac.compare_digest(str(out["tag"]).encode("utf-8", "replace"), _tag(rid, body).encode())
     except (KeyError, TypeError, ValueError, AttributeError, RecursionError):
         raise AuditError(tr("the reading of the disk is not complete")) from None
     return {"view": got["view"], "rep": rep, "mark": {"id": rid} if marked else {},
-            "now": {p: x for p, x in now.items() if isinstance(x, list) and len(x) == 2
-                    and isinstance(x[0], str) and coldref._int(x[1])}}
+            "now": {p: x for p, x in now.items() if _triple(x)},
+            "loads": loads if loads and all(x == [] or _triple(x) for x in loads.values()) else None}
+
+
+def _triple(x) -> bool:
+    return isinstance(x, list) and len(x) == 3 and isinstance(x[0], str) and coldref._int(x[1]) and coldref._int(x[2])
 
 
 # ── los orígenes ─────────────────────────────────────────────────────────────

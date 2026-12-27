@@ -25,7 +25,7 @@ CONFIRM_S = 900.0
 
 def register(s) -> None:
     p = s.add_parser("audit", help=tr("check the disk of a server from here, without counting on it, against what it says of "
-                                      "itself: the last result, --disk, --fetch, --hetzner, --now, --reboot, --off"))
+                                      "itself: the last result, --disk, --fetch, --hetzner, --now, --accept, --reboot, --off"))
     p.add_argument("server", nargs="?", help=tr("host name or agent id"))
     p.add_argument("--disk", metavar="PATH", help=tr("check this image, device or volume of the server now"))
     p.add_argument("--fetch", metavar="ORDER", help=tr("an order of this machine that makes a copy of its disk and prints the "
@@ -36,12 +36,17 @@ def register(s) -> None:
     p.add_argument("--from", dest="frm", action="append", default=[], metavar="CIDR",
                    help=tr("the address this witness reaches the internet from"))
     p.add_argument("--yes", action="store_true", help=tr("accept what the order says before doing it: the cost, the "
-                                                              "restart"))
+                                                              "restart, the changes"))
     p.add_argument("--weekly", action="store_true", help=tr("audit it every week"))
     p.add_argument("--auto", action="store_true", help=tr("audit it when it warns about its kernel (default: only the order)"))
     p.add_argument("--now", action="store_true", help=tr("audit it now, the way it is set up"))
     p.add_argument("--off", action="store_true", help=tr("forget how to reach its disk"))
     p.add_argument("--reboot", action="store_true", help=tr("restart it from outside after an audit (it asks for --yes)"))
+    p.add_argument("--accept", metavar="AUDIT", help=tr("the changes of that audit are yours (its identifier): it shows them and "
+                                                        "asks for --yes"))
+    p.add_argument("--path", action="append", default=[], metavar="PATH", help=tr("with --accept: only this file (repeatable)"))
+    p.add_argument("--withdraw", action="append", default=[], metavar="PATH",
+                   help=tr("this file is no longer accepted (it asks for --yes)"))
     p.add_argument("--hard", action="store_true", help=tr("with --reboot: a reset, if it ignores the orderly one"))
     p.add_argument("--reboot-with", dest="reboot_with", metavar="ORDER", help=tr("the order of this machine that restarts it"))
     p.add_argument("--json", action="store_true")
@@ -222,7 +227,7 @@ def _may_restart(base: Path, aid: str) -> dict:
             time.time() - float(last.get("at") or 0) > coldaudit.RECENT_S:
         raise AuditError(tr("a restart leaves it in a known state only if its disk was checked first: audit it now, then "
                             "restart it"))
-    return {"verdict": last["verdict"], "at": last["at"], "n": len(last.get("found") or []) + len(last.get("changes") or [])}
+    return {"verdict": last["verdict"], "at": last["at"], "n": len(coldaudit._open(coldaudit.load(base, aid)))}
 
 
 def _restart(base: Path, aid: str, boot: str | None, sid: int | None, hard: bool, helper, text: str | None) -> str:
@@ -271,6 +276,56 @@ def restart(who: dict, row: dict, args) -> str | None:
     finally:
         if helper:
             helper.close()
+
+
+# ── aceptar y retirar ────────────────────────────────────────────────────────
+def _decides(action: str) -> str | None:
+    """Quién lo decide: con cuentas en este testigo, la suya con su segundo factor; si no, el usuario del sistema."""
+    from arx import accounts
+    from arx.modules import contain
+    if accounts.exist() or accounts.gate_state() != "none" or config.load_config().get("auth_word"):
+        who = accounts.authorize("decide", action)
+        if who != "word":
+            return who
+    me = contain.requester()
+    uid = me.get("loginuid") if me.get("loginuid") is not None else getattr(os, "getuid", lambda: 0)()
+    return tr("{user} (uid {uid})", user=me.get("user") or ("root" if uid == 0 else "?"), uid=uid)
+
+
+def accept(who: dict, args) -> int:
+    """Lo dudoso de esa auditoría es de su dueño: lo enseña entero y, con `--yes`, lo deja aceptado."""
+    aid, host, rid = who["id"], who["host"], args.accept
+    got = _as_witness(coldaudit.offer, aid, rid, args.path)
+    said = [tr("changes on the disk of {h}, from its audit of {d}:", h=host, d=coldaudit.day(got["at"]))]
+    for r in got["rows"]:
+        said += [f"  · {coldaudit.line(r)}", *(f"      {x}" for x in coldaudit.seals(r))]
+    if got["bad"]:
+        said += [tr("not read or not compared in full, so these are not accepted:"), *(f"  · {coldaudit.line(r)}" for r in got["bad"])]
+    said.append(tr("Accept only what you know who changed and why: it counts for these files as they are now, on this server"))
+    if not _agree(args, "\n".join(said)):
+        return 1
+    keys = [*dict.fromkeys(map(coldaudit.akey, got["rows"]))]
+    by = _decides(f"witness audit {host} --accept {rid[:32]} ({len(keys)})")
+    if not by:
+        return 1
+    n = _as_witness(coldaudit.accept, aid, host, rid, keys, by)
+    print(tr("✓ {n} accepted by {who}. The next audit no longer asks about them", n=n, who=printable(by)))
+    return 0
+
+
+def withdraw(who: dict, args) -> int:
+    aid, host = who["id"], who["host"]
+    said = [tr("no longer accepted on {h}:", h=host)]
+    for e in _as_witness(coldaudit.accepted, aid, args.withdraw):
+        said.append(tr("    · {p}: {who}, {d}", p=printable(e["path"])[:200], who=printable(e["by"])[:80], d=coldaudit.day(e["at"])))
+    if not _agree(args, "\n".join(said)):
+        return 1
+    by = _decides(f"witness audit {host} --withdraw ({len(said) - 1})")
+    if not by:
+        return 1
+    n = _as_witness(coldaudit.withdraw, aid, host, args.withdraw, by)
+    print(tr("✓ {n} withdrawn by {who}. The next audit asks about them again", n=n, who=printable(by)))
+    return 0
 
 
 # ── la orden ─────────────────────────────────────────────────────────────────
@@ -325,7 +380,8 @@ def _settings(host: str, row: dict) -> str:
 
 
 def _last(base: Path, aid: str) -> dict | None:
-    return coldaudit.load(base, aid).get("last")
+    st = coldaudit.load(base, aid)
+    return {**st["last"], "acceptances": st.get("accepted") or []} if st.get("last") else None
 
 
 def _image(base: Path, aid: str) -> dict | None:
@@ -349,6 +405,16 @@ def _run(args) -> int:
         raise AuditError(tr("which server? arx witness audit SERVER (the ones there are: arx witness agents)"))
     who = _as_witness(_who, args.server)
     aid, host = who["id"], who["host"]
+    setup = args.hetzner or args.fetch or args.weekly or args.auto or args.reboot_with
+    alone = [o for o, on in (("--accept", args.accept is not None), ("--withdraw", args.withdraw), ("--reboot", args.reboot)) if on]
+    if alone and (len(alone) > 1 or setup or args.now or args.disk or args.off):       # un --yes acepta una sola cosa
+        raise AuditError(tr("{o} goes in an order of its own", o=alone[0]))
+    if args.path and args.accept is None:
+        raise AuditError(tr("--path goes with --accept"))
+    if args.accept is not None:
+        return accept(who, args)
+    if args.withdraw:
+        return withdraw(who, args)
     if args.off:
         coldsource.configure(aid, **dict.fromkeys(coldsource.settings(aid)))
         _as_witness(_plan, aid, {})
@@ -358,10 +424,7 @@ def _run(args) -> int:
             print(tr("  ⚠ the snapshot {n} of its disk is still kept at the provider and is paid for until you delete it",
                      n=img.get("id")))
         return 0
-    setup = args.hetzner or args.fetch or args.weekly or args.auto or args.reboot_with
     if args.reboot:
-        if setup or args.now or args.disk:       # un --yes acepta una sola cosa
-            raise AuditError(tr("--reboot goes in an order of its own"))
         said = restart(who, coldsource.settings(aid), args)
         print(said or "", end="\n" if said else "")
         return 0 if said else 1

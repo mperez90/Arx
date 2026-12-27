@@ -9,6 +9,7 @@ os.environ["ARX_LANG"] = "es"
 import hashlib  # noqa: E402
 import json  # noqa: E402
 import shutil  # noqa: E402
+import stat  # noqa: E402
 import subprocess  # noqa: E402
 import sys  # noqa: E402
 import tempfile  # noqa: E402
@@ -131,11 +132,17 @@ class Real(unittest.TestCase):
         os.makedirs(self.top + "/srv")
         self.put("/srv/ayuda", b"x" * 500)
         os.chmod(self.top + "/srv/ayuda", 0o4755)
+        os.makedirs(self.top + "/usr/lib", exist_ok=True)
+        self.put("/usr/lib/x.so.1", b"y" * 700)
+        os.symlink("x.so.1", self.top + "/usr/lib/x.so")                # se resume aquello a lo que lleva el enlace
+        self.put("/etc/ld.so.preload", b"/usr/lib/x.so\n")
         coldref._flush((self.top,))
         copy = f"{self.tmp}/mira.img"
         sh("cp", "--sparse=always", self.img, copy)
         got = coldsource.opened(coldsource.look(copy), "")
-        self.assertEqual(got["now"]["/srv/ayuda"][0], hashlib.sha256(b"x" * 500).hexdigest())
+        sha, _when, mode = got["now"]["/srv/ayuda"]
+        self.assertEqual((sha, mode), (hashlib.sha256(b"x" * 500).hexdigest(), stat.S_IFREG | 0o4755))
+        self.assertEqual({p: x[0] for p, x in got["loads"].items()}, {"/usr/lib/x.so": hashlib.sha256(b"y" * 700).hexdigest()})
 
     def test_what_is_hidden(self):
         self.hide = ("/usr/bin/p007",)
