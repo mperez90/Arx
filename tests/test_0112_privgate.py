@@ -353,7 +353,7 @@ class Told(Case):
                                   privcheck=mock.Mock(**{"overdue.side_effect": [OSError(5, "x"), None]}))
         writer = mock.Mock()
         with mock.patch.object(gate, "_watch_stop"), mock.patch.object(gate, "_take_stop_signal"), \
-                mock.patch.object(gate, "throttle_mark", lambda: None), mock.patch.object(gate, "_look_threads") as threads:
+                mock.patch.object(gate, "throttle_mark", lambda **k: None), mock.patch.object(gate, "_look_threads") as threads:
             gate._watchdog(g, writer)
         self.assertEqual((g.privcheck.overdue.call_count, writer.check.call_count, threads.call_count), (2, 2, 2))
         src = inspect.getsource(gate._run_service)

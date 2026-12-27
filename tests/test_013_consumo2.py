@@ -1347,6 +1347,55 @@ class TheCalmOfTheGate(Tmp):
         self.assertFalse(self.turn())
 
 
+class TheBrakesOfTheGate(Tmp):
+    """throttle_mark con los ficheros abiertos: la misma cuenta que abriéndolos, sin abrir nada en reposo."""
+
+    def test_a_brake_of_any_level_is_seen_at_once_and_nothing_is_opened(self):
+        from arx import cgroupfs
+        from arx.modules import gate, selfprotect
+        top = os.path.join(self.d, "cg", "arx.slice")
+        unit = os.path.join(top, "gate.service")
+        os.makedirs(unit)
+
+        def events(d, n):
+            with open(os.path.join(d, "memory.events"), "w", encoding="ascii", newline="\n") as f:
+                f.write(f"low 0\nhigh {n}\nmax 1\noom 0\n")
+        proc = os.path.join(self.d, "proc")
+        os.mkdir(proc)
+        with open(os.path.join(proc, "cgroup"), "w", encoding="ascii", newline="\n") as f:
+            f.write("0::/arx.slice/gate.service\n")
+        events(top, 0)
+        events(unit, 0)
+        kept, opens, real = cgroupfs.KeptFiles(), [], selfprotect._cg_at
+        self.addCleanup(kept.close)
+        with mock.patch.object(selfprotect, "_cg_at", lambda p: opens.append(p) or real(p)):
+            def mark():
+                return gate.throttle_mark(os.path.join(self.d, "cg"), proc, kept)
+            self.assertEqual(mark(), 2)
+            first = len(opens)
+            self.assertEqual(first, 2)
+            self.assertEqual(mark(), 2)
+            events(unit, 5)
+            self.assertEqual(mark(), 7)
+            events(top, 30)
+            self.assertEqual(mark(), 37)
+            self.assertEqual(len(opens), first)
+
+    def test_moved_to_another_cgroup_its_counts_are_the_new_ones(self):
+        from arx import cgroupfs
+        from arx.modules import gate
+        for name, n in (("a", 3), ("b", 8)):
+            os.makedirs(os.path.join(self.d, "cg", name))
+            with open(os.path.join(self.d, "cg", name, "memory.events"), "w", encoding="ascii", newline="\n") as f:
+                f.write(f"high {n}\nmax 0\n")
+        kept = cgroupfs.KeptFiles()
+        self.addCleanup(kept.close)
+        for name, n in (("a", 3), ("b", 8)):
+            with open(os.path.join(self.d, "cgroup"), "w", encoding="ascii", newline="\n") as f:
+                f.write(f"0::/{name}\n")
+            self.assertEqual(gate.throttle_mark(os.path.join(self.d, "cg"), self.d, kept), n)
+
+
 class TheKubelet(Tmp):
     def tree(self, got):
         root = mock.Mock()

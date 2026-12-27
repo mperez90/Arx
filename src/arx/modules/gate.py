@@ -4134,22 +4134,27 @@ def _limits_watch(keeper, stop: threading.Event) -> threading.Thread | None:
     return t
 
 
-def throttle_mark(cgroup_root: str = "/sys/fs/cgroup", proc: str = "/proc/self") -> int | None:
+def throttle_mark(cgroup_root: str = "/sys/fs/cgroup", proc: str = "/proc/self",
+                  kept: "cgroupfs.KeptFiles | None" = None) -> int | None:
     """Cuántas veces ha frenado el núcleo a este proceso por topes de memoria: memory.events (high y max) de su cgroup
     y de cada uno de encima (el frenado lo paga el proceso, pero lo cuenta el cgroup que tiene el tope: uno en el
-    slice de encima frena al gate desde arriba). None si no se sabe."""
-    try:
-        with open(f"{proc}/cgroup", encoding="ascii", errors="replace", newline="\n") as f:
-            rel = next((line.split("::", 1)[1].strip() for line in f if line.startswith("0::")), None)
-    except OSError:
-        return None
+    slice de encima frena al gate desde arriba). None si no se sabe. Con `kept` (el vigía, que lo mira cada segundo), los
+    ficheros quedan abiertos de una vuelta a otra."""
+    rel = _own_cgroup_rel(proc, kept)
     if not rel:
         return None
-    total, seen, parts = 0, False, [p for p in rel.strip("/").split("/") if p]
+    total, seen, parts = 0, False, [p for p in rel.split("/") if p]
     from arx.modules import selfprotect
     for i in range(len(parts), 0, -1):
         try:
-            text = selfprotect._cg_text(os.path.join(cgroup_root, *parts[:i], "memory.events"))
+            path = os.path.join(cgroup_root, *parts[:i], "memory.events")
+            if kept is None:
+                text = selfprotect._cg_text(path)
+            else:
+                def opened(path=path):
+                    with selfprotect._cg_at(path) as (r, at):
+                        return r.open(at, os.O_RDONLY)
+                text = kept.read(path, opened, 4096)
             ev = dict(line.split(None, 1) for line in textlines(text) if " " in line)
             total += int(ev.get("high", 0)) + int(ev.get("max", 0))
             seen = True
@@ -4531,10 +4536,11 @@ def _watchdog(g, writer) -> None:
     llega a soltar los grupos en STOP_BUDGET_S, o soltarlos tarda más de RELEASE_BUDGET_S, el grupo de permiso se suelta aquí y
     se sale; y lo que viene después (esperar al escritor, lo último que se escribe), tampoco pasa de STOP_TOTAL_S (_watch_stop)."""
     mark = throttled_at = None
+    levels = cgroupfs.KeptFiles()    # los memory.events de su cgroup y de los de encima (throttle_mark)
 
     def braked():
         nonlocal mark, throttled_at
-        now_mark = throttle_mark()
+        now_mark = throttle_mark(kept=levels)
         if now_mark is not None and mark is not None and now_mark != mark:
             throttled_at = time.monotonic()   # el núcleo lo frenó por sus topes de memoria: no está colgado
         mark = now_mark if now_mark is not None else mark
@@ -4569,6 +4575,7 @@ def _watchdog(g, writer) -> None:
                 good = False
         if good:
             turns.mark("watchdog")
+    levels.close()
     _watch_stop(g)
 
 
