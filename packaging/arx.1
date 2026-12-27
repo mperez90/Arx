@@ -265,7 +265,7 @@ Sealed incident report, saved in /var/lib/arx/forensics/.
 .B \-\-indicators
 prints only public IPs, hashes and attack types.
 .TP
-.BR "witness " [ add | remove | status | test | deadman | alerts | life | pause | install | serve | pair | agents | verify | port-ok | isolate ]
+.BR "witness " [ add | remove | status | test | deadman | alerts | life | pause | install | serve | pair | agents | verify | port-ok | isolate | audit ]
 External witness. On the server: pair with a witness host
 .RB ( "add \fIurl\fP \-\-pin \fIsha256\fP \-\-code \fIcode\fP" ),
 which then receives a signed beat every minute and the incident log as it is written, and alerts when the
@@ -442,6 +442,12 @@ SUID/SGID files) and, with
 .BR \-\-manifest ,
 compares with the hashes the healthy server wrote with
 .BR \-\-make\-manifest .
+On a witness,
+.B arx witness audit \fIserver\fP
+does it with a copy of the disk of that server
+.RB ( \-\-disk ,
+.BR \-\-fetch " or " \-\-hetzner )
+and compares it with what the running server says of itself.
 Read\-only. Exit code 0 nothing out of place, 1 something to look at, 2 the disk could not be read.
 .TP
 .BR "doctor " [ \-\-json ] " " [ \-\-model ] " " [ \-\-send\-test ] " " [ \-\-network ]

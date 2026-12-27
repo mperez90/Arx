@@ -17344,4 +17344,255 @@ ES = {
         'en más de {k} destinos distintos ({n} de esas veces, en los que vinieron después)',
     'on {k} different targets':
         'en {k} destinos distintos',
+    # auditoría del disco desde el testigo (0.1.3)
+    'list for the witness':
+        'lista para el testigo',
+    'print the reading a witness asks for (arx witness audit)':
+        'escribe la lectura que pide un testigo (arx witness audit)',
+    '  asking the running server again …':
+        '  preguntando otra vez al servidor en marcha …',
+    '  asking the running server what it sees (it answers in a few minutes) …':
+        '  preguntando al servidor en marcha qué ve (contesta en unos minutos) …',
+    '  compared         not with the running server: it did not answer':
+        '  comparado        no con el servidor en marcha: no contestó',
+    '  compared         {n} files with what the running server says':
+        '  comparado        {n} ficheros con lo que dice el servidor en marcha',
+    '  memory           not looked at: what only lives there is not on the disk. A restart from outside clears it: arx witness audit {h} --reboot':
+        '  memoria          sin mirar: lo que solo vive ahí no está en el disco. Un reinicio desde fuera la limpia: arx witness audit {h} --reboot',
+    '  not looked at:':
+        '  sin mirar:',
+    '  packages         {n} files against their database ({os})':
+        '  paquetes         {n} ficheros contra su base de datos ({os})',
+    '  reading the copy …':
+        '  leyendo la copia …',
+    '  reference        the list the server sealed on {d}':
+        '  referencia       la lista que el servidor selló el {d}',
+    '  taking the copy of the disk …':
+        '  sacando la copia del disco …',
+    ' (already so on {d})':
+        ' (ya estaba así el {d})',
+    'THE SERVER IS LYING':
+        'EL SERVIDOR MIENTE',
+    'THE SERVER IS LYING: a copy of its disk does not match what it says of itself. {some}. Something in its kernel hides it: do not trust any check made from inside. Isolate it (arx witness isolate {host} --now), keep the copy, and install it again from clean media.{copy}':
+        'EL SERVIDOR MIENTE: una copia de su disco no coincide con lo que dice de sí mismo. {some}. Algo en su núcleo lo esconde: no te fíes de ninguna comprobación hecha desde dentro. Aíslalo (arx witness isolate {host} --now), guarda la copia e instálalo de nuevo desde un medio limpio.{copy}',
+    'another audit of this server is running':
+        'ya hay otra auditoría de este servidor en marcha',
+    'cannot be read inside: {some}':
+        'no se puede leer por dentro: {some}',
+    'cannot be read on the disk: {some}':
+        'no se puede leer en el disco: {some}',
+    'changed since the reference (check each one is yours):':
+        'cambió desde la referencia (comprueba que cada uno es tuyo):',
+    'changes to check':
+        'cambios por comprobar',
+    'every week':
+        'cada semana',
+    'it does not match what the server says:':
+        'no coincide con lo que dice el servidor:',
+    'it started again, asked for from outside, after its disk was checked: what only lived in memory is gone':
+        'arrancó de nuevo, pedido desde fuera, con el disco ya comprobado: lo que solo vivía en memoria ya no está',
+    'it warned about its kernel':
+        'avisó sobre su núcleo',
+    'memory           it started again on {d}, asked for from outside: what only lived in the memory of the previous start is gone':
+        'memoria          arrancó de nuevo el {d}, pedido desde fuera: lo que solo vivía en la memoria del arranque anterior ya no está',
+    'no dpkg or rpm database found':
+        'no hay base de datos de dpkg ni de rpm',
+    'not compared with what the server says: {some}':
+        'sin comparar con lo que dice el servidor: {some}',
+    'nothing found, but not everything was looked at':
+        'nada encontrado, pero no se miró todo',
+    'on the disk:':
+        'en el disco:',
+    'other file systems of that disk not looked at: {some}':
+        'otros sistemas de ficheros de ese disco sin mirar: {some}',
+    'the audit of its disk could not be done: {e}':
+        'la auditoría de su disco no se pudo hacer: {e}',
+    'the audit of its disk found changes to check: {some}. If you made them, there is nothing to do; if not, treat the server as broken into. Everything: arx witness audit {host}{copy}':
+        'la auditoría de su disco encontró cambios por comprobar: {some}. Si los hiciste tú, no hay nada que hacer; si no, da el servidor por asaltado. Todo: arx witness audit {host}{copy}',
+    'the audit of its disk found nothing, but it could not look at everything: {some}':
+        'la auditoría de su disco no encontró nada, pero no pudo mirarlo todo: {some}',
+    'the audit of its disk is clean: {n} files say the same on the disk and in the running server. What only lives in memory is not on the disk: arx witness audit {host} --reboot':
+        'la auditoría de su disco salió limpia: {n} ficheros dicen lo mismo en el disco y en el servidor en marcha. Lo que solo vive en memoria no está en el disco: arx witness audit {host} --reboot',
+    'the clock of the server is not the one of this witness: the dates were not compared':
+        'el reloj del servidor no es el de este testigo: no se compararon las fechas',
+    'the copy could not be removed: {e}':
+        'la copia no se pudo borrar: {e}',
+    'the copy is older than the question to the server: only what had not changed for an hour was compared':
+        'la copia es anterior a la pregunta al servidor: solo se comparó lo que llevaba una hora sin cambiar',
+    'the earlier list of this server cannot be read':
+        'la lista anterior de este servidor no se puede leer',
+    'the oldest list of this server is later than the first warning':
+        'la lista más antigua de este servidor es posterior al primer aviso',
+    'the restart asked for from outside was not seen: it still says it is in the same start. If it ignores the orderly one: arx witness audit {host} --reboot --hard':
+        'el reinicio pedido desde fuera no se ha visto: sigue diciendo que está en el mismo arranque. Si no hace caso del ordenado: arx witness audit {host} --reboot --hard',
+    'the running server did not say what it sees: whether it hides something was not checked':
+        'el servidor en marcha no dijo lo que ve: no se comprobó si esconde algo',
+    'there is no earlier list of this server to compare with':
+        'no hay una lista anterior de este servidor con la que comparar',
+    'this disk is not the one of that server (its machine-id is another)':
+        'este disco no es el de ese servidor (su machine-id es otro)',
+    '{n} files changed while the disk was copied: {some}':
+        '{n} ficheros cambiaron mientras se copiaba el disco: {some}',
+    '{n} files the disk may not have received yet ({some}): repeat the audit in a quarter of an hour':
+        '{n} ficheros que quizá no habían llegado aún al disco ({some}): repite la auditoría en un cuarto de hora',
+    '{p}: changed since then':
+        '{p}: cambió desde entonces',
+    '{p}: it is on the disk and the server says it does not exist':
+        '{p}: está en el disco y el servidor dice que no existe',
+    '{p}: loads this into every program: {n}':
+        '{p}: carga esto en todos los programas: {n}',
+    '{p}: new since then':
+        '{p}: nuevo desde entonces',
+    '{p}: no longer there':
+        '{p}: ya no está',
+    '{p}: no package installed it':
+        '{p}: no lo instaló ningún paquete',
+    '{p}: not the one its package brought ({n})':
+        '{p}: no es el que trajo su paquete ({n})',
+    '{p}: starts something no package brought ({n})':
+        '{p}: arranca algo que no trajo ningún paquete ({n})',
+    '{p}: the server shows it and it is not on the disk':
+        '{p}: el servidor lo enseña y no está en el disco',
+    '{p}: the server shows other contents than the disk':
+        '{p}: el servidor enseña un contenido distinto del que hay en el disco',
+    '▸ audit of the disk of {h} · {t} ({how}): {v}':
+        '▸ auditoría del disco de {h} · {t} ({how}): {v}',
+    '  ⚠ no systemd here: run  arx witness audit --due  every few minutes for the ones on their own':
+        '  ⚠ aquí no hay systemd: ejecuta  arx witness audit --due  cada pocos minutos para las que van solas',
+    '  ⚠ without --undo the copies stay there: this witness cannot remove them':
+        '  ⚠ sin --undo las copias se quedan ahí: este testigo no puede borrarlas',
+    'Hetzner server {n}':
+        'servidor {n} de Hetzner',
+    'No audit of the disk of {h} yet. Now, with an image or volume of it: arx witness audit {h} --disk PATH':
+        'Aún no hay ninguna auditoría del disco de {h}. Ahora, con una imagen o un volumen suyo: arx witness audit {h} --disk RUTA',
+    'Nothing changed. To accept it, the same order with --yes':
+        'No se ha cambiado nada. Para aceptarlo, la misma orden con --yes',
+    'a restart leaves it in a known state only if its disk was checked first and nothing is left to review: audit it now, then restart it':
+        'un reinicio solo lo deja en un estado conocido si antes se comprobó su disco y no queda nada por revisar: audítalo ahora y reinícialo después',
+    'accept that cost':
+        'acepta ese coste',
+    'an order of this machine that makes a copy of its disk and prints the path (kept for the next times)':
+        'una orden de este equipo que saca una copia de su disco y escribe la ruta (se guarda para las próximas veces)',
+    'audit it every week':
+        'audítalo cada semana',
+    'audit it now, the way it is set up':
+        'audítalo ahora, como está configurado',
+    'audit it when it warns about its kernel (default: only the order)':
+        'audítalo cuando avise sobre su núcleo (por defecto: solo la orden)',
+    'by hand':
+        'a mano',
+    'check the disk of a server from here, without counting on it, against what it says of itself: the last result, --disk, --fetch, --hetzner, --now, --reboot, --off':
+        'comprueba desde aquí el disco de un servidor, sin contar con él, contra lo que dice de sí mismo: el último resultado, --disk, --fetch, --hetzner, --now, --reboot, --off',
+    'check this image, device or volume of the server now':
+        'comprueba ahora esta imagen, dispositivo o volumen del servidor',
+    'forget how to reach its disk':
+        'olvida cómo llegar a su disco',
+    'no beat from a new start yet: this witness tells you when it comes, or if it does not':
+        'aún no hay latido de un arranque nuevo: este testigo te avisa cuando llegue, o si no llega',
+    'only when you ask for it':
+        'solo cuando lo pidas',
+    'restart it from outside after a clean audit':
+        'reinícialo desde fuera tras una auditoría limpia',
+    'say from which address this witness reaches the internet: --from CIDR':
+        'di desde qué dirección sale este testigo a internet: --from CIDR',
+    'say how to restart it: arx witness audit {h} --reboot-with ORDER (or --hetzner SERVER_ID)':
+        'di cómo reiniciarlo: arx witness audit {h} --reboot-with ORDEN (o --hetzner ID_DEL_SERVIDOR)',
+    'say where its disk is: --disk PATH, --fetch ORDER or --hetzner SERVER_ID':
+        'di dónde está su disco: --disk RUTA, --fetch ORDEN o --hetzner ID_DEL_SERVIDOR',
+    'take the copy at Hetzner Cloud: a snapshot read in a temporary server (it costs money: it says how much)':
+        'saca la copia en Hetzner Cloud: un snapshot leído en un servidor temporal (cuesta dinero: dice cuánto)',
+    'the address this witness reaches the internet from':
+        'la dirección desde la que este testigo sale a internet',
+    'the audit was cut':
+        'la auditoría se cortó',
+    'the order of this machine that restarts it':
+        'la orden de este equipo que lo reinicia',
+    'the order that removes that copy (it gets the path)':
+        'la orden que borra esa copia (recibe la ruta)',
+    'the order {o}':
+        'la orden {o}',
+    'the order {o} is not well written: {e}':
+        'la orden {o} no está bien escrita: {e}',
+    'the path you give with --disk':
+        'la ruta que des con --disk',
+    'to do it on its own, say where its disk is: --fetch ORDER or --hetzner SERVER_ID':
+        'para hacerlo solo, di dónde está su disco: --fetch ORDEN o --hetzner ID_DEL_SERVIDOR',
+    'what its timer runs: the audits whose time has come':
+        'lo que ejecuta su temporizador: las auditorías a las que les toca',
+    'when it warns about its kernel':
+        'cuando avise sobre su núcleo',
+    'which server? arx witness audit SERVER (the ones there are: arx witness agents)':
+        '¿qué servidor? arx witness audit SERVIDOR (los que hay: arx witness agents)',
+    'with --reboot: a reset, if it ignores the orderly one':
+        'con --reboot: en seco, si no hace caso del ordenado',
+    '✓ restart asked for. Waiting for its first beat …':
+        '✓ reinicio pedido. Esperando su primer latido …',
+    '✓ {h}: disk from {w}; {t}':
+        '✓ {h}: disco de {w}; {t}',
+    '✓ {h}: its disk is no longer audited from here':
+        '✓ {h}: su disco ya no se audita desde aquí',
+    'each audit: at most {a:.2f} {c} (one hour of a {t} and the snapshot for a day). If it finds something, the snapshot of the disk (at most {n} GB) is kept until you delete it: at most {m:.2f} {c} a month':
+        'cada auditoría: como mucho {a:.2f} {c} (una hora de un {t} y el snapshot un día). Si encuentra algo, el snapshot del disco (como mucho {n} GB) se guarda hasta que lo borres: como mucho {m:.2f} {c} al mes',
+    'no provider token: arx witness isolate SERVER --token-stdin < token':
+        'no hay token del proveedor: arx witness isolate SERVIDOR --token-stdin < token',
+    'not deleted yet at the provider, it is tried again on its own: {e}':
+        'aún sin borrar en el proveedor, se vuelve a intentar solo: {e}',
+    'something from an earlier audit could not be deleted: {e}':
+        'algo de una auditoría anterior no se pudo borrar: {e}',
+    'ssh-keygen is needed on the witness (openssh-client)':
+        'hace falta ssh-keygen en el testigo (openssh-client)',
+    'the provider answered: {e}':
+        'el proveedor contestó: {e}',
+    'the provider could not do it: {e}':
+        'el proveedor no pudo hacerlo: {e}',
+    'the provider did not answer an earlier audit: what it may still create is watched for {n} minutes before starting another':
+        'el proveedor no contestó en una auditoría anterior: durante {n} minutos se vigila lo que aún pueda crear, antes de empezar otra',
+    'the provider did not finish in time':
+        'el proveedor no acabó a tiempo',
+    'the provider did not return what was asked for ({w})':
+        'el proveedor no devolvió lo pedido ({w})',
+    'the provider has no server of that kind for a disk of {n} GB there':
+        'el proveedor no tiene ahí un servidor de ese tipo para un disco de {n} GB',
+    'the rescue system did not read the disk: {e}':
+        'el sistema de rescate no leyó el disco: {e}',
+    'the rescue system has no python3 and it could not be installed':
+        'el sistema de rescate no trae python3 y no se pudo instalar',
+    'the snapshot is not ready':
+        'el snapshot no está listo',
+    'the snapshot {n} of the disk is kept at the provider (it is paid for until you delete it)':
+        'el snapshot {n} del disco se guarda en el proveedor (se paga hasta que lo borres)',
+    'the temporary server did not start in rescue mode: nothing it says counts':
+        'el servidor temporal no arrancó en modo rescate: nada de lo que diga cuenta',
+    'the temporary server does not answer over SSH':
+        'el servidor temporal no contesta por SSH',
+    'the temporary server is not ready to start in rescue mode: it was not started':
+        'el servidor temporal no está listo para arrancar en modo rescate: no se arrancó',
+    'deleted while it was read':
+        'borrado mientras se leía',
+    'encrypted folder':
+        'carpeta cifrada',
+    'more than {n} files: the rest was not looked at':
+        'más de {n} ficheros: el resto no se miró',
+    'more than {n} names':
+        'más de {n} nombres',
+    'the list of the programs and startup files of this server was renewed for the witness ({n} files)':
+        'se renovó para el testigo la lista de programas y ficheros de arranque de este servidor ({n} ficheros)',
+    'cannot read {p}: {e}':
+        'no se puede leer {p}: {e}',
+    'the copy {p} is still there: {e}':
+        'la copia {p} sigue ahí: {e}',
+    'the order that makes the copy was cut before it said where: look whether one is left':
+        'la orden que saca la copia se cortó antes de decir dónde: mira si quedó alguna',
+    'the order {o} could not run: {e}':
+        'la orden {o} no se pudo ejecutar: {e}',
+    'the order {o} failed ({n}): {e}':
+        'la orden {o} falló ({n}): {e}',
+    'the reading of the disk is not complete':
+        'la lectura del disco no está completa',
+    '{p} is not there (a full path is needed)':
+        '{p} no está ahí (hace falta una ruta completa)',
+    'an audit left something at the provider that could not be deleted (it is paid for): {e}. It is tried again on its own; if it goes on, delete it in its console':
+        'una auditoría dejó en el proveedor algo que no se pudo borrar (se paga): {e}. Se vuelve a intentar solo; si sigue, bórralo en su consola',
+    'this server warned about its own kernel ({what}): from inside it cannot be checked. Check its disk from here: arx witness audit {host} {how}':
+        'este servidor avisó sobre su propio núcleo ({what}): desde dentro no se puede comprobar. Comprueba su disco desde aquí: arx witness audit {host} {how}',
 }

@@ -3779,6 +3779,9 @@ Measured on a lab server: isolated in 13 s (SSH from the kept network still work
 nothing went out), undone in 10 s with its own firewall back. Each provider action is waited for before the next,
 so the server is never left without a firewall.
 
+**Its disk, checked from the witness.** `arx witness audit <server>` compares a copy of the server's disk with what the
+server says of itself, without counting on it (section 11.18).
+
 ### 11.10 `arx log`: the sealed incident log
 
 ```bash
@@ -4543,6 +4546,45 @@ to the rescue system, `apt-get install -y python3` if missing, copy Arx (`arx.py
 manifest, and run `python3 arx.pyz verify-disk /dev/sda --manifest arx-manifest.json`. Reboot normally when done.
 Other providers have the same (a rescue boot, or attaching the disk to another server).
 
+**From the witness, on its own.** With an external witness (section 11.9), the witness can do this for you and compare the
+disk with what the running server says of itself:
+
+```bash
+sudo arx witness audit <server> --disk /dev/vg0/web1-copy          # on the witness: an image, a device or a volume of that server
+sudo arx witness audit <server> --fetch '/root/copy.sh web1' --undo /root/remove-copy.sh [--weekly] [--auto]
+sudo arx witness audit <server> --hetzner <server-id> [--weekly] [--auto]   # says what it costs; the same with --yes accepts it
+sudo arx witness audit <server> --now      # audit it now, the way it was set up
+sudo arx witness audit <server>            # the last result
+sudo arx witness audit <server> --reboot   # after a clean audit: restart it from outside and wait for its new start
+```
+
+The witness asks the server, with a one-time challenge, for the list of its programs and startup files (paths, sizes,
+dates and hashes, never their contents), gets a copy of the disk without counting on the server, reads it cold with
+`verify-disk` and asks the server again. Then it compares:
+
+- **The disk with the running server.** A file that is on the disk and the server says does not exist, or one whose
+  contents are not what it says, is critical. What changed while the copy was being made is not reported as a lie: it is
+  listed as changed, and the audit does not say "clean".
+- **The disk with an earlier reference.** The server renews that list after each start, each change of packages and each
+  `arx accept`; its hash goes into the sealed log and the witness keeps the history, up to the last one before the first
+  warning. For each difference it says since when.
+- **The packages and the persistence** of the disk, as above.
+
+It only says "clean" if everything was looked at; if not, it lists what is missing. The result also reaches you through
+the witness's alerts. The order of `--fetch` runs on the witness as root: it receives the server's name in
+`ARX_AUDIT_SERVER`, prints the path of the copy on its last line, and the order of `--undo` receives that path at the end.
+`--weekly` audits every week and `--auto` when the server warns about its kernel; without them, the warning carries the
+exact command. One audit at a time per server.
+
+With `--hetzner`, the witness takes a snapshot, creates from it a temporary server that starts in the provider's rescue
+system and only accepts SSH from the witness with a key used once, reads the disk there and deletes the server, the key,
+the firewall and the snapshot, also if something fails or the witness restarts halfway. The snapshot is kept only if there
+is something to review. It uses the provider token of `arx witness isolate`.
+
+What only lives in memory is not on the disk. After an audit with nothing left to review, `--reboot` restarts the server
+from outside (at the provider, or with the order given in `--reboot-with`; `--hard` if it ignores the orderly one), and the
+witness confirms by its next beat that it is a new start.
+
 ### 11.19 `arx remote`: manage Arx from another terminal, safely
 
 Telegram is the easy way to act from your phone, but not everyone can or wants to use it. `arx remote` lets the Arx
@@ -4887,7 +4929,7 @@ admin can remove and re-invite you, or two admins can claim the superadmin role.
 | `arx account` | `list`, `init <name>`, `invite <name> --role admin\|subadmin\|operator [--perms …]`, `enroll <name>`, `remove <name>`, `perms <name> <perms>`, `passwd`, `transfer <admin>`, `accept`, `claim`, `veto`, `recover <name>`, `reopen <name> [channel]`, `key [list\|add\|remove]`, `channel telegram\|console [<name>]`, `bind` | the Arx accounts: superadmin, admins, subadmins and system operators (section 7.12) |
 | `arx config` | `show [--all]`, `keys`, `get <key>`, `set <key> <value>`, `unset <key>`, `tree-budget <tree> <n\|auto>`, `--json` | every setting from the console (section 7.11) |
 | `arx remote` | `status`, `init`, `add <name> --key\|--key-file … [--trusted] [--breakglass]`, `remove <id>`, `enable <id>`, `cancel <id>`, `queue`, `log`, `off` | manage Arx from another terminal over SSH (section 11.19) |
-| `arx verify-disk` | `[<device>] [--manifest F] [--make-manifest F] [--json]` | check the disk from outside the server (section 11.18) |
+| `arx verify-disk` | `[<device>] [--manifest F] [--make-manifest F] [--view] [--json]` | check the disk from outside the server (section 11.18) |
 | `arx canaries` | `plant [--in <dir>]…`, `list`, `check`, `echo`, `rotate [--new-key]`, `trust <AS\|CIDR>`, `known-reader <path>`, `baits [place\|remove]` | decoys (with external echo); ransomware baits |
 | `arx scan` | `<path>` | static analysis, never runs the file |
 | `arx forensics` | `--since <iso>`, `--verify <path>`, `--indicators` | sealed report |
@@ -4901,7 +4943,7 @@ admin can remove and re-invite you, or two admins can claim the superadmin role.
 | `arx telemetry` | `status`, `show`, `enable`, `disable`, `send`, `ask` | improvement program |
 | `arx license` | `activate [--key-stdin]`, `status`, `deactivate` | license |
 | `arx fleet` | `enroll --console <URL> [--token-stdin]`, `status`, `sync` | fleet console (Business) |
-| `arx witness` | `add <URL> --pin <sha256> --key <key> [--code-stdin] [--name N]`, `remove <url\|name>`, `status`, `test`, `deadman [<URL>] [--fail <URL>] [--off]`, `alerts [<URL>\|telegram\|test\|off] [--type webhook\|ntfy\|healthchecks]`, `life [<link>]`, `pause <30m\|2h> [--reason …] \| --end`, `install [--listen IP:PORT]`, `serve`, `isolate [--hetzner ID] [--keep CIDR] [--witness-ip IP] [--witness-port P] [--auto] [--token-stdin] [--now]`, `pair [--url <URL>]`, `agents`, `verify <server>` | external witness (section 11.9) |
+| `arx witness` | `add <URL> --pin <sha256> --key <key> [--code-stdin] [--name N]`, `remove <url\|name>`, `status`, `test`, `deadman [<URL>] [--fail <URL>] [--off]`, `alerts [<URL>\|telegram\|test\|off] [--type webhook\|ntfy\|healthchecks]`, `life [<link>]`, `pause <30m\|2h> [--reason …] \| --end`, `install [--listen IP:PORT]`, `serve`, `isolate [--hetzner ID] [--keep CIDR] [--witness-ip IP] [--witness-port P] [--auto] [--token-stdin] [--now]`, `pair [--url <URL>]`, `agents`, `verify <server>`, `audit <server> [--disk PATH] [--fetch ORDER] [--undo ORDER] [--hetzner ID] [--from CIDR] [--yes] [--weekly] [--auto] [--now] [--off] [--reboot [--hard]] [--reboot-with ORDER] [--json]` | external witness (sections 11.9 and 11.18) |
 | `arx log` | `verify [--anchor <id:epoch:key>] [--file <path>]`, `anchor` | the sealed incident log (section 11.10) |
 | `arx vulns` | `list`, `on`, `off`, `update`, `review`, `apply`, `undo` | known vulnerabilities: exploited, exposed, installable; a security review with your model (section 11.17) |
 | `arx protect` | `status`, `on`, `off`, `unlock [--minutes N]`, `lock`, `tree-accept <tree>`, `hibernate allow\|ask` | self-protection: nobody stops Arx without an account (section 11.16) |

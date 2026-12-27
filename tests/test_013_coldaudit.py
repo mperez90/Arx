@@ -1,0 +1,349 @@
+"""0.1.3 (A19) · La auditoría del disco desde el testigo: qué concluye, qué dice y de dónde saca la copia."""
+import contextlib
+import io
+import json
+import os
+import stat
+import sys
+import tempfile
+import time
+import unittest
+from pathlib import Path
+from unittest import mock
+
+os.environ["ARX_LANG"] = "es"
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from arx import config  # noqa: E402
+from arx.modules import coldaudit, coldcli, coldref, coldsource  # noqa: E402
+from test_013_coldref import f, view  # noqa: E402
+from test_030_witness import Base  # noqa: E402
+
+AID = "a1" * 16
+
+
+def report(**kw):
+    return {"os": "Ubuntu 24.04", "unread": [], "packages": {"manager": "dpkg", "checked": 10, "changed": []},
+            "persistence": {"preload": None, "modules": [], "suid": [], "pam": []},
+            "boot": {"changed": [], "unread": []}, **kw}
+
+
+class Src:
+    """Un origen de mentira: lo que hay en el disco y si lleva la marca."""
+
+    def __init__(self, cold, rep=None, apart=False, marked=True, fails=""):
+        self.cold, self.rep, self.apart, self.marked, self.fails, self.did = cold, rep or report(), apart, marked, fails, []
+        self.rid = ""
+
+    def _step(self, what):
+        self.did.append(what)
+        if what == self.fails:
+            raise coldaudit.AuditError("no se pudo")
+
+    def take(self):
+        self._step("take")
+
+    def look(self):
+        self._step("look")
+        body = json.dumps({"view": self.cold, "rep": self.rep})
+        return {"body": body, "tag": coldsource._tag(self.rid if self.marked else "", body)}
+
+    def done(self, verdict):
+        self.did.append(verdict)
+        return ""
+
+
+class Audit(unittest.TestCase):
+    def setUp(self):
+        d = tempfile.TemporaryDirectory()
+        self.addCleanup(d.cleanup)
+        self.base = Path(d.name)
+        self.now = time.time()
+        old = self.now - 86400
+        self.dirs = {"/usr/bin": [int(old) * 10**9, 2]}
+        self.files = {"/usr/bin/ls": f("a" * 64, int(old))}
+        self.live = [None, None]
+        self.ask = []
+        for p in (mock.patch.object(coldaudit, "_ask", self.asked), mock.patch.object(coldaudit, "_wait", self.answer)):
+            p.start()
+            self.addCleanup(p.stop)
+        with coldaudit.edit(self.base, AID) as st:
+            st["spoke"] = self.now
+
+    def asked(self, _base, _aid, rid, step):
+        self.src.rid = rid
+        self.ask.append(step)
+
+    def store(self, v):
+        d, blob = coldref.pack(v)
+        config.write_file(coldaudit.folder(self.base, AID) / f"{d}.z", blob)
+        return d
+
+    def answer(self, _base, _aid, step, _limit, _sleep):
+        v = self.live[step - 1]
+        if v is None:
+            return False
+        with coldaudit.edit(self.base, AID) as st:
+            st["run"][f"v{step}"] = self.store(v)
+        return True
+
+    def view(self, at, files=None, **kw):
+        return view(self.now + at, files=self.files if files is None else files, dirs=self.dirs, **kw)
+
+    def ref(self, at, files):
+        with coldaudit.edit(self.base, AID) as st:
+            st["refs"] = [*(st.get("refs") or []), {"d": self.store(self.view(at, files)), "at": self.now + at}]
+
+    def run_(self, cold=None, live1=None, live2=None, **kw):
+        self.src = Src(cold or self.view(30), **kw)
+        self.live = [live1 or self.view(0), live2 or live1 or self.view(60)]
+        self.live[1] = {**self.live[1], "at": self.now + 60, "end": self.now + 60}
+        return coldaudit.perform(self.base, AID, self.src, "a mano")
+
+    def test_the_same_is_clean_and_ends_the_doubt(self):
+        self.ref(-5000, self.files)
+        coldaudit.suspect(self.base, AID, "algo", self.now)
+        res = self.run_()
+        self.assertEqual((res["verdict"], res["left"], res["compared"]), ("clean", [], 1))
+        self.assertEqual((self.ask, self.src.did), ([1, 2], ["take", "look", "clean"]))
+        st = coldaudit.load(self.base, AID)
+        self.assertFalse({"doubt", "wanted", "run"} & set(st))
+        self.assertIn("memoria", coldaudit.report(res, "web1"))
+
+    def test_what_the_server_hides_is_critical_with_its_date(self):
+        both = {**self.files, "/usr/bin/x": f("b" * 64, int(self.now) - 9000)}
+        self.ref(-80000, self.files)
+        self.ref(-5000, both)
+        res = self.run_(cold=self.view(30, both))
+        self.assertEqual((res["verdict"], [(r["what"], r["path"]) for r in res["lies"]]), ("lies", [("hidden", "/usr/bin/x")]))
+        self.assertAlmostEqual(res["lies"][0]["since"], self.now - 5000, delta=2)
+        sev, text = coldaudit.message(res, "web1")
+        self.assertEqual(sev, "crit")
+        self.assertIn("/usr/bin/x", text)
+        self.assertEqual(self.src.did[-1], "lies")
+
+    def test_what_changed_in_between_is_not_a_lie(self):
+        self.ref(-5000, self.files)
+        new = {"/usr/bin/ls": f("c" * 64, int(self.now) + 20)}
+        res = self.run_(cold=self.view(30), live2=self.view(60, new))
+        self.assertEqual((res["verdict"], res["lies"], res["moving"]), ("incomplete", [], 1))
+
+    def test_without_its_answer_it_is_never_clean(self):
+        self.ref(-5000, self.files)
+        with coldaudit.edit(self.base, AID) as st:
+            st["spoke"] = 0
+        res = self.run_()
+        self.assertEqual((res["verdict"], res["live"], self.ask), ("incomplete", False, []))
+        self.assertNotIn("limpio", coldaudit.message(res, "web1")[1])
+
+    def test_the_reference_is_the_last_one_before_the_doubt(self):
+        evil = {"/usr/bin/ls": f("e" * 64, int(self.now) - 2000)}
+        self.ref(-5000, self.files)
+        coldaudit.suspect(self.base, AID, "algo", self.now - 3000)
+        self.ref(-1000, evil)
+        res = self.run_(cold=self.view(30, evil), live1=self.view(0, evil))
+        self.assertEqual((res["verdict"], [r["what"] for r in res["changes"]]), ("review", ["changed"]))
+        self.assertAlmostEqual(res["ref"], self.now - 5000, delta=2)
+        again = self.run_(cold=self.view(30, evil), live1=self.view(0, evil))
+        self.assertEqual(again["news"], 0)                   # ya dicho: no se repite el aviso
+        self.assertTrue(again["changes"])
+
+    def test_another_disk_is_not_compared(self):
+        res = self.run_(cold=self.view(30, {}, mid="otro"))
+        self.assertEqual((res["verdict"], res["lies"]), ("failed", []))
+
+    def test_what_could_not_be_read_is_never_clean(self):
+        self.ref(-5000, self.files)
+        res = self.run_(rep=report(unread=["/etc"]))
+        self.assertEqual(res["verdict"], "incomplete")
+        self.assertIn("/etc", coldaudit.report(res, "web1"))
+
+    def test_a_copy_that_fails_is_undone_and_told(self):
+        for step in ("take", "look"):
+            res = self.run_(fails=step)
+            self.assertEqual((res["verdict"], self.src.did[-1]), ("failed", "failed"))
+            self.assertIn("no se pudo", coldaudit.message(res, "web1")[1])
+
+    def test_a_separate_copy_asks_again_before_reading_it(self):
+        did = []
+        self.ref(-5000, self.files)
+        with mock.patch.object(Src, "look", autospec=True, side_effect=lambda s, real=Src.look: did.append(list(self.ask)) or real(s)):
+            self.run_(apart=True)
+        self.assertEqual(did, [[1, 2]])
+
+    def test_one_at_a_time(self):
+        import threading
+        out = []
+
+        def other():
+            with config.locked(f"audit-run-{AID[:32]}", timeout=1, where=self.base):
+                ready.set()
+                go.wait(10)
+        ready, go = threading.Event(), threading.Event()
+        t = threading.Thread(target=other)
+        t.start()
+        ready.wait(10)
+        try:
+            self.run_()
+        except coldaudit.AuditError as e:
+            out.append(str(e))
+        go.set()
+        t.join()
+        self.assertEqual(len(out), 1)
+
+    def test_when_it_is_due(self):
+        due = lambda w, a: coldaudit.due(self.base, AID, w, a)  # noqa: E731
+        self.assertIsNone(due(False, True))
+        coldaudit.suspect(self.base, AID, "algo", self.now)
+        self.assertIsNone(due(False, False))
+        self.assertTrue(due(False, True))
+        self.assertIsNone(due(True, True))                    # recién intentado
+        for tries, ago, want in ((1, 7, True), (3, 7, False), (3, 24 * 8, True)):
+            with coldaudit.edit(self.base, AID) as st:
+                st.update(tries=tries, tried=self.now - ago * 3600)
+            self.assertEqual(bool(due(True, True)), want, (tries, ago))
+        self.run_()
+        with coldaudit.edit(self.base, AID) as st:
+            st["tried"] = 0
+        self.assertIsNone(due(True, True))
+        coldaudit.suspect(self.base, AID, "otra vez", time.time())
+        self.assertIsNone(due(True, True))                    # la misma alarma, dentro del día
+
+    def test_it_is_told_once_and_the_restart_confirmed(self):
+        self.ref(-5000, self.files)
+        self.run_()
+        news = lambda boot, at=0: coldaudit.news(self.base, AID, "web1", boot, time.time() + at)  # noqa: E731
+        self.assertEqual([s for s, _t in news("b1")], ["info"])
+        self.assertEqual(news("b1"), [])
+        with coldaudit.edit(self.base, AID) as st:
+            st["restart"] = {"at": time.time(), "from": "b1"}
+        self.assertEqual((news("b1"), news(None)), ([], []))
+        self.assertEqual(len(news("b2")), 1)
+        self.assertIn("memoria", coldaudit.report(coldaudit.load(self.base, AID)["last"], "web1"))
+        self.assertEqual(news("b2"), [])
+        with coldaudit.edit(self.base, AID) as st:
+            st["restart"] = {"at": time.time(), "from": "b2"}
+        self.assertEqual([s for s, _t in news("b2", 3600)], ["med"])
+        self.assertEqual(news("b2", 3600), [])
+
+
+class Reading(unittest.TestCase):
+    def test_only_who_read_the_mark_can_sign_the_answer(self):
+        body = json.dumps({"view": view(1.0), "rep": report()})
+        rid = "ab" * 16
+        self.assertEqual(coldsource.opened({"body": body, "tag": coldsource._tag(rid, body)}, rid)["mark"], {"id": rid})
+        self.assertEqual(coldsource.opened({"body": body, "tag": coldsource._tag("", body)}, rid)["mark"], {})
+        for bad in (None, {}, {"body": "{", "tag": ""}, {"body": "[]", "tag": ""}, {"body": "[" * 10**5, "tag": ""},
+                    {"body": json.dumps({"view": view(1.0), "rep": {}}), "tag": ""}):
+            with self.assertRaises(coldaudit.AuditError):
+                coldsource.opened(bad, rid)
+
+
+class Order(unittest.TestCase):
+    """La orden del anfitrión, de verdad, en el proceso aparte."""
+
+    def setUp(self):
+        d = tempfile.TemporaryDirectory()
+        self.addCleanup(d.cleanup)
+        self.d = Path(d.name)
+        p = mock.patch.dict(os.environ, {"ARX_CONFIG_DIR": str(self.d / "c"), "ARX_STATE_DIR": str(self.d / "s")})
+        p.start()
+        self.addCleanup(p.stop)
+        self.sh("saca", 'echo hola; cp "$0" "$1.$ARX_AUDIT_SERVER"; echo "$1.$ARX_AUDIT_SERVER"')
+        self.sh("quita", 'rm "$1"')
+        self.sh("mal", "echo de verdad que no >&2; exit 3")
+
+    def sh(self, name, text):
+        p = self.d / name
+        p.write_text("#!/bin/sh\n" + text + "\n")
+        p.chmod(stat.S_IRWXU)
+
+    def fetch(self, order=None, undo="quita"):
+        return coldsource.Fetch(AID, "web1", order or f"{self.d}/saca {self.d}/copia", f"{self.d}/{undo}")
+
+    def test_taken_and_undone(self):
+        h = coldsource.Helper(self.fetch())
+        h.take()
+        self.assertTrue((self.d / "copia.web1").exists())
+        self.assertEqual(h.done("clean"), "")
+        h.close()
+        self.assertFalse((self.d / "copia.web1").exists())
+        self.assertEqual(coldsource._conf(coldsource.OPEN), {})
+
+    def test_if_who_asked_goes_away_it_is_undone(self):
+        h = coldsource.Helper(self.fetch())
+        h.take()
+        h.close()
+        self.assertFalse((self.d / "copia.web1").exists())
+
+    def test_an_order_that_fails_says_why(self):
+        h = coldsource.Helper(self.fetch(f"{self.d}/mal"))
+        with self.assertRaisesRegex(coldaudit.AuditError, "de verdad que no"):
+            h.take()
+        self.assertEqual(h.done("failed"), "")
+        h.close()
+        self.assertEqual(coldsource._conf(coldsource.OPEN), {})
+
+    def test_what_was_cut_is_undone_later(self):
+        (self.d / "copia").write_text("x")
+        coldsource.note(AID, {"undo": f"{self.d}/mal", "path": f"{self.d}/copia", "host": "web1"})
+        [(aid, why)] = coldsource.collect()
+        self.assertEqual((aid, "de verdad que no" in why), (AID, True))
+        coldsource.note(AID, {"undo": f"{self.d}/quita", "path": f"{self.d}/copia", "host": "web1"})
+        self.assertEqual(coldsource.collect(), [(AID, "")])
+        self.assertFalse((self.d / "copia").exists())
+
+    def test_not_a_disk(self):
+        h = coldsource.Helper(self.fetch())
+        h.take()
+        with self.assertRaises(coldaudit.AuditError):
+            h.look()
+        h.done("failed")
+        h.close()
+
+
+class Cli(Base):
+    def order(self, *argv):
+        import argparse
+        p = argparse.ArgumentParser()
+        coldcli.register(p.add_subparsers())
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), mock.patch.dict(os.environ, {"ARX_WITNESS_DIR": str(self.d / "w")}):
+            code = coldcli.run(p.parse_args(["audit", *argv]))
+        return code, out.getvalue()
+
+    def test_the_order_from_end_to_end(self):
+        aid = self.pair()
+        host = self.w.agents[aid]["host"]
+        self.assertEqual(self.order("nadie")[0], 1)
+        self.assertEqual(self.order(host)[0], 0)
+        self.assertEqual(self.order(host, "--weekly")[0], 1)                       # sin decir de dónde
+        with mock.patch.object(coldcli, "_timer") as timer:
+            code, text = self.order(host, "--fetch", "/bin/saca x", "--undo", "/bin/quita", "--weekly", "--auto")
+            self.assertEqual((code, timer.call_args.args), (0, (True,)))
+            self.assertEqual(coldaudit.load(self.d / "w", aid)["plan"], {"ready": True, "auto": True, "weekly": True})
+            self.assertEqual(self.order(host, "--off")[0], 0)
+            self.assertEqual((timer.call_args.args, coldsource.servers()), ((False,), []))
+        code, text = self.order(host, "--disk", str(self.d / "no-existe"))
+        self.assertEqual(code, 1)
+        self.assertIn("no-existe", text)
+        self.assertEqual(self.order(host, "--reboot")[0], 1)                       # sin auditoría limpia, no
+
+    def test_a_warning_about_the_kernel_gives_the_order(self):
+        aid = self.pair()
+        a = self.w.agents[aid]
+        line = json.dumps({"kind": "incident", "sev": "high", "finding_kind": "rootkit_hook", "detail": "algo"})
+        with mock.patch.object(self.w, "alert") as alert:
+            self.w._audit_line(a, line, time.time())
+            self.assertIn("--disk", alert.call_args.args[3])
+            with coldaudit.edit(self.d / "w", aid) as st:
+                st["plan"] = {"ready": True, "auto": True}
+            alert.reset_mock()
+            self.w._audit_line(a, line, time.time())
+            self.w._audit_line(a, line.replace("rootkit_hook", "port_new"), time.time())
+            alert.assert_not_called()
+        self.assertIn("wanted", coldaudit.load(self.d / "w", aid))
+
+
+if __name__ == "__main__":
+    unittest.main()

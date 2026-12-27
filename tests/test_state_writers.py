@@ -50,6 +50,7 @@ APPROVED = {
     "modules/actionlog:expired_cli": "lo que se exporta, donde dice quien lo pide: O_EXCL y al disco antes de quitarlo del registro",
     "modules/response/actuators:_write_over": "dentro del directorio ya abierto, y solo si lo que hay sigue siendo lo que se vio: "
                                               "temporal, fsync y rename",
+    "modules/coldcli:_as_witness": "una tubería entre el proceso y su hijo sin permisos: no hay fichero",
     # la respuesta
     "modules/response/intents:ensure_reserves": "sitio apartado: su contenido no importa",
     "modules/response/intents:_write_excl": "el fichero ES el turno: O_EXCL, fsync y fsync del directorio antes de actuar",

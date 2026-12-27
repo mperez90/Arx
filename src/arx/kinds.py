@@ -613,6 +613,7 @@ EVENT_KINDS: frozenset[str] = frozenset({
     "ai_pending_undone", "ai_provider_back", "ai_provider_down", "ai_shadow_left", "ai_shadow_returned",
     "ai_verdict", "block_decision", "block_expired", "block_held", "block_lifted", "block_made_indefinite",
     "block_untouchable", "boot_restore", "boot_sealed", "c2_not_cut", "canary_echo_error", "canary_echo_received", "clock_jump",
+    "coldref_sealed",
     "cobred_window_closed", "config_changed", "confinement_lifted", "confinement_restored",
     "console_action_refused", "console_actions", "contained_late", "containment_extended", "containment_extension_undone",
     "crowdsec_off", "crowdsec_on",

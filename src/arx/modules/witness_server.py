@@ -54,7 +54,7 @@ DEFAULT_PORT = 8445
 # Tercera revisión de L3 (T3): lo que este testigo sabe hacer y el servidor necesita saber. «kd2»: verificar la llave
 # del registro con la derivación v2 (0.1.2, sin la cabeza); un servidor no pasa a ella hasta que TODOS sus testigos la
 # anuncian (uno ≤ 0.1.1.1 no la anuncia y daría por falsificada cada línea)
-CAPS = ("kd2", "rekey", "fs1")   # 0.1.2 (gatesign): «rekey», seguir una llave del registro sustituida (log_rekey);
+CAPS = ("kd2", "rekey", "fs1", "audit1")   # 0.1.2 (gatesign): «rekey», seguir una llave del registro sustituida (log_rekey);
 # 0.1.3: «fs1», comprobar los sellos por línea (fsseal) con lo que llega en `fs`
 SILENT_FACTOR = 3
 MIN_SILENT_S = life.QUIET_S            # 0.1.3 (A31): las mismas reglas que el relevo (life.py)
@@ -574,6 +574,12 @@ class Witness:
             out["life"] = self._life_out(a, p)
             if p.get("skel") is not None:
                 out.update(self._skeleton_page(a, p.get("skel")) or {})
+            if isinstance(p.get("audit"), dict) and status == 200:
+                from arx.modules import coldaudit   # 0.1.3 (A19): su referencia y sus vistas para auditar el disco
+                try:
+                    out["audit"] = coldaudit.on_beat(self.base, a["id"], p["audit"], now)
+                except (OSError, config.LockTimeout) as e:
+                    print(f"witness audit: {type(e).__name__}: {printable(e)[:200]}", file=sys.stderr, flush=True)
             self._gate_transition(a, p)
             a["last"] = self._keep_gate(a, p, {k: p.get(k) for k in (
                 "boot_id", "pid", "started", "state", "why", "version", "enforce", "sensors", "watch", "guard", "pause",
@@ -980,6 +986,7 @@ class Witness:
             if not v.problems:
                 for g in accepted:
                     self._maybe_rootkit(a, g)
+                    self._audit_line(a, g, now)
             for g in accepted:   # R-N1: lo que el servidor dice que borró su retención, contra la copia de aquí
                 if '"log_rotated"' in g and '"removed_seq"' in g:
                     self._check_removed(a, g, now)
@@ -1269,6 +1276,55 @@ class Witness:
                 self._save()
         return n
 
+    def _audit_line(self, a: dict, text: str, now: float) -> None:
+        """0.1.3 (A19): el resumen sellado de una referencia, para tomarla cuando llegue."""
+        from arx.modules import coldaudit
+        try:
+            coldaudit.heed(self.base, a["id"], text, now)
+            self._doubt(a, text, now)
+        except (OSError, config.LockTimeout) as e:
+            print(f"witness audit: {type(e).__name__}: {printable(e)[:200]}", file=sys.stderr, flush=True)
+
+    def _doubt(self, a: dict, text: str, now: float) -> None:
+        """Un aviso serio sobre su núcleo: lo que diga desde dentro ya no basta. Se pide su auditoría o se dice la orden."""
+        from arx.modules import coldaudit
+        if '"incident"' not in text:
+            return
+        try:
+            e = json.loads(text)
+        except ValueError:
+            return
+        kind = str(e.get("finding_kind") or "") if isinstance(e, dict) else ""
+        if not kind.startswith("rootkit_") and kind not in KERNEL_DOUBTS or e.get("kind") != "incident" \
+                or e.get("sev") not in ("high", "crit"):
+            return
+        what, host = printable(e.get("detail") or "?")[:200], printable(a.get("host") or a.get("id", "?"))[:40]
+        plan = coldaudit.suspect(self.base, a["id"], what, now)
+        if plan.get("auto"):
+            return
+        self.alert(a, "high", "audit:ask", tr(
+            "this server warned about its own kernel ({what}): from inside it cannot be checked. Check its disk from here: "
+            "arx witness audit {host} {how}", what=what, host=host, how="--now" if plan.get("ready") else "--disk PATH"),
+            throttle=6 * 3600)
+
+    def audit_round(self) -> None:
+        """Lo que tienen que decir las auditorías de disco, y lo que una cortada dejó en el proveedor, borrado."""
+        from arx.modules import coldaudit, coldcloud
+        with self.lock:
+            rows = [(a, a["id"], printable(a.get("host") or a["id"])[:40], (a.get("last") or {}).get("boot_id"))
+                    for a in self.agents.values()]
+        for a, aid, host, boot in rows:
+            for sev, text in coldaudit.news(self.base, aid, host, boot, self.now()):
+                with self.lock:
+                    self.alert(a, sev, None, text)
+        for aid, left in coldcloud.collect(self.base):
+            if left and (a := self.agents.get(aid)):
+                with self.lock:
+                    self.alert(a, "med", "audit:left", tr(
+                        "an audit left something at the provider that could not be deleted (it is paid for): {e}. It is tried "
+                        "again on its own; if it goes on, delete it in its console", e=printable("; ".join(left))[:400]),
+                        throttle=86400)
+
     # aislar desde el proveedor (rc10, 4b): un rootkit no deshace un cortafuegos que no está en su máquina
     def _maybe_rootkit(self, a: dict, text: str) -> None:
         try:
@@ -1424,13 +1480,14 @@ class Witness:
 
 
 SCANNER_EVERY_S = 60
+KERNEL_DOUBTS = ("kernel_module_hidden", "kernel_code_load")
 
 
 def scanner_loop(w: "Witness", stop: threading.Event, every: float = SCANNER_EVERY_S) -> None:
     """El hilo de la red del testigo: cada `every` s, los apagados sin arranque (check_shutdowns) y la vista desde
     fuera (scan_round). Un fallo de una vuelta no para las siguientes."""
     while not stop.wait(every):
-        for step in (w.check_shutdowns, w.scan_round):
+        for step in (w.check_shutdowns, w.audit_round, w.scan_round):
             try:
                 step()
             except Exception as e:
