@@ -29,6 +29,7 @@ Una raíz demasiado grande para el presupuesto de copias se dice, con cuánto ha
 from __future__ import annotations
 
 import calendar
+import contextlib
 import errno
 import fcntl
 import hashlib
@@ -45,7 +46,7 @@ from pathlib import Path
 
 from arx import config, fswalk, runcmd
 from arx.i18n import tr
-from arx.modules import fusefence, snapkeep
+from arx.modules import firstcopy, fusefence, snapkeep
 from arx.textio import textlines
 from arx.modules import treeops
 
@@ -620,7 +621,7 @@ def _limit(b: dict, cfg: dict | None) -> int:
         if base.name != own.name:
             held = _taken(base)
             others[base.name] = max(others.get(base.name, 0), budget // (len(peers) + 1) if held is None else held)
-    return max(0, budget - sum(others.values()))
+    return max(0, budget - sum(others.values()) - firstcopy.taken())
 
 
 def _to_disk(path) -> None:
@@ -1156,6 +1157,7 @@ def tick(roots: list[str], cfg: dict | None = None, now: float | None = None) ->
         if _store_of(r.get("back")):
             _bye(d, r, r["back"], [v for v in r.get("versions", []) if now - v["at"] > KEEP_DAILY * 86400], roots)
     _forgotten({_rootkey(root): {v["name"] for v in d["roots"][root].get("versions", [])} for root in roots}, now)
+    firstcopy.prune(now)
     _save(d)
     return out
 
@@ -1414,14 +1416,16 @@ def recover(fp: str, target: dict, cfg: dict | None = None, roots: list[str] | N
         return {"ok": False, "why": tr("this incident has no list of files to bring back")}
     roots = roots or ransomware.data_roots(cfg)
     restored, missing, evidence_dirs, used, checked = [], [], set(), {}, {}
-    table = mounts()
+    table, first = mounts(), firstcopy.rows()
     for path in dict.fromkeys(paths):
         root = next((r for r in sorted(roots, key=len, reverse=True) if path == r or path.startswith(r + "/")), None)
         if not root:
             missing.append(path)
             continue
         b = backend_for(root, cfg, table)
-        if not b.get("kind"):
+        orig = original_name(path, target.get("ext"))
+        saved = {cand: first[cand] for cand in (orig, path) if cand in first}
+        if not b.get("kind") and not saved:
             missing.append(path)
             continue
         if root not in checked:   # solo las que siguen ahí y son de este sistema de ficheros
@@ -1431,20 +1435,24 @@ def recover(fp: str, target: dict, cfg: dict | None = None, roots: list[str] | N
                 there = {v["name"] for v in versions(root)}
             checked[root] = [v for v in versions(root) if v["name"] in there]
         vs = [v for v in checked[root] if v["at"] < since - SAFETY_S]
-        if not vs:
+        v = vs[-1] if vs else None
+        # lo guardado justo antes del cambio (firstcopy) es más de ahora que la versión horaria
+        near = next(((c, m) for c, rows in saved.items()
+                     if (m := firstcopy.pick(rows, v["at"] if v else 0.0, since))), None)
+        if v is None and near is None:
             missing.append(path)
             continue
-        v = vs[-1]
-        orig = original_name(path, target.get("ext"))
         mnt = evidence_base(b)
         evidence = evidence_dir(mnt, fp)
         if evidence is None:   # sin un sitio seguro para lo cifrado, no se sobrescribe nada
             missing.append(path)
             continue
         try:
-            with _View(b, v["name"]) as view:
+            with contextlib.nullcontext() if near else _View(b, v["name"]) as view:
                 got = None
-                for cand in dict.fromkeys([orig, path]):
+                if near:
+                    dest, got = near[0], (near[1]["src"], near[1])
+                for cand in dict.fromkeys([orig, path]) if not near else ():
                     got = view.source(cand)
                     if got:
                         dest = cand
@@ -1464,13 +1472,13 @@ def recover(fp: str, target: dict, cfg: dict | None = None, roots: list[str] | N
                     continue
                 if _restore_one(got[0], got[1], dest):
                     restored.append(dest)
-                    used[root] = v
+                    used.setdefault(root, set()).add(tr("saved just before the change") if near else v["name"])
                 else:
                     missing.append(path)
         except OSError:
             missing.append(path)
     return {"ok": bool(restored), "restored": len(restored), "missing": len(missing), "missing_paths": missing[:20],
-            "evidence": sorted(evidence_dirs), "versions": {r: v["name"] for r, v in used.items()}}
+            "evidence": sorted(evidence_dirs), "versions": {r: ", ".join(sorted(v)) for r, v in used.items()}}
 
 
 def find_incident(ref: str, tail_bytes: int = 8 << 20) -> tuple[str, dict] | None:

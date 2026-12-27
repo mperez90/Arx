@@ -6055,6 +6055,7 @@ ES = {
         'precio medido el {d}',
     ' (at least: a model without a price)':
         ' (como mínimo: un modelo sin precio)',
+    'saved just before the change': 'guardada justo antes del cambio',
     '{n} file(s) brought back from the version {v}':
         'volvieron {n} fichero(s) desde la versión {v}',
     'no snapshot filesystem and copies are off':

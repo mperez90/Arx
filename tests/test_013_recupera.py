@@ -19,7 +19,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 sys.path.insert(0, os.path.dirname(__file__))
 
 from arx import accounts, cli  # noqa: E402
-from arx.modules import guard, keepguard, recovery, selfprotect, snapkeep  # noqa: E402
+from arx.modules import firstcopy, guard, keepguard, ransomware, recovery, selfprotect, snapkeep  # noqa: E402
 from _cuentas_fake import CLI, GUARD, KEY, _Gate  # noqa: E402
 import _fakeproc  # noqa: E402,F401  (pids inventados: su /proc, simulado)
 
@@ -376,6 +376,225 @@ class WhereTheyAre(unittest.TestCase):
 
 def _btrfs_tools() -> bool:
     return sys.platform == "linux" and os.geteuid() == 0 and bool(shutil.which("mkfs.btrfs"))
+
+
+class _Marks:
+    def __init__(self):
+        self.on, self.fail = set(), False
+
+    def fanotify_mark(self, _fd, how, _mask, _at, path):
+        if self.fail:
+            return -1
+        (self.on.add if how & firstcopy.FAN_MARK_ADD else self.on.discard)(os.fsdecode(path))
+        return 0
+
+
+class JustBeforeTheChange(unittest.TestCase):
+    """Con la primera señal, lo que el proceso va a cambiar se guarda antes de contestarle."""
+    ME = 4242
+
+    def setUp(self):
+        self.tmp = Path(os.path.realpath(tempfile.mkdtemp()))
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.docs = self.tmp / "docs"
+        self.docs.mkdir()
+        self.told, self.intent = [], "write"
+        for p in (mock.patch.dict(os.environ, {"ARX_STATE_DIR": str(self.tmp / "st")}),
+                  mock.patch.object(recovery, "_disk_budget", lambda *_a: 10 << 30),
+                  mock.patch.object(firstcopy, "_parent_of", lambda pid: 77),
+                  mock.patch.object(firstcopy, "_exe", lambda pid: "/x/enc")):
+            p.start()
+            self.addCleanup(p.stop)
+        self.libc = _Marks()
+        self.first = firstcopy.First(self.libc, 9, lambda efd, ok: self.told.append((efd, ok)),
+                                     lambda pid: self.intent, {}, lambda: [str(self.tmp / "zone")])
+        self.first.roots = [str(self.tmp)]
+        self.path = {}
+        real = os.readlink
+        p = mock.patch.object(firstcopy.os, "readlink",
+                              lambda q: self.path.get(q) or real(q))      # /proc/self/fd, también fuera de Linux
+        p.start()
+        self.addCleanup(p.stop)
+
+    def file(self, name, data=b"%PDF-1.4 the contract\n"):
+        f = self.docs / name
+        f.write_bytes(data)
+        return f
+
+    def opens(self, f, pid=ME):
+        efd = os.open(f, os.O_RDONLY)
+        self.path[f"/proc/self/fd/{efd}"] = str(f)
+        took = self.first.take(efd, pid)
+        if not took:
+            os.close(efd)
+            return False
+        end = time.monotonic() + 10
+        while efd in self.first.waiting and time.monotonic() < end:
+            time.sleep(0.005)
+        self.assertEqual(self.told[-1], (efd, True))         # siempre se permite
+        return True
+
+    def kept(self, f):
+        return [Path(m["src"]).read_bytes() for m in firstcopy.rows().get(str(f), [])]
+
+    def test_who_read_a_decoy_has_what_it_opens_to_write_saved(self):
+        f = self.file("a.pdf")
+        self.assertFalse(self.opens(f))                      # nadie sospechoso: ni una espera
+        self.first.reader(self.ME, 1, str(self.docs))
+        self.assertEqual(self.libc.on, {str(self.docs)})
+        self.assertFalse(self.opens(f, pid=5))               # otro, en la misma carpeta: en el acto
+        self.intent = "read"
+        self.assertFalse(self.opens(f))                      # una copia de seguridad lee, y sigue a lo suyo
+        self.intent = "write"
+        self.assertTrue(self.opens(f))
+        self.assertTrue(self.opens(f))
+        self.assertEqual(self.kept(f), [f.read_bytes()])     # una vez
+
+    def test_a_new_name_beside_saves_the_one_it_is_going_to_replace(self):
+        a, b = self.file("a.pdf"), self.file("b.pdf")
+        self.first.reader(self.ME, 1, str(self.docs))
+        self.opens(self.file("a.pdf.locked", b""))
+        self.opens(self.file(".b.pdf.Xy12", b""))
+        self.assertEqual((self.kept(a), self.kept(b)), ([a.read_bytes()], [b.read_bytes()]))
+
+    def test_who_destroyed_one_document_has_the_next_ones_saved_around_it(self):
+        (self.docs / "sub").mkdir()
+        (self.tmp / "zone").mkdir()
+        self.first.destroyer(self.ME, 1, str(self.docs / "x.pdf"))
+        end = time.monotonic() + 10
+        while str(self.docs / "sub") not in self.libc.on and time.monotonic() < end:
+            time.sleep(0.005)
+        self.assertNotIn(str(self.tmp / "zone"), self.libc.on)       # ahí el gate tiene las suyas
+        self.intent = "read"
+        f = self.file("a.pdf")
+        self.assertTrue(self.opens(f, pid=self.ME + 1))      # un proceso por fichero: el mismo padre y programa
+        self.assertEqual(self.kept(f), [f.read_bytes()])
+
+    def test_what_is_already_destroyed_or_does_not_fit_is_not_saved(self):
+        self.first.reader(self.ME, 1, str(self.docs))
+        bad = self.file("bad.pdf", os.urandom(4096))
+        self.opens(bad)
+        self.assertEqual(self.kept(bad), [])
+        f = self.file("a.pdf")
+        with mock.patch.object(firstcopy, "PROC_BYTES", 3):
+            self.assertTrue(self.opens(f))
+        self.assertEqual((self.kept(f), self.first.counts["full"]), ([], 1))
+
+    def test_a_disk_that_does_not_answer_holds_nobody(self):
+        import threading
+        go = threading.Event()
+        self.addCleanup(go.set)
+        self.first.reader(self.ME, 1, str(self.docs))
+        f = self.file("a.pdf")
+        efd = os.open(f, os.O_RDONLY)
+        self.path[f"/proc/self/fd/{efd}"] = str(f)
+        with mock.patch.object(self.first, "_copy", lambda *_a: go.wait(20) and "late"):
+            self.assertTrue(self.first.take(efd, self.ME))
+            self.first.tick(time.monotonic() + firstcopy.WAIT_S + 0.1)
+            self.assertEqual(self.told, [(efd, True)])       # contestado sin esperar al hilo
+            self.assertFalse(self.opens(f))                  # y mientras siga así, no se le da más
+            go.set()
+            end = time.monotonic() + 10
+            while self.first.waiting and time.monotonic() < end:
+                time.sleep(0.005)
+        self.assertEqual((self.told, self.kept(f)), ([(efd, True)], []))       # una sola respuesta, y nada a medias
+        self.assertEqual(firstcopy._entries(), [])
+
+    def test_the_marks_go_with_the_suspicion(self):
+        now = time.monotonic()
+        self.first.reader(self.ME, 1, str(self.docs), now)
+        self.first.tick(now + firstcopy.READER_S - 1)
+        self.assertTrue(self.libc.on)
+        self.first.tick(now + firstcopy.READER_S + 1)
+        self.assertEqual((self.libc.on, self.first.busy()), (set(), False))
+
+    def test_what_is_saved_leaves_the_budget_and_goes_when_old(self):
+        self.first.reader(self.ME, 1, str(self.docs))
+        self.opens(self.file("a.pdf"))
+        self.assertGreater(firstcopy.taken(), 0)
+        b = {"root": str(self.docs), "peers": []}
+        self.assertEqual(recovery._limit(b, {}), (10 << 30) - firstcopy.taken())
+        self.assertEqual(firstcopy.prune(time.time()), 0)
+        self.assertEqual(firstcopy.prune(time.time() + firstcopy.KEEP_S + 60), 2)
+        self.assertEqual(firstcopy.taken(), 0)
+
+    def test_recover_uses_it_when_it_is_newer_than_the_hourly_one(self):
+        self.first.reader(self.ME, 1, str(self.docs))
+        f = self.file("new.pdf")
+        good = f.read_bytes()
+        self.opens(f)
+        f.write_bytes(os.urandom(4096))
+        self.opens(f)
+        f.rename(self.docs / "new.pdf.locked")
+        with mock.patch.object(ransomware, "touched", lambda _r: {"paths": [str(self.docs / "new.pdf.locked")],
+                                                                 "since": time.time()}), \
+                mock.patch.object(recovery, "backend_for", lambda *_a: {"root": str(self.docs), "kind": None}), \
+                mock.patch.object(recovery, "evidence_dir", lambda *_a: str(self.tmp)), \
+                mock.patch.object(recovery, "_to_evidence", lambda p, *_a: os.unlink(p) is None):
+            res = recovery.recover("ab12", {"touched": "x", "ext": ".locked"}, {}, [str(self.docs)])
+        self.assertEqual((res["restored"], res["missing"]), (1, 0), res)
+        self.assertEqual(f.read_bytes(), good)
+
+    def test_of_several_the_first_one_of_the_attack(self):
+        rows = [{"at": t, "src": __file__} for t in (100.0, 500.0, 510.0)]
+        self.assertEqual(firstcopy.pick(rows, 0, 505.0)["at"], 500.0)
+        self.assertEqual(firstcopy.pick(rows, 505.0, 505.0)["at"], 510.0)
+        self.assertEqual(firstcopy.pick(rows, 0, 900.0)["at"], 510.0)
+        self.assertIsNone(firstcopy.pick(rows, 600.0, 505.0))
+
+
+@unittest.skipUnless(sys.platform.startswith("linux") and os.geteuid() == 0, "marcas de fanotify: root en Linux")
+class JustBeforeTheChangeForReal(unittest.TestCase):
+    """El grupo de permiso de verdad: el fichero que otro proceso vacía al abrirlo ya está guardado."""
+
+    def test_a_truncating_open_waits_for_its_copy(self):
+        from arx.modules import gate
+        tmp = Path(tempfile.mkdtemp(dir="/var/lib"))
+        self.addCleanup(shutil.rmtree, tmp, True)
+        with mock.patch.dict(os.environ, {"ARX_STATE_DIR": str(tmp / "st")}):
+            g = gate.Gate({"gate": {}}, mode="observe")
+            g.open()
+            self.addCleanup(g.release)
+            f = tmp / "a.pdf"
+            f.write_bytes(b"%PDF-1.4 " + b"x" * 300000)
+            was = f.read_bytes()
+            p = subprocess.Popen([sys.executable, "-c", f"input(); open({str(f)!r}, 'wb').write(b'zz')"],
+                                 stdin=subprocess.PIPE)
+            g.first.roots = [str(tmp)]
+            g.first.reader(p.pid, gate._start_of(p.pid), str(tmp))
+            self.assertEqual(g.first.dirs, {str(tmp)})
+            p.stdin.write(b"\n")
+            p.stdin.close()
+            end = time.monotonic() + 20
+            while p.poll() is None and time.monotonic() < end:
+                g.loop_once()
+            # el bucle ya no corre, y la carpeta sigue marcada: leerla desde aquí no espera para siempre
+            self.assertEqual((p.wait(5), f.read_bytes()), (0, b"zz"))
+            self.assertEqual([Path(m["src"]).read_bytes() for m in firstcopy.rows()[str(f)]], [was])
+
+    def test_the_next_file_with_the_inode_of_a_bait_is_not_the_bait(self):
+        from arx.modules import gate, ransomcanary
+        tmp = Path(tempfile.mkdtemp(dir="/var/lib"))
+        self.addCleanup(shutil.rmtree, tmp, True)
+        with mock.patch.dict(os.environ, {"ARX_STATE_DIR": str(tmp / "st")}):
+            g = gate.Gate({"gate": {}}, mode="observe")
+            g.open()
+            self.addCleanup(g.release)
+            bait = tmp / "00.pdf"
+            bait.write_bytes(b"%PDF-1.4 ")
+            st = bait.stat()
+            fd = os.open(bait, os.O_RDONLY)
+            self.addCleanup(os.close, fd)
+            with mock.patch.object(ransomcanary, "load", return_value=[{"path": str(bait), "dev": st.st_dev, "ino": st.st_ino}]):
+                self.assertEqual(g.mark_canaries(), 1)
+            self.assertTrue(g._is_canary(fd))
+            other = tmp / "otro.pdf"
+            other.write_bytes(b"%PDF-1.4 otro")
+            new, key = os.open(other, os.O_RDONLY), (other.stat().st_dev, other.stat().st_ino)
+            self.addCleanup(os.close, new)
+            self.assertFalse(g._is_canary(new))
+            g.canaries, g.canary_handles = {key}, {key: g.canary_handles[(st.st_dev, st.st_ino)]}   # el inodo, reutilizado
+            self.assertFalse(g._is_canary(new))
 
 
 @unittest.skipUnless(_btrfs_tools(), "necesita root y btrfs-progs")
