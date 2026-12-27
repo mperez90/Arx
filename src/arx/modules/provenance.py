@@ -219,7 +219,10 @@ def verify_package_why(pkg: str, root: str | None = None) -> tuple[tuple[list[st
         sums = next(s for s in _md5sums_files(pkg) if os.path.isfile(s))
         if (root in ("/", PKG_ROOT)) and _sealed_manifest(pkg, sums) is False:
             # 0.1.2 (L3-1): un manifiesto que no es el sellado no prueba nada. Con el sello por confirmar no se sabe aún
-            return None, "unconfirmed" if _seal_unconfirmed() else "unverified"
+            if _seal_unconfirmed():
+                return None, "unconfirmed"
+            if _sealed_manifest(pkg, sums) is False:   # el guardián pudo acabar de sellar entre las dos preguntas
+                return None, "unverified"
         with open(sums, encoding="utf-8", errors="replace", newline="\n") as f:
             lines = textlines(f.read())
     except (StopIteration, OSError):
