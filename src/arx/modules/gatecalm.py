@@ -10,6 +10,7 @@ identidad en duda, algo por escribir. Y lo que no se puede leer cuenta como un c
 """
 from __future__ import annotations
 
+import os
 import time
 
 from arx import config
@@ -24,7 +25,8 @@ ONLY_ASKS = frozenset({"status", "windows", "names", "grant_check", "permit_chec
 # lo que el gate deja para una vuelta siguiente
 WAITING = ("totp_wait", "_auth_recheck", "_adopt_unverified", "_kernel_due", "_exiting", "_auth_later", "_put_later",
            "_guard_hold", "auth_unsaved", "_unsure", "kexec_open", "crash_down")
-PARTS = ("asked", "cfg", "mounts", "units", "procs", "files", "tpm", "kdump", "fds", "user_slice", "unlike")
+PARTS = ("asked", "cfg", "mounts", "units", "procs", "files", "tpm", "kdump", "fds", "user_slice", "unlike",
+         "slice_writer")
 
 
 class Changed(Exception):
@@ -91,7 +93,7 @@ def pending(k) -> list[str]:
     out = [name for name in WAITING if getattr(k, name, None)]
     out += [name for name, on in (
         ("why", k.why), ("mg_why", k.mg_why and k.mg is not None), ("rl_why", k.rl_why),
-        ("sec_state", k.sec_state != "kernel"), ("created", getattr(sec, "created", None) is True),
+        ("sec_state", k.sec_state != "kernel"), ("created", _to_record(k)),
         ("unheld", getattr(sec, "unheld", None)), ("accts_unknown", k.accts_unknown is not None),
         ("announce", any(w.get("since") for w in k.watch.values())),
         ("window", sp._window_left(k, "unlock") or sp._window_left(k, "mod_unlock") or
@@ -99,6 +101,15 @@ def pending(k) -> list[str]:
         ("forged", sp._forged), ("ambiguous", sp._ambiguous), ("refused", any(sp._refused.values())),
         ("unit_cache", sp.unit_cache_stale()), ("disk", config.disk_resting())) if on]
     return out
+
+
+def _to_record(k) -> bool:
+    """¿Hizo este gate el conjunto que guarda y aún no consta en el disco? Lo intenta en cada vuelta hasta que queda
+    (Keeper._record_set); `created` se queda puesto mientras vive el gate, así que por sí solo no dice que falte algo."""
+    if getattr(k.sec, "created", None) is not True:
+        return False
+    done, path = getattr(k, "_recorded", None), getattr(k.sec, "path", None)
+    return not (path and isinstance(done, dict) and done.get("name") == os.path.basename(path))
 
 
 def _paths(k) -> tuple:
@@ -135,4 +146,4 @@ def _sign(k, procs: dict) -> tuple:
             raise Changed("kdump")
     tpm = tuple(sorted(tpmusers.exe_stats().items())) if getattr(k.sg, "tpm_guarded", False) else None
     return (sweepwatch.mounts(), tuple(units), born, files, tpm, kdump, tuple(k._arx_fds()),
-            modguard.user_slice_id(), tuple(peerid.unlike()))
+            modguard.user_slice_id(), tuple(peerid.unlike()), bool(getattr(k, "slice_who", None)))

@@ -804,8 +804,10 @@ class TheCalmOfTheGate(Tmp):
         self.patch(tpmusers, "exe_stats", lambda: self.exes)
         self.fds = [3, 4]
         self.k = mock.Mock(spec=["cfg", "sg", "sec", "mg", "rl", "why", "mg_why", "rl_why", "sec_state", "totp_wait",
-                                 "accts_unknown", "watch", "unlocked_until", "mod_unlocked_until", "_arx_fds"])
+                                 "accts_unknown", "watch", "unlocked_until", "mod_unlocked_until", "_arx_fds",
+                                 "slice_who"])
         k = self.k
+        k.slice_who = None
         k.cfg, k.why, k.mg_why, k.rl_why, k.sec_state = {}, None, None, None, "kernel"
         k.sg, k.sec, k.mg, k.rl = mock.Mock(tpm_guarded=True), mock.Mock(created=False, unheld={}), object(), object()
         k.totp_wait = k.accts_unknown = None
@@ -859,6 +861,7 @@ class TheCalmOfTheGate(Tmp):
                 "checked": lambda: self.known.update({"arx.service": 11}),
                 "main": lambda: self.mains.update({"arx-gate.service": 10}),
                 "watch": lambda: self.look.update({"arx-dnsearly.service": ("/d", 0, [20])}),
+                "kubelet": lambda: setattr(self.k, "slice_who", "kubelet"),
                 "asked": lambda: self.calm.note("unlock")}.items():
             with self.subTest(name=name):
                 self.settle()
@@ -895,6 +898,41 @@ class TheCalmOfTheGate(Tmp):
                 self.assertEqual([self.turn() for _ in range(3)], [False] * 3)
                 off()
                 self.turn()
+
+    def test_at_rest_the_gate_that_made_its_set_is_calm(self):
+        """El gate recién instalado hace su propio conjunto y `created` se queda puesto mientras vive: en reposo, nueve de
+        cada diez vueltas tienen que ser en calma igual que las del que lo recibió."""
+        disk = {}
+
+        def turns(n):
+            got = []
+            for _ in range(n):
+                got.append(self.calm.start(k, self.procs))
+                if not got[-1]:
+                    k._record_set()          # lo que hace la vuelta entera (_sync_secrets)
+                    self.calm.done()
+                self.now += 2
+            return got
+        k = selfprotect.Keeper.__new__(selfprotect.Keeper)
+        for name in ("cfg", "why", "mg_why", "rl_why", "sec_state", "sg", "mg", "rl", "totp_wait", "accts_unknown",
+                     "watch", "unlocked_until", "mod_unlocked_until"):
+            setattr(k, name, getattr(self.k, name))
+        k._arx_fds, k.auth = lambda: [3], {}
+        k.sec = mock.Mock(created=True, pinned=True, path="/sys/fs/bpf/arx/set1", unheld={})
+        k._persist_auth = lambda now=False: None                    # no se pudo guardar: ninguna calma
+        self.patch(selfprotect, "set_ids", lambda path: {"m": 1})
+        self.patch(selfprotect, "_boot_id", lambda: "b")
+        self.patch(selfprotect, "gate_record", lambda key="set": disk.get(key))
+        self.assertEqual(turns(20), [False] * 20)
+        self.assertEqual(self.calm.because, {"created": 20})
+        k._persist_auth = lambda now=False: disk.update(k.auth)     # ya se puede
+        k._record_retry_at = 0.0
+        turns(3)
+        got = turns(100)
+        self.assertGreaterEqual(got.count(True), 88, self.calm.because)
+        k.sec.path = "/sys/fs/bpf/arx/set2"                         # otro conjunto: hasta que conste, no
+        self.assertFalse(self.calm.start(k, self.procs))
+        self.assertEqual(gatecalm.pending(k), ["created"])
 
     def test_a_window_open_is_no_calm(self):
         for kind in ("unlock", "mod_unlock"):
