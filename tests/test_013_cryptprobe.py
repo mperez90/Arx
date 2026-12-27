@@ -5,6 +5,7 @@ os.environ["ARX_LANG"] = "es"
 
 import pathlib  # noqa: E402
 import struct  # noqa: E402
+import subprocess  # noqa: E402
 import sys  # noqa: E402
 import tempfile  # noqa: E402
 import unittest  # noqa: E402
@@ -14,6 +15,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
 from arx import config, locale_es  # noqa: E402
 from arx.modules import bpflsm, users  # noqa: E402
+from arx.modules import accesskeys, smbprobe  # noqa: E402
 from arx.modules import cryptprobe as c  # noqa: E402
 
 FIELD = b"$y$j9T$abcdefgh$0123456789012345678901234567890123456789012"
@@ -270,6 +272,42 @@ class WhereItGoes(unittest.TestCase):
                 self.assertFalse(c.status()["active"])
             c.stop()
             self.assertEqual(c.status()["why"], "notneeded")
+
+    def test_a_test_that_does_not_fit_is_done_in_the_next_sweep(self):
+        went = []
+
+        def run(argv, timeout=None, **kw):
+            went.append(timeout)
+            raise subprocess.TimeoutExpired(argv, timeout)
+
+        lib, live = ("/lib/libcrypt.so.1", (1, 2)), dict(c._live)
+        self.addCleanup(lambda: (c._live.clear(), c._live.update(live)))
+        self.addCleanup(accesskeys.reset)
+        for p in (mock.patch.object(c.platform, "machine", return_value="aarch64"),
+                  mock.patch.object(smbprobe, "UPROBE_PMU", "/"), mock.patch.object(c, "libraries", lambda: [lib]),
+                  mock.patch.object(c, "offsets", lambda p: [1]), mock.patch.object(c, "_key", lambda p: lib[1]),
+                  mock.patch.object(c, "_safe", lambda *a: (None, {})), mock.patch.object(c, "_note"),
+                  mock.patch.object(c, "_load", lambda: c._live.update(map=-1) or {}),
+                  mock.patch.object(c, "_hook", lambda p, k: c._live["hooks"].update({k: {"fds": []}})),
+                  mock.patch.object(c.runcmd, "run", run), mock.patch.object(c.os, "close")):
+            p.start()
+            self.addCleanup(p.stop)
+        c._live.update(map=None, hooks={}, libs=[], next=0.0, scan=0.0, untested=False)
+        accesskeys.begin()
+        accesskeys._sweep["spent"] = accesskeys.SWEEP_BUDGET_S - 1          # le queda poco: no cuenta como fallo
+        self.assertRaises(accesskeys.Late, c.ensure, 1.0)
+        self.assertLessEqual(went[0], 1.0)
+        accesskeys._sweep["spent"] = accesskeys.SWEEP_BUDGET_S              # y sin nada, ni se lanza
+        self.assertRaises(accesskeys.Late, c.ensure, 2.0)
+        self.assertEqual(len(went), 1)
+        accesskeys.begin()
+        with mock.patch.object(c, "self_test", mock.Mock(return_value=True)) as tested:
+            self.assertTrue(c.ensure(3.0))
+            self.assertTrue(c.ensure(4.0))
+            self.assertEqual(tested.call_count, 1)
+        c._live["untested"] = True
+        self.assertFalse(c.ensure(5.0))                                    # con todo el plazo, sí es un fallo
+        self.assertIsNone(c._live["map"])
 
     def test_every_reason_has_its_translation(self):
         for why in c.WHY:

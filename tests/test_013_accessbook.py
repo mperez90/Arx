@@ -6,8 +6,10 @@ import hashlib
 import math
 import os
 import struct
+import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -693,6 +695,40 @@ class NothingIsLostTests(World):
             self.assertEqual(sorted(f["target"]["pid"] for f in self.sweeps(25)), [500, 520])
         self.assertEqual(self.counts("core")["skipped"], {"error": 1})
 
+    def test_a_slow_package_list_is_read_in_the_next_sweep(self):
+        gate, asked = threading.Event(), []
+
+        def owner(path):
+            asked.append(path)
+            gate.wait(10)
+            return "libpam-x"
+
+        self.addCleanup(gate.set)
+        with mock.patch.object(keys, "SWEEP_BUDGET_S", 0.6), mock.patch.object(keys, "SHORT_S", 0.1), \
+                mock.patch.object(provenance, "available", lambda: True), \
+                mock.patch.object(provenance, "package_of", owner):
+            for _ in range(3):
+                keys.begin()
+                book._forget_owners()
+                begun = time.monotonic()
+                self.assertRaises(keys.Late, book._of_a_package, {"/lib/x.so"})
+                self.assertRaises(keys.Late, book._of_a_package, {"/lib/x.so"})       # ni un segundo turno
+                self.assertLess(time.monotonic() - begun, 1.5)
+            self.assertEqual(asked, ["/lib/x.so"])                 # una sola pregunta, la primera
+            gate.set()
+            book._st["owners"][frozenset({"/lib/x.so"})]["done"].wait(5)
+            keys._sweep["spent"] = 99.0                             # contestada, no gasta plazo
+            self.assertTrue(book._of_a_package({"/lib/x.so"}))
+            keys.begin()
+            with mock.patch.object(provenance, "package_of", mock.Mock(side_effect=provenance.NoAnswer)):
+                self.assertRaises(keys.Late, book._of_a_package, {"/lib/y.so"})
+            with mock.patch.object(provenance, "package_of", lambda p: None):
+                self.assertRaises(keys.Late, book._of_a_package, {"/lib/y.so"})
+                book._forget_owners()                               # quien no contestó, se le pregunta otra vez
+                self.assertFalse(book._of_a_package({"/lib/y.so"}))
+            book._forget_owners()
+            self.assertEqual(list(book._st["owners"]), [frozenset({"/lib/x.so"})])
+
     def test_nothing_that_fails_gets_out_of_the_sweep(self):
         self.connect()
         self.accepted(fp=FP2)
@@ -730,6 +766,13 @@ class CryptTests(World):
                   mock.patch.object(book, "outside_authority", lambda env=None, opts=(), since=0: self.outside)):
             p.start()
             self.addCleanup(p.stop)
+
+    def test_a_probe_test_that_does_not_finish_is_repeated(self):
+        answers = [subprocess.TimeoutExpired("x", 1), keys.Late("noprobe"), True]
+        with mock.patch.object(cryptprobe, "self_test", mock.Mock(side_effect=answers)):
+            self.assertEqual(self.enter(), [])
+            self.assertEqual(self.counts("crypt")["skipped"], {})
+            self.assertEqual([f["kind"] for f in self.sweeps(2)], ["access_password_unmatched"])
 
     def enter(self, lasted=2.0, **kw):
         if lasted and kw.get("pid", 500):

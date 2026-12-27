@@ -56,7 +56,7 @@ WHY = {
 }
 
 _live: dict = {"map": None, "lost": None, "prog": None, "hooks": {}, "seeds": None, "why": "starting", "args": {},
-               "next": 0.0, "scan": 0.0, "libs": [], "stored": None, "dropped": 0.0}
+               "untested": False, "next": 0.0, "scan": 0.0, "libs": [], "stored": None, "dropped": 0.0}
 
 # Llama a la función una vez, con una contraseña y una sal de prueba. Con un número de llamada al sistema, pone antes un
 # filtro que no la deja hacer. Lo que imprime es el resultado de esa prueba, no de ninguna cuenta.
@@ -185,7 +185,7 @@ def close() -> None:
                 os.close(fd)
             except OSError:
                 pass
-    _live.update(map=None, lost=None, prog=None, hooks={}, seeds=None, stored=None, dropped=0.0)
+    _live.update(map=None, lost=None, prog=None, hooks={}, seeds=None, stored=None, dropped=0.0, untested=False)
 
 
 def stop(why: str = "notneeded") -> None:
@@ -196,8 +196,11 @@ def stop(why: str = "notneeded") -> None:
 
 
 def _child(path: str, nr: int, sample: str):
-    return runcmd.run([sys.executable, "-I", "-c", CHILD, path, str(nr), sample], timeout=10, capture_output=True,
-                      text=True, check=False)
+    """Lanza accesskeys.Late si a este barrido no le queda tiempo para esperarlo: no es un fallo de la sonda."""
+    from arx.modules import accesskeys
+    with accesskeys.asking("noprobe") as left:
+        return runcmd.run([sys.executable, "-I", "-c", CHILD, path, str(nr), sample], timeout=left,
+                          capture_output=True, text=True, check=False)
 
 
 def _safe(path: str, off: int) -> tuple[str | None, dict]:
@@ -282,7 +285,8 @@ def _load() -> dict | None:
 
 def ensure(now: float | None = None) -> bool:
     """Puesta y al día: en cada barrido, una mirada a los inodos de las bibliotecas; si uno cambió, se pone también en el
-    nuevo. False (y por qué, en el estado) si no se puede."""
+    nuevo. False (y por qué, en el estado) si no se puede. Lanza accesskeys.Late si la prueba no cupo en este barrido:
+    se hace en el siguiente."""
     from arx.modules import smbprobe
     now = time.monotonic() if now is None else now
     if _live["map"] is None and now < _live["next"]:
@@ -298,7 +302,7 @@ def ensure(now: float | None = None) -> bool:
     if not libs:
         return _fail("nolib", now=now)
     fresh = [(p, k) for p, k in libs if k not in _live["hooks"]]
-    if _live["map"] is not None and not fresh:
+    if _live["map"] is not None and not fresh and not _live["untested"]:
         return True
     why, args = _safe(libs[0][0], offsets(libs[0][0])[0])
     if why:
@@ -315,8 +319,14 @@ def ensure(now: float | None = None) -> bool:
     for k in past[:max(0, len(past) - (MAX_HOOKED - len(current)))]:
         for fd in _live["hooks"].pop(k)["fds"]:
             os.close(fd)
-    if not self_test():
+    _live["untested"] = True
+    try:
+        works = self_test()
+    except subprocess.TimeoutExpired:
+        works = False
+    if not works:
         return _fail("selftest", now=now)
+    _live["untested"] = False
     _note(None)
     return True
 
@@ -330,11 +340,14 @@ def _key(path: str) -> tuple[int, int] | None:
 
 
 def self_test() -> bool:
-    """Una llamada de verdad por biblioteca en uso: su respuesta tiene que estar en el mapa, con el pid de quien llamó."""
+    """Una llamada de verdad por biblioteca en uso: su respuesta tiene que estar en el mapa, con el pid de quien llamó.
+    Lanza TimeoutExpired si no acabó a tiempo."""
     word = secrets.token_hex(8)
     for path, _k in _live["libs"]:
         try:
             r = _child(path, 0, word)
+        except subprocess.TimeoutExpired:
+            raise
         except (OSError, subprocess.SubprocessError):
             return False
         got = (r.stdout or "").split(" ", 2)

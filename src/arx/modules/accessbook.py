@@ -109,7 +109,7 @@ def _fresh() -> dict:
     return {"born": None, "weak": OrderedDict(), "conns": OrderedDict(), "pending": deque(),
             "crypt": deque(), "recent": deque(maxlen=ACCESS_MAX), "dedup": OrderedDict(), "mark": None, "lost": 0,
             "probe_at": None, "probe": False, "saved": None, "lost_seen": None, "lost_at": None,
-            "ears": None, "served": {}, "asked": None, "rest": 0.0,
+            "ears": None, "served": {}, "owners": {}, "asked": None, "rest": 0.0,
             "counts": {r: {"ok": 0, "bad": 0, "skipped": {}} for r in RULES}}
 
 
@@ -998,11 +998,39 @@ def _expected(env, name: str) -> bool:
 
 
 def _of_a_package(names: set) -> bool:
+    """La lista de paquetes puede estar ocupada un buen rato: se pregunta aparte, y si la respuesta no llega en lo que
+    le queda a este barrido, la recoge el siguiente."""
+    key = frozenset(names)
+    asked = _st["owners"].get(key)
+    if asked is None:
+        asked = _st["owners"][key] = {"done": threading.Event(), "got": None, "at": time.monotonic(), "read": False}
+        threading.Thread(target=_ask_owner, args=(key, asked), name="arx-accessbook-owner", daemon=True).start()
+    if not asked["done"].is_set():
+        with accesskeys.asking("external") as left:
+            if not asked["done"].wait(left):
+                raise accesskeys.Late("external")
+    asked["read"] = True
+    if asked["got"] is None:
+        raise accesskeys.Late("external")       # nadie contestó: se vuelve a preguntar
+    return asked["got"]
+
+
+def _ask_owner(names: frozenset, asked: dict) -> None:
     from arx.modules import provenance
     try:
-        return not provenance.available() or any(provenance.package_of(p) for p in names)
+        asked["got"] = not provenance.available() or any(provenance.package_of(p) for p in names)
     except provenance.NoAnswer:
-        return True
+        pass
+    except Exception as _err:  # noqa: BLE001 - sin respuesta: quien la espera vuelve a preguntar
+        vitals.swallowed("accessbook.owner", _err)
+    finally:
+        asked["done"].set()
+
+
+def _forget_owners() -> None:
+    """Un «sí» vale un rato; lo demás, para un solo barrido: un paquete a medio instalar aún no figura como dueño."""
+    _st["owners"] = {k: a for k, a in _st["owners"].items() if not a["done"].is_set() or
+                     time.monotonic() - a["at"] < MARK_S and (a["got"] or not a["read"])}
 
 
 def _sealed(real: str) -> bool:
@@ -1130,7 +1158,11 @@ def _password_verdict(a: dict, got: list | None) -> tuple[str, dict | None]:
         if why:
             return why, None
         strange += [n for n in names if n not in strange]
-    return ("bad", _unmatched(a, strange)) if cryptprobe.self_test() else ("noprobe", None)
+    try:
+        works = cryptprobe.self_test()
+    except subprocess.TimeoutExpired:
+        raise accesskeys.Late("noprobe") from None
+    return ("bad", _unmatched(a, strange)) if works else ("noprobe", None)
 
 
 def _began(a: dict) -> float | None:
@@ -1211,7 +1243,8 @@ def _probe(now: float) -> None:
         _st["probe_at"] = now
         _st["probe"] = any(_passwords(opts) for opts in _in_use(now))
     if _st["probe"]:
-        cryptprobe.ensure()
+        with contextlib.suppress(accesskeys.Late):        # no le dio tiempo a probarse: en el barrido siguiente
+            cryptprobe.ensure()
     else:
         cryptprobe.stop()
 
@@ -1285,6 +1318,7 @@ def sweep(now: float | None = None) -> list[dict]:
         now = cryptprobe.boot_s() if now is None else now
         accesskeys.begin(now)
         _st["served"] = {}
+        _forget_owners()
         _safely(_probe, now)
         gone = _safely(cryptprobe.lost)
         if gone is None or gone != (_st["lost_seen"] or 0):
