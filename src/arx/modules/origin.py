@@ -742,6 +742,30 @@ def program_of(pid: int, start: int, ktime: int, seen: tuple | None = None, leve
     return exe if _ran_nothing(pid, ktime, max(at, ktime)) else None
 
 
+def _run_at(pid: int, start: int, ktime: int, levels: int = FORK_LEVELS) -> dict | None:
+    """El registro de lo que corría ese proceso en ese momento: lo suyo o, si no ejecutó nada, lo de quien lo creó."""
+    if levels <= 0:
+        return None
+    before = [r for r in execs_of(pid, start) if r["ktime"] <= ktime]
+    if before:
+        return before[-1] if whole(before[-1]["ktime"], ktime) else None
+    born = born_of(pid, start)
+    if born is None or not _ran_nothing(pid, born["ktime"], ktime):
+        return None
+    return _run_at(born["ppid"], born["parent_start"], born["ktime"], levels - 1)
+
+
+def ran_by(pid: int, ktime: int) -> str | None:
+    """El programa que corría quien tenía ese número en ese momento, aunque ya haya terminado; None si no consta entero:
+    quién lo tenía entonces, qué había ejecutado y que en esa ruta de este servidor siga ese mismo fichero."""
+    pump()
+    born = born_of(pid)
+    if born is None or born["ktime"] > ktime:   # el número ya es de otro, o no se le vio nacer
+        return None
+    run = _run_at(pid, born["start"], ktime)
+    return None if run is None or run["script"] else _same_file(run)
+
+
 def _exe_now(pid: int, start: int) -> str | None:
     """El programa que tiene ahora, con lo ejecutado hasta aquí ya en el libro."""
     from arx.modules import born
@@ -877,20 +901,25 @@ def full_path(e: dict, proc: str = "/proc") -> str:
 def program_path(e: dict) -> str:
     """El fichero de lo ejecutado, sin enlaces, como lo dice /proc/<pid>/exe mientras el proceso vive: así un programa se
     llama igual haya terminado o no. Solo si allí sigue ese mismo fichero; si no, la ruta con que se ejecutó."""
+    return _same_file(e) or full_path(e)
+
+
+def _same_file(e: dict) -> str | None:
+    """La ruta, sin enlaces, de lo ejecutado; None si allí ya no está ese mismo fichero."""
     from arx.modules import fusefence
     path = full_path(e)
     if not path.startswith("/") or not e.get("inode"):
-        return path
+        return None
     fd = fusefence.safe_open(path, getattr(os, "O_PATH", 0))
     if fd is None:
-        return path
+        return None
     try:
         st = os.fstat(fd)
         if st.st_ino != e["inode"] or not st.st_nlink:
-            return path
+            return None
         return os.readlink(f"/proc/self/fd/{fd}") if hasattr(os, "O_PATH") else os.path.realpath(path)
     except OSError:
-        return path
+        return None
     finally:
         os.close(fd)
 

@@ -5,8 +5,11 @@ import os
 os.environ["ARX_LANG"] = "es"
 import re
 import struct
+import sys
 import tempfile
 import unittest
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "src"))
 
 from arx.modules import gate
 

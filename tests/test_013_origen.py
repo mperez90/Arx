@@ -5,6 +5,7 @@ import os
 os.environ["ARX_LANG"] = "es"
 
 import errno  # noqa: E402
+import json  # noqa: E402
 import struct  # noqa: E402
 import sys  # noqa: E402
 import tempfile  # noqa: E402
@@ -92,6 +93,65 @@ class WithOrigin(unittest.TestCase):
                             "auid": None, "ses": 3, "ago_s": 0.1}
 
 
+class SudoThatEnded(WithOrigin):
+    """Un sudo que termina antes de que journald mire su /proc: qué programa era lo dice lo que vio el núcleo."""
+    DENIED = "www-data : user NOT in sudoers ; TTY=unknown ; PWD=/ ; USER=root ; COMMAND=/bin/id"
+
+    def setUp(self):
+        super().setUp()
+        self.now = time.monotonic_ns()
+        self.put(an_exec(path="/usr/bin/sudo", ktime=self.now - 5 * SEC), an_exec(pid=101, path="/usr/bin/logger",
+                                                                                  ktime=self.now - 5 * SEC))
+        for pid in (100, 101):
+            self.born(pid, self.now - 6 * SEC)
+        patch(self, origin, "_same_file", lambda e: e["path"])
+        patch(self, sensors, "_boot_id", ["b00t"])
+        patch(self, sensors, "sshd_exes_filter", lambda: None)
+        patch(self, sensors, "_service_account", lambda u: u == "www-data")
+        self.addCleanup(sensors._local_auth.clear)
+        sensors._local_auth.clear()
+
+    def entry(self, **kw):
+        mono, wall = self.now // 1000, time.time_ns() // 1000
+        e = {"MESSAGE": self.DENIED, "SYSLOG_IDENTIFIER": "sudo", "_PID": "100", "_BOOT_ID": "b00t", "_UID": "33",
+             "_SOURCE_REALTIME_TIMESTAMP": str(wall - 4_000_000), "__REALTIME_TIMESTAMP": str(wall),
+             "__MONOTONIC_TIMESTAMP": str(mono), **kw}
+        return {k: v for k, v in e.items() if v is not None}
+
+    def read(self, e):
+        self.assertEqual(sensors._sshd_entries(json.dumps(e)), [])   # nunca es una línea de sshd
+        got, sensors._local_auth[:] = list(sensors._local_auth), []
+        return got
+
+    def test_it_counts_if_the_kernel_saw_it_was_sudo(self):
+        for e in (self.entry(), self.entry(_COMM="sudo"), self.entry(_COMM="sudo", _EXE="/usr/bin/sudo", _PID="7")):
+            self.assertEqual(self.read(e), [("sudo", self.DENIED)])
+
+    def test_and_if_not_it_does_not(self):
+        early = str(time.time_ns() // 1000 - 5_500_000)
+        for kw in ({"_PID": "101"}, {"_PID": "102"}, {"_PID": None}, {"_BOOT_ID": "otro"}, {"_EXE": "/usr/bin/logger"},
+                   {"_SOURCE_REALTIME_TIMESTAMP": None}, {"_SOURCE_REALTIME_TIMESTAMP": early},
+                   {"_PID": "101", "SYSLOG_IDENTIFIER": ["sudo", "x"]}, {"_PID": "101", "_COMM": "sudo"}):
+            self.assertEqual(self.read(self.entry(**kw)), [], kw)
+
+    def test_the_follower_wakes_and_keeps_only_those(self):
+        woken = []
+        patch(self, sensors, "_follow_wake", [woken.append])
+        saved = dict(sensors._follow)
+        self.addCleanup(sensors._follow.update, saved)
+        sensors._follow.update(proc=None, lines=[], lost=0, cursor=None, lock=threading.Lock())
+        sensors._follow_reader(mock.Mock(stdout=[json.dumps(self.entry(_PID=p, __CURSOR=p)) for p in ("100", "101")]))
+        self.assertEqual((woken, sensors._follow["cursor"], sensors._follow["lost"]), (["login"], "101", 0))
+        self.assertEqual([(e["_EXE"], e["_COMM"]) for e in sensors._follow["lines"]], [("/usr/bin/sudo", "sudo")])
+        self.assertEqual(sensors._sshd_entries_from(sensors._follow["lines"]), [])
+        found = sensors.local_auth_findings(now=1000.0)
+        self.assertEqual([(f["sev"], f["target"]["user"]) for f in found], [("high", "www-data")])
+
+    def test_the_journal_is_asked_by_name_too(self):
+        cmd = " ".join(sensors._follow_cmd(None))
+        self.assertIn(" SYSLOG_IDENTIFIER=sudo SYSLOG_IDENTIFIER=su + ", cmd)
+
+
 class TheBook(WithOrigin):
     def test_what_is_read_of_an_exec(self):
         self.put(an_exec(argv=("true", "a b", ""), script=True))
@@ -150,6 +210,30 @@ class TheBook(WithOrigin):
         self.assertEqual(origin.program_of(101, 50, now), "/bin/bash")
         self.born(102, now, ppid=102, pstart=50)                                 # un libro que da vueltas acaba
         self.assertIsNone(origin.program_of(102, 50, now))
+
+    def test_who_had_a_number_when_it_was_sent(self):
+        """El programa de un proceso que ya no está, a la hora de su mensaje: solo si consta todo."""
+        now = time.monotonic_ns()
+        with tempfile.TemporaryDirectory() as d:
+            real = os.path.join(os.path.realpath(d), "su")
+            open(real, "w").close()
+            ino = os.stat(real).st_ino
+            self.put(an_exec(path=real, inode=ino, ktime=now - 5 * SEC), an_exec(path="/bin/bash", ktime=now - 2 * SEC))
+            self.assertIsNone(origin.ran_by(100, now - 4 * SEC))                 # no se le vio nacer
+            self.born(100, now - 6 * SEC)
+            self.assertEqual(origin.ran_by(100, now - 4 * SEC), real)
+            self.assertIsNone(origin.ran_by(100, now - 5 * SEC - 1))             # justo antes de ejecutarlo
+            self.assertIsNone(origin.ran_by(100, now - SEC))                     # luego ejecutó otro
+            self.born(101, now - 4 * SEC, ppid=100, pstart=50)                   # el que creó y no ejecutó nada
+            self.assertEqual(origin.ran_by(101, now), real)
+            self.put(an_exec(pid=102, path=real, inode=ino + 1, ktime=now - 5 * SEC),
+                     an_exec(pid=103, path=real, inode=ino, ktime=now - 5 * SEC, script=True))
+            for pid in (102, 103):                                               # otro fichero en esa ruta; un guion
+                self.born(pid, now - 6 * SEC)
+                self.assertIsNone(origin.ran_by(pid, now - 4 * SEC))
+            self.born(100, now - 3 * SEC, start=90)                              # el número ya es de otro
+            self.assertIsNone(origin.ran_by(100, now - 4 * SEC))
+            self.assertIsNone(origin.ran_by(100, now))
 
     def test_what_its_creator_ran_later_is_not_its_program(self):
         now = self.a_child()

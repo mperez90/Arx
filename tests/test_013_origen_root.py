@@ -56,6 +56,15 @@ class WhatRan(Counted):
         self.assertLess(e["ago_s"], 30)
         self.assertEqual(origin.execs_of(p.pid, e["start"] + 1), [])          # el mismo pid, otro proceso
 
+    def test_who_it_was_after_it_ended(self):
+        """Lo que había en ese número a la hora de un mensaje suyo, con el proceso ya terminado."""
+        for _ in range(20):
+            before = time.monotonic_ns()
+            p = subprocess.Popen(["/bin/sh", "-c", "exit 0"])
+            p.wait()
+            self.assertEqual(origin.ran_by(p.pid, time.monotonic_ns()), os.path.realpath("/bin/sh"))
+            self.assertIsNone(origin.ran_by(p.pid, before))
+
     def test_the_clock_of_the_dates_of_the_files(self):
         """Con lo ejecutado y con quien nace va también el reloj con el que se fechan los cambios."""
         self.assertNotIn("dates", origin.status())
