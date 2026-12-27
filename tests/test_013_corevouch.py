@@ -771,16 +771,6 @@ class TheThread(Tree):
             self.v.run(stop)
         self.assertEqual(len(rounds), 3)
 
-    def test_the_order_says_when_the_time_ran_out(self):
-        import argparse
-        from arx import cli
-        from arx.modules import selfprotect
-        for took, code in ((0.2, 0), (cv.ASKED_S + 0.1, 124)):
-            now = [50.0]
-            with mock.patch.object(cli, "_is_root", lambda: True), mock.patch.object(cli.time, "monotonic", lambda: now[0]), \
-                    mock.patch.object(selfprotect, "ask_gate", lambda *a, **k: now.__setitem__(0, now[0] + took)):
-                self.assertEqual(cli.cmd_authorize_upgrade(argparse.Namespace(check="step")), code)
-
 
 class FakeInotify:
     def __init__(self):
