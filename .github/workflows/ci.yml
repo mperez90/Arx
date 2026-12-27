@@ -38,6 +38,7 @@ concurrency:
 jobs:
   test:
     runs-on: ubuntu-latest
+    timeout-minutes: 45   # lo normal, de 10 a 20
     env:
       ARX_PRIVATE_TESTS_KEY_SET: ${{ secrets.ARX_PRIVATE_TESTS_KEY != '' }}
       ARX_PRIVATE_DEMO: ${{ github.event_name == 'workflow_dispatch' && inputs.private_demo }}
