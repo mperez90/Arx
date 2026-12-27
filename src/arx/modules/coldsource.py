@@ -40,29 +40,35 @@ def look(path: str) -> dict:
             mark = json.loads(raw) if raw else {}
         except (*coldref.DAMAGED, RecursionError):
             mark = {}
-        rep = verifydisk.verify(path, None)
-        now = _contents(disk, rep, view)
     finally:
-        disk.close()
+        disk.close()                     # antes de volver a abrirlo: un XFS o btrfs montado no se monta otra vez
+    rep = verifydisk.verify(path, None)
+    now = _contents(path, rep, view)
     rid = mark.get("id") if isinstance(mark, dict) and coldref._hex(mark.get("id"), 32) else ""
     body = json.dumps({"view": view, "rep": rep, "now": now}, default=sorted)
     return {"body": body, "tag": _tag(rid, body)}
 
 
-def _contents(disk, rep: dict, view: dict) -> dict[str, list]:
+def _contents(path: str, rep: dict, view: dict) -> dict[str, list]:
     """[resumen, fecha] de cada fichero que se señala y no está ya resumido en la vista: el mismo aviso con otro contenido es
     otro aviso."""
+    from arx.modules import verifydisk
     from arx.modules.coldaudit import found
-    src, out = coldref.Cold(disk), {}
-    for p in dict.fromkeys(r["path"] for r in found(rep)):
-        if p in out or (view["files"].get(p) or [None, None])[1]:
-            continue
-        try:
-            st = src.stat(p)
-            if st and stat.S_ISREG(st["mode"]) and st["size"] <= coldref.HASH_MAX:
-                out[p] = [src.hash(p, st), st["ctime_ns"]]
-        except coldref.DAMAGED:
-            continue
+    left = [p for p in dict.fromkeys(r["path"] for r in found(rep)) if not (view["files"].get(p) or [None, None])[1]]
+    if not left:
+        return {}
+    disk, out = verifydisk.Disk(path), {}
+    try:
+        src = coldref.Cold(disk)
+        for p in left:
+            try:
+                st = src.stat(p)
+                if st and stat.S_ISREG(st["mode"]) and st["size"] <= coldref.HASH_MAX:
+                    out[p] = [src.hash(p, st), st["ctime_ns"]]
+            except coldref.DAMAGED:
+                continue
+    finally:
+        disk.close()
     return out
 
 

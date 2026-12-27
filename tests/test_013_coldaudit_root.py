@@ -6,6 +6,7 @@ import os
 
 os.environ["ARX_LANG"] = "es"
 
+import hashlib  # noqa: E402
 import json  # noqa: E402
 import shutil  # noqa: E402
 import subprocess  # noqa: E402
@@ -124,6 +125,17 @@ class Real(unittest.TestCase):
         res = self.audit()
         self.assertEqual((res["verdict"], res["marked"], res["lies"], res["changes"]), ("clean", True, [], []))
         self.assertGreater(res["compared"], 300)
+
+    def test_what_is_pointed_at_comes_with_its_contents(self):
+        """Lo que señala verify-disk y la vista no resume se lee aparte, con el disco ya cerrado por los dos."""
+        os.makedirs(self.top + "/srv")
+        self.put("/srv/ayuda", b"x" * 500)
+        os.chmod(self.top + "/srv/ayuda", 0o4755)
+        coldref._flush((self.top,))
+        copy = f"{self.tmp}/mira.img"
+        sh("cp", "--sparse=always", self.img, copy)
+        got = coldsource.opened(coldsource.look(copy), "")
+        self.assertEqual(got["now"]["/srv/ayuda"][0], hashlib.sha256(b"x" * 500).hexdigest())
 
     def test_what_is_hidden(self):
         self.hide = ("/usr/bin/p007",)
