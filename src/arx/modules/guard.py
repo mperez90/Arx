@@ -549,21 +549,26 @@ def _integrity_drift(base: dict, include_suid: bool) -> list[dict]:
                 findings.append(_integrity_finding(g, tr("{k} changed since the baseline was sealed", k=g),
                                                    f"integrity|cambió {g} desde el sellado de la línea base|"
                                                    f"{legacy_now.get(g)}"))
+    from arx.modules import snapwrote
     own, skip = _own_artifacts()
     own.update(integrity.package_files(now_files))   # los complementos de dnf que trae el paquete de esta versión
     found, adopt = integrity.drift(files, now_files, own, vault_read=response.vault_copy,
                                    skip=skip | skip_legacy, writers=sensors.authors_of,
                                    package_wrote=_package_wrote, package_enabled=_package_enabled,
                                    package_content=_package_content, expected=_proposal_change,
-                                   account_template=_account_template)
+                                   account_template=_account_template, snap_wrote=snapwrote.settled)
     from arx.modules import bootlock
     _quietly(bootlock.settle, None)   # lo esperado de la propuesta vale para esta comparación, no para siempre
     _quietly(lambda: _await_authors(found, files), None)
     if adopt:
-        baseline.adopt_integrity_files(adopt)
+        left = [p for p, st in adopt.items() if st is None]
+        baseline.adopt_integrity_files({p: st for p, st in adopt.items() if st is not None}, drop=left)
         files.update(adopt)
+        for path in left:
+            del files[path]
+            burst.forget(path)
         for path, st in adopt.items():
-            response.record({"kind": "package_update_adopted" if st.get("by_package") else
+            response.record({"kind": "package_update_adopted" if st is None or st.get("by_package") else
                              "proposal_change_adopted" if st.get("by_proposal") else "own_artifact_adopted",
                              "detail": path})
     findings += burst.coalesce(found)  # los cambios seguidos de un mismo fichero son UN incidente (rc4)
@@ -826,10 +831,12 @@ def _pkg_file_strict(path: str) -> str:
     """«ok» | «pending» | «no»: el fichero es de un paquete cuya versión INSTALADA viene de un repositorio firmado
     (installed_only, cierra HZ#7/#M3-3), está intacto, y su confianza (trust) ha TERMINADO y es buena. «pending»
     si la confianza aún no ha terminado: entonces se retiene, nunca se adopta."""
-    from arx.modules import trust
+    from arx.modules import snapwrote, trust
     try:
         if not isinstance(path, str) or not path.startswith("/"):
             return "no"
+        if (seller := snapwrote.program(path)) is not False:
+            return "pending" if seller is None else "ok" if snapwrote.trusted(seller) else "no"
         pkg = provenance.package_of(path)
         if not pkg or provenance.intact(path, pkg) is not True:
             return "no"
@@ -1856,6 +1863,8 @@ def sweep(base: dict, enforce: bool = False, include_suid: bool = True,
     snap = snap if snap_ok else {"sets": {}}
     portwatch.set_known((base.get("sets") or {}).get("listen_ports") or ())
     sensors.set_known_agents((base.get("sets") or {}).get("remote_agents") or ())
+    from arx.modules import snapwrote
+    _quietly(lambda: snapwrote.begin(base), None)
     # Aprendiendo, «nuevo» no significa nada todavía: de la comparación solo cuenta lo que nunca se aprende (un programa
     # desde /tmp, /var/tmp, /dev/shm, una ruta oculta o borrado), y la integridad contra la primera muestra (un crontab
     # que baja y ejecuta). Las dos son señales para la historia de una intrusión; avisar, solo lo inequívoco.
@@ -1974,6 +1983,7 @@ def sweep(base: dict, enforce: bool = False, include_suid: bool = True,
         findings = _quietly(lambda: _new_logins_only(findings, base), findings)
         # lo que instaló un paquete firmado, en un solo incidente (antes de madurar: así su resumen lo cuenta entero)
         findings = _quietly(lambda: pkgstory.absorb(findings, base), findings)
+        findings = _quietly(lambda: snapwrote.absorb(findings, base), findings)   # y lo que trajo cada snap
         # M3: adopta en silencio lo verificado mientras la base madura (si falla, nada se adopta: se avisa como siempre)
         findings = _quietly(lambda: _maturation_step(findings, base), findings)
     deadline = time.monotonic() + ENRICH_SWEEP_BUDGET_S
@@ -2218,6 +2228,10 @@ def _closed_listeners(records: list[dict], open_now: set) -> list[dict]:
     contenedor → medio, sin bloquear; un programa de paquete, de una sesión o aceptado (`_usual_program`) → medio, un
     aviso por programa y puerto al día; cualquier otra cosa → alto, y con --enforce el puerto queda bloqueado (que no
     vuelva a abrirse)."""
+    from arx.modules import snapwrote
+
+    def packaged(exe: str) -> bool:
+        return bool(provenance.package_of(exe)) or snapwrote.trusted(snapwrote.program(exe))
     out, seen = [], set()
     for r in records:
         item = r.get("item")
@@ -2247,7 +2261,7 @@ def _closed_listeners(records: list[dict], open_now: set) -> list[dict]:
             f["container"], f["sev"] = box, "med"
             f["detail"] += " · " + tr("container {container}", container=containers.describe(box))
         elif unit.startswith("/system.slice/") and unit.endswith(".service") and not r.get("other") and \
-                _quietly(lambda: provenance.package_of(str(r.get("exe") or "")), None):
+                _quietly(lambda: packaged(str(r.get("exe") or "")), False):
             f["provenance"] = {"verified": True, "reason": tr("a packaged program started by its service ({unit})",
                                                               unit=unit.rsplit("/", 1)[-1])}
         elif r.get("fleeting"):

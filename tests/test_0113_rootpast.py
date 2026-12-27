@@ -3,10 +3,8 @@ import os
 
 os.environ["ARX_LANG"] = "es"
 
-import base64  # noqa: E402
 import contextlib  # noqa: E402
 import errno  # noqa: E402
-import hashlib  # noqa: E402
 import io  # noqa: E402
 import shutil  # noqa: E402
 import signal  # noqa: E402
@@ -130,37 +128,24 @@ class TheProgram(Home):
         self.assertRegex(name, r"^/usr/bin/python3 \[[0-9a-f]{8}\]$")
 
 
-class TheSnap(Home):
-    """Un snap se explica por la aserción firmada de su imagen, montada de solo lectura."""
+class TheSnap(unittest.TestCase):
+    """Un snap se explica por lo que firma la tienda (`snapwrote`, con sus pruebas aparte)."""
 
-    def make(self, fs="squashfs", opts="ro,nodev", backing=None, asserted=True, where="/snap"):
-        root = Path(self.dir) / "snapd"
-        (root / "snaps").mkdir(parents=True, exist_ok=True)
-        image = root / "snaps/lxd_7.snap"
-        image.write_bytes(b"squash")
-        digest = base64.urlsafe_b64encode(hashlib.sha3_384(b"squash").digest()).decode().rstrip("=")
-        there = root / "assertions/asserts-v0/snap-revision" / digest
-        if asserted:
-            there.mkdir(parents=True, exist_ok=True)
-        else:
-            shutil.rmtree(there, True)
-        info = Path(self.dir) / "mountinfo"
-        info.write_text(f"30 1 7:3 / {where}/lxd/7 {opts} shared:1 - {fs} /dev/loop3 ro\n")
-        loop = Path(self.dir) / "block/7:3/loop"
-        loop.mkdir(parents=True, exist_ok=True)
-        (loop / "backing_file").write_text((backing or str(image)) + "\n")
-        return rootpast.snap_copy(f"{where}/lxd/7/bin/lxd", str(info), str(root), self.dir + "/block")
-
-    def test_signed(self):
-        self.assertEqual(self.make(), "lxd")
-        self.assertEqual(self.make(where="/var/lib/snapd/snap"), "lxd")   # Fedora y EL
-
-    def test_not_proven(self):
-        self.assertIsNone(self.make(fs="tmpfs"))
-        self.assertIsNone(self.make(opts="rw,nodev"))
-        self.assertIsNone(self.make(backing="/root/lxd.snap"))
-        self.assertIsNone(self.make(asserted=False))
+    def test_signed_or_not(self):
+        from arx.modules import snapwrote
+        for said, want in ((mock.sentinel.seller, "lxd"), (False, None), (None, None)):
+            for site in ("/snap", "/var/lib/snapd/snap"):             # la otra, en Fedora y EL
+                with mock.patch.object(snapwrote, "program", lambda path, said=said: said):
+                    self.assertEqual(rootpast.snap_copy(f"{site}/lxd/7/bin/lxd"), want)
         self.assertIsNone(rootpast.snap_copy("/opt/lxd/bin/lxd"))
+
+    def test_each_program_is_asked_once_per_pass(self):
+        from arx.modules import snapwrote
+        memo: dict = {}
+        with mock.patch.object(snapwrote, "program", return_value=False) as asked:
+            for _ in range(3):
+                rootpast.snap_copy("/snap/lxd/7/bin/lxd", memo)
+        self.assertEqual(asked.call_count, 1)
 
 
 class ThePass(Home):

@@ -390,7 +390,7 @@ def _made_env(path: str, packages) -> bool:
 
 def _port(target: dict, packages) -> tuple[str, dict]:
     """(veredicto, {exes, units}) de quien escucha en un puerto."""
-    from arx.modules import containers, exeid, provenance, sensors
+    from arx.modules import containers, exeid, provenance, sensors, snapwrote
     pids = provenance._listener_pids(str(target.get("proto")), int(target["port"]))
     if not pids or any(containers.of_pid(p) for p in pids):
         return "no", {}
@@ -401,6 +401,14 @@ def _port(target: dict, packages) -> tuple[str, dict]:
             exe = os.readlink(f"/proc/{pid}/exe")
         except OSError:
             return "pending", {}
+        if unit and unit.startswith("snap."):         # sin la revisión: cambia varias veces al mes
+            seller, snap = snapwrote.serves(pid, unit)
+            out.append("pending" if seller is None else
+                       "ok" if snapwrote.trusted(seller) and f"snap:{snap}" in packages else "no")
+            at = snapwrote.place(exe)
+            exes.add(f"snap:{at.snap}/{at.rest}" if at else exe)
+            units.add(unit)
+            continue
         if exe.endswith(" (deleted)") or not unit or exeid.another(pid, exe):
             return "no", {}
         if exe not in exes:
@@ -528,6 +536,15 @@ def _keep_port(item: str, rec: dict, now: float, where: str = "ports") -> None:
     ports[item] = {**rec, "at": now}
     for old in sorted(ports, key=lambda p: ports[p]["at"])[:-MAX_PORTS]:
         del ports[old]
+
+
+def keep(change) -> None:
+    """Cambia la memoria desde fuera de `absorb` y, si de verdad cambia, la guarda."""
+    d = _load()
+    before = repr(d)
+    change()
+    if repr(d) != before:
+        config.write_json(_path(), d, soft=True)
 
 
 def _owner(item: str, now: float) -> dict | None:

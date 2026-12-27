@@ -213,6 +213,11 @@ def path_of(ino: int, comm: str | None) -> str | None:
                           if e.inode() & (1 << INO_BITS) - 1 == ino and not e.is_symlink()}
         except OSError:
             continue
+    named = {p: n for p, n in found.items() if n[:15] == comm}
+    if comm and not named:
+        from arx.modules import snapwrote
+        if got := snapwrote.find(ino, comm):       # el de un servicio de snap: su inodo es el de su propia imagen
+            return got
     if len(found) > 1:
-        found = {p: n for p, n in found.items() if n[:15] == comm}
+        found = named
     return next(iter(found)) if len(found) == 1 else None

@@ -87,8 +87,11 @@ def package(pid, path: str, proc: str = "/proc") -> str | None:
 
 def verify(pid, path: str, deep: bool = False, proc: str = "/proc") -> dict:
     """provenance.verify_file de lo que corre ese proceso."""
-    from arx.modules import provenance
+    from arx.modules import provenance, snapwrote
     if another(pid, path, proc):
+        # dentro de la caja de un snap, esa ruta es la de su snap base
+        if proc == "/proc" and (seller := snapwrote.of_pid(pid)):
+            return snapwrote.proof(seller, path)
         return {"verified": False, "reason": tr("what it runs is not the file this server has at {path}", path=path)}
     return provenance.verify_file(path.removesuffix(" (deleted)"), deep=deep)
 

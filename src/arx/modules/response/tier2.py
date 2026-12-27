@@ -552,9 +552,9 @@ def accept(fp: str, scope: str | None = None, by: str = "human") -> str | None:
             _base.record({"kind": "story_step_accepted", "sev": "info", "fp": fp, "account": who, "by": by,
                     "detail": tr("{fp} accepted by {by}: it no longer counts in the attack story of {user}",
                                  fp=fp, by=by, user=who)})
-    if e["set"] == "untrusted_update":  # el preventivo y el veredicto de esa versión: los dos se levantan
-        for other, oe in list(findings_store.load_findings().items()):
-            if oe.get("set") == "untrusted_update" and oe.get("item") == e["item"]:
+    if e["set"] in ("untrusted_update", "unit_images"):  # el preventivo y el veredicto de esa versión, o todo lo que trajo
+        for other, oe in list(findings_store.load_findings().items()):    # el snap de ese editor: se levanta junto
+            if oe.get("set") == e["set"] and oe.get("item") == e["item"]:
                 contained = blocking._active_block(other) or contained
                 forget(other)
     if e["set"] == "secret_readers":   # los recordatorios de ese programa, uno por semana: todos aceptados

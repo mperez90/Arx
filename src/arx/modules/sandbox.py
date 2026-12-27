@@ -499,6 +499,10 @@ def enrich_finding(finding: dict) -> dict:
         return finding  # ya no está en disco (p. ej. se borró a sí mismo)
     if rep["verdict"] not in ("malicious", "suspicious"):
         return finding
+    if [h["rule"] for h in rep["hits"]] == ["analysis-budget"]:
+        from arx.modules import snapwrote
+        if snapwrote.program(exe):       # no dio tiempo a leerlo entero: de un snap firmado no dice nada
+            return finding
     f = dict(finding)
     tag = ", ".join(h["rule"] for h in rep["hits"][:3])
     f["fp_key"] = finding.get("fp_key") or f"{finding.get('kind', '')}|{finding.get('detail', '')}"

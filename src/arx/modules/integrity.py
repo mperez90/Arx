@@ -1115,7 +1115,7 @@ def pip_template(path: str, data: bytes | None = None) -> bool:
 def drift(sealed: dict[str, dict], now: dict[str, dict], own: dict[str, str] | None = None,
           vault_read=None, skip=(), writers=None, package_wrote=None,
           package_enabled=None, package_content=None, expected=None,
-          account_template=None) -> tuple[list[dict], dict[str, dict]]:
+          account_template=None, snap_wrote=None) -> tuple[list[dict], dict[str, dict | None]]:
     """(hallazgos, adopciones) del estado actual contra el sellado, fichero a fichero.
 
     `adopciones` son lo que se incorpora a la base sin alertar: piezas propias de Arx que coinciden con lo
@@ -1134,10 +1134,21 @@ def drift(sealed: dict[str, dict], now: dict[str, dict], own: dict[str, str] | N
     propuesta que aprobó el operador (decisión 0.1.2: `lockdown=integrity` en la línea de arranque, una sola vez); se
     adopta sin aviso.
     `account_template(path, meta) -> bool` dice si un fichero de inicio que no estaba es la copia que `useradd` hace de
-    /etc/skel al crear una cuenta: se adopta (la cuenta nueva se dice por su lado)."""
+    /etc/skel al crear una cuenta: se adopta (la cuenta nueva se dice por su lado).
+    `snap_wrote(path, before, after) -> bool` dice si ese fichero o enlace es solo snapd poniendo, o quitando, una
+    revisión de un snap de fiar: se adopta (None: ya no está, y así se queda)."""
     own = own or {}
     skip = set(skip)
     findings, adopt = [], {}
+
+    def by_snap(path, b, a) -> bool:
+        try:
+            if snap_wrote is None or not snap_wrote(path, b, a):
+                return False
+        except Exception:  # noqa: BLE001 - sin poder saberlo, se avisa como siempre
+            return False
+        adopt[path] = None if a is None else {**a, "by_package": True}
+        return True
     for path in sorted(set(sealed) | set(now)):
         if path in skip:
             continue
@@ -1172,6 +1183,8 @@ def drift(sealed: dict[str, dict], now: dict[str, dict], own: dict[str, str] | N
             if a is not None and "link" in a and package_enabled is not None and package_enabled(path, a):
                 adopt[path] = {**a, "by_package": True}  # `apt install` de un servicio: su enlace de habilitación
                 continue
+            if by_snap(path, b, a):
+                continue
             if a is None:
                 sev, msg = "low", tr("link removed: {path}", path=fsname.shown(path))
             else:
@@ -1196,6 +1209,8 @@ def drift(sealed: dict[str, dict], now: dict[str, dict], own: dict[str, str] | N
             if mine:
                 adopt[path] = {**a, "by_proposal": True}   # lo que aprobó el operador (arx proposals)
                 continue
+        if by_snap(path, b, a):
+            continue
         ws = writers(path, (b or {}).get("at")) if writers else []
         if ws and package_wrote and a is not None and all(w.get("exe") == DPKG and w.get("via") != "fanotify" for w in ws) \
                 and package_wrote(path):

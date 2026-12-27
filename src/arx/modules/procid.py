@@ -184,7 +184,11 @@ def package_state(path: str) -> str | None:
     """«intact» (de un paquete, intacto), «foreign» (de ningún paquete), «modified» (cambiado desde que su paquete lo
     instaló) o None: no se puede probar (sin base de paquetes, sin respuesta del gestor, sin resumen guardado)."""
     try:
-        from arx.modules import provenance
+        from arx.modules import provenance, snapwrote
+        if (seller := snapwrote.program(path, wait=False)) is None:
+            return None
+        if snapwrote.trusted(seller):
+            return "intact"
         if not provenance.available():
             return None
         pkg = provenance.package_of(path)

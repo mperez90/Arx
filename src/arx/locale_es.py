@@ -16509,6 +16509,36 @@ ES = {
         '{names} protege o registra este servidor: comprueba que alguien de aquí quería quitarlo',
     "a package was removed with the package manager: whether it was still needed is your call":
         'se quitó un paquete con el gestor de paquetes: si aún hacía falta lo decides tú',
+    "snap {snap} is signed and intact, but the store has not verified the account that publishes it ({who})":
+        'el snap {snap} está firmado e intacto, pero la tienda no ha verificado la cuenta que lo publica ({who})',
+    "snap {snap} is signed by the store, but the store has not verified the account that publishes it ({who})":
+        'el snap {snap} está firmado por la tienda, pero la tienda no ha verificado la cuenta que lo publica ({who})',
+    "signed and intact: snap {snap}, published by {who}, an account the store has verified":
+        'firmado e intacto: snap {snap}, publicado por {who}, una cuenta que la tienda ha verificado',
+    "signed and intact: snap {snap}, published by {who}, accepted on this server":
+        'firmado e intacto: snap {snap}, publicado por {who}, aceptado en este servidor',
+    "snap {snap} was removed or disabled":
+        'se quitó o se desactivó el snap {snap}',
+    "only what belonged to the snap went with it; anything else that is missing has its own alert":
+        'con él se fue solo lo que era del snap; cualquier otra cosa que falte tiene su propio aviso',
+    "everything it left on the server belongs to the snap and is intact; whatever did not match has its own alert":
+        'todo lo que dejó en el servidor es del snap y está intacto; lo que no cuadró tiene su propio aviso',
+    "snap {snap}, which was already here, has something new":
+        'el snap {snap}, que ya estaba, trae algo nuevo',
+    "snap {snap} is new on this server (signed by the store, published by {who})":
+        'el snap {snap} es nuevo en este servidor (firmado por la tienda, publicado por {who})',
+    "Arx is still checking the snap it comes from":
+        'Arx aún está comprobando el snap del que sale',
+    "program {names}":
+        'programa {names}',
+    "with it came {names}":
+        'con él vino: {names}',
+    "port {names} open to the network":
+        'puerto {names} abierto a la red',
+    "{n} files in /etc":
+        '{n} ficheros en /etc',
+    "anyone can publish a snap; if this server needs it, accept it once and its next revisions are known too":
+        'cualquiera puede publicar un snap; si este servidor lo necesita, acéptalo una vez y sus revisiones siguientes también se conocen',
     "service {names}":
         'servicio {names}',
     "local port {names}":

@@ -15,7 +15,6 @@ comprobar se cuenta, sin acusar. Es una pasada: en los barridos no se repite nad
 """
 from __future__ import annotations
 
-import base64
 import hashlib
 import os
 import re
@@ -31,7 +30,6 @@ PASS = 1                    # si una versión mira más cosas, sube, y la pasada
 SET = KIND = "past_root"
 SHOWN = 6                   # programas que se nombran en el aviso; la lista entera, en `arx learn --status`
 WRITABLE = ("/tmp/", "/var/tmp/", "/dev/shm/", "/run/user/")
-SNAPD = "/var/lib/snapd"
 
 _SHELL_RE = re.compile(r"^(?:bash|sh|dash|zsh|ksh|busybox)$")
 _FPM_RE = re.compile(r"^php-fpm")
@@ -64,41 +62,17 @@ def can_look() -> bool:
 
 
 # ── de dónde sale cada programa ──────────────────────────────────────────────
-def snap_copy(path: str, mountinfo: str = "/proc/self/mountinfo", snapd: str = SNAPD, sys_block: str = "/sys/dev/block",
-              memo: dict | None = None) -> str | None:
-    """El snap del que sale la ruta: su revisión está montada, de solo lectura, desde el fichero que guarda snapd, y snapd
-    tiene la aserción firmada de ese fichero exacto (por su SHA3-384). None si no se puede probar (un snap instalado con
-    --dangerous no tiene aserción)."""
-    m = re.match(r"^((?:/var/lib/snapd)?/snap/([a-z0-9][a-z0-9_-]*)/([0-9]+))/", path)
-    if not m:
+def snap_copy(path: str, memo: dict | None = None) -> str | None:
+    """El snap firmado del que sale la ruta (`snapwrote.program`). None si no se puede probar (un snap instalado con
+    --dangerous no tiene firma)."""
+    from arx.modules import snapwrote
+    if (at := snapwrote.place(path)) is None:
         return None
-    where, name, rev = m.groups()
     memo = {} if memo is None else memo
-    key = ("snap", where)
+    key = ("snap", path)
     if key not in memo:
-        memo[key] = _snap_signed(where, name, rev, mountinfo, snapd, sys_block)
-    return name if memo[key] else None
-
-
-def _snap_signed(want: str, name: str, rev: str, mountinfo: str, snapd: str, sys_block: str) -> bool:
-    image = f"{snapd}/snaps/{name}_{rev}.snap"
-    try:
-        with open(mountinfo, encoding="utf-8", errors="replace", newline="\n") as f:
-            rows = [ln.split() for ln in f]
-        row = [r for r in rows if len(r) > 9 and r[4] == want][-1]
-        if row[row.index("-") + 1] != "squashfs" or "ro" not in row[5].split(","):
-            return False
-        with open(f"{sys_block}/{row[2]}/loop/backing_file", encoding="utf-8", newline="\n") as f:
-            if f.read().strip() != image:
-                return False
-        h = hashlib.sha3_384()
-        with open(image, "rb") as f:
-            while chunk := f.read(1 << 20):
-                h.update(chunk)
-    except (OSError, IndexError, ValueError):
-        return False
-    digest = base64.urlsafe_b64encode(h.digest()).decode("ascii").rstrip("=")
-    return os.path.exists(f"{snapd}/assertions/asserts-v0/snap-revision/{digest}")
+        memo[key] = bool(snapwrote.program(path))
+    return at.snap if memo[key] else None
 
 
 def program_of(pid: int, exe: str) -> tuple[str, str | None] | None:

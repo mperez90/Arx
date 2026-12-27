@@ -1124,8 +1124,15 @@ def _observes_finding(e: dict, out: dict, who: dict, name: str) -> dict:
                 "detail": tr("the kernel stopped {comm} (pid {pid}, uid {uid}), in the container {name}, when it tried to {what} "
                              "({n} time(s))", name=box, comm=who["comm"], pid=who["pid"], uid=who["uid"], what=who["what"],
                              n=who["n"])}
-    item = kshield._exempt_item(e, "service", kshield.X_BPFREAD) if e.get("session") is False else {}
-    return {**out, **item, "sev": "high", "detail": detail, "why": window}
+    item = {}
+    if e.get("session") is False:
+        from arx.modules import snapwrote
+        seller = snapwrote.program(str(e.get("exe") or ""))
+        item = {"set": "unit_images", "item": seller.item} if seller else \
+            kshield._exempt_item(e, "service", kshield.X_BPFREAD)
+    # la ventana solo vale para la sesión que la abre: a un servicio se le acepta
+    return {**out, **item, "sev": "high", "detail": detail,
+            "why": tr("if this server needs it: sudo arx accept <id>") if item else window}
 
 
 def _disk_finding(e: dict, out: dict, who: dict) -> dict:

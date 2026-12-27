@@ -75,7 +75,9 @@ def verdict(path: str) -> bool | None:
     binario puesto a mano en la ruta de tpm2-abrmd (sin el paquete) o uno cambiado, no. None: todavía no se sabe (la
     versión nueva de un paquete que pkgseal aún no ha comprobado, o cuyo origen aún no ha dicho el guardián)."""
     try:
-        from arx.modules import provenance
+        from arx.modules import provenance, snapwrote
+        if (seller := snapwrote.program(path, wait=False)) is not False:   # el de un snap, de un editor verificado o aceptado
+            return None if seller is None else snapwrote.trusted(seller)
         if not provenance.available():
             return False
         real = os.path.realpath(path)

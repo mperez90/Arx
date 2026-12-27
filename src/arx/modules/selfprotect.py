@@ -12080,6 +12080,7 @@ class Keeper:
                                   hibernated=req.get("hibernated"))
             reply = {"ok": True}
         elif op == "units_state" and is_service(pid):   # 0.1.2: lo aceptado en la base y lo que trae un .deb comprobado
+            from arx.modules import snapwrote
             known, progs = self.__dict__.get("known"), self.__dict__.get("programs")
             if known is not None:
                 known.told(req.get("accepted"), req.get("coming"), req.get("images"))
@@ -12087,6 +12088,7 @@ class Keeper:
                     self._units_week(req["mature"])
             if progs is not None:
                 progs.told(req.get("programs"), req.get("images"), req.get("programs_coming"))
+            snapwrote.accept(req.get("images"))
             reply = {"ok": known is not None, **({"want": progs.wanted()} if progs is not None else {})}
         elif op in ("hold_mark", "hold_family", "hold_clear") and is_service(pid):   # N4: el guardián, no sus hijos
             reply = self._hold_op(req)   # 0.1.2 · lim-kernel (L1-8)

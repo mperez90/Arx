@@ -732,6 +732,9 @@ def _script(pid: int) -> str | None:
 
 def verify_file(path: str, deep: bool = False) -> dict:
     """¿Este binario es de un paquete firmado y está intacto? No dice nada de quién lo ejecuta."""
+    from arx.modules import snapwrote
+    if got := snapwrote.verified(path):
+        return got
     if not available():
         return {"verified": False, "reason": tr("no package database to check it against")}
     pkg = package_of(path)
@@ -768,6 +771,8 @@ def verify_process(pid: int) -> dict:
     if not base["verified"]:
         return base
     pkg = base["package"]
+    if base.get("snap"):
+        return _verify_snap(pid, exe, base)
     origin_src = source_package(pkg)
     if _INTERPRETER_RE.match(os.path.basename(exe)):
         script = _script(pid)
@@ -797,6 +802,24 @@ def verify_process(pid: int) -> dict:
                 "reason": tr("a drop-in changes what {unit} runs: {path}", unit=name, path=bad[0])}
     return {**base, "unit": name, "cgroup": cg_path,
             "reason": tr("{unit} from package {pkg}, signed repository, intact", unit=name, pkg=pkg)}
+
+
+def _verify_snap(pid: int, exe: str, base: dict) -> dict:
+    """Lo que falta por probar de un programa de un snap de fiar: que lo que interpreta también lo sea, y que lo arrancó el
+    servicio de ese snap."""
+    from arx.modules import snapwrote
+    if _INTERPRETER_RE.match(os.path.basename(exe)) and not snapwrote.runs(pid, _script(pid)):
+        return {**base, "verified": False, "reason": tr("an interpreter running code that is not from any package")}
+    unit = unit_of(pid)
+    if not unit:
+        return {**base, "verified": False, "reason": tr("not started by a system service")}
+    cg_path, name = unit
+    seller, snap = snapwrote.serves(pid, name)
+    if not snapwrote.trusted(seller):
+        return {**base, "verified": False, "unit": name,
+                "reason": tr("its unit {unit} is not from any package", unit=name) if not snap else
+                tr("its unit and its binary come from different packages")}
+    return {**base, "unit": name, "cgroup": cg_path, "package": f"snap:{snap}", "snap": snap, "origin": seller.user}
 
 
 # ── señales de daño: deciden entre suspender y confinar ──────────────────────

@@ -723,7 +723,7 @@ SOFT_CALLS = {
     # lo contado del libro de accesos; sin disco sigue en memoria, y lo encontrado se avisa igual
     "modules/accessbook.py:_save",
     # lo que se junta de una instalación de paquete; sin disco sigue en memoria y, tras un arranque, se avisa por separado
-    "modules/pkgaccounts.py:_save", "modules/pkgstory.py:absorb", "modules/pkgstory.py:told",
+    "modules/pkgaccounts.py:_save", "modules/pkgstory.py:absorb", "modules/pkgstory.py:keep", "modules/pkgstory.py:told",
     # lo que se sabe de cada web (raíces de aplicación, libro de rutas, páginas); sin disco sigue en memoria y se reintenta
     "modules/webapps.py:note", "modules/webbook.py:flush", "modules/webpages.py:_save",
     # las ventanas de accesos fallidos y quién trabajaba ya con cada servicio; sin disco siguen en el barrido siguiente
