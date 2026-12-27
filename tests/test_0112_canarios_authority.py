@@ -4,6 +4,7 @@ verdad (canaryecho) los recoge de lo publicado y abre su hallazgo. Y el eco DNS 
 Cloudflare, en lotes firmados y sin guardar nombres."""
 import base64
 import hashlib
+import io
 import json
 import os
 import re
@@ -12,6 +13,7 @@ import sys
 import tempfile
 import time
 import unittest
+import urllib.error
 from datetime import datetime, timedelta, timezone
 from unittest import mock
 
@@ -69,6 +71,8 @@ class Relay:
             done = min(self.dns_done, len(payload["items"]))
             self.dns.extend(payload["items"][:done])
             return json.dumps({"ok": True, "done": done, "stored": done}).encode()
+        if path == "/network/v1/copy":     # este no saca copias (test_013_relay_copy.py)
+            raise urllib.error.HTTPError(url, 404, "no", {}, io.BytesIO(b'{"error":"not found"}'))
         raise AssertionError(path)
 
 
