@@ -1094,7 +1094,8 @@ def _units(now: float) -> None:
     _beat("units")
     _, table = _cache_now()
     nss = [p for name, ps in table.items() if name.startswith("libnss_") for p in ps]
-    fixed = [*integrity._pam_modules(), *nss, *(p for g in LIB_GLOBS for p in glob.glob(g))]
+    pam = integrity._pam_modules()
+    fixed = [*pam, *integrity._pam_modules_local(pam), *nss, *(p for g in LIB_GLOBS for p in glob.glob(g))]
     libs = {os.path.realpath(p) for p in fixed}
     libs.update(needs(*doors, *programs, *privileged, *sorted(libs)))
     # en este orden entran en la lista si no caben todos: lo que deja entrar y sus bibliotecas, delante

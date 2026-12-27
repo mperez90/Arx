@@ -287,6 +287,7 @@ BY_GROUP: dict[str, tuple[str, ...]] = {
     "nss": ("T1556",),
     "pam": ("T1556.003",),
     "pam_modules": ("T1556.003",),
+    "pam_modules_local": ("T1556.003",),
     "udev": ("T1546.017",),
     "kmod_conf": ("T1547.006",),
     "motd": ("T1037",),

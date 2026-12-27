@@ -147,12 +147,15 @@ GROUPS_0_1_2 = ("sshrc", "python_startup", "logrotate", "net_hooks", "pam_env", 
                 "gitconfig", "net_ifupdown", "sysctl_conf",
                 # las unidades de systemd que no están en /etc ni son de ningún paquete (_unit_file_paths)
                 "unit_files")
+# 0.1.3: los módulos de PAM que se compilan aquí, fuera de las carpetas de los paquetes (_pam_modules_local)
+GROUPS_0_1_3 = ("pam_modules_local",)
 GROUP_NAMES = ("authorized_keys_root", "authorized_keys_users", "sudoers", "sudoers_d", "passwd", "ld_preload",
                "cron", "systemd", "apt_sources", "apt_conf", "apt_keys", "rc_local", "shell_init", "ld_conf", "ssh_ca",
-               *GROUPS_0_1_0, *GROUPS_0_1_2)
+               *GROUPS_0_1_0, *GROUPS_0_1_2, *GROUPS_0_1_3)
 # Grupos que se vigilan desde después de la primera base por fichero (0.0.9rc3): una base de entonces no guarda
 # `meta.integrity_groups` y no los conocía. Sus ficheros no son «nuevos» al actualizar: ya estaban (piloto A).
-ADDED_AFTER_PER_FILE = frozenset({"rc_local", "shell_init", "ld_conf", "ssh_ca", *GROUPS_0_1_0, *GROUPS_0_1_2})
+ADDED_AFTER_PER_FILE = frozenset({"rc_local", "shell_init", "ld_conf", "ssh_ca", *GROUPS_0_1_0, *GROUPS_0_1_2,
+                                  *GROUPS_0_1_3})
 
 
 def known_groups(meta: dict) -> set[str]:
@@ -215,6 +218,34 @@ def _pam_modules() -> list[str]:
                 seen.add(real)
                 out.append(real)
     return out
+
+
+_PAM_LOCAL_GLOBS = ("/usr/local/lib/security/*.so", "/usr/local/lib64/security/*.so", "/usr/local/lib/*/security/*.so")
+_PAM_STACKS = ("/etc/pam.d", "/usr/lib/pam.d", "/etc/pam.conf")
+_PAM_NAMED = re.compile(r"(?<![^\s=\]])/[^\s\]#]+\.so(?=\s|$)")
+_pam_named_cache: list = [None]  # [(firma de las carpetas y sus ficheros, rutas)]
+
+
+def _pam_named() -> list[str]:
+    """Las rutas absolutas de módulos que nombra la configuración de PAM. Se vuelve a leer si cambia algún fichero."""
+    files = [p for d in _PAM_STACKS[:2] for p in _glob(f"{d}/*")] + [_PAM_STACKS[2]]
+    sign = _dirs_signature(files)
+    if _pam_named_cache[0] is None or _pam_named_cache[0][0] != sign:
+        out: set[str] = set()
+        for p in files:
+            _meta, data = _read_safely(p)
+            for line in (data or b"").decode("utf-8", errors="replace").replace("\\\n", " ").splitlines():
+                out.update(_PAM_NAMED.findall(line.partition("#")[0]))
+        _pam_named_cache[0] = (sign, sorted(out))
+    return _pam_named_cache[0][1]
+
+
+def _pam_modules_local(known=()) -> list[str]:
+    """Los módulos de PAM que no están en las carpetas de los paquetes: los de /usr/local y los que la configuración
+    nombra con su ruta."""
+    known = set(known or _pam_modules())
+    found = [*(p for g in _PAM_LOCAL_GLOBS for p in _glob(g)), *_pam_named()]
+    return sorted({r for p in found if (r := os.path.realpath(p)) not in known and os.path.exists(r)})
 
 
 def _account_homes() -> list[tuple[str, str]]:
@@ -370,7 +401,8 @@ def groups() -> dict[str, list[str]]:
         "systemd_user": _systemd_user_paths(),
         "motd": _glob("/etc/update-motd.d/*"),                    # corre como root en cada inicio de sesión
         "pam": ["/etc/pam.conf", *_glob("/etc/pam.d/*")],
-        "pam_modules": _pam_modules(),
+        "pam_modules": (packaged := _pam_modules()),
+        "pam_modules_local": _pam_modules_local(packaged),
         "udev": _glob("/etc/udev/rules.d/*"),                    # RUN+= corre una orden al aparecer un dispositivo
         "kmod_conf": ["/etc/modules", *_glob("/etc/modules-load.d/*"), *_glob("/etc/modprobe.d/*")],
         "at_jobs": [p for p in _glob("/var/spool/cron/atjobs/*") + _glob("/var/spool/at/*")

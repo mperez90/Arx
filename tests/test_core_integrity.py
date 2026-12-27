@@ -119,7 +119,7 @@ class IntegrityFileTests(unittest.TestCase):
             "authorized_keys_root", "authorized_keys_users", "sudoers", "sudoers_d", "passwd", "ld_preload", "ld_conf", "cron",
             "cron_spool", "anacron", "at_jobs", "systemd", "systemd_user", "apt_sources", "apt_keys", "rpm_repos", "rpm_keys",
             "apt_conf", "dnf_conf", "dnf_plugins", "rc_local", "rc_local_rhel", "shell_init", "shell_init_rhel",
-            "user_shell_init", "ssh_ca", "sshd_config", "nss", "pam", "pam_modules", "udev", "kmod_conf", "motd", "initramfs",
+            "user_shell_init", "ssh_ca", "sshd_config", "nss", "pam", "pam_modules", "pam_modules_local", "udev", "kmod_conf", "motd", "initramfs",
             "hosts", "audit_conf", "sshrc", "python_startup", "logrotate", "net_hooks", "pam_env", "polkit", "boot", "fstab",
             "gitconfig", "net_ifupdown", "unit_files", "boot_menu", "sysctl_conf")
         means = {"boot_menu": "linux /boot/vmlinuz root=/dev/sda1 selinux=0 apparmor=0\n",
