@@ -2100,6 +2100,15 @@ def package_transaction(pid: int, proc: str = "/proc", depth: int = 16, paths=MA
     return False
 
 
+def _this_process(e: dict) -> bool:
+    """¿El proceso del registro es este mismo? Por su pid y su comienzo, los dos del núcleo."""
+    from arx.modules import selfprotect
+    if e.get("pid") != os.getpid() or not isinstance(e.get("start"), int):
+        return False
+    st = selfprotect._stat(os.getpid())
+    return bool(st) and int(st[1]) == e["start"]
+
+
 def findings(events: list[dict]) -> list[dict]:
     """De los eventos del gate (acción «kcover») a hallazgos. Lo de userns no avisa: se cruza en privwatch."""
     from arx.modules import privwatch, selfprotect
@@ -2107,6 +2116,8 @@ def findings(events: list[dict]) -> list[dict]:
     for e in events:
         if e.get("action") != "kcover" or e.get("own"):
             continue   # H14 (campo rc3): lo del propio gate (su canario de credforge) no es un hallazgo
+        if e.get("hook") == "ptrace" and _this_process(e):
+            continue   # lo que mira de los demás quien cuenta esto, apuntado antes de que el gate lo diera de alta
         hook, who = e.get("hook"), _who(e)
         lu = e.get("loginuid")
         cls = e.get("class") or ("admin" if e.get("admin") else "unknown")

@@ -879,5 +879,40 @@ class ElPermisoConElGateDeAntes(unittest.TestCase):
         self.assertNotIn("protect unlock", why)
 
 
+class LoQueSeCuentaMientrasSigueElGateDeAntes(Unidades):
+    """Al actualizar, el guardián nuevo cuenta lo que apunta un gate que todavía es el de la versión anterior."""
+
+    RAW = "ExecStart={ path=/usr/bin/python3 ; argv[]=/usr/bin/python3 /usr/lib/arx/arx.pyz guard ; status=0/0 }"
+
+    def told(self, execs, dropins=(), foreign=(), shown=True):
+        e = {"at": 1.0, "action": "self_unit_foreign", "unit": "arx.service", "dropins": list(dropins), "execs": execs}
+        with mock.patch.object(selfprotect, "_systemd_show", lambda u, p: {"ExecStart": "x"} if shown else {}), \
+                mock.patch.object(selfprotect, "unit_foreign", lambda *a, **k: ([], list(foreign))):
+            return selfprotect.findings([e])
+
+    def test_las_ordenes_que_son_de_arx_no_se_cuentan(self):
+        self.assertEqual(self.told([self.RAW]), [])
+
+    def test_las_que_no_lo_son_si(self):
+        self.assertEqual([f["sev"] for f in self.told([self.RAW], foreign=["ExecStart=/tmp/x"])], ["crit"])
+        self.assertEqual([f["sev"] for f in self.told(["ExecReload=/bin/sleep infinity"])], ["crit"])
+        self.assertEqual([f["sev"] for f in self.told([self.RAW, "ExecReload=/bin/sleep infinity"])], ["crit"])
+        self.assertEqual([f["sev"] for f in self.told([self.RAW], shown=False)], ["crit"])   # no se sabe: se cuenta
+
+    def test_el_fichero_ajeno_se_cuenta_igual(self):
+        got = self.told([self.RAW], dropins=["/etc/systemd/system/arx.service.d/x.conf"])
+        self.assertEqual([f["sev"] for f in got], ["high"])
+        self.assertNotIn("argv[]", str(got))
+
+    def test_la_memoria_que_mira_el_propio_guardian(self):
+        from arx.modules import kguard
+        e = {"at": 1.0, "action": "kcover", "hook": "ptrace", "denied": False, "loginuid": None, "comm": "python3", "comm2": "sudo",
+             "pid": os.getpid(), "start": 77, "a": 5605, "uid": 0, "exe": "/tmp/x", "n": 1}
+        with mock.patch.object(selfprotect, "_stat", lambda pid: (1, 77)):
+            self.assertEqual(kguard.findings([dict(e)]), [])
+            self.assertEqual(len(kguard.findings([{**e, "start": 78}])), 1)          # el mismo número, otro proceso
+            self.assertEqual(len(kguard.findings([{**e, "pid": os.getpid() + 1}])), 1)
+
+
 if __name__ == "__main__":
     unittest.main()

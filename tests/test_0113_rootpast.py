@@ -205,6 +205,18 @@ class ThePass(Home):
         self.assertEqual([(e["name"].split(" ")[0], e["state"]) for e in got["items"]],
                          [("/opt/a.py", "unpackaged"), ("/usr/bin/python3.12", "inline")])
 
+    def test_the_script_of_the_package_being_configured(self):
+        from arx.modules import kguard
+        sh = {"exe": "/usr/bin/dash", "package": "dash", "package_copy": True}
+        deb, rpm = "/var/lib/dpkg/info/arx.postinst", "/var/tmp/rpm-tmp.a1B2c3"
+        self.patch(kguard, "package_transaction", lambda pid, *a, **k: pid in (5, 6, 9))
+        got = self.world({5: sh, 6: sh, 7: sh, 8: sh, 9: sh},
+                         programs={5: ("file", deb), 6: ("file", rpm), 7: ("file", deb), 8: ("file", rpm),
+                                   9: ("file", "/opt/a.sh")},
+                         states={deb: "foreign", rpm: "foreign", "/opt/a.sh": "foreign"})
+        self.assertEqual(sorted((e["name"], tuple(e["pids"])) for e in got["items"]),
+                         [("/opt/a.sh", (9,)), (deb, (7,)), (rpm, (8,))])
+
     def test_a_script_in_a_directory_anyone_can_write_to(self):
         sh = {"exe": "/usr/bin/dash", "package": "dash", "package_copy": True}
         got = self.world({5: sh}, programs={5: ("file", "/var/tmp/a.sh")}, states={"/var/tmp/a.sh": "foreign"})

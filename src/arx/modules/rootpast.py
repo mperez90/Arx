@@ -236,6 +236,8 @@ def look() -> dict:
             if not _packaged_unit(unit):
                 _add(found, _inline_name(pid, me["exe"]), "inline", pid, me, f["chain"], exe=me["exe"])
         else:
+            if _package_script(pid, path):
+                continue
             st = {"foreign": "unpackaged", "modified": "modified", "intact": ""}.get(procid.package_state(path))
             if st == "unpackaged":
                 if snap_copy(path, memo=memo):
@@ -248,6 +250,15 @@ def look() -> dict:
     _risen(found, roots)
     return {"ima": source if idx else None, "seen": len(facts), "unproven": unproven,
             "items": sorted(found.values(), key=lambda e: (e["state"] in ("unpackaged", "inline"), e["name"]))}
+
+
+def _package_script(pid: int, path: str) -> bool:
+    """El guion de un paquete mientras el gestor lo ejecuta (el postinst que arrancó a Arx): está donde lo deja el gestor
+    y desciende de él. No figura en la lista de ficheros de ningún paquete."""
+    from arx.modules import kguard, procring
+    if not (procring._SCRIPT.match(path) or procring._RPM_SCRIPT.match(path)):
+        return False
+    return kguard.package_transaction(pid)
 
 
 def _runtime_clone(pid: int, exe: str) -> bool:

@@ -4646,6 +4646,17 @@ def unit_foreign(unit: str, accepted: dict | None = None, shown: dict | None = N
     return dropins, execs
 
 
+def _execs_unread(e: dict) -> bool:
+    """¿El gate apuntó las órdenes de la unidad tal como se las dio systemd, sin leer ninguna (un gate de una versión
+    anterior, que sigue hasta su relevo), y leídas ahora son todas de Arx?"""
+    execs = [str(x) for x in e.get("execs") or []]
+    if not execs or e.get("unit") not in _identity_units() \
+            or not all(re.match(r"Exec\w+=\{ path=", x) for x in execs):
+        return False
+    shown = _systemd_show(e["unit"], ("DropInPaths", "ExecStart") + UNIT_EXEC_PROPS)
+    return bool(shown.get("ExecStart")) and not unit_foreign(e["unit"], shown=shown)[1]
+
+
 def _state_age(state: dict) -> float:
     """Segundos que la unidad lleva en su estado (StateChangeTimestampMonotonic); 0 si no se sabe."""
     us = _int(state.get("StateChangeTimestampMonotonic"))
@@ -18812,8 +18823,11 @@ def findings(events: list[dict]) -> list[dict]:
                         "why": tr("Arx's unit runs only Arx. Look at:  systemctl cat {unit}", unit=e.get("unit") or "?"),
                         "fp_key": f"self_tamper|spared|{e.get('unit')}|{','.join(map(str, e.get('pids') or []))}"})
         elif a == "self_unit_foreign":   # verificación final N3
-            parts = list(e.get("dropins") or []) + list(e.get("execs") or [])
-            out.append({"sev": "crit" if e.get("execs") else "high", "kind": "self_tamper",
+            execs = [] if _execs_unread(e) else list(e.get("execs") or [])
+            parts = list(e.get("dropins") or []) + execs
+            if not parts:
+                continue
+            out.append({"sev": "crit" if execs else "high", "kind": "self_tamper",
                         "detail": tr("{unit} carries what Arx did not put there: {what}", unit=e.get("unit") or "?",
                                      what="; ".join(parts)[:400] or "?"),
                         "why": tr("a drop-in or an Exec*= line in Arx's own unit changes how systemd runs Arx, and Arx "
