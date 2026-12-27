@@ -371,12 +371,13 @@ if [ "\$1" -eq 0 ]; then
   [ "\$rc" = 3 ] && exit 1
 fi
 if [ "\$1" -eq 0 ] && [ -d /run/systemd/system ]; then
-  rc=0; ARX_PKG_SCRIPT=1 /usr/bin/arx service uninstall >/dev/null 2>&1 || rc=\$?
+  rc=0; said=\$(ARX_PKG_SCRIPT=1 /usr/bin/arx service uninstall 2>&1) || rc=\$?
   if [ "\$rc" = 3 ]; then
     echo "arx: self-protection is on. Open it with your word first:  sudo arx protect unlock  (or: arx protect off)" >&2
     exit 1
   fi
   if [ "\$rc" = 4 ]; then
+    printf '%s\n' "\$said" | tail -n 1 >&2   # qué unidad sigue
     echo "arx: Arx's guardian did not stop and keeps running: nothing was removed. Open the window first:  sudo arx protect unlock" >&2
     exit 1
   fi
