@@ -17404,4 +17404,72 @@ ES = {
     "the kernel did not accept it: {error}": "el núcleo no la aceptó: {error}",
     "its own check did not see the answer it was waiting for": "su propia prueba no vio la respuesta que esperaba",
     "sshd does not accept passwords": "sshd no acepta contraseñas",
+    # 0.1.3 · B50: libro de accesos
+    "sshd accepted a password for {user} from {ip} that does not correspond to the stored one":
+        "sshd aceptó para {user}, desde {ip}, una contraseña que no corresponde a la guardada",
+    "from before Arx was watching": "de antes de que Arx vigilara",
+    "the connection was already open when Arx started": "la conexión ya estaba abierta cuando arrancó Arx",
+    "not a session of this server's sshd": "no es una sesión del sshd de este servidor",
+    "the process was gone before it could be looked at": "el proceso acabó antes de poder mirarlo",
+    "the clock was changed at that moment": "el reloj cambió en ese momento",
+    "the log does not carry the key's SHA256 fingerprint": "el registro no trae la huella SHA256 de la llave",
+    "the account is not one of this server's own": "la cuenta no es de este servidor",
+    "the sshd configuration depends on something the log does not say":
+        "la configuración de sshd depende de algo que el registro no dice",
+    "sshd did not answer with its configuration": "sshd no respondió con su configuración",
+    "a key file could not be read": "un fichero de llaves no se pudo leer",
+    "the home folder is not there": "la carpeta personal no está",
+    "the files changed after the login": "los ficheros cambiaron después del acceso",
+    "sshd may be running with an earlier configuration": "sshd puede estar funcionando con una configuración anterior",
+    "AuthorizedKeysCommand did not give an answer to compare":
+        "AuthorizedKeysCommand no dio una respuesta que comparar",
+    "it was seen too late to ask": "se vio demasiado tarde para preguntar",
+    "the log it comes from can be written by other programs":
+        "en el registro del que sale pueden escribir otros programas",
+    "sshd's logging is reduced or goes somewhere else": "el registro de sshd está reducido o va a otro sitio",
+    "the system log was not answering": "el registro del sistema no respondía",
+    "the system log was dropping lines, or close to it": "el registro del sistema perdía líneas, o estaba cerca",
+    "the system log no longer keeps that moment": "el registro del sistema ya no guarda ese momento",
+    "the password library was not being watched at that moment":
+        "en ese momento no se vigilaba la biblioteca de contraseñas",
+    "another module of PAM can accept that login": "otro módulo de PAM puede aceptar ese acceso",
+    "the PAM configuration of sshd could not be understood": "no se pudo interpretar la configuración PAM de sshd",
+    "the stored password is of a kind the library does not check":
+        "la contraseña guardada es de un tipo que la biblioteca no comprueba",
+    "too many at once": "demasiados a la vez",
+    "sshd let {user} in from {ip} with a key that nothing on this server authorizes ({fp})":
+        "sshd dejó entrar a {user} desde {ip} con una llave que nada en este servidor autoriza ({fp})",
+    "the key is not in the account's key files, not in AuthorizedKeysCommand and not signed by a trusted "
+    "authority: sshd itself, or what it loads, may have been changed. Close that session, check the sshd package "
+    "(arx doctor, dpkg -V openssh-server or rpm -V openssh-server) and reinstall it from the repository":
+        "la llave no está en los ficheros de llaves de la cuenta, ni la da AuthorizedKeysCommand, ni la firma una "
+        "autoridad de confianza: puede que hayan cambiado sshd o algo que carga. Cierra esa sesión, comprueba el "
+        "paquete de sshd (arx doctor, dpkg -V openssh-server o rpm -V openssh-server) y reinstálalo desde el "
+        "repositorio",
+    "a session of {user} was opened inside sshd (process {pid}) and sshd did not record any login":
+        "se abrió una sesión de {user} dentro de sshd (proceso {pid}) y sshd no anotó ningún acceso",
+    "the kernel saw the session start and the system log, which was working, has no accepted login for it: sshd, "
+    "or something loaded into it, may be letting someone in silently. Look at who is connected (who, ss -tnp), "
+    "close that session and check the sshd package":
+        "el núcleo vio empezar la sesión y el registro del sistema, que funcionaba, no tiene un acceso aceptado que "
+        "la explique: puede que sshd, o algo cargado en él, deje entrar a alguien en silencio. Mira quién está "
+        "conectado (who, ss -tnp), cierra esa sesión y comprueba el paquete de sshd",
+    "the password library never gave the result kept in /etc/shadow for that login, and nothing else in PAM can "
+    "accept it: a PAM module or sshd may have been changed to accept another password. Close that session, check "
+    "/etc/pam.d and the PAM modules against their packages, and change the account's password afterwards":
+        "la biblioteca de contraseñas no dio en ese acceso el resultado guardado en /etc/shadow, y nada más en PAM "
+        "puede aceptarlo: puede que hayan cambiado un módulo PAM o sshd para que acepte otra contraseña. Cierra esa "
+        "sesión, comprueba /etc/pam.d y los módulos PAM con sus paquetes, y cambia después la contraseña de la cuenta",
+    "keys against what sshd authorizes": "llaves con lo que autoriza sshd",
+    "sessions against the system log": "sesiones con el registro del sistema",
+    "passwords against the password library": "contraseñas con la biblioteca de contraseñas",
+    "{what}: {ok} match, {bad} do not": "{what}: {ok} cuadran, {bad} no",
+    "PAM modules that no package installed: {mods}": "módulos PAM que no instaló ningún paquete: {mods}",
+    ", {n} not checked: {why}": ", {n} sin comprobar: {why}",
+    "{what}: sshd does not accept passwords": "{what}: sshd no acepta contraseñas",
+    "not being watched now: {why}": "ahora no se vigila: {why}",
+    "no SSH login to compare yet": "todavía no hay ningún acceso por SSH que comparar",
+    "closing a login that sshd accepted could lock you out: look at the session first":
+        "cerrar un acceso que sshd aceptó podría dejarte fuera: mira antes la sesión",
+    "logins": "accesos",
 }
