@@ -17329,8 +17329,16 @@ ES = {
         'El gate no lo autorizó ({why}).',
     "Not removed yet: {names}. Arx's guardian removes them; look again in a minute with: arx recover":
         'Sin quitar todavía: {names}. Las quita el guardián de Arx; vuelve a mirar en un minuto con: arx recover',
-    'remove a version that Arx keeps of that folder, or all of them (all)':
-        'quitar una versión que Arx guarda de esa carpeta, o todas (all)',
+    'remove a version that Arx keeps of that folder, or all of them (all). Also when ZFS answers «dataset is busy» to zfs destroy or zfs rollback':
+        'quitar una versión que Arx guarda de esa carpeta, o todas (all). También cuando ZFS responde «dataset is busy» a zfs destroy o a zfs rollback',
+    'Arx is making a version right now: run it again in a minute.':
+        'Arx está haciendo una versión ahora mismo: repítelo en un minuto.',
+    'the volume that was at {m} is not mounted: its versions wait for it':
+        'el volumen que estaba en {m} no está montado: sus versiones lo esperan',
+    '; these attributes could not be put back (files): {names}':
+        '; estos atributos no se pudieron poner (ficheros): {names}',
+    'ZFS still holds a version of Arx. To let it go:  sudo zfs release {tag} {name}':
+        'ZFS sigue reteniendo una versión de Arx. Para soltarla:  sudo zfs release {tag} {name}',
     'FOLDER':
         'CARPETA',
     'VERSION':

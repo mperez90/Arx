@@ -18,8 +18,8 @@ from unittest import mock  # noqa: E402
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 sys.path.insert(0, os.path.dirname(__file__))
 
-from arx import accounts, cli  # noqa: E402
-from arx.modules import firstcopy, guard, keepguard, ransomware, recovery, selfprotect, snapkeep  # noqa: E402
+from arx import accounts, cli, config, runcmd  # noqa: E402
+from arx.modules import filecopy, firstcopy, guard, keepguard, ransomware, recovery, selfprotect, snapkeep  # noqa: E402
 from _cuentas_fake import CLI, GUARD, KEY, _Gate  # noqa: E402
 import _fakeproc  # noqa: E402,F401  (pids inventados: su /proc, simulado)
 
@@ -60,6 +60,32 @@ class ZfsHolds(unittest.TestCase):
         with mock.patch.object(snapkeep, "let_go") as z, mock.patch("arx.modules.ransomware.let_go") as r:
             guard._leaving()
         self.assertEqual((z.call_count, r.call_count), (1, 1))
+
+
+class WhatStaysHeld(unittest.TestCase):
+    """Lo que `zfs release` no pudo soltar sigue contando como retenido."""
+
+    def test_one_that_fails_does_not_keep_the_others(self):
+        with mock.patch.object(snapkeep, "_holding", {"t/a@arx-1", "t/b@arx-2"}), \
+                mock.patch.object(snapkeep, "_closed", False, create=True):
+            self.assertFalse(snapkeep.let_go(lambda a, t=0: (1, "dataset is busy") if "t/a@arx-1" in a else (0, "")))
+            self.assertEqual(snapkeep._holding, {"t/a@arx-1"})
+            self.assertTrue(snapkeep.let_go(lambda a, t=0: (1, "no such tag on this dataset")))
+
+    def test_uninstalling_lets_go_of_the_ones_left_by_another_run(self):
+        held = {"t/a@arx-20260101T000000": "1", "t/a@mia": "1", "t/b@arx-20260102T000000": "2",
+                "t/b@arx-20260103T000000": "0"}
+        asked = []
+
+        def run(argv, timeout=0):
+            if argv[1] == "list":
+                return 0, "".join(f"{n}\t{r}\n" for n, r in held.items())
+            asked.append(argv[3:])
+            return (0, "") if argv[3:] == ["t/a@arx-20260101T000000"] else (1, "dataset is busy")
+        with mock.patch.object(snapkeep.os.path, "isdir", lambda p: True), mock.patch.object(runcmd, "tool", lambda n: n):
+            self.assertEqual(snapkeep.free_all(run), ["t/b@arx-20260102T000000"])
+        self.assertEqual(asked[0], ["t/a@arx-20260101T000000", "t/b@arx-20260102T000000"])
+        self.assertFalse(any("@mia" in n for a in asked for n in a))
 
 
 class ThinVolumes(unittest.TestCase):
@@ -207,6 +233,171 @@ class TheVersionsOfAVolume(_Volumes):
         self.assertEqual(recovery.tick(["/srv/a", "/srv/b"], {}, T0 + 2 * 3600 + 60), [])     # ni un aviso
 
 
+class TwoVolumes(_Volumes):
+    """Las versiones de dos volúmenes hechas a la vez se llaman igual."""
+
+    def setUp(self):
+        super().setUp()
+        self.disks = {"/srv": {}, "/var": {}}
+        for name, f in (("existing", lambda b: dict(self.disks[b["mount"]])), ("take", self.take_on),
+                        ("drop", lambda b, n: self.disks[b["mount"]].pop(n, None) is not None)):
+            p = mock.patch.object(recovery, name, f)
+            p.start()
+            self.addCleanup(p.stop)
+
+    def back(self, root):
+        m = "/" + root.split("/")[1]
+        return {**super().back(root), "mount": m, "subvol": m}
+
+    def take_on(self, b, now, cfg=None):
+        name = recovery.PREFIX + recovery._stamp(now)
+        self.disks[b["mount"]][name] = "7"
+        return name, None
+
+    def test_asked_together_each_one_goes(self):
+        recovery.tick(["/srv/a", "/var/b"], {}, T0)
+        done = recovery.drop_asked([{"root": "/srv/a", "name": "all"}, {"root": "/var/b", "name": "all"}])
+        self.assertEqual((len(done), self.disks), (2, {"/srv": {}, "/var": {}}))
+        self.assertEqual((self.names("/srv/a"), self.names("/var/b")), ([], []))
+
+
+class OneAtATime(_Volumes):
+    def test_asked_while_one_is_being_made_it_waits_its_turn(self):
+        got = []
+
+        def take(b, now, cfg=None):
+            got.append(recovery.drop_asked([{"root": "/srv/a", "name": "all"}]))
+            return self.take(b, now)
+        with mock.patch.object(recovery, "take", take):
+            recovery.tick(["/srv/a"], {}, T0)
+        self.assertEqual((got, self.names("/srv/a")), ([None], sorted(self.disk)))
+
+    @unittest.skipIf(config.fcntl is None, "sin flock")
+    def test_another_process_with_them_is_waited_for(self):
+        with config.locked("recovery"):
+            pass
+        with open(config._lock_path(config.state_dir(), "recovery"), "rb") as f, \
+                mock.patch.object(recovery, "DROP_LOCK_S", 0.05), mock.patch.object(recovery, "TICK_LOCK_S", 0.05), \
+                mock.patch.object(selfprotect, "ask_gate", lambda *_a, **_k: None):
+            config.fcntl.flock(f, config.fcntl.LOCK_EX)
+            self.assertEqual(recovery.ask_drop("/srv/a", "all"), recovery.BUSY)
+            self.assertEqual((recovery.tick(["/srv/a"], {}, T0), self.taken), ([], []))
+        self.assertEqual(recovery.tick(["/srv/a"], {}, T0), [])
+        self.assertEqual(self.taken, ["/srv/a"])
+
+    def test_what_could_not_be_removed_yet_is_not_forgotten(self):
+        recovery.tick(["/srv/a"], {}, T0)
+        self.addCleanup(recovery._owed.clear)
+        self.addCleanup(recovery._ask.__setitem__, 0, recovery._ask[0])
+        recovery._ask[0] = True
+        with mock.patch.object(selfprotect, "ask_gate", lambda *_a, **_k: None):
+            recovery._drops()
+        self.assertTrue(recovery._ask[0])                          # el gate no contestó: se vuelve a preguntar
+        answer = {"ok": True, "drops": [{"root": "/srv/a", "name": "all"}]}
+        with mock.patch.object(selfprotect, "ask_gate", lambda *_a, **_k: answer), \
+                mock.patch.object(recovery, "drop_asked", lambda asks: None):
+            recovery._drops()
+        self.assertEqual((recovery._ask[0], recovery._owed), (False, answer["drops"]))
+        recovery._drops()
+        self.assertEqual((recovery._owed, self.disk), ([], {}))
+
+
+class WhenTheVolumeIsNotThere(_Volumes):
+    """Un disco que no arrancó, un `umount` o un `zpool export`: la carpeta es la del volumen de encima."""
+
+    def setUp(self):
+        super().setUp()
+        self.root = os.path.join(os.path.realpath(self.tmp), "vol")
+        os.mkdir(self.root)
+        self.table = [{"mount": "/"}, {"mount": self.root}]
+        self.at = self.root
+        p = mock.patch.object(recovery, "mounts", lambda: self.table)
+        p.start()
+        self.addCleanup(p.stop)
+
+    def back(self, root):
+        return {**super().back(root), "mount": self.at, "subvol": self.at}
+
+    def gone(self):
+        self.table, self.at, self.fs, self.disk = [{"mount": "/"}], "/", "otro", {}
+
+    def test_its_versions_wait_for_it(self):
+        recovery.tick([self.root], {}, T0)
+        kept, had = dict(self.disk), self.names(self.root)
+        self.gone()
+        for t in (60, 3600, 40 * DAY):                             # vacía, no hay nada nuevo que guardar
+            self.assertEqual(recovery.tick([self.root], {}, T0 + t), [])
+        self.assertEqual((self.names(self.root), self.disk, self.dropped), (had, {}, []))
+        self.assertIn(self.root, recovery._load()["roots"][self.root]["error"])
+        self.table, self.at, self.fs, self.disk = [{"mount": "/"}, {"mount": self.root}], self.root, "uno", kept
+        self.assertEqual(recovery.tick([self.root], {}, T0 + 41 * DAY), [])
+        self.assertIsNone(recovery._load()["roots"][self.root].get("error"))
+        self.assertIn(self.names(self.root)[-1], self.disk)
+
+    def test_if_the_data_live_there_now_they_have_their_versions(self):
+        recovery.tick([self.root], {}, T0)
+        self.gone()
+        Path(self.root, "a").write_text("a")
+        recovery.tick([self.root], {}, T0 + 60)
+        self.assertEqual(self.disk, {})
+        recovery.tick([self.root], {}, T0 + 60 + DAY)
+        self.assertEqual(self.names(self.root), sorted(self.disk))
+        self.assertEqual(len(self.disk), 1)
+
+
+class TheNameOfAVolume(unittest.TestCase):
+    """Un volumen de LVM que cambia de nombre estando montado."""
+
+    def thin(self, **lvs):
+        return mock.patch.object(snapkeep, "thin", lambda run, vg: {
+            n.replace("_", "-"): {"id": i, "origin": o, "ro": True} for n, (i, o) in lvs.items()})
+
+    def test_its_device_is_the_one_it_has_now(self):
+        with tempfile.TemporaryDirectory() as d:
+            n = os.stat(d).st_dev
+            dm = os.path.join(d, f"{os.major(n)}:{os.minor(n)}", "dm")
+            self.assertEqual(recovery._lv_device(d, "/dev/mapper/vg-datos", d), "/dev/mapper/vg-datos")
+            os.makedirs(dm)
+            Path(dm, "name").write_text("vg-otro\n")
+            self.assertEqual(recovery._lv_device(d, "/dev/mapper/vg-datos", d), "/dev/mapper/vg-otro")
+
+    def test_with_another_name_it_is_not_that_they_are_gone(self):
+        b = {"root": "/srv", "kind": "lvm-thin", "vg": "vg", "lv": "datos", "mount": "/srv"}
+        with self.thin(otro=("1", "p"), arx_20260101T000000=("2", "otro")):
+            self.assertIsNone(recovery.existing(b))
+            self.assertEqual(recovery.existing({**b, "lv": "otro"}), {"arx-20260101T000000": "2r"})
+
+    def test_of_another_volume_that_was_removed_they_are_not_taken_as_its_own(self):
+        b = {"root": "/srv", "kind": "lvm-thin", "vg": "vg", "lv": "datos", "mount": "/srv"}
+        state = {"roots": {"/srv": {"versions": [{"name": "arx-20260102T000000"}]}}}
+        with self.thin(datos=("1", ""), arx_20260101T000000=("2", ""), arx_20260102T000000=("3", "")), \
+                mock.patch.object(recovery, "_load", lambda: state):
+            self.assertEqual(set(recovery.existing(b)), {"arx-20260102T000000"})
+
+    def test_if_lvm_does_not_answer_it_is_still_the_same(self):
+        table = [{"mount": "/srv", "fstype": "ext4", "source": "/dev/mapper/vg-datos"}]
+        with mock.patch.object(recovery, "_run", lambda *a, **k: (127, "TimeoutExpired")), \
+                mock.patch.object(recovery, "_is_lvm", lambda d: True), mock.patch.object(recovery, "mount_of", lambda r, t: t[0]):
+            b = recovery.backend_for("/srv", {}, table, which=lambda n: n)
+        self.assertTrue(b["unsure"])
+        self.assertEqual(recovery._settled_backend(b, {"kind": "lvm-thin", "vg": "vg", "lv": "datos"})["lv"], "datos")
+        self.assertEqual(recovery._settled_backend(b, None)["kind"], "copies")
+
+    def test_the_versions_of_before_the_change_still_count(self):
+        b = {"root": "/srv", "kind": "copies"}
+        with mock.patch.object(recovery, "fs_id", lambda b: "ext4|/dev/b|=9"), \
+                mock.patch.object(recovery, "_old_fs_id", lambda b: "ext4|/dev/b|/"):
+            self.assertTrue(recovery._same_fs("ext4|/dev/a|=9", b))
+            self.assertTrue(recovery._same_fs("ext4|/dev/b|/", b))
+            for was in (None, "", "ext4|/dev/a|=8", "xfs|/dev/b|=9", "ext4|/dev/a|/"):
+                self.assertFalse(recovery._same_fs(was, b), was)
+
+    def test_a_name_with_a_date_that_does_not_exist_is_of_someone_else(self):
+        self.assertTrue(recovery._dated("arx-20261231T235959"))
+        for n in ("arx-20261399T000000", "arx-20260230T000000", "arx-x", ""):
+            self.assertFalse(recovery._dated(n), n)
+
+
 class ThinVersions(_Volumes):
     KIND = "lvm-thin"
 
@@ -321,6 +512,11 @@ class TheCommand(unittest.TestCase):
         self.assertEqual(rc, 1)
         self.assertIn("arx-2", out)
 
+    def test_while_one_is_being_made_it_says_to_run_it_again(self):
+        rc, out, have = self.go(["arx-1"], why=recovery.BUSY)
+        self.assertEqual((rc, have), (1, ["arx-1"]))
+        self.assertIn("minuto", out)
+
     def test_not_authorized_changes_nothing(self):
         self.assertEqual(self.go(["arx-1"], allowed=False)[::2], (1, ["arx-1"]))
         self.assertEqual(self.go(["arx-1"], why="grant")[::2], (1, ["arx-1"]))
@@ -366,6 +562,19 @@ class WhereTheyAre(unittest.TestCase):
         self.mount()
         self.assertEqual([g["path"] for g in self.r.look()], ["/srv/.arx-snapshots"])
         self.assertEqual(self.r.keys(), [])
+
+    def test_more_than_fit_the_ones_of_before_stay(self):
+        most = keepguard.bpflsm.SEC_MAP_SPECS["keep"][2]
+        copies = ((5, 1, 0), None)
+        found = {copies[0]: {"fsid": None, "path": "copias"}}
+        self.r.have = dict(found)
+        found.update({(256, 100 + i, 5): {"fsid": str(i), "path": f"/n{i}"} for i in range(most)})
+        old = [(256, 100 + i, 5) for i in range(most - 9, most)]
+        self.r.have.update({k: found[k] for k in old})
+        fit = self.r._fit(found)
+        self.assertLessEqual(len(fit) + len({k[1] for k in fit}), most)
+        self.assertGreater(len(fit), most // 2 - 2)
+        self.assertLessEqual({copies[0], *old}, set(fit))
 
     def test_with_nothing_changed_it_is_not_looked_at_again(self):
         self.mount(("/srv", "/"))
@@ -500,6 +709,25 @@ class JustBeforeTheChange(unittest.TestCase):
         self.assertEqual((self.told, self.kept(f)), ([(efd, True)], []))       # una sola respuesta, y nada a medias
         self.assertEqual(firstcopy._entries(), [])
 
+    def test_the_loop_wakes_when_the_wait_is_over(self):
+        self.assertIsNone(self.first.due())
+        with self.first.lock:
+            self.first.waiting[901] = (time.monotonic() + 0.2, False)
+            self.first.waiting[902] = (time.monotonic() + 9, False)
+            self.first.waiting[903] = (time.monotonic() - 9, True)          # a ese ya se le contestó
+        self.assertAlmostEqual(self.first.due(), 0.2, delta=0.1)
+        self.first.waiting.clear()
+
+    def test_what_was_saved_and_is_no_longer_there_is_saved_again(self):
+        self.first.reader(self.ME, 1, str(self.docs))
+        f = self.file("a.pdf")
+        self.opens(f)
+        for m in firstcopy.rows()[str(f)]:
+            os.unlink(m["src"])
+            os.unlink(m["src"] + ".json")
+        self.opens(f)
+        self.assertEqual(self.kept(f), [f.read_bytes()])
+
     def test_the_marks_go_with_the_suspicion(self):
         now = time.monotonic()
         self.first.reader(self.ME, 1, str(self.docs), now)
@@ -541,6 +769,109 @@ class JustBeforeTheChange(unittest.TestCase):
         self.assertEqual(firstcopy.pick(rows, 505.0, 505.0)["at"], 510.0)
         self.assertEqual(firstcopy.pick(rows, 0, 900.0)["at"], 510.0)
         self.assertIsNone(firstcopy.pick(rows, 600.0, 505.0))
+
+
+class AsItWas(unittest.TestCase):
+    """Un fichero recuperado vuelve con sus huecos, su ACL y sus etiquetas; lo que no se pueda poner se dice."""
+
+    def setUp(self):
+        self.tmp = os.path.realpath(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.src, self.dest = os.path.join(self.tmp, "src"), os.path.join(self.tmp, "dest")
+        self.xattr = {}                                    # los del destino
+        self.no = set()                                    # los que ese sistema no admite
+
+        def put(_fd, n, v):
+            if n in self.no:
+                raise OSError(95, "no")
+            self.xattr[n] = v
+        for name, f in (("listxattr", lambda fd: list(self.xattr)), ("getxattr", lambda fd, n: self.xattr[n]),
+                        ("setxattr", put), ("removexattr", lambda fd, n: self.xattr.pop(n))):
+            p = mock.patch.object(filecopy.os, name, f, create=True)
+            p.start()
+            self.addCleanup(p.stop)
+
+    def back(self, attrs, mode=0o640):
+        Path(self.src).write_bytes(b"x")
+        left = {}
+        self.assertTrue(recovery._restore_one(self.src, {"mode": mode, "uid": os.getuid(), "gid": os.getgid(),
+                                                         "mtime_ns": 1, "attrs": filecopy.packed(attrs)}, self.dest, left))
+        return left
+
+    def acl(self, group, mask):
+        rows = ((1, 6, 0xffffffff), (2, 6, 1000), (4, group, 0xffffffff), (16, mask, 0xffffffff), (32, 0, 0xffffffff))
+        return b"\x02\0\0\0" + b"".join(filecopy.struct.pack("<HHI", *r) for r in rows)
+
+    def test_the_holes_are_still_holes(self):
+        with open(self.src, "wb") as f:
+            f.write(b"a" * 4096)
+            f.seek(24 << 20)
+            f.write(b"b" * 5000)
+            f.truncate(48 << 20)
+        for still in (False, True):
+            with self.subTest(still=still), open(self.src, "rb") as s, open(self.dest, "wb") as d:
+                self.assertTrue(filecopy.data(s.fileno(), d.fileno(), still))
+                if os.fstat(s.fileno()).st_blocks * 512 < 40 << 20:           # aquí hay huecos
+                    self.assertLess(os.fstat(d.fileno()).st_blocks * 512, 10 << 20)
+            self.assertEqual(Path(self.dest).read_bytes(), Path(self.src).read_bytes())
+
+    def test_its_attributes_come_back(self):
+        want = {"system.posix_acl_access": self.acl(4, 6), "security.selinux": b"system_u:object_r:etc_t:s0\0",
+                "user.nota": b"\0\xff", "trusted.x": b""}
+        self.assertEqual((self.back(want), self.xattr), ({}, want))
+
+    def test_what_cannot_be_put_is_said_and_the_file_is_there(self):
+        self.no = {"trusted.x", "system.posix_acl_access"}
+        left = self.back({"trusted.x": b"1", "user.a": b"1", "security.capability": b"c", "security.evm": b"f",
+                          "system.posix_acl_access": self.acl(4, 6)}, 0o4660)
+        self.assertEqual(left, {n: 1 for n in ("trusted.x", "security.capability", "system.posix_acl_access", "setuid/setgid")})
+        self.assertEqual(self.xattr, {"user.a": b"1"})
+        self.assertEqual(os.stat(self.dest).st_mode & 0o7777, 0o640)      # sin la ACL, el grupo no gana lo de su máscara
+        self.assertIn("trusted.x (1)", recovery.summary_text({"ok": True, "restored": 1, "missing": 0, "attrs": left}))
+
+    def test_one_inherited_from_the_folder_is_not_left(self):
+        self.xattr = {"system.posix_acl_access": self.acl(7, 7)}
+        self.assertEqual((self.back({}), self.xattr), ({}, {}))
+
+    def test_what_does_not_fit_keeps_its_name(self):
+        big = filecopy.unpacked(filecopy.packed({"user.big": b"x" * 9000, "security.selinux": b"etc_t"}, 1000))
+        self.assertEqual(big, {"user.big": None, "security.selinux": b"etc_t"})
+        self.assertEqual(self.back(big), {"user.big": 1})
+
+    def test_if_the_near_one_does_not_open_the_hourly_one_is_used(self):
+        docs = os.path.join(self.tmp, "docs")
+        view = os.path.join(self.tmp, "view")
+        os.mkdir(docs)
+        os.mkdir(view)
+        f = os.path.join(docs, "a.pdf")
+        Path(f).write_bytes(b"cifrado")
+        Path(view, "a.pdf").write_bytes(b"bueno")
+        now = time.time()
+
+        class View:
+            def __init__(self, *_a):
+                pass
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_a):
+                return None
+
+            def source(self, _p):
+                return os.path.join(view, "a.pdf"), None
+        state = {"roots": {docs: {"fs": "uno", "versions": [{"name": "arx-20260101T000000", "at": now - 99, "started": now - 99}]}}}
+        os.symlink(f, os.path.join(self.tmp, "near"))             # está, y no se deja abrir
+        near = {f: [{"at": now - 5, "src": os.path.join(self.tmp, "near"), "mode": 0o600}]}
+        with mock.patch.object(ransomware, "touched", lambda _r: {"paths": [f], "since": now - 10}), \
+                mock.patch.object(recovery, "backend_for", lambda *_a: {"root": docs, "kind": "btrfs"}), \
+                mock.patch.object(recovery, "_load", lambda: state), mock.patch.object(recovery, "fs_id", lambda b: "uno"), \
+                mock.patch.object(recovery, "existing", lambda b: {"arx-20260101T000000": "1"}), \
+                mock.patch.object(recovery, "_View", View), mock.patch.object(firstcopy, "rows", lambda: near), \
+                mock.patch.object(recovery, "evidence_dir", lambda *_a: self.tmp), \
+                mock.patch.object(recovery, "_to_evidence", lambda p, *_a: os.unlink(p) is None):
+            res = recovery.recover("ab12", {"touched": "x"}, {}, [docs])
+        self.assertEqual((res["restored"], Path(f).read_bytes()), (1, b"bueno"), res)
 
 
 @unittest.skipUnless(sys.platform.startswith("linux") and os.geteuid() == 0, "marcas de fanotify: root en Linux")

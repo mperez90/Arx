@@ -219,7 +219,6 @@ COPIES_DIR = "recovery"            # en el directorio de estado
 STATE = "recovery.json"
 FS_INFO = 0x8400941F               # BTRFS_IOC_FS_INFO: 1024 bytes, el fsid en 16-32
 SYS_BTRFS = "/sys/fs/btrfs"        # una carpeta por cada sistema btrfs montado, en cualquier espacio de montajes
-MAX_ROOTS = 90                     # del mapa (128): cada raíz ocupa una entrada, y cada disco otra
 
 
 def _btrfs_id(fd: int) -> str | None:
@@ -267,11 +266,21 @@ class Roots:
                 found.setdefault(key, at)
             else:
                 gone.append(at)
-        self.have = dict(list(found.items())[:MAX_ROOTS])
+        self.have = self._fit(found)
         self.sign, self._table = sign, table
         return gone
 
     _table = None
+
+    def _fit(self, found: dict[tuple, dict]) -> dict[tuple, dict]:
+        """Las que caben en el mapa del núcleo, donde cada raíz ocupa una entrada y cada disco otra: las copias, las que ya se
+        guardaban y las nuevas, en ese orden."""
+        out, devs, most = {}, set(), bpflsm.SEC_MAP_SPECS["keep"][2]
+        for key in sorted(found, key=lambda k: (found[k]["fsid"] is not None, k not in self.have)):
+            if len(out) + len(devs) + 1 + (key[1] not in devs) <= most:
+                out[key] = found[key]
+                devs.add(key[1])
+        return out
 
     @staticmethod
     def _stat(path: str, whole: bool = False):

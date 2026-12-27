@@ -24,14 +24,14 @@ import threading
 import time
 
 from arx import config
-from arx.modules import fanfd, treeops
+from arx.modules import fanfd, filecopy, treeops
 
 DIR = "first"
 WAIT_S = 0.25                    # lo más que espera una apertura
 READER_S, DESTROYER_S = 15.0, 120.0   # lo que dura la sospecha desde lo último que hizo: leer un cebo, destruir un documento
 DIRS_MAX, READER_DIRS = 32, 4    # carpetas marcadas a la vez por sospechoso, y por quien solo leyó un cebo
 SUSPECTS_MAX = 64
-FILE_MAX = 64 << 20              # sin reflink; con él, no hay tope por fichero
+FILE_MAX = 64 << 20              # sin reflink; con él, el tope es el de cada proceso (PROC_BYTES)
 PROC_BYTES, PROC_FILES = 512 << 20, 500          # por proceso
 MINUTE_BYTES = 1 << 30                           # entre todos, por minuto
 SHARE = 0.10                     # del presupuesto de las copias
@@ -82,7 +82,7 @@ class First:
         self.dirs: set[str] = set()              # carpetas marcadas
         self.last = float("-inf")                # cuándo se quitó la última marca: puede quedar algo suyo en la cola
         self.waiting: dict[int, list] = {}       # descriptor del evento → [plazo, ¿contestado ya, sin esperar al hilo?]
-        self.saved: dict[tuple, float] = {}      # (dev, ino, tamaño, fecha) ya guardado
+        self.saved: dict[tuple, str] = {}        # (dev, ino, tamaño, fecha) → dónde se guardó (la poda lo quita)
         self.counts = {"saved": 0, "late": 0, "full": 0, "big": 0, "error": 0}
         self.lock = threading.Lock()
         self.jobs: queue.Queue = queue.Queue()
@@ -153,6 +153,15 @@ class First:
     def busy(self) -> bool:
         """¿Hay algo que mirar en cada vuelta (`tick`)?"""
         return bool(self.dirs or self.waiting or self.suspects)
+
+    def due(self) -> float | None:
+        """Los segundos que faltan para contestar a lo que espera; None si no espera nada. El bucle no duerme más que eso:
+        con el disco parado, nadie más lo despierta."""
+        if not self.waiting:
+            return None
+        with self.lock:
+            ends = [t for t, late in self.waiting.values() if not late]
+        return max(0.0, min(ends) - time.monotonic()) + 0.001 if ends else None
 
     def lately(self) -> bool:
         """¿Puede venir de estas marcas una apertura? Si no, es de un fichero sensible."""
@@ -315,7 +324,7 @@ class First:
         if path.startswith(str(config.state_dir()) + "/"):
             return
         key = (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)
-        if key in self.saved:
+        if key in self.saved and os.path.lexists(self.saved[key]):
             return
         if ransomware.destroyed_head(path, os.pread(fd, ransomware.HEAD_BYTES, 0)) is True:
             return                               # ya no es el original
@@ -335,7 +344,8 @@ class First:
                 self.counts[why] += 1
                 return
             meta = {"path": path, "at": at, "pid": pid, "size": st.st_size, "mode": st.st_mode & 0o7777, "uid": st.st_uid,
-                    "gid": st.st_gid, "mtime_ns": st.st_mtime_ns}
+                    "gid": st.st_gid, "mtime_ns": st.st_mtime_ns,
+                    "attrs": filecopy.packed(filecopy.read(fd))}
             with open(f"{out}.json", "x", encoding="utf-8") as f:
                 os.fchmod(f.fileno(), recovery.COPY_MODE)
                 json.dump(meta, f)
@@ -346,7 +356,7 @@ class First:
                 treeops.remove(out)
         if len(self.saved) > 4096:
             self.saved.clear()
-        self.saved[key] = at
+        self.saved[key] = str(out)
         s["bytes"] += st.st_size
         s["files"] += 1
         self.minute_bytes += st.st_size
@@ -361,14 +371,8 @@ class First:
         except OSError:
             if size > FILE_MAX:
                 return "big"
-            at = 0
-            while at < size:
-                if time.monotonic() > until:
-                    return "late"
-                chunk = os.pread(fd, 1 << 20, at)
-                if not chunk:
-                    break
-                at += os.write(dfd, chunk)
+            if not filecopy.data(fd, dfd, late=lambda: time.monotonic() > until):
+                return "late"
         with self.lock:
             return "late" if self.waiting[efd][1] else None      # contestado a mitad: pudo cambiar mientras se copiaba
 

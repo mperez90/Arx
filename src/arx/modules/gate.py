@@ -2968,7 +2968,11 @@ class Gate:
         fds = [self.fd] + [f for f in (bait, self.wake_fd, told) if f >= 0]
         first = self.first
         aside = first.left() if first is not None else []
-        r = (select.select(fds, [], [], 0) if aside else select.select(fds, [], [], POLL_MS / 1000))[0]
+        due = 0 if aside else first.due() if first is not None else None      # lo que espera a que se guarde un fichero
+        if due is not None and due < POLL_MS / 1000:
+            r = select.select(fds, [], [], due)[0]
+        else:
+            r = select.select(fds, [], [], POLL_MS / 1000)[0]
         if told >= 0 and told in r:    # el primer repaso, o zonas nuevas: lo recoge run_service
             rounds.drain(told)
         if self.wake_fd >= 0 and self.wake_fd in r:

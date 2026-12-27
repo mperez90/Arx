@@ -46,7 +46,7 @@ from pathlib import Path
 
 from arx import config, fswalk, runcmd
 from arx.i18n import tr
-from arx.modules import firstcopy, fusefence, snapkeep
+from arx.modules import filecopy, firstcopy, fusefence, snapkeep
 from arx.textio import textlines
 from arx.modules import treeops
 
@@ -71,6 +71,9 @@ RECOUNT_S = 86400               # lo que ocupan las copias, contado otra vez com
 THIN_FULL = 80.0
 CMD_TIMEOUT_S = 120
 OWN_FSID = ("btrfs", "zfs", "ext4", "ext3")      # sistemas cuyo f_fsid va escrito en el disco
+AWAY_S = 86400                  # lo que se espera a un volumen que no está montado, si en su carpeta aparecen ficheros
+TICK_LOCK_S = 60.0              # lo que espera una vuelta a que otro proceso suelte las versiones
+DROP_LOCK_S = 5.0               # y lo que espera una petición de quitarlas
 NUDGE_S = 30.0                 # entre dos vueltas adelantadas, como mínimo
 SAFETY_S = 2.0                 # una versión hecha en los 2 s antes del primer fichero cifrado no cuenta
 FICLONE = 0x40049409
@@ -171,6 +174,18 @@ def _is_lvm(source: str, sys_block: str = "/sys/block") -> bool:
         return False
 
 
+def _lv_device(root: str, source: str, sys_dev: str = "/sys/dev/block") -> str:
+    """El dispositivo de un volumen con su nombre de ahora: en la tabla de montajes sigue el que tenía al montarlo, y con
+    `lvrename` o `vgrename` ese ya no existe."""
+    try:
+        n = os.stat(root).st_dev
+        with open(os.path.join(sys_dev, f"{os.major(n)}:{os.minor(n)}", "dm", "name"), encoding="ascii", newline="\n") as f:
+            name = f.read().strip()
+    except (OSError, ValueError):
+        return source
+    return f"/dev/mapper/{name}" if name and "/" not in name else source
+
+
 _backends: dict = {}
 BACKEND_TTL_S = 6 * 3600
 
@@ -185,8 +200,21 @@ def _backend_cached(root: str, cfg: dict | None, now: float) -> dict:
     if hit and now - hit[0] < BACKEND_TTL_S:
         return hit[1]
     b = backend_for(root, cfg, table)
-    _backends[key] = (now, b)
+    if not b.get("unsure"):
+        _backends[key] = (now, b)
     return b
+
+
+def _look_again(root: str, cfg: dict | None, now: float) -> dict:
+    """Vuelve a detectarlo: el volumen ya no se llama como se apuntó."""
+    for key in [k for k in _backends if k[0] == root]:
+        del _backends[key]
+    return _backend_cached(root, cfg, now)
+
+
+def _settled_backend(b: dict, back: dict | None) -> dict:
+    """Si LVM no contestó no se sabe qué volumen es: sigue siendo el apuntado, y no uno sin instantáneas."""
+    return {**b, **back} if b.get("unsure") and (back or {}).get("kind") == "lvm-thin" else b
 
 
 def backend_for(root: str, cfg: dict | None = None, table: list[dict] | None = None, which=None) -> dict:
@@ -204,14 +232,16 @@ def backend_for(root: str, cfg: dict | None = None, table: list[dict] | None = N
             return {**out, "kind": "btrfs", "subvol": sub}
     if m["fstype"] == "zfs" and which("zfs"):
         return {**out, "kind": "zfs", "dataset": m["source"]}
-    if m["fstype"] in ("ext4", "xfs", "ext3") and m["source"].startswith("/dev/") and _is_lvm(m["source"]) \
-            and which("lvs"):
+    dev = _lv_device(root, m["source"]) if m["fstype"] in ("ext4", "xfs", "ext3") else ""
+    if dev.startswith("/dev/") and _is_lvm(dev) and which("lvs"):
         rc, txt = _run(["lvs", "--noheadings", "--separator", "|", "-o", "lv_attr,vg_name,lv_name,pool_lv",
-                        m["source"]], timeout=20)
+                        dev], timeout=20)
         parts = txt.strip().split("|") if rc == 0 else []
         if len(parts) == 4 and parts[0].strip().startswith("V") and parts[3].strip():
             return {**out, "kind": "lvm-thin", "vg": parts[1].strip(), "lv": parts[2].strip(),
                     "pool": parts[3].strip()}
+        if rc != 0:
+            out["unsure"] = True
     if s["copies"]:
         return {**out, "kind": "copies"}
     return {**out, "kind": None, "why": tr("no snapshot filesystem and copies are off")}
@@ -223,6 +253,14 @@ def _rootkey(root: str) -> str:
 
 def _stamp(now: float) -> str:
     return time.strftime("%Y%m%dT%H%M%S", time.gmtime(now))
+
+
+def _dated(name: str) -> bool:
+    """¿Es el nombre de una versión de Arx? Con una fecha que exista: `arx-20261399T000000` lo puso otro."""
+    try:
+        return bool(_name_re.match(name)) and _at(name) > 0
+    except (ValueError, OverflowError):
+        return False
 
 
 # ── hacer y borrar versiones ─────────────────────────────────────────────────
@@ -270,7 +308,7 @@ def take(b: dict, now: float, cfg: dict | None = None) -> tuple[str | None, str 
 
 def drop(b: dict, name: str) -> bool:
     kind = b.get("kind")
-    if not _name_re.match(name):
+    if not _dated(name):
         return False
     if kind == "btrfs":
         try:
@@ -296,13 +334,13 @@ def existing(b: dict):
     kind = b.get("kind")
     try:
         if kind == "btrfs":
-            return {n: i for n, i in snapkeep.listed(_snap_dir(b)).items() if _name_re.match(n)}
+            return {n: i for n, i in snapkeep.listed(_snap_dir(b)).items() if _dated(n)}
         if kind == "zfs":
             return {n: i for n, i in snapkeep.listed(os.path.join(b["mount"], ".zfs", "snapshot")).items()
-                    if _name_re.match(n)}
+                    if _dated(n)}
         if kind == "copies":
             base = _copies_root() / _rootkey(b["root"])
-            return {n for n in os.listdir(base) if _name_re.match(n)
+            return {n for n in os.listdir(base) if _dated(n)
                     and ((base / n / INDEX_DB).is_file() or (base / n / "index.json").is_file())}
     except FileNotFoundError:
         return set()   # el directorio de versiones ya no está: de verdad no queda ninguna
@@ -310,9 +348,13 @@ def existing(b: dict):
         return None
     if kind == "lvm-thin":
         lvs = snapkeep.thin(_run, b["vg"])
-        # de otro volumen del grupo no es una versión de este; sin origen (se quitó el volumen), puede serlo
-        return None if lvs is None else {n: f"{v['id']}{'r' if v['ro'] else 'w'}" for n, v in lvs.items()
-                                         if _name_re.match(n) and v["origin"] in (b["lv"], "")}
+        if lvs is None or b["lv"] not in lvs:       # el volumen se llama ahora de otra manera (lvrename)
+            return None
+        # de otro volumen del grupo no es una versión de este; sin origen (se quitó el suyo), solo si se apuntó como suya
+        noted = {v["name"] for v in (_load()["roots"].get(b["root"]) or {}).get("versions") or []} \
+            if any(not v["origin"] for v in lvs.values()) else ()
+        return {n: f"{v['id']}{'r' if v['ro'] else 'w'}" for n, v in lvs.items()
+                if _dated(n) and (v["origin"] == b["lv"] or (not v["origin"] and n in noted))}
     return set()
 
 
@@ -338,6 +380,16 @@ def _old_fs_id(b: dict) -> str:
         return ""
 
 
+def _same_fs(was: str | None, b: dict) -> bool:
+    """¿Es el sistema de ficheros que se apuntó? El número que él guarda basta: el nombre del dispositivo cambia al arrancar
+    con otro disco, y con `lvrename`."""
+    ident = fs_id(b)
+    if not was or was in (ident, _old_fs_id(b)):
+        return bool(was)
+    num = was.rpartition("|")[2]
+    return num.startswith("=") and num == ident.rpartition("|")[2] and was.partition("|")[0] == ident.partition("|")[0]
+
+
 def keep(names_at: list[tuple[str, float]], now: float, until: dict[str, float] | None = None) -> set[str]:
     """Las que se quedan: las KEEP_HOURLY más recientes y la primera de cada uno de los últimos KEEP_DAILY días. Una que
     siguió valiendo sin cambios (`until`: hasta cuándo) cuenta en todos los días en que valió."""
@@ -355,17 +407,27 @@ def keep(names_at: list[tuple[str, float]], now: float, until: dict[str, float] 
 
 
 # ── copias protegidas ────────────────────────────────────────────────────────
-def _reflink_or_copy(src_fd: int, dst_fd: int) -> None:
+def _reflink_or_copy(src_fd: int, dst_fd: int, still: bool = False) -> None:
+    """El mismo contenido, con sus huecos. `still`: el origen no cambia mientras se lee."""
     try:
         fcntl.ioctl(dst_fd, FICLONE, src_fd)
         return
     except OSError:
         pass
-    while True:
-        chunk = os.read(src_fd, 1 << 20)
-        if not chunk:
-            return
-        os.write(dst_fd, chunk)
+    filecopy.data(src_fd, dst_fd, still)
+
+
+def _attrs_of(path: str, st: os.stat_result) -> str | None:
+    """Los atributos de un fichero, empaquetados; None si no se pudo saber (o ya no es el mismo)."""
+    try:
+        fd = fusefence.quiet(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC))
+    except OSError:
+        return None
+    try:
+        now = os.fstat(fd)
+        return filecopy.packed(filecopy.read(fd)) if (now.st_dev, now.st_ino) == (st.st_dev, st.st_ino) else None
+    finally:
+        os.close(fd)
 
 
 class _Count:
@@ -495,11 +557,15 @@ class _Index:
                 self.db = None
                 return
             try:
-                self.meta = dict(self.db.execute("SELECT k, v FROM v"))
+                self.meta = dict(self.db.execute("SELECT k, v FROM v WHERE k NOT LIKE '#%'"))
                 self.ROW = (*_Index.ROW, "ctime_ns", "ino")
             except sqlite3.Error:      # el de una versión de antes: sin eso
                 self.meta = {}
-            self.ask = f"SELECT {', '.join(self.ROW)} FROM f WHERE rel = ?"      # nombres de aquí, no de fuera
+            ask = ", ".join(self.ROW)                                 # nombres de aquí, no de fuera
+            if self.meta.get("attrs"):       # «» sin atributos; NULL, no se pudo saber
+                self.ROW = (*self.ROW, "attrs")
+                ask += ", CASE WHEN f.attrs = 0 THEN '' ELSE (SELECT v FROM v WHERE k = '#' || f.attrs) END"
+            self.ask = f"SELECT {ask} FROM f WHERE rel = ?"
             return
         try:
             with open(Path(vdir) / "index.json", encoding="utf-8", newline="\n") as f:
@@ -513,7 +579,10 @@ class _Index:
                 row = self.db.execute(self.ask, (os.fsencode(rel),)).fetchone()
             except sqlite3.Error:
                 return None
-            return dict(zip(self.ROW, row)) if row else None
+            out = dict(zip(self.ROW, row)) if row else None
+            if out and out.get("attrs", "") is None:
+                del out["attrs"]
+            return out
         return (self.legacy or {}).get(rel) if isinstance(self.legacy, dict) else None
 
     def seen(self, rel: str) -> tuple[tuple | None, bool]:
@@ -544,21 +613,39 @@ class _IndexWriter:
         self.db.execute("PRAGMA journal_mode = OFF")
         self.db.execute("PRAGMA synchronous = OFF")
         self.db.execute("CREATE TABLE f (rel BLOB PRIMARY KEY, size INTEGER, mtime_ns INTEGER, mode INTEGER, "
-                        "uid INTEGER, gid INTEGER, ctime_ns INTEGER, ino INTEGER) WITHOUT ROWID")
+                        "uid INTEGER, gid INTEGER, ctime_ns INTEGER, ino INTEGER, attrs INTEGER) WITHOUT ROWID")
         # lo que se vio y no está en la versión (no cabía, muy grande), y lo de la versión entera
         self.db.execute("CREATE TABLE o (rel BLOB PRIMARY KEY, size INTEGER, mtime_ns INTEGER, ctime_ns INTEGER, "
                         "ino INTEGER) WITHOUT ROWID")
+        # los atributos (ACL, etiquetas) son los mismos en miles de ficheros: cada juego, una vez, en `v` con «#» y su número
         self.db.execute("CREATE TABLE v (k TEXT PRIMARY KEY, v) WITHOUT ROWID")
+        self.attrs: set[int] = set()
         self.batch: list = []
         self.left: list = []
         self.n = 0
 
-    def add(self, rel: str, meta: dict) -> None:
+    def _attrs_id(self, text: str | None) -> tuple[int | None, int]:
+        """(el número de ese juego de atributos, los bytes que ocupa si es nuevo)."""
+        if not text:
+            return (None if text is None else 0), 0
+        num = 1 + (int.from_bytes(hashlib.sha256(text.encode()).digest()[:8], "big") >> 2)      # 0 es «ninguno»
+        if num in self.attrs:
+            return num, 0
+        new = self.db.execute("INSERT OR IGNORE INTO v VALUES (?, ?)", (f"#{num}", text)).rowcount == 1
+        if len(self.attrs) >= 1024:
+            self.attrs.clear()
+        self.attrs.add(num)
+        return num, len(text) if new else 0
+
+    def add(self, rel: str, meta: dict, attrs: str | None = None) -> int:
+        """Devuelve lo que ocupan sus atributos, si nadie los tenía iguales."""
+        num, extra = self._attrs_id(attrs)
         self.batch.append((os.fsencode(rel), meta["size"], meta["mtime_ns"], meta["mode"], meta["uid"], meta["gid"],
-                           meta.get("ctime_ns"), _i64(meta.get("ino"))))
+                           meta.get("ctime_ns"), _i64(meta.get("ino")), num))
         self.n += 1
         if len(self.batch) >= INDEX_BATCH:
             self.flush()
+        return extra
 
     def out(self, rel: str, st: os.stat_result) -> None:
         self.left.append((os.fsencode(rel), st.st_size, st.st_mtime_ns, st.st_ctime_ns, _i64(st.st_ino)))
@@ -570,7 +657,7 @@ class _IndexWriter:
 
     def flush(self) -> None:
         if self.batch:
-            self.db.executemany("INSERT OR REPLACE INTO f VALUES (?, ?, ?, ?, ?, ?, ?, ?)", self.batch)
+            self.db.executemany("INSERT OR REPLACE INTO f VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)", self.batch)
             self.batch.clear()
         if self.left:
             self.db.executemany("INSERT OR REPLACE INTO o VALUES (?, ?, ?, ?, ?)", self.left)
@@ -840,6 +927,10 @@ def copy_version(b: dict, name: str, cfg: dict | None = None) -> tuple[str | Non
     to, was = f"{tmp}/data/", f"{base / before[-1]}/data/" if before else ""
     unmarked = prev is not None and prev.meta.get("marked") != 1      # la hizo un Arx que no ponía el bit de keepguard
     made = None                      # la última carpeta hecha: los ficheros de una vienen seguidos
+
+    def fit(attrs: str | None) -> str | None:      # los atributos, en lo que quede del presupuesto
+        return attrs and filecopy.within(attrs, min(budget - used - new_bytes, filecopy.MAX))
+
     try:
         for p, rel, st, late in _files(root, unreadable):
             seen += 1
@@ -869,8 +960,7 @@ def copy_version(b: dict, name: str, cfg: dict | None = None) -> tuple[str | Non
                     made = parent
                 if known:
                     _link(was + rel, dst, unmarked)
-                    index.add(rel, meta)
-                    new_bytes += row
+                    new_bytes += row + index.add(rel, meta, fit(old["attrs"] if "attrs" in old else _attrs_of(p, st)))
                     continue
                 need = st.st_size + row
                 fits = used + new_bytes + need <= (budget // 2 if late else budget)
@@ -890,8 +980,7 @@ def copy_version(b: dict, name: str, cfg: dict | None = None) -> tuple[str | Non
                         continue
                     if alike and _same_bytes(sfd, was + rel):      # la misma fecha y otra ficha: lo que manda es lo que hay dentro
                         _link(was + rel, dst, unmarked)
-                        index.add(rel, meta)
-                        new_bytes += row
+                        new_bytes += row + index.add(rel, meta, fit(filecopy.packed(filecopy.read(sfd))))
                         continue
                     if not fits:
                         skipped += 1
@@ -903,17 +992,18 @@ def copy_version(b: dict, name: str, cfg: dict | None = None) -> tuple[str | Non
                         _reflink_or_copy(sfd, dfd)
                         os.fchmod(dfd, COPY_MODE)
                         wrote += os.fstat(dfd).st_size
+                        attrs = filecopy.packed(filecopy.read(sfd))
                     finally:
                         os.close(dfd)
                 finally:
                     os.close(sfd)
                 new_bytes += need
-                index.add(rel, meta)
+                new_bytes += index.add(rel, meta, fit(attrs))
             except OSError:
                 skipped += 1
                 failed += 1
                 continue
-        index.about(started=started, ended=time.time(), files=files, marked=1, miss=miss.get(False),
+        index.about(started=started, ended=time.time(), files=files, marked=1, attrs=1, miss=miss.get(False),
                     miss_late=miss.get(True),
                     whole=int(not (over or failed or unreadable.n)))
     finally:
@@ -1041,14 +1131,64 @@ def _still_there(r: dict, b: dict, there) -> list[str]:
     return lost
 
 
+_alone_now = [False]
+
+
+@contextlib.contextmanager
+def _alone(timeout: float):
+    """Quién toca las versiones y su estado, de uno en uno (el guardián y `arx recover --drop`, que puede ser otro proceso).
+    Da False si otro sigue con ellas."""
+    if _alone_now[0]:
+        yield False
+        return
+    lock = config.locked("recovery", timeout=timeout, soft=True)
+    try:
+        lock.__enter__()
+    except config.LockTimeout:
+        yield False
+        return
+    _alone_now[0] = True
+    try:
+        yield True
+    finally:
+        _alone_now[0] = False
+        lock.__exit__(None, None, None)
+
+
+def _in(path: str, top: str) -> bool:
+    return path == top or path.startswith(top.rstrip("/") + "/")
+
+
+def _is_away(r: dict, b: dict, now: float) -> bool:
+    """¿Falta el volumen donde estaba esta raíz? Sin montar (un disco que no arrancó, un `zpool export`), la carpeta es la del
+    volumen de encima: sus versiones no se han perdido, están con él. Lo suyo se deja como está hasta que vuelva; si en la
+    carpeta hay ficheros y ha pasado un día, los datos viven ahora ahí."""
+    was, at = (r.get("back") or {}).get("mount"), b.get("mount")
+    if not was or at == was or not _in(b["root"], was) or (at and not _in(was, at)) \
+            or any(m["mount"] == was for m in mounts()):
+        return False
+    if now - float(r.setdefault("away", now)) < AWAY_S:
+        return True
+    try:
+        with os.scandir(b["root"]) as it:
+            return next(it, None) is None
+    except OSError:
+        return True
+
+
 def tick(roots: list[str], cfg: dict | None = None, now: float | None = None) -> list[dict]:
     """Una versión por raíz cada EVERY_S y la poda. Devuelve avisos (una vez al día por raíz y causa)."""
     if not settings(cfg)["enabled"]:
         return []
-    now = time.time() if now is None else now
+    with _alone(TICK_LOCK_S) as mine:
+        return _tick(roots, cfg, time.time() if now is None else now) if mine else []
+
+
+def _tick(roots: list[str], cfg: dict | None, now: float) -> list[dict]:
     d = _load()
     out = []
-    backs = {root: _backend_cached(root, cfg, now) for root in roots}
+    backs = {root: _settled_backend(_backend_cached(root, cfg, now), (d["roots"].get(root) or {}).get("back"))
+             for root in roots}
     copied = [root for root in backs if backs[root].get("kind") == "copies"]
     _tools[0] = any(b.get("kind") in ("zfs", "lvm-thin") for b in backs.values())
     made: dict[str, tuple] = {}      # las instantáneas de esta vuelta, por volumen
@@ -1067,10 +1207,17 @@ def tick(roots: list[str], cfg: dict | None = None, now: float | None = None) ->
     for root in roots:
         r = d["roots"].setdefault(root, {"versions": []})
         b = backs[root]
+        if _is_away(r, b, now):
+            r["error"] = tr("the volume that was at {m} is not mounted: its versions wait for it", m=r["back"]["mount"])
+            continue
+        if r.pop("away", None):
+            r["error"] = None
+        if b.get("kind") == "lvm-thin" and there_in(b) is None:
+            b = backs[root] = _settled_backend(_look_again(root, cfg, now), r.get("back"))
         if b.get("kind") == "copies":
             b = {**b, "peers": [p for p in copied if p != root]}
         ident = fs_id(b)
-        if r.get("fs") and r["fs"] == _old_fs_id(b):
+        if _same_fs(r.get("fs"), b):
             r["fs"] = ident
         if r.get("fs") != ident:   # otro sistema de ficheros (o el primero): lo de antes no es de este
             has, left = _of_another(r, b, there_in(b))
@@ -1170,11 +1317,17 @@ def _strays(d: dict, b: dict, there, now: float) -> None:
             drop(b, n)
 
 
-def drop_asked(asks: list[dict]) -> list[str]:
+def drop_asked(asks: list[dict]) -> list[str] | None:
     """Las versiones que pidió quitar una cuenta (`arx recover --drop`; lo autorizó el gate): {root, name}, o todas las de la
-    raíz con el nombre «all»."""
-    d, done = _load(), []
+    raíz con el nombre «all». None si ahora mismo se está haciendo una: hay que volver a pedirlo."""
+    with _alone(DROP_LOCK_S) as mine:
+        return _drop_asked(asks) if mine else None
+
+
+def _drop_asked(asks: list[dict]) -> list[str]:
+    d, every = _load(), []
     for ask in asks:
+        done: list[str] = []         # de esta petición: dos volúmenes tienen versiones con el mismo nombre
         root, name = ask.get("root"), ask.get("name")
         r = d["roots"].get(root)
         b = (r or {}).get("back")
@@ -1193,8 +1346,9 @@ def drop_asked(asks: list[dict]) -> list[str]:
                     done += [v["name"]] if v["name"] not in done else []
         if name == "all" and store:
             done += [n for n in existing(b) or () if drop(b, n)]      # y las que ya no apuntaba
+        every += done
         _save(d)
-    return done
+    return every
 
 
 def versions(root: str) -> list[dict]:
@@ -1278,9 +1432,9 @@ class _View:
             return None
 
 
-def _restore_one(src: str, meta: dict | None, dest: str) -> bool:
-    """Copia `src` a `dest` sin seguir enlaces de usuario en el camino (fichero temporal y renombrado), con su dueño,
-    modo y fecha."""
+def _restore_one(src: str, meta: dict | None, dest: str, left: dict[str, int] | None = None) -> bool:
+    """Copia `src` a `dest` sin seguir enlaces de usuario en el camino (fichero temporal y renombrado), con su dueño, modo,
+    fecha, ACL, etiquetas y huecos. En `left` se suma lo que no se pudo poner: el fichero vuelve igual."""
     from arx.modules import safepath
     try:
         config.rest_check(dest)        # va relativo a un descriptor: la barrera del reposo, aquí
@@ -1301,12 +1455,19 @@ def _restore_one(src: str, meta: dict | None, dest: str) -> bool:
         st = os.fstat(sfd)
         if not stat.S_ISREG(st.st_mode):
             return False
+        attrs = filecopy.read(sfd) if meta is None else \
+            filecopy.unpacked(meta["attrs"]) if isinstance(meta.get("attrs"), str) else None      # None: no se sabe
         meta = meta or {"mode": st.st_mode & 0o7777, "uid": st.st_uid, "gid": st.st_gid, "mtime_ns": st.st_mtime_ns}
         dfd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600, dir_fd=dfd_dir)
         try:
-            _reflink_or_copy(sfd, dfd)
+            _reflink_or_copy(sfd, dfd, still=True)
             os.fchown(dfd, int(meta.get("uid", 0)), int(meta.get("gid", 0)))
-            os.fchmod(dfd, int(meta.get("mode", 0o600)) & 0o1777)   # nunca setuid/setgid de vuelta
+            lost, mode = [] if attrs is None else filecopy.put(dfd, attrs), int(meta.get("mode", 0o600))
+            if mode & 0o6000:
+                lost.append("setuid/setgid")
+            if attrs and filecopy.ACL in attrs and filecopy.ACL in lost:
+                mode = filecopy.plain_mode(mode, attrs[filecopy.ACL])
+            os.fchmod(dfd, mode & 0o1777)   # nunca setuid/setgid de vuelta
             mt = int(meta.get("mtime_ns") or st.st_mtime_ns)
             os.utime(dfd, ns=(mt, mt))
             os.fsync(dfd)
@@ -1314,6 +1475,9 @@ def _restore_one(src: str, meta: dict | None, dest: str) -> bool:
             os.close(dfd)
         os.rename(tmp, name, src_dir_fd=dfd_dir, dst_dir_fd=dfd_dir)
         config.sync_dirfd(dfd_dir)
+        if left is not None:
+            for n in lost:
+                left[n] = left.get(n, 0) + 1
         return True
     except OSError:
         try:
@@ -1404,8 +1568,18 @@ def _alive(target: dict) -> bool:
         return False
 
 
+def _put_back(got: tuple[str, dict | None], path: str, dest: str, evidence: str, mnt: str, dirs: set, left: dict) -> bool | None:
+    """Lo de ahora, a la carpeta de lo cifrado, y el fichero a su sitio. None si lo de ahora no se pudo mover: no se pisa."""
+    for cur in dict.fromkeys([path, dest]):
+        if os.path.lexists(cur):
+            if not _to_evidence(cur, evidence, mnt):
+                return None
+            dirs.add(evidence)
+    return _restore_one(got[0], got[1], dest, left)
+
+
 def recover(fp: str, target: dict, cfg: dict | None = None, roots: list[str] | None = None) -> dict:
-    """Devuelve lo que tocó el cifrador de la incidencia `fp`. {ok, restored, missing, evidence, version, why}."""
+    """Devuelve lo que tocó el cifrador de la incidencia `fp`. {ok, restored, missing, evidence, versions, attrs, why}."""
     from arx.modules import ransomware
     if _alive(target):
         return {"ok": False, "why": tr("the encryptor is still running: contain it first (arx authorize) or stop it")}
@@ -1415,21 +1589,23 @@ def recover(fp: str, target: dict, cfg: dict | None = None, roots: list[str] | N
     if not paths:
         return {"ok": False, "why": tr("this incident has no list of files to bring back")}
     roots = roots or ransomware.data_roots(cfg)
-    restored, missing, evidence_dirs, used, checked = [], [], set(), {}, {}
-    table, first = mounts(), firstcopy.rows()
+    restored, missing, evidence_dirs, used, checked, backs, unput = [], [], set(), {}, {}, {}, {}
+    table, first, noted = mounts(), firstcopy.rows(), _load()["roots"]
     for path in dict.fromkeys(paths):
         root = next((r for r in sorted(roots, key=len, reverse=True) if path == r or path.startswith(r + "/")), None)
         if not root:
             missing.append(path)
             continue
-        b = backend_for(root, cfg, table)
+        if root not in backs:
+            backs[root] = _settled_backend(backend_for(root, cfg, table), (noted.get(root) or {}).get("back"))
+        b = backs[root]
         orig = original_name(path, target.get("ext"))
         saved = {cand: first[cand] for cand in (orig, path) if cand in first}
         if not b.get("kind") and not saved:
             missing.append(path)
             continue
         if root not in checked:   # solo las que siguen ahí y son de este sistema de ficheros
-            ok = (_load()["roots"].get(root) or {}).get("fs") == fs_id(b)
+            ok = _same_fs((noted.get(root) or {}).get("fs"), b)
             there = existing(b) if ok else set()
             if there is None:   # sin poder listar: lo anotado (si falta de verdad, la vista fallará y se dirá)
                 there = {v["name"] for v in versions(root)}
@@ -1448,37 +1624,26 @@ def recover(fp: str, target: dict, cfg: dict | None = None, roots: list[str] | N
             missing.append(path)
             continue
         try:
-            with contextlib.nullcontext() if near else _View(b, v["name"]) as view:
-                got = None
-                if near:
-                    dest, got = near[0], (near[1]["src"], near[1])
-                for cand in dict.fromkeys([orig, path]) if not near else ():
-                    got = view.source(cand)
+            back, dest = False, orig
+            if near:
+                dest, label = near[0], tr("saved just before the change")
+                back = _put_back((near[1]["src"], near[1]), path, dest, evidence, mnt, evidence_dirs, unput)
+            if back is False and v is not None:      # no había, o no se dejó leer: la de la hora
+                with _View(b, v["name"]) as view:
+                    got = next(((c, g) for c in dict.fromkeys([orig, path]) if (g := view.source(c))), None)
                     if got:
-                        dest = cand
-                        break
-                if not got:
-                    missing.append(path)
-                    continue
-                moved = True
-                for cur in dict.fromkeys([path, dest]):
-                    if os.path.lexists(cur):
-                        if _to_evidence(cur, evidence, mnt):
-                            evidence_dirs.add(evidence)
-                        else:
-                            moved = False
-                if not moved:   # lo de ahora no salió de su sitio: no se pisa
-                    missing.append(path)
-                    continue
-                if _restore_one(got[0], got[1], dest):
-                    restored.append(dest)
-                    used.setdefault(root, set()).add(tr("saved just before the change") if near else v["name"])
-                else:
-                    missing.append(path)
+                        dest, label = got[0], v["name"]
+                        back = _put_back(got[1], path, dest, evidence, mnt, evidence_dirs, unput)
         except OSError:
+            back = False
+        if back:
+            restored.append(dest)
+            used.setdefault(root, set()).add(label)
+        else:
             missing.append(path)
     return {"ok": bool(restored), "restored": len(restored), "missing": len(missing), "missing_paths": missing[:20],
-            "evidence": sorted(evidence_dirs), "versions": {r: ", ".join(sorted(v)) for r, v in used.items()}}
+            "evidence": sorted(evidence_dirs), "versions": {r: ", ".join(sorted(v)) for r, v in used.items()},
+            "attrs": unput}
 
 
 def find_incident(ref: str, tail_bytes: int = 8 << 20) -> tuple[str, dict] | None:
@@ -1518,10 +1683,16 @@ def summary_text(res: dict) -> str:
                   "budget)", m=res["missing"])
     if res.get("evidence"):
         out += tr("; what was encrypted is kept, out of sight, in {d}", d=", ".join(res["evidence"]))
+    if res.get("attrs"):
+        out += tr("; these attributes could not be put back (files): {names}",
+                  names=", ".join(f"{n} ({k})" for n, k in sorted(res["attrs"].items())[:8]))
     return out
 
 
 _wake = threading.Event()
+_rush = threading.Event()      # lo pidió una cuenta, que espera: sin esperar a que termine lo que corre
+_owed: list[dict] = []         # lo que pidió y aún no se pudo quitar
+BUSY = "busy"
 _ask = [True]                  # ¿puede tener el gate algo que quitar? Al arrancar, se le pregunta
 _tools = [False]               # hay versiones que solo guarda su herramienta (ZFS, LVM): se mira cuando corre una
 _ours = [0.0]                  # hasta cuándo un programa de esos puede ser el que lanzó Arx
@@ -1544,6 +1715,7 @@ def saw(pid: int) -> None:
 def asked() -> None:
     """El gate tiene versiones que una cuenta pidió quitar (guard)."""
     _ask[0] = True
+    _rush.set()
     _wake.set()
 
 
@@ -1554,17 +1726,23 @@ def ask_drop(root: str, name: str) -> str | None:
     r = selfprotect.ask_gate({"op": "version_drop", "root": root, "name": name, "grant": (accounts._GATE or {}).get("grant")})
     if isinstance(r, dict):
         return None if r.get("ok") else str(r.get("why") or "grant")
-    drop_asked([{"root": root, "name": name}])       # sin gate, nadie más las guarda
-    return None
+    return BUSY if drop_asked([{"root": root, "name": name}]) is None else None      # sin gate, nadie más las guarda
 
 
 def _drops() -> None:
     from arx.modules import selfprotect
-    _ask[0] = False
-    got = selfprotect.ask_gate({"op": "version_drops"})
-    asks = got.get("drops") if isinstance(got, dict) and got.get("ok") else None
-    if isinstance(asks, list) and asks:
-        drop_asked([a for a in asks if isinstance(a, dict)])
+    if _ask[0]:
+        _ask[0] = False              # antes de preguntar: lo que llegue mientras tanto se vuelve a mirar
+        got = selfprotect.ask_gate({"op": "version_drops"})
+        if isinstance(got, dict) and got.get("ok"):
+            _owed.extend(a for a in got.get("drops") or () if isinstance(a, dict))
+        else:
+            _ask[0] = True           # no contestó: en la vuelta siguiente
+    if _owed:
+        asks = list(_owed)
+        _owed.clear()
+        if drop_asked(asks) is None:
+            _owed.extend(asks)
 
 
 def run_tick_thread(roots_fn, cfg_fn, on_findings, every_s: float = 300.0):
@@ -1580,7 +1758,7 @@ def run_tick_thread(roots_fn, cfg_fn, on_findings, every_s: float = 300.0):
         while True:
             _ours[0] = float("inf")
             try:
-                if _ask[0]:
+                if _ask[0] or _owed:
                     _drops()
                 found = tick(roots_fn(), cfg_fn())
                 if found:
@@ -1588,10 +1766,10 @@ def run_tick_thread(roots_fn, cfg_fn, on_findings, every_s: float = 300.0):
             except Exception:  # noqa: BLE001 - las versiones son un extra: nunca tumban al guardián
                 pass
             _ours[0] = time.monotonic() + 2.0
-            if _wake.wait(every_s):
-                if not _ask[0]:
-                    # que termine lo que corre, y sin seguirle el paso
-                    time.sleep(max(3.0, NUDGE_S - (time.monotonic() - _ours[0])))
+            if _wake.wait(min(NUDGE_S, every_s) if _owed else every_s):
+                # que termine lo que corre, y sin seguirle el paso
+                _rush.wait(max(3.0, NUDGE_S - (time.monotonic() - _ours[0])))
+                _rush.clear()
                 _wake.clear()
     t = threading.Thread(target=loop, name="arx-recovery", daemon=True)
     t.start()

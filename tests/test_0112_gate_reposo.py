@@ -453,7 +453,7 @@ class WhatTheGateReadsAgain(unittest.TestCase):
 
 # Los hilos del gate que dan vueltas aunque no pase nada: (dónde, su función, la espera o esperas, el periodo en segundos).
 ROUNDS = {
-    "main": (gate, "loop_once", ("POLL_MS / 1000",), gate.POLL_MS / 1000),
+    "main": (gate, "loop_once", ("POLL_MS / 1000", "due"), gate.POLL_MS / 1000),     # due: con un fichero a medio guardar
     "arx-kcover": (selfprotect, "_kc_loop", ("kguard.POLL_S",), kguard.POLL_S),
     "arx-gate-limits": (gate, "loop", ("LIMITS_EVERY_S",), gate.LIMITS_EVERY_S),
     "arx-gate-watchdog": (gate, "_watchdog", ("THREADS_EVERY_S",), gate.THREADS_EVERY_S),

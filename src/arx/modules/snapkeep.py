@@ -13,15 +13,18 @@ from __future__ import annotations
 import errno
 import fcntl
 import os
+import re
 import struct
 import time
 
+from arx import runcmd
 from arx.textio import textlines
 
 SNAP_CREATE_V2 = 0x50009417
 SNAP_DESTROY = 0x5000940F
 RDONLY = 1 << 1                    # BTRFS_SUBVOL_RDONLY
 TAG = "arx"                        # el hold de ZFS
+_own_re = re.compile(r"@arx-\d{8}T\d{6}$")
 STUB = 2                           # el inodo de un subvolumen que, en una instantánea del de fuera, se queda en un hueco
 _DIR = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
 
@@ -90,9 +93,13 @@ def hold(run, dataset: str, names) -> bool:
     return True
 
 
-def release(run, snap: str) -> None:
-    run(["zfs", "release", TAG, snap])
+def release(run, snap: str, timeout: float = 120) -> bool:
+    """Fuera el hold de una; ya no estaba, vale igual. Si no se pudo, sigue apuntada: se intentará otra vez."""
+    rc, txt = run(["zfs", "release", TAG, snap], timeout)
+    if rc != 0 and "no such tag" not in txt and "does not exist" not in txt:
+        return False
     _holding.discard(snap)
+    return True
 
 
 def let_go(run, timeout: float = 10.0) -> bool:
@@ -100,10 +107,35 @@ def let_go(run, timeout: float = 10.0) -> bool:
     _left[0] = True
     until = time.monotonic() + timeout
     while _holding and time.monotonic() < until:
-        some = sorted(_holding)[:100]
-        run(["zfs", "release", TAG, *some], max(1, int(until - time.monotonic())))
-        _holding.difference_update(some)
+        some, ok = sorted(_holding)[:100], False
+        if run(["zfs", "release", TAG, *some], max(1, int(until - time.monotonic())))[0] == 0:
+            _holding.difference_update(some)
+            continue
+        for s in some:                # una que falle no deja puestas las demás
+            if time.monotonic() >= until:
+                break
+            ok = release(run, s, max(1, int(until - time.monotonic()))) or ok
+        if not ok:
+            break
     return not _holding
+
+
+def free_all(run, timeout: float = 60.0) -> list[str]:
+    """Al desinstalar: fuera los hold de Arx de toda la máquina, también los que dejó puestos un guardián que no llegó a
+    soltarlos. Devuelve las instantáneas que siguen retenidas."""
+    if not os.path.isdir("/sys/module/zfs") or not runcmd.tool("zfs"):
+        return []
+    until = time.monotonic() + timeout
+    rc, txt = run(["zfs", "list", "-H", "-t", "snapshot", "-o", "name,userrefs"], int(timeout))
+    rows = [ln.split("\t") for ln in textlines(txt)] if rc == 0 else []
+    held = [f[0] for f in rows if len(f) == 2 and f[1].strip() != "0" and _own_re.search(f[0])]
+    left = []
+    for i in range(0, len(held), 100):
+        some = held[i:i + 100]
+        if run(["zfs", "release", TAG, *some], max(1, int(until - time.monotonic())))[0] != 0:
+            left += [s for s in some if time.monotonic() >= until
+                     or not release(run, s, max(1, int(until - time.monotonic())))]
+    return left
 
 
 # ── LVM fino ─────────────────────────────────────────────────────────────────
