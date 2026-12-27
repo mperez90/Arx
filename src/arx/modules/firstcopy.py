@@ -24,7 +24,7 @@ import threading
 import time
 
 from arx import config
-from arx.modules import fanfd
+from arx.modules import fanfd, treeops
 
 DIR = "first"
 WAIT_S = 0.25                    # lo más que espera una apertura
@@ -201,15 +201,20 @@ class First:
         while self.dirs:
             before = self.reads
             time.sleep(STUCK_S)
-            with self.lock:
-                if not self.dirs or self.reads != before or not select.select([self.fd], [], [], 0)[0]:
-                    continue
-                for mask, efd, pid in self.parse(fanfd.read(self.fd)[0]):
-                    if efd >= 0 and pid == os.getpid():
-                        self.reply(efd, True)
-                        os.close(efd)
-                    else:
-                        self.aside.append((mask, efd, pid))
+            try:
+                with self.lock:
+                    if not self.dirs or self.reads != before or not select.select([self.fd], [], [], 0)[0]:
+                        continue
+                    mine = []
+                    for mask, efd, pid in self.parse(fanfd.read(self.fd)[0]):
+                        (mine if efd >= 0 and pid == os.getpid() else self.aside).append((mask, efd, pid))
+                    for _mask, efd, _pid in mine:
+                        try:
+                            self.reply(efd, True)
+                        finally:
+                            os.close(efd)
+            except Exception:  # noqa: BLE001 - sin este hilo, el propio gate podría esperarse a sí mismo
+                self.counts["error"] += 1
 
     def _put(self, job) -> None:
         self.jobs.put(job)
@@ -250,19 +255,20 @@ class First:
     # el hilo
     def _work(self) -> None:
         while True:
-            job = self.jobs.get()
             try:
-                if job[0] == "near":
-                    self._near(*job[1:])
-                elif job[0] == "open":
-                    self._open(*job[1:])
+                job = self.jobs.get()
+                try:
+                    if job[0] == "near":
+                        self._near(*job[1:])
+                    elif job[0] == "open":
+                        self._open(*job[1:])
+                finally:
+                    if job[0] == "open":
+                        self._done(job[1])
             except Exception as err:  # noqa: BLE001 - guardar nunca retiene ni niega una apertura
                 from arx.modules import vitals
                 vitals.swallowed("firstcopy.First._work", err)
                 self.counts["error"] += 1
-            finally:
-                if job[0] == "open":
-                    self._done(job[1])
 
     def _near(self, pid: int, start, d: str) -> None:
         """Las carpetas de al lado y las de dentro: por ahí sigue quien recorre un árbol."""
@@ -337,7 +343,7 @@ class First:
         finally:
             os.close(dfd)
             if not good:
-                os.unlink(out)
+                treeops.remove(out)
         if len(self.saved) > 4096:
             self.saved.clear()
         self.saved[key] = at
@@ -398,7 +404,7 @@ def prune(now: float) -> int:
            or (not n.endswith(".json") and f"{n}.json" not in rows and now - at > ORPHAN_S)}
     for n in old:
         try:
-            os.unlink(top() / n)
+            treeops.remove(top() / n)
         except OSError:
             pass
     return len(old)

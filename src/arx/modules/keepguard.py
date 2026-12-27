@@ -23,7 +23,7 @@ import struct
 from arx import config
 from arx.modules import bpflsm
 from arx.modules.bpflsm import (HELPER_MAP_LOOKUP, HELPER_PID_TGID, HELPER_PROBE_READ_KERNEL, _sec_tail, _tree_rule, add_imm,
-                                and_imm, assemble, call, insn, ld_map_fd, ldx_dw, ldx_w, mov_imm, mov_reg,
+                                and_imm, call, insn, ld_map_fd, ldx_dw, ldx_w, mov_imm, mov_reg,
                                 rsh_imm, st_dw, st_w, stx_dw, stx_w)
 
 KEEP_COPIES, KEEP_BTRFS = 1, 2     # el valor de una entrada: qué hay debajo
@@ -148,37 +148,37 @@ def _verdict(off: dict, m: dict, inode_reg: bool = False) -> list:
 
 def name_program(off: dict, m: dict) -> bytes:
     """(dir, dentry): quitar o crear un nombre."""
-    return assemble([mov_reg(6, 1), ldx_dw(7, 6, 8), *_inside(off, m, "a", "prot"), *_verdict(off, m)])
+    return bpflsm.assemble([mov_reg(6, 1), ldx_dw(7, 6, 8), *_inside(off, m, "a", "prot"), *_verdict(off, m)])
 
 
 def rename_program(off: dict, m: dict) -> bytes:
     """(old_dir, old_dentry, new_dir, new_dentry): lo que se mueve y donde cae."""
-    return assemble([mov_reg(6, 1), ldx_dw(7, 6, 8), *_inside(off, m, "a", "prot"),
+    return bpflsm.assemble([mov_reg(6, 1), ldx_dw(7, 6, 8), *_inside(off, m, "a", "prot"),
                      ldx_dw(7, 6, 24), *_inside(off, m, "b", "prot"), *_verdict(off, m)])
 
 
 def link_program(off: dict, m: dict) -> bytes:
     """(old_dentry, dir, new_dentry): un nombre más para un fichero de una versión, o uno nuevo dentro."""
-    return assemble([mov_reg(6, 1), ldx_dw(7, 6, 0), *_inside(off, m, "a", "prot"),
+    return bpflsm.assemble([mov_reg(6, 1), ldx_dw(7, 6, 0), *_inside(off, m, "a", "prot"),
                      ldx_dw(7, 6, 16), *_inside(off, m, "b", "prot"), *_verdict(off, m)])
 
 
 def open_program(off: dict, m: dict) -> bytes:
     """file_open para escribir."""
-    return assemble([mov_reg(6, 1), ldx_dw(1, 6, 0), ldx_w(2, 1, off["f_mode"]), and_imm(2, bpflsm.FMODE_WRITE_BIT),
+    return bpflsm.assemble([mov_reg(6, 1), ldx_dw(1, 6, 0), ldx_w(2, 1, off["f_mode"]), and_imm(2, bpflsm.FMODE_WRITE_BIT),
                      ("jeq_imm", 2, 0, "allow"), ldx_dw(7, 1, off["f_path"] + off["p_dentry"]),
                      *_inside(off, m, "a", "prot"), *_verdict(off, m)])
 
 
 def attr_program(off: dict, m: dict) -> bytes:
     """inode_setattr: vaciar (también O_TRUNC sin escribir), y modo, dueño y fechas."""
-    return assemble([mov_reg(6, 1), ldx_dw(7, 6, 8 * off["setattr_dentry"]), *_inside(off, m, "a", "prot"),
+    return bpflsm.assemble([mov_reg(6, 1), ldx_dw(7, 6, 8 * off["setattr_dentry"]), *_inside(off, m, "a", "prot"),
                      *_verdict(off, m)])
 
 
 def ioctl_program(off: dict, m: dict) -> bytes:
     """(file, cmd, arg): los de IOCTLS, sobre un fichero o un directorio de una versión."""
-    return assemble([mov_reg(6, 1), ldx_dw(1, 6, 8), bpflsm.lsh_imm(1, 32), rsh_imm(1, 32),
+    return bpflsm.assemble([mov_reg(6, 1), ldx_dw(1, 6, 8), bpflsm.lsh_imm(1, 32), rsh_imm(1, 32),
                      *[x for i, cmd in enumerate(IOCTLS)
                        for x in (insn(0xB4, 2, 0, 0, cmd - (1 << 32) if cmd >> 31 else cmd), ("jeq_reg", 1, 2, "mine"))],
                      ("ja", "allow"),
@@ -189,7 +189,7 @@ def ioctl_program(off: dict, m: dict) -> bytes:
 
 def mount_program(off: dict, m: dict) -> bytes:
     """sb_mount y move_mount (…, struct path *): montar sobre una versión."""
-    return assemble([mov_reg(6, 1), ldx_dw(2, 6, 8), ("jeq_imm", 2, 0, "allow"), ldx_dw(7, 2, off["p_dentry"]),
+    return bpflsm.assemble([mov_reg(6, 1), ldx_dw(2, 6, 8), ("jeq_imm", 2, 0, "allow"), ldx_dw(7, 2, off["p_dentry"]),
                      *_inside(off, m, "a", "prot"), *_verdict(off, m)])
 
 
@@ -198,7 +198,7 @@ def perm_program(off: dict, m: dict) -> bytes:
     número sin dar el nombre a nadie más, y antes pregunta por el directorio en el que está."""
     if not off.get("btrfs"):
         raise bpflsm.BpfError(errno.ENOENT, "btrfs")
-    return assemble([mov_reg(6, 1), ldx_dw(1, 6, 8), and_imm(1, MAY_WRITE), ("jeq_imm", 1, 0, "allow"),
+    return bpflsm.assemble([mov_reg(6, 1), ldx_dw(1, 6, 8), and_imm(1, MAY_WRITE), ("jeq_imm", 1, 0, "allow"),
                      ldx_dw(8, 6, 0), ("jeq_imm", 8, 0, "allow"), ldx_dw(1, 8, off["i_sb"]), ("jeq_imm", 1, 0, "allow"),
                      ldx_w(2, 1, off["s_dev"]), stx_w(10, 2, _AT + 8), st_w(10, _AT + 12, 0), st_dw(10, _AT, 0),
                      *_find(m), ("jeq_imm", 0, 0, "allow"), ldx_w(1, 0, 0), ("jne_imm", 1, KEEP_BTRFS, "allow"),

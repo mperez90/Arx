@@ -343,11 +343,12 @@ class V0c8_ThePinnedSetAssembles(unittest.TestCase):
                "real_parent", "task_fs", "fs_root", "path_dentry", "thread_pid", "pid_level", "pid_numbers", "upid_ns",
                "child_reaper", "cgroups", "dfl_cgrp", "cg_level", "kn", "cg_self", "css_parent", "kn_name", "event_attr", "attr_type",
                "f_path", "d_name", "qstr_name", "p_dentry", "d_parent", "pid", "ia_valid"))},
-           "setattr_dentry": 1}
+           "setattr_dentry": 1, "d_sb": 60, "s_root": 61,
+           "btrfs": {"btrfs_vfs_inode": 376, "btrfs_root": 0, "btrfs_anon_dev": 864}}
     MAPS = {name: 3 + i for i, name in enumerate((
         "who", "files", "pins", "ids", "occupied", "tries", "knobs", "judged", "lead", "gone",
         "left", "roots", "store", "tx", "allow", "code",        # los árboles de Arx
-        "core", "coreok", "swaps", "corepid"))}
+        "core", "coreok", "swaps", "corepid", "keep"))}
 
     def test_jumps_stay_inside_and_the_marks_are_there(self):
         import struct
@@ -367,7 +368,8 @@ class V0c8_ThePinnedSetAssembles(unittest.TestCase):
                  **{h: bpflsm.TREE_MARK for h in bpflsm.SEC_HOOKS if h.startswith("tree_")},
                  "tree_free": 0,                  # los árboles de Arx: la muerte del gate, apuntada (no niega)
                  "sigio": procguard.SIGIO_MARK, "limit": procguard.LIMIT_MARK, "switch": bpflsm.SWITCH_MARK,
-                 **dict.fromkeys(coreguard.HOOKS, coreguard.CORE_MARK)}
+                 **dict.fromkeys(coreguard.HOOKS, coreguard.CORE_MARK),
+                 **dict.fromkeys(bpflsm.KEEP_HOOKS, bpflsm.KEEP_MARK)}       # las versiones de recuperación
         for hook, _link, build, _name in bpflsm.SEC_PROGRAMS:
             code = build(self.OFF, self.MAPS)
             n = len(code) // 8
@@ -894,7 +896,7 @@ class C0d_MapsNoProgramWrites(unittest.TestCase):
         self.assertEqual(set(bpflsm.SEC_RDONLY_PROG), {"who", "files", "pins", "ids", "occupied", "episode", "anchors",
                                                        "knobs", "lead", "progs",                          # pinroot
                                                        "roots", "store", "tx", "code",                    # los árboles de Arx
-                                                       "core", "coreok", "swaps", "corepid"})
+                                                       "core", "coreok", "swaps", "corepid", "keep"})
         self.assertEqual(set(bpflsm.SEC_MAP_SPECS) - set(bpflsm.SEC_RDONLY_PROG),
                          {"tries", "judged", "gone", "left", "allow", "killed"},
                          "los que escriben sus programas")

@@ -3710,7 +3710,7 @@ SEC_PROGRAMS = (("open", "l_open", sec_open_program, b"arx_sec_open"),
                 ("swap", "l_swap", _core("swap_program"), b"arx_sec_swap"),
                 ("trace", "l_trace", _core("trace_program"), b"arx_sec_trace"),
                 ("probe", "l_probe", _core("probe_program"), b"arx_sec_probe"),
-                *((h, f"l_{h}", _keep(h), f"arx_{h}"[:15].encode()) for h in KEEP_HOOKS))
+                *((h, f"l_{h}", _keep(h), os.fsencode(f"arx_{h}"[:15])) for h in KEEP_HOOKS))
 
 
 def old_builds(link: str) -> tuple:

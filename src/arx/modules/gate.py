@@ -1275,6 +1275,7 @@ class Gate:
 
     bait_error: OSError | None = None   # por qué no se pudieron leer los avisos de los cebos la última vez…
     bait_again = 0.0                    # …y desde cuándo se vuelve a intentar
+    first = None                        # la versión de antes de que cambie (firstcopy.First), con el grupo abierto
 
     def __init__(self, cfg: dict | None = None, mode: str | None = None):
         self.libc = _libc()
@@ -1295,7 +1296,6 @@ class Gate:
         self.storm: str | None = None   # si lo último denegado es de quien ya pasó de AVALANCHE él solo
         self.queue: collections.deque = _Queue()
         self.counts = collections.Counter()
-        self.first = None                            # la versión de antes de que cambie (firstcopy.First), con el grupo abierto
         self.stop = _Stop()
         self.written = threading.Event()
         self.unsettled = threading.Event()        # hay algo apuntado que falta por saber de quién es
@@ -2081,7 +2081,7 @@ class Gate:
         puede parar: se permite. Un error de Arx, también."""
         from arx.modules import opener
         self.pending_since = time.monotonic()
-        intent, stopped, rec, responded, how = "unknown", False, None, False, "syscall"
+        intent, stopped, rec, responded, how, watched = "unknown", False, None, False, "syscall", False
         try:
             w = who(pid) if pid != os.getpid() else None
             tampered = _bait_tampered(efd, pid) if w is not None else None
@@ -2118,7 +2118,7 @@ class Gate:
                 except OSError:
                     pass
                 if intent != "write":     # antes de contestar: lo siguiente que abra en su carpeta ya se ve
-                    self.watch_reader(pid, rec["start"], rec["path"])
+                    watched = self._watch(rec)
         except Exception as e:  # noqa: BLE001 - no se para a nadie por un error de aquí; la intención ya sabida vale
             vitals.swallowed("gate.Gate.handle_canary", e)
             self.counts["errors"] += 1
@@ -2146,14 +2146,19 @@ class Gate:
             except Exception:  # noqa: BLE001
                 self.counts["errors"] += 1
         if rec is not None:
-            if rec["intent"] not in ("write", "tampered") and \
-                    (self.readers.get(pid) or {}).get("start") != rec["start"]:   # lo que no se pudo antes
-                try:
-                    self.watch_reader(pid, rec["start"], rec["path"])
-                except Exception:  # noqa: BLE001
-                    self.counts["errors"] += 1
+            if rec["intent"] not in ("write", "tampered") and not watched:   # lo que no se pudo antes
+                self._watch(rec)
             self.queue.append(rec)
             self.written.set()
+
+    def _watch(self, rec: dict) -> bool:
+        """watch_reader, sin que un fallo suyo cambie lo que se contesta o se apunta."""
+        try:
+            self.watch_reader(rec["pid"], rec["start"], rec["path"])
+            return True
+        except Exception:  # noqa: BLE001
+            self.counts["errors"] += 1
+            return False
 
     def watch_reader(self, pid: int, start, path: str, now: float | None = None) -> None:
         """Quien leyó un cebo (una copia, un grep… o un cifrador que lee y escribe «.locked» al lado): su carpeta se
@@ -2963,7 +2968,7 @@ class Gate:
         fds = [self.fd] + [f for f in (bait, self.wake_fd, told) if f >= 0]
         first = self.first
         aside = first.left() if first is not None else []
-        r, _, _ = select.select(fds, [], [], 0 if aside else POLL_MS / 1000)
+        r = (select.select(fds, [], [], 0) if aside else select.select(fds, [], [], POLL_MS / 1000))[0]
         if told >= 0 and told in r:    # el primer repaso, o zonas nuevas: lo recoge run_service
             rounds.drain(told)
         if self.wake_fd >= 0 and self.wake_fd in r:
