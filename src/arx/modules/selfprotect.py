@@ -9560,13 +9560,46 @@ class Keeper:
             return []
         return list(self.zfs_devices or [])
 
+    KC_FULL_S = 5.0       # sin ninguna señal, lo de cada segundo se hace entero igualmente cada tanto
+    KC_HOT_S = 5.0        # y recién cambiado algo, en cada segundo: hasta que las firmas se asientan (statsig.RACY_NS)
+
+    def _second_due(self, watch, now: float) -> bool:
+        """¿Toca lo de cada segundo (los programas con capacidades, las excepciones de los runtimes y quién administra)?
+        Cada segundo se pregunta cómo está cada fichero del que depende, en una sola pasada y antes de mirarlo: si uno
+        no está como estaba, si la vigilancia de las sesiones avisó o no la hay, si queda algo por preguntar de una
+        cuenta o si lo pidieron (`accounts` a cero o menos), toca ya; y si no, cada KC_FULL_S."""
+        from arx.modules import kcover
+        at, accounts = self._kc_at, getattr(self, "accounts", None)
+        if at["accounts"] > 0 and now - at.get("look", -1e9) < 1.0:
+            return False
+        at["look"] = now
+        shield = getattr(self.kc, "shield", None) if self.kc is not None else None
+        runtimes = getattr(shield, "_runtime_paths", None) if shield is not None else None
+        seen: list = [len(kcover.PKGDB_FILES)]
+        for paths in (kcover.PKGDB_FILES, getattr(self, "fcap_paths", None), runtimes,
+                      accounts.SOURCES if accounts is not None else None):
+            for p in paths or ():
+                try:
+                    st = os.stat(p)
+                except OSError:
+                    seen.append(p)
+                    continue
+                # de la base de paquetes, sin el ctime: el de la de rpm lo mueve cualquiera que la abra
+                seen.append((p, st.st_mtime_ns, st.st_size, *(() if paths is kcover.PKGDB_FILES else
+                                                              (st.st_dev, st.st_ino, st.st_ctime_ns, st.st_mode, st.st_uid))))
+        if seen != at.get("files"):
+            at["files"], at["hot"] = seen, now
+        quiet = getattr(watch, "quiet", None)
+        return at["accounts"] <= 0 or now - at["hot"] < self.KC_HOT_S or quiet is None or not quiet() or \
+            now - at["accounts"] >= self.KC_FULL_S or (accounts is not None and accounts.pending())
+
     def _kc_loop(self) -> None:
         """Cada 200 ms, los contadores del núcleo; si cambiaron, lo apuntado (parado si toca) como eventos del gate. Cada
-        segundo, quién administra (y AL MOMENTO cada sesión nueva: inotify en user.slice y /run/systemd/users, y cada
+        segundo, si algo de lo que depende cambió (_second_due), quién administra (y AL MOMENTO cada sesión nueva: inotify en user.slice y /run/systemd/users, y cada
         loginuid desconocido que sale en un registro); cada 2 s, cargar o poner al día la cobertura del núcleo (O13); los
         discos montados cada 30 s. Una vuelta que falla se cuenta y no deja sin decir lo que ya había leído (turns: la última que
         acabó bien)."""
-        from arx.modules import kguard, turns
+        from arx.modules import kguard, selfprofile, turns
         watch = None
         while True:
             got, loads, err = [], [], None
@@ -9580,13 +9613,14 @@ class Keeper:
                     self._kc_at["accounts"] = -1e9
                 if now - self._kc_at.get("sync", -1e9) >= 2.0:
                     self._kc_at["sync"] = now
-                    self._sync_kcover()
+                    with selfprofile.section("kcover.sync"):
+                        self._sync_kcover()
                     if self.kc is not None:
                         self.kc.keep_answering()
                     if self.kc is not None and self.kc.retry_pin_guard():
                         self.kc_why = "; ".join(f"{k}: {v[:120]}" for k, v in self.kc.why.items()) or None
                 at, maps, kc = self._kc_at, self.maps, self.kc
-                if maps is not None and now - at["accounts"] >= 1.0:
+                if maps is not None and now - at["accounts"] >= 1.0 and self._second_due(watch, now):
                     at["accounts"] = now
                     from arx.modules import kcover
                     sig = kcover.pkgdb_signature()
@@ -9615,11 +9649,12 @@ class Keeper:
                 if kc is not None:
                     if now - at["mounted"] >= 30.0:
                         at["mounted"] = now
-                        kc.set_mounted(kguard.mounted_devs(zfs_devices=self._zfs_now()))
-                        kc.set_sensitive_gids(kguard.sensitive_gids())   # un grupo docker que aparece (punto 3)
-                        self._valuable_sync(kc)
-                        self._shield_refresh()
-                        self._shield_verify(kc, now)
+                        with selfprofile.section("kcover.half_minute"):
+                            kc.set_mounted(kguard.mounted_devs(zfs_devices=self._zfs_now()))
+                            kc.set_sensitive_gids(kguard.sensitive_gids())   # un grupo docker que aparece (punto 3)
+                            self._valuable_sync(kc)
+                            self._shield_refresh()
+                            self._shield_verify(kc, now)
                     seq = kc.seq()
                     if seq != kc.last_seq:
                         kc.last_seq = seq

@@ -3569,8 +3569,10 @@ class Lineage:
     def escapes(self) -> list[dict]:
         """Lo que ejecutó con la raíz del host teniendo la marca de contenedor, desde la última vez (y fuera del mapa)."""
         try:
-            raw = b._elem(b.BPF_MAP_LOOKUP_ELEM, self.esc_seq_fd, struct.pack("<I", 0), b"\0" * 8)
-            seq = struct.unpack("<Q", raw[:8])[0]
+            count = self.__dict__.get("_esc")
+            if count is None or count.fd != self.esc_seq_fd:
+                count = self._esc = b.Counter(self.esc_seq_fd)
+            seq = count.read()
         except (b.BpfError, OSError):
             seq = self.last_esc + 1
         if seq == self.last_esc:
@@ -4147,9 +4149,12 @@ def swap_devices(swaps: str | None = None, dev_root: str = "") -> set[int]:
 
 
 def strict_devmem() -> bool | None:
-    """¿Trae este núcleo CONFIG_STRICT_DEVMEM (/dev/mem no da la RAM)? None si no se sabe (sin config)."""
+    """¿Trae este núcleo CONFIG_STRICT_DEVMEM (/dev/mem no da la RAM)? None si no se sabe (sin config). Lo que se supo
+    vale mientras corra este núcleo: su configuración es la de cuando se compiló."""
     import gzip
     rel = os.uname().release
+    if rel in _devmem:
+        return _devmem[rel]
     for path in (f"/boot/config-{rel}", "/proc/config.gz", f"/lib/modules/{rel}/config"):
         try:
             if path.endswith(".gz"):
@@ -4160,8 +4165,12 @@ def strict_devmem() -> bool | None:
                     text = f.read()
         except OSError:
             continue
-        return "CONFIG_STRICT_DEVMEM=y" in text
+        _devmem[rel] = "CONFIG_STRICT_DEVMEM=y" in text
+        return _devmem[rel]
     return None
+
+
+_devmem: dict[str, bool] = {}     # la versión del núcleo → lo que dijo su configuración
 
 
 # Los mapas de identidad en uso (uno por ShieldMaps, también el que se está construyendo): lo que el gate comprueba llega

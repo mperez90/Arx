@@ -1094,5 +1094,177 @@ class TheListsAnswerForDpkg(unittest.TestCase):
         self.assertEqual(self.searches(), 0)
 
 
+class TheSecondOfTheKernelCover(unittest.TestCase):
+    """Lo que el hilo de la cobertura del núcleo hacía cada segundo: ahora, en el segundo en que algo cambia."""
+
+    def setUp(self):
+        from arx.modules import kcover, kguard, selfprotect
+        self.d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.d, True)
+        for n in ("status", "ping", "runc", "passwd"):
+            with open(os.path.join(self.d, n), "w") as f:
+                f.write("x")
+            os.utime(os.path.join(self.d, n), (1, 1))
+        self.k = k = selfprotect.Keeper.__new__(selfprotect.Keeper)
+        k.accounts = kguard.Accounts(judge=lambda uid: False, local_only=True)
+        k.accounts.SOURCES = (self.at("passwd"),)
+        k.fcap_paths, k._kc_at = [self.at("ping")], {"accounts": 0.0, "mounted": 0.0}
+        k.kc = mock.Mock()
+        k.kc.shield._runtime_paths = [self.at("runc"), self.at("crun")]
+        self.watch = mock.Mock(quiet=mock.Mock(return_value=True))
+        self.now = 1000.0
+        for p in (mock.patch.object(kcover, "PKGDB_FILES", (self.at("status"), self.at("no"))),
+                  mock.patch.object(kguard.time, "monotonic", lambda: self.now)):
+            p.start()
+            self.addCleanup(p.stop)
+
+    def at(self, name):
+        return os.path.join(self.d, name)
+
+    def turns(self, seconds):
+        """Las vueltas de `seconds` segundos, cinco por segundo; a qué hora se hizo lo de cada segundo."""
+        did, end = [], self.now + seconds
+        while self.now < end - 0.01:
+            self.now = round(self.now + 0.2, 3)
+            if self.now - self.k._kc_at["accounts"] >= 1.0 and self.k._second_due(self.watch, self.now):
+                self.k._kc_at["accounts"] = self.now
+                self.k.accounts.known.update(dict.fromkeys(self.k.accounts.seen))
+                did.append(self.now)
+        return did
+
+    def test_at_rest_it_is_done_once_every_five_seconds(self):
+        self.assertGreaterEqual(len(self.turns(5)), 4)          # la primera vez, y mientras las firmas se asientan
+        self.turns(5)
+        self.assertLessEqual(len(self.turns(60)), 12)
+
+    def test_each_file_that_changes_is_seen_within_the_second(self):
+        self.turns(20)
+        for name in ("status", "ping", "runc", "passwd", "crun", "no"):
+            with self.subTest(name):
+                was = self.now
+                with open(self.at(name), "a") as f:
+                    f.write("y")
+                did = self.turns(12)
+                self.assertLessEqual(did[0] - was, 1.21)
+                self.assertGreaterEqual(len([t for t in did if t - was <= 5]), 4)     # y otra vez hasta que se asienta
+        for change in (lambda: os.chmod(self.at("ping"), 0o600), lambda: os.replace(self.at("crun"), self.at("runc")),
+                       lambda: os.unlink(self.at("runc"))):
+            was = self.now
+            change()
+            self.assertLessEqual(self.turns(12)[0] - was, 1.21)
+
+    def test_what_is_pending_is_not_left_for_later(self):
+        k = self.k
+        self.turns(20)
+        for ask in (lambda: k.accounts.tell([1000], []), lambda: k.accounts.seen.add(1234),
+                    lambda: k._kc_at.update(accounts=-1e9), lambda: k._kc_at.update(accounts=0.0)):
+            was = self.now
+            ask()
+            did = self.turns(3)
+            self.assertTrue(did and did[0] - was <= 1.21, did)
+            k.accounts._told_next = None
+            self.turns(5)
+        k.accounts.told, k.accounts._told_seen = {1000: True}, self.now - kguard_ttl() - 1
+        self.assertGreaterEqual(len(self.turns(3)), 2)
+
+    def test_without_the_notice_of_the_sessions_it_is_done_every_second(self):
+        self.turns(20)
+        self.watch.quiet.return_value = False
+        self.assertGreaterEqual(len(self.turns(5)), 4)
+        self.watch = object()
+        self.assertGreaterEqual(len(self.turns(5)), 4)
+
+    def test_the_watch_says_it_is_quiet_only_when_it_is(self):
+        from arx.modules import kguard
+        w = kguard.SliceWatch.__new__(kguard.SliceWatch)
+        w.fd, w.moved, w.paths, w.wds, w.set_at = 3, False, ("/a", "/b"), {1: "/a", 2: "/b"}, self.now
+        self.assertTrue(w.quiet())
+        for name, bad in (("fd", -1), ("moved", True), ("wds", {2: "/b"}), ("set_at", self.now - 301)):
+            with self.subTest(name), mock.patch.object(w, name, bad):
+                self.assertFalse(w.quiet())
+
+
+class TheLinksOfTheKernelCover(unittest.TestCase):
+    def test_the_link_is_read_every_time_and_the_program_once(self):
+        from arx.modules import kguard
+        kc = kguard.KernelCover.__new__(kguard.KernelCover)
+        kc.links = [("open", 10, 11, "abc", 7), ("exec", 20, 21, "def", 8)]
+        info = {10: {"prog_tag": "abc", "prog_id": 7}, 11: {"link_id": 1, "prog_id": 7},
+                20: {"prog_tag": "def", "prog_id": 8}, 21: {"link_id": 2, "prog_id": 8}}
+        read, now = [], [100.0]
+        with mock.patch.object(kguard, "_fdinfo", lambda fd: read.append(fd) or info[fd]), \
+                mock.patch.object(kguard.time, "monotonic", lambda: now[0]), \
+                mock.patch.object(kguard, "kernel_link_ids", lambda: {1, 2}):
+            self.assertEqual(kc.verify()["bad"], [])
+            del read[:]
+            self.assertEqual((kc.verify()["bad"], read), ([], [11, 21]))
+            info[21] = {"link_id": 2, "prog_id": 9}
+            self.assertEqual(kc.verify()["bad"], ["exec"])
+            info[21] = {"link_id": 2, "prog_id": 8}
+            info[20] = {}
+            self.assertEqual(kc.verify()["bad"], ["exec"])        # el que no cuadró se lee otra vez entero
+            info[20] = {"prog_tag": "def", "prog_id": 8}
+            self.assertEqual(kc.verify()["bad"], [])
+            now[0] += 301
+            del read[:]
+            kc.verify()
+            self.assertEqual(read, [10, 11, 20, 21])
+
+    def test_the_counter_is_the_one_of_its_map(self):
+        import ctypes
+        from arx.modules import bpflsm, kguard, kshield
+        there = {5: 41, 6: 42, 7: 1}
+
+        def sys_(cmd, attr):
+            fd, key, value, flags = bpflsm._ELEM_ATTR.unpack(attr)
+            self.assertEqual((cmd, flags, ctypes.c_uint32.from_address(key).value), (bpflsm.BPF_MAP_LOOKUP_ELEM, 0, 0))
+            if there[fd] is None:
+                raise bpflsm.BpfError(9, "x")
+            ctypes.c_uint64.from_address(value).value = there[fd]
+            return 0
+        kc, lin = kguard.KernelCover.__new__(kguard.KernelCover), kshield.Lineage.__new__(kshield.Lineage)
+        kc.seq_fd, kc.last_seq, lin.esc_seq_fd, lin.escapes_fd, lin.last_esc = 5, 3, 7, 8, 1
+        with mock.patch.object(bpflsm, "_sys", sys_), mock.patch.object(bpflsm, "map_items", return_value={}) as items:
+            self.assertEqual((kc.seq(), kc.seq()), (41, 41))
+            there[5] = 43
+            self.assertEqual(kc.seq(), 43)
+            kc.seq_fd = 6
+            self.assertEqual(kc.seq(), 42)
+            there[6] = None
+            self.assertEqual(kc.seq(), 3)                        # sin poder leerlo, lo último
+            self.assertEqual((lin.escapes(), items.call_count), ([], 0))
+            there[7] = None
+            lin.escapes()
+            self.assertEqual(items.call_count, 1)                # y aquí se mira lo que haya
+
+    def test_the_configuration_of_the_kernel_is_read_once_for_each_kernel(self):
+        from arx.modules import kshield
+        told = os.path.join(tempfile.mkdtemp(), "c")
+        self.addCleanup(shutil.rmtree, os.path.dirname(told), True)
+        with open(told, "w") as f:
+            f.write("CONFIG_STRICT_DEVMEM=y\n")
+        real, rel, there = open, ["1.test"], [False]
+
+        def fake(p, *a, **k):
+            if str(p) == f"/boot/config-{rel[0]}" and there[0]:
+                return real(told, *a, **k)
+            raise FileNotFoundError(p)
+        with mock.patch.dict(kshield._devmem, clear=True), mock.patch("builtins.open", fake), \
+                mock.patch.object(kshield.os, "uname", lambda: mock.Mock(release=rel[0])):
+            self.assertIsNone(kshield.strict_devmem())           # no se supo: se pregunta otra vez
+            there[0] = True
+            self.assertIs(kshield.strict_devmem(), True)
+            with real(told, "w") as f:
+                f.write("# CONFIG_STRICT_DEVMEM is not set\n")
+            self.assertIs(kshield.strict_devmem(), True)
+            rel[0] = "2.test"
+            self.assertIs(kshield.strict_devmem(), False)
+
+
+def kguard_ttl():
+    from arx.modules import kguard
+    return kguard.TOLD_TTL_S
+
+
 if __name__ == "__main__":
     unittest.main()

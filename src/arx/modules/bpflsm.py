@@ -677,6 +677,22 @@ def _elem(cmd: int, fd: int, key: bytes, value: bytes | None = None, flags: int 
     return buf.raw[at:]
 
 
+class Counter:
+    """El primer u64 de un mapa de tipo array, para quien lo mira varias veces por segundo: la orden y su búfer, ya
+    hechos. De un solo hilo."""
+
+    def __init__(self, fd: int):
+        self.fd = fd
+        self.buf = (ctypes.c_uint64 * 2)()          # la clave (0) y, detrás, el valor
+        where = ctypes.addressof(self.buf)
+        self.attr = _ELEM_ATTR.pack(fd, where, where + 8, 0)
+
+    def read(self) -> int:
+        """Lo que vale ahora. BpfError si no se puede leer."""
+        _sys(BPF_MAP_LOOKUP_ELEM, self.attr)
+        return self.buf[1]
+
+
 def map_update(fd: int, key: bytes, value: bytes, flags: int = BPF_ANY) -> None:
     _elem(BPF_MAP_UPDATE_ELEM, fd, key, value, flags)
 
