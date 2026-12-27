@@ -134,6 +134,38 @@ class SudoThatEnded(WithOrigin):
                    {"_PID": "101", "SYSLOG_IDENTIFIER": ["sudo", "x"]}, {"_PID": "101", "_COMM": "sudo"}):
             self.assertEqual(self.read(self.entry(**kw)), [], kw)
 
+    def test_every_sudo_and_su_counts_as_what_it_is(self):
+        """También sudo-rs, con su nombre o en la carpeta donde lo pone Ubuntu."""
+        for exe, comm, kind in (("/usr/bin/sudo-rs", "sudo-rs", "sudo"), ("/usr/bin/sudo.ws", "sudo.ws", "sudo"),
+                                ("/usr/lib/cargo/bin/sudo", "sudo", "sudo"), ("/usr/lib/cargo/bin/su", "su", "su"),
+                                ("/usr/bin/su-rs", "su-rs", "su")):
+            self.assertEqual(self.read(self.entry(_EXE=exe, _COMM=comm, SYSLOG_IDENTIFIER=comm)), [(kind, self.DENIED)])
+        self.assertEqual(self.read(self.entry(_EXE="/usr/local/bin/sudo-rs", _COMM="sudo-rs")), [])
+
+    def test_an_entry_with_odd_fields_does_not_stop_the_reading(self):
+        """journald da una lista de octetos cuando un campo no es texto: esa entrada no cuenta, y las demás sí."""
+        odd = [47, 116, 109, 112, 47, 255]
+        good = self.entry()
+        text = "\n".join(json.dumps(e) for e in (self.entry(_EXE=odd, _PID="7"), self.entry(_EXE=odd, _COMM="smbd"),
+                                                self.entry(_EXE=odd, _PID=odd), self.entry(_EXE={"a": 1}, _PID="7"), good))
+        self.assertEqual(sensors._sshd_entries(text), [])
+        self.assertEqual(sensors._local_auth[-1:], [("sudo", self.DENIED)])
+        self.assertEqual({k for k, _m in sensors._local_auth}, {"sudo"})
+        with mock.patch.object(origin, "ran_by", side_effect=RuntimeError("x")), \
+                mock.patch.object(sensors.vitals, "swallowed") as told:
+            self.assertIsNone(sensors._exe_when_sent(good))
+        told.assert_called_once()
+
+    def test_the_follower_goes_on_after_an_odd_one(self):
+        patch(self, sensors, "_follow_wake", [lambda _k: None])
+        saved = dict(sensors._follow)
+        self.addCleanup(sensors._follow.update, saved)
+        sensors._follow.update(proc=None, lines=[], lost=0, cursor=None, lock=threading.Lock())
+        out = [json.dumps(self.entry(_EXE=[255], _PID="7", _COMM=c, __CURSOR=c)) for c in ("sudo", "sshd", "auditd")]
+        sensors._follow_reader(mock.Mock(stdout=[*out, json.dumps(self.entry(__CURSOR="last"))]))
+        self.assertEqual((sensors._follow["cursor"], sensors._follow["lost"]), ("last", 0))
+        self.assertEqual([e["_EXE"] for e in sensors._follow["lines"] if isinstance(e.get("_EXE"), str)], ["/usr/bin/sudo"])
+
     def test_the_follower_wakes_and_keeps_only_those(self):
         woken = []
         patch(self, sensors, "_follow_wake", [woken.append])
@@ -151,7 +183,9 @@ class SudoThatEnded(WithOrigin):
 
     def test_the_journal_is_asked_by_name_too(self):
         cmd = " ".join(sensors._follow_cmd(None))
-        self.assertIn(" SYSLOG_IDENTIFIER=sudo SYSLOG_IDENTIFIER=su + ", cmd)
+        names = ("sudo", "sudo-rs", "sudo.ws", "su", "su-rs")
+        self.assertIn(" " + " ".join(f"SYSLOG_IDENTIFIER={n}" for n in names) + " + ", cmd)
+        self.assertIn(" ".join(f"_COMM={n}" for n in names), cmd)
 
 
 class TheBook(WithOrigin):

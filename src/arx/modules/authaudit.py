@@ -100,7 +100,7 @@ def _program(pid: int) -> str | None:
     if _pid_ns(pid) != _pid_ns(1):
         return None            # el sshd de un contenedor habla de sus cuentas, no de las de este servidor
     if exe in sensors._LOCAL_AUTH_EXES:
-        kind = os.path.basename(exe)
+        kind = sensors._LOCAL_AUTH_EXES[exe]
     elif exe in (sensors.sshd_exes_filter() or ()):
         kind = "ssh"
     else:
