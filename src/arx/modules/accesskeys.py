@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import contextlib
 import errno
+import math
 import os
 import re
 import shlex
@@ -39,6 +40,7 @@ _HOME_AT_LOGIN = re.compile(r"^\s*[^#\s].*\bpam_(?:mount|fscrypt|zfs_key)\.so", 
 _conf: "OrderedDict[tuple, dict | None]" = OrderedDict()
 _patterns: "OrderedDict[str, None]" = OrderedDict()       # los AuthorizedKeysFile que han estado en vigor
 _sweep: dict = {"spent": 0.0, "keys": {}, "asked": {}, "mute": set()}
+_mounted: dict = {"text": None, "seen": {}}               # {montaje: desde cuándo se le ve (segundos de arranque)}
 
 
 class Late(Exception):
@@ -46,9 +48,11 @@ class Late(Exception):
     cuenta si nunca llega a saberse."""
 
 
-def begin() -> None:
-    """Al empezar un barrido: lo leído en el anterior se vuelve a leer."""
+def begin(now: float | None = None) -> None:
+    """Al empezar un barrido: lo leído en el anterior se vuelve a leer, y se apunta qué hay montado en ese momento."""
     _sweep.update(spent=0.0, keys={}, asked={}, mute=set())
+    if now is not None:
+        _remember_mounts(now)
 
 
 @contextlib.contextmanager
@@ -70,6 +74,7 @@ def asking(why: str):
 
 def reset() -> None:
     begin()
+    _mounted.update(text=None, seen={})
     _conf.clear()
     _patterns.clear()
 
@@ -244,18 +249,40 @@ def _wall(at: float, now: float) -> float:
     return time.time() - (now - at)
 
 
-def _mounts() -> tuple[dict, set]:
-    """({punto de montaje: tipo} de lo montado, los puntos que hay en fstab)."""
+def _text(path: str) -> str:
+    try:
+        with open(path, encoding="utf-8", errors="replace", newline="\n") as f:
+            return f.read()
+    except OSError:
+        return ""
+
+
+def _same_mount(m: dict) -> tuple:
+    return tuple(m[k] for k in ("id", "parent", "dev", "root", "point", "fstype", "source"))
+
+
+def _remember_mounts(now: float) -> None:
+    """Desde cuándo se ve cada montaje. El núcleo reutiliza los números, pero lista lo nuevo al final: uno que ahora va
+    detrás de otro que antes le seguía se ha vuelto a montar."""
     from arx import config
-    texts = []
-    for path in (MOUNTINFO, FSTAB):
-        try:
-            with open(path, encoding="utf-8", errors="replace", newline="\n") as f:
-                texts.append(f.read())
-        except OSError:
-            texts.append("")
-    now = {m["point"]: m["fstype"] for m in config.parse_mountinfo(texts[0])}
-    rows = [ln.split() for ln in textlines(texts[1]) if not ln.lstrip().startswith("#")]
+    text = _text(MOUNTINFO)
+    if text == _mounted["text"]:
+        return
+    seen, place, last = _mounted["seen"], {m: n for n, m in enumerate(_mounted["seen"])}, -1
+    fresh = {}
+    for m in map(_same_mount, config.parse_mountinfo(text)):
+        at = place.get(m, -1)
+        fresh[m] = seen[m] if at > last else now
+        last = max(last, at)
+    _mounted.update(text=text, seen=fresh)
+
+
+def _mounts() -> tuple[dict, set]:
+    """({punto de montaje: (tipo, desde cuándo se ve ese mismo montaje)}, los puntos que hay en fstab)."""
+    from arx import config
+    now = {m["point"]: (m["fstype"], _mounted["seen"].get(_same_mount(m), math.inf))
+           for m in config.parse_mountinfo(_text(MOUNTINFO))}
+    rows = [ln.split() for ln in textlines(_text(FSTAB)) if not ln.lstrip().startswith("#")]
     return now, {config._unescape(r[1]) for r in rows if len(r) > 1}
 
 
@@ -278,21 +305,24 @@ def _home_comes_and_goes(home: str) -> bool:
     return False
 
 
-def _moves(path: str, home: str) -> bool:
-    """¿Está la llave en un sitio de la carpeta personal que se monta y se desmonta? Lo que no está en fstab, lo que
-    está y ahora no se ve montado, y lo que monta la propia sesión."""
+def _moves(path: str, home: str, born: float | None) -> bool:
+    """¿Está la llave en un sitio de la carpeta personal que se monta y se desmonta? Lo que está en fstab y ahora no se
+    ve montado, lo que monta la propia sesión y, de lo que no está en fstab (ZFS, automontaje), lo que no se había visto
+    ya montado cuando nació la conexión (`born`; None: no se sabe)."""
     home = home.rstrip("/")
     if not home or not path.startswith(home + "/"):
         return False
     now, listed = _mounts()
     for point in {*now, *listed}:
         if (point == home or point.startswith(home + "/")) and path.startswith(point.rstrip("/") + "/"):
-            if point not in listed or point not in now or now[point] == "ecryptfs" or now[point].startswith("fuse"):
+            kind, seen = now.get(point, ("", math.inf))
+            if not kind or kind == "ecryptfs" or kind.startswith("fuse") or \
+                    point not in listed and (born is None or seen >= born):
                 return True
     return _home_comes_and_goes(home)
 
 
-def _doubt(acc: dict, patterns: list[str], since: float) -> str | None:
+def _doubt(acc: dict, patterns: list[str], since: float, born: float | None = None) -> str | None:
     """Por qué no basta con no haberla encontrado en esos ficheros: uno no se deja leer, o algo cambió después."""
     from arx.modules import users
     home = acc.get("home") or "/"
@@ -304,7 +334,7 @@ def _doubt(acc: dict, patterns: list[str], since: float) -> str | None:
                 return "unreadable"
             if path.startswith(home.rstrip("/") + "/") and not os.path.isdir(home):
                 return "nohome"
-            if _moves(path, home):
+            if _moves(path, home, born):
                 return "mounted"
             try:
                 st = os.lstat(path)
@@ -400,8 +430,9 @@ def quick(access: dict) -> bool:
     return any(_found(access, *_of_account(acc, p)) for p in dict.fromkeys([*_patterns, DEFAULT_FILES]))
 
 
-def judge(access: dict, at: float, now: float, options_in_use: list[tuple]) -> str:
-    """«ok», «no», «wait», o por qué no se puede saber. `options_in_use`: las de cada sshd que pudo aceptarlo."""
+def judge(access: dict, at: float, now: float, options_in_use: list[tuple], born: float | None = None) -> str:
+    """«ok», «no», «wait», o por qué no se puede saber. `options_in_use`: las de cada sshd que pudo aceptarlo; `born`:
+    cuándo nació la conexión, si se sabe."""
     from arx.modules import users
     if not str(access.get("fingerprint") or "").startswith("SHA256:"):
         return "nofp"
@@ -440,7 +471,7 @@ def judge(access: dict, at: float, now: float, options_in_use: list[tuple]) -> s
             doubt = doubt or "unreadable"
         if said not in (None, "no", "wait"):
             doubt = doubt or said
-        doubt = doubt or _doubt(acc, [pattern], since)
+        doubt = doubt or _doubt(acc, [pattern], since, born)
         if conf_time(opts) >= since:
             doubt = doubt or "changed"
         if access.get("cert") and ca:

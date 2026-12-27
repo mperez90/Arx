@@ -920,7 +920,7 @@ def _key_verdict(a: dict, now: float) -> tuple[str, dict | None]:
     if a["source"] != "journal":
         return "unverified", None
     opts, doubt = _running_options(a)
-    verdict = accesskeys.judge(a, a["at"], now, opts)
+    verdict = accesskeys.judge(a, a["at"], now, opts, _began(a))
     if verdict == "wait":
         raise accesskeys.Late("late")
     if verdict != "no":
@@ -1283,7 +1283,7 @@ def sweep(now: float | None = None) -> list[dict]:
     with _lock:
         _start()
         now = cryptprobe.boot_s() if now is None else now
-        accesskeys.begin()
+        accesskeys.begin(now)
         _st["served"] = {}
         _safely(_probe, now)
         gone = _safely(cryptprobe.lost)

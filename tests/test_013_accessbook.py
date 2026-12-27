@@ -564,6 +564,28 @@ class KeyTests(World):
                 self.assertEqual(len(self.judge(fp=FP2, pid=900 + n)), found)
         self.assertEqual(self.counts("keys")["skipped"], {"mounted": 6})
 
+    def test_home_on_a_mount_that_was_there_before_the_connection(self):
+        """Fuera de fstab (un conjunto de ZFS, un /home aparte que monta systemd)."""
+        self.authorize("")
+        info = Path(keys.MOUNTINFO)
+        root, run = "22 1 8:1 / / rw - ext4 /dev/x rw\n", "31 22 0:40 / /run/user/0 rw - tmpfs tmpfs rw\n"
+        home = f"30 22 0:39 / {self.home} rw - zfs tank/home/ana rw\n"
+        steps = ((root + home, 0),               # aparece entre el barrido anterior y este
+                 (root + home, 1), (root + home + run, 1),
+                 (root + run + home, 0),         # se ha vuelto a montar, con el mismo número
+                 (root + run + home, 1),
+                 (root + run + home.replace("30 ", "33 "), 0), (root + run, 1), (root + run + home, 0))
+        info.write_text(root)
+        self.sweeps(1)
+        for n, (table, found) in enumerate(steps):
+            with self.subTest(n):
+                self.now += 60
+                self.connect(pid=900 + 10 * n)
+                info.write_text(table)
+                self.accepted(pid=900 + 10 * n, fp=FP2)
+                self.assertEqual(len([f for f in self.sweeps(2) if f["kind"] == "access_key_unknown"]), found)
+        self.assertEqual(self.counts("keys")["skipped"], {"mounted": 4})
+
     def test_options_of_the_running_sshd(self):
         self.assertEqual(keys.options("sshd: /usr/sbin/sshd -D -oLogLevel=ERROR -f /etc/x -p 22 -4q [listener] 0 of 1"),
                          (("-o", "LogLevel=ERROR", "-f", "/etc/x"), {"D", "o", "f", "p", "4", "q"}))
