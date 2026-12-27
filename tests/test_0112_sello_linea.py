@@ -14,7 +14,7 @@ import unittest  # noqa: E402
 from unittest import mock  # noqa: E402
 
 from arx import accounts, config  # noqa: E402
-from arx.modules import gatesign, logchain, pkgseal, pkgtx, response  # noqa: E402
+from arx.modules import gatesign, logchain, pkgseal, pkgtx, response, service  # noqa: E402
 from test_0112_lim_confianza_manifiestos import SSHD, make_deb  # noqa: E402
 from test_0112_pkgseal_tofu import V, _Base  # noqa: E402
 
@@ -131,6 +131,26 @@ class AFileWhoseLineIsNotSealed(_Line):
 
     def kinds(self):
         return [(k, sev) for k, sev, _i in self.findings()]
+
+    def test_the_check_of_arx_itself_waits_for_the_seal(self):
+        """Con el sello por confirmar, el autoexamen no dice que los ficheros de Arx no estén intactos."""
+        from arx.modules import provenance
+        self.sshd()
+        self.passes()
+        self.old_guard(("1.0",))
+        with mock.patch.object(provenance, "_md5sums_files", return_value=[__file__]):
+            self.assertEqual(self.restart(), "tampered")
+            self.assertEqual(provenance.verify_package_why("arx"), (None, "unconfirmed"))
+            for d in ("sealed_units", "_units"):
+                p = mock.patch.object(service, d, return_value={})
+                p.start()
+                self.addCleanup(p.stop)
+            with mock.patch.object(service, "_runs_from_package", return_value=True), \
+                    mock.patch.object(service, "host_pkg_kind", return_value="dpkg"), \
+                    mock.patch.object(provenance, "verify_package_why", return_value=(None, "unconfirmed")):
+                self.assertEqual(service.self_check(dropin_dirs=()), [])
+            with mock.patch.object(pkgseal, "_unconfirmed", return_value=False):
+                self.assertEqual(provenance.verify_package_why("arx"), (None, "unverified"))
 
     def test_it_is_to_be_confirmed_and_everything_is_verified_again(self):
         for versions, bind in ((("1.0",), True), (("2.0", "3.0"), True), (("4.0",), False)):

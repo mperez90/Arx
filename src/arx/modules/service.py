@@ -1548,6 +1548,8 @@ def self_check(dropin_dirs=DROPIN_DIRS) -> list[dict]:
                          "fix": "sudo dnf reinstall arx",
                          "fp_key": "self_tamper|rpm-header"})
         return findings
+    if cause == "unconfirmed":      # el sello de los paquetes se rehace ahora (pkg_seal_unconfirmed): la próxima vuelta
+        return findings
     if verified is not None:
         changed = [*verified[0], *verified[1]]
     elif cause == "unverified":

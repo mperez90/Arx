@@ -2163,6 +2163,12 @@ def _judged(pkg: str) -> tuple[dict | None, bool]:
     return _record_for(store, pkg), True
 
 
+def unconfirmed() -> bool:
+    """¿El sello no vale solo porque su línea se escribió con el gate parado? (lo dice `findings`: pkg_seal_unconfirmed)"""
+    store, value = judge()
+    return value == "tampered" and _unconfirmed(store)
+
+
 def manifest_ok(pkg: str, md5sums_path: str | None = None) -> bool | None:
     """¿Se puede juzgar con el `.md5sums` de ese paquete? True: es el que Arx selló; False: no (la distribución firmó
     otro, cambió sin cambiar la versión, el sello no es el del registro o una versión nueva que nada pudo probar);
