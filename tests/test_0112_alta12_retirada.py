@@ -359,13 +359,16 @@ class TheServiceLeavesNothingOfArx(unittest.TestCase):
         proxy = os.path.join(d, "arx.service.d", "60-arx-proxy.conf")
         sl = os.path.join(d, "arx.slice")
         limits = os.path.join(sl + ".d", "60-arx-limits.conf")
-        for p in (proxy, limits):
+        timer = os.path.join(d, "arx-learn.timer")
+        for p in (proxy, limits, timer):
             os.makedirs(os.path.dirname(p), exist_ok=True)
             open(p, "w").close()
-        with mock.patch.object(service, "PROXY_DROPIN", proxy), mock.patch.object(service, "SLICE_PATH", sl):
+        with mock.patch.object(service, "PROXY_DROPIN", proxy), mock.patch.object(service, "SLICE_PATH", sl), \
+                mock.patch.object(service, "AUTO_TIMER_PATH", timer):
             self.assertEqual(self.run_it(), 0)
         self.assertFalse(os.path.exists(proxy))
         self.assertFalse(os.path.exists(limits))
+        self.assertFalse(os.path.exists(timer))
         self.assertIn(("disable", "--now", "arx-learn.timer"), self.calls)   # no apunta a un programa que ya no está
 
     def test_nothing_of_arx_is_left(self):

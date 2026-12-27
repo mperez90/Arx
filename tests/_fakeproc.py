@@ -21,6 +21,7 @@ import inspect
 import io
 import json
 import os
+import pathlib  # noqa: F401 - antes que los dobles: en 3.10 se queda con el os.stat que haya al importarse
 import re
 import subprocess
 import sys

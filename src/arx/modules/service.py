@@ -573,6 +573,7 @@ WantedBy=timers.target
 # ── M3 parte 2: temporizador de aprendizaje automático (pieza propia, B73) ────
 AUTO_SERVICE_PATH = "/etc/systemd/system/arx-learn.service"
 AUTO_TIMER_PATH = "/etc/systemd/system/arx-learn.timer"
+AUTO_TIMER_WANTS = "/etc/systemd/system/timers.target.wants/arx-learn.timer"
 
 
 def _auto_texts() -> tuple[str, str]:
@@ -760,14 +761,17 @@ def _refresh_auto_timer() -> bool:
 
 def remove_auto_timer() -> None:
     if _systemd_available() and _is_root():
-        systemctl("disable", "--now", "arx-learn.timer", check=False)
+        there = any(os.path.lexists(p) for p in (AUTO_TIMER_PATH, AUTO_SERVICE_PATH, AUTO_TIMER_WANTS))
+        if there:
+            systemctl("disable", "--now", "arx-learn.timer", check=False)
         for p in (AUTO_TIMER_PATH, AUTO_SERVICE_PATH):
             try:
                 os.remove(p)
             except OSError:
                 pass
         _seal_extra([AUTO_SERVICE_PATH, AUTO_TIMER_PATH], add=False)
-        systemctl("daemon-reload", check=False)
+        if there:
+            systemctl("daemon-reload", check=False)
 
 
 def _prereqs_ok() -> bool:
