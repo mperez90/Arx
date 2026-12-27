@@ -113,6 +113,34 @@ class Places(Pages):
             self.a.store.db.execute("UPDATE cases SET kind = ?, published_at = NULL WHERE case_id = ?", (kind, cid))
         self.assertEqual([c["case_id"] for c in self.a._feed_rows()[1]], [cases[2], cases[3], cases[1], cases[0]])
 
+    def test_the_first_page_keeps_room_for_the_most_urgent(self):
+        self.limit(items=4)
+        cases = [self.approved(i) for i in range(5)]
+        with self.a.store.tx():
+            for cid in cases:
+                self.a.store.db.execute("UPDATE cases SET kind = ?, published_at = NULL, feed_page = NULL WHERE case_id = ?",
+                                        ("c2" if cid == cases[4] else "repeat", cid))
+        with mock.patch.object(jury, "verify_item", lambda item, *a, **k: (item["target"]["value"], "")):
+            self.w.cycle()
+        self.assertEqual(sorted(self.ids(1)), sorted([*cases[:2], cases[4]]))   # el cuarto sitio sigue guardado
+        self.assertEqual(sorted(self.ids(2)), sorted(cases[2:4]))
+
+    def test_without_a_page_yet_the_latest_go_first(self):
+        cases = [self.approved(i) for i in range(3)]
+        for i, cid in enumerate(cases):
+            self.a.store.db.execute("UPDATE cases SET published_at = approved_at, feed_page = ? WHERE case_id = ?",
+                                    (1 if i == 1 else None, cid))
+        self.assertEqual([c["case_id"] for c in self.a._feed_rows()[0]], [cases[1], cases[2], cases[0]])
+
+    def test_the_count_leaves_out_what_is_never_published(self):
+        self.limit(pages=1)
+        self.approved(0)
+        self.w.cycle()
+        self.approved(1)
+        self.assertEqual(self.a.status()["feed"]["waiting"], 1)
+        with mock.patch.object(type(self.a), "never", {"45.9.150.2"}):
+            self.assertEqual(self.a.status()["feed"], {"published": 1, "waiting": 0, "oldest_waiting": None})
+
     def test_what_is_published_of_a_case_does_not_change(self):
         cid = self.approved(0)
         self.w.cycle()
@@ -241,6 +269,24 @@ class Host(Pages):
             self.assertEqual(self.update()["pending"], [2])
             self.assertEqual(self.applied(), {first: 1})
         self.assertEqual([e for e in self.events if e["kind"] == "vaccine_rejected"], [])   # por lo mismo, una vez
+
+    def test_a_page_under_another_delegation_is_still_to_come(self):
+        first, second = self.two()
+        self.update()
+        doc = json.loads(self.w.read("network-2.json"))
+        body = consensus.unseal(doc["delegation"], MASTER_PUB)
+        other = os.urandom(32)
+        feed = consensus.unseal(doc["feed"], self.a.pub)
+        self.old["network-2.json"] = json.dumps({
+            **doc, "delegation": consensus.seal({**body, "serial": body["serial"] + 1}, base.MASTER),
+            "feed": consensus.seal({**feed, "serial": feed["serial"] + 1}, other)}).encode()
+        third = self.approved(2)
+        self.a.reject(second, "x")
+        self.w.cycle()
+        self.assertEqual(self.ids(2), [third])
+        self.assertEqual(self.update()["pending"], [2])
+        self.assertEqual(self.applied(), {first: 1, second: 2})
+        self.assertEqual([e for e in self.events if e["kind"] == "vaccine_rejected"], [])
 
     def test_what_a_page_no_longer_brings_is_withdrawn(self):
         first, second = self.two()

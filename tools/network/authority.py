@@ -75,6 +75,7 @@ FEED_PAGES = 128                      # páginas del feed (vaccines.NETWORK_MAX_
 FEED_WAIT_S = 14 * DAY                # lo que un resultado aprobado espera a publicarse
 FEED_FAILS = 3                        # páginas que pueden fallar en un ciclo antes de dejar el resto para el siguiente
 URGENCY = {"c2": 0, "beacon": 1, "origin": 2, "repeat": 3}
+FIRST_PAGE = ("c2", "beacon")         # tienen reservada una cuarta parte de la primera página, la única que lee un Arx < 0.1.3
 OVERRULE_ROOM = 1024                  # lo que ocupa, como mucho, la firma de quien revisó un caso con vetos
 PAGE = 500
 MAX_PAGES = 200                      # por ciclo: lo que no quepa, al siguiente (el cursor no se pierde)
@@ -1737,16 +1738,17 @@ class Authority:
                                           "COALESCE(published_at, approved_at) > ?", now - FEED_WAIT_S)
                 if c["target"] not in never
                 and (c["published_at"] is None or c["published_at"] + _item_ttl(c["kind"]) > now)]
-        # los que ya tienen página, primero: conservan la suya
+        # los que ya tienen página, primero: conservan la suya. Los demás (de antes de las páginas), del más reciente al
+        # más antiguo, como se publicaban
         return (sorted((c for c in rows if c["published_at"] is not None),
-                       key=lambda c: (c["feed_page"] is None, c["published_at"], c["case_id"])),
+                       key=lambda c: (c["feed_page"] is None, -c["published_at"], c["case_id"])),
                 sorted((c for c in rows if c["published_at"] is None),
                        key=lambda c: (URGENCY.get(c["kind"], len(URGENCY)), c["approved_at"], c["case_id"])))
 
     def feed_pages(self) -> list[list[dict]]:
         """Lo que se publica, repartido en páginas. Un resultado publicado sigue en su página hasta que caduca, y su
-        caducidad cuenta desde que se publicó; uno nuevo entra en la primera con sitio, los más urgentes antes. La
-        primera página existe siempre."""
+        caducidad cuenta desde que se publicó; uno nuevo entra en la primera con sitio, los más urgentes antes, y la
+        primera página les guarda una parte (FIRST_PAGE). La primera página existe siempre."""
         now, limit = int(self.clock()), MAX_FEED_BYTES * 3 // 4  # dentro del sobre va en base64
         room = [[limit, MAX_ITEMS] for _ in range(FEED_PAGES)]
         pages: list[list[dict]] = [[] for _ in range(FEED_PAGES)]
@@ -1763,7 +1765,10 @@ class Authority:
                 self.log(f"case {c['case_id'][:12]} not published: {size} bytes")
                 continue
             own = [c["feed_page"]] if c["feed_page"] is not None and c["feed_page"] <= FEED_PAGES else []
-            k = next((k for k in (*own, *range(1, FEED_PAGES + 1)) if room[k - 1][0] >= size and room[k - 1][1]), None)
+            kept = (0, 0) if c["kind"] in FIRST_PAGE or own == [1] else (limit // 4, MAX_ITEMS // 4)
+            k = next((k for k in (*own, *range(1, FEED_PAGES + 1))
+                      if room[k - 1][0] - size >= (kept[0] if k == 1 else 0)
+                      and room[k - 1][1] > (kept[1] if k == 1 else 0)), None)
             if k is None:
                 self.log(f"feed full: {len(waiting)} result(s) waiting for a place")
                 break
@@ -2171,7 +2176,7 @@ class Authority:
                      for r in self.store.all("SELECT * FROM cases WHERE status = 'escalated' ORDER BY seen_at")]
         attested = {f"{r['att_state']}:{r['att_provider'] or '-'}": r["n"] for r in self.store.all(
             "SELECT att_state, att_provider, COUNT(*) AS n FROM nodes GROUP BY att_state, att_provider")}
-        published, waiting = self._feed_rows()
+        published, waiting = self._feed_rows(self.never)
         feed = {"published": len(published), "waiting": len(waiting),
                 "oldest_waiting": min((c["approved_at"] for c in waiting), default=None)}
         return {"net": self.net, "last_cycle": self.store.meta("last_cycle"),

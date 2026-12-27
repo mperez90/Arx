@@ -1177,6 +1177,9 @@ def _network_page(fetch, s: dict, k: int, at: int, d: dict, master: str, st: dic
     except (urllib.error.URLError, OSError, ValueError, TimeoutError):
         return None, None
     outer = outer if isinstance(outer, dict) else {}
+    theirs = consensus.unseal(outer.get("delegation") or {}, master)
+    if theirs is not None and theirs.get("serial") != d["serial"]:   # de antes o de después de un cambio de delegación
+        return None, None
     feed = consensus.unseal(outer.get("feed") or {}, d["network_key"])
     if feed is None or feed.get("kind") != "network-feed-page" or feed.get("net") != s["net"] or feed.get("page") != k:
         return None, tr("invalid signature: discarded unopened")
