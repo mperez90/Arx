@@ -592,9 +592,6 @@ def log_writable_by_web(path: str | None, uids=None) -> bool:
     return False
 
 
-WEB_PORTS = (80, 443, 8080, 8443)
-
-
 _CT_LINE = re.compile(r"\btcp\s+6\s+\d+\s+([A-Z_]+)\s+src=(\S+)\s+dst=\S+\s+sport=\d+\s+dport=(\d+)")
 _DONE_STATES = frozenset({"ESTABLISHED", "FIN_WAIT", "CLOSE_WAIT", "LAST_ACK", "TIME_WAIT"})   # CLOSE no: un SYN falso al que la víctima responde con RST
 
@@ -603,7 +600,8 @@ def established(ip: str, conntrack: str = CONNTRACK, conns=None) -> int:
     """Conexiones TCP de esa IP a los puertos web que completaron el saludo (conntrack: estado tras ESTABLISHED, o
     [ASSURED]; con un SYN falsificado se queda en SYN_RECV). Ronda 3 (S-N6): un SYN ya no basta. Sin conntrack, las del
     propio núcleo en /proc/net/tcp (ESTABLISHED o después)."""
-    want = ip.removeprefix("::ffff:")
+    from arx.modules import webports
+    want, web = ip.removeprefix("::ffff:"), webports.ports()
     n = 0
     try:
         with open(conntrack, encoding="ascii", errors="replace", newline="\n") as f:
@@ -611,7 +609,7 @@ def established(ip: str, conntrack: str = CONNTRACK, conns=None) -> int:
                 if want not in line:
                     continue
                 m = _CT_LINE.search(line)
-                if m and m.group(2).removeprefix("::ffff:") == want and int(m.group(3)) in WEB_PORTS and \
+                if m and m.group(2).removeprefix("::ffff:") == want and int(m.group(3)) in web and \
                         (m.group(1) in _DONE_STATES or "[ASSURED]" in line):
                     n += 1
         return n
@@ -624,7 +622,7 @@ def established(ip: str, conntrack: str = CONNTRACK, conns=None) -> int:
         flows = ctdump._dump_netlink() if hasattr(os, "geteuid") and os.geteuid() == 0 else None
         if flows:
             return sum(1 for f in flows if f.get("proto") == "tcp" and str(f.get("src")).removeprefix("::ffff:") == want
-                       and f.get("dport") in WEB_PORTS and (f.get("state") in _DONE_STATES or f.get("assured")))
+                       and f.get("dport") in web and (f.get("state") in _DONE_STATES or f.get("assured")))
     if conns is None:
         from arx.modules import recon
         try:
@@ -632,7 +630,7 @@ def established(ip: str, conntrack: str = CONNTRACK, conns=None) -> int:
         except Exception:  # noqa: BLE001
             conns = []
     return sum(1 for c in conns if str(c.get("remote_ip") or "").removeprefix("::ffff:") == want
-               and c.get("local_port") in WEB_PORTS and str(c.get("state")) in _DONE_STATES)
+               and c.get("local_port") in web and str(c.get("state")) in _DONE_STATES)
 
 
 # Revisión, punto 8: con código en el proceso del servidor web (mod_php, lua, njs…) ese código escribe en el registro
@@ -642,20 +640,20 @@ def established(ip: str, conntrack: str = CONNTRACK, conns=None) -> int:
 # cerradas que conntrack recuerda se cuenta uno por conexión (lo prudente: así se bloquea de menos, nunca de más). Más
 # peticiones en el registro de las que caben: lo que sobra lo escribió el código, no la red.
 def kernel_budget(ip: str, socks=None, flows=None) -> int:
-    from arx.modules import ctdump, flowwatch
-    want = ip.removeprefix("::ffff:")
+    from arx.modules import ctdump, flowwatch, webports
+    want, web = ip.removeprefix("::ffff:"), webports.ports()
     if socks is None:
         socks = flowwatch.dump_tcp(timeout=2.0) or []
     live, n = set(), 0
     for s in socks:
-        if str(s.get("dst") or "").removeprefix("::ffff:") == want and s.get("sport") in WEB_PORTS:
+        if str(s.get("dst") or "").removeprefix("::ffff:") == want and s.get("sport") in web:
             n += max(1, int(s.get("data_segs_in") or 0))
             live.add((s.get("dport"), s.get("sport")))
     if flows is None:
         flows = ctdump.flows(limit=50000)
     for f in flows or ():
         if f.get("proto") == "tcp" and str(f.get("src") or "").removeprefix("::ffff:") == want and \
-                f.get("dport") in WEB_PORTS and (f.get("sport"), f.get("dport")) not in live and \
+                f.get("dport") in web and (f.get("sport"), f.get("dport")) not in live and \
                 (f.get("state") in _DONE_STATES or f.get("assured")):
             n += 1
     return n

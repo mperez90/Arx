@@ -54,7 +54,6 @@ ENDED_SLACK_S = 10.0      # lo que puede tardar en atenderse el aviso de lo que 
 CONF_FILES_MAX = 4000
 CONF_DEPTH = 6
 CONF_READ_MAX = 1 << 20
-WEB_PORTS = frozenset({80, 443, 8080, 8443, 8000, 8008, 8888, 3000, 5000, 9000})
 # servidores web y de PHP: su unidad es un grupo web solo por correr en ella
 SERVERS = re.compile(r"^(?:nginx|openresty|angie|freenginx|apache2|httpd(?:[-.](?:worker|event|prefork))?|caddy|lighttpd|"
                      r"litespeed|lshttpd(?:\.\S+)?|openlitespeed|lsphp[\d.]*|php-fpm[\d.]*|php[\d.]*-fpm|php-cgi[\d.]*|"
@@ -90,7 +89,6 @@ _ENTRY = frozenset({"sshd", "login", "remote", "cockpit", "xrdp-sesman", "xdm", 
                     "gdm-smartcard"})
 _UPLOADERS = frozenset({"vsftpd", "ftp", "proftpd", "pure-ftpd", "samba"})   # sus sesiones pueden no tener terminal
 HOSTS, RESOLV = "/etc/hosts", "/etc/resolv.conf"
-_PORT_PIDS = re.compile(r"pid=(\d+)")
 _EMPTY = {"servers": frozenset(), "boxes": frozenset(), "uids": frozenset(), "confs": (), "apps": ()}
 
 _lock = threading.Lock()
@@ -234,17 +232,16 @@ _listening: dict = {"any": {}}   # pid → los puertos TCP que atiende, de la ú
 
 def _listeners() -> set[int]:
     """Los procesos que atienden un puerto web, sea cual sea su programa."""
-    from arx.modules import recon
+    from arx.modules import webports
     out: set[int] = set()
     every: dict[int, set[int]] = {}
-    for p in recon.collect_ports():
-        port = str(p.get("local") or "").rsplit(":", 1)[-1]
-        if str(p.get("proto") or "").startswith("tcp") and port.isdigit():
-            its = {int(x) for x in _PORT_PIDS.findall(str(p.get("process") or ""))}
-            for x in its:
-                every.setdefault(x, set()).add(int(port))
-            if int(port) in WEB_PORTS:
-                out |= its
+    its = webports.listeners()
+    web = webports.ports(its) | webports.APPS
+    for port, pids in its:
+        for x in pids:
+            every.setdefault(x, set()).add(port)
+        if port in web:
+            out |= pids
     _listening["any"] = every
     return out
 
