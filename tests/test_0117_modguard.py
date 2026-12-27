@@ -180,6 +180,13 @@ class ProtectIdsCost(unittest.TestCase):
         self.assertEqual(len(self.reads), 3)
         self.assertEqual(self.mg.prog_ids, {103, 104, 105})
 
+    def test_the_ids_are_told_before_they_are_kept(self):
+        seen = []
+        self.mg.tell = lambda ids: seen.append(("told", sorted(ids)))
+        with mock.patch.object(self.b, "map_update", lambda *a: seen.append("kept")):
+            self.mg.protect_ids([3, 4], now=1000.0)
+        self.assertEqual(seen, [("told", [103, 104]), "kept", "kept"])
+
     def test_another_descriptor_reads_them_again(self):
         self.mg.protect_ids([3, 4], now=1000.0)
         self.mg.protect_ids([3, 4, 6], now=1002.0)

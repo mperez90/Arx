@@ -1392,6 +1392,8 @@ class ModGuard:
         """Quién puede pedir por su id los objetos de Arx: {(tgid, comienzo en ticks)} (selfprotect.arx_identity)."""
         self.procs = b.sync_ident(self.procs_fd, procs, self.procs)
 
+    tell = None      # a quién se dicen los ids de los programas que se van a guardar (selfprotect._publish_ids)
+
     def protect_ids(self, fds, now: float | None = None, extra=None) -> None:
         """Los ids de los objetos BPF de Arx, en el mapa que niega pedirlos a cualquier otro. rc12: leer el fdinfo de
         cada descriptor costaba 1,8 ms cada 2 s (31 descriptores). El id de un objeto no cambia mientras su descriptor
@@ -1411,6 +1413,8 @@ class ModGuard:
         want = set([*own, *(more - own)][:MAX_IDS])       # si no cupieran todos, primero los del gate
         for cls, i in self.ids - want:
             b.map_delete(self.ids_fd, struct.pack("<II", cls, i))
+        if self.tell is not None:
+            self.tell({i for cls, i in want if cls == OBJ_PROG})     # antes de guardarlos: quien la lee no los pide
         for cls, i in want - self.ids:
             b.map_update(self.ids_fd, struct.pack("<II", cls, i), struct.pack("<I", 1))
         self.ids = want

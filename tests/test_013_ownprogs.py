@@ -115,6 +115,21 @@ class Programs(unittest.TestCase):
         self.denied.add(101)
         self.assertEqual(self.other(), {101})
 
+    def test_the_ones_the_gate_publishes_are_not_asked_for(self):
+        """El núcleo contesta «no existe» a quien no es el servicio, y apunta la petición."""
+        self.arx(2)
+        selfprotect._published.update(ids=None, at=0.0)
+        selfprotect._publish_ids({101}, now=1.0)
+        self.asked.clear()
+        loose = dict(self.kernel)
+        del loose[101]
+        with mock.patch.object(self, "kernel", loose):
+            self.assertEqual(self.other(), {101, 102})
+            self.arx()                                      # y quien carga otro no los quita de la lista
+        self.assertNotIn(101, self.asked)
+        d = config.read_json(config.state_dir() / ownprogs.FILE)
+        self.assertEqual(sorted(d["programs"]), ["101", "102", "103"])
+
     def test_each_one_is_checked_once_per_process(self):
         self.arx(3)
         self.asked.clear()

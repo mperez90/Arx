@@ -37,8 +37,7 @@ def identity(fd: int) -> tuple[int, int]:
 
 
 def _still(prog: int, when: int) -> bool | None:
-    """¿El programa `prog` de ahora es el que se cargó en `when`? None: el núcleo no deja pedirlo (los de Arx, con el
-    gate en marcha)."""
+    """¿El programa `prog` de ahora es el que se cargó en `when`? None: el sistema no deja pedirlo."""
     from arx.modules import bpflsm
     try:
         fd = bpflsm._sys(BPF_PROG_GET_FD_BY_ID, bpflsm._attr([(0, "I", prog)]))
@@ -52,6 +51,14 @@ def _still(prog: int, when: int) -> bool | None:
         return False
     finally:
         os.close(fd)
+
+
+def _here(prog: int, when: int) -> bool:
+    """¿Sigue siendo de Arx el programa `prog` que se apuntó en `when`? Los que publica el gate los tiene él delante y el
+    núcleo no los da a quien no es el servicio: no se piden. La lista se lee justo antes de pedir cada uno: el gate la
+    escribe antes de que el núcleo empiece a guardarlos (ModGuard.tell)."""
+    from arx.modules import selfprotect
+    return prog in selfprotect.gate_ids() or _still(prog, when) is not False
 
 
 def _read(boot: str) -> dict[int, int]:
@@ -92,7 +99,7 @@ def loading():
 
 def _write(prog: int, when: int) -> None:
     boot = boot_id()
-    mine = {p: w for p, w in _read(boot).items() if _still(p, w) is not False}
+    mine = {p: w for p, w in _read(boot).items() if _here(p, w)}
     mine[prog] = when
     config.write_json(config.state_dir() / FILE, {"boot": boot, "programs": {str(p): w for p, w in sorted(mine.items())}})
 
@@ -105,7 +112,7 @@ def known() -> set[int]:
     out = set()
     for prog, when in wrote.items():
         if (boot, prog, when) not in _checked:
-            if _still(prog, when) is False:
+            if not _here(prog, when):
                 continue
             _checked.add((boot, prog, when))
         out.add(prog)

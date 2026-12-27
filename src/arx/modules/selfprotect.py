@@ -10670,6 +10670,7 @@ class Keeper:
             self._sync_lineage()                  # de qué unidad viene cada proceso; sin ello, se rehace cuando esté
             homes = self._homes()
             mg = modguard.ModGuard(maps=self._session_maps(), homes=homes.lsm_fds() if homes is not None else None)
+            mg.tell = _publish_ids
             with lock:
                 self.mg = mg
                 mg.protect(arx)
@@ -14994,7 +14995,12 @@ def arx_bpf_ids() -> set[int]:
     """Los que publicó el gate en este arranque, los que apuntó cualquier otro proceso de Arx al cargarlos (ownprogs) y
     los de este mismo."""
     from arx.modules import bpflsm, ownprogs
-    own = ownprogs.known() | bpflsm.loaded
+    return ownprogs.known() | bpflsm.loaded | gate_ids()
+
+
+def gate_ids() -> set[int]:
+    """Los que publicó el gate en este arranque."""
+    from arx.modules import ownprogs
     path = config.state_dir() / IDS_FILE
     d = config.read_json(path, {})
     if isinstance(d, list):
@@ -15002,14 +15008,14 @@ def arx_bpf_ids() -> set[int]:
         try:
             age = time.time() - os.stat(path).st_mtime
         except OSError:
-            return own
+            return set()
         d = {"boot": ownprogs.boot_id(), "ids": d} if 0 <= age < min(2 * PUBLISH_EVERY_S, time.monotonic()) else {}
     if not isinstance(d, dict) or d.get("boot") != ownprogs.boot_id():     # los de otro arranque son ya otros programas
-        return own
+        return set()
     try:
-        return own | {int(i) for i in d.get("ids") or ()}
+        return {int(i) for i in d.get("ids") or ()}
     except (TypeError, ValueError):
-        return own
+        return set()
 
 
 def _activated_by_gate(snap: dict, body: str | None, most: int = 8) -> frozenset | None:
