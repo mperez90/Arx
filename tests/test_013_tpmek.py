@@ -2,6 +2,7 @@
 hecha en Python y, si swtpm está instalado, con ese TPM de verdad."""
 from __future__ import annotations
 
+import base64
 import hashlib
 import hmac
 import os
@@ -22,7 +23,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import _x509make as X  # noqa: E402
 
-from arx import tpmek, tpmseal as T, x509min  # noqa: E402
+from arx import tpm_roots, tpmek, tpmseal as T, x509min  # noqa: E402
 
 NAME = b"\0\x0b" + bytes(range(32))
 
@@ -142,7 +143,7 @@ class RealTpm(unittest.TestCase):
             for i in range(0, len(data), 512):
                 t.run(0x137, [T.TPM_RH_OWNER, index], T._b2(data[i:i + 512]) + struct.pack(">H", i), pw=True)
 
-    def endorse(self, kind: str, template: bytes | None = None, evict: bool = False) -> bytes:
+    def endorse(self, kind: str, template: bytes | None = None, evict: bool = False, by=None, aia=None) -> bytes:
         """El certificado de prueba del EK de este TPM."""
         with T._Tpm(T._device()) as t:
             (h,), out = t.run(T.CC_CREATE_PRIMARY, [tpmek.RH_ENDORSEMENT],
@@ -154,8 +155,8 @@ class RealTpm(unittest.TestCase):
                 t.run(0x120, [T.TPM_RH_OWNER, h], struct.pack(">I", tpmek.PERSISTENT[kind]), pw=True)
             key = ("rsa", int.from_bytes(public[-256:], "big"), 65537) if kind == "rsa" else \
                 ("ec", X.P256, T.ecc_point(public))
-        now, ca = int(time.time()), X.Key()
-        return X.cert([("2.5.4.3", "ek")], key, [("2.5.4.3", "maker")], ca, at=now, eku=("2.23.133.8.1",))
+        name, ca = by or ("maker", X.Key())
+        return X.cert([("2.5.4.3", "ek")], key, [("2.5.4.3", name)], ca, at=int(time.time()), eku=("2.23.133.8.1",), aia=aia)
 
     def challenge(self, kind: str, cert: bytes) -> None:
         got = tpmek.read()
@@ -194,6 +195,40 @@ class RealTpm(unittest.TestCase):
         self.write(tpmek.NV_CERT["rsa"], rsa)
         blob, hidden = tpmek.make_credential(x509min.Cert(rsa).key, tpmek.read()["name"], b"k" * 32)
         self.assertEqual(tpmek.activate("rsa", rsa, blob, hidden), b"k" * 32)
+
+    def test_who_answers_for_the_chip(self):
+        now = int(time.time())
+        root, mid = X.Key(), X.Key()
+        top = X.cert([("2.5.4.3", "top")], root.public, [("2.5.4.3", "top")], root, at=now, ca=True)
+        middle = X.cert([("2.5.4.3", "mid")], mid.public, [("2.5.4.3", "top")], root, at=now, ca=True)
+        index = tpmek.NV_CERT["ecc"]
+        with mock.patch.dict(tpmek.NV_CERT, {"ecc": index}, clear=True), \
+                mock.patch.object(tpm_roots, "TPM", (base64.b64encode(top).decode(),)):
+            self.write(index, b"\xff" * 64)
+            self.assertEqual(tpmek.examine(), {"state": "bare"})
+            self.write(index, self.endorse("ecc", by=("top", root)))
+            got = tpmek.examine()
+            self.assertEqual((got["state"], got["maker"]), ("vouched", "top"))
+            self.assertEqual(tpmek.examine(at=now + 10 ** 9)["state"], "unknown")       # caducado
+            url = "https://trustedservices.intel.com/mid.cer"
+            self.write(index, self.endorse("ecc", by=("mid", mid), aia=url))
+            self.assertEqual(tpmek.examine()["state"], "unknown")
+            got = tpmek.examine(lambda u: {url: middle}[u])                             # con la intermedia que falta
+            self.assertEqual((got["state"], got["new"]), ("vouched", [middle]))
+            self.assertEqual(tpmek.examine(pool=[middle])["state"], "vouched")          # y otra vez, sin bajarla
+            self.assertEqual(tpmek.examine(lambda u: b"<html>")["state"], "unknown")
+            other = X.cert([("2.5.4.3", "ek")], X.Key().public, [("2.5.4.3", "top")], root, at=now, eku=("2.23.133.8.1",))
+            self.write(index, other)
+            self.assertEqual(tpmek.examine()["state"], "foreign")
+
+            def silent(_tpm, _cmd):
+                raise OSError("busy")
+            with mock.patch.object(T._Tpm, "_raw", silent):
+                self.assertEqual(tpmek.examine()["state"], "busy")
+        with mock.patch.object(T, "by_program", lambda: True):
+            self.assertEqual(tpmek.examine(), {"state": "program"})
+        with mock.patch.object(T, "available", lambda: False):
+            self.assertEqual(tpmek.examine(), {"state": "none"})
 
 
 if __name__ == "__main__":

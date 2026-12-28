@@ -816,6 +816,139 @@ def check_accounts(c: dict) -> dict:
     return _check("accounts", OK, tr("what is critical asks for a security key (accounts.require_key)"))
 
 
+def _tpm_of_the_gate() -> dict | None:
+    """Con la protección puesta, el TPM lo abre solo el gate: que lo abra esta orden, el núcleo lo niega o lo apunta como de
+    alguien de fuera. Lo que dice el gate de su mitad; {} si no contesta; None si esta orden sí lo abre, o si aquí no hay
+    TPM 2.0."""
+    from arx import tpmseal
+    from arx.modules import selfprotect
+    st = selfprotect.ask_gate({"op": "status"}) or {}
+    if not st.get("loaded") and not tpmseal.refused():
+        return None
+    said = st.get("tpm_half")
+    return said if isinstance(said, dict) else {}
+
+
+def check_tpm_half(c: dict) -> dict:
+    """La mitad del valor de autorización que guarda el TPM: en uso aquí, cerrada en este arranque, y su unidad de
+    cierre temprano puesta. Sin TPM, o con un TPM que no la admite, una línea y nada más."""
+    from arx import tpmseal
+    from arx.modules import tpmlock
+    try:
+        if (said := _tpm_of_the_gate()) is not None:
+            if said.get("state") in ("ok", "created"):
+                return _half_unit() or _check("tpm_half", OK, tr("the TPM half of the authorization value is read once "
+                                                                 "and closed in this boot"))
+            if said.get("state") == "none" and not tpmseal.refused():
+                return _check("tpm_half", OK, tr("no TPM here: what Arx seals stays as before"))
+            if said.get("state") == "unused":
+                return _half_unused()
+            if said.get("state") == "gone":
+                return _half_gone()
+            if said.get("state") == "denied":
+                if said.get("taking_over"):
+                    return _check("tpm_half", OK, tr("the gate has just started: it is taking over the authorization value "
+                                                     "from the gate before it"))
+                return _check("tpm_half", WARN, tr("the kernel keeps the TPM authorization value for a set that an earlier "
+                                                   "gate left behind: what Arx seals waits, and it opens after a restart of "
+                                                   "the server"), "sudo reboot")
+            if f"0x{tpmseal.RC_NV_SPACE:x}" in str(said.get("why") or ""):
+                return _check("tpm_half", WARN, tr("the TPM has no room left for Arx's half of the authorization value: "
+                                                   "what Arx seals stays as before, and Arx tries again every hour"),
+                              tr("look at what fills it (tpm2_getcap handles-nv-index) and remove what nothing uses"))
+            return _check("tpm_half", WARN, tr("the TPM is here and does not answer to Arx ({e})", e=str(
+                said.get("why") or said.get("state") or tpmseal._state.get("why") or "?")[:120]),
+                "journalctl -u arx-gate -b")
+        if not tpmseal.available():
+            return _check("tpm_half", OK, tr("no TPM here: what Arx seals stays as before"))
+        if not tpmseal.half_record_path().exists():
+            return _half_unused()
+        state = tpmseal.half_lock_state()
+    except (OSError, ValueError, tpmseal.TPMError) as e:
+        return _check("tpm_half", WARN, tr("the TPM did not answer now ({e})", e=str(e)[:120]))
+    if state == "absent":
+        return _half_gone()
+    if (line := tpmlock.doctor_line()) is not None:
+        return _check("tpm_half", WARN, line, f"sudo systemctl enable {tpmlock.UNIT}")
+    return _half_unit() or _check("tpm_half", OK, tr("the TPM half of the authorization value is read once and closed in "
+                                                     "this boot"))
+
+
+def _half_unused() -> dict:
+    from arx.modules import selfprotect
+    if not selfprotect._half_create_here():
+        return _check("tpm_half", OK, tr("the TPM half of the authorization value goes with self-protection, which is off: "
+                                         "what Arx seals opens with the key on disk"))
+    return _check("tpm_half", OK, tr("the TPM half of the authorization value is not in use here (the TPM did not take the "
+                                     "index): what Arx seals stays as before"))
+
+
+def _half_gone() -> dict:
+    return _check("tpm_half", FAIL, tr("the TPM index with half of Arx's authorization value is gone"),
+                  "sudo arx account recover <account>")
+
+
+def _half_unit() -> dict | None:
+    from arx.modules import service, tpmlock
+    if not service._systemd_available():
+        return None
+    enabled = service.systemctl("is-enabled", tpmlock.UNIT, capture_output=True, text=True, check=False)
+    if str(getattr(enabled, "stdout", "") or "").strip() not in ("enabled", "static"):
+        return _check("tpm_half", WARN, tr("{u} is not enabled: the TPM half is read later in the boot", u=tpmlock.UNIT),
+                      f"sudo systemctl enable {tpmlock.UNIT}")
+    return None
+
+
+def check_tpm_chip(c: dict) -> dict:
+    """0.1.3 (A33): si el TPM es el chip que dice su certificado de fábrica, y qué cambia si no lo trae."""
+    from arx.modules import tpmchip
+    got = tpmchip.last()
+    if got is None or got["state"] == "unknown":
+        gate = _tpm_of_the_gate() is not None
+        if got is None and gate:
+            return _check("tpm_chip", OK, tr("Arx looks at which chip answers a few minutes after each start: not yet in "
+                                             "this one"))
+        got = tpmchip.update(net=True, tpm=not gate)
+    state, maker = got["state"], str(got.get("maker") or "?")
+    if state == "program":
+        return _check("tpm_chip", WARN, tr("a program on this server answers as its TPM: it does not answer for a restart"),
+                      tr("if you did not set up an emulator (swtpm), look at which program has /dev/vtpmx open"))
+    if state == "foreign":
+        return _check("tpm_chip", WARN, tr("the TPM does not hold the key of its own factory certificate"),
+                      tr("look at what changed in the hardware or in the hypervisor"))
+    return _check("tpm_chip", OK, {
+        "none": tr("no TPM here: what Arx seals stays as before"),
+        "busy": tr("the TPM did not answer now ({e})", e=str(got.get("why") or "?")),
+        "bare": tr("the TPM brings no factory certificate, as in many clouds: Arx uses it the same and keeps its fingerprint"),
+        "closed": tr("the TPM does not let its factory key be used: Arx uses it the same and keeps its fingerprint"),
+        "unknown": tr("the TPM holds the key of its certificate, which names {who}; Arx could not follow it up to a known maker",
+                      who=maker),
+        "vouched": tr("the TPM is the chip that its maker certified ({who})", who=maker)}[state])
+
+
+def check_boot(c: dict) -> dict:
+    """0.1.3: quién respondió por este arranque (el TPM, alguien de fuera o una cuenta) y lo que espera a que responda."""
+    from arx.modules import bootclock, extanchor, selfprotect, witness
+    got = (selfprotect.ask_gate({"op": "status"}) or {}).get("boot")
+    if not isinstance(got, dict):
+        return _check("boot", OK, tr("the gate does not say who answered for this boot (self-protection is off, or an older gate)"))
+    by = {"tpm": tr("the TPM: its count of starts and the sealed state agree"),
+          "relay": tr("the network relay: what this server says agrees with what it said before the restart"),
+          "witness": tr("your witness: what this server says agrees with what it said before the restart"),
+          "account": tr("an Arx account"), "first": tr("nothing to compare yet: it is the first one Arx keeps")}.get(got.get("by"))
+    if by:
+        return _check("boot", OK, tr("this boot was answered for by {who}", who=by))
+    line = tr("nobody has answered for this boot: Arx protects as always, and a maintenance pause from before the restart waits")
+    if got.get("back"):
+        return _check("boot", WARN, line + " · " + tr("a witness says that this server's state is older than what it saw"),
+                      bootclock.ADOPT)
+    if extanchor.status()["enabled"] or witness.status()["targets"]:      # contestará solo: nada que hacer
+        return _check("boot", WARN if got.get("held") else OK, line, bootclock.ADOPT if got.get("held") else "")
+    return _check("boot", WARN if got.get("held") else OK, line + " · " +
+                  tr("with a TPM or a witness outside, a restart is answered for by itself (sudo arx config set "
+                     "log.public_anchor true, or arx witness add)"), bootclock.ADOPT if got.get("held") else "")
+
+
 def check_witness(c: dict) -> dict:
     """¿Alguien de fuera notaría que Arx se para? Y ¿el registro de incidentes sigue intacto?"""
     from arx.modules import logchain, natmap, response, witness
@@ -1845,7 +1978,8 @@ CHECKS = (("version", check_version), ("service", check_service), ("gate_pin", c
           ("peer_identity", check_peer_identity), ("exec_watch", check_exec_watch),
           ("file_watch", check_file_watch), ("vitals", check_vitals), ("auditd", check_auditd), ("maintenance", check_maintenance),
           ("baseline", check_baseline), ("self", check_self), ("model", check_model), ("alerts", check_alerts),
-          ("accounts", check_accounts),
+          ("accounts", check_accounts), ("tpm_half", check_tpm_half), ("boot", check_boot),
+          ("tpm_chip", check_tpm_chip),
           ("witness", check_witness), ("export", check_export), ("hardening", check_hardening),
           ("telemetry", check_telemetry), ("mac", check_mac), ("host", check_host), ("repo_keys", check_repo_keys),
           ("blocks", check_blocks), ("fuse", check_fuse), ("packages", check_packages), ("log_anchor", check_log_anchor),

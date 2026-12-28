@@ -57,11 +57,15 @@ def _close_log(ctx: dict) -> str | None:
     from arx.modules import response, witness
     detail = tr("Arx uninstalled by {by}: its configuration, accounts, state and TPM counter are deleted; what is "
                 "installed on this server after this is a new installation", by=ctx["by"])
+    extra = {}
     if ctx.get("resumed"):
-        detail = tr("an uninstall of Arx that {by} started and did not finish, finished now: its configuration, "
-                    "accounts, state and TPM counter are deleted", by=ctx["by"])
+        # quién lo empezó lo dice la marca (la puede escribir root): «según lo apuntado»; quién lo termina, este proceso
+        extra = {"finished_by": _who_runs()}
+        detail = tr("an uninstall of Arx left half done (started by {by}, according to what was noted) was finished "
+                    "now by {who}: its configuration, accounts, state and TPM counter are deleted", by=ctx["by"],
+                    who=extra["finished_by"])
     try:
-        response.record({"kind": "arx_uninstalled", "sev": "crit", "detail": detail, "by": ctx["by"]})
+        response.record({"kind": "arx_uninstalled", "sev": "crit", "detail": detail, "by": ctx["by"], **extra})
     except Exception as e:  # noqa: BLE001 - sin cerrar el registro no se sigue
         vitals.swallowed("uninstall._close_log.record", e)
         return tr("the sealed log could not be closed ({e})", e=type(e).__name__)
@@ -75,6 +79,24 @@ def _close_log(ctx: dict) -> str | None:
     except Exception as e:  # noqa: BLE001 - un canal que no contesta tampoco
         vitals.swallowed("uninstall._close_log.notify", e)
     return None
+
+
+def _who_runs() -> str:
+    """Quien repite la orden: su uid, su auid (la sesión con que entró, de /proc/self/loginuid) y su terminal."""
+    try:
+        with open("/proc/self/loginuid", encoding="ascii", newline="\n") as f:
+            auid = f.read(16).strip()
+    except OSError:
+        auid = "-"
+    auid = "-" if auid in ("", "4294967295") else auid
+    tty = "-"
+    for fd in (0, 1, 2):
+        try:
+            tty = os.ttyname(fd)
+            break
+        except OSError:
+            continue
+    return f"uid {os.getuid()}, auid {auid[:12]}, {tty[:40]}"
 
 
 def _gate_answers() -> bool:
@@ -216,12 +238,20 @@ def _sets(ctx: dict) -> str | None:
         kshield.PinStore(create=False).clear()
     except Exception as e:  # noqa: BLE001
         vitals.swallowed("uninstall._sets.kshield", e)
+    try:                                   # lo de arx-tpm-lock: su programa de sysctl en la raíz, y su mapa y su guarda
+        from arx.modules import tpmlock
+        tpmlock.release_sysctl(None)
+        tpmlock._drop()
+    except Exception as e:  # noqa: BLE001
+        vitals.swallowed("uninstall._sets.tpmlock", e)
     return None
 
 
 def _counter(ctx: dict) -> str | None:
     from arx import tpmseal
     try:
+        if tpmseal.available() and tpmseal._device():
+            tpmseal.half_remove()           # la mitad del valor de autorización que guarda el TPM, antes del contador
         tpmseal.nv_remove()
     except (OSError, tpmseal.TPMError) as e:
         return tr("the TPM did not delete Arx's counter ({e}); run  sudo arx uninstall  again", e=e)

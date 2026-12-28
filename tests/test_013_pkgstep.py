@@ -115,7 +115,7 @@ class Run(unittest.TestCase):
 
 
 class WhatItLoads(unittest.TestCase):
-    def test_the_step_loads_nothing_else_of_arx(self):
+    def loaded(self, order: list, writes: tuple = ()) -> str:
         d = tempfile.mkdtemp(prefix="arx-step-")
         self.addCleanup(shutil.rmtree, d, True)
         pyz = os.path.join(d, "arx.pyz")
@@ -125,14 +125,23 @@ class WhatItLoads(unittest.TestCase):
                 "os.geteuid = lambda: 0\n"
                 "atexit.register(lambda: print(sorted(m for m in sys.modules if m.partition('.')[0] == 'arx'),"
                 " len([m for m in ('argparse', 'json', 'subprocess') if m in sys.modules])))\n"
-                f"sys.argv = [{pyz!r}, *{pkgstep.ORDER!r}]\n"
+                f"sys.argv = [{pyz!r}, *{order!r}]\n"
                 f"runpy.run_path({pyz!r}, run_name='__main__')\n")
         env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
         env.update(ARX_CONFIG_DIR=os.path.join(d, "c"), ARX_STATE_DIR=os.path.join(d, "s"))
         r = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=60, env=env, cwd=d)
         self.assertEqual((r.returncode, r.stderr), (0, ""))
-        self.assertEqual(r.stdout.strip(), "['arx', 'arx.launch', 'arx.pkgstep'] 0")
-        self.assertEqual(sorted(os.listdir(d)), ["arx.pyz"])      # ni escribe nada
+        self.assertEqual(sorted(os.listdir(d)), ["arx.pyz", *writes])      # ni escribe nada
+        return r.stdout.strip()
+
+    def test_the_step_loads_nothing_else_of_arx(self):
+        self.assertEqual(self.loaded(pkgstep.ORDER), "['arx', 'arx.launch', 'arx.pkgstep'] 0")
+
+    def test_what_the_boot_waits_for_does_not_load_the_command_line(self):
+        got = self.loaded(launch.TPM_LOCK, ("c", "s"))
+        self.assertIn("'arx.modules.tpmlock'", got)
+        for m in ("cli", "accounts", "modules.selfprotect", "modules.guard"):
+            self.assertNotIn(f"'arx.{m}'", got)
 
 
 if __name__ == "__main__":

@@ -720,6 +720,8 @@ class GuardLoop(Base):
 
 
 SOFT_CALLS = {
+    # lo que contestó el TPM sobre su certificado; sin disco se le vuelve a preguntar
+    "modules/tpmchip.py:update",
     # lo contado del libro de accesos; sin disco sigue en memoria, y lo encontrado se avisa igual
     "modules/accessbook.py:_save",
     # lo que se junta de una instalación de paquete; sin disco sigue en memoria y, tras un arranque, se avisa por separado

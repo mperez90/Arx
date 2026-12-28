@@ -1960,6 +1960,8 @@ def sweep(base: dict, enforce: bool = False, include_suid: bool = True,
     findings += sealed or []
     from arx.modules import bootcheck   # 0.1.3 (A06): lo que arranca el servidor
     findings += _quietly(lambda: bootcheck.findings(known=sets.get("boot_content") or ()), [])
+    from arx.modules import tpmchip   # 0.1.3 (A33): el chip y su certificado de fábrica
+    findings += _quietly(tpmchip.findings, [])
     from arx.modules import trusttime   # L3-4: un reloj por detrás de una hora firmada ya vista
     findings += _quietly(trusttime.findings, [])
     from arx import relsig   # revisión A5: las llaves del mantenedor, fijadas; cambiadas sin rotación firmada
@@ -3887,6 +3889,8 @@ def run(once: bool = False, interval: int = 30, chat: bool = False, enforce: boo
             _quietly(response.reapply_overmounts, None)   # revisión L4 ronda 3: lo tapado vuelve a taparse al arrancar
         _quietly(persist_watch_status, None)
         _quietly(_canary_ops_start, None)   # 0.1.2 · canarios (X1): lo de la CLI con los cebos, aquí; su pid, apuntado
+        from arx.modules import tpmlock
+        _spawn(lambda: _quietly(tpmlock.close_when_read, None), "tpm-half")   # la mitad del TPM, si sigue abierta y al gate ya no le hace falta
     if not once and telegram.enabled(cfg):  # en un hilo: el chat nunca retrasa la defensa
         threading.Thread(target=telegram.loop, args=(cfg,), daemon=True).start()
     if not once and response._is_linux_root():  # W8: latido a los testigos, la llave del registro avanza, flota y
@@ -4006,6 +4010,9 @@ def run(once: bool = False, interval: int = 30, chat: bool = False, enforce: boo
                 from arx.modules import bootcheck   # 0.1.3 (A06): lo que arranca el servidor, tras cada cambio
                 if _quietly(bootcheck.due, False):
                     _spawn(bootcheck.update_safely, "arx-bootcheck", _wakeup)
+                from arx.modules import tpmchip   # 0.1.3 (A33): una vez por arranque
+                if _quietly(tpmchip.due, False):
+                    _spawn(tpmchip.update_safely, "arx-tpmchip")
                 from arx.modules import coldref     # 0.1.3 (A19): la referencia para auditar el disco en frío
                 if _quietly(coldref.due, False):
                     _spawn(coldref.refresh_safely, "arx-coldref")

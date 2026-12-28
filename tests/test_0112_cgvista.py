@@ -1436,6 +1436,8 @@ class WhoTouchesTheTreeByItsPath(unittest.TestCase):
         ("modules/response/confinement.py", "_restore_confinements"): COPY,
         ("modules/response/confinement.py", "_ssh_templates"): COPY,
         ("modules/response/freezer.py", "<module>"): CONST,
+        ("modules/tpmlock.py", "<module>"): CONST,
+        ("modules/tpmlock.py", "_cg_root"): OPEN,
         ("modules/users.py", "_enabled_units"): COPY,
         ("modules/response/freezer.py", "_cgfs"): FREEZER,
         ("modules/response/intents.py", "_cgroup_in_set"): COPY,

@@ -325,8 +325,9 @@ class SelfProtectionTests(unittest.TestCase):
             p.start()
             self.addCleanup(p.stop)
         # ni la unidad del gate del host que corre las pruebas (en una VM con Arx instalado existe)
-        from arx.modules import dnsearly, gate
-        for mod, name in ((gate, "arx-gate.service"), (dnsearly, "arx-dnsearly.service")):
+        from arx.modules import dnsearly, gate, tpmlock
+        for mod, name in ((gate, "arx-gate.service"), (dnsearly, "arx-dnsearly.service"),
+                          (tpmlock, "arx-tpm-lock.service")):
             p = mock.patch.object(mod, "UNIT_PATH", os.path.join(self.d, name))
             p.start()
             self.addCleanup(p.stop)
@@ -488,8 +489,9 @@ class SelfProtectionTests(unittest.TestCase):
         self.s.config.write_json(path, sealed)
         with open(self.s.MAINTENANCE_SLICE_PATH, "w") as fh:
             fh.write("MemoryMax=64G\n")
-        from arx.modules import gate
+        from arx.modules import gate, tpmlock
         open(gate.UNIT_PATH, "w").write(gate.unit_text("/usr/bin/arx gate run"))  # 0.1.0 → 0.1.0: ya tiene el gate
+        open(tpmlock.UNIT_PATH, "w").write(tpmlock.unit_text("/usr/bin/arx"))      # y su lectura temprana
         with mock.patch.object(self.s, "_systemd_available", lambda: True), \
                 mock.patch.object(self.s, "_is_root", lambda: True), \
                 mock.patch.object(self.s.subprocess, "run") as systemctl:

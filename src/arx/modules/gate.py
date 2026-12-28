@@ -5962,6 +5962,10 @@ Type=notify
 NotifyAccess=main
 # In Arx's own slice: what is done to system.slice does not reach it.
 Slice=arx.slice
+# The TPM half of the authorization value, in secret memory, for the next gate of this boot (a restart, a crash): systemd
+# keeps that descriptor (two while the gate changes it); the gate takes them away with protect off and when Arx is removed.
+FileDescriptorStoreMax=2
+FileDescriptorStorePreserve=restart
 ExecStart={exec_start} gate run
 # Nothing from the manager's environment loads code into the gate (systemctl set-environment LD_PRELOAD=…).
 UnsetEnvironment={_unset_env()}
@@ -6091,6 +6095,10 @@ def install_unit(exec_start: str | None = None) -> bool:
             service.say_not_written(failed)
             return False
         service._seal_extra(done, add=True)
+        # con la del gate, su lectura temprana. Con la del gate ya puesta la trae la actualización, o el guardián: esta
+        # orden puede no tener paso para escribir aquí
+        from arx.modules import tpmlock
+        tpmlock.install_unit(exec_start or _main_exec() or service._default_exec())
     return True
 
 

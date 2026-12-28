@@ -34,6 +34,8 @@ RENAMES = {
     ("arx/config.py", "_recover_corrupt", "os.replace", "path"): "apartar un fichero dañado; si el núcleo lo niega, "
                                                                  "la copia apartada se escribe aparte",
     ("arx/tpmseal.py", "state_key_commit", "os.replace", "new"): "la llave del estado del gate (clase a): el gate",
+    ("arx/tpmseal.py", "_into_place", "os.replace", "new"): "lo que una rotación dejó al lado: el gate, que espera a "
+                                                            "constar en el conjunto (config._may_replace)",
     ("arx/export/transports.py", "JsonFile._rotate", "os.replace", "f'{self.path}.{i}'"): "lo que exporta el guardián",
     ("arx/export/transports.py", "JsonFile._rotate", "os.replace", "self.path"): "lo que exporta el guardián",
     ("arx/modules/gate.py", "_write_events", "os.replace", "path"): "el registro de eventos del gate: el gate",
@@ -54,6 +56,8 @@ RENAMES = {
     ("arx/modules/safepath.py", "move_out", "os.rename", "dst_name"): "la cuarentena, en los datos",
     ("arx/modules/selfprotect.py", "Keeper._write_totp", "os.replace", "tmp"): "los secretos (clase a): el gate",
     ("arx/modules/selfprotect.py", "Keeper._abandon_locked", "os.rename", "p"): "los secretos (clase a): el gate",
+    ("arx/modules/selfprotect.py", "Keeper._abandon_locked", "os.replace", "_totp_key_path()"): "la llave de los códigos "
+                                                                                               "que ya no abre: el gate",
 }
 
 

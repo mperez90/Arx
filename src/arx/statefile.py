@@ -163,6 +163,7 @@ _ENTRIES = (
     StateFile("block-decisions.json", "response", run_overlay=True, lock="block_decisions"),
     StateFile("blocks-permanent.json", "response"),
     StateFile("bootcheck.json", "bootcheck"),
+    StateFile("tpm-chip.json", "tpmchip"),
     StateFile("coldref.json", "coldref"),
     StateFile("coldref-full.json", "coldref"),
     StateFile("coldref-delta.json", "coldref"),
@@ -345,6 +346,14 @@ _ENTRIES = (
     StateFile("tier1_actions-{}.json", "response", locked=True, run_overlay=True),
     StateFile("tier1_actions.json", "response", locked=True, run_overlay=True),
     StateFile("tpm-auth.key", "tpmseal", shape="bin", kernel_guarded=True),
+    StateFile("tpm-half.json", "tpmseal", shape="bin", kernel_guarded=True),     # lo apuntado del índice de la mitad
+    StateFile("tpm-half.check", "tpmseal", shape="bin", kernel_guarded=True),    # su testigo, con las dos mitades
+    # rotar la mitad del TPM: lo nuevo, al lado, hasta apuntarlo y ponerlo en su sitio (tpmseal.half_rotate_*)
+    StateFile("tpm-half.json.rotating", "tpmseal", shape="bin"),
+    StateFile("tpm-half.check.rotating", "tpmseal", shape="bin"),
+    StateFile("gate-totp.key.rotating", "selfprotect", shape="bin"),
+    StateFile("canary.keys.rotating", "selfprotect", shape="bin"),
+    StateFile("gate-totp.key.gone", "selfprotect", shape="bin"),   # la que ya no abre, al rehacer los códigos
     StateFile("triage.json", "triage"),
     StateFile("trust.json", "trust", run_overlay=True, lock="trust"),
     StateFile("trusttime.json", "trusttime"),
@@ -376,6 +385,7 @@ _ENTRIES = (
     StateFile("witness_state.json", "witness", run_overlay=True),
     StateFile("{}.tpmkey", "tpmseal", shape="bin"),
     StateFile("{}.tpmkey.new", "tpmseal", shape="bin"),   # U5: la llave recién creada, hasta que su estado está escrito
+    StateFile("{}.tpmkey.rotating", "selfprotect", shape="bin"),   # la llave sellada con la mitad nueva del TPM, al lado
     StateFile("accounts.json", "accounts", where="config", backup=True, auto_restore=False),
     StateFile("enroll-{}.txt", "setup", shape="text", where="config"),
     StateFile("config.json", "config", where="config", backup=True),
@@ -434,9 +444,10 @@ _GUARDED = tuple(e for e in _ENTRIES if e.kernel_guarded)
 KEY_TEMP_RE = (r"\.(?:witness\.key|node\.key|node\.x25519|logchain\.(?:key|sign|tree))\.(?:[0-9a-f]{16}|[0-9]+)"
                r"\.(?:tmp|new)|\.arx-orphan\.[0-9a-f]{16}")
 KEY_TEMP = re.compile(r"^(?:" + KEY_TEMP_RE + r")$")
-_GUARDED_NAME = re.compile(r"^(?:gate-totp\.json(?:\.locked-(?:arx-sec-[0-9]+|progs))?|tpm-auth\.key|witness\.key|node\.key|"
-                           r"node\.x25519|logchain\.(?:key|sign|tree)|"
-                           r"\.(?:gate-totp\.json|tpm-auth\.key|witness\.key|node\.key|node\.x25519)\.\d+"
+_GUARDED_NAME = re.compile(r"^(?:gate-totp\.json(?:\.locked-(?:arx-sec-[0-9]+|progs))?|tpm-auth\.key|tpm-half\.(?:json|check)|"
+                           r"witness\.key|node\.key|node\.x25519|logchain\.(?:key|sign|tree)|"
+                           r"\.(?:gate-totp\.json|tpm-auth\.key|tpm-half\.(?:json|check)(?:\.rotating)?|witness\.key|node\.key|"
+                           r"node\.x25519)\.\d+"
                            r"(?:\.[0-9a-f]{8})?"
                            r"\.(?:tmp|old)|" + KEY_TEMP_RE + r")$")
 

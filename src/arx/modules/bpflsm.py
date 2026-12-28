@@ -1947,7 +1947,9 @@ KEEP_SCHEMA = 13           # las versiones de recuperación: el mapa `keep` y lo
 LOOK_SCHEMA = 14           # al abrir lo del conjunto, lo negado al guardián registrado no va a `tries`
 DM_SCHEMA = 15             # las instantáneas de LVM (keepguard._tables), y `keep` más grande
 GLANCE_SCHEMA = 16         # el guardián registrado abre cualquier programa de sysctl (sec_prog_program)
-SET_SCHEMA = GLANCE_SCHEMA
+HALF_SCHEMA = 17           # el mapa `half`: el valor de las dos mitades del TPM entre un gate y el siguiente; y adjuntarse a
+                           # PID 1 mientras lo guarda (PID1_HOLDS, ptrace_program)
+SET_SCHEMA = HALF_SCHEMA
 ROOT_MARK = 246            # 246 = crear en bpffs algo con el nombre de un conjunto de los secretos (247 es EXEW_MARK)
 LEAD_GATE, LEAD_RELAY = 0, 1
 MAX_GONE = 64
@@ -3810,11 +3812,25 @@ def kill_program(off: dict, protect_fd: int, state_fd: int, tries_fd: int, ask_f
 
 
 HEALTH_ASK = struct.Struct("<IIQ")     # número, qué contestar (1: EPERM) y el hilo que pregunta (pid_tgid)
+# Mientras PID 1 guarda en su FDSTORE el valor de las dos mitades del gate (memfd_secret), adjuntarse a PID 1 (ptrace,
+# process_vm_* y pidfd_getfd: todos piden el modo ATTACH) se niega como adjuntarse a Arx: solo Arx, o la ventana de una
+# cuenta. Leer (/proc/1/fd, lsof, ss) no se toca. La marca: esta clave en `protect` (ningún tgid es 0xFFFFFFFF).
+PID1_HOLDS = 0xFFFFFFFF
+_PID1_HOLDS_IMM = PID1_HOLDS - (1 << 32)   # el mismo, como inmediato de 32 bits con signo (st_w lo escribe así)
 
 
 def ptrace_program(off: dict, protect_fd: int, state_fd: int, tries_fd: int) -> bytes:
     return assemble([mov_reg(6, 1), ldx_dw(1, 6, 8), and_imm(1, PTRACE_MODE_ATTACH), ("jeq_imm", 1, 0, "allow"),
-                     mov_imm(7, PTRACE_MARK), *_target(off, protect_fd),
+                     mov_imm(7, PTRACE_MARK),
+                     ldx_dw(1, 6, 0), ldx_w(8, 1, off["tgid"]), ("jne_imm", 8, 1, "pid1_arx"),
+                     st_w(10, -4, _PID1_HOLDS_IMM),
+                     ld_map_fd(1, protect_fd), mov_reg(2, 10), add_imm(2, -4), call(HELPER_MAP_LOOKUP),
+                     ("jeq_imm", 0, 0, "allow"),
+                     ldx_w(3, 0, 0), stx_w(10, 3, -8), st_w(10, -4, 1),
+                     ("ja", "pid1_tail"),
+                     "pid1_arx",
+                     *_target(off, protect_fd),
+                     "pid1_tail",
                      *_self_tail(protect_fd, state_fd, tries_fd, pid1_rules=False)])
 
 
@@ -4234,6 +4250,7 @@ RC1_SET_NAME = "progs"
 # programa BPF escribe en un mapa a través de un descriptor de SOLO LECTURA (root lo pedía con OBJ_GET, con el gate
 # parado, y se apuntaba en `who` o borraba `files`/`occupied`). Esos mapas se crean con BPF_F_RDONLY_PROG: ningún
 # programa escribe en ellos (los nuestros solo los leen); `tries` sí lo escriben nuestros programas.
+HALF_VALUE = 40            # el mapa `half` del conjunto: {hasta: double, valor de las dos mitades: 32}
 SEC_MAP_SPECS = {"who": (16, 4, MAX_WHO, b"arx_sec_who"), "files": (16, 4, MAX_SEC_FILES, b"arx_sec_files"),
                  "pins": (16, 4, MAX_PINS, b"arx_sec_pins"), "ids": (4, 4, MAX_IDS, b"arx_sec_ids"),
                  "occupied": (4, 4, 1, b"arx_sec_occ"), "tries": (4, TRIES_VALUE, MAX_DENIED, b"arx_sec_tries"),
@@ -4254,14 +4271,18 @@ SEC_MAP_SPECS = {"who": (16, 4, MAX_WHO, b"arx_sec_who"), "files": (16, 4, MAX_S
                  "tx": (16, 4, TREE_MAX_TX, b"arx_sec_tx"),
                  "allow": (16 + TREE_NAME_KEY, 16, TREE_MAX_ALLOW, b"arx_sec_allow"),
                  "code": (16, 4, TREE_MAX_CODE, b"arx_sec_code"),
-                 "keep": (16, 4, 1024, b"arx_sec_keep")}
+                 "keep": (16, 4, 1024, b"arx_sec_keep"),
+                 # el valor de las dos mitades del TPM entre un gate que se va y el siguiente, cuando systemd no lo
+                 # guarda (half_put): {hasta (CLOCK_BOOTTIME, s), valor}; el gate que llega lo toma y lo pone a ceros
+                 "half": (4, HALF_VALUE, 1, b"arx_sec_half")}
 # el tipo y los flags de los que no son HASH (las 4-tuplas de arriba se desempaquetan en muchos sitios)
 SEC_MAP_KINDS = {"roots": (BPF_MAP_TYPE_ARRAY, 0), "store": (BPF_MAP_TYPE_LPM_TRIE, BPF_F_NO_PREALLOC)}
 SEC_RDONLY_PROG = ("who", "files", "pins", "ids", "occupied", "episode", "anchors", "knobs", "lead", "progs",
-                   "roots", "store", "tx", "code", "core", "coreok", "swaps", "corepid", "keep")
+                   "roots", "store", "tx", "code", "core", "coreok", "swaps", "corepid", "keep", "half")
 # ni para leer a quien no esté registrado (IDS_ANY_FD): `gone` lo escribe un programa (sec_free); `left` (los árboles), el
-# programa de task_free y el gate: con un descriptor, root se daría «se fue con permiso» y abriría los árboles
-SEC_ANY_FD = ("gone", "left")
+# programa de task_free y el gate: con un descriptor, root se daría «se fue con permiso» y abriría los árboles;
+# `half` lleva el valor
+SEC_ANY_FD = ("gone", "left", "half")
 # tmpleak5: el episodio del gate sin poder guardar sus contadores (P5), donde root no lo quita con el gate parado: un
 # mapa más del conjunto, fijado en su directorio (no se quita ni se mueve) y en `ids` (solo el gate o el guardián lo
 # escriben). Clave {tipo, 0, id del episodio}: EPISODE_OPEN con {desde, sha256 de la marca de /run} mientras dura;
@@ -4279,14 +4300,15 @@ TREE_MAPS = ("roots", "left", "store", "tx", "allow", "code")
 # paquetes con una transacción comprobada y los servicios que son un guion de un paquete comprobado. `progs` (gate-vuelve) no lo usa ningún
 # programa: el gate registrado lo crea en un conjunto que no lo tenga (SecretGuard.ensure_map)
 SEC_OPTIONAL = ("episode", "anchors", "knobs", "judged", "lead", "gone", "killed", "core", "coreok", "swaps",
-                "corepid", "progs", "keep") + TREE_MAPS
+                "corepid", "progs", "keep", "half") + TREE_MAPS
 SEC_NEW_MAPS = {SYSCTL_SCHEMA: ("knobs", "judged"),   # los que trae cada esquema: al subir, nacen vacíos (upgrade_programs)
                 ROOT_SCHEMA: ("lead", "gone"),
                 TREE_SCHEMA: TREE_MAPS,
                 CORE_SCHEMA: ("killed", "core", "coreok", "swaps"),
                 VOUCH_SCHEMA: ("coreok", "corepid"),
                 KEEP_SCHEMA: ("keep",),
-                DM_SCHEMA: ("keep",)}
+                DM_SCHEMA: ("keep",),
+                HALF_SCHEMA: ("half",)}
 KNOB_SYSRQ, KNOB_OPEN, KNOB_NEW_VALUE, KNOB_OPEN_TO_ALL = 0, 1, 2, 3
 
 
@@ -5131,6 +5153,18 @@ def new_set_name() -> str:
     return f"{PIN_PREFIX}{time.monotonic_ns()}"
 
 
+def half_take_fd(fd: int, expired_at: float | None = None) -> tuple[float, bytes] | None:
+    """El `half` de un conjunto: (hasta, valor) y a ceros; con `expired_at`, solo si ya pasó su plazo (el guardián)."""
+    raw = _elem(BPF_MAP_LOOKUP_ELEM, fd, struct.pack("<I", 0), b"\0" * HALF_VALUE)[:HALF_VALUE]
+    if len(raw) < HALF_VALUE or not any(raw):
+        return None
+    until = struct.unpack_from("<d", raw)[0]
+    if expired_at is not None and until >= expired_at:
+        return None
+    map_update(fd, struct.pack("<I", 0), b"\0" * HALF_VALUE)
+    return until, bytes(raw[8:HALF_VALUE])
+
+
 class SecretGuard:
     """Los secretos TOTP del gate en el núcleo: un conjunto fijado en bpffs que sobrevive a la parada del gate."""
     on_files = None                          # a quién se le dice que los ficheros guardados cambiaron (Keeper)
@@ -5561,6 +5595,22 @@ class SecretGuard:
                 except OSError:
                     pass
         return gone
+
+    def half_put(self, until: float, value: bytes) -> bool:
+        """El valor de las dos mitades del TPM, para el gate siguiente de este arranque, hasta `until` (CLOCK_BOOTTIME).
+        Solo el gate, el guardián y el relevo registrados tienen un descriptor de `half` (IDS_ANY_FD). False sin él."""
+        fd = self.fds.get("half")
+        if fd is None or len(value) != HALF_VALUE - 8:
+            return False
+        map_update(fd, struct.pack("<I", 0), struct.pack("<d", float(until)) + bytes(value))
+        return True
+
+    def half_take(self) -> tuple[float, bytes] | None:
+        """Lo que dejó el gate anterior en `half` (hasta, valor), y el mapa a ceros. None si no había nada."""
+        fd = self.fds.get("half")
+        if fd is None:
+            return None
+        return half_take_fd(fd)
 
     def not_gone(self, key: bytes) -> None:
         """P2 (rev-pinancla): el registrado que sigue vivo quita su clave de `gone` (la que una tarea copiada de él dejó al

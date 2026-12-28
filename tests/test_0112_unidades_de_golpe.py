@@ -20,7 +20,7 @@ from unittest import mock  # noqa: E402
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
 from arx import config  # noqa: E402
-from arx.modules import dnsearly, gate, safepath, service  # noqa: E402
+from arx.modules import dnsearly, gate, safepath, service, tpmlock  # noqa: E402
 
 EXEC = "/usr/bin/python3 -I -S /usr/lib/arx/arx.pyz"
 
@@ -68,7 +68,9 @@ class TheUnitIsReplacedWhole(_Dir):
 
 class TheWritersOfArxsUnits(_Dir):
     def test_the_gate_unit(self):
-        with mock.patch.object(gate, "UNIT_PATH", str(self.unit)), \
+        early = self.d / "arx-tpm-lock.service"
+        with mock.patch.object(gate, "UNIT_PATH", str(self.unit)), mock.patch.object(tpmlock, "UNIT_PATH", str(early)), \
+                mock.patch.object(service, "systemctl", lambda *a, **k: None), \
                 mock.patch.object(service, "_systemd_available", lambda: True), \
                 mock.patch.object(service, "_is_root", lambda: True), \
                 mock.patch.object(service, "_seal_extra", lambda paths, add: None):

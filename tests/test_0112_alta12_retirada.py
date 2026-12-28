@@ -213,6 +213,8 @@ class Uninstalling(_WithTPM, _Gate):
         self.assertIn("uninstall_unfinished", accounts.governed_traces(scope="install"))
         rc, out = self.run_it()                                              # otra vez: ya sin cuentas, sin permiso
         self.assertEqual(rc, 0, out)
+        self.assertIn("según lo apuntado", self.notified[-1])
+        self.assertIn("la terminó ahora uid", self.notified[-1])            # y quién la terminó
         for d in (os.environ["ARX_STATE_DIR"], os.environ["ARX_CONFIG_DIR"]):
             self.assertFalse(os.path.exists(d), d)
         self.assertEqual((self.fs.sets, self.tpm.nv), ({}, {}))

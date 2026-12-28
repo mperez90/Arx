@@ -488,13 +488,16 @@ def _life_ask(tst: dict, state: str) -> dict | None:
             "since": got["n"] if type(got.get("n")) is int else -1, **({"leaving": left} if left else {})}
 
 
-def _life_heard(resp: dict, target: dict) -> dict | None:
+def _life_heard(resp: dict, target: dict, asked: bool = False) -> dict | None:
     """El reto que da el testigo, y lo que vio de este servidor mientras no estaba: al registro."""
     from arx.modules import life
     got = resp.get("life")
     if not isinstance(got, dict) or not life.in_guard():
         return None
     saw = [e for e in got["saw"] if isinstance(e, dict)][:32] if isinstance(got.get("saw"), list) else []
+    if asked and resp.get("ok") and life.LEAVING[0] is None:
+        from arx.modules import bootclock
+        bootclock.outside("witness", saw)
     if saw and life.LEAVING[0] is None:
         try:
             life.tell(saw, tr("your witness {name}", name=str(target.get("name") or target["url"])[:60]))
@@ -593,7 +596,7 @@ def _send(target: dict, sec: bytes, state: str, why: str | None, timeout: float)
                 relay.handle(url, resp.get("actions"))
             except Exception:  # noqa: BLE001
                 pass
-        if (known := _life_heard(resp, target)) is not None:
+        if (known := _life_heard(resp, target, asked="life_ask" in extra)) is not None:
             _update_target(url, life=known)
             if resp.get("error") == "old beat" and not again:
                 again, batches = True, 0      # su cuenta va por delante (una instantánea restaurada): con el reto nuevo

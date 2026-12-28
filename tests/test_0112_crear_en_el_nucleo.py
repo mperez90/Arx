@@ -47,7 +47,8 @@ BY_THE_CALLER = {("modules/ownmark.py", "start"), ("modules/ownmark.py", "Grants
                                                       "_load_closed", "_fentry_resets", "_kprobe_resets", "_load_listen",
                                                       "_listen_ring"))}
 THROUGH = {("modules/ownmark.py", "start"), ("modules/bpfring.py", "urgent"),     # no crean ellas: lo que llaman
-           ("modules/origin.py", "_load_listen"), ("modules/origin.py", "_listen_ring")}
+           ("modules/origin.py", "_load_listen"), ("modules/origin.py", "_listen_ring"),
+           ("modules/tpmlock.py", "_leave_read")}
 # las órdenes de bpf(2) que no crean nada; cualquier otra cuenta como creación
 LOOKING = {"BPF_MAP_LOOKUP_ELEM", "BPF_MAP_UPDATE_ELEM", "BPF_MAP_DELETE_ELEM", "BPF_MAP_GET_NEXT_KEY", "BPF_MAP_FREEZE",
            "BPF_OBJ_PIN", "BPF_OBJ_GET", "BPF_OBJ_GET_INFO_BY_FD", "BPF_PROG_GET_NEXT_ID", "BPF_PROG_GET_FD_BY_ID",
@@ -59,6 +60,10 @@ NUMBER = {("modules/bpflsm.py", ""), ("modules/bpflsm.py", "_sys"), ("modules/bp
           ("modules/bpflsm.py", "available"),
           ("modules/rootcheck.py", ""), ("modules/rootcheck.py", "_bpf"),
           ("modules/uprobes.py", "_bpf"), ("modules/selfprotect.py", "probe_outsider")}
+# Lo de la unidad temprana del TPM: corre una vez por arranque, antes que cualquier gate; no hay a quién presentarse.
+BEFORE_THE_GATE = {("modules/tpmlock.py", "_guard"), ("modules/tpmlock.py", "sysctl_guard"),
+                   ("modules/tpmlock.py", "leave"), ("modules/tpmlock.py", "_leave_read")}
+EARLY_UNIT = ("modules/tpmlock.py", "run_unit")
 
 
 def sources():
@@ -137,7 +142,7 @@ def outside(modules):
     for m in modules:
         for where, what, first, inside in m.calls:
             top = (m.rel, where[0] if where else "")
-            if creates(what, first) and not inside and top not in CALLS | OF_THE_GATE | BY_THE_CALLER and \
+            if creates(what, first) and not inside and top not in CALLS | OF_THE_GATE | BY_THE_CALLER | BEFORE_THE_GATE and \
                     not (top == ("modules/bpflsm.py", "_elem") and first == "cmd"):
                 out.add((m.rel, ".".join(where)))
     return out
@@ -155,7 +160,7 @@ class WhereItIsCreated(unittest.TestCase):
         makers = {(m.rel, where[0] if where else "") for m in self.modules for where, what, first, _in in m.calls
                   if creates(what, first)}
         built = {what for m in self.modules for _w, what, _f, _i in m.calls}
-        self.assertEqual((CALLS | BY_THE_CALLER) - makers - THROUGH, set())
+        self.assertEqual((CALLS | BY_THE_CALLER | BEFORE_THE_GATE) - makers - THROUGH, set())
         self.assertEqual(OF_THE_GATE - built, ONLY_INHERITED)
         from arx.modules import execscript, unithome
         self.assertEqual({c.__name__ for c in execscript.Kept.__subclasses__()},
@@ -175,6 +180,12 @@ class WhereItIsCreated(unittest.TestCase):
             self.assertTrue(calls, target)
             for top, inside in calls:
                 self.assertTrue(inside or top in BY_THE_CALLER | OF_THE_GATE, (target, top))
+
+    def test_those_of_the_early_unit_are_built_only_by_it(self):
+        for m in self.modules:
+            for where, what, _first, _inside in m.calls:
+                if what in BEFORE_THE_GATE:
+                    self.assertIn((m.rel, where[0] if where else ""), BEFORE_THE_GATE | {EARLY_UNIT}, (m.rel, where, what))
 
 
 class HowItIsRead(unittest.TestCase):

@@ -76,6 +76,12 @@ def _live(p: dict, now: float) -> bool:
     return at <= now < until and until - now <= MAX_S
 
 
+def standing(now: float | None = None) -> bool:
+    """¿Hay una pausa sin vencer en el disco? Solo leer: no la cierra ni pregunta por ella."""
+    p = config.read_json(_path(), {}) or {}
+    return isinstance(p, dict) and bool(p.get("until")) and _live(p, time.time() if now is None else now)
+
+
 def active(now: float | None = None) -> dict | None:
     """La pausa en curso, o None. Una pausa vencida se cierra aquí (una vez): se apunta y se avisa."""
     now = time.time() if now is None else now

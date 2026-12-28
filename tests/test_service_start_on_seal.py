@@ -34,6 +34,11 @@ class _StateDir(unittest.TestCase):
         p = mock.patch.object(service, "install_writers", return_value=[])
         p.start()
         self.addCleanup(p.stop)
+        from arx.modules import dnsearly, gate, tpmlock
+        for mod in (dnsearly, gate, tpmlock):     # ni las del host que corre las pruebas
+            p = mock.patch.object(mod, "UNIT_PATH", str(Path(d) / mod.__name__))
+            p.start()
+            self.addCleanup(p.stop)
         self.units = {n: str(Path(d) / n) for n in ("UNIT_PATH", "EARLY_UNIT_PATH", "DOWN_UNIT_PATH",
                                                      "REVIVE_UNIT_PATH", "REVIVE_TIMER_PATH", "SCRUB_UNIT_PATH",
                                                      "TXWATCH_UNIT_PATH", "TXWATCH_TIMER_PATH",

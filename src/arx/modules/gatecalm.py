@@ -153,4 +153,4 @@ def _sign(k, procs: dict) -> tuple:
     tpm = tuple(sorted(tpmusers.exe_stats().items())) if getattr(k.sg, "tpm_guarded", False) else None
     return (sweepwatch.mounts(), tuple(units), born, files, tpm, kdump, tuple(k._arx_fds()),
             modguard.user_slice_id(), tuple(peerid.unlike()), bool(getattr(k, "slice_who", None)),
-            (k._units_ready(), getattr(k.__dict__.get("known"), "tools", None)))
+            (k._units_ready(), getattr(k.__dict__.get("known"), "tools", None), bool(sp._PREPARED.get("half_kept"))))

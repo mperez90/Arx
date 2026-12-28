@@ -5174,7 +5174,8 @@ superadmin. En un servidor todavía sin cuentas, `sudo arx setup` pone una palab
 la orden forzada de `arx remote`. `service stopped`, `service down`, `service shutdown-check`, `service mend` y
 `service refresh-maintenance` los ejecutan las unidades de systemd y la actualización del paquete. `gate relay` lo lanza
 el guardián durante una actualización del paquete: mantiene la protección del gate en el núcleo y se la pasa al gate
-nuevo. No son para uso manual.
+nuevo. `gate tpm-lock` lo lanza arx-tpm-lock.service al principio del arranque: lee una vez la mitad del valor de
+autorización que guarda el TPM y la cierra. No son para uso manual.
 
 **Comandos de Telegram** (sección 9.7; `<código>` = código de un solo uso de 6 dígitos; con cuentas de Arx, lo que afloja es una petición que se confirma desde otro sitio):
 

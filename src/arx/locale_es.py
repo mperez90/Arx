@@ -14258,8 +14258,58 @@ ES = {
         "⚠ {who}: su memoria no se pudo dejar fuera del swap ({why}); los secretos que guarda podrían llegar al disco",
     'an uninstall of Arx that did not finish (sudo arx uninstall)':
         'una desinstalación de Arx que no terminó (sudo arx uninstall)',
-    'an uninstall of Arx that {by} started and did not finish, finished now: its configuration, accounts, state and TPM counter are deleted':
-        'una desinstalación de Arx que empezó {by} y no terminó, terminada ahora: se borran su configuración, sus cuentas, su estado y su contador del TPM',
+    'an uninstall of Arx left half done (started by {by}, according to what was noted) was finished now by {who}: its configuration, accounts, state and TPM counter are deleted':
+        'una desinstalación de Arx que quedó a medias (la empezó {by}, según lo apuntado) la terminó ahora {who}: se borran su configuración, sus cuentas, su estado y su contador del TPM',
+    "Arx's gate could not read the half of its authorization value that the TPM keeps: it was already read in this boot and did not reach this gate. Arx keeps protecting with what it holds":
+        'el gate de Arx no pudo leer la mitad de su valor de autorización que guarda el TPM: ya se leyó en este arranque y no le llegó a este gate. Arx sigue protegiendo con lo que tiene',
+    "to administer Arx again: restart the server, or sign with an account's security key":
+        'para volver a administrar Arx: reinicia el servidor, o firma con la llave de seguridad de una cuenta',
+    ': what Arx sealed with it does not open, and self-protection takes from the disk only what does not loosen it':
+        ': lo que Arx selló con él no abre, y la autoprotección toma del disco solo lo que no la afloja',
+    'nobody does this in normal use: someone with root acted on the TPM.':
+        'nadie hace esto en un uso normal: alguien con root actuó sobre el TPM.',
+    "the TPM index with half of Arx's authorization value is not the one Arx noted":
+        'el índice del TPM con la mitad del valor de autorización de Arx no es el que Arx apuntó',
+    "the TPM index with half of Arx's authorization value is gone":
+        'el índice del TPM con la mitad del valor de autorización de Arx ya no está',
+    'no TPM here: what Arx seals stays as before':
+        'sin TPM aquí: lo que Arx sella sigue como antes',
+    'the TPM half of the authorization value goes with self-protection, which is off: what Arx seals opens with the key on disk':
+        'la mitad del valor de autorización que guarda el TPM va con la autoprotección, que está apagada: lo que Arx sella se abre con la llave del disco',
+    'the TPM half of the authorization value is not in use here (the TPM did not take the index): what Arx seals stays as before':
+        'la mitad del valor de autorización que guarda el TPM no se usa aquí (el TPM no aceptó el índice): lo que Arx sella sigue como antes',
+    'the gate has just started: it is taking over the authorization value from the gate before it':
+        'el gate acaba de arrancar: está tomando el valor de autorización del gate anterior',
+    'the kernel keeps the TPM authorization value for a set that an earlier gate left behind: what Arx seals waits, and it opens after a restart of the server':
+        'el núcleo guarda el valor de autorización del TPM para un conjunto que dejó un gate anterior: lo que Arx sella espera, y se abre tras reiniciar el servidor',
+    'the TPM is here and does not answer to Arx ({e})':
+        'el TPM está aquí y no le contesta a Arx ({e})',
+    'the TPM did not answer now ({e})':
+        'el TPM no contestó ahora ({e})',
+    '{u} is not enabled: the TPM half is read later in the boot':
+        '{u} no está habilitada: la mitad del TPM se lee más tarde en el arranque',
+    'the TPM half of the authorization value is read once and closed in this boot':
+        'la mitad del valor de autorización que guarda el TPM se leyó una vez y está cerrada en este arranque',
+    "the TPM half of Arx's authorization value was still open in this boot: closed now (is arx-tpm-lock.service enabled?)":
+        'la mitad del valor de autorización de Arx que guarda el TPM seguía abierta en este arranque: cerrada ahora (¿está habilitada arx-tpm-lock.service?)',
+    "arx-tpm-lock: the TPM did not answer ({e}); Arx's gate tries again when it starts":
+        'arx-tpm-lock: el TPM no contestó ({e}); el gate de Arx lo vuelve a intentar al arrancar',
+    'in this boot something started before Arx read the TPM half of its authorization value, and it did not before: {units}':
+        'en este arranque algo arrancó antes de que Arx leyera la mitad de su valor de autorización que guarda el TPM, y antes no lo hacía: {units}',
+    'what runs that early could read it, and self-protection takes from the disk only what does not loosen it. If it is yours (a new disk unlock, an update of the initrd), an account makes it yours by recovering its codes:':
+        'lo que corre tan pronto pudo leerla, y la autoprotección toma del disco solo lo que no la afloja. Si es tuyo (un desbloqueo de disco nuevo, una actualización del initrd), una cuenta lo hace suyo recuperando sus códigos:',
+    'the gate before this one left the value of the two halves in the kernel set, and this gate came after its {s} s: it was deleted without using it':
+        'el gate anterior dejó el valor de las dos mitades en el conjunto del núcleo, y este gate llegó pasados sus {s} s: se borró sin usarlo',
+    'a restart of the gate that took that long (stopped, failing, or an update that waited)':
+        'un reinicio del gate que tardó tanto (parado, fallando, o una actualización que esperó)',
+    "the gate that stopped left the value of the two halves of Arx's authorization value in the kernel set for the next gate, and no gate came for it in {s} s: the guardian deleted it":
+        'el gate que se paró dejó el valor de las dos mitades del valor de autorización de Arx en el conjunto del núcleo para el gate siguiente, y ningún gate fue a por él en {s} s: el guardián lo borró',
+    "the gate did not come back after it stopped (stopped by hand, failing, or not Arx's). When it is back it keeps protecting with what it holds; to administer Arx again: restart the server, or sign with an account's security key":
+        'el gate no volvió después de pararse (parado a mano, fallando, o no es el de Arx). Cuando vuelva sigue protegiendo con lo que tiene; para volver a administrar Arx: reinicia el servidor, o firma con la llave de seguridad de una cuenta',
+    "the map in which arx-tpm-lock leaves the TPM half to the gate appeared again in this boot, after a gate had taken it: it is not arx-tpm-lock's":
+        'el mapa en que arx-tpm-lock deja al gate la mitad del TPM apareció otra vez en este arranque, después de que un gate lo tomara: no es de arx-tpm-lock',
+    'nobody does this in normal use: someone with root made it to hand a value to the gate. Arx keeps protecting with what it holds; look at who has root on this server':
+        'en el uso normal nadie hace esto: alguien con root lo hizo para pasarle un valor al gate. Arx sigue protegiendo con lo que tiene; mira quién tiene root en este servidor',
     "a uprobe registered at {at} of {path} ({n} in all) is not at the start of a function (bpftrace func+N, or a library without symbols): Arx treats it as rewritten code. If it is your tracing, stop it or place it at the start of the function, then restart smbd; if nobody here traces smbd, investigate":
         "un uprobe registrado en {at} de {path} ({n} en total) no está al inicio de una función (bpftrace func+N, o una biblioteca sin símbolos): Arx lo trata como código reescrito. Si es tu trazado, páralo o ponlo al inicio de la función y reinicia smbd; si aquí nadie traza smbd, investiga",
     "▸ {what}: another Arx {what} (pid {pid}) is still running and doing its work: this one waits for it to leave and then takes over":
@@ -18065,6 +18115,86 @@ ES = {
         'escuchar aquí los cebos que llevan un nombre de tu dominio (arx canaries own-zone, en cada servidor)',
     'another port for a service (pg, es, s3, kube, npm, git), or off; repeat for several':
         'otro puerto para un servicio (pg, es, s3, kube, npm, git), u off; repítelo para varios',
+    'Arx changed the half of its authorization value that the TPM keeps: what was sealed with the one before is sealed again with the new one':
+        'Arx cambió la mitad de su valor de autorización que guarda el TPM: lo sellado con la de antes queda sellado otra vez con la nueva',
+    "after an index that was not Arx's, or after something new that started before Arx read it was made yours: the one before is no longer worth anything":
+        'tras un índice que no era el de Arx, o tras hacer tuyo algo nuevo que arrancó antes de que Arx la leyera: la de antes ya no vale nada',
+    "arx-tpm-lock: kernel.ftrace_enabled is 0 in this boot: the programs that would guard the TPM half do not run, so it is left to Arx's gate":
+        'arx-tpm-lock: kernel.ftrace_enabled está a 0 en este arranque: los programas que guardarían la mitad del TPM no corren, así que queda para el gate de Arx',
+    "this server started {n} time(s) without Arx since its last boot: the TPM counts more starts than Arx saw":
+        'este servidor arrancó {n} vez/veces sin Arx desde su último arranque: el TPM cuenta más inicios de los que Arx vio',
+    "another system (a USB stick, a rescue disk) or a start without Arx could have changed the disk. If it was you (the firmware setup, a rescue, a start that did not finish), there is nothing to do. If not, look at who had access to the machine or its console, and compare the server with a backup":
+        'otro sistema (un USB, un disco de rescate) o un arranque sin Arx pudo cambiar el disco. Si fuiste tú (la configuración del firmware, un rescate, un arranque que no terminó), no hay nada que hacer. Si no, mira quién tuvo acceso a la máquina o a su consola y compara el servidor con una copia',
+    "a program on this server answers as its TPM":
+        "un programa de este servidor contesta como su TPM",
+    "what such a TPM keeps is on this same disk, so Arx does not let it answer for a restart; everything else goes on as before. If you set up an emulator (swtpm), nothing to do; if not, look at which program has /dev/vtpmx open":
+        "lo que guarda un TPM así está en este mismo disco, y Arx no deja que responda por un reinicio; todo lo demás sigue igual. Si montaste un emulador (swtpm), no hay nada que hacer; si no, mira qué programa tiene abierto /dev/vtpmx",
+    "the TPM has no room left for Arx's half of the authorization value: what Arx seals stays as before, and Arx tries again every hour":
+        "en el TPM no queda sitio para la mitad del valor de autorización de Arx: lo que Arx sella sigue como antes, y Arx lo vuelve a intentar cada hora",
+    "look at what fills it (tpm2_getcap handles-nv-index) and remove what nothing uses":
+        "mira qué lo llena (tpm2_getcap handles-nv-index) y quita lo que no use nadie",
+    "Arx looks at which chip answers a few minutes after each start: not yet in this one":
+        "Arx mira qué chip contesta unos minutos después de cada arranque: en este, todavía no",
+    "a program on this server answers as its TPM: it does not answer for a restart":
+        "un programa de este servidor contesta como su TPM: no responde por un reinicio",
+    "if you did not set up an emulator (swtpm), look at which program has /dev/vtpmx open":
+        "si no montaste un emulador (swtpm), mira qué programa tiene abierto /dev/vtpmx",
+    "the TPM does not hold the key of its own factory certificate":
+        "el TPM no tiene la llave de su propio certificado de fábrica",
+    "either its certificate was copied from another chip or something answers in its place. Arx keeps protecting as before. If this is a virtual machine that was cloned or moved, nothing to do; if not, look at what changed in the hardware or in the hypervisor":
+        "o el certificado se copió de otro chip o algo contesta en su lugar. Arx sigue protegiendo como antes. Si es una máquina virtual clonada o movida, no hay nada que hacer; si no, mira qué cambió en el equipo o en el hipervisor",
+    "look at what changed in the hardware or in the hypervisor":
+        "mira qué cambió en el equipo o en el hipervisor",
+    "the TPM brings no factory certificate, as in many clouds: Arx uses it the same and keeps its fingerprint":
+        "el TPM no trae certificado de fábrica, como en muchas nubes: Arx lo usa igual y guarda su huella",
+    "the TPM does not let its factory key be used: Arx uses it the same and keeps its fingerprint":
+        "el TPM no deja usar su llave de fábrica: Arx lo usa igual y guarda su huella",
+    "the TPM holds the key of its certificate, which names {who}; Arx could not follow it up to a known maker":
+        "el TPM tiene la llave de su certificado, que nombra a {who}; Arx no ha podido seguirlo hasta un fabricante conocido",
+    "the TPM is the chip that its maker certified ({who})":
+        "el TPM es el chip que certificó su fabricante ({who})",
+    "the TPM was reset while the server was asleep":
+        'el TPM se reinició mientras el servidor dormía',
+    "the TPM was reset while the server was running":
+        'el TPM se reinició con el servidor en marcha',
+    "a reset opens again what the TPM keeps closed until the next boot. Arx closed its part again and is changing it for a new one. If nobody was working on the hardware, look at who has access to the machine; an account answers for this boot with:  {cmd}":
+        'un reinicio vuelve a abrir lo que el TPM guarda cerrado hasta el arranque siguiente. Arx cerró otra vez su parte y la está cambiando por otra. Si nadie estaba tocando el hardware, mira quién tiene acceso a la máquina; una cuenta responde por este arranque con:  {cmd}',
+    "the server woke up and Arx closed its part of the TPM again":
+        'el servidor despertó y Arx cerró otra vez su parte del TPM',
+    "a TPM that comes back from hibernation can leave it open: nothing to do":
+        'un TPM que vuelve de hibernar puede dejarla abierta: no hay nada que hacer',
+    "this boot has other kernel options: new: {new}; gone: {gone}":
+        'este arranque tiene otras opciones del núcleo: nuevas: {new}; quitadas: {gone}',
+    "they decide what starts and what the kernel protects. If you did not change them, look at the boot loader's configuration (/etc/default/grub, /boot/loader/entries) and at who has the console":
+        'deciden qué arranca y qué protege el núcleo. Si no las cambiaste tú, mira la configuración del cargador (/etc/default/grub, /boot/loader/entries) y quién tiene la consola',
+    "the measured boot changed (PCR 7): Secure Boot, its keys or its revocation list are others":
+        'cambió el arranque medido (PCR 7): Secure Boot, sus llaves o su lista de revocación son otros',
+    "a firmware update or an update of the revocation list does this. If there was none, look at the Secure Boot settings in the firmware":
+        'lo hace una actualización del firmware o de la lista de revocación. Si no hubo ninguna, mira la configuración de Secure Boot en el firmware',
+    "the maintenance pause from before the restart is on hold: nobody has answered for this boot yet, and Arx keeps acting":
+        'la pausa de mantenimiento de antes de reiniciar está en espera: nadie ha respondido aún por este arranque, y Arx sigue actuando',
+    "neither the TPM nor an outside witness answered. An account makes it go on with:  {cmd}. So that it goes on by itself after a restart, turn on log.public_anchor or pair a witness (arx witness add)":
+        'ni el TPM ni un testigo de fuera respondieron. Una cuenta hace que siga con:  {cmd}. Para que siga sola tras reiniciar, pon log.public_anchor o empareja un testigo (arx witness add)',
+    "the gate does not say who answered for this boot (self-protection is off, or an older gate)":
+        'el gate no dice quién respondió por este arranque (la autoprotección está apagada, o es un gate anterior)',
+    "the TPM: its count of starts and the sealed state agree":
+        'el TPM: su cuenta de inicios y el estado sellado casan',
+    "the network relay: what this server says agrees with what it said before the restart":
+        'el relevo de la red: lo que dice este servidor casa con lo que dijo antes de reiniciar',
+    "your witness: what this server says agrees with what it said before the restart":
+        'tu testigo: lo que dice este servidor casa con lo que dijo antes de reiniciar',
+    "an Arx account":
+        'una cuenta de Arx',
+    "nothing to compare yet: it is the first one Arx keeps":
+        'nada que comparar aún: es el primero que Arx guarda',
+    "this boot was answered for by {who}":
+        'por este arranque respondió {who}',
+    "nobody has answered for this boot: Arx protects as always, and a maintenance pause from before the restart waits":
+        'nadie ha respondido por este arranque: Arx protege como siempre, y una pausa de mantenimiento de antes de reiniciar espera',
+    "a witness says that this server's state is older than what it saw":
+        'un testigo dice que el estado de este servidor es anterior a lo que él vio',
+    "with a TPM or a witness outside, a restart is answered for by itself (sudo arx config set log.public_anchor true, or arx witness add)":
+        'con un TPM o un testigo fuera, un reinicio queda respondido solo (sudo arx config set log.public_anchor true, o arx witness add)',
     # 0.1.3 · cryptprobe: por qué no se mira lo que responde libcrypt
     "this processor is not supported": "este procesador no está admitido",
     "the system password library (libcrypt) was not found":

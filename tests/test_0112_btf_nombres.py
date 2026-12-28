@@ -14,7 +14,7 @@ import unittest  # noqa: E402
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 sys.path.insert(0, os.path.dirname(__file__))
 
-from arx.modules import bindtrace, bpflsm, kbrake, kguard, kshield, modguard  # noqa: E402
+from arx.modules import bindtrace, bpflsm, kbrake, kguard, kshield, modguard, tpmlock  # noqa: E402
 from test_060_bpflsm import BTFBuilder  # noqa: E402
 from test_0112_bpf_alcance import FULL_OFF, AnyFds, AnyOff, kguard_fdsets  # noqa: E402
 from test_0112_lim_kernel import OFF  # noqa: E402
@@ -35,7 +35,9 @@ FUNCS = {"bpf_lsm_file_permission": ["file", "mask"], "bpf_lsm_file_open": ["fil
          "bpf_lsm_bpf": ["cmd", "attr", "size"], "bpf_lsm_socket_post_create": ["sock", "family", "type", "protocol", "kern"],
          "bpf_lsm_socket_bind": ["sock", "address", "addrlen"], "bpf_lsm_inode_setattr": ["idmap", "dentry", "attr"],
          "bpf_lsm_sb_mount": ["dev_name", "path", "type", "flags", "data"], "bpf_lsm_move_mount": ["from_path", "to_path"],
-         "bpf_lsm_task_kill": ["p", "info", "sig", "cred"]}
+         "bpf_lsm_task_kill": ["p", "info", "sig", "cred"],
+         # tpmlock: la guarda de una sola apertura (con bpf en lsm=, y sin él por BPF_MODIFY_RETURN)
+         "bpf_lsm_bpf_map": ["map", "fmode"], "security_bpf_map": ["map", "fmode"]}
 READERS = (4, 45, 112, 113, 114, 115)   # bpf_probe_read y las suyas: aceptan cualquier dirección
 SUFFIXES = ("", "__nullable", "__safe_trusted_or_null", "__ign", "__safe_rcu")
 
@@ -68,7 +70,8 @@ def looked_for(t):
     return {"kbrake": {k: brake[k] for k in ("hooks", "arg", "mmap_prot", "mmap_flags", "perm_mask", "rename_new")},
             "kguard": (guard["hooks"], guard["arg"], guard.get("incomplete")), "modguard": (mod["hooks"], mod["arg"]),
             "bindtrace": bindtrace.offsets(t),
-            "bpflsm": {k: v for k, v in own.items() if k.endswith("_arg") or k == "setattr_dentry"}}
+            "bpflsm": {k: v for k, v in own.items() if k.endswith("_arg") or k == "setattr_dentry"},
+            "tpmlock": {f: tpmlock.map_arg(t, f) for f in (tpmlock.LSM_HOOK, tpmlock.FMOD_HOOK)}}
 
 
 def read_unlooked(code: bytes, arg: int) -> list[int]:
@@ -149,6 +152,7 @@ class TheNames(unittest.TestCase):
         plain = looked_for(btf())
         self.assertEqual((plain["kbrake"]["arg"]["mmap"], plain["kguard"][1]["mmapx"]), (0, {"file": 0, "prot": 2, "flags": 3}))
         self.assertIsNone(plain["kguard"][2])
+        self.assertEqual(plain["tpmlock"], {"bpf_lsm_bpf_map": 0, "security_bpf_map": 0})
         self.assertLessEqual(set(kguard.HOOKS.values()) | set(kbrake.HOOKS.values()) | set(modguard.HOOKS.values())
                              | {bindtrace.HOOK, bpflsm.SETATTR_HOOK, *(h for h, _a in bpflsm.MOUNT_HOOKS.values())}, set(FUNCS))
         for suffix in SUFFIXES[1:]:

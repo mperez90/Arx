@@ -217,9 +217,11 @@ arx_leave_for_downgrade() {
   fi
   arx_finish_downgrade || { arx_refuse_downgrade "arx: nothing was replaced"; return 1; }
 }
-arx_downgrade_units="/etc/systemd/system/arx-dnsearly.service /etc/systemd/system/arx.slice /etc/systemd/system/arx-txwatch.timer /etc/systemd/system/arx-txwatch.service /etc/systemd/system/arx-codes-scrub.service"
+arx_downgrade_units="/etc/systemd/system/arx-dnsearly.service /etc/systemd/system/arx.slice /etc/systemd/system/arx-txwatch.timer /etc/systemd/system/arx-txwatch.service /etc/systemd/system/arx-codes-scrub.service /etc/systemd/system/arx-tpm-lock.service"
 # the kernel map where Arx writes down what it is about to contain when no file takes it: an older Arx never opens it
 arx_intents_map=/sys/fs/bpf/arx-intents
+# what the unit that runs early in the boot leaves for the gate when no gate took it
+arx_early_pins="/sys/fs/bpf/arx-sec-tpm-half /sys/fs/bpf/arx-sec-tpm-half-prog /sys/fs/bpf/arx-sec-tpm-half-link /sys/fs/bpf/arx-sec-tpm-half-count /sys/fs/bpf/arx-sec-tpm-half-sysctl"
 # arx_unseal_units: what this script took out of the system also leaves the list of the units Arx sealed as its own. The
 # older version would report each one as removed by someone, and this version, when it comes back, would do the same
 # instead of writing it again. Whole or not at all: a new file, and then its name
@@ -286,8 +288,9 @@ arx_finish_downgrade() {
   # what the older version does not know stays out of the system: its purge would leave it (this version, when it comes
   # back, writes it again). The DNS watch's unit, Arx's own slice and the drop-in folders left empty
   systemctl disable --now arx-txwatch.timer 2>/dev/null || true
+  systemctl disable arx-tpm-lock.service 2>/dev/null || true
   rm -f $arx_downgrade_units
-  rm -f "$arx_intents_map" 2>/dev/null || true
+  rm -f "$arx_intents_map" $arx_early_pins 2>/dev/null || true
   arx_unseal_units
   arx_forget_table
   for arx_d in /etc/systemd/system/arx-dnsearly.service.d /etc/systemd/system/arx-gate.service.d \

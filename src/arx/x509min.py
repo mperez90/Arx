@@ -213,6 +213,16 @@ def spki(data: bytes, start: int) -> tuple:
     return "ec", curve, (x, y)
 
 
+def _name(der: bytes) -> list[tuple[str, str]]:
+    out = []
+    for rdn in _seq(der, 0):
+        for atv in _children(der, rdn[2], rdn[3]):
+            oid, value = _children(der, atv[2], atv[3])
+            enc = "utf-16-be" if value[0] == 0x1E else "utf-8"
+            out.append((_oid(der[oid[2]:oid[3]]), der[value[2]:value[3]].decode(enc, "replace")))
+    return out
+
+
 class Cert:
     """Un certificado X.509 ya leído. `subject`: [(oid, texto)]; `ca`: None si no es una autoridad, o su longitud de
     camino (-1 sin tope); `usage`: los bits de keyUsage (el primero, el más alto) o None; `eku`: conjunto o None."""
@@ -244,12 +254,7 @@ class Cert:
         dates = _seq(der, f[i + 3][1])
         self.not_before, self.not_after = (_time(t[0], der[t[2]:t[3]]) for t in dates)
         self.subject_raw = der[f[i + 4][1]:f[i + 4][3]]
-        self.subject = []
-        for rdn in _seq(der, f[i + 4][1]):
-            for atv in _children(der, rdn[2], rdn[3]):
-                oid, value = _children(der, atv[2], atv[3])
-                enc = "utf-16-be" if value[0] == 0x1E else "utf-8"
-                self.subject.append((_oid(der[oid[2]:oid[3]]), der[value[2]:value[3]].decode(enc, "replace")))
+        self.subject = _name(self.subject_raw)
         self.key = spki(der, f[i + 5][1])
         self.dns: list[str] = []
         self.ca: int | None = None
@@ -296,6 +301,12 @@ class Cert:
 
     def valid_at(self, at: int, skew: int = 300) -> bool:
         return self.not_before - skew <= at <= self.not_after + skew
+
+    @property
+    def issuer_name(self) -> str:
+        """Quién dice que lo firmó: su organización o, si no la pone, su nombre."""
+        names = dict(reversed(_name(self.issuer_raw)))
+        return names.get("2.5.4.10") or names.get("2.5.4.3") or ""
 
     def attributes(self, oid: str) -> list[str]:
         return [v for o, v in self.subject if o == oid]

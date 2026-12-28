@@ -37,7 +37,8 @@ sys.path[:0] = [os.path.join(HERE, "..", "src"), HERE]
 import test_0112_crear_en_el_nucleo as made  # noqa: E402
 from arx import cgroupfs, config  # noqa: E402
 from arx.modules import (bindtrace, bpflsm, bpfring, cryptprobe, dnsasked, kbrake, keepguard, kguard, kshield, landtrace, modguard, origin,  # noqa: E402
-                         ownmark, piprun, procguard, readerlog, resumeguard, rushguard, smbprobe, sysctlguard, unitchain, webopen)
+                         ownmark, piprun, procguard, readerlog, resumeguard, rushguard, smbprobe, sysctlguard, tpmlock,
+                         unitchain, webopen)
 
 PINS = "/sys/fs/bpf/arx-load-test"
 CGROUP2 = next((p for p in ("/sys/fs/cgroup/unified", "/sys/fs/cgroup") if os.path.isdir(p)), None)     # híbrido o solo él
@@ -77,6 +78,7 @@ COVERED = {
     ("modules/smbprobe.py", "_attach"): "test_smb_probe",
     ("modules/smbprobe.py", "_hook_ptrace"): "test_smb_probe",
     ("modules/smbprobe.py", "_hook_task_free"): "test_smb_probe",
+    ("modules/tpmlock.py", "_guard"): "test_tpm_once",
     ("modules/cryptprobe.py", "_load"): "test_crypt_probe",
 }
 # programa → (el núcleo que lo trae seguro, por qué uno más viejo no lo tiene o no toma su primera variante)
@@ -583,6 +585,49 @@ class TheCi(unittest.TestCase):
         self.assertIn("needs.kernels.result == 'success'", self.ci)
 
 
+def early_pins(test) -> dict:
+    """Los nombres de arx-tpm-lock en un directorio de bpffs de la prueba (quitado al acabar)."""
+    d = tempfile.mkdtemp(prefix="arx-tpm-", dir=bpflsm.PIN_ROOT)
+
+    def clean():
+        for n in os.listdir(d):
+            os.unlink(os.path.join(d, n))
+        os.rmdir(d)
+    test.addCleanup(clean)
+    pin = os.path.join(d, "half")
+    return {"PIN": pin, "PROG_PIN": pin + "-prog", "LINK_PIN": pin + "-link", "COUNT_PIN": pin + "-count",
+            "SYSCTL_PIN": pin + "-sysctl"}
+
+
+def once_denies_the_second(test, lsm: bool) -> None:
+    """La guarda de verdad sobre un mapa de verdad: la primera apertura pasa, la segunda da EPERM."""
+    import errno as _errno
+    names = early_pins(test)
+    real = bpflsm.lsm_list
+    with mock.patch.multiple(tpmlock, **{k: v for k, v in names.items() if k != "SYSCTL_PIN"}), \
+            mock.patch.object(bpflsm, "lsm_list", (lambda path=None: real(path)) if lsm else (lambda path=None: [])):
+        fd = bpflsm.map_create(4, tpmlock.VALUE, 1, tpmlock.MAP_NAME, kind=bpflsm.BPF_MAP_TYPE_ARRAY)
+        try:
+            test.assertTrue(tpmlock._guard(fd), "la guarda no se puso")
+            bpflsm.obj_pin(fd, names["PIN"])
+        finally:
+            os.close(fd)
+        os.close(bpflsm.obj_get(names["PIN"]))
+        with test.assertRaises(OSError) as got:
+            os.close(bpflsm.obj_get(names["PIN"]))
+        test.assertEqual(got.exception.errno, _errno.EPERM)
+
+
+@unittest.skipUnless(sys.platform.startswith("linux") and hasattr(os, "geteuid") and os.geteuid() == 0
+                     and os.path.exists(bpflsm.BTF_PATH) and "bpf" not in bpflsm.lsm_list(),
+                     "pide root y un núcleo sin bpf en lsm=")
+class TheEarlyGuardWithoutTheLsm(unittest.TestCase):
+    """Sin bpf en lsm= (Ubuntu de serie): la guarda de arx-tpm-lock va por BPF_MODIFY_RETURN y niega de verdad."""
+
+    def test_it_loads_and_denies(self):
+        once_denies_the_second(self, lsm=False)
+
+
 @unittest.skipUnless(_ready(), "pide root y el LSM bpf activo")
 class EveryProgram(unittest.TestCase):
     """Cada cargador, entero, en este núcleo."""
@@ -863,6 +908,23 @@ class EveryProgram(unittest.TestCase):
             self.assertEqual((g.state, g.why, g.sec is sec, g._known is sec), ("on", None, True, judged))
             for a in w.asked:                # el de referencia solo se carga: se mira cómo queda
                 a.attached |= a.name == "arx_reference"
+
+    def test_tpm_once(self):
+        """arx-tpm-lock: la guarda de una sola apertura entra, se engancha y deja abrir su mapa UNA vez, por el gancho LSM
+        y por BPF_MODIFY_RETURN sobre security_bpf_map (el de los núcleos sin bpf en lsm=; aquí, forzado); y el
+        programa de sysctl del gate, el mismo que ella pone en la raíz, en un cgroup vacío."""
+        for lsm in (True, False):
+            with self.subTest(lsm=lsm), self.every("arx_tpm_once"):
+                once_denies_the_second(self, lsm)
+        cg = tempfile.mkdtemp(prefix="arx-load-", dir="/sys/fs/cgroup")
+        self.addCleanup(os.rmdir, cg)
+        pin = early_pins(self)["SYSCTL_PIN"]
+        with self.every("arx_sysctl"), mock.patch.object(tpmlock, "_cg_root", lambda: cgroupfs.Root(cg, magic=None)), \
+                mock.patch.object(tpmlock, "SYSCTL_PIN", pin):
+            self.assertTrue(tpmlock.sysctl_guard())
+            self.assertTrue(tpmlock.sysctl_held(None))
+            self.assertTrue(tpmlock.release_sysctl(None))
+            self.assertFalse(os.path.lexists(pin))
 
     def test_web_open(self):
         with mock.patch.dict(webopen._state), self.every("arx_web_open"):

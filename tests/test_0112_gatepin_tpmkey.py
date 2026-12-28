@@ -132,6 +132,23 @@ class AGateThatCannotReadItYet(_Gate):
         self.k._recheck_auth()
         self.assertIn(self.k.auth_seal, ("ok", "plain"))
 
+    def test_the_half_that_waited_for_the_same_set_goes_first(self):
+        """La mitad del TPM que esperaba al mismo conjunto se termina antes de comprobar el estado: con ella abre."""
+        self._start_waiting()
+        done = []
+        with mock.patch.object(bpflsm, "secret_sets", lambda root=None: []), \
+                mock.patch.object(bpflsm.SecretGuard, "adopt", classmethod(lambda cls, path, ids: FakeSet())), \
+                mock.patch.object(self.k, "_load_held", lambda: None), \
+                mock.patch.object(self.k, "_record_set", lambda: None), \
+                mock.patch.object(self.k, "_half_migrate_now", lambda: done.append("half")), \
+                mock.patch.object(self.k, "_recheck_auth", lambda: done.append("state")), \
+                mock.patch.dict(selfprotect._PREPARED, half_held=[]):
+            self.k._half_migrate_at = time.monotonic() + 60
+            self.k._handover = {"path": "/sys/fs/bpf/arx-sec-9", "ids": {}}
+            self.k._establish_secrets()
+        self.assertEqual(done[:2], ["half", "state"])
+        self.assertEqual(self.k._half_migrate_at, 0.0)
+
     def test_while_it_waits_the_terminal_does_not_wait(self):
         """Lab de relevo: el gate que arranca esperando su conjunto (estado sin comprobar) no deja 15 min sin entrar por
         la terminal a quien tuvo algún fallo; lo remoto espera hasta comprobarlo, y entonces deja de esperar."""

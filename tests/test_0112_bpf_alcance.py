@@ -22,7 +22,7 @@ sys.path.insert(0, os.path.dirname(__file__))
 
 from arx.modules import (bindtrace, bpfgrant, bpflsm, bpflsm_hist, coreguard, cryptprobe, dnsasked, doctor, execscript,  # noqa: E402
                          kbrake, keepguard, kguard, kshield, landtrace, modguard, origin, ownmark, piprun, procguard, readerlog, resumeguard,
-                         rushguard, sealedcopy, selfprotect, smbprobe, sysctlguard, unitchain, unithome, webopen)
+                         rushguard, sealedcopy, selfprotect, smbprobe, sysctlguard, tpmlock, unitchain, unithome, webopen)
 from test_0112_lim_kernel import OFF  # noqa: E402
 
 
@@ -270,6 +270,8 @@ def sweep(check=None, extra: dict | None = None) -> tuple[list, list]:
         run(f"truncate by_path={by_path}", lambda b_=by_path: bpflsm.truncate_program(off, 3, 4, 5, 7, b_))
     for build in (bpflsm.kill_program, bpflsm.ptrace_program):
         run(build.__name__, lambda b_=build: b_(off, 3, 4, 5))
+    for arg in (0, 1):   # tpmlock: la guarda de una sola apertura (gancho LSM o BPF_MODIFY_RETURN, el mismo programa)
+        run(f"tpmlock.once_program map_arg={arg}", lambda a=arg: tpmlock.once_program(9, off["map_id"], 3, a))
     for _hook, _link, build, _name in bpflsm.SEC_PROGRAMS:
         run(build.__name__, lambda b_=build: b_(off, m))
         if _hook in bpflsm.KEEP_HOOKS and _hook != keepguard.LAZY:

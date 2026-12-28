@@ -903,12 +903,12 @@ class C0d_MapsNoProgramWrites(unittest.TestCase):
         self.assertEqual(set(bpflsm.SEC_RDONLY_PROG), {"who", "files", "pins", "ids", "occupied", "episode", "anchors",
                                                        "knobs", "lead", "progs",                          # pinroot
                                                        "roots", "store", "tx", "code",                    # los árboles de Arx
-                                                       "core", "coreok", "swaps", "corepid", "keep"})
+                                                       "core", "coreok", "swaps", "corepid", "keep", "half"})
         self.assertEqual(set(bpflsm.SEC_MAP_SPECS) - set(bpflsm.SEC_RDONLY_PROG),
                          {"tries", "judged", "gone", "left", "allow", "killed"},
                          "los que escriben sus programas")
-        self.assertEqual(bpflsm.SEC_ANY_FD, ("gone", "left"),
-                         "y de esos, los que deciden: ni para leer sin estar registrado")
+        self.assertEqual(bpflsm.SEC_ANY_FD, ("gone", "left", "half"),
+                         "los que deciden y el valor de las dos mitades: ni para leer sin estar registrado")
 
     def test_a_vacant_set_gives_no_write_descriptor(self):
         """Ejecutado (0.1.2 · gatepin: un descriptor para escribir, vacante, nunca; lo negado del gate, ni para

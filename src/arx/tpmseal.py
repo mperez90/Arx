@@ -45,6 +45,7 @@ _PCRS = re.compile(r"[0-9]{1,2}(\+[0-9]{1,2}){0,7}")
 _state: dict = {"available": None, "why": None, "at": 0.0}
 DEFAULT_PCRS = "7"
 DEVICES = ("/dev/tpmrm0", "/dev/tpm0")
+SYS_TPM = "/sys/class/tpm"
 # Cuarta revisión de L3 (B1): el TPM de pruebas (swtpm, uno de mentira) solo lo ponen las pruebas, en este atributo del
 # módulo; ninguna variable de entorno cambia de TPM a Arx fuera de ellas (antes, ARX_TPM_DEVICE)
 TEST_DEVICE: str | None = None
@@ -86,6 +87,63 @@ def _wait_end() -> None:
             _waits["since"] = None
 
 
+# 0.1.3: lo que espera, como mucho, la respuesta a una orden ya entregada. El núcleo espera minutos a un chip que se quedó
+# mudo, y con él quien escribe, lee, cierra o mira (poll) ese descriptor, también sin bloqueo: la orden la da un hilo, y
+# quien pregunta espera al hilo hasta aquí y sigue (el gate tiene que latir)
+ANSWER_S = 60.0            # al arrancar: un chip lento, en autoprueba
+ANSWER_LOOP_S = 5.0        # con tope puesto (set_budget: el gate en marcha), menos que su WatchdogSec
+_mute: dict = {"n": 0}     # las órdenes que se quedaron sin contestar: su hilo cierra su descriptor cuando contestan
+_mute_lock = threading.Lock()
+
+
+def _still_mute() -> bool:
+    """¿Sigue sin contestar una orden que se quedó a medias? Mientras, ninguna otra se le entrega; cuando contesta, su
+    respuesta se tira y se le vuelve a preguntar."""
+    return _mute["n"] > 0
+
+
+def _ask(fd: int, cmd: bytes) -> bytes | None:
+    """Una orden y su respuesta por el dispositivo abierto. None si no contestó en su plazo: el descriptor ya no es de
+    quien llama (lo cierra el hilo cuando conteste)."""
+    got: dict = {"left": False}
+    done = threading.Event()
+
+    def give() -> None:
+        try:
+            os.write(fd, cmd)
+            got["resp"] = os.read(fd, 4096)
+        except OSError as e:
+            got["error"] = e
+        with _mute_lock:
+            done.set()
+            if not got["left"]:
+                return
+        try:
+            os.close(fd)
+        finally:
+            with _mute_lock:
+                _mute["n"] -= 1
+
+    try:
+        threading.Thread(target=give, name="arx-tpm", daemon=True).start()
+    except RuntimeError:           # sin sitio para otro hilo: con lo que tarde el núcleo
+        give()
+    if not done.wait(ANSWER_S if _limit() is None else ANSWER_LOOP_S):
+        with _mute_lock:
+            if not done.is_set():
+                got["left"] = True
+                _mute["n"] += 1
+                return None
+    if "error" in got:
+        raise got["error"]
+    return got["resp"]
+
+
+def _mute_error() -> OSError:
+    import errno
+    return OSError(errno.ETIMEDOUT, "the TPM did not answer in time")
+
+
 def waiting_since() -> float | None:
     """Desde cuándo (reloj monotónico) este proceso espera al TPM; None si no lo espera."""
     return _waits["since"]
@@ -111,6 +169,11 @@ class SealDenied(SealUnavailable):
     que no es suyo: el de un gate que se fue sin pasarlo). No es el TPM: no se da por ocupado, y se dice así."""
 
 
+class HalfUnread(SealUnavailable):
+    """0.1.2: lo sellado con las dos mitades y este proceso sin la del TPM (se lee una vez por arranque; llega por el
+    relevo). No es el TPM ocupado: no se marca como tal."""
+
+
 class SealGone(ValueError):
     """A1: definitivo: este sobre no abre aquí (otra política: otro arranque medido; integridad; otro manejador; otra
     llave primaria: el TPM borrado u otra máquina; otro nombre; otro valor de autorización; el sobre roto)."""
@@ -122,13 +185,28 @@ def _device() -> str | None:
     return next((d for d in DEVICES if os.path.exists(d)), None)
 
 
+def by_program() -> bool:
+    """¿Lo que contesta como TPM es un programa de este mismo servidor? El núcleo cuelga de su aparato o de su bus los que
+    ha encontrado; el que le presta un programa no cuelga de ninguno."""
+    dev = _device()
+    if TEST_DEVICE or not dev:
+        return False
+    chip = "tpm" + os.path.basename(dev).removeprefix("tpmrm").removeprefix("tpm")
+    return os.path.realpath(f"{SYS_TPM}/{chip}").startswith("/sys/devices/virtual/")
+
+
+def refused() -> bool:
+    """¿Está el TPM y el núcleo no se lo da a este proceso? Con la protección puesta es solo del gate: no es que falte."""
+    return not available() and bool(_state.get("refused"))
+
+
 def available() -> bool:
     """¿Hay un TPM 2.0 que Arx puede usar aquí (y somos root)? Un «sí» se recuerda todo el proceso; un «no», solo
     NEGATIVE_TTL_S (A1: un TPM en autoprueba al arrancar no deja a Arx sin TPM hasta el próximo reinicio)."""
     import time as _time
     now = _time.monotonic()
     if _state["available"] is None or (_state["available"] is False and now - _state.get("at", 0.0) >= NEGATIVE_TTL_S):
-        ok, why = False, None
+        ok, why, refused = False, None, False
         dev = _device()
         if dev and (os.geteuid() == 0 or TEST_DEVICE):
             try:
@@ -139,13 +217,14 @@ def available() -> bool:
                 _state["srk"] = hashlib.sha256(name).hexdigest()[:16]
             except (OSError, TPMError) as e:
                 why = str(e)[:160]
+                refused = getattr(e, "errno", None) in (errno.EPERM, errno.EACCES)
         else:
             why = "no TPM device" if not dev else "not root"
-        _state.update(available=ok, why=why, at=now)
+        _state.update(available=ok, why=why, at=now, refused=refused)
     return _state["available"]
 
 
-def seal(name: str, data: bytes, pcrs: str | None = None, require_tpm: bool = False) -> bytes:
+def seal(name: str, data: bytes, pcrs: str | None = None, require_tpm: bool = False, legacy: bool = False) -> bytes:
     """El sobre de `data` atado a `name` (y, con `pcrs`, al estado de arranque medido): con TPM2, sellado por Arx (una
     llave de 32 octetos en un objeto del TPM bajo su llave primaria, con política PolicyPCR + PolicyAuthValue; `data`,
     cifrado y autenticado con ella); sin TPM, «plain» (degradación limpia).
@@ -158,8 +237,9 @@ def seal(name: str, data: bytes, pcrs: str | None = None, require_tpm: bool = Fa
     if available():
         if _busy_now():
             raise SealUnavailable("the TPM did not answer a moment ago: it is asked again shortly")
+        kind, auth = _sealing_auth(legacy, name)
         try:
-            return _seal_tpm(name, bytes(data), [int(x) for x in pcrs.split("+")] if pcrs else [])
+            return _seal_tpm(name, bytes(data), [int(x) for x in pcrs.split("+")] if pcrs else [], kind, auth)
         except SealDenied:
             raise                # el núcleo, no el TPM: ni ocupado ni otro mensaje
         except (OSError, TPMError, ValueError) as e:
@@ -198,7 +278,7 @@ def unseal(name: str, blob: bytes, auth: bytes | None = None) -> bytes:
         raise SealUnavailable("the TPM did not answer a moment ago: it is asked again shortly")
     try:
         return _unseal_tpm(name, body, auth=auth)
-    except (SealGone, SealDenied):
+    except (SealGone, HalfUnread, SealDenied):
         raise
     except SealUnavailable:
         _mark_busy()
@@ -269,6 +349,7 @@ MAX_SEALED = 128                    # MAX_SYM_DATA
 # A1: los códigos de respuesta. Los «avisos» (formato 0 con TPM_RC_WARN) que se reintentan con espera: el TPM no hizo
 # nada y lo hará después. Los definitivos (formato 1, sin el número de parámetro/manejador/sesión): solo con ellos un
 # sobre «no abre» y se rota lo que dependa de él
+RC_NV_SPACE = 0x14B        # sin sitio para otro índice
 RC_WARN_TRANSIENT = frozenset({0x901, 0x902, 0x903, 0x904, 0x905, 0x906, 0x908, 0x909, 0x90A, 0x920, 0x921, 0x922,
                                0x923})   # CONTEXT_GAP, *_MEMORY, *_HANDLES, YIELDED, CANCELED, TESTING, NV_RATE,
 #                                          LOCKOUT, RETRY, NV_UNAVAILABLE
@@ -290,10 +371,13 @@ def set_budget(seconds: float | None, everywhere: bool = False) -> None:
         _budget.s = seconds
 
 
-def retry_budget() -> float:
+def _limit() -> float | None:
     own = getattr(_budget, "s", None)
-    if own is None:
-        own = _budget_all["s"]
+    return _budget_all["s"] if own is None else own
+
+
+def retry_budget() -> float:
+    own = _limit()
     return min(own, RETRY_BUDGET_S) if own is not None else RETRY_BUDGET_S
 RETRY_FIRST_S = 0.05
 
@@ -440,6 +524,8 @@ class _Tpm:
     def __enter__(self):
         if not self.device:
             raise OSError("no TPM device")
+        if _still_mute():
+            raise _mute_error()
         import errno
         import time as _time
         delay, waited = RETRY_FIRST_S, 0.0
@@ -473,8 +559,11 @@ class _Tpm:
             _wait_end()
 
     def _raw(self, cmd: bytes) -> bytes:
-        os.write(self.fd, cmd)
-        return os.read(self.fd, 4096)
+        resp = _ask(self.fd, cmd)
+        if resp is None:           # lo cargado se descarga solo cuando se cierre, al contestar (_still_mute)
+            self.fd, self.loaded = -1, []
+            raise _mute_error()
+        return resp
 
     def _xfer(self, cmd: bytes) -> bytes:
         resp = self._raw(cmd)
@@ -640,12 +729,11 @@ def _stream(key: bytes, n: int) -> bytes:
     return out[:n]
 
 
-def _seal_tpm(name: str, data: bytes, pcrs: list[int]) -> bytes:
+def _seal_tpm(name: str, data: bytes, pcrs: list[int], kind: int, auth: bytes) -> bytes:
     k = secrets.token_bytes(32)
     inner = name.encode("ascii") + b"\0" + k
     if len(inner) > MAX_SEALED:
         raise ValueError("name too long")
-    auth = _auth_value(create=True)
     with _Tpm(_device()) as t:
         primary, ppub, pname = t.create_primary()
         bank, values = t.pcr_read(pcrs) if pcrs else (TPM_ALG_SHA256, [])
@@ -657,7 +745,7 @@ def _seal_tpm(name: str, data: bytes, pcrs: list[int]) -> bytes:
         pub, _off = _take2(out, off)
     enc_key, mac_key = kdfa(k, b"arx-seal-enc", b"", b"", 256), kdfa(k, b"arx-seal-mac", b"", b"", 256)
     ct = _xor(data, _stream(enc_key, len(data)))
-    env = {"v": 2, "srk": pname.hex(), "pub": pub.hex(), "priv": priv.hex(), "pcrs": pcrs, "bank": bank, "auth": 1,
+    env = {"v": 2, "srk": pname.hex(), "pub": pub.hex(), "priv": priv.hex(), "pcrs": pcrs, "bank": bank, "auth": kind,
            "ct": ct.hex(), "tag": hmac.new(mac_key, name.encode() + b"\0" + ct, hashlib.sha256).hexdigest()}
     return HEADER2 + b" tpm2\n" + json.dumps(env, sort_keys=True, separators=(",", ":")).encode()
 
@@ -672,9 +760,7 @@ def _unseal_tpm(name: str, body: bytes, auth: bytes | None = None) -> bytes:
     if not env.get("auth"):
         auth = None
     elif auth is None:
-        auth = _auth_value(create=False)
-        if auth is None:
-            raise SealGone("the TPM authorization value is gone")
+        auth = _opening_auth(name, env.get("auth"))
     with _Tpm(_device()) as t:
         primary, ppub, pname = t.create_primary()
         if not hmac.compare_digest(pname, bytes.fromhex(env["srk"])):
@@ -733,12 +819,18 @@ class NVCounter:
 
     def _raw(self, cmd: bytes) -> bytes:
         with self._lock, waiting():
+            if _still_mute():
+                raise _mute_error()
             fd = os.open(self.device, os.O_RDWR | getattr(os, "O_CLOEXEC", 0))
+            resp = b""
             try:
-                os.write(fd, cmd)
-                return os.read(fd, 4096)
+                resp = _ask(fd, cmd)
             finally:
-                os.close(fd)
+                if resp is not None:
+                    os.close(fd)
+            if resp is None:
+                raise _mute_error()
+            return resp
 
     def _xfer(self, cmd: bytes) -> tuple[int, bytes]:
         """A1: los avisos pasajeros del TPM (NV_RATE, RETRY, TESTING…) se reintentan con espera, como en _Tpm.run."""
@@ -1033,6 +1125,571 @@ def _nv_seen() -> int | None:
         return c.read()
     except (OSError, TPMError):
         return None
+
+
+# ── la mitad del valor de autorización que guarda el TPM: se lee una vez por arranque (0.1.2) ─────────────────────
+# Un índice NV ordinario de 32 octetos junto al contador. Se lee y, en la misma conexión y sin nada en medio que no sea
+# el TPM, se cierra (TPM2_NV_ReadLock): desde ahí el propio TPM niega leerlo a cualquiera hasta su siguiente
+# Startup(CLEAR). Sin política de PCR: quien ya es root arranca el mismo sistema con el mismo PCR 7, y una actualización
+# de dbx o del shim dejaría a Arx sin lo suyo (lo cubren resetCount y la línea del núcleo, sellados por el gate). Con
+# WRITEDEFINE, escrito y cerrado para escribir, ya no se reescribe.
+# El valor de autorización de lo sellado es HKDF(mitad del disco ‖ mitad del TPM) atado al nombre del índice (que
+# cubre sus atributos y su política): un índice puesto por otro en ese número da otro valor, y lo sellado no abre.
+HALF_INDEX = 0x01005259
+# rotar la mitad del TPM (half_rotate_*): la nueva va en el otro número, y lo apuntado dice cuál es el de ahora; el de antes
+# se quita cuando todo lo sellado va ya con la nueva. Así nunca hay un momento sin una mitad que abra lo sellado
+HALF_INDEXES = (HALF_INDEX, 0x0100525A)
+CC_NV_WRITE, CC_NV_WRITELOCK, CC_NV_READLOCK, CC_READ_CLOCK = 0x00000137, 0x00000138, 0x0000014F, 0x00000181
+NVA_OWNERWRITE, NVA_WRITELOCKED, NVA_WRITEDEFINE, NVA_AUTHREAD, NVA_POLICYREAD = 1 << 1, 1 << 11, 1 << 13, 1 << 18, 1 << 19
+NVA_NO_DA, NVA_READLOCKED, NVA_WRITTEN, NVA_READ_STCLEAR = 1 << 25, 1 << 28, 1 << 29, 1 << 31
+HALF_ATTRS = NVA_OWNERWRITE | NVA_WRITEDEFINE | NVA_AUTHREAD | NVA_NO_DA | NVA_READ_STCLEAR
+HALF_SIZE = 32
+RC_NV_LOCKED, RC_POLICY_FAIL = 0x148, 0x09D   # el segundo, formato 1 (rc_fmt1)
+
+
+def _half_public(handle: int = HALF_INDEX) -> bytes:
+    return struct.pack(">IHI", handle, TPM_ALG_SHA256, HALF_ATTRS) + _b2(b"") + struct.pack(">H", HALF_SIZE)
+
+
+def half_handle(rec: dict | None) -> int:
+    """El número del índice según lo apuntado (el de siempre si no lo dice)."""
+    h = (rec or {}).get("handle")
+    return h if h in HALF_INDEXES else HALF_INDEX
+
+
+def _other(handle: int) -> int:
+    return HALF_INDEXES[1] if handle == HALF_INDEXES[0] else HALF_INDEXES[0]
+
+
+def _half_readpublic(t: "_Tpm", handle: int = HALF_INDEX) -> tuple[int, bytes, bytes] | None:
+    """(atributos, nombre de ahora, nombre de siempre) del índice, o None si no existe. El de ahora (el que pide la
+    sesión) cambia al cerrarlo para leer (READLOCKED va en sus atributos); el de siempre es el mismo sin ese bit: el
+    que se apunta y se compara."""
+    try:
+        _rh, out = t.run(CC_NV_READPUBLIC, [handle], b"")
+    except TPMError as e:
+        if e.rc & 0xFF == RC_HANDLE:
+            return None
+        raise
+    pub, off = _take2(out, 0)
+    name, _ = _take2(out, off)
+    attrs = struct.unpack(">I", pub[6:10])[0]
+    usual = pub[:6] + struct.pack(">I", attrs & ~NVA_READLOCKED) + pub[10:]
+    return attrs, name, name[:2] + hashlib.sha256(usual).digest()
+
+
+def half_create(handle: int = HALF_INDEX) -> tuple[bytes, bytes]:
+    """(mitad del TPM, nombre del índice): lo que hubiera en ese número fuera, y uno nuevo definido, CERRADO PARA LEER
+    antes de escribir nada (así nadie la lee desde que se escribe; en este arranque ya no hace falta leerla: está en
+    memoria), escrito y cerrado para escribir. Lanza TPMError u OSError si el TPM no lo hace (sin sitio, con
+    contraseña de dueño, un TPM que no cierra un índice sin escribir)."""
+    h = secrets.token_bytes(HALF_SIZE)
+    with _Tpm(_device()) as t:
+        if _half_readpublic(t, handle) is not None:
+            t.run(CC_NV_UNDEFINE, [TPM_RH_OWNER, handle], b"", pw=True)
+        t.run(CC_NV_DEFINE, [TPM_RH_OWNER], _b2(b"") + _b2(_half_public(handle)), pw=True)
+        t.run(CC_NV_READLOCK, [handle, handle], b"", pw=True)
+        t.run(CC_NV_WRITE, [TPM_RH_OWNER, handle], _b2(h) + struct.pack(">H", 0), pw=True)
+        t.run(CC_NV_WRITELOCK, [TPM_RH_OWNER, handle], b"", pw=True)
+        attrs, _now, name = _half_readpublic(t, handle)
+        if not attrs & NVA_READLOCKED:
+            raise TPMError(-1, "the new index is not closed for reading")
+    return h, name
+
+
+# lo que este proceso ya leyó de un índice y aún no ha dado por bueno ({número: (nombre, mitad)}): se guarda antes de
+# cerrarlo, y half_start lo toma de aquí si el TPM deja de contestar entre la lectura y la comprobación
+_read: dict[int, tuple[bytes, bytes]] = {}
+
+
+def half_read_once(handle: int = HALF_INDEX) -> tuple[str, bytes | None, bytes | None]:
+    """(«ok», mitad, nombre) leída y cerrada: NV_Read y, seguido en la misma conexión, NV_ReadLock (nada más en medio).
+    Si no: («locked», None, nombre) ya cerrado en este arranque; («absent», None, None) no hay índice; («unwritten»,
+    None, nombre) definido sin escribir."""
+    with _Tpm(_device()) as t:
+        pub = _half_readpublic(t, handle)
+        if pub is None:
+            return "absent", None, None
+        attrs, now, name = pub
+        if not attrs & NVA_WRITTEN:
+            return "unwritten", None, name
+        if attrs & NVA_READLOCKED:
+            return "locked", None, name
+        try:
+            _rh, out = t.run(CC_NV_READ, [handle, handle], struct.pack(">HH", HALF_SIZE, 0), pw=True)
+            h, _ = _take2(out, 0)
+            _read[handle] = (name, h)
+            t.run(CC_NV_READLOCK, [handle, handle], b"", pw=True)
+        except TPMError as e:
+            if e.rc & 0xFFF == RC_NV_LOCKED:
+                return "locked", None, name
+            raise
+    return "ok", h, name
+
+
+def half_lock() -> str:
+    """Cierra la lectura si sigue abierta (la unidad de cierre, el gate y el guardián, quien llegue): «locked» (ya lo
+    estaba o queda) o «absent»."""
+    seen = False
+    with _Tpm(_device()) as t:
+        for handle in HALF_INDEXES:
+            pub = _half_readpublic(t, handle)
+            if pub is None:
+                continue
+            seen = True
+            attrs, now, _name = pub
+            if attrs & NVA_READLOCKED or not attrs & NVA_WRITTEN:
+                continue
+            try:
+                t.run(CC_NV_READLOCK, [handle, handle], b"", pw=True)
+            except TPMError as e:
+                if e.rc & 0xFFF != RC_NV_LOCKED:
+                    raise
+    return "locked" if seen else "absent"
+
+
+def half_lock_state() -> str:
+    """«open» (alguno escrito y aún legible en este arranque), «locked», «unwritten» o «absent», sin tocarlos (los dos
+    números: lo apuntado lo guarda el gate)."""
+    with _Tpm(_device()) as t:
+        pubs = [p for p in (_half_readpublic(t, h) for h in HALF_INDEXES) if p is not None]
+    if not pubs:
+        return "absent"
+    if any(p[0] & NVA_WRITTEN and not p[0] & NVA_READLOCKED for p in pubs):
+        return "open"
+    return "locked" if any(p[0] & NVA_WRITTEN for p in pubs) else "unwritten"
+
+
+def half_remove() -> bool:
+    """Quita los índices (arx uninstall, después del contador; los dos números). False si no había ninguno."""
+    gone = False
+    with _Tpm(_device()) as t:
+        for handle in HALF_INDEXES:
+            if _half_readpublic(t, handle) is not None:
+                t.run(CC_NV_UNDEFINE, [TPM_RH_OWNER, handle], b"", pw=True)
+                gone = True
+    return gone
+
+
+def half_drop_other(handle: int) -> bool:
+    """Quita el índice del otro número (el de antes de una rotación, o el nuevo de una que no llegó a apuntarse). True
+    si había uno."""
+    with _Tpm(_device()) as t:
+        if _half_readpublic(t, _other(handle)) is None:
+            return False
+        t.run(CC_NV_UNDEFINE, [TPM_RH_OWNER, _other(handle)], b"", pw=True)
+    return True
+
+
+def half_auth(disk_half: bytes, tpm_half: bytes, name: bytes) -> bytes:
+    """El valor de autorización: las dos mitades, atado al nombre del índice."""
+    from arx import sealbox
+    if len(disk_half) != 32 or len(tpm_half) != HALF_SIZE or len(name) != 34:
+        raise ValueError("bad halves")
+    return sealbox.hkdf(disk_half + tpm_half, b"arx-tpm-auth-v2", b"arx-tpm-auth-v2|" + name, 32)
+
+
+def half_proof(auth: bytes) -> str:
+    """Lo que se guarda (sellado con el valor anterior) para saber, sin el valor, que un índice da el de siempre."""
+    return hmac.new(auth, b"arx-nv-ok", hashlib.sha256).hexdigest()
+
+
+HALF_RECORD = "tpm-half.json"      # el nombre del índice y la prueba de su valor, sellados con la mitad del disco
+HALF_RECORD_NAME = "arx-tpm-half"
+AUTH_DISK, AUTH_HALVES = 1, 2       # «auth» de un sobre: con la mitad del disco sola, o con las dos mitades
+# en la memoria de este proceso («other»: queda por quitar el índice del otro número, half_settle)
+_half: dict = {"auth": None, "done": None, "h": None, "name": None, "other": False}
+
+
+def half_record_path():
+    from arx import config
+    return config.state_dir() / HALF_RECORD
+
+
+def half_record(p=None) -> dict | None:
+    """Lo apuntado del índice ({name, proof, done}), abierto con la mitad del disco; None si no hay. {"lost": True} si
+    está y no abre aquí nunca más (el TPM borrado o cambiado, tpm-auth.key perdida, el fichero roto): vale por un índice
+    que ya no está, y una rotación apunta otro encima. Si el TPM no contesta, SealUnavailable."""
+    try:
+        blob = (p or half_record_path()).read_bytes()
+    except FileNotFoundError:
+        return None
+    try:
+        raw = json.loads(unseal(HALF_RECORD_NAME, blob)) if sealed_kind(blob) == "tpm2" else None
+    except SealUnavailable:
+        raise
+    except ValueError:                      # SealGone, o dentro no hay lo que escribe Arx
+        raw = None
+    return raw if isinstance(raw, dict) and raw.get("name") else {"lost": True}
+
+
+def _write_half_record(rec: dict, p=None) -> None:
+    from arx import config
+    blob = seal(HALF_RECORD_NAME, json.dumps(rec, sort_keys=True).encode(), legacy=True, require_tpm=True)
+    config.write_file(p or half_record_path(), blob)
+
+
+def _into_place(new, path) -> None:
+    """Lo que una rotación dejó al lado, a su nombre. El árbol del estado lo guarda el núcleo: el gate que aún no consta en
+    el conjunto espera (config.NotYet)."""
+    from arx import config
+    config._may_replace(path)
+    config._may_replace(new)
+    os.replace(new, path)
+    with contextlib.suppress(OSError):          # un corte de luz no deja el registro sin su testigo
+        _fsync_path(path.parent, directory=True)
+
+
+def _sealing_auth(legacy: bool, name: str = "") -> tuple[int, bytes]:
+    """(tipo, valor) con que se sella ahora: lo del gate (HALF_NAMES), con las dos mitades si este proceso las tiene;
+    con la del disco sola, lo apuntado del índice (`legacy`), lo que no es del gate y, mientras la migración no esté
+    hecha, todo."""
+    disk = _auth_value(create=True)
+    if legacy or name not in HALF_NAMES:
+        return AUTH_DISK, disk
+    if _half["auth"] is not None:
+        return AUTH_HALVES, _half["auth"]
+    if half_record_path().exists():
+        # aquí se usan las dos mitades y este proceso no tiene la del TPM: lo del gate no se sella con la del disco sola
+        raise HalfUnread("the TPM half of the authorization value was not read in this process")
+    return AUTH_DISK, disk
+
+
+def _opening_auth(name: str, kind) -> bytes:
+    if kind == AUTH_HALVES:
+        if _half["auth"] is None:
+            raise HalfUnread("the TPM half of the authorization value was not read in this process")
+        return _half["auth"]
+    if _half["done"] and name in HALF_NAMES:
+        raise SealGone("sealed with the disk half alone, after both halves were in use")
+    disk = _auth_value(create=False)
+    if disk is None:
+        raise SealGone("the TPM authorization value is gone")
+    return disk
+
+
+def half_start(move: bool = True, create: bool = True) -> str:
+    """Al arrancar (la unidad de cierre, o el gate si llega antes): lee la mitad del TPM y la cierra, y deja el valor de
+    las dos mitades en la memoria de este proceso. Devuelve:
+      «ok»       el índice es el apuntado y da el valor de siempre;
+      «created»  no había nada apuntado: índice nuevo, apuntado (falta resellar: half_migrated cuando esté);
+      «locked»   ya estaba cerrado en este arranque (lo leyó otro antes: el valor llega por el relevo, o no llega);
+      «replaced» el índice no es el apuntado, o no da el valor apuntado (otro lo puso en ese número);
+      «gone»     apuntado y sin índice, o lo apuntado ya no abre con este TPM (half_record: «lost»);
+      «unused»   nada apuntado y sin `create` (la unidad de cierre, y el gate con la protección apagada): nada se toca.
+    Sin `move`, los árboles de Arx aún están cerrados a este gate: una rotación apuntada y sin terminar es HalfUnread.
+    Sin TPM, o con el TPM sin contestar, lanza lo de siempre (SealUnavailable, TPMError, OSError): nada cambia, y lo
+    que ya se leyó se queda en este proceso (_read) para la vez siguiente."""
+    if not create and not half_record_path().exists():
+        return "unused"
+    disk = _auth_value(create=True)
+    if half_rotate_recover(move=move)[1] == "left":
+        raise HalfUnread("a rotation of the TPM half is still to be finished")
+    rec = half_record()
+    if rec is not None and rec.get("lost"):
+        _half["done"] = True        # había dos mitades: la del disco sola no abre nada del gate
+        return "gone"
+    if rec is None:
+        if not create:
+            return "unused"
+        h, name = half_create()
+        auth = half_auth(disk, h, name)
+        _write_check(auth)          # el testigo, antes de apuntarlo: un corte entre los dos es otra primera vez
+        _write_half_record({"name": name.hex(), "proof": half_proof(auth), "done": False, "handle": HALF_INDEX})
+        _half.update(auth=auth, done=False, h=h, name=name)
+        return "created"
+    _half["done"] = bool(rec.get("done"))
+    handle = half_handle(rec)
+    state, h, name = half_read_once(handle)
+    if state == "locked" and (mine := _read.get(handle)) is not None and mine[0] == name:
+        state, h = "ok", mine[1]    # lo leyó y lo cerró este proceso, y el TPM no contestó a lo de después
+    _half["other"] = True           # tras una rotación: el índice de antes, o el nuevo que no llegó a apuntarse
+    half_settle(move=move)
+    if state == "absent":
+        return "gone"
+    if state == "locked":
+        return state
+    ok = state == "ok" and name.hex() == rec.get("name")
+    if ok:
+        auth = half_auth(disk, h, name)
+        # con el índice y lo apuntado cambiados a la vez, el testigo no abre con ese valor
+        ok = hmac.compare_digest(half_proof(auth), str(rec.get("proof") or "")) and _opens_with(auth)
+    _read.clear()                   # comprobado: es el de siempre, o no lo es
+    if not ok:
+        return "replaced"
+    _half.update(auth=auth, h=h, name=name)
+    return "ok"
+
+
+def half_settle(auth: bytes | None = None, move: bool = True) -> bool:
+    """Lo que puede esperar de una rotación: cada fichero en su sitio (con `auth`, el valor en vigor) y fuera el índice del
+    otro número. True si no queda nada; si el TPM no contesta, se queda para otra vez (_half["other"])."""
+    if not _half.get("other"):
+        return True
+    try:
+        half_lock()                     # la unidad temprana pudo dejarlo leído y sin cerrar
+        if not move:
+            return False
+        half_rotate_recover([auth] if auth is not None else [])
+        rec = half_record()
+        if rec is not None and not rec.get("lost") and not _rotating(half_record_path()).exists():
+            half_drop_other(half_handle(rec))
+        _half["other"] = False
+    except (OSError, ValueError, TPMError) as e:
+        from arx.modules import vitals
+        vitals.swallowed("tpmseal.half_settle", e)
+    return not _half["other"]
+
+
+HALF_CHECK = "tpm-half.check"       # el testigo: sellado con las dos mitades al crear el índice; el gate lo protege
+HALF_CHECK_NAME = "arx-tpm-half-check"
+# lo que sella y abre el gate con las dos mitades: la llave de su estado, la de los códigos y el llavero de los cebos
+# (selfprotect.GATE_SEAL, selfprotect.TOTP_KEY_NAME, canaryecho.RING). Lo demás, con la mitad del disco, como siempre
+HALF_NAMES = frozenset({"arx-gate-auth", "arx-gate-totp", "arx-canary-keys", HALF_CHECK_NAME})
+# lo que sellan otros procesos (o lo apuntado del índice), con la mitad del disco como siempre: la guardiana
+# (tests/test_0112_tpm_una_lectura.py) exige que todo nombre sellado esté en una de las dos listas
+DISK_NAMES = frozenset({"arx-valuable-budget", HALF_RECORD_NAME, "arx-smbprobe-record", "doors",
+                        "arx-cg2-options"})
+
+
+def half_check_path():
+    from arx import config
+    return config.state_dir() / HALF_CHECK
+
+
+CHECK_TRIES = (0.5, 1.0, 2.0, 4.0)   # el testigo, si el TPM no contesta (al arrancar es cuando más ocupado está)
+
+
+def _opens_with(auth: bytes, sleep=None) -> bool:
+    """¿Abre el testigo con ese valor? (sellado con las dos mitades al crear el índice; con el gate en marcha, nadie
+    más lo escribe). Sin testigo, o si no abre (SealGone), no. Si el TPM no contesta, se reintenta y, si sigue sin
+    contestar, SealUnavailable: nunca «no abre» por un TPM ocupado."""
+    import time as _time
+    try:
+        blob = half_check_path().read_bytes()
+    except FileNotFoundError:
+        return False
+    if sealed_kind(blob) != "tpm2":
+        return False
+    for wait in (*CHECK_TRIES, None):
+        try:
+            unseal(HALF_CHECK_NAME, blob, auth=auth)
+            return True
+        except SealGone:
+            return False
+        except SealUnavailable:
+            if wait is None:
+                raise
+            (sleep or _time.sleep)(wait)
+            _busy["until"] = 0.0          # se pregunta otra vez de verdad, no la respuesta de hace un momento
+
+
+def half_verified(auth: bytes) -> bool:
+    """¿Es ese el valor de las dos mitades de esta instalación? Su prueba es la apuntada (tpm-half.json) y abre el
+    testigo (tpm-half.check), los dos guardados por el gate. Lo que llega por el mapa de la unidad temprana o por el
+    relevo, también «created», se comprueba así. Un TPM que no contesta: SealUnavailable (nunca «no es»)."""
+    rec = half_record() or {}
+    if not rec.get("proof") or not hmac.compare_digest(half_proof(auth), str(rec["proof"])):
+        return False
+    return _opens_with(auth)
+
+
+def _write_check(auth: bytes, p=None) -> None:
+    from arx import config
+    prev = _half["auth"]
+    _half["auth"] = auth
+    try:
+        blob = seal(HALF_CHECK_NAME, secrets.token_bytes(32), require_tpm=True)
+    finally:
+        _half["auth"] = prev
+    config.write_file(p or half_check_path(), blob)
+
+
+def half_migrated() -> None:
+    """Todo lo sellado ya va con las dos mitades: desde aquí la del disco sola no abre nada más que lo apuntado."""
+    rec = half_record() or {}
+    if _half["auth"] is None or rec.get("lost") or not rec:
+        raise SealUnavailable("the TPM half of the authorization value was not read in this process")
+    _write_half_record({**rec, "done": True})
+    _half["done"] = True
+
+
+ROTATING = ".rotating"     # lo que una rotación deja al lado, hasta apuntarla (y, apuntada, hasta ponerlo en su sitio)
+
+
+def _rotating(p):
+    from pathlib import Path
+    return Path(str(p) + ROTATING)
+
+
+def half_rotate_begin(paths: list) -> bytes:
+    """Rotar la mitad del TPM, primera fase: un índice nuevo en el otro número (cerrado para leer desde antes de
+    escribirlo, como al crearlo) y lo apuntado nuevo AL LADO (tpm-half.json.rotating, con los ficheros que van a
+    cambiar y el testigo). Devuelve el valor nuevo; nada de lo que vale ahora cambia. Lo sellado nuevo va al lado de
+    cada fichero (reseal_to) y half_rotate_commit lo apunta. `paths`: los que se van a sellar otra vez, y solo esos. Lo que
+    quedara de una rotación anterior se termina o se deshace antes; si no se puede, no empieza."""
+    now = _half["auth"]
+    half_rotate_recover([now] if now is not None else [])
+    rec = half_record()
+    if rec is None:
+        raise SealUnavailable("nothing noted to rotate")
+    if rec.get("files"):
+        raise SealUnavailable("the rotation before this one is still noted")
+    handle = _other(half_handle(rec))
+    disk = _auth_value(create=True)
+    h, name = half_create(handle)
+    auth = half_auth(disk, h, name)
+    _write_half_record({"name": name.hex(), "proof": half_proof(auth), "done": True, "handle": handle,
+                        "was": rec.get("proof"),       # el valor de antes: si systemd lo devuelve, se conoce
+                        "files": sorted({str(p) for p in paths} | {str(half_check_path())})}, _rotating(half_record_path()))
+    _write_check(auth, _rotating(half_check_path()))
+    return auth
+
+
+def reseal_to(name: str, blob: bytes, auth: bytes) -> bytes:
+    """Lo sellado con el valor de ahora, sellado con `auth` (el de la rotación); comprobado que abre igual."""
+    data = unseal(name, blob)
+    env = json.loads(bytes(blob).partition(b"\n")[2].decode("ascii"))
+    prev = _half["auth"]
+    _half["auth"] = auth
+    try:
+        out = seal(name, data, pcrs="+".join(str(x) for x in env.get("pcrs") or []) or None, require_tpm=True)
+        if unseal(name, out) != data:
+            raise SealGone("the resealed blob does not open the same")
+    finally:
+        _half["auth"] = prev
+    return out
+
+
+def half_rotate_commit(auth: bytes) -> None:
+    """Segunda fase: lo apuntado nuevo en su sitio. Desde aquí vale el valor nuevo (también en este proceso)."""
+    _into_place(_rotating(half_record_path()), half_record_path())
+    _half.update(auth=auth, done=True, h=None, name=None)
+
+
+def _unfinished(rec: dict) -> list:
+    """Los ficheros de una rotación ya apuntada que aún tienen lo suyo al lado."""
+    from pathlib import Path
+    return [Path(f) for f in rec.get("files") or [] if _rotating(f).exists()]
+
+
+def _aside() -> list:
+    """Lo que hay al lado de los ficheros del estado, menos lo apuntado nuevo (que sale el último)."""
+    nxt = _rotating(half_record_path())
+    return sorted(p for p in nxt.parent.glob("*" + ROTATING) if p != nxt)
+
+
+def half_rotate_recover(candidates=(), move: bool = True) -> tuple[bytes | None, str | None]:
+    """Lo que dejó una rotación cortada, con los valores que tiene quien arranca (`candidates`: los que devolvió systemd;
+    al leer el TPM, ninguno). Sin apuntar (está tpm-half.json.rotating): si uno de ellos es el nuevo (se guardó después
+    de sellarlo todo al lado), se apunta y sigue («forward»); si no, fuera lo de al lado («undone»). Apuntada, lo de al
+    lado a su sitio («finished»). Devuelve (el candidato que vale con lo apuntado, o None; lo que se hizo, o None). El
+    índice del otro número lo quita half_settle. Sin `move` (los árboles de Arx aún cerrados a este gate) no toca
+    nada: una sin apuntar deja en vigor lo de siempre; una apuntada y sin terminar es «left», y nada abre hasta terminarla.
+    Si el TPM no contesta al abrir lo apuntado, SealUnavailable y todo se queda como estaba: no se sabe si vale.
+    Al deshacerla sale primero lo de al lado y al final lo apuntado nuevo, y al terminarla se quita la lista de lo
+    apuntado: lo que deje a medias una no lo coge la siguiente."""
+    from arx.modules import treeops
+    nxt = _rotating(half_record_path())
+    did = None
+
+    def match(rec):
+        return next((c for c in candidates if rec.get("proof") and
+                     hmac.compare_digest(half_proof(c), str(rec["proof"]))), None)
+    if move and (rot := half_record(nxt)) is not None:
+        files = [str(f) for f in rot.get("files") or []]
+        if match(rot) is not None and all(_rotating(f).exists() for f in files):
+            _into_place(nxt, half_record_path())
+            did = "forward"
+        else:
+            for p in _aside():
+                treeops.remove(p, missing_ok=True)
+            treeops.remove(nxt, missing_ok=True)
+            did = "undone"
+    rec = half_record() or {}
+    if left := _unfinished(rec):
+        if move:
+            for f in left:
+                _into_place(_rotating(f), f)
+        did = (did or "finished") if move else "left"
+    if move:
+        for p in _aside():                  # de una que no llegó a apuntarse, y nada la nombra ya
+            treeops.remove(p, missing_ok=True)
+        if rec.get("files"):
+            with contextlib.suppress(OSError, SealUnavailable, TPMError):    # la siguiente no empieza hasta que salga
+                _write_half_record({k: v for k, v in rec.items() if k != "files"})
+    return match(rec), did
+
+
+def half_was(auth: bytes) -> bool:
+    """¿Es el valor de antes de la última rotación? (systemd aún lo tenía: no dice nada del índice de ahora)."""
+    was = (half_record() or {}).get("was")
+    return bool(was) and hmac.compare_digest(half_proof(auth), str(was))
+
+
+def blob_auth(blob: bytes) -> int | None:
+    """Con qué valor de autorización se selló un sobre tpm2: AUTH_DISK (la mitad del disco sola), AUTH_HALVES o None."""
+    try:
+        env = json.loads(bytes(blob).partition(b"\n")[2].decode("ascii"))
+    except (UnicodeDecodeError, ValueError):
+        return None
+    kind = env.get("auth") if isinstance(env, dict) else None
+    return kind if kind in (AUTH_DISK, AUTH_HALVES) else None
+
+
+def reseal_halves(name: str, blob: bytes) -> bytes:
+    """Un sobre sellado con la mitad del disco, sellado otra vez con las dos (la migración)."""
+    data = unseal(name, blob)
+    env = json.loads(bytes(blob).partition(b"\n")[2].decode("ascii"))
+    return seal(name, data, pcrs="+".join(str(x) for x in env.get("pcrs") or []) or None, require_tpm=True)
+
+
+def reseal_disk(name: str, blob: bytes) -> bytes:
+    """Un sobre sellado con las dos mitades, sellado otra vez con la del disco sola (la vuelta atrás); comprobado que abre
+    igual."""
+    data = unseal(name, blob)
+    env = json.loads(bytes(blob).partition(b"\n")[2].decode("ascii"))
+    out = seal(name, data, pcrs="+".join(str(x) for x in env.get("pcrs") or []) or None, require_tpm=True, legacy=True)
+    if unseal(name, out) != data:
+        raise SealUnavailable("the resealed blob does not open the same")
+    return out
+
+
+def half_undoing() -> None:
+    """Antes de sellar nada otra vez con la del disco sola: lo apuntado, como sin migrar (así abren las dos; un corte aquí es
+    una migración por acabar)."""
+    rec = half_record() or {}
+    if not rec.get("name"):                # sin apuntar, o ya no abre: la rotación pendiente apunta otro antes
+        raise SealUnavailable("nothing noted to undo")
+    _write_half_record({**rec, "done": False})
+    _half["done"] = False
+
+
+def half_undone() -> None:
+    """Todo abre ya con la mitad del disco: fuera lo apuntado, después su testigo y al final los índices."""
+    from arx.modules import treeops
+    treeops.remove(half_record_path(), missing_ok=True)
+    _half.update(auth=None, done=None, h=None, name=None)
+    treeops.remove(half_check_path(), missing_ok=True)
+    half_remove()
+
+
+def read_clock() -> dict:
+    """TPM2_ReadClock: {time, clock, resetCount, restartCount, safe}. resetCount sube en cada Startup(CLEAR) que no
+    viene de un apagado ordenado del TPM: lo que el gate sella para saber si el servidor arrancó sin Arx."""
+    with _Tpm(_device()) as t:
+        _rh, out = t.run(CC_READ_CLOCK, [], b"")
+    time_ms, clock, reset, restart, safe = struct.unpack(">QQIIB", out[:25])
+    return {"time": time_ms, "clock": clock, "resetCount": reset, "restartCount": restart, "safe": safe}
+
+
+def boot_look() -> dict:
+    """En una sola conexión, lo que dice qué arranque es: {"reset", "restart"} (TPM2_ReadClock) y "pcr7"."""
+    with _Tpm(_device()) as t:
+        _rh, out = t.run(CC_READ_CLOCK, [], b"")
+        bank, vals = t.pcr_read([7])
+    _time, _clock, reset, restart, _safe = struct.unpack(">QQIIB", out[:25])
+    return {"reset": reset, "restart": restart, "pcr7": f"{bank:x}:" + hashlib.sha256(b"".join(vals)).hexdigest()[:32]}
 
 
 def state_missing(name: str) -> str:

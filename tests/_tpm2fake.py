@@ -30,7 +30,7 @@ def _affine(j):
 
 class FakeTPM2:
     HANDLES_IN = {T.CC_CREATE_PRIMARY: 1, T.CC_CREATE: 1, T.CC_LOAD: 1, T.CC_UNSEAL: 1, T.CC_FLUSH: 0,
-                  T.CC_START_AUTH: 2, T.CC_POLICY_PCR: 1, T.CC_PCR_READ: 0, 0x182: 1, T.CC_POLICY_AUTH_VALUE: 1}
+                  T.CC_START_AUTH: 2, T.CC_POLICY_PCR: 1, T.CC_PCR_READ: 0, T.CC_READ_CLOCK: 0, 0x182: 1, T.CC_POLICY_AUTH_VALUE: 1}
 
     def __init__(self, seed: bytes | None = None):
         self.seed = seed or os.urandom(32)
@@ -198,6 +198,9 @@ class FakeTPM2:
         if sess is None or not hmac.compare_digest(sess[1]["policy"], policy):
             raise _Rc(RC_POLICY_FAIL_S1)
         return [], T._b2(o["data"])
+
+    def cc_181(self, handles, params, sess):           # ReadClock
+        return [], struct.pack(">QQIIB", 0, 0, 1, 0, 1)
 
     def cc_17e(self, handles, params, sess):           # PCR_Read
         bank = struct.unpack(">H", params[4:6])[0]

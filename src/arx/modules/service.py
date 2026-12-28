@@ -1042,7 +1042,14 @@ UNITS_OWED = "units-owed.json"
 
 def _to_enable() -> dict[str, tuple[str, ...]]:
     """Las unidades que `service install` habilita además de la del guardián, y cómo."""
-    return {EARLY_UNIT_PATH: (), REVIVE_TIMER_PATH: ("--now",), TXWATCH_TIMER_PATH: ("--now",)}
+    from arx.modules import tpmlock
+    return {EARLY_UNIT_PATH: (), REVIVE_TIMER_PATH: ("--now",), TXWATCH_TIMER_PATH: ("--now",), tpmlock.UNIT_PATH: ()}
+
+
+def _ours_here() -> tuple:
+    """Las unidades que lleva este servidor: las del guardián y, donde está la del gate, la lectura temprana de su mitad."""
+    from arx.modules import gate, tpmlock
+    return (*_units(), *((tpmlock.UNIT_PATH,) if os.path.exists(gate.UNIT_PATH) else ()))
 
 
 @serialized("self_seal")
@@ -1067,7 +1074,7 @@ def enable_owed() -> bool:
     if not os.path.exists(path):
         return True
     noted, sealed = _owed_units(), sealed_units()
-    absent = [p for p in _units() if p not in sealed and not os.path.exists(p)] if noted else []
+    absent = [p for p in _ours_here() if p not in sealed and not os.path.exists(p)] if noted else []
     command = _own_command(sealed) if absent else None
     if command:
         texts = {**_slice_texts(), **_unit_texts(*command)}
@@ -1206,13 +1213,13 @@ def _own_command(sealed: dict) -> tuple[str, bool] | None:
 
 
 def _unit_texts(exec_start: str, enforce: bool) -> dict[str, str]:
-    from arx.modules import dnsearly, gate
+    from arx.modules import dnsearly, gate, tpmlock
     return {UNIT_PATH: unit_text(exec_start, enforce), EARLY_UNIT_PATH: early_unit_text(exec_start),
             DOWN_UNIT_PATH: down_unit_text(exec_start), REVIVE_UNIT_PATH: revive_unit_text(exec_start),
             SCRUB_UNIT_PATH: scrub_unit_text(exec_start), TXWATCH_UNIT_PATH: txwatch_unit_text(exec_start),
             TXWATCH_TIMER_PATH: txwatch_timer_text(),
             REVIVE_TIMER_PATH: revive_timer_text(), gate.UNIT_PATH: gate.unit_text(exec_start),
-            dnsearly.UNIT_PATH: dnsearly.unit_text(exec_start)}
+            dnsearly.UNIT_PATH: dnsearly.unit_text(exec_start), tpmlock.UNIT_PATH: tpmlock.unit_text(exec_start)}
 
 
 def _say_mended(path: str) -> None:
@@ -1237,7 +1244,7 @@ def _units_to_refresh(sealed: dict) -> dict[str, str]:
     out = {}
     for path, text in _unit_texts(*command).items():
         now = _sha(path)
-        if now is None and UNIT_PATH in sealed and path not in sealed and path in _units():
+        if now is None and UNIT_PATH in sealed and path not in sealed and path in _ours_here():
             out[path] = text
             continue
         if now is None or now == hashlib.sha256(text.encode()).hexdigest():
@@ -1491,6 +1498,11 @@ def mended_findings() -> list[dict]:
     """En el guardián, antes de comprobar lo demás: las unidades de Arx que alguien (o un disco lleno) dejó vacías o a medias. Y
     lo que una actualización dejó por habilitar."""
     if _systemd_available() and _is_root():
+        from arx.modules import tpmlock
+        sealed, early = sealed_units(), tpmlock.UNIT_PATH
+        if UNIT_PATH in sealed and early in _ours_here() and early not in sealed and not os.path.exists(early):
+            with contextlib.suppress(OSError):     # la actualización que puso el gate aún no la traía
+                _owe_enable([early])
         enable_owed()
     return [{**_tamper(tr("Arx's unit {path} was empty or cut short: written again, whole", path=path), f"unit|{path}|cut"),
              "sev": "high", "why": tr("a disk that filled up or a power cut while it was being written leaves it like that; if "
@@ -2333,9 +2345,11 @@ def uninstall() -> int:
         except OSError as e:
             print(tr("  could not run nft ({e}): remove Arx's table by hand with  sudo nft delete table inet arx", e=e))
     from arx.modules import gate
-    for unit in (*_units(), *(() if keep_gate else (gate.UNIT_PATH,)), DNSEARLY_UNIT_PATH):
+    from arx.modules import tpmlock
+    systemctl("disable", tpmlock.UNIT, check=False)       # su lectura temprana de la mitad del TPM
+    for unit in (*_units(), *(() if keep_gate else (gate.UNIT_PATH,)), DNSEARLY_UNIT_PATH, tpmlock.UNIT_PATH):
         _taken(unit, left)
-    _seal_extra([*(() if keep_gate else (gate.UNIT_PATH,)), DNSEARLY_UNIT_PATH], add=False)
+    _seal_extra([*(() if keep_gate else (gate.UNIT_PATH,)), DNSEARLY_UNIT_PATH, tpmlock.UNIT_PATH], add=False)
     for unit in selfprotect.LIMITS_UNITS.values():   # los topes que aceptó una cuenta (arx protect limits)
         _taken(selfprotect.dropin_limits(unit), left)
     # y los de sus slices, y el drop-in de su proxy: sin ellos, sus directorios vacíos tampoco quedan
@@ -2374,7 +2388,8 @@ def uninstall() -> int:
 
 UNIT_PATTERNS = ("arx.service", "arx-firewall.service", "arx-down.service", "arx-revive.service", "arx-revive.timer",
                  "arx-txwatch.service", "arx-txwatch.timer", "arx-codes-scrub.service",
-                 "arx-dnsearly.service", "arxhold.service", "arx-maint-*.scope", "arxconfine-*.scope")
+                 "arx-dnsearly.service", "arx-tpm-lock.service", "arxhold.service", "arx-maint-*.scope",
+                 "arxconfine-*.scope")
 ARX_SLICES = ("arx-maintenance.slice", "arxconfine.slice", "arx.slice")   # de dentro afuera
 CGROUP_FS = "/sys/fs/cgroup"
 

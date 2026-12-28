@@ -2105,6 +2105,9 @@ def attested(key: str, now: float | None = None) -> bool:
         _see_gate()
         ok = bool(r.get("same"))
         _ATTESTED["silent"] = False
+        if r.get("held") is True:         # es la que se dejó, en espera de quien responda por el arranque: lo dice el gate
+            _ATTEST.pop(key, None)
+            return False
         if ok:
             _ATTESTED[key] = digest
     if ok:

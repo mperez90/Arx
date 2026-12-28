@@ -50,6 +50,7 @@ on:
       - src/arx/modules/smbprobe.py
       - src/arx/modules/rootcheck.py
       - src/arx/modules/sysctlguard.py
+      - src/arx/modules/tpmlock.py
       - src/arx/modules/tracehooks.py
       - src/arx/modules/udpwatch.py
       - src/arx/modules/unithome.py

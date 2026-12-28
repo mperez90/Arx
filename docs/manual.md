@@ -5097,8 +5097,9 @@ admin can remove and re-invite you, or two admins can claim the superadmin role.
 **Internal:** `witness serve` and `console serve` (foreground) are started by their systemd units; `remote serve` is
 the forced command of `arx remote`. `service stopped`, `service down`, `service shutdown-check`, `service mend` and
 `service refresh-maintenance` are run by the systemd units and the package upgrade. `gate relay` is started by the
-guardian during a package upgrade: it keeps the gate's protection in the kernel and hands it to the new gate. Not for
-manual use.
+guardian during a package upgrade: it keeps the gate's protection in the kernel and hands it to the new gate. `gate
+tpm-lock` is started by arx-tpm-lock.service early in the boot: it reads the TPM half of the authorization value once
+and closes it. Not for manual use.
 
 **Telegram commands** (section 9.7; `<code>` = 6-digit one-time code; with Arx accounts, what loosens is a request confirmed from somewhere else):
 

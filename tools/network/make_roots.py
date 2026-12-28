@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
-"""Genera tools/network/attest_roots.py: las raíces con las que la autoridad juzga la identidad que firman Azure,
+"""Genera tools/network/attest_roots.py y src/arx/tpm_roots.py: las raíces con las que la autoridad juzga la identidad que firman Azure,
 Alibaba Cloud y los fabricantes de TPM (0.1.3, B68). Lo que se baja se pasa por aquí, en una carpeta propia:
 
     # Azure: https://learn.microsoft.com/azure/security/fundamentals/azure-certificate-authority-details (los DER)
     # Alibaba: la página «Use instance identities» de ECS, guardada con curl
     # TPM: https://go.microsoft.com/fwlink/?linkid=2097925 (TrustedTpm.cab), extraído con bsdtar -xf
-    python3 tools/network/make_roots.py --azure DIR --alibaba PAGINA.html --tpm DIR > tools/network/attest_roots.py
+    python3 tools/network/make_roots.py --azure DIR --alibaba PAGINA.html --tpm DIR
 
 De Azure solo entran las raíces cuya huella está escrita aquí (publicada por Microsoft). Del paquete de los TPM, los
 certificados autofirmados de la carpeta RootCA de cada fabricante (attest_x509 exige además que el certificado diga que
@@ -91,12 +91,17 @@ def main(argv=None) -> int:
     if len(tpm) < 30:
         print(f"TPM: only {len(tpm)} roots: the package changed?", file=sys.stderr)
         return 1
-    print('"""Las raíces de Azure, de Alibaba Cloud y de los fabricantes de TPM (DER en base64).\n\n'
-          "Generado por tools/network/make_roots.py desde las fuentes oficiales que dice su cabecera. No editar a mano.\n"
-          '"""')
-    print("AZURE =", rows(azure))
-    print("ALIBABA =", rows(list(alibaba.values())))
-    print("TPM =", rows(list(tpm.values())))
+    here = os.path.dirname(os.path.abspath(__file__))
+    with open(os.path.join(here, "attest_roots.py"), "w", encoding="utf-8", newline="\n") as f:
+        f.write('"""Las raíces de Azure y de Alibaba Cloud (DER en base64), y las de los fabricantes de TPM, que van con Arx.\n\n'
+                "Generado por tools/network/make_roots.py desde las fuentes oficiales que dice su cabecera. No editar a mano.\n"
+                '"""\nfrom arx.tpm_roots import TPM  # noqa: F401 - las usa la autoridad\n\n'
+                f"AZURE = {rows(azure)}\nALIBABA = {rows(list(alibaba.values()))}\n")
+    with open(os.path.join(here, "..", "..", "src", "arx", "tpm_roots.py"), "w", encoding="utf-8", newline="\n") as f:
+        f.write('"""Las raíces de los fabricantes de TPM (DER en base64): con ellas comprueba cada servidor su propio chip '
+                "(tpmek) y la\nautoridad de la red, el de los demás.\n\nGenerado por tools/network/make_roots.py desde la "
+                'fuente oficial que dice su cabecera. No editar a mano.\n"""\n'
+                f"TPM = {rows(list(tpm.values()))}\n")
     return 0
 
 

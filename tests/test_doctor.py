@@ -30,6 +30,9 @@ IDS = ["version", "service", "gate_pin", "gate_secrets",
        "peer_identity",   # 0.1.2 · V1 (peerid): si el gate puede saber quién tiene el otro extremo de cada conexión
        "exec_watch", "file_watch", "vitals", "auditd", "maintenance", "baseline", "self", "model",
        "alerts", "accounts",       # alta12 (5): con cuentas y sin accounts.require_key, se propone la llave
+       "tpm_half",                  # la mitad del TPM: en uso, cerrada en este arranque, su unidad puesta
+       "boot",                      # quién respondió por este arranque
+       "tpm_chip",                  # el chip y su certificado de fábrica
        "witness", "export", "hardening", "telemetry", "mac", "host", "repo_keys",
        "blocks",   # 0.1.2 (contención-identidad, revisión O9): los bloqueos de ufw que sobrevivirían a Arx
        "fuse",     # 0.1.2 · límites (L4-7): user_allow_other deja a un usuario montar un FUSE que root lee

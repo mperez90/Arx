@@ -46,7 +46,7 @@ from pathlib import Path
 
 from arx import config, i18n, memo, obstime, runcmd
 from arx.i18n import tr
-from arx.modules import arxprog, statsig, unitcheck, vitals
+from arx.modules import arxprog, bootclock, earlyunits, statsig, unitcheck, vitals
 from arx.textio import textlines, textread
 from arx.modules import treeops
 
@@ -1246,6 +1246,7 @@ NO_CONFIG_OPS = frozenset({
     "protect-hibernate", "protect-hibernate-allow", "protect-hibernate-ask",
     # lo que solo endurece o no escribe config.json
     "ai-shadow-on", "gate-on", "gate-deny-hash", "gate-immutable", "gate-status", "gate-log", "gate-run", "gate-relay",
+    "gate-tpm-lock",
     "gate-backend", "network-status", "network-reviews", "network-preview", "proposals-list", "protect-on",
     "protect-status", "protect-tpm-sync", "protect-tree-accept", "protect-limits", "protect-modules",
     "protect-modules-status", "vulns-list", "vulns-on", "vulns-review", "vulns-update",
@@ -2031,7 +2032,8 @@ def _gate_props() -> tuple[str, ...]:
     return ("MainPID", "ControlPID", "ActiveState", "Type", "ControlGroup", "InactiveExitTimestampMonotonic",
             "ActiveEnterTimestampMonotonic", "StateChangeTimestampMonotonic", "DropInPaths", "FragmentPath", "ExecStart",
             "InvocationID",
-            "NRestarts", "ExecMainStartTimestampMonotonic") + UNIT_EXEC_PROPS + \
+            "NRestarts", "ExecMainStartTimestampMonotonic",
+            "FileDescriptorStorePreserve") + UNIT_EXEC_PROPS + \
         tuple(p for p in LAUNCH_PROPS if p not in ("InactiveExitTimestampMonotonic", "ActiveEnterTimestampMonotonic"))
 
 
@@ -4948,13 +4950,299 @@ def _totp_key_path() -> Path:
 
 
 _PREPARED: dict = {}
+# el valor de las dos mitades del TPM por el conjunto fijado (sin systemd que lo guarde): lo que vale desde que el gate se
+# va, y lo que el gate que llega espera al relevo antes de decir que ya estaba leída
+HALF_RELAY_S = 180.0
+HALF_WAIT_S = 90.0
 
 
 def prepare_gate() -> None:
     """En el gate, antes de sus barreras contra procesos (gatefix4): lo único que lanza un proceso, abrir o crear la
-    llave de datos con el TPM (systemd-creds), una vez. El Keeper la toma de aquí."""
+    llave de datos con el TPM (systemd-creds), una vez. El Keeper la toma de aquí. Antes, la mitad del valor de
+    autorización que guarda el TPM (se lee una vez por arranque) y, la primera vez, lo sellado pasa a las dos mitades."""
+    if "half" not in _PREPARED:
+        _PREPARED["half"] = half_prepare()
+        if _PREPARED["half"].get("state") not in ("none", "unused"):
+            from arx.modules import tpmlock
+            _PREPARED["boot_before"] = tpmlock.started_before()   # lo que arrancó antes que la lectura temprana
     if "totp_key" not in _PREPARED:
         _PREPARED["totp_key"] = totp_data_key(create=True)
+
+
+def _half_blobs() -> list:
+    """(nombre, fichero) de lo que el gate sella con el TPM: la llave de datos de los códigos, las llaves de sus
+    estados sellados (*.tpmkey) y el llavero de los cebos (lo sella el gate por el guardián)."""
+    from arx import tpmseal
+    from arx.modules import canaryecho
+    # solo lo que abre el gate (tpmseal.HALF_NAMES): lo de otros procesos, que no leen la mitad del TPM, sigue igual
+    return [(TOTP_KEY_NAME, _totp_key_path()), (canaryecho.RING, canaryecho._keys_path()),
+            (GATE_SEAL, tpmseal._key_path(GATE_SEAL))]
+
+
+def half_migrate(step=None) -> list:
+    """Lo sellado con la mitad del disco sola, sellado otra vez con las dos (cada fichero: el nuevo al lado, abierto
+    con las dos, y encima del viejo: un corte deja uno de los dos, y los dos abren). Cuando está todo, apuntado como
+    hecho. Devuelve los que no se pudieron (Keeper._half_migrate_now lo vuelve a intentar; mientras, el viejo sigue
+    abriendo). `step` se llama antes de cada uno: el gate en marcha le dice ahí a systemd que avanza."""
+    from arx import tpmseal
+    from arx.modules import canaryecho
+    left = []
+    for name, path in _half_blobs():
+        if step is not None:
+            step()
+        try:
+            blob = path.read_bytes()
+        except FileNotFoundError:
+            continue
+        except OSError as e:
+            left.append(f"{path.name}: {e.strerror or type(e).__name__}")
+            continue
+        if tpmseal.sealed_kind(blob) != "tpm2" or tpmseal.blob_auth(blob) != tpmseal.AUTH_DISK:
+            continue
+        try:
+            lock = config.locked(canaryecho._canaries().LOCK) if name == canaryecho.RING else contextlib.nullcontext()
+            with lock:
+                new = tpmseal.reseal_halves(name, blob)
+                if tpmseal.unseal(name, new) != tpmseal.unseal(name, blob):
+                    raise tpmseal.SealGone("the new blob does not open the same")
+                config.write_file(path, new)
+            tpmseal._keys.pop(name, None)
+        except (OSError, ValueError, tpmseal.TPMError) as e:
+            left.append(f"{path.name}: {str(e)[:120]}")
+    if not left:
+        try:
+            tpmseal.half_migrated()
+        except (OSError, ValueError, tpmseal.TPMError) as e:
+            left.append(f"{tpmseal.HALF_RECORD}: {str(e)[:120]}")    # sin apuntar que está hecho: otra vez después
+    return left
+
+
+def _half_from_store(vals: list, move: bool = True) -> bytes | None:
+    """De lo que devolvió systemd (uno; dos si una rotación se cortó), el que vale con lo apuntado tras terminar o
+    deshacer esa rotación; el otro sale del FDSTORE. None sin nada. Sin `move` (_shut_to_me) no se toca nada, y con una
+    rotación apuntada y sin terminar, HalfUnread."""
+    from arx import tpmseal
+    from arx.modules import halfstore
+    if not vals:
+        return None
+    good, did = tpmseal.half_rotate_recover([v for _n, v in vals], move=move)
+    if did == "left":
+        raise tpmseal.HalfUnread("a rotation of the TPM half is still to be finished")
+    if move:
+        tpmseal._half["other"] = True        # el índice de la otra (también si se cortó antes de apuntar nada): ahora, o
+        tpmseal.half_settle()                # al minuto (Keeper._half_settle_now)
+    if good is None and all(tpmseal.half_was(v) for _n, v in vals):
+        # solo el de antes de la última rotación (systemd no llegó a guardar el nuevo, o a soltar este): no dice nada del
+        # índice de ahora. El nuevo, si lo leyó un gate de este arranque, llega por el conjunto (_half_to_set)
+        for n, _v in vals:
+            halfstore.forget(n)
+        return None
+    kept = good if good is not None else vals[0][1]
+    if not move and len(vals) > 1:
+        return kept                          # cuál sobra se sabe al terminarla
+    _PREPARED["half_fdname"] = next((n for n, v in vals if v == kept), halfstore.FDNAME)
+    for n, v in vals:
+        if v != kept:
+            halfstore.forget(n)              # el de antes de una rotación: ya no vale
+    return kept
+
+
+def half_rotate() -> bool:
+    """La mitad del TPM, nueva: tras un índice que no era el apuntado o que ya no está, o tras dar por bueno lo que
+    arrancó antes de leerla (pudo leerla). Índice nuevo en el otro número y lo apuntado nuevo al lado; lo sellado del gate,
+    sellado otra vez con el valor nuevo al lado de cada fichero; el valor nuevo a systemd con el otro nombre; lo apuntado
+    en su sitio; cada fichero en el suyo, y fuera el índice y el valor de antes. Un corte en cualquier paso deja una mitad
+    que abre todo (tpmseal.half_rotate_recover, al arrancar). Lo que ya no abría con el valor de antes (el índice ya no
+    era el suyo) se queda como está: no abre con ninguno. False si no se pudo ahora (se vuelve a intentar)."""
+    from arx import tpmseal
+    from arx.modules import canaryecho, halfstore
+    old = tpmseal._half.get("auth")
+    blobs = [(n, p) for n, p in _half_blobs() if p.exists()]
+    again = []
+    cur = _PREPARED.get("half_fdname") or halfstore.FDNAME
+    nxt, stored = halfstore.other(cur), False
+    try:
+        for name, path in blobs if old is not None else ():
+            blob = path.read_bytes()
+            if tpmseal.sealed_kind(blob) != "tpm2":
+                continue
+            try:
+                tpmseal.unseal(name, blob, auth=old)
+            except tpmseal.SealGone:        # ya no abría (sellado con un índice o un TPM que ya no están): se queda como está
+                continue
+            again.append((name, path))
+        new = tpmseal.half_rotate_begin([p for _n, p in again])
+        for name, path in again:
+            lock = config.locked(canaryecho._canaries().LOCK) if name == canaryecho.RING else contextlib.nullcontext()
+            with lock:
+                config.write_file(tpmseal._rotating(path), tpmseal.reseal_to(name, path.read_bytes(), new))
+        stored = halfstore.keep(new, nxt)   # antes de apuntarla: un gate que vuelva tras un corte la termina
+        tpmseal.half_rotate_commit(new)
+    except (OSError, ValueError, tpmseal.TPMError) as e:
+        vitals.swallowed("selfprotect.half_rotate", e)
+        tpmseal._half["other"] = True       # lo de al lado y el índice que no llegó a apuntarse: ahora o al minuto
+        tpmseal.half_settle(old)
+        if stored:
+            halfstore.forget(nxt)
+        return False
+    tpmseal._half["other"] = True           # cada fichero a su sitio y fuera el índice de antes
+    tpmseal.half_settle(new)                # si el TPM no contesta, al minuto (_half_settle_now) o al arrancar (half_start)
+    for name, _p in blobs:
+        tpmseal._keys.pop(name, None)
+    halfstore.forget(cur)                   # el de antes ya no vale, también si systemd no guardó el nuevo
+    _PREPARED["half_fdname"], _PREPARED["half_kept"] = nxt, stored
+    return True
+
+
+def half_undo() -> bool:
+    """Con la protección apagada, o al quitar Arx o bajar a uno anterior con permiso: lo sellado con las dos mitades, otra
+    vez con la del disco (la que abre cualquier Arx que selle con el TPM), y fuera lo apuntado, su testigo y el índice.
+    Un corte deja lo apuntado como sin migrar: el arranque siguiente lo vuelve a pasar. False si no se pudo ahora."""
+    from arx import tpmseal
+    from arx.modules import canaryecho
+    auth = tpmseal._half.get("auth")
+    if auth is None:
+        return True                          # este proceso no la tiene: nada que deshacer
+    try:
+        if _shut_to_me():
+            return False
+        tpmseal.half_rotate_recover([auth])
+        if (tpmseal.half_record() or {}).get("lost") and not half_rotate():
+            return False                     # lo apuntado no abre y el valor está aquí: se apunta otro, y ese se deshace
+        tpmseal.half_undoing()
+        for name, path in _half_blobs():
+            lock = config.locked(canaryecho._canaries().LOCK) if name == canaryecho.RING else contextlib.nullcontext()
+            with lock:
+                try:
+                    blob = path.read_bytes()
+                except FileNotFoundError:
+                    continue
+                if tpmseal.sealed_kind(blob) != "tpm2" or tpmseal.blob_auth(blob) != tpmseal.AUTH_HALVES:
+                    continue
+                try:
+                    new = tpmseal.reseal_disk(name, blob)
+                except tpmseal.SealGone:
+                    continue                 # de una mitad que ya no está: no abre con ninguna
+                config.write_file(path, new)
+            tpmseal._keys.pop(name, None)
+        tpmseal.half_undone()
+    except (OSError, ValueError, tpmseal.TPMError) as e:
+        vitals.swallowed("selfprotect.half_undo", e)
+        return tpmseal._half.get("auth") is None      # solo quedó el índice, sin nada que dependa de él
+    return True
+
+
+def _advancing(since: float | None = None) -> float:
+    """Entre un fichero sellado y el siguiente, y entre las partes de una vuelta que preguntan al TPM: cada orden tiene su
+    tope (tpmseal.set_budget), pero varias seguidas en un chip lento pasan de WatchdogSec, y el gate que las hace no está
+    parado. Con `since`, solo si desde entonces ha pasado un latido. El que ya no va a volver (gate._look_threads), no
+    late. Desde cuándo se cuenta el siguiente."""
+    from arx.modules import gate
+    now = time.monotonic()
+    if since is not None and now - since < gate.WATCHDOG_PING_S:
+        return since
+    if not gate._giving_up["done"]:
+        gate._sd_notify("WATCHDOG=1")
+    return now
+
+
+def _half_create_here() -> bool:
+    """¿Se crea aquí la mitad del TPM si no la hay? Con la autoprotección puesta."""
+    try:
+        return bool(settings(config.load_config())["enabled"])
+    except Exception as _err:  # noqa: BLE001 - una configuración que no se lee no apaga nada
+        vitals.swallowed("selfprotect._half_create_here", _err)
+        return True
+
+
+def _shut_to_me() -> bool:
+    """¿Tiene cerrados los árboles de Arx a este proceso el conjunto que dejó otro gate? Lo que ya está no se puede cambiar
+    hasta constar en él; lo nuevo, sí."""
+    from arx.modules import bpflsm
+    st = _stat(os.getpid())
+    return st is not None and any(bpflsm.trees_closed_to(p, (os.getpid(), st[1])) for p in _secret_sets_quiet())
+
+
+def _gate_unit_foreign() -> bool:
+    """¿Tiene arx-gate.service algo que Arx no puso (un drop-in, también en /run, o una orden Exec* ajena)? Sin poder
+    mirarlo, sí."""
+    try:
+        dropins, execs = unit_foreign("arx-gate.service")
+    except Exception as _err:  # noqa: BLE001
+        vitals.swallowed("selfprotect._gate_unit_foreign", _err)
+        return True
+    return bool(dropins or execs)
+
+
+def half_prepare(held: list | None = None) -> dict:
+    """Al arrancar el gate: la mitad del TPM (half_start) y, si hace falta, la migración. {state, left?, why?}. Sin
+    TPM, {state: «none»}. Un fallo nunca impide arrancar: se dice. Con los árboles de Arx aún cerrados a este gate (lleva el
+    conjunto el anterior), nada de lo que ya está se cambia: lo termina el Keeper en cuanto consta (_half_migrate_now)."""
+    from arx import tpmseal
+    from arx.modules import halfstore, tpmlock
+    vals: list = []
+    left, move = None, True
+    try:
+        here = tpmseal.available()
+        if not here and not tpmseal.half_record_path().exists():
+            return {"state": "none"}
+        move = not _shut_to_me()
+        # el gate anterior de este arranque (un reinicio, una caída): por systemd. Solo si la unidad es la de Arx: con
+        # un drop-in o una orden Exec* que no puso Arx, lo que systemd entrega no es para el gate
+        # (`held`: lo que ya entregó, si hubo que esperar a constar en el conjunto)
+        vals = held if held is not None else [] if _gate_unit_foreign() else halfstore.take()
+        if not here:                        # aquí ya había mitad del TPM: el chip aún no está (o no contesta), no es «sin TPM»
+            raise tpmseal.SealUnavailable("the TPM is not there yet")
+        kept, nv_said = _half_from_store(vals, move), None
+        came = "store" if kept is not None else None
+        if kept is not None:
+            if tpmlock.present():
+                came = "store+map"           # otro mapa de la unidad temprana, después de que un gate tomara el suyo
+                tpmlock._drop()
+            state = "ok" if tpmseal.half_verified(kept) else "replaced"
+            if state == "ok":
+                tpmseal._half.update(auth=kept, done=bool((tpmseal.half_record() or {}).get("done")))
+            else:
+                kept = None
+        else:
+            # lo que leyó y cerró arx-tpm-lock en este arranque, si lo hizo (se entrega una vez: si el TPM no contestó al
+            # comprobarlo, lo guarda este proceso)
+            left = _PREPARED.pop("half_left", None) or tpmlock.take()
+            if left is not None:
+                came = "map"
+                tpmseal._half["other"] = True   # la unidad temprana pudo no poder quitar el índice del otro número
+                state, h, name = left
+                if state == "read":
+                    state = "locked"        # alguien lo abrió antes que el gate, o rehízo su guarda: como ya leído
+                if h is not None:
+                    auth = tpmseal.half_auth(tpmseal._auth_value(create=False) or b"", h, name)
+                    if tpmseal.half_verified(auth):
+                        tpmseal._half.update(auth=auth, done=bool((tpmseal.half_record() or {}).get("done")))
+                    else:
+                        state = "replaced"  # el mapa lo pudo poner otro: sin lo apuntado y el testigo, no se toma
+                nv_said = state if h is None else None   # lo que leyó del TPM la unidad temprana
+            else:
+                state = nv_said = tpmseal.half_start(move, create=_half_create_here())
+    except (OSError, ValueError, tpmseal.TPMError) as e:
+        # una rotación cortada, que se termina con el gate ya en el conjunto; o el TPM sin contestar: otra vez después
+        # (Keeper._half_migrate_now)
+        _PREPARED["half_held"], _PREPARED["half_left"] = vals, left
+        # «denied»: no es el TPM; la mitad del disco la guarda aún el conjunto del gate anterior, hasta que este conste en él
+        return {"state": "held" if isinstance(e, tpmseal.HalfUnread) else "denied" if isinstance(e, tpmseal.SealDenied)
+                else "error", "why": str(e)[:200]}
+    out = {"state": state, **({"from": came} if came else {})}
+    if tpmseal._half.get("auth") is not None and kept is None and halfstore.keep(tpmseal._half["auth"]):
+        out["kept"] = True                  # para el gate siguiente de este arranque
+        _PREPARED["half_fdname"] = halfstore.FDNAME
+    _PREPARED["half_kept"] = bool(out.get("kept") or kept is not None)   # PID 1 lo guarda: su ATTACH, negado
+    if nv_said in ("replaced", "gone") and move and half_rotate():
+        # el TPM no tiene el índice apuntado (otro en su número, o ninguno): uno nuevo en el otro número, para que el
+        # gate selle otra vez; lo sellado con el de antes no abre con ninguno (y se dice)
+        out["rotated"] = True
+    if state in ("created", "ok") and not tpmseal._half.get("done"):
+        out["left"] = half_migrate(_advancing) if move else ["waiting to be registered"]
+        _PREPARED["half_unmigrated"] = bool(out["left"])
+    return out
 
 
 _totp_key_unanswered: dict = {"now": False, "why": None}   # la última vez que se abrió, el TPM no contestó (se pide otra vez)
@@ -5625,6 +5913,8 @@ class Keeper:
                 treeops.remove(old, missing_ok=False)
         if isinstance(getattr(self, "auth", None), dict):
             self.auth["totp_prints"] = [new_prints]
+            if getattr(self, "_state_unverified", False):
+                self._boot_before_vouched()
             with contextlib.suppress(Exception):
                 self._persist_auth()
         # U1: el fichero que el gate acaba de escribir es suyo, y su estado lo dice ya (sellado con él): lo de un estado
@@ -6432,6 +6722,13 @@ class Keeper:
                 if getattr(self, "_auth_recheck", None) is not None:
                     # registrado ya: lee tpm-auth.key y comprueba su estado ahora, antes de leer el fichero de los
                     # secretos (rev-gatepin15, Q2: _load_held lo aplaza mientras siga sin comprobar)
+                    try:
+                        if _PREPARED.get("half_held") is not None:   # y la mitad del TPM, que esperaba a lo mismo
+                            self._half_migrate_at = 0.0
+                            self._half_migrate_now()
+                            _advancing()
+                    except Exception as _err:  # noqa: BLE001
+                        vitals.swallowed("selfprotect.Keeper._establish_secrets", _err)
                     self._auth_recheck_at = 0.0
                     try:
                         self._recheck_auth()
@@ -6783,15 +7080,20 @@ class Keeper:
     def _auth_guard(self) -> set:
         """rev-gatepin14 (U2): tpm-auth.key en el conjunto fijado (la abre solo el gate registrado o el relevo, también
         con el gate parado): {(dispositivo, inodo, generación)}, o nada si aún no existe. La generación se lee una vez
-        por inodo, con el fichero abierto (lo lee el gate)."""
+        por inodo, con el fichero abierto (lo lee el gate). Y lo apuntado del índice de la mitad del TPM y su testigo
+        (tpm-half.json, tpm-half.check): con el gate en marcha, ni los escribe ni los lee nadie más."""
         from arx import tpmseal
+        return self._file_guard(tpmseal.auth_path(), "_auth_gen") | \
+            self._file_guard(tpmseal.half_record_path(), "_half_gen") | \
+            self._file_guard(tpmseal.half_check_path(), "_check_gen")
+
+    def _file_guard(self, path, attr: str) -> set:
         from arx.modules import bpflsm
-        path = tpmseal.auth_path()
         try:
             st = os.stat(path, follow_symlinks=False)
         except OSError:
             return set()
-        known = getattr(self, "_auth_gen", None)
+        known = getattr(self, attr, None)
         if known and known[0] == (st.st_dev, st.st_ino):
             return {known[1]}
         try:
@@ -6803,7 +7105,7 @@ class Keeper:
             key = (bpflsm.kernel_dev_of(fd, fst.st_dev), fst.st_ino, bpflsm.file_generation(fd))
         finally:
             os.close(fd)
-        self._auth_gen = ((fst.st_dev, fst.st_ino), key)
+        setattr(self, attr, ((fst.st_dev, fst.st_ino), key))
         return {key}
 
     def _totp_guard_key(self) -> tuple:
@@ -6992,6 +7294,7 @@ class Keeper:
         self._adopt_unverified = False
         if getattr(self, "auth_seal", None) in ("forged", "rolled_back", "key_lost", "unavailable"):
             self._record_set()
+            self._half_from_set(sec, use=False)   # sin un estado que creer, el valor no se toma (y no se queda)
             return
         why = recorded_set_ok(sec.path, self._trusted_record())
         prev = self._prev_for_wait()
@@ -7005,6 +7308,7 @@ class Keeper:
         if why is None:
             self._record_set()
             self._mark_made(sec)             # P4: lo que hizo un gate de este arranque (uno de antes no lo lleva)
+            self._half_from_set(sec)
             return
         from arx.modules import bpflsm
         me = self._me()
@@ -7117,6 +7421,14 @@ class Keeper:
         # se queda atrás como los secretos (no se comprueba: lo suyo, con prudencia, ya está en memoria)
         auth_aside = bool(stuck) and _auth_denied()
         key_aside = bool(stuck) and getattr(self, "_totp_key", None) is None   # la de ese fichero, que no abrió
+        if not stuck and getattr(self, "_totp_key", None) is None and _totp_key_unanswered["why"] == "gone":
+            # la llave no abre aquí nunca más (el TPM borrado o cambiado, o su valor de autorización perdido): aparte, y otra.
+            # Sin esto, los códigos rehechos esperaban para siempre a una llave que no vuelve
+            with contextlib.suppress(FileNotFoundError):
+                config._may_replace(_totp_key_path())
+                os.replace(_totp_key_path(), _totp_key_path().with_name(TOTP_KEY_FILE + ".gone"))
+            self._totp_key, self._totp_key_retry = totp_data_key(create=True), False
+            self._totp_key_wait, self._totp_key_next = None, 0.0
         aside = [path] + ([_totp_key_path()] if key_aside else []) + ([tpmseal.auth_path()] if auth_aside else [])
         sets = [p for p in bpflsm.secret_sets() if self.sec is None or p != self.sec.path]
         for p in aside if stuck else ():
@@ -7142,6 +7454,7 @@ class Keeper:
             # las cuentas que aún tienen que rehacer su código, con una huella que ninguna semilla da: una de secrets.json
             # para ellas no se toma (solo sus 12 palabras)
             self._state_unverified = False
+            self._boot_before_vouched()
             self.auth["totp_prints"] = [{n: TOTP_PRINT_LOCKED for n in lost}] if lost else []
             with contextlib.suppress(Exception):
                 self._persist_auth()
@@ -7333,6 +7646,265 @@ class Keeper:
                 self.events.append(ev)
         else:
             self.__dict__.setdefault("_early_events", []).append(ev)
+
+    def _half_at_start(self, early: list, trusted: bool = True, relay: bool = False) -> None:
+        """La mitad del valor de autorización que guarda el TPM, según la leyó prepare_gate: otro índice en su sitio o
+        el índice quitado, crítico y del disco solo lo que no afloja (lo sellado con las dos mitades no abre); ya
+        leída en este arranque sin llegar por el relevo, crítico una vez: el gate sigue con lo que tiene en vigor, y se
+        dicen las dos salidas. Sin TPM, con el TPM sin contestar o sin poder usar el índice: como siempre."""
+        state = (_PREPARED.get("half") or {}).get("state")
+        self.half_state = state
+        came, boot = (_PREPARED.get("half") or {}).get("from"), _boot_id()
+        if (came == "map" and boot and self.auth.get("half_map_boot") == boot) or came == "store+map":
+            # el mapa de arx-tpm-lock, otra vez en este arranque después de que un gate tomara el suyo: no es de ella
+            early.append({"at": time.time(), "action": "self_tpm_half", "state": "again"})
+        if came == "map" and boot:
+            self.auth["half_map_boot"] = boot   # una vez por arranque: sellado con el estado
+        self._boot_before_look(early, trusted)
+        if state in ("replaced", "gone"):
+            self._state_unverified, self._unverified_why = True, "tpm_half"
+            if not (_PREPARED.get("half") or {}).get("rotated"):
+                self._half_rotate_due = 0.0   # un índice nuevo en cuanto el TPM conteste
+        if state == "locked" and relay:
+            # un gate anterior de este arranque guardaba un conjunto: el valor puede llegar con él (_half_from_set)
+            self._half_wait = time.monotonic() + HALF_WAIT_S
+        elif state in ("replaced", "gone", "locked"):
+            early.append({"at": time.time(), "action": "self_tpm_half", "state": state})
+
+    def _boot_before_look(self, early: list, trusted: bool) -> None:
+        """Lo que arrancó antes que la lectura temprana, frente a lo que ya arrancaba antes en los arranques buenos."""
+        before, known = _PREPARED.get("boot_before"), self.auth.get("boot_before")
+        if not isinstance(before, list):
+            return
+        if not isinstance(known, list):
+            if trusted:   # la primera vez, con un estado que se comprueba: lo de este arranque (_persist_if_changed)
+                self.auth["boot_before"] = before
+            return
+        new = set(before) - set(known)
+        if new and (proven := earlyunits.explained(new)):
+            # un disco nuevo en fstab, un snap al día, el servicio de un paquete: probado con su fichero, pasa a lo de siempre
+            self.auth["boot_before"] = self._boot_before_with(known, sorted(set(before) - (new - proven)))
+            new -= proven
+        if (new := sorted(new)) and new != getattr(self, "_boot_before_new", None):
+            self._boot_before_new = new        # una vez: la mitad que llega después de arrancar vuelve a pasar por aquí
+            # algo arrancó antes que la lectura temprana y no arrancaba antes: pudo leer el índice. Crítico, y del disco solo
+            # lo que no afloja hasta que una cuenta lo dé por bueno
+            self._state_unverified, self._unverified_why = True, "boot_before"
+            early.append({"at": time.time(), "action": "self_boot_before", "units": new[:24]})
+
+    @staticmethod
+    def _boot_before_with(known: list, cur: list) -> list:
+        """Lo de siempre con lo de este arranque; si no cabe todo, lo de este arranque es lo que queda."""
+        from arx.modules.tpmlock import BEFORE_MAX
+        cur = sorted(set(cur))[:BEFORE_MAX]
+        return sorted([*cur, *sorted(set(known) - set(cur))[:BEFORE_MAX - len(cur)]])
+
+    def _half_said(self) -> dict:
+        """Lo que el gate sabe de la mitad del TPM (para `arx doctor` y el estado): de dónde le llegó, si systemd la
+        guarda para el gate siguiente y si aún la espera del conjunto."""
+        prep = _PREPARED.get("half") or {}
+        return {"state": getattr(self, "half_state", None), "from": prep.get("from"),
+                "kept": bool(_PREPARED.get("half_kept")), "waiting": getattr(self, "_half_wait", None) is not None,
+                **({"taking_over": self._half_taking_over()} if getattr(self, "half_state", None) == "denied" else {}),
+                **({"why": str(prep["why"])[:200]} if prep.get("why") else {})}
+
+    HALF_ROTATE_RETRY_S = 60.0
+    HALF_RETRY_MAX_S = 3600.0
+    HALF_READ_RETRY_S = 60.0
+    HALF_DENIED_RETRY_S = 2.0
+
+    def _half_taking_over(self) -> bool:
+        """¿Sigue en plazo el relevo con el gate anterior (lo que su conjunto se cierra tras su muerte)?"""
+        from arx.modules import bpflsm
+        since = getattr(self, "started_mono", None)
+        return since is not None and time.monotonic() - since <= bpflsm.TREE_LEFT_HOLD_NS / 1e9 + 5
+
+    def _half_wanted(self) -> bool:
+        """¿Van aquí las dos mitades? Con la protección puesta y sin un permiso vivo para quitar Arx o bajar de versión (un
+        Arx anterior no sabe de la del TPM)."""
+        permits = getattr(self, "permits", None) or {}
+        return self.protected_now() and not any(isinstance(p := permits.get(w), dict) and
+                                                obstime.alive(p, ttl_max=PERMIT_TTL_S) for w in ("remove", "downgrade"))
+
+    def _half_leave(self) -> bool:
+        """Lo sellado, otra vez con la mitad del disco, y el valor de las dos fuera de systemd. Al minuto si no se pudo."""
+        from arx import tpmseal
+        from arx.modules import halfstore
+        lock = self.__dict__.setdefault("_half_leaving", threading.Lock())
+        if not lock.acquire(blocking=False):
+            return False                         # lo está haciendo otro hilo (la salida del gate y su vigía)
+        try:
+            had = tpmseal._half.get("auth") is not None
+            if had and time.monotonic() < getattr(self, "_half_leave_at", 0.0):
+                return False
+            if not half_undo():
+                self._half_leave_at = time.monotonic() + self.HALF_ROTATE_RETRY_S
+                return False
+            if had or not getattr(self, "_half_forgotten", False):
+                halfstore.forget()               # el valor de las dos mitades no pasa a otro gate
+                self._half_forgotten = True
+            _PREPARED["half_kept"] = False
+            if had:
+                self.half_state, self._half_rotate_due = "unused", None
+                _PREPARED.update(half={"state": "unused"}, half_unmigrated=False, half_held=None, half_left=None)
+            return True
+        finally:
+            lock.release()
+
+    def _half_follow(self) -> None:
+        """Las dos mitades siguen a la protección: al apagarla, o con el permiso de quitar Arx o bajar de versión, vuelve a valer
+        la del disco; al encenderla otra vez (o al caducar el permiso), se crea y se usa la del TPM."""
+        from arx import tpmseal
+        if not self._half_wanted():
+            if tpmseal._half.get("auth") is not None and not self._trees_shut():
+                self._half_leave()
+        elif getattr(self, "half_state", None) == "unused" and _PREPARED.get("half_held") is None:
+            _PREPARED["half_held"] = []          # la crea _half_migrate_now, con sus reintentos
+
+    def _half_rotate_now(self) -> None:
+        """La rotación pendiente (_half_rotate_due: desde cuándo se puede intentar), si toca; si el TPM no la hace, otra
+        vez al minuto. Hecha, se dice."""
+        due = getattr(self, "_half_rotate_due", None)
+        if due is None or time.monotonic() < due or self._trees_shut():
+            return
+        if _PREPARED.get("half_held") is not None or getattr(self, "_half_pending", None) is not None:
+            return                           # aún no se sabe si el valor de siempre llega: sin él, lo sellado no abriría
+        if half_rotate():
+            self._half_rotate_due = None
+            self._event("self_tpm_half_rotated")
+        else:
+            self._half_rotate_due = time.monotonic() + self.HALF_ROTATE_RETRY_S
+
+    def _half_settle_now(self) -> None:
+        """Lo que quedó por terminar de una rotación (el TPM no contestó) y el valor que systemd no guardó: al minuto, y cada
+        vez más tarde si sigue sin poderse."""
+        from arx import tpmseal
+        from arx.modules import halfstore
+        auth, now = tpmseal._half.get("auth"), time.monotonic()
+        keep = auth is not None and not _PREPARED.get("half_kept")
+        if not (keep or tpmseal._half.get("other")) or now < getattr(self, "_half_settle_at", 0.0) or self._trees_shut():
+            return
+        self._half_settle_tries = tries = getattr(self, "_half_settle_tries", 0) + 1
+        self._half_settle_at = now + min(self.HALF_ROTATE_RETRY_S * 2 ** min(tries - 1, 10), self.HALF_RETRY_MAX_S)
+        done = tpmseal.half_settle(auth)
+        if keep and halfstore.keep(auth, _PREPARED.get("half_fdname") or halfstore.FDNAME):
+            _PREPARED["half_kept"], keep = True, False
+        if done and not keep:
+            self._half_settle_tries = 0
+
+    def _half_migrate_now(self) -> None:
+        """Lo que prepare_gate dejó a medias porque el conjunto del gate anterior aún le cerraba los árboles, o porque el TPM no
+        contestó: terminar una rotación cortada y pasar lo sellado a las dos mitades. Al minuto, otra vez; un TPM que
+        sigue sin dejarse usar (sin sitio en su NVRAM, por ejemplo), cada vez más tarde, hasta HALF_RETRY_MAX_S."""
+        from arx import tpmseal
+        held = _PREPARED.get("half_held")
+        if held is None and not _PREPARED.get("half_unmigrated"):
+            return
+        if time.monotonic() < getattr(self, "_half_migrate_at", 0.0) or self._trees_shut():
+            return
+        self._half_migrate_at = time.monotonic() + self.HALF_ROTATE_RETRY_S
+        if held is not None:
+            _PREPARED["half"] = got = half_prepare(held)
+            if got["state"] in ("held", "error", "denied"):
+                self.half_state = got["state"]
+                if got["state"] == "denied" and self._half_taking_over():
+                    self._half_migrate_at = time.monotonic() + self.HALF_DENIED_RETRY_S   # no gasta intentos: no es el TPM
+                    return
+                self._half_tries = tries = getattr(self, "_half_tries", 0) + 1
+                # con la mitad ya en uso y sin leer, seguido: hasta entonces el índice sigue legible (tpmlock.close_when_read)
+                most = self.HALF_READ_RETRY_S if tpmseal.half_record_path().exists() else self.HALF_RETRY_MAX_S
+                self._half_migrate_at = time.monotonic() + min(self.HALF_ROTATE_RETRY_S * 2 ** min(tries, 10), most)
+                return
+            self._half_tries = 0
+            _PREPARED["half_held"] = None
+            early: list = []
+            self._half_at_start(early, trusted=False)
+            for ev in early:
+                self._event(ev.pop("action"), **{k: v for k, v in ev.items() if k != "at"})
+            self._auth_recheck_at = 0.0           # lo sellado del gate ya abre: su estado, ahora
+        elif not half_migrate(_advancing):
+            _PREPARED["half_unmigrated"] = False
+
+    def _half_wait_due(self) -> None:
+        """Ya leída en este arranque y el relevo del conjunto sin traerla en su plazo: crítico, como sin relevo."""
+        until = getattr(self, "_half_wait", None)
+        if until is not None and time.monotonic() > until:
+            self._half_wait = None
+            self._event("self_tpm_half", state="locked")
+
+    def _half_to_set(self, sec) -> None:
+        """Al irse sin quitar el conjunto: si systemd no le guarda el valor de las dos mitades al gate siguiente (sin
+        memfd_secret, o sin FileDescriptorStorePreserve), va en el conjunto, con plazo (HALF_RELAY_S)."""
+        from arx import tpmseal
+        auth = tpmseal._half.get("auth")
+        put = getattr(sec, "half_put", None)
+        if auth is None or put is None:
+            return
+        if _PREPARED.get("half_kept") and _systemd_show("arx-gate.service", ("FileDescriptorStorePreserve",)).get(
+                "FileDescriptorStorePreserve") == "restart":
+            return
+        try:
+            put(_boot_clock() + HALF_RELAY_S, auth)
+        except OSError as e:
+            vitals.swallowed("selfprotect.Keeper._half_to_set", e)
+
+    def _half_from_set(self, sec, use: bool = True) -> None:
+        """El conjunto adoptado (el anotado por el gate anterior de este arranque): lo que dejó en `half`, fuera y a
+        ceros siempre. Con `use` y esperándolo, se toma si sigue en plazo y es el de esta instalación (half_verified)."""
+        from arx import tpmseal
+        take = getattr(sec, "half_take", None)
+        if take is None:
+            return
+        try:
+            got = take()   # un conjunto de antes no lo lleva (lo pone upgrade_programs): nada
+        except OSError as e:
+            vitals.swallowed("selfprotect.Keeper._half_from_set", e)
+            return
+        if got is None or not use or getattr(self, "_half_wait", None) is None or tpmseal._half.get("auth") is not None:
+            return
+        until, auth = got
+        if _boot_clock() > until:
+            self._event("self_tpm_half_late", waited=int(HALF_RELAY_S))
+            return
+        self._half_pending = auth                 # si el TPM no contesta, se vuelve a mirar en la vuelta siguiente
+        self._half_pending_again()
+
+    def _half_took(self, auth: bytes, ok: bool, done: bool = True) -> None:
+        from arx import tpmseal
+        from arx.modules import halfstore
+        self._half_pending = None
+        if not ok:
+            return                                # no es el de esta instalación: al plazo, «ya leída» (_half_wait_due)
+        tpmseal._half.update(auth=auth, done=done)
+        self._half_wait, self.half_state = None, "ok"
+        if halfstore.keep(auth, _PREPARED.get("half_fdname") or halfstore.FDNAME):
+            _PREPARED["half_kept"] = True         # para el gate siguiente, otra vez por systemd
+
+    def _half_pending_again(self) -> None:
+        auth = getattr(self, "_half_pending", None)
+        if auth is None or getattr(self, "_half_wait", None) is None:
+            self._half_pending = None
+            return
+        from arx import tpmseal
+        try:
+            tpmseal.half_rotate_recover([auth])   # una rotación que el gate anterior no llegó a terminar
+            ok = tpmseal.half_verified(auth)
+            done = bool((tpmseal.half_record() or {}).get("done"))
+        except (OSError, ValueError, tpmseal.TPMError) as e:
+            vitals.swallowed("selfprotect.Keeper._half_pending_again", e)
+            return
+        self._half_took(auth, ok, done)
+
+    def _boot_before_vouched(self) -> None:
+        """Una cuenta rehízo lo que el gate guarda (sus códigos, o los abandonó): lo que arrancó antes que la lectura
+        temprana en este arranque queda como lo de siempre."""
+        bootclock.account(self, sealed_again=True)
+        cur = _PREPARED.get("boot_before")
+        if isinstance(cur, list) and isinstance(getattr(self, "auth", None), dict):
+            known = self.auth.get("boot_before") if isinstance(self.auth.get("boot_before"), list) else []
+            self.auth["boot_before"] = self._boot_before_with(known, cur)
+            if set(cur) - set(known):
+                self._half_rotate_due = 0.0   # lo nuevo pudo leer la mitad del TPM: otra (dar por bueno no la deja valer)
 
     def _sealed_before(self) -> bool:
         """rev-gatepin16 (U1-c): ¿esta máquina ya selló el estado del gate? (sin depender de lo que se puede borrar con
@@ -7579,8 +8151,18 @@ class Keeper:
                 signer.stop()
             with self.__dict__.setdefault("_files_lock", threading.Lock()):
                 self._exiting = True
+        why = reason or self._exit_reason()
+        try:
+            self._leave_set(reason, why)
+        finally:
+            if why in ("off", "remove"):
+                from arx.modules import tpmlock
+                tpmlock.release_sysctl(None)     # el programa de sysctl de arx-tpm-lock, tampoco
+                self._half_leave()               # con el conjunto ya quitado: un TPM lento no lo deja ocupado
+
+    def _leave_set(self, reason: str | None, why: str | None) -> None:
         if self.sec is None:
-            if (reason or self._exit_reason()) == "remove" and self._totp_handed_back():
+            if why == "remove" and self._totp_handed_back():
                 self._drop_handed_back()     # B2: también sin conjunto fijado (sin bpf-lsm)
             return
         with self.__dict__.setdefault("_leaving", threading.Lock()):
@@ -7604,6 +8186,7 @@ class Keeper:
                     self._leave_to_guard(sec)
                 except OSError as e:
                     set_trouble(doing, e)
+                self._half_to_set(sec)
             if reason in ("off", "remove"):
                 doing = tr("remove it")
                 sec.unpin()             # quitar Arx con permiso o la protección apagada: el conjunto se quita entero
@@ -8750,6 +9333,7 @@ class Keeper:
         """Pone o quita los programas según la configuración; deja al día quién es Arx y el permiso de systemd."""
         from arx.modules import bpflsm
         from arx.modules.selfprofile import section
+        beat = time.monotonic()
         if cfg is not None:
             self.cfg = cfg
         with contextlib.suppress(Exception):
@@ -8771,6 +9355,9 @@ class Keeper:
                     for e in cg.round(want and (cg.state != "off" or bpflsm.available()[0]),
                                       self.sec if self.sec is not None and self._registered() else None):
                         self._event("kernel_switch", **e)
+                    if cg.state == "on" and cg.id is not None:
+                        from arx.modules import tpmlock
+                        tpmlock.release_sysctl(cg.id)   # el de arx-tpm-lock, con el del gate ya puesto (lo mira)
                 except Exception as _err:  # noqa: BLE001
                     vitals.swallowed("selfprotect.Keeper.sync", _err)
         with section("keeper.dns_watch"):
@@ -8839,6 +9426,18 @@ class Keeper:
         except Exception as _err:  # noqa: BLE001
             vitals.swallowed("selfprotect.Keeper.sync", _err)
             pass
+        beat = _advancing(beat)
+        try:
+            self._half_pending_again()
+            self._half_wait_due()
+            self._half_follow()
+            self._half_migrate_now()
+            bootclock.tick(self)
+            self._half_rotate_now()
+            self._half_settle_now()
+        except Exception as _err:  # noqa: BLE001
+            vitals.swallowed("selfprotect.Keeper.sync", _err)
+        beat = _advancing(beat)
         with section("keeper.kcover"):
             from arx.modules import kguard
             if (kguard.settings(self.cfg)["mode"] == "off" and self.kc is None) or self._session_maps() is None:
@@ -8893,7 +9492,8 @@ class Keeper:
         try:
             if not calm:
                 with section("keeper.procs"):
-                    self.sg.protect(procs)
+                    held = {bpflsm.PID1_HOLDS: bpflsm.ROLE_GATE} if _PREPARED.get("half_kept") else {}
+                    self.sg.protect({**procs, **held})   # mientras PID 1 guarda el valor de las dos mitades: su ATTACH
                 with section("keeper.cgfiles"):
                     self._sync_cgfiles(procs)
                     self._sync_arx_files()
@@ -8909,6 +9509,7 @@ class Keeper:
         else:
             if not calm and getattr(self, "why_code", None) == "error":
                 self.why, self.why_code = None, None      # lo que falló en otra vuelta ya está puesto
+        _advancing(beat)                       # lo que viene lee y sella con el TPM
         with section("keeper.secrets"), self.state_lock:
             try:
                 if calm:
@@ -12222,6 +12823,8 @@ class Keeper:
             if (told := getattr(self, "units_told", None)) is not None:
                 told(req.get("units"), req.get("packages"))
             reply = {"ok": True}
+        elif op == "boot_heard" and is_service(pid):   # 0.1.3: un testigo de fuera contestó en este arranque
+            reply = bootclock.heard(self, str(req.get("by") or ""), req.get("back") is True)
         elif op == "guard_says" and is_service(pid):   # 0.1.2: su modo y quién administra
             reply = self._guard_says(req)
         elif op == "tpm_check":   # gatepin: `arx protect tpm-sync`, al terminar dpkg: lo de ahora, juzgado ahora
@@ -12337,7 +12940,7 @@ class Keeper:
                         self._begin_return(time.monotonic(), at_once=False)
                     reply = {"ok": False, "why": "unknown" if down is None else "not_shutting_down"}
         else:
-            reply = {"ok": True, "loaded": self.sg is not None, "why": self.why,
+            reply = {"ok": True, "loaded": self.sg is not None, "why": self.why, "tpm_half": self._half_said(), "boot": bootclock.said(self),
                      "program": self.__dict__.get("program"),
                      "why_code": getattr(self, "why_code", None), "shutdown": self.shutdown,
                      **self._sg_status(),
@@ -12616,6 +13219,8 @@ class Keeper:
             if activated:
                 self.accts = {**self.accts, "accounts": {**self.accts["accounts"], name: {**a, "status": "active"}}}
                 self._accts_vouched = True
+            if (self.grants.get(token) or {}).get("full"):
+                bootclock.account(self)
         saved = self._persist_auth(now=resting or activated)
         if activated and not saved:
             # sin poder sellarla, la activación no se queda solo en memoria: se deshace (la cuenta sigue «pendiente»
@@ -12780,6 +13385,16 @@ class Keeper:
             # rev-gatepin16 (U1-c): sin estado en una máquina que ya selló no es una instalación nueva: lo borraron
             self._state_unverified, self._unverified_why = True, "gone"
         self._take_loose(verdict, raw)
+        if not unverifiable and isinstance(d, dict) and isinstance(d.get("half_map_boot"), str):
+            self.auth["half_map_boot"] = d["half_map_boot"][:64]   # el arranque en que un gate tomó el mapa temprano
+        if not unverifiable and isinstance(d, dict) and isinstance(d.get("boot_before"), list):
+            # lo que arrancó antes que la lectura temprana en los arranques que ya se dieron por buenos (de un estado que
+            # se comprueba: una lista más larga taparía lo nuevo)
+            self.auth["boot_before"] = [str(u)[:255] for u in d["boot_before"]][:400]
+        rec = d.get("set") if not unverifiable and isinstance(d, dict) else None
+        self._half_at_start(early, trusted=not unverifiable,
+                            relay=isinstance(rec, dict) and bool(rec.get("boot")) and rec.get("boot") == _boot_id())
+        bootclock.start(self, early, d, trusted=not unverifiable, sealed=verdict == "ok")
         self._state_totp_v = d.get("totp_v") if not unverifiable and isinstance(d, dict) else None
         if self._state_totp_v == 2:
             self.auth["totp_v"] = 2
@@ -13143,6 +13758,14 @@ class Keeper:
             if isinstance(d.get("kdump"), dict) and not self.auth.get("kdump"):
                 self.auth["kdump"] = d["kdump"]             # lo avalado del kdump, comprobado ahora
             self._take_keys_loose(d.get("keys"))   # gatesign: lo de las llaves que afloja, comprobado ahora
+            if not isinstance(self.auth.get("boot_before"), list):
+                if isinstance(d.get("boot_before"), list):
+                    self.auth["boot_before"] = [str(u)[:255] for u in d["boot_before"]][:400]
+                late: list = []
+                self._boot_before_look(late, trusted=True)
+                bootclock.start(self, late, d, trusted=not self._state_unverified, sealed=verdict == "ok")
+                with self.lock:
+                    self.events.extend(late)
             if not self.auth.get("host") and (host := procguard.clean_base(d.get("host"))) is not None:
                 self.auth["host"] = host
             # A1: lo del disco frente a lo sellado ya comprobado (las cuentas incluidas); después, los secretos de
@@ -13737,6 +14360,9 @@ class Keeper:
                 **{k: self.auth[k] for k in ("loose", "guard") if isinstance(self.auth.get(k), dict)},
                 **({"kdump": self.auth["kdump"]} if self.auth.get("kdump") else {}),
                 **({"first_counter": self.auth["first_counter"]} if self.auth.get("first_counter") else {}),
+                **({"boot_before": self.auth["boot_before"]} if isinstance(self.auth.get("boot_before"), list) else {}),
+                **({"half_map_boot": self.auth["half_map_boot"]} if self.auth.get("half_map_boot") else {}),
+                **bootclock.body(self.auth),
                 # 0.1.2 (gatesign): que tiene las llaves que firman, y sus públicas
                 **({"keys": self.auth["keys"]} if isinstance(self.auth.get("keys"), dict) else {}),
                 # las huellas de los secretos de destino y la llave con que se hacen (nunca los secretos)
@@ -14797,7 +15423,10 @@ class Keeper:
         if key == "remote":
             return {"ok": True, "same": cur == self.files.get(key) or _remote_hardens(self.files.get(key), cur),
                     "accounts": bool(self.accts.get("accounts"))}
-        return {"ok": True, "same": cur == self.files.get(key) or (key != "config" and _hardens_state(key, cur)),
+        same = cur == self.files.get(key)
+        if same and bootclock.waits(self, key):    # 0.1.3: la de antes de reiniciar, cuando alguien responda por el arranque
+            return {"ok": True, "same": False, "held": True, "accounts": True}
+        return {"ok": True, "same": same or (key != "config" and _hardens_state(key, cur)),
                 "accounts": bool(self.accts.get("accounts"))}
 
     def _permit(self, req: dict, pid) -> dict:
@@ -19510,6 +20139,60 @@ def findings(events: list[dict]) -> list[dict]:
                                   "expected: make the configuration yours with  sudo arx protect adopt")
                         + _recover_all(),
                         "fp_key": f"self_tamper|previous|{int(float(e.get('at') or 0)) // 86400}"})
+        elif a in bootclock.EVENTS:
+            out.append(bootclock.finding(e))
+        elif a == "self_boot_before":   # algo nuevo arrancó antes que la lectura temprana de la mitad del TPM
+            units = ", ".join(str(u) for u in (e.get("units") or [])[:12]) or "?"
+            out.append({"sev": "crit", "kind": "self_tamper", "item": "tpm",
+                        "detail": tr("in this boot something started before Arx read the TPM half of its "
+                                     "authorization value, and it did not before: {units}", units=units),
+                        "why": tr("what runs that early could read it, and self-protection takes from the disk only "
+                                  "what does not loosen it. If it is yours (a new disk unlock, an update of the "
+                                  "initrd), an account makes it yours by recovering its codes:") + _recover_all(),
+                        "fp_key": f"self_tamper|boot_before|{int(float(e.get('at') or 0)) // 86400}"})
+        elif a == "self_tpm_half_rotated":   # la mitad del TPM, nueva
+            out.append({"sev": "info", "kind": "self_tamper", "item": "tpm",
+                        "detail": tr("Arx changed the half of its authorization value that the TPM keeps: what was "
+                                     "sealed with the one before is sealed again with the new one"),
+                        "why": tr("after an index that was not Arx's, or after something new that started before Arx "
+                                  "read it was made yours: the one before is no longer worth anything"),
+                        "fp_key": f"self_tamper|tpm_half_rotated|{int(float(e.get('at') or 0))}"})
+        elif a == "self_tpm_half_late":   # el valor de las dos mitades, en el conjunto, pasado su plazo
+            out.append({"sev": "med", "kind": "self_tamper", "item": "tpm",
+                        "detail": tr("the gate before this one left the value of the two halves in the kernel set, and "
+                                     "this gate came after its {s} s: it was deleted without using it",
+                                     s=int(e.get("waited") or HALF_RELAY_S)),
+                        "why": tr("a restart of the gate that took that long (stopped, failing, or an update that "
+                                  "waited)"),
+                        "fp_key": f"self_tamper|tpm_half_late|{int(float(e.get('at') or 0)) // 3600}"})
+        elif a == "self_tpm_half":   # la mitad del valor de autorización que guarda el TPM
+            st = str(e.get("state") or "")
+            if st == "again":
+                out.append({"sev": "crit", "kind": "self_tamper", "item": "tpm",
+                            "detail": tr("the map in which arx-tpm-lock leaves the TPM half to the gate appeared again "
+                                         "in this boot, after a gate had taken it: it is not arx-tpm-lock's"),
+                            "why": tr("nobody does this in normal use: someone with root made it to hand a value to "
+                                      "the gate. Arx keeps protecting with what it holds; look at who has root on "
+                                      "this server"),
+                            "fp_key": f"self_tamper|tpm_half|again|{int(float(e.get('at') or 0)) // 86400}"})
+            elif st == "locked":
+                out.append({"sev": "crit", "kind": "self_tamper", "item": "tpm",
+                            "detail": tr("Arx's gate could not read the half of its authorization value that the TPM "
+                                         "keeps: it was already read in this boot and did not reach this gate. Arx "
+                                         "keeps protecting with what it holds"),
+                            "why": tr("to administer Arx again: restart the server, or sign with an account's "
+                                      "security key"),
+                            "fp_key": f"self_tamper|tpm_half|locked|{int(float(e.get('at') or 0)) // 86400}"})
+            else:
+                out.append({"sev": "crit", "kind": "self_tamper", "item": "tpm",
+                            "detail": (tr("the TPM index with half of Arx's authorization value is not the one Arx "
+                                          "noted") if st == "replaced" else
+                                       tr("the TPM index with half of Arx's authorization value is gone"))
+                            + tr(": what Arx sealed with it does not open, and self-protection takes from the disk "
+                                 "only what does not loosen it"),
+                            "why": tr("nobody does this in normal use: someone with root acted on the TPM.")
+                            + _recover_all(),
+                            "fp_key": f"self_tamper|tpm_half|{st}|{int(float(e.get('at') or 0)) // 86400}"})
         elif a == "self_state_gone":   # W5: gate-auth.json desapareció con el gate parado
             out.append({"sev": "crit", "kind": "self_tamper", "item": "gate-auth.json",
                         "detail": tr("the gate's state disappeared while the gate was not running: self-protection "
@@ -22261,16 +22944,61 @@ def _wait_guard_registered(timeout: float = GUARD_REGISTER_WAIT_S, sleep=time.sl
         sleep(0.5)
 
 
+_half_expired: dict = {"at": None, "told": None}   # en el guardián: la última vez que borró el valor por su plazo
+
+
+def half_relay_expire() -> None:
+    """En el guardián: el valor de las dos mitades que un gate dejó en un conjunto donde el guardián está registrado,
+    a ceros en cuanto pasa su plazo (el gate siguiente no llegó a tomarlo). Sin registro no se pide (el núcleo lo
+    negaría y lo contaría como un intento ajeno)."""
+    from arx.modules import bpflsm
+    now = _boot_clock()
+    for path in bpflsm.secret_sets():
+        if not _guard_registered(path):
+            continue
+        try:
+            fd = bpflsm.obj_get(os.path.join(path, "half"))
+        except OSError:
+            continue
+        try:
+            if bpflsm.half_take_fd(fd, expired_at=now) is not None:
+                _half_expired["at"] = time.time()
+        except OSError as e:
+            vitals.swallowed("selfprotect.half_relay_expire", e)
+        finally:
+            os.close(fd)
+
+
+def half_relay_findings() -> list[dict]:
+    """En cada barrido del guardián: lo que borró por su plazo, dicho una vez."""
+    half_relay_expire()
+    at = _half_expired.get("at")
+    if at is None or _half_expired.get("told") == at:
+        return []
+    _half_expired["told"] = at
+    return [{"sev": "high", "kind": "self_tamper", "item": "tpm",
+             "detail": tr("the gate that stopped left the value of the two halves of Arx's authorization value in the "
+                          "kernel set for the next gate, and no gate came for it in {s} s: the guardian deleted it",
+                          s=int(HALF_RELAY_S)),
+             "why": tr("the gate did not come back after it stopped (stopped by hand, failing, or not Arx's). When it "
+                       "is back it keeps protecting with what it holds; to administer Arx again: restart the server, "
+                       "or sign with an account's security key"),
+             "fp_key": f"self_tamper|tpm_half_expired|{int(at)}"}]
+
+
 def _secrets_relay_once() -> None:
     """Una vuelta del hilo de los secretos: si el gate espera los secretos o perdió su registro en el conjunto (lab de
     gatepin), el paso ya. Se le pregunta en cada vuelta mientras el gate o las cuentas son nuevos o algo le falta; cuando
-    todo lleva SECRETS_CALM_S igual, cada SECRETS_SURE_S."""
+    todo lleva SECRETS_CALM_S igual, cada SECRETS_SURE_S.
+    Y el valor de las dos mitades que espera en un conjunto, fuera en cuanto pasa su plazo."""
     now, marks, seen = time.monotonic(), (statsig.settling_at(SOCK), _watch_sig("accounts")), _relay_seen
     if marks != seen["marks"]:                 # otro gate (crea su socket al arrancar), o cambió una cuenta
         seen.update(marks=marks, since=now)
     elif now - seen["since"] >= SECRETS_CALM_S and now - seen["asked"] < SECRETS_SURE_S:
         return
     seen["asked"] = now
+    with contextlib.suppress(Exception):
+        half_relay_expire()
     st = ask_gate({"op": "secrets_state"}, timeout=2.0) or {}
     missing = st.get("totp_wait") or st.get("registered") is False
     if missing and st.get("started"):
@@ -23474,6 +24202,10 @@ def keep_dropin(cfg_at_start: dict | None) -> list[dict]:
     except Exception:  # noqa: BLE001 - mirar al gate nunca rompe el barrido
         st, extra = None, []
     extra = early + extra
+    try:     # el valor de las dos mitades del TPM que esperó en un conjunto más de su plazo
+        extra += half_relay_findings()
+    except Exception as _err:  # noqa: BLE001
+        vitals.swallowed("selfprotect.keep_dropin", _err)
     try:     # 0.1.2 (gatepin): el relevo de una actualización
         extra += relay_findings()
     except Exception as _err:  # noqa: BLE001

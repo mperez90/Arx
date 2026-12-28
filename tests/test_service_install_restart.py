@@ -12,7 +12,7 @@ import sys  # noqa: E402
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "src"))
 
-from arx.modules import service  # noqa: E402
+from arx.modules import dnsearly, gate, service, tpmlock  # noqa: E402
 
 
 class InstallRestartTests(unittest.TestCase):
@@ -34,6 +34,9 @@ class InstallRestartTests(unittest.TestCase):
                                                    "TXWATCH_UNIT_PATH", "TXWATCH_TIMER_PATH",
                                                    "MAINTENANCE_SLICE_PATH", "SLICE_PATH")}
             with mock.patch.multiple(service, **paths), \
+                    mock.patch.object(gate, "UNIT_PATH", str(Path(d) / "gate")), \
+                    mock.patch.object(dnsearly, "UNIT_PATH", str(Path(d) / "dnsearly")), \
+                    mock.patch.object(tpmlock, "UNIT_PATH", str(Path(d) / "tpmlock")), \
                     mock.patch.object(service, "_prereqs_ok", return_value=True), \
                     mock.patch.object(service, "_systemd_available", return_value=True), \
                     mock.patch.object(service, "_is_root", return_value=True), \

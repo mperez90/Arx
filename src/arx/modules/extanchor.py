@@ -300,6 +300,9 @@ def pulse(cfg: dict | None = None, leaving: str | None = None, post=None, tell=N
                 if not 200 <= status < 300:
                     break
                 saw = _heard(out, node)
+                if known and not going and leaving is None and out.get("again") is not True:
+                    from arx.modules import bootclock
+                    bootclock.outside("relay", saw)
                 if saw and not going:
                     (tell or life.tell)(saw, relay_name())
                 if type(out.get("last")) is int and not going:   # al irse no hay tiempo de decirlo: lo dice el siguiente

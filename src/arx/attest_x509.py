@@ -300,15 +300,20 @@ def ek_answer(secret: bytes, net: str, node: str, at: int, challenge: str) -> st
     return hmac.new(secret, attest.attest_aad(net, node, at) + b"|" + challenge.encode(), hashlib.sha256).hexdigest()
 
 
+def ek_chain(leaf: x509min.Cert, extra: list, trust: Trust, at: int) -> dict | None:
+    """None si es el certificado de la llave de respaldo de un TPM y llega a su fabricante; si no, el veredicto."""
+    if leaf.eku is None or EK_EKU not in leaf.eku or leaf.ca is not None:
+        return _result("unverified", "tpm", why="not a TPM endorsement key")
+    return _chain(leaf, extra, trust, trust.tpm, "tpm", at)
+
+
 def _tpm(att: dict, net: str, node: str, at: int, trust: Trust) -> dict:
     leaf = x509min.Cert(unb64(att.get("ek"), 8000))
     name = att.get("n")
     extra = att.get("ch") if isinstance(att.get("ch"), list) else []
     if not isinstance(name, str) or not re.fullmatch(r"000b[0-9a-f]{64}", name):
         raise ValueError("name")
-    if leaf.eku is None or EK_EKU not in leaf.eku or leaf.ca is not None:
-        return _result("unverified", "tpm", why="not a TPM endorsement key")
-    bad = _chain(leaf, [unb64(c, 8000) for c in extra[:8]], trust, trust.tpm, "tpm", at)
+    bad = ek_chain(leaf, [unb64(c, 8000) for c in extra[:8]], trust, at)
     if bad:
         return bad
     # la llave, no el certificado: un fabricante puede certificar la misma dos veces y el chip sigue siendo uno
