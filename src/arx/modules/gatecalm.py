@@ -139,7 +139,9 @@ def _sign(k, procs: dict) -> tuple:
         elif look[1] or not all(p in procs for p in look[2]):
             raise Changed("units")           # un cgroup dentro, o alguien que no es de Arx
         units.append((look and (look[0], tuple(look[2])), sp._systemd_main(unit), sp._main_pid(unit)))
-    born = tuple((pid, role, sp._stat(pid)[1]) for pid, role in sorted(procs.items()))
+    born = tuple((pid, role, (sp._stat(pid) or (0, None))[1]) for pid, role in sorted(procs.items()))
+    if any(at is None for _pid, _role, at in born):
+        raise Changed("born")                # uno terminó desde que se miró
     files = sweepwatch.files(*_paths(k))
     if statsig.racy(files):
         raise Changed("racy")

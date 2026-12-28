@@ -828,7 +828,7 @@ class VF_N3_ForeignLinesInArxUnits(unittest.TestCase):
         for launch, program in (("/usr/bin/python3 -m arx.cli", ("-m", "arx.cli")),
                                 ("/usr/bin/env python3 /usr/lib/arx/arx.pyz", (arxprog.PACKAGED,))):
             self.k.events.clear()
-            self.k._units_at = -1e9
+            self.k._unit_files_at = -1e9
             with mock.patch.object(arxprog, "programs", lambda: {program}):
                 self.show["arx.service"] = self.own(launch)
                 self.assertIn("ExecStopPost", self.show["arx.service"], launch)          # testigo

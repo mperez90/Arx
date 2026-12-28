@@ -7979,9 +7979,9 @@ class Keeper:
         """Cada UNIT_CHECK_S: drop-ins y órdenes Exec* de arx.service, arx-gate.service y arx-dnsearly.service que Arx
         no puso (verificación final N3). Un aviso por cada cosa distinta que aparece."""
         now = time.monotonic() if now is None else now
-        if now - self.__dict__.get("_units_at", -1e9) < UNIT_CHECK_S:
+        if now - self.__dict__.get("_unit_files_at", -1e9) < UNIT_CHECK_S:
             return
-        self._units_at = now
+        self._unit_files_at = now
         told = self.__dict__.setdefault("_units_told", {})
         for unit in _identity_units():
             dropins, execs = unit_foreign(unit, self.auth.get("unit_limits"), proxy=self.vouched_proxies())

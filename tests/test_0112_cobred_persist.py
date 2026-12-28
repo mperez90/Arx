@@ -280,6 +280,26 @@ class Review(unittest.TestCase):
         with mock.patch("subprocess.run", return_value=out):
             self.assertIsNone(provenance.conffile_intact(conf, "grub2-common"))
 
+    def test_the_gate_reads_that_record_itself(self):
+        import hashlib
+        from unittest import mock
+
+        from arx.modules import pkgdb, pkgseal, provenance
+        conf, status = os.path.join(self.tmp, "arx.cfg"), os.path.join(self.tmp, "status")
+        with open(conf, "w") as f:
+            f.write("log /var/log/dpkg.log\n")
+        md5 = hashlib.md5(open(conf, "rb").read()).hexdigest()   # noqa: S324 - el resumen de dpkg
+        never = mock.Mock(side_effect=AssertionError("el gate no lanza procesos"))
+        for said, want in ((md5, True), ("0" * 32, False), (f"{md5} obsolete", None)):
+            with open(status, "w") as f:
+                f.write(f"Package: dpkg\nStatus: install ok installed\nArchitecture: arm64\nVersion: 1\n"
+                        f"Conffiles:\n {conf} {said}\n\n")
+            with mock.patch.object(pkgdb, "NO_PROCESSES", True), mock.patch("subprocess.run", never), \
+                    mock.patch.object(pkgseal, "conffiles_ok", lambda pkg: True), \
+                    mock.patch.object(pkgseal, "_status_cached", lambda: pkgseal.read_status(status)):
+                self.assertIs(provenance.conffile_intact(conf, "dpkg"), want)
+                self.assertIsNone(provenance.conffile_intact(conf + ".d", "dpkg"))
+
     def test_the_lsm_advice_keeps_the_list_and_landlock(self):
         from arx.modules import bpflsm
         want = bpflsm.recommended_lsm(["lockdown", "capability", "yama", "apparmor"])

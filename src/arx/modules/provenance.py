@@ -319,14 +319,23 @@ def _seal_generation():
 def conffile_intact(path: str, pkg: str) -> bool | None:
     """Revisión O5: ¿un fichero de configuración (conffile) es el que trajo el paquete? md5sums no los lista: dpkg guarda
     su resumen en su estado (`dpkg-query -W -f='${Conffiles}'`). None si no es un conffile de ese paquete.
-    0.1.2 (L3-1): ese estado lo escribe root; solo vale si sus Conffiles son los que Arx selló."""
+    0.1.2 (L3-1): ese estado lo escribe root; solo vale si sus Conffiles son los que Arx selló.
+    El gate, que no lanza procesos, lee ese estado él mismo."""
     import subprocess
+    from arx.modules import pkgseal
     try:
-        from arx.modules import pkgseal
         if pkgseal.conffiles_ok(pkg) is False:
             return None
     except Exception:  # noqa: BLE001
         pass
+    if pkgdb.NO_PROCESSES:
+        said = (pkgseal._status_for(pkg) or {}).get("conffiles") or {}
+        try:
+            want = next((said[n] for n in pkgdb.names(path, pkg) if n in said), None)
+        except pkgdb.NoAnswer:
+            return None
+        current = _md5_file(path) if want else None
+        return None if current is None else current == want
     try:
         r = runcmd.run(["dpkg-query", "-W", "-f=${Conffiles}\n", pkg], capture_output=True, text=True, timeout=10)
     except (OSError, subprocess.TimeoutExpired):

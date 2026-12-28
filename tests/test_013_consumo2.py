@@ -1216,6 +1216,13 @@ class TheCalmOfTheGate(Tmp):
                 self.assertFalse(self.turn())
                 self.assertTrue(self.turn())
 
+    def test_one_that_ended_meanwhile_is_a_change_not_an_error(self):
+        self.settle()
+        self.patch(selfprotect, "_stat", lambda pid: None if pid == 10 else (1, self.births[pid]))
+        with mock.patch.object(gatecalm.vitals, "swallowed") as told:
+            self.assertFalse(self.turn())
+        told.assert_not_called()
+
     def test_no_calm_while_something_is_pending(self):
         k = self.k
 
