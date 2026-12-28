@@ -823,12 +823,14 @@ class TheGateNotesWhatStartedBeforeTheEarlyRead(_Gate):
         self.assertFalse(self.k._state_unverified)
 
     def test_writing_the_codes_again_makes_it_the_usual(self):
+        from unittest import mock
         from arx.modules import selfprotect
         self.start_with(["a.service"])
         self.start_with(["a.service", "nueva.service"])
         selfprotect._totp_path().unlink(missing_ok=True)
         self.k.accts.setdefault("secrets", {})["mperez"] = self.secrets["mperez"]
-        self.k._sync_totp()
+        with mock.patch.object(selfprotect.Keeper, "_secrets_expected", lambda k: False):
+            self.k._sync_totp()
         self.assertFalse(self.k._state_unverified)
         self.assertEqual(self.start_with(["a.service", "nueva.service"]), [])
 
@@ -976,7 +978,7 @@ class WhatStartedBeforeSysinit(unittest.TestCase):
         import json
         import subprocess
         from unittest import mock
-        from arx import runcmd
+        from arx import runcmd, sdbus
         from arx.modules import service, tpmlock
         self.calls = []
 
@@ -987,8 +989,8 @@ class WhatStartedBeforeSysinit(unittest.TestCase):
             self.calls.append(argv)
             return subprocess.CompletedProcess(argv, 0, stdout="\n".join(
                 x if isinstance(x, str) else json.dumps(x) for x in journal), stderr="")
-        with mock.patch.object(service, "systemctl", show), mock.patch.object(runcmd, "tool", lambda n: "/bin/" + n), \
-                mock.patch.object(runcmd, "run", run):
+        with mock.patch.object(sdbus, "show", lambda unit, props: None), mock.patch.object(service, "systemctl", show), \
+                mock.patch.object(runcmd, "tool", lambda n: "/bin/" + n), mock.patch.object(runcmd, "run", run):
             return tpmlock.started_before()
 
     def test_up_to_sysinit_without_itself(self):

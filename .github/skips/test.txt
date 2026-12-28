@@ -349,6 +349,7 @@ test_013_tpm_salidas.AWipedOrChangedTPMHasAWayOut.test_it_rotates_again_with_wha
 test_013_tpm_salidas.AWipedOrChangedTPMHasAWayOut.test_what_else_the_gate_seals_starts_again_too  # corre en el trabajo root
 test_013_tpm_salidas.AWipedOrChangedTPMHasAWayOut.test_wiped  # corre en el trabajo root
 test_013_tpm_salidas.AWipedOrChangedTPMHasAWayOut.test_wiped_and_without_the_disk_half  # corre en el trabajo root
+test_013_tpm_salidas.AWipedOrChangedTPMHasAWayOut.test_wiped_before_any_file_of_codes_was_written  # corre en el trabajo root
 test_013_tpm_salidas.AWipedOrChangedTPMHasAWayOut.test_without_the_disk_half  # corre en el trabajo root
 test_013_tpm_salidas.TheRelayOfTheSetWithTheTPMSilent.test_it_waits_for_the_next_round  # corre en el trabajo root
 test_013_tpmek.RealTpm.test_who_answers_for_the_chip  # corre en el trabajo root

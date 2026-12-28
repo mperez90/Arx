@@ -30,6 +30,7 @@ class _Boots(una._Halves, _Gate):
                                                "ARX_CONFIG_DIR": os.path.join(self.tmp, "c")}),
                   mock.patch.object(selfprotect, "_half_create_here", lambda: True),
                   mock.patch.object(selfprotect, "_gate_unit_foreign", lambda: False),
+                  mock.patch.object(selfprotect.Keeper, "_secrets_expected", lambda k: False),   # con LSM bpf o sin él
                   mock.patch.object(halfstore, "take", lambda: []),
                   mock.patch.object(halfstore, "keep", lambda *a, **k: False),
                   mock.patch.object(tpmlock, "take", lambda: None),
@@ -99,6 +100,19 @@ class AWipedOrChangedTPMHasAWayOut(_Boots):
 
     def test_without_the_disk_half(self):
         self.check(lose=True)
+
+    def test_wiped_before_any_file_of_codes_was_written(self):
+        """La llave de datos existe, no abre y ningún fichero está cifrado con ella: se hace otra y el código se rehace."""
+        self.boot()
+        selfprotect._totp_path().unlink()
+        self.assertTrue(self.boot(wipe=True).get("rotated"))
+        self.assertFalse(self.k.totp_wait)
+        ok, why, self.secrets["mperez"], self.seed = accounts.recover("mperez", " ".join(self.seed), NEW_KEY)
+        self.assertTrue(ok, why)
+        self.k._sync_totp()
+        self.assertEqual(self.boot()["state"], "ok")
+        self.assertIn("mperez", self.codes())
+        self.assertIsNotNone(self.enters(NEW_KEY))
 
     def test_what_else_the_gate_seals_starts_again_too(self):
         p = self.as_guardian()

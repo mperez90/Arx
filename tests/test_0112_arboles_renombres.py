@@ -56,7 +56,7 @@ RENAMES = {
     ("arx/modules/safepath.py", "move_out", "os.rename", "dst_name"): "la cuarentena, en los datos",
     ("arx/modules/selfprotect.py", "Keeper._write_totp", "os.replace", "tmp"): "los secretos (clase a): el gate",
     ("arx/modules/selfprotect.py", "Keeper._abandon_locked", "os.rename", "p"): "los secretos (clase a): el gate",
-    ("arx/modules/selfprotect.py", "Keeper._abandon_locked", "os.replace", "_totp_key_path()"): "la llave de los códigos "
+    ("arx/modules/selfprotect.py", "Keeper._totp_key_renewed", "os.replace", "_totp_key_path()"): "la llave de los códigos "
                                                                                                "que ya no abre: el gate",
 }
 

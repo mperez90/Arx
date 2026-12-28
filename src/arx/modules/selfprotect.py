@@ -5935,6 +5935,13 @@ class Keeper:
         self._key_pending_told = True
         self._event("self_totp_key_pending", why=_totp_key_unanswered.get("why") or "busy")
 
+    def _totp_key_renewed(self) -> bytes | None:
+        """La llave de datos que ya no abre aquí, aparte (con su nombre y .gone), y otra en su lugar."""
+        with contextlib.suppress(FileNotFoundError):
+            config._may_replace(_totp_key_path())
+            os.replace(_totp_key_path(), _totp_key_path().with_name(TOTP_KEY_FILE + ".gone"))
+        return totp_data_key(create=True)
+
     def _totp_key_again(self, now: bool = False) -> None:
         """Con TPM en la máquina y sin la llave de datos (no se pudo sellar ni abrir al arrancar, o al dejar aparte la de
         un conjunto que se quedó): se vuelve a pedir con espera creciente (TOTP_KEY_RETRY_S, el doble, hasta
@@ -5948,6 +5955,9 @@ class Keeper:
         wait = TOTP_KEY_RETRY_S if wait is None else min(TOTP_KEY_RETRY_MAX_S, wait * 2)
         self._totp_key_wait, self._totp_key_next = wait, now + wait
         key = totp_data_key(create=not _totp_key_path().exists())
+        if key is None and _totp_key_unanswered["why"] == "gone" and not getattr(self, "totp_wait", False) \
+                and not _totp_path().exists():
+            key = self._totp_key_renewed()   # no abre nunca más y no hay ningún fichero cifrado con ella: otra
         if key is None:
             return
         self._totp_key, self._totp_key_retry, self._totp_key_wait = key, False, None
@@ -7430,10 +7440,7 @@ class Keeper:
         if not stuck and getattr(self, "_totp_key", None) is None and _totp_key_unanswered["why"] == "gone":
             # la llave no abre aquí nunca más (el TPM borrado o cambiado, o su valor de autorización perdido): aparte, y otra.
             # Sin esto, los códigos rehechos esperaban para siempre a una llave que no vuelve
-            with contextlib.suppress(FileNotFoundError):
-                config._may_replace(_totp_key_path())
-                os.replace(_totp_key_path(), _totp_key_path().with_name(TOTP_KEY_FILE + ".gone"))
-            self._totp_key, self._totp_key_retry = totp_data_key(create=True), False
+            self._totp_key, self._totp_key_retry = self._totp_key_renewed(), False
             self._totp_key_wait, self._totp_key_next = None, 0.0
         aside = [path] + ([_totp_key_path()] if key_aside else []) + ([tpmseal.auth_path()] if auth_aside else [])
         sets = [p for p in bpflsm.secret_sets() if self.sec is None or p != self.sec.path]
