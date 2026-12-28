@@ -402,6 +402,18 @@ class LoQueSeNegoYYaNoEsta(unittest.TestCase):
             self.assertEqual([f["sev"] for f in selfprotect.findings([event])], ["info"])
             self.assertEqual([f["sev"] for f in selfprotect.findings([{**event, "target": 704}])], ["crit"])
 
+    def test_se_recuerdan_antes_de_que_el_guardian_empiece_a_trabajar(self):
+        """El vigía de DNS de antes se va en cuanto el guardián nuevo vigila el DNS: sus topes, antes que nada."""
+        import inspect
+        from arx.modules import guard
+        text = inspect.getsource(guard.run)
+        self.assertEqual(text.count("note_unit_limits"), 1)
+        at = text.index("note_unit_limits")
+        for later in ("_own_sockets(first=True)", "origin.start", "dnswatch.", "start_secrets_relay"):
+            if later in text:
+                self.assertLess(at, text.index(later), later)
+        self.assertIn("arx-dnsearly.service", [u for u, _ in selfprotect.PROTECTED_UNITS])
+
     def test_al_recorrer_los_cgroups_se_recuerdan_los_topes(self):
         root = os.path.join(str(self.state), "arx.slice")
         d = os.path.join(root, "arx-gate.service")

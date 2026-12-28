@@ -3727,6 +3727,9 @@ def run(once: bool = False, interval: int = 30, chat: bool = False, enforce: boo
         # 0.1.2 · lim-red (L2-6, L2-7): desde el primer socket, los canales de Arx llevan su marca y ningún bloqueo de
         # Arx los toca (las cadenas aceptan lo marcado en cabeza), sepa o no Arx que esa IP es suya
         from arx.modules import netnew as _netnew, selfnet
+        # lo primero, qué cgroups tienen ahora las unidades de Arx: en una actualización el vigía de DNS y el gate de
+        # antes se van en cuanto este guardián empieza a trabajar, y lo que el gate contó de ellos se lee después
+        _quietly(selfprotect.note_unit_limits, None)
         # quién es socket de Arx lo decide este proceso (ownmark), enganchado antes de marcar el primero y de poner la
         # exención; y el gate, si está, ya conoce a este guardián antes de lo que solo Arx puede hacer
         _quietly(lambda: _own_sockets(first=True), None)
@@ -3930,7 +3933,6 @@ def run(once: bool = False, interval: int = 30, chat: bool = False, enforce: boo
                                                   before_leave=_leaving).install()
                  if selfprotect.settings(cfg)["enabled"] else None, None)
         if response._is_linux_root():   # verificación de 0c8abc4: el relevo de los secretos al gate que vuelve, en segundos
-            _quietly(selfprotect.note_unit_limits, None)
             _quietly(selfprotect.start_secrets_relay, None)
         if _unit:   # lo que dejó en marcha un guardián que no llegó a pararse en orden
             from arx.modules import maintenance as _maintenance
