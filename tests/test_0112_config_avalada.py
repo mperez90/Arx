@@ -430,6 +430,17 @@ class WithNothingVouchedOneFixedNotice(unittest.TestCase):
         self._in_force("none")
         self.assertFalse(selfprotect.held_back())
 
+    def test_the_gate_that_starts_does_not_say_it_misses_a_gate(self):
+        for starts, said in ((False, 1), (True, 0)):
+            with self.subTest(starts=starts), mock.patch.dict(selfprotect._in_force_cache, {"told": False}), \
+                    mock.patch("builtins.print") as out:
+                if starts:
+                    selfprotect.own_gate_starts()
+                self._in_force(None)
+                self._in_force(None)
+                self.assertEqual(out.call_count, said)
+                self.assertTrue(selfprotect.held_back(), "lo que se puede usar no cambia")
+
     def test_only_the_destinations_of_the_file(self):
         got = selfprotect.held_notice_cfg({"notify": {"telegram_chat_id": 5, "webhook_url": "https://x.example/h",
                                                       "telegram_api": "https://otro.example", "min_sev": "low"}})

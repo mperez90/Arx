@@ -5196,6 +5196,7 @@ def _run_service(cfg: dict | None = None) -> int:
     if other is not None:   # antes de abrir nada: el que ya está sigue con todo lo suyo; este espera a que se vaya
         selfprotect.standby(other, "gate", _sd_notify)   # no vuelve: exec cuando el otro se va
         return _gate_taken(other)
+    selfprotect.own_gate_starts()
     with contextlib.suppress(Exception):    # gate-vuelve (3): volvió tras una parada con la ventana
         back = selfprotect.window_return_event()
         if back is not None:

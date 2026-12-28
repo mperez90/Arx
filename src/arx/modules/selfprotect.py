@@ -16632,6 +16632,12 @@ def _vouched_now():
         return got
 
 
+def own_gate_starts() -> None:
+    """Este proceso es el gate que arranca: hasta que tenga su vigilante (Keeper.in_force_here) nadie contesta en su
+    socket porque ha de contestar él, y no lo cuenta como si le faltara otro."""
+    _in_force_cache["told"] = True
+
+
 def client_in_force(raw: dict) -> dict:
     """La configuración en vigor en un proceso que no es el gate (guardián, relevo, vigía del DNS, órdenes): lo que el
     gate avaló más lo que endurece config.json. Sin gate instalado, o el gate sin cuentas: el disco. Si el gate no
