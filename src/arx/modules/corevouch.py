@@ -237,6 +237,7 @@ class Programs:
         self.running: set[str] = set()
         self.known: dict[str, list] = {}        # {ruta: [firma, ¿de un paquete y sin tocar?, cuándo se miró, su clave]}
         self.todo: list[str] = []
+        self.ask: list[str] = []                # de estos, el dueño se pregunta de una vez, antes de mirarlos
         self.listed = float("-inf")
         self.over = 0                           # cuántos no cupieron
         self.done = False                       # ¿se ha mirado la lista entera alguna vez?
@@ -268,6 +269,7 @@ class Programs:
         got = got[:MAX_PROGRAMS]
         self.known = {p: self.known[p] for p in got if p in self.known}
         self.todo = [p for p in got if p not in self.known]
+        self.ask = list(self.todo)
         self.fresh = True
 
     def again(self) -> None:
@@ -285,11 +287,24 @@ class Programs:
                 was[1] = False                  # ya no es el que se comprobó
             if p not in self.todo:
                 self.todo.append(p)
+                self.ask.append(p)
+        self.owners()
         until = time.monotonic() + SPEND_S
         while self.todo and time.monotonic() < until:
             p = self.todo.pop(0)
             self.known[p] = self.check(p, now)
         self.done |= self.fresh and not self.todo
+
+    def owners(self) -> None:
+        """Un recorrido de las listas de paquetes para todos, y no uno por cada uno: en el gate caben pocos por minuto."""
+        from arx.modules import pkgdb
+        ask, self.ask = self.ask, []
+        if not ask:
+            return
+        try:
+            pkgdb.owners(dict.fromkeys(q for p in ask for q in (os.path.realpath(p), p)))
+        except pkgdb.NoAnswer:                  # al mirar cada uno se sabrá que aún no se sabe
+            pass
 
     @staticmethod
     def check(path: str, now: float) -> list:

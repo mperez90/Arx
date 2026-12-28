@@ -568,3 +568,10 @@ def owners(paths: Iterable[str]) -> dict[str, str | None]:
 def owner(path: str) -> str | None:
     return owners([path])[path]
 
+
+def kept_owner(path: str) -> tuple[str | None] | None:
+    """(dueño,) si ya se preguntó por esa ruta y dpkg no ha cambiado desde entonces; None si habría que preguntarlo."""
+    gen = generation()
+    with _lock:
+        return (_owner_cache[path],) if gen is not None and _owner_gen == gen and path in _owner_cache else None
+

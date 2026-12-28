@@ -138,6 +138,57 @@ class TheProgramsOfThisServer(Tree):
         self.programs.look(1)
         self.assertEqual(self.programs.keys(), {})
 
+    def dpkg(self, **lists):
+        """Una base de dpkg con esos paquetes y sus rutas, asentada."""
+        base = self.d / "dpkg"
+        (base / "info").mkdir(parents=True)
+        (base / "updates").mkdir()
+        for name, paths in lists.items():
+            (base / "info" / f"{name}.list").write_text("/.\n" + "".join(p + "\n" for p in paths))
+        (base / "status").write_text("x")
+        os.utime(base / "status", (1000, 1000))
+        for name, to in (("STATUS", "status"), ("UPDATES", "updates"), ("INFO_DIR", "info"), ("DIVERSIONS", "diversions")):
+            self.patch(pkgdb, name, str(base / to))
+        self.patch(pkgdb, "NO_PROCESSES", True)
+        self.patch(pkgdb, "backend", lambda: "dpkg")
+        self.patch(pkgdb, "_list_scans", [])
+        for where, name in ((pkgdb, "_owner_cache"), (tpmusers, "_owner_mem"), (tpmusers, "_list_mem")):
+            p = mock.patch.dict(getattr(where, name), {}, clear=True)
+            p.start()
+            self.addCleanup(p.stop)
+        self.patch(pkgdb, "_owner_gen", None)
+        self.patch(pkgdb.statsig, "stamp", lambda st: str(st.st_mtime_ns))
+
+    def test_many_programs_take_one_walk_of_the_package_lists(self):
+        paths = [self.file(f"p{n}") for n in range(3 * pkgdb.LIST_SCANS_PER_MIN)]
+        self.dpkg(uno=paths[::2], dos=paths[1::2])
+        said = {}
+        self.patch(tpmusers, "verdict", lambda p: bool(said.setdefault(p, tpmusers.owner_of(p))))
+        self.patch(cv, "SPEND_S", 60)
+        self.listed(*paths)
+        self.programs.look(0)
+        self.assertEqual(said, {p: ("uno", "dos")[n % 2] for n, p in enumerate(paths)})
+        self.assertEqual(len(pkgdb._list_scans), 1)
+        self.assertEqual(len(self.programs.keys()), len(paths))
+
+    def test_an_owner_is_kept_until_the_package_base_changes(self):
+        a = self.file("a")
+        self.dpkg(uno=[a])
+        self.assertIsNone(pkgdb.kept_owner(a))
+        self.assertEqual(tpmusers.owner_of(a), "uno")
+        self.assertEqual(pkgdb.kept_owner(a), ("uno",))
+        os.utime(pkgdb.STATUS, (2000, 2000))
+        self.assertIsNone(pkgdb.kept_owner(a))
+
+    def test_without_an_answer_each_one_waits(self):
+        a = self.file("a")
+        self.dpkg(uno=[a])
+        pkgdb._list_scans[:] = [time.monotonic()] * pkgdb.LIST_SCANS_PER_MIN
+        self.good = {a: None}
+        self.listed(a)
+        self.programs.look(0)
+        self.assertEqual((self.programs.keys(), self.programs.todo, self.programs.ask), ({}, [], []))
+
     def test_the_list_has_a_top_and_says_what_was_left_out(self):
         paths = [self.file(f"p{n}") for n in range(5)]
         with mock.patch.object(cv, "MAX_PROGRAMS", 3):
