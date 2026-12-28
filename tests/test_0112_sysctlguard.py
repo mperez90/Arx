@@ -204,7 +204,7 @@ class WhatTheyDo(unittest.TestCase):
             self.assertEqual(self.ask(code), -1, at)
             (k, v), = self.vm.items(TRIES).items()
             self.assertEqual((k, struct.unpack_from("<QQQ", v)), (bpflsm.try_key(5, 241), (1, 241, 104)))
-            for who in ((5, bpflsm.ROLE_GUARD, 123), (5, bpflsm.ROLE_GATE, 122)):
+            for who in ((5, bpflsm.ROLE_GUARD, 122), (5, bpflsm.ROLE_WATCH, 123), (5, bpflsm.ROLE_GATE, 122)):
                 self.assertEqual(self.ask(code, who=who), -1)
             self.assertEqual(self.ask(code, who=self.GATE), 0)
             self.assertEqual(self.judged()[1:3], (1, 77))
@@ -222,6 +222,13 @@ class WhatTheyDo(unittest.TestCase):
         self.assertEqual(self.ask(self.LOOKS, number=None), -1)
         self.assertEqual(self.ask(self.LOOKS, number=None, who=self.GATE), 0)
         self.assertEqual(self.judged(), (self.LAST, 1, 77, 0))
+
+    def test_the_guardian_opens_any_of_them_and_leaves_no_answer(self):
+        """Repasa todos los del servidor, también antes de que el gate apunte el número de esa llamada."""
+        guard = (5, bpflsm.ROLE_GUARD, 123)
+        for code, number in ((self.LOOKS, None), ([*self.LOOKS, bpflsm.call(self.SET)], self.SET)):
+            self.assertEqual(self.ask(code, who=guard, number=number), 0)
+            self.assertEqual((self.vm.items(TRIES), self.vm.maps[JUDGED].items), ({}, {}))
 
     def test_the_gate_reads_what_it_does(self):
         self.assertEqual(self.ask(self.LOOKS, who=self.GATE), 0)

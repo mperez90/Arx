@@ -1946,7 +1946,8 @@ TRY_SCHEMA = 12            # los intentos en `tries`, uno por destino distinto (
 KEEP_SCHEMA = 13           # las versiones de recuperación: el mapa `keep` y los programas de keepguard
 LOOK_SCHEMA = 14           # al abrir lo del conjunto, lo negado al guardián registrado no va a `tries`
 DM_SCHEMA = 15             # las instantáneas de LVM (keepguard._tables), y `keep` más grande
-SET_SCHEMA = DM_SCHEMA
+GLANCE_SCHEMA = 16         # el guardián registrado abre cualquier programa de sysctl (sec_prog_program)
+SET_SCHEMA = GLANCE_SCHEMA
 ROOT_MARK = 246            # 246 = crear en bpffs algo con el nombre de un conjunto de los secretos (247 es EXEW_MARK)
 LEAD_GATE, LEAD_RELAY = 0, 1
 MAX_GONE = 64
@@ -3157,10 +3158,11 @@ def _nonzero(reg: int, bits: int) -> list:
     return [mov_imm(0, 1), insn(0x67, 0, 0, 0, bits), add_imm(0, -1), insn(0x0F, reg, 0), rsh_imm(reg, bits)]
 
 
-def sec_prog_program(off: dict, m: dict) -> bytes:
+def sec_prog_program(off: dict, m: dict, looks: bool = True) -> bytes:
     """bpf_prog: el núcleo pasa por aquí antes de dar un descriptor de un programa (al cargarlo, por su id, desde bpffs). De
     los de sysctl mira qué hacen, en sus instrucciones ya comprobadas. Uno que llama a bpf_sysctl_set_new_value cambia lo que
-    escriben los demás: solo lo tiene el gate registrado. Cuentan igual uno que salta a otro programa, uno de más de JUDGE_MAX
+    escriben los demás: solo lo tiene el gate registrado; el guardián registrado también lo abre, porque repasa todos los del
+    servidor (ponerlo en un cgroup lo mira sec_bpf_program; `looks`: False en los esquemas de antes). Cuentan igual uno que salta a otro programa, uno de más de JUDGE_MAX
     instrucciones o que no se deja leer, y uno que sustituye una función de otro de sysctl. Los que solo miran, pasan.
     El número que esa llamada lleva en este núcleo está en `knobs` (KNOB_NEW_VALUE; lo apunta sysctlguard, y sin él todos
     cuentan). Lo que ve cuando lo pide el gate queda en `judged`: {última llamada, ¿cambia lo que se escribe?, id}.
@@ -3200,6 +3202,8 @@ def sec_prog_program(off: dict, m: dict) -> bytes:
         "changes", st_dw(10, -48, 1),
         "who", *_sec_vacant(m["occupied"], "allow"), *_sec_who(off, m["who"], (ROLE_GATE,), "gate"),
         ldx_w(1, 10, -48), ("jeq_imm", 1, 0, "allow"),      # sus 32 bits: _sec_vacant usa los otros
+        *([st_w(10, -12, ROLE_GUARD), ld_map_fd(1, m["who"]), mov_reg(2, 10), add_imm(2, -16),   # la clave de _sec_who
+           call(HELPER_MAP_LOOKUP), ("jne_imm", 0, 0, "allow")] if looks else []),
         mov_imm(8, SET_NEW_VALUE), mov_imm(7, CGBPF_MARK), *_sec_tail(m["tries"]),
         "gate",
         ldx_w(1, 10, -56), stx_w(10, 1, -88), ldx_w(1, 10, -48), stx_w(10, 1, -84), st_dw(10, -80, 0),

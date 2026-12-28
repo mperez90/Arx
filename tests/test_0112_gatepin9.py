@@ -417,6 +417,14 @@ class EarlierProgramsAreKnown(unittest.TestCase):
             code = getattr(h, name)(h.DIGEST_OFF, h.DIGEST_MAPS)
             self.assertEqual(hashlib.sha1(code).hexdigest()[:8], digest, name)
 
+    def test_the_one_that_looks_at_sysctl_programs_with_its_maps(self):
+        """Con DIGEST_MAPS daría el vacío: el suyo, con todos."""
+        import hashlib
+        from arx.modules import bpflsm_hist as h
+        code = h._v_prog_d3b0add4(h.WHOLE_OFF, h.WHOLE_MAPS)
+        self.assertEqual(hashlib.sha1(code).hexdigest()[:8], "d3b0add4")
+        self.assertIn(h._v_prog_d3b0add4, bpflsm.old_builds("l_prog"))
+
     def test_schema_11_noted_one_entry_per_process_and_class(self):
         """Los de ahora que apuntan lo que niegan, construidos como en el esquema 11: byte a byte los de entonces."""
         import hashlib

@@ -14,7 +14,7 @@ from arx.modules.bpflsm import (  # noqa: F401
     _tree_granted, add_imm, and_imm, assemble, atomic_add_dw, call, div_imm, exit_, ld_map_fd, ldx_dw, ldx_w, mov_imm,
     mov_reg, one_target, rsh_imm, st_dw, st_w, stx_dw, stx_w, tree_code_program, tree_rename_program, tree_trunc_program,
     tree_unlink_program)
-from arx.modules.bpflsm import SEC_PROGRAMS, sec_open_program
+from arx.modules.bpflsm import SEC_PROGRAMS, sec_open_program, sec_prog_program
 from arx.modules.bpflsm import _sec_tail as _sec_tail_now
 from arx.modules.keepguard import ioctl_program as keep_ioctl_program
 
@@ -768,6 +768,11 @@ def _v_keep_ioctl_370642dc(off: dict, m: dict) -> bytes:
     return keep_ioctl_program(off, m, tables=False)
 
 
+def _v_prog_d3b0add4(off: dict, m: dict) -> bytes:
+    """El que mira los programas de sysctl, hasta el esquema 15: abría uno que cambia lo que escriben los demás solo el gate."""
+    return sec_prog_program(off, m, looks=False)
+
+
 OLD_BUILDS = {
     "l_free": (_v_free_2c8f2019, _v_free_238f02b5,),
     "l_ptrace": (_v_ptrace_a2d824ca, _v_ptrace_7340bf5a,),
@@ -788,6 +793,7 @@ OLD_BUILDS = {
     "l_tree_link": (_v_tree_link_640cf1e5,),
     "l_tree_open": (_v_tree_open_69d08f6f,),
     "l_tree_setattr": (_v_tree_setattr_2ec722bf,),
+    "l_prog": (_v_prog_d3b0add4,),
     "l_keep_ioctl": (_v_keep_ioctl_370642dc,),
     "l_keep_ioctl32": (_v_keep_ioctl_370642dc,),
 }
@@ -861,5 +867,7 @@ def schema_11(link: str) -> tuple:
 
 
 # el de abrir cambió en el esquema 14: el de entonces sale del de los esquemas 12 y 13
-_SCHEMA_11 = {link: one_target()(_v_open_c21920dc if build is sec_open_program else build)
+# el de los programas de sysctl, en el 16
+_THEN = {sec_open_program: _v_open_c21920dc, sec_prog_program: _v_prog_d3b0add4}
+_SCHEMA_11 = {link: one_target()(_THEN.get(build, build))
               for _hook, link, build, _name in SEC_PROGRAMS if link in SCHEMA_11}
