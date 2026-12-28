@@ -17666,8 +17666,10 @@ def client_in_force(raw: dict) -> dict:
         if _in_force_cache["held_since"] is None:
             _in_force_cache["held_since"] = time.time()
         from arx.modules import service
-        if not _in_force_cache["told"] and os.path.exists(SOCK) and not service._in_package_script():
-            # sin socket aún (arrancando antes que el gate), o en el script del paquete, que lo paró él: calla
+        if not _in_force_cache["told"] and os.path.exists(SOCK) and not service._in_package_script() \
+                and not (os.environ.get("DPKG_HOOK_ACTION") and os.path.exists(UPGRADE_ACTIVE)):
+            # sin socket aún (arrancando antes que el gate), o en el script del paquete o el gancho de dpkg mientras Arx se
+            # actualiza (lo paró esa misma orden): calla
             _in_force_cache["told"] = True
             print(tr("⚠ Arx's gate does not answer and this process never had what it vouched: it goes on with the "
                      "configuration without what loosens"), file=sys.stderr, flush=True)

@@ -882,10 +882,11 @@ except ImportError as e:
         from arx.modules import gate, gate_cli, gaterelay, sysctls
         seen = []
         with mock.patch.object(gaterelay, "hold_archive", lambda: seen.append("archivo")), \
-                mock.patch.object(sysctls, "keep", lambda: None), \
+                mock.patch.dict(selfprotect._in_force_cache, {"told": False}), \
+                mock.patch.object(sysctls, "keep", lambda: seen.append(selfprotect._in_force_cache["told"])), \
                 mock.patch.object(gate, "run_service", lambda: seen.append("gate") or 0):
             self.assertEqual(gate_cli.run(SimpleNamespace(gate_cmd="run")), 0)
-        self.assertEqual(seen, ["archivo", "gate"])
+        self.assertEqual(seen, ["archivo", True, "gate"], "sabe que es él quien arranca antes de leer la configuración")
 
 
 class ElPermisoConElGateDeAntes(unittest.TestCase):

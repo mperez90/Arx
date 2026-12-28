@@ -441,6 +441,20 @@ class WithNothingVouchedOneFixedNotice(unittest.TestCase):
                 self.assertEqual(out.call_count, said)
                 self.assertTrue(selfprotect.held_back(), "lo que se puede usar no cambia")
 
+    def test_the_dpkg_hook_does_not_say_it_while_arx_is_being_upgraded(self):
+        real = selfprotect.os.path.exists
+        for hook, upgrading, said in ((True, True, 0), (True, False, 1), (False, True, 1)):
+            with self.subTest(hook=hook, upgrading=upgrading), \
+                    mock.patch.dict(selfprotect._in_force_cache, {"told": False}), \
+                    mock.patch.dict(os.environ, {"DPKG_HOOK_ACTION": "configure"} if hook else {}), \
+                    mock.patch.object(selfprotect, "_vouched_now", lambda: None), \
+                    mock.patch.object(selfprotect.os.path, "exists",
+                                      lambda p, u=upgrading: u if p == selfprotect.UPGRADE_ACTIVE else True), \
+                    mock.patch("builtins.print") as out:
+                selfprotect.client_in_force({})
+                self.assertEqual(out.call_count, said)
+        self.assertIs(selfprotect.os.path.exists, real)
+
     def test_only_the_destinations_of_the_file(self):
         got = selfprotect.held_notice_cfg({"notify": {"telegram_chat_id": 5, "webhook_url": "https://x.example/h",
                                                       "telegram_api": "https://otro.example", "min_sev": "low"}})

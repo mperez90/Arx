@@ -165,6 +165,11 @@ def run(args: argparse.Namespace) -> int:
         except Exception as err:  # noqa: BLE001 - el gate arranca igual
             vitals.swallowed("gate_cli.run", err)
         try:
+            from arx.modules import selfprotect
+            selfprotect.own_gate_starts()   # antes de leer la configuración: quien no contesta aún es él mismo
+        except Exception as err:  # noqa: BLE001 - el gate arranca igual
+            vitals.swallowed("gate_cli.run", err)
+        try:
             sysctls.keep()   # antes de abrir sus grupos: con un límite por debajo de lo que necesita, el núcleo no se los da
         except Exception as err:  # noqa: BLE001 - el gate arranca igual
             vitals.swallowed("gate_cli.run", err)

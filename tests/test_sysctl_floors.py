@@ -15,7 +15,7 @@ from unittest import mock  # noqa: E402
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
 from arx import config  # noqa: E402
-from arx.modules import attack, cfgsem, events, gate, gate_cli, guard, integrity, intrusion, procsys, sysctls, tamper  # noqa: E402
+from arx.modules import attack, cfgsem, events, gate, gate_cli, guard, integrity, intrusion, procsys, selfprotect, sysctls, tamper  # noqa: E402
 
 FINE = {k: str(to or least * 8) for k, (least, to, _w) in sysctls.FLOORS.items()}
 
@@ -28,6 +28,7 @@ class Host(unittest.TestCase):
         self.addCleanup(shutil.rmtree, self.dir, True)
         self.proc, self.wrote, self.refuse = os.path.join(self.dir, "proc"), [], None
         for p in (mock.patch.dict(os.environ, {f"ARX_{x}_DIR": os.path.join(self.dir, x.lower()) for x in ("STATE", "CONFIG", "RUN")}),
+                  mock.patch.dict(selfprotect._in_force_cache, {"told": False}),
                   mock.patch.object(tamper, "PROC_SYS", self.proc), mock.patch.object(procsys, "write", self.write),
                   mock.patch.object(sysctls, "CONF_DIRS", tuple(os.path.join(self.dir, d) for d in ("etc", "run", "local", "usr"))),
                   mock.patch.object(sysctls, "CONF_LAST", os.path.join(self.dir, "sysctl.conf"))):
