@@ -231,7 +231,7 @@ class WhoAsks(unittest.TestCase):
         """La marca de preguntar va aparte de las clases a las que se niega."""
         code = b.assemble([b.mov_reg(6, 1), *kshield.filter_memexec(OFF, FDS), b.ldx_dw(0, 10, kshield.P), b.exit_(),
                            "allow", b.mov_imm(0, 0), b.exit_()])
-        deny = kshield.C_SERVICE | kshield.C_NONADMIN
+        deny = kshield.C_SERVICE | kshield.C_NONADMIN | kshield.C_UNPROVEN
         self.assertEqual(machine().run(code), deny | kshield.PX_ASK)
         self.assertEqual(machine(sealed=0).run(code), deny)
         self.assertEqual(kshield.PX_ASK & (deny | kshield.PX_EXEMPT | 0xFF), 0)

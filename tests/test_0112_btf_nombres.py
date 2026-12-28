@@ -24,6 +24,8 @@ FUNCS = {"bpf_lsm_file_permission": ["file", "mask"], "bpf_lsm_file_open": ["fil
          "bpf_lsm_mmap_file": ["file", "reqprot", "prot", "flags"],
          "bpf_lsm_inode_rename": ["old_dir", "old_dentry", "new_dir", "new_dentry"],
          "bpf_lsm_bprm_check_security": ["bprm"], "bpf_lsm_cred_prepare": ["new", "old", "gfp"],
+         "security_vm_enough_memory_mm": ["mm", "pages"],
+         "bpf_lsm_file_mprotect": ["vma", "reqprot", "prot"],
          "bpf_lsm_task_fix_setuid": ["new", "old", "flags"], "bpf_lsm_task_fix_setgid": ["new", "old", "flags"],
          "bpf_lsm_task_fix_setgroups": ["new", "old"], "bpf_lsm_ptrace_access_check": ["child", "mode"],
          "bpf_lsm_file_ioctl": ["file", "cmd", "arg"], "bpf_lsm_unix_stream_connect": ["sock", "other", "newsk"],

@@ -2212,7 +2212,19 @@ def _accepted_scripts(unit: str, st: dict | None = None) -> set:
         table = _HOT_DISK.get("scripts") or {}
     else:
         table = st.get("writable_scripts") or {}
-    return set(table.get(_script_unit(unit)) or ())
+    from arx.modules import unitpowers
+    level = unitpowers.stable(unitpowers.second_level(unit))
+    return set(table.get(_script_unit(unit)) or ()) | set(table.get(f"unit:{level}") or () if level else ())
+
+
+def accept_power(unit: str, interp: str) -> bool:
+    """Lo mismo, aceptado en el aviso del núcleo (unitpowers), que nombra la unidad y no su ruta."""
+    with config.locked("profiles"):
+        st = load()
+        table = st.setdefault("writable_scripts", {})
+        table[f"unit:{unit}"] = sorted(set(table.get(f"unit:{unit}") or ()) | {interp})[:MAX_WRITABLE_SCRIPTS]
+        _save(st)
+    return True
 
 
 def accept_writable_script(item: str) -> bool:
@@ -2275,7 +2287,9 @@ def hot_verdict(ev: dict) -> str | None:
     unit = ev.get("unit") or ""
     if script := execwatch.writable_script(ev):
         ev["script"] = script
-        if _hot_writable_script(ev):
+        from arx.modules import unitpowers
+        if _hot_writable_script(ev) and unitpowers.decides(ev) is False:   # None: ya terminó, no hay nada que parar
+            unitpowers.tell(ev, "profile")
             return "tmp_script"
         ev.pop("script", None)
     s = _HOT.get(unit)
@@ -2427,6 +2441,7 @@ def _writable_script_known(s: dict | None, ev: dict, now: datetime, cfg: dict) -
 # W12: lo que `setcap` lanzado por un servicio deja en un fichero se mira en el barrido, no en el recorrido de cada
 # hora (que además solo veía los directorios de binarios). Lo que aún corre espera al barrido siguiente.
 _CAPS_PENDING: list = []
+_SCRIPT_WAIT: collections.deque = collections.deque(maxlen=256)   # guiones de procesos ya terminados, un barrido
 CAPS_PENDING_MAX = 32
 
 
@@ -2499,7 +2514,7 @@ def _note_authorized_script(ev: dict) -> None:
 
 def _exec_events(subjects: dict, now: datetime, cfg: dict, st: dict | None = None) -> list[dict]:
     """Aprende lo que lanza cada servicio mientras se le observa; después, lo nuevo se aísla y se avisa."""
-    from arx.modules import execwatch
+    from arx.modules import execwatch, unitpowers
     findings = []
     akc = (st if st is not None else {}).setdefault("sshd_akc", {"unit": "sshd-keys-command", "status": "watching"})
     akc_phase = _phase(akc, "akc", now, cfg)  # su propia ventana, desde el primer barrido
@@ -2515,8 +2530,10 @@ def _exec_events(subjects: dict, now: datetime, cfg: dict, st: dict | None = Non
                       (x := subjects.get(path)) is not None and _exec_phase(x, now, cfg) == "learn")
     except Exception as _err:  # noqa: BLE001
         vitals.swallowed("profile._exec_events", _err)
-    for ev in drained:
-        for path in _setcap_targets(ev):
+    waited = list(_SCRIPT_WAIT)
+    _SCRIPT_WAIT.clear()
+    for ev in waited + list(drained):
+        for path in _setcap_targets(ev) if not ev.get("waited") else ():
             if len(_CAPS_PENDING) < CAPS_PENDING_MAX:
                 _CAPS_PENDING.append((path, ev["pid"], ev["start"], ev["exe"], ev["unit"]))
         if ev.get("handled_hot"):  # el vigilante ya lo registró en caliente (B45): no contarlo dos veces
@@ -2544,7 +2561,15 @@ def _exec_events(subjects: dict, now: datetime, cfg: dict, st: dict | None = Non
             why = None if s and _exec_known(s, ev, set(s.get("execs") or [])) else "webshell"
         elif (script := ev.get("script") or execwatch.writable_script(ev)) and \
                 not _writable_script_known(_scripts_of(ev["unit"], s), _with_script(ev, script), now, cfg):
-            why = "tmp_script"
+            why = "tmp_script" if not unitpowers.told(ev, "kernel") else None
+            decided = unitpowers.decides(ev) if why else None
+            if why and decided is None and not ev.get("waited"):   # ya terminó: si lo negó el núcleo, su registro llega
+                ev.update(waited=True, script=script)
+                _SCRIPT_WAIT.append(ev)
+                continue
+            why = None if decided else why
+            if why:
+                unitpowers.tell(ev, "profile")
         else:
             why = None
         if ev.get("script_authorized"):

@@ -49,11 +49,15 @@ OFF = {"hooks": {h: i for i, h in enumerate(kguard.HOOKS, 1)}, "loginuid": 2000,
        "arg": {"setuid": {"new": 0, "old": 1}, "setgid": {"new": 0, "old": 1}, "setgroups": {"new": 0, "old": 1},
                "ptrace": {"child": 0, "mode": 1}, "blk": {"file": 0}, "blkpg": {"file": 0, "cmd": 1},
                "agent": {"other": 1}, "userns": {}, "memexec": {"bprm": 0}, "mmapx": {"file": 0, "prot": 2, "flags": 3},
-               "memopen": {"file": 0}, "credexec": {"old": 1}, "memdev": {"what": 0}}}
+               "memopen": {"file": 0}, "credexec": {"old": 1}, "memdev": {"what": 0}, "mprot": {"vma": 0, "prot": 2},
+               "heapx": {}},
+       "cgroups": 2400, "dfl_cgrp": 136, "cg_level": 200, "cg_self": 0, "cg_ancestors": 1200, "css_parent": 56, "cg_kn": 240,
+       "kn_name": 16, "arg_start": 360, "arg_end": 368, "vma_anon": 104, "vma_flags": 32, "vma_file": 136, "task_files": 2880,
+       "files_fdt": 32, "fdt_fd": 8, "fdt_max": 0, "fdt_cloexec": 16, "personality": 1108, "task_nameidata": 3000, "nd_name": 200, "filename_name": 0}
 NAMES = ("state", "seq", "admins", "victims", "mounted", "log", "marked", "nonadmins", "sessions", "fcaps", "userns",
          "slices", "sgids", "exempt", "hashes", "anon_ok", "swapdevs", "arxid", "agents", "credexp", "shield_state",
          "holds", "ctrs", "escapes", "esc_seq", "lineage_state", "suid_ok", "suid_aux", "copies", "copies_beat",
-         "copies_ring")
+         "copies_ring", "powers", "unit_names", "script_buf", "script_opts", "unproven")
 FDS = {k: n for n, k in enumerate(NAMES, 3)}
 
 
@@ -1099,6 +1103,7 @@ class SecondVerification(unittest.TestCase):
         with mock.patch.object(kshield, "find_tools", side_effect=lambda names: ["/usr/bin/bpftrace"]
                                if "bpftrace" in names else ["/usr/local/bin/kexec"] if "kexec" in names else []), \
                 mock.patch.object(kshield, "engine_runtimes", return_value=[]), \
+                mock.patch.object(kshield.unitpowers, "interpreters", return_value={}), \
                 mock.patch.object(kshield, "verified_files", return_value=frozenset({"/usr/bin/bpftrace"})):
             got = kshield.exempt_paths()
         self.assertEqual(got, {"/usr/bin/bpftrace": kshield.X_BPFREAD})   # el kexec copiado, no

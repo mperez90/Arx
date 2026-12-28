@@ -172,7 +172,11 @@ def watch_spec(include_dpkg: bool = True) -> dict[str, frozenset | None]:
 def watch_files() -> list[str]:
     """Los ficheros de la integridad que existen ahora (para vigilarlos también por inodo)."""
     from arx.modules import integrity
-    return sorted({p for paths in integrity.groups().values() for p in paths if os.path.lexists(p)})
+    from arx import config
+    from arx.modules import unitpowers
+    accepted = str(config.state_dir() / unitpowers.MARK)      # lo aceptado llega al núcleo sin esperar al barrido
+    return sorted({p for paths in integrity.groups().values() for p in paths if os.path.lexists(p)}
+                  | ({accepted} if os.path.lexists(accepted) else set()))
 
 
 def integrity_watch_paths() -> list[str]:

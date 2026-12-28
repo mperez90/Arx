@@ -23,6 +23,10 @@ LABEL="snap_demo_end"
 """
 
 
+def setUpModule():
+    unittest.addModuleCleanup(os.umask, os.umask(0o022))   # lo que el grupo pueda escribir no se lee (umask 0002)
+
+
 class RootOs:
     """`os`, con los ficheros de la prueba como si fueran de root."""
 

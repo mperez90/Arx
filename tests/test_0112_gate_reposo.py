@@ -350,7 +350,8 @@ class WhatTheGateReadsAgain(unittest.TestCase):
                 mock.patch.object(kshield, "find_tools", lambda names: [p for p in tools if os.path.basename(p) in names]), \
                 mock.patch.object(kshield, "verified_files", frozenset), mock.patch.object(kshield, "RUNTIME_GLOBS", ()), \
                 mock.patch.object(kshield, "RUNTIME_CONFIGS", ()), mock.patch.object(kshield, "runtime_hashes", lambda paths: set(paths)), \
-                mock.patch.object(kshield, "swap_devices", set), mock.patch.object(kshield, "arx_ids", set):
+                mock.patch.object(kshield, "swap_devices", set), mock.patch.object(kshield, "arx_ids", set), \
+                mock.patch.object(kshield.unitpowers, "interpreters", dict):
             self.assertEqual(sorted(sh.refresh()), sorted(tools))
             self.assertEqual((read.call_count, walk.call_count), (1, 1))
             self.assertFalse(sh.stale())

@@ -540,7 +540,7 @@ class TheWeek(unittest.TestCase):
 
 class TheExecutables(unittest.TestCase):
     def test_each_list(self):
-        from arx.modules import procid
+        from arx.modules import procid, unitpowers
         d = os.path.realpath(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, d)
         for n in ("smartctl", "hdparm", "sgdisk", "dd", "runc"):
@@ -548,7 +548,7 @@ class TheExecutables(unittest.TestCase):
                 pass
         with mock.patch.object(kshield, "TOOL_DIRS", (d,)), mock.patch.object(procid, "trusted_file", lambda p: p != "/tmp/x" or None), \
                 mock.patch.object(kshield, "verified_files", frozenset), mock.patch.object(kshield, "engine_runtimes", lambda comms=(): []), \
-                mock.patch.object(kshield, "engine_owned", lambda e: frozenset()):
+                mock.patch.object(kshield, "engine_owned", lambda e: frozenset()), mock.patch.object(unitpowers, "interpreters", dict):
             named, more = kshield.exempt_sets({f"{d}/dd": kshield.X_DISK | 1 << 20, "/tmp/x": kshield.X_DISK, f"{d}/runc": kshield.X_DISK})
             self.assertEqual(named, {f"{d}/smartctl": kshield.X_SWAP | kshield.X_DISK, f"{d}/hdparm": kshield.X_SWAP,
                                      f"{d}/sgdisk": kshield.X_DISK, f"{d}/runc": kshield.X_RUNTIME})

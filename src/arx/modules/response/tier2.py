@@ -517,10 +517,10 @@ def accept(fp: str, scope: str | None = None, by: str = "human") -> str | None:
     e = findings_store.load_findings().get(fp)
     if not e or not e.get("set"):
         return None
-    if e["set"] in ("gate_habit", "past_root", "risk_story") and by == "ai":   # lo que ejecuta un servicio desde un sitio escribible, y
+    if e["set"] in ("gate_habit", "past_root", "risk_story", "unit_powers", "unit_scripts") and by == "ai":   # lo que ejecuta un servicio desde un sitio escribible, y
         # lo que ya corría como root, lo acepta una persona
         return None
-    from arx.modules import gate, riskbook, trust
+    from arx.modules import gate, riskbook, trust, unitpowers
     accepted = (profile.accept(e["item"]) if e["set"] == "egress_profile"
                 else gate.accept_habit(e["item"]) if e["set"] == "gate_habit"
                 else profile.accept_exec(e["item"], scope) if e["set"] == "unexpected_exec"
@@ -530,6 +530,7 @@ def accept(fp: str, scope: str | None = None, by: str = "human") -> str | None:
                 else profile.accept_writable_script(e["item"]) if e["set"] == "writable_script"
                 else trust.accept(e["item"]) if e["set"] == "untrusted_update"
                 else riskbook.accept_story(e["item"], by) if e["set"] == "risk_story"
+                else unitpowers.accept(e["item"]) if e["set"] in ("unit_powers", "unit_scripts")
                 else baseline.accept(e["set"], e["item"]))
     if not accepted:
         return tr("Could not update the baseline (does it exist and contain that set?).")

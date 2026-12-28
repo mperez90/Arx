@@ -169,6 +169,7 @@ BY_KIND: dict[str, tuple[str, ...]] = {
     "reverse_shell": ("T1059.004",),
     "webshell_file": ("T1505.003",),
     "fileless_exec": ("T1620",),
+    "unit_power": ("T1620", "T1059", "T1574.006"),   # 0.1.3: lo que un servicio no había hecho nunca
     "past_root": ("T1543.002", "T1554", "T1620"),    # 0.1.3: programas de root de antes de Arx, sin paquete, cambiados o en memoria
     "ptrace_attach": ("T1055.008",),
     "injected_library": ("T1574.006",),

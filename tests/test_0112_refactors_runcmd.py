@@ -48,6 +48,10 @@ LAUNCHERS = {("subprocess", a) for a in ("run", "Popen", "call", "check_call", "
                          "execvp", "execvpe", "execl", "execle", "execlp", "execlpe")}
 
 
+def setUpModule():
+    unittest.addModuleCleanup(os.umask, os.umask(0o022))   # lo que el grupo pueda escribir no se lee (umask 0002)
+
+
 def _trees():
     for path in sorted(glob.glob(os.path.join(SRC, "**", "*.py"), recursive=True)):
         with open(path, encoding="utf-8") as f:

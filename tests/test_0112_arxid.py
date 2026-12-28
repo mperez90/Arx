@@ -348,6 +348,7 @@ class TheGateKnowsArx(Machine):
         self.assertEqual(self.shield.arxid, {me})
         made = []
         with mock.patch.object(bpflsm, "map_create", lambda *a: len(made) or 5), \
+                mock.patch.object(bpflsm, "map_update", lambda *a: None), \
                 mock.patch.object(bpflsm, "sync_ident", lambda fd, want, have: made.append(want) or set(want)):
             sh = kshield.ShieldMaps()
         self.addCleanup(sh.release)

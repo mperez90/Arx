@@ -493,9 +493,31 @@ def _by_doas(name: str, groups: set[str] | None) -> bool | None:
     return verdict
 
 
+_apart = threading.local()
+
+
+def let_others_run() -> None:
+    """Las preguntas de este hilo a NSS dejan correr a los demás mientras espera (os.getgrouplist no: con un directorio que
+    tarda, se paraba el proceso entero)."""
+    _apart.v = True
+
+
+def _grouplist(name: str, gid: int) -> list[int]:
+    """getgrouplist(3) por ctypes, que suelta el intérprete durante la llamada."""
+    import ctypes
+    call = ctypes.CDLL(None, use_errno=True).getgrouplist
+    size = 64
+    while size <= 1 << 16:
+        buf, n = (ctypes.c_uint32 * size)(), ctypes.c_int(size)
+        if call(os.fsencode(name), ctypes.c_uint32(gid), buf, ctypes.byref(n)) >= 0:
+            return list(buf[:n.value])
+        size = max(size * 2, n.value)
+    raise OSError(0, "too many groups")
+
+
 def _groups_of(name: str, gid: int) -> set[int] | None:
     try:
-        return set(os.getgrouplist(name, gid))
+        return set(_grouplist(name, gid) if getattr(_apart, "v", False) else os.getgrouplist(name, gid))
     except (OSError, KeyError, AttributeError):
         return None
 
@@ -514,13 +536,17 @@ def _group_names(name: str, gid: int | None) -> set[str] | None:
     return names
 
 
+def admin_gids() -> set[int]:
+    """Los gid de los grupos que administran (sudo, wheel, admin, el de pam_wheel), según NSS."""
+    return {g for g in (_gid(n) for n in (*ADMIN_GROUPS, *pam_wheel_groups())) if g is not None}
+
+
 def _by_groups(name: str, gid: int | None) -> bool | None:
     """Sus grupos (sudo, wheel, admin, el de pam_wheel). None si no se pueden saber."""
     groups = _groups_of(name, gid) if gid is not None else None
     if groups is None:
         return None
-    wanted = {g for g in (_gid(n) for n in (*ADMIN_GROUPS, *pam_wheel_groups())) if g is not None}
-    return bool(groups & wanted)
+    return bool(groups & admin_gids())
 
 
 _SUDO_TAGS = re.compile(r"^(NO)?(PASSWD|EXEC|SETENV|LOG_INPUT|LOG_OUTPUT|MAIL|FOLLOW|INTERCEPT|NOINTERCEPT|CWD|CHROOT"

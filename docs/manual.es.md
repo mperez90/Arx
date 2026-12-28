@@ -3072,6 +3072,13 @@ razón o un ayudante de PAM que sudo lanza antes de autorizar nunca promocionan 
 lo es dentro de su propia sesión (su user-<uid>.slice); un servicio que escribe un uid de inicio de sesión sigue siendo
 un servicio.
 
+Cuando el directorio (sssd, LDAP) no contesta, entrar no espera a Arx: la respuesta se busca aparte y, hasta que llega,
+la cuenta vale lo último que se supo de ella, o como administradora si su propia sesión lleva un grupo de
+administración. Pasado un minuto, a una cuenta de la que nunca se ha podido saber nada se le niega solo lo que no hace
+ninguna cuenta que no administra (código en memoria sin fichero, un setuid propio); conserva su entrada, sus programas
+y `sudo`, y deja de aplicarse en cuanto el directorio contesta. Mientras no se conozca ningún administrador en el
+equipo, por esto no se niega nada a nadie.
+
 **Salida de emergencia.** Si el núcleo niega algo legítimo, abre la ventana con una cuenta de Arx y aflójalo:
 `sudo arx protect modules unlock` y después `sudo arx config set kernel.guard observe` (lo apunta todo y no niega
 nada) u `off`. Editar config.json como root no lo afloja: el gate mantiene el modo más duro y avisa del intento.
@@ -3099,6 +3106,7 @@ Con el LSM bpf y `kernel.guard: enforce`, el propio núcleo niega además, en la
 | | Sesión de quien no administra | Servicio | Sesión de administración |
 |---|---|---|---|
 | Ejecutar un fichero sin nombre (memfd, `O_TMPFILE`, un borrado de /dev/shm), también con `ld.so /proc/self/fd/N`, y escribir la propia `/proc/self/mem` | **Negado** y parado | **Negado** y parado | Apuntado |
+| Un intérprete que lee su programa de un fichero sin nombre (`python3 /proc/self/fd/3`); las tuberías y `-c` no se tocan | **Negado** | **Negado** | Se anota |
 | Un programa set-uid de root que corre para otra cuenta y carga código que puede escribir alguien que no es root (PwnKit, Looney Tunables, `sudo --chroot`) | **Negado** | **Negado** | **Negado** |
 | Una credencial de root que no dio ningún camino legítimo (DirtyCred, el `commit_creds` de un exploit) | **Negado** y parado | **Negado** (a sshd, systemd y journald no se les para nunca) | **Negado** |
 | `/proc/kcore` | **Negado** | **Negado** | Con la autoprotección puesta, **negado** sin una ventana abierta; si no, apuntado |
@@ -3120,6 +3128,19 @@ nombre solo vale para un fichero de un paquete que está como lo instaló (una c
 y ninguna excepción ayuda a una sesión que no administra. Cualquier otro servicio que lo haga se aprende mientras
 madura la base (un programa de los directorios del sistema) o con `arx accept`; lo mismo un programa set-uid y una
 biblioteca que deba cargar.
+
+**Lo que hace cada servicio (desde 0.1.3).** Tres cosas poco comunes se aprenden por servicio y programa: que un intérprete
+que no genera código por su cuenta convierta memoria en código (`execmem`), que un intérprete lea su programa de un fichero
+que puede escribir alguien que no es root (`scriptw`) y que un programa cargue una biblioteca así (`libw`). Mientras madura
+la base (siete días, para cada una de las tres) Arx solo toma nota; lo que hizo cada servicio se guarda por el nombre de su
+unidad (las instancias de una plantilla lo comparten) y la ruta de su programa, así que vale tras reiniciar y tras actualizar
+el paquete. Después, algo nuevo es un hallazgo `unit_power` y, con `kernel.guard: enforce`, se niega, solo a un servicio
+que ya se terminó de observar y al que Arx ya vio arrancar entero, y nunca mientras se instala un paquete o con una ventana de
+mantenimiento abierta. Lo que un servicio ya tenía cargado cuando arrancó Arx se lee de su memoria y se aprende igual.
+`arx accept` lo añade a ese servicio y vale en segundos (si ya se le había negado algo, hay que volver a arrancarlo). Java, Node.js, .NET, LuaJIT, PyPy, Ruby con YJIT y PHP con
+`opcache.jit` generan código como parte de su trabajo, así que su memoria no se mira. Lo que ejecutan cron y at es de cada
+cuenta y nunca se niega; un guion que puede cambiar una cuenta distinta de la que lo ejecuta es un hallazgo `unit_power` bajo,
+uno por guion, y `arx accept` lo deja como conocido.
 
 **Linaje.** Dos marcas que el núcleo pasa a cada hijo antes de que corra, sin el LSM bpf (basta con BTF): la de un
 proceso que Arx va a retener, para que lo que lance en el microsegundo antes de su celda congelada (también con doble

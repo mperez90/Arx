@@ -165,6 +165,15 @@ def program(path: str, wait: bool = True) -> snapseal.Seller | bool | None:
     return image(at.snap, at.rev, wait) if mounted(at.snap, at.rev, at.site) else False
 
 
+def summed(path: str) -> bool:
+    """¿Terminó la suma del snap de ese programa? Lo que dijo program() es entonces la respuesta, y no un plazo agotado."""
+    at = place(path)
+    if at is None or not mounted(at.snap, at.rev, at.site):
+        return False
+    with _lock:
+        return (at.snap, at.rev) in _done
+
+
 def of_pid(pid: int, wait: bool = True) -> snapseal.Seller | bool | None:
     """De quién es el snap del que sale el programa de ese proceso, se vea en la ruta que se vea: dentro de su caja,
     /usr/bin/python3 es el de su snap base."""

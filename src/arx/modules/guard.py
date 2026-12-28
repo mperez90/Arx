@@ -1085,6 +1085,25 @@ def _adopt_unit(f: dict) -> bool:
         return False
 
 
+def _adopt_power(f: dict, base: dict) -> bool:
+    """Lo poco común que hace un servicio mientras se aprende (unitpowers): queda aprendido para esa unidad y ese programa."""
+    from arx.modules import unitpowers
+    if not unitpowers.learning(base, f):
+        return False
+    try:
+        if f.get("item") and not baseline.accept(f["set"], f["item"]):
+            return False
+        if f.get("set") == unitpowers.SET and f.get("item"):
+            unitpowers.keep_key(f["item"])
+        response.record({"kind": "adopted_while_maturing", "sev": "info",
+                         "detail": tr("new {kind} adopted while the baseline matures: {item}", kind=f.get("kind"),
+                                      item=f.get("item") or f.get("detail"))})
+        return True
+    except Exception as err:  # noqa: BLE001
+        vitals.swallowed("guard._adopt_power", err)
+        return False
+
+
 def _maturation_step(findings: list[dict], base: dict) -> list[dict]:
     """Adopta lo «ok» (info, al resumen diario), RETIENE lo «pending» (postponed, vuelve otro barrido), deja
     pasar («no») el resto para que alerte. Un fallo nunca convierte un hallazgo en no-hallazgo."""
@@ -1094,7 +1113,7 @@ def _maturation_step(findings: list[dict], base: dict) -> list[dict]:
     kept = []
     learning = not (base.get("meta") or {}).get("sealed") or baseline.in_maturation(base)
     for f in findings:
-        if learning and (_adopt_kernel_exempt(f) or _adopt_unit(f)):
+        if learning and (_adopt_kernel_exempt(f) or _adopt_unit(f)) or _adopt_power(f, base):
             continue
         try:
             d = maturation_decision(f, base)
@@ -3813,6 +3832,8 @@ def run(once: bool = False, interval: int = 30, chat: bool = False, enforce: boo
         fmode = filewatch.status()["mode"]
         print(tr("  sensitive files: {mode}", mode=tr("arx-gate (a separate process holds the open; the guard never "
                                                        "does)") if fmode == "gate" else tr(fmode)))
+        from arx.modules import unitpowers
+        _quietly(unitpowers.mark, None)
         _events[0] = _quietly(lambda: events.start(_wakeup), None)
         print(tr("  new listeners (TCP and UDP): {mode}", mode=tr("every {s} s, from the kernel",
                                                                    s=int(portwatch.PORTWATCH_S))

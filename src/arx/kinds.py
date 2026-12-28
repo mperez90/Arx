@@ -427,6 +427,8 @@ _PLANS: dict[str, tuple[int, str, bool, str]] = {
     "web_memory_code": (0, N_("log and alert"), True,
                         N_("restarting the service clears the code and the evidence with it: keep a copy of the process "
                            "first")),
+    "unit_power": (0, N_("log and alert, and refuse it when the kernel shield is on and the service is already known"), True,
+                   N_("only you know whether the service changed: accepting it adds it to that service alone")),
     # 0.1.3 · B50 (libro de accesos): dos fuentes sanas que no cuadran sobre un acceso por SSH
     "access_key_unknown": (0, N_("log and alert"), True,
                            N_("closing a login that sshd accepted could lock you out: look at the session first")),

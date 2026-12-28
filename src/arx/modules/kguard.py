@@ -25,7 +25,10 @@ que la lista de «no administra»); una cuenta comprobada que no administra; una
 user-<uid>.slice; un loginuid que no se sabe clasificar solo es «desconocido» dentro de su propia slice (fuera, un
 servicio que escribió un loginuid). Quién administra lo pone el gate en mapas del núcleo, sin fichero que root pueda
 editar: lo que sabe él mismo sin lanzar nada (uid 0, grupos por NSS, doas, pam_wheel) y lo que le dice el guardián
-por su socket, que sí puede preguntar a sudo (Accounts; revisión 0.1.2, gatefix). Lo desconocido nunca se niega. Sin el LSM `bpf`
+por su socket, que sí puede preguntar a sudo (Accounts; revisión 0.1.2, gatefix). A lo desconocido no se le niega nada,
+salvo a una cuenta con sesión que siguió sin poder comprobarse (lastknown: ni lo último que se supo, ni los grupos de su
+sesión, ni un minuto después): a ella, solo lo que no hace ninguna cuenta que no administra (UNPROVEN_HOOKS: correr un
+programa que solo existe en memoria, escribir en su propia memoria de código y pedir ser root sin ser root). Sin el LSM `bpf`
 (Ubuntu sin `lsm=…,bpf`) o sin BTF no carga: quedan el conector (privwatch) y auditd. Sin bpf_get_current_task_btf
 (< 5.11) se carga sin loginuid y solo apunta; si el verificador rechaza la exención de fcaps, carga sin ella.
 """
@@ -45,7 +48,7 @@ import time
 from arx import memo, runcmd
 from arx.i18n import tr
 from arx.modules import bpflsm as b
-from arx.modules import sealedcopy, statsig
+from arx.modules import lastknown, sealedcopy, statsig, unitpowers
 from arx.textio import textlines
 
 HOOKS = {"setuid": "bpf_lsm_task_fix_setuid", "ptrace": "bpf_lsm_ptrace_access_check", "blk": "bpf_lsm_file_open",
@@ -63,7 +66,8 @@ KIND.update({h: _ks.HOOK_KIND[h] for h in _ks.HOOKS})
 KIND_NAME.update({v: k for k, v in _ks.KIND.items()})
 SHIELD_HOOKS = tuple(_ks.HOOKS)
 SUB_HOOK = {"memexec": "memexec", "memmap": "mmapx", "suidmap": "mmapx", "swapread": "memopen", "selfmem": "memopen",
-            "credforge": "memopen", "memdev": "memdev"}   # el tipo de registro → el programa que lo apunta
+            "credforge": "memopen", "memdev": "memdev", "execmem": "mmapx", "libw": "mmapx", "scriptw": "memopen",
+            "anonscript": "memopen"}   # el tipo de registro → el programa que lo apunta
 # Qué se niega en cada gancho (con la política en «enforce» y sabiendo quién administra): sesiones de quien no
 # administra siempre; servicios (sin loginuid) solo en setuid (un servicio no tiene por qué pasar a root con setuid)
 # Tercera ronda (punto 13): setgid/setgroups solo a sesiones COMPROBADAS que no administran (y solo hacia un grupo
@@ -93,10 +97,13 @@ VALUE = 104     # n, ktime, uid_gid, loginuid, cgroup de 2º nivel, a, b, decisi
 # user-<loginuid>.slice (un servicio no puede entrar en user.slice) o una sesión que se hizo root con un su/sudo/doas/
 # pkexec autenticado; «no administra» es lo COMPROBADO (o un proceso que escaló sin razón); sin loginuid, un servicio;
 # lo demás, desconocido: solo se apunta, nunca se niega ni se para.
-CLS_UNKNOWN, CLS_SERVICE, CLS_NONADMIN, CLS_ADMIN, CLS_UNIT = 0, 1, 2, 3, 4
+CLS_UNKNOWN, CLS_SERVICE, CLS_NONADMIN, CLS_ADMIN, CLS_UNIT, CLS_UNPROVEN = 0, 1, 2, 3, 4, 5
 # «unit» (solo en memdev, con la autoprotección puesta): lo que arrancó systemd desde una unidad que Arx no conoce
 CLASS_NAME = {CLS_UNKNOWN: "unknown", CLS_SERVICE: "service", CLS_NONADMIN: "nonadmin", CLS_ADMIN: "admin",
-              CLS_UNIT: "unit"}
+              CLS_UNIT: "unit", CLS_UNPROVEN: "unknown"}
+# «sin comprobar»: una desconocida de la que no se supo a tiempo (lastknown). Solo en estos ganchos, y en ellos solo lo que
+# no hace ninguna cuenta que no administra; en los demás sigue siendo desconocida
+UNPROVEN_HOOKS = ("setuid", "memexec", "mmapx", "memopen")
 POLL_S = 0.2
 # las víctimas de H5 (su comm del núcleo: 15 caracteres)
 VICTIMS = ("sshd", "sshd-session", "sshd-auth", "sudo", "sudo-rs", "su", "su-rs", "ssh-agent", "gpg-agent",
@@ -227,6 +234,7 @@ SIGSTOP = 19
 WRITES = {"setuid": (O_A, O_B), "setgid": (O_A, O_B), "setgroups": (O_A, O_B),
           "ptrace": (O_A, O_COMM2, O_COMM2 + 8), "blk": (O_A,), "agent": (O_A, O_B), "userns": (O_A, O_B),
           "blkpg": (O_A, O_B), **{h: (O_A, O_B, O_COMM2, O_COMM2 + 8) for h in SHIELD_HOOKS}}
+WRITES["memopen"] += (O_DEC,)     # de quién es el guion y sus permisos (unitpowers.script), encima de la decisión y la clase
 # Los sockets de un agente de SSH, por su nombre y el de su directorio (lo reconoce el núcleo al conectar):
 #   ssh-*/agent.<pid>   (ssh-agent y el reenvío de sshd)   ·  S.gpg-agent.ssh  ·  ssh-agent.socket (systemd)
 #   agent/s.*           (OpenSSH ≥ 10.1, ~/.ssh/agent)     ·  keyring/ssh y gcr/ssh (GNOME)
@@ -548,6 +556,10 @@ def program(hook: str, off: dict, fds: dict, task_btf: bool = True) -> bytes:
                 b.ldx_dw(3, 10, V + O_A), ("jeq_reg", 0, 3, "allow"),
                 "ag_session"]
     out += classify(fds, V + O_LU) if lu is not None else [b.mov_imm(9, CLS_UNKNOWN)]
+    if hook in UNPROVEN_HOOKS and lu is not None and "unproven" in fds:
+        out += [("jne_imm", 9, CLS_UNKNOWN, "proven"), b.ldx_dw(2, 10, V + O_LU), b.stx_w(10, 2, SCRATCH),
+                b.ld_map_fd(1, fds["unproven"]), b.mov_reg(2, 10), b.add_imm(2, SCRATCH), b.call(b.HELPER_MAP_LOOKUP),
+                ("jeq_imm", 0, 0, "proven"), b.mov_imm(9, CLS_UNPROVEN), "proven"]
     if hook == "memdev" and lu is not None and _ks._lock_ready(off, fds):
         out += _ks.lock_class(V + O_LU, 9, CLS_SERVICE, CLS_UNKNOWN, CLS_UNIT)
     if hook in _ks.FILTERS:
@@ -556,6 +568,9 @@ def program(hook: str, off: dict, fds: dict, task_btf: bool = True) -> bytes:
         out += [b.ldx_dw(1, 10, _ks.P), b.and_imm(1, _ks.PX_EXEMPT), ("jeq_imm", 1, 0, "px_no"),
                 *([("jne_imm", 9, CLS_NONADMIN, "allow")] if lu is not None else [("ja", "allow")]),
                 "px_no", *(_ks.copy_verdict(off, fds) if hook == "memexec" else [])]
+        if hook in unitpowers.HOOKS:   # un poder por unidad es cosa de servicios: lo de una sesión ni se apunta
+            out += [b.ldx_dw(1, 10, _ks.P), b.and_imm(1, _ks.PX_SVC), ("jeq_imm", 1, 0, "px_svc"),
+                    *([("jne_imm", 9, CLS_SERVICE, "allow")] if lu is not None else [("ja", "allow")]), "px_svc"]
     # revisión 0.1.2, S17: userns_create lo apunta todo (2100 unshare en 484 ms barrían el registro LRU antes de leerlo y
     # se llevaban lo apuntado de los demás ganchos): va a su propio mapa, por cuenta (uid) y no por proceso
     log = fds["userns"] if hook == "userns" and "userns" in fds else fds["log"]
@@ -586,7 +601,8 @@ def program(hook: str, off: dict, fds: dict, task_btf: bool = True) -> bytes:
             b.ldx_dw(2, 0, 0), b.and_imm(2, bit), ("jeq_imm", 2, 0, "record"),
         ]
         if DENY_SESSIONS[hook]:
-            out += [("jne_imm", 9, CLS_NONADMIN, "notsess"), b.mov_imm(7, 1), ("ja", "record"), "notsess"]
+            out += [*([("jeq_imm", 9, CLS_UNPROVEN, "sess")] if hook in UNPROVEN_HOOKS and "unproven" in fds else []),
+                    ("jne_imm", 9, CLS_NONADMIN, "notsess"), "sess", b.mov_imm(7, 1), ("ja", "record"), "notsess"]
         if DENY_SERVICES[hook]:
             out += [("jne_imm", 9, CLS_SERVICE, "record"), b.mov_imm(7, 1)]
     out += [
@@ -594,11 +610,19 @@ def program(hook: str, off: dict, fds: dict, task_btf: bool = True) -> bytes:
         *([("jne_imm", 7, DEC_DENY, "rec_dec"), b.mov_imm(1, DEC_KSTOP), ("ja", "rec_set"), "rec_dec",
            b.mov_reg(1, 7), "rec_set", b.mov_reg(2, 9), _lsh(2, 8), _or_reg(1, 2), b.stx_dw(10, 1, V + O_DEC)]
           if fds.get("_fentry") else
-          [b.mov_reg(1, 9), _lsh(1, 8), _or_reg(1, 7), b.stx_dw(10, 1, V + O_DEC)]),   # decisión | clase << 8
+          [b.mov_reg(1, 9), _lsh(1, 8), _or_reg(1, 7),
+           *([b.ldx_dw(2, 10, V + O_DEC), _or_reg(1, 2)] if hook == "memopen" else []),
+           b.stx_dw(10, 1, V + O_DEC)]),   # decisión | clase << 8
         b.ld_map_fd(1, log), b.mov_reg(2, 10), b.add_imm(2, KEY), b.call(b.HELPER_MAP_LOOKUP),
         b.mov_imm(1, 1),
         ("jeq_imm", 0, 0, "fresh"),
         b.ldx_dw(1, 0, O_N), b.add_imm(1, 1),
+        # de los guiones que lee un mismo programa, queda el primero: el suyo, y no los que carga después
+        *([b.ldx_w(2, 10, KEY + 4), ("jne_imm", 2, unitpowers.POWERS["scriptw"][1], "fresh"), ("jne_imm", 7, 0, "fresh"),
+           *(i for at in (O_BIRTH, O_B)
+             for i in (b.ldx_dw(2, 0, at), b.ldx_dw(3, 10, V + at), ("jne_reg", 2, 3, "fresh"))),
+           *(i for at in (O_A, O_COMM2, O_COMM2 + 8, O_DEC) for i in (b.ldx_dw(2, 0, at), b.stx_dw(10, 2, V + at)))]
+          if hook == "memopen" else []),
         "fresh",
         b.stx_dw(10, 1, V + O_N),
         b.ld_map_fd(1, log), b.mov_reg(2, 10), b.add_imm(2, KEY),
@@ -667,6 +691,9 @@ def decode(key: bytes, value: bytes) -> dict:
             **({"fcap": True} if (dec & 0xFF) == DEC_FCAP else {}),
             **({"kstopped": True} if (dec & 0xFF) == DEC_KSTOP else {}),
             "class": CLASS_NAME.get((dec >> 8) & 0xFF, "unknown"), "birth_ns": int(birth),
+            **({"unproven": True} if (dec >> 8) & 0xFF == CLS_UNPROVEN else {}),
+            **({"owner": int(dec >> 16 & 0xFFFFFFFF), "fmode": int(dec >> 48 & 0o7777)}
+               if KIND_NAME.get(k >> 32) == "scriptw" else {}),
             "comm": value[O_COMM:O_COMM + 16].split(b"\0", 1)[0].decode("utf-8", "replace"),
             "comm2": value[O_COMM2:O_COMM2 + 16].split(b"\0", 1)[0].decode("utf-8", "replace")}
 
@@ -791,12 +818,14 @@ class SessionMaps:
             self.admins_fd = self._map(4, 8, MAX_ADMINS, b"arx_kc_admins")
             self.sessions_fd = self._map(8, 4, 1024, b"arx_kc_sess")
             self.slices_fd = self._map(4, 8, MAX_ADMINS, b"arx_kc_slices")
+            self.unproven_fd = self._map(4, 4, MAX_ADMINS, b"arx_kc_unprov")
             self.fcaps_fd = self._map(24, 4, FCAPS_MAX, b"arx_kc_fcaps")   # L1-7: kshield.exe_key
         except BaseException:
             self.close()
             raise
         self.admins: dict[int, int] = {}
         self.nonadmins: set[int] = set()
+        self.unproven: set[int] = set()
         self.sessions: set[int] = set()
         self.marked: set[int] = set()
         self.fcaps: set[tuple[int, int]] = set()
@@ -809,7 +838,8 @@ class SessionMaps:
 
     def fds_dict(self) -> dict:
         return {"marked": self.marked_fd, "nonadmins": self.nonadmins_fd, "admins": self.admins_fd,
-                "sessions": self.sessions_fd, "fcaps": self.fcaps_fd, "slices": self.slices_fd}
+                "sessions": self.sessions_fd, "fcaps": self.fcaps_fd, "slices": self.slices_fd,
+                "unproven": self.unproven_fd}
 
     def set_fcaps(self, keys) -> None:
         """Las claves (kshield.exe_key: inodo, s_dev y ctime) de los programas con capacidades de fichero aprendidas
@@ -831,9 +861,9 @@ class SessionMaps:
                 b.map_update(self.slices_fd, struct.pack("<I", u), struct.pack("<Q", cg))
         self.slices = want
 
-    def set_accounts(self, admins: dict[int, int], nonadmins, slices: dict[int, int] | None = None) -> None:
+    def set_accounts(self, admins: dict[int, int], nonadmins, slices: dict[int, int] | None = None, unproven=()) -> None:
         """admins: uid → id del cgroup de su user-<uid>.slice (1 si no tiene sesión); nonadmins: los comprobados;
-        slices: las de todas las cuentas con sesión (si se dan)."""
+        slices: las de todas las cuentas con sesión (si se dan); unproven: las que siguen sin poder comprobarse."""
         if slices is not None:
             self.set_slices(slices)
         want = {int(u): int(cg) for u, cg in list(admins.items())[:MAX_ADMINS]}
@@ -845,6 +875,9 @@ class SessionMaps:
         self.admins = want
         self._set(self.nonadmins_fd, self.nonadmins, {int(u) for u in list(nonadmins)[:MAX_ADMINS]} - set(want), "<I")
         self.nonadmins = {int(u) for u in list(nonadmins)[:MAX_ADMINS]} - set(want)
+        lost = {int(u) for u in list(unproven)[:MAX_ADMINS]} - set(want) - self.nonadmins
+        self._set(self.unproven_fd, self.unproven, lost, "<I")
+        self.unproven = lost
 
     def set_sessions(self, cgroup_ids) -> None:
         want = {int(c) for c in list(cgroup_ids)[:1024] if c}
@@ -886,16 +919,22 @@ class Accounts:
     antes de un cambio de grupos: nunca se niega a quien quizá administra), y lo del guardián caduca a los TOLD_TTL_S
     sin noticias suyas (lo manda al menos cada minuto): un guardián parado no deja veredictos viejos en el núcleo. Lo
     que siga sin saberse no se vuelve a preguntar por tiempo: solo cuando cambia algo de lo que lo decide, llega lo
-    del guardián o caduca."""
+    del guardián o caduca.
+
+    0.1.3: con `past` (el gate), lo que nadie contesta se completa con lo último que se supo (lastknown): se vuelve a
+    mirar cada lastknown.AGAIN_S, `unproven` son las que siguen sin saberse, y a NSS, si no es solo de ficheros, le
+    pregunta un hilo aparte."""
     SOURCES = ("/etc/passwd", "/etc/group", "/etc/sudoers", "/etc/sudoers.d", "/etc/doas.conf", "/etc/pam.d/su")
 
-    def __init__(self, cgroup_root: str = b.CGROUP_ROOT, judge=None, local_only: bool = False):
+    def __init__(self, cgroup_root: str = b.CGROUP_ROOT, judge=None, local_only: bool = False, past=None):
         self.root = cgroup_root
         self.judge = judge or _account_is_admin
         self.local_only = local_only
         self.known: dict[int, bool | None] = {}
         self.sig = None
         self.seen: set[int] = set()
+        self.past, self.asker = past, None
+        self.unproven: set[int] = set()
         self.told: dict[int, bool] = {}           # lo que dijo el guardián: uid → administra
         self.watch = None            # la vigilancia de las sesiones del hilo que pregunta (SliceWatch)
         self.slices_kept: tuple[float, dict[int, int]] | None = None
@@ -932,6 +971,8 @@ class Accounts:
         with self._told_lock:
             if self._told_next is not None or (self.told and time.monotonic() - self._told_seen > TOLD_TTL_S):
                 return True
+        if self.asker is not None and self.asker.fresh:
+            return True                           # el hilo de NSS contestó
         return not self.seen <= self.known.keys() or (not self.local_only and None in self.known.values())
 
     def slices(self) -> dict[int, int]:
@@ -960,6 +1001,8 @@ class Accounts:
         if sig != self.sig:
             self.sig = sig
             self.known.clear()
+            if self.past is not None:
+                self.past.local.read()
             try:
                 from arx.modules import admins
                 admins.invalidate()
@@ -978,11 +1021,14 @@ class Accounts:
         changed = slices != getattr(self, "last_slices", None)
         self.last_slices = slices
         asked = self.__dict__.setdefault("asked", {})
-        asig = None
+        asig, end = None, time.monotonic() + lastknown.ASK_WAIT_S
         retry = None if self.local_only else UNKNOWN_RETRY_S
         for uid in set(slices) | {int(u) for u in extra if u is not None} | self.seen | set(self.told):
-            if uid in self.known and (self.known[uid] is not None or retry is None
-                                      or now - asked.get(uid, -1e9) < retry):
+            late = self.past is not None and uid in self.known and (
+                (self.asker is not None and uid in self.asker.fresh) or
+                (self.known[uid] is None and uid in slices and self.past.again(uid)))
+            if not late and uid in self.known and (self.known[uid] is not None or retry is None
+                                                   or now - asked.get(uid, -1e9) < retry):
                 continue
             asked[uid] = now
             if self.told.get(uid) is True:
@@ -995,7 +1041,8 @@ class Accounts:
                     if asig is None:
                         from arx.modules import admins
                         asig = admins.signature()
-                    value = (_account_is_admin(uid, sig=asig, block=True, use_sudo=False) if self.local_only
+                    value = self._from_nss(uid, asig, end) if self.past is not None and admins.network_sources() else \
+                            (_account_is_admin(uid, sig=asig, block=True, use_sudo=False) if self.local_only
                              else _account_is_admin(uid, sig=asig, block=False))
                 else:
                     value = self.judge(uid)
@@ -1005,11 +1052,32 @@ class Accounts:
                 changed = True
             self.known[uid] = value
         self.seen |= set(slices) | {int(u) for u in extra if u is not None}
+        known = self.known
+        if self.past is not None:
+            if self.asker is not None:
+                self.past.note_gids(self.asker.found)
+            known, before = self.past.settle(self.known, slices), (self.__dict__.get("settled"), self.unproven)
+            self.settled, self.unproven = known, self.past.unproven
+            changed = changed or before != (known, self.unproven)
+            self.past.save()
         # sin sesión abierta, 1 (ningún cgroup de nivel 2 tiene ese id): la cuenta administra pero ese proceso no está
         # en su slice, así que cuenta como servicio (un loginuid escrito por un servicio no lo hace administrador)
-        admins_ = {u: slices.get(u, 1) for u, yes in self.known.items() if yes}
-        nonadmins = {u for u, yes in self.known.items() if yes is False}
+        admins_ = {u: slices.get(u, 1) for u, yes in known.items() if yes}
+        nonadmins = {u for u, yes in known.items() if yes is False}
         return admins_, nonadmins, changed
+
+    def _from_nss(self, uid: int, sig: tuple, end: float) -> bool | None:
+        """Lo que dice NSS de una cuenta, preguntado en su hilo (lastknown.Asker): se le espera hasta `end`, y si no, su
+        respuesta la toma otra vuelta."""
+        from arx.modules import admins
+        if uid == 0 or self.past.local.administers(uid):
+            return True
+        if self.asker is None:
+            self.asker = lastknown.Asker(lambda u, s: _account_is_admin(u, sig=s, block=True, use_sudo=False),
+                                         admins.admin_gids)
+        if not self.asker.ready(uid, sig):
+            self.asker.ask(uid, sig)
+        return self.asker.value(uid, end - time.monotonic())[1]
 
 
 IN_CLOSE_WRITE, IN_MOVED_FROM, IN_MOVED_TO, IN_CREATE, IN_DELETE, IN_DELETE_SELF, IN_MOVE_SELF = \
@@ -1377,14 +1445,25 @@ class KernelCover:
         admite (un mapa LRU que un dormible no puede usar), sin dormir: ahí la copia sellada de un runtime la compara el
         gate (sealedcopy). `sleepable` dice cuál quedó."""
         hashes = hook in _ks.SLEEPABLE and self.off.get("file_hash")
-        tries = ([(True, _ks.BPF_F_SLEEPABLE)] if hashes else []) + [(False, 0)]
+        ways = ([(True, _ks.BPF_F_SLEEPABLE)] if hashes else []) + [(False, 0)]
+
+        def tries():
+            yield from ((s, flags, fds) for s, flags in ways)
+            # lo de unitpowers es, con mucho, lo más largo: si este núcleo no lo admite, lo demás de este gancho sí
+            bare = {k: v for k, v in fds.items() if k not in unitpowers.MAPS}
+            if hook not in ("mprot", "heapx") and program(hook, self.off, bare) != program(hook, self.off, fds):
+                yield from ((s, flags, bare) for s, flags in ways)
+
+        how = (b.BPF_PROG_TYPE_TRACING, b.BPF_MODIFY_RETURN) if hook in _ks.BY_RETURN else ()
         last = None
-        for sleepable, flags in tries:
+        first = None
+        for sleepable, flags, maps in tries():
             try:
-                fd, _log = b.prog_load(program(hook, self.off, {**fds, "_sleepable": sleepable}, True),
-                                       self.off["hooks"][hook], f"arx_kc_{hook}"[:15].encode(), flags)
+                fd, _log = b.prog_load(program(hook, self.off, {**maps, "_sleepable": sleepable}, True),
+                                       self.off["hooks"][hook], f"arx_kc_{hook}"[:15].encode(), flags, *how,
+                                       variant=b"" if maps is fds else b"bare")
             except b.BpfError as e:
-                last = e
+                last, first = e, first or e
                 continue
             try:
                 self._link(hook, fd)
@@ -1395,6 +1474,12 @@ class KernelCover:
                 continue
             self.loaded[hook] = True
             self.modes[hook] = "full"
+            if maps is fds:
+                self.powers_at = {**getattr(self, "powers_at", {}), hook: time.monotonic()}
+            else:
+                self.why[hook] = self.retried[hook] = tr(
+                    "loaded without what each service is learned doing (this kernel's verifier refused it): {e}",
+                    e=str(first or last)[:160])
             if hook in _ks.SLEEPABLE:
                 self.sleepable = {**getattr(self, "sleepable", {}), hook: sleepable}
             return
@@ -1648,9 +1733,29 @@ class KernelCover:
     def set_shield_flags(self, strict_services: bool, devmem_services: bool) -> None:
         """Lo que kshield niega además a los servicios: con --enforce y la base madura, BPF que lee el núcleo y el swap
         a lo no aprendido; sin CONFIG_STRICT_DEVMEM, /dev/mem."""
-        self.extra_flags = (_ks.F_STRICT_SVC if strict_services else 0) | (_ks.F_DEVMEM_SVC if devmem_services else 0)
+        self._extra((_ks.F_STRICT_SVC if strict_services else 0) | (_ks.F_DEVMEM_SVC if devmem_services else 0),
+                    _ks.F_STRICT_SVC | _ks.F_DEVMEM_SVC)
+
+    def set_powers_on(self, on: bool) -> None:
+        """Si lo que un servicio no había hecho nunca (unitpowers) se niega, o solo se apunta."""
+        self._extra(_ks.F_POWERS if on and getattr(self, "enforcing", None) else 0, _ks.F_POWERS)
+
+    def powers_refused(self) -> list[str]:
+        """Los poderes por unidad que se niegan ahora mismo: su programa está cargado y la política lo pide."""
+        if self.shield is None or not (self.flags or 0) & _ks.F_POWERS:
+            return []
+        return list(self.powers_since())
+
+    def powers_since(self) -> dict[str, float]:
+        """{poder: desde cuándo (reloj monotónico) está puesto lo que lo mira}. Uno puede estar en varios programas: cuentan
+        los que cargaron con esa parte, y la hora es la del último que se puso."""
+        at = {h: t for h, t in getattr(self, "powers_at", {}).items() if self.modes.get(h)} if self.shield is not None else {}
+        return {n: max(at[h] for h in hooks if h in at) for n, hooks in unitpowers.HOOKS_OF.items() if at.keys() & set(hooks)}
+
+    def _extra(self, bits: int, mask: int) -> None:
+        self.extra_flags = (self.extra_flags & ~mask) | bits
         if self.flags is not None:
-            want = (self.flags & ~(_ks.F_STRICT_SVC | _ks.F_DEVMEM_SVC)) | self.extra_flags
+            want = (self.flags & ~mask) | bits
             if want != self.flags:
                 b.map_update(self.state_fd, struct.pack("<I", 0), struct.pack("<Q", want))
                 self.flags = want
@@ -1704,6 +1809,7 @@ class KernelCover:
             if self.modes.get(hook) == "full" and F_ENFORCE.get(hook):   # sin loginuid no se niega (bloque 10)
                 flags |= F_ENFORCE[hook]
                 enforcing.add(hook)
+        flags &= ~_ks.F_POWERS       # ese lo pone set_powers_on: depende de lo aprendido, no del modo
         self.enforcing = enforcing   # lo que de verdad niega ahora, para el estado (S20)
         flags |= getattr(self, "extra_flags", 0) if enforcing & set(SHIELD_HOOKS) else 0
         if flags != self.flags:
@@ -1741,6 +1847,11 @@ class KernelCover:
                     lk = self.shield.lib_key(ev["pid"])
                     if lk:
                         ev["lib_key"] = lk
+                if ev["hook"] == "anonscript" and self.shield is not None:
+                    ev["unit"] = self.shield.unit_name(ev["cg2"])
+                if ev["hook"] in unitpowers.POWERS and self.shield is not None:
+                    ev["unit"] = self.shield.unit_name(ev["cg2"])
+                    ev["exe_known"] = self.shield.exe_of(ev["b"], ev["unit"] or "")
                 if ev["hook"] == "memdev":   # la razón de lockdown por su nombre (el número cambia con el núcleo)
                     names = {v: k for k, v in (self.off.get("lockdown") or {}).items()}
                     ev["reason"] = names.get(ev["a"], str(ev["a"]))
@@ -1970,6 +2081,8 @@ def should_stop(ev: dict) -> bool:
         # aprendida (bloque 7, O7)
     if ev.get("mode") == "nolu" and hook in ("ptrace", "blk", "blkpg", "agent"):
         return False
+    if hook in unitpowers.POWERS:
+        return False   # lo poco común de un servicio: basta con la negativa, el servicio sigue
     if ev.get("self_clone"):
         return False   # revisión de L1 (#3): un runtime que se reejecuta desde su copia sellada (se aprende)
     if ev.get("reason") == "LOCKDOWN_HIBERNATION":
@@ -2009,7 +2122,7 @@ def act(ev: dict, *_ignored) -> dict:
     pid = ev["pid"]
     start = _birth(pid)
     ev = {**ev, "exe": _exe(pid), "start": start, "admin": ev.get("class") == "admin"}
-    if ev.get("hook") in ("blk", "blkpg"):
+    if ev.get("hook") in ("blk", "blkpg", *unitpowers.POWERS):
         ev["package_tx"] = package_transaction(pid)
     if ev.get("hook") == "memexec" and ev.get("denied"):
         # revisión de L1 (#3): ¿era la copia sellada de sí mismo de un runtime que Arx no conocía? No se para y se aprende
@@ -2024,6 +2137,14 @@ def act(ev: dict, *_ignored) -> dict:
             ev["exe"], ev["start"] = None, None   # ya es otro proceso: no se le toca
     elif ev["exe"] and _comm(pid)[:15] != (ev.get("comm") or "")[:15]:
         ev["exe"], ev["start"] = None, None       # sin nacimiento apuntado (núcleo < 5.11): por su nombre
+    if ev.get("hook") in unitpowers.POWERS and ev["exe"]:
+        ev["exe"] = unitpowers.real_exe(pid, ev["exe"])
+    if ev.get("hook") in unitpowers.POWERS and not ev["exe"]:
+        from arx.modules import selfprotect
+        ev["exe"] = ev.get("exe_known")           # ya acabó: el programa se sabe por su inodo
+        ev["package_tx"] = ev["package_tx"] or selfprotect.package_db_busy()
+    if ev.get("hook") == "scriptw" and unitpowers.runs_for_others(ev.get("unit") or "") and unitpowers.others_script(ev):
+        ev["script"], ev["fgid"] = unitpowers.script_path(ev)
     if ev["start"] is not None and should_stop(ev) and not _arx(pid):
         ev["stopped"] = procsig.send(pid, signal.SIGSTOP, birth=ev["start"])
     return ev
@@ -2168,6 +2289,21 @@ def _this_process(e: dict) -> bool:
 
 def findings(events: list[dict]) -> list[dict]:
     """De los eventos del gate (acción «kcover») a hallazgos. Lo de userns no avisa: se cruza en privwatch."""
+    out = []
+    for e in events:
+        got = _findings([e])
+        for f in got if e.get("unproven") else ():
+            if e.get("denied") and f["sev"] == "med":
+                f["sev"] = "high"
+            f["why"] += " " + tr("This is because the directory of accounts (LDAP or sssd) could not be asked whether "
+                                 "this account administers the server: until it answers, it is refused only what no "
+                                 "ordinary account does. It corrects itself as soon as the directory answers again; if "
+                                 "you cannot wait and the account administers, put it in the local sudo or wheel group")
+        out += got
+    return out
+
+
+def _findings(events: list[dict]) -> list[dict]:
     from arx.modules import privwatch, selfprotect
     out = []
     for e in events:
@@ -2305,7 +2441,8 @@ def _fdinfo(fd: int) -> dict:
     return out
 
 
-def describe(loaded, modes: dict | None, enforcing, missing: dict | None = None, verified: dict | None = None) -> str:
+def describe(loaded, modes: dict | None, enforcing, missing: dict | None = None, verified: dict | None = None,
+             lesser: dict | None = None, held=()) -> str:
     """La línea de estado de verdad (revisión 0.1.2, S20): qué niega, qué solo apunta y qué carga sin la sesión de
     inicio (en ese núcleo, solo apunta aunque la configuración diga «enforce»). Revisión de L1 (#7, punto 5a): y lo que
     falta con su porqué, y cuántos enlaces se verificaron."""
@@ -2322,4 +2459,7 @@ def describe(loaded, modes: dict | None, enforcing, missing: dict | None = None,
             out.append(tr("{h} (refuses)", h=h))
         else:
             out.append(tr("{h} (records)", h=h))
-    return ", ".join(out)
+    for h, why in sorted((lesser or {}).items()):
+        if modes.get(h) != "nolu":
+            out.append(f"{h}: {str(why)[:200]}")
+    return ", ".join(out + unitpowers.notes_text(held))

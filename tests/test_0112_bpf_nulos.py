@@ -67,6 +67,7 @@ NULLABLE = {
     "cgroups": "task_struct->cgroups",            # rcu, __rcu
     "dfl_cgrp": "css_set->dfl_cgrp",              # rcu
     "kn": "cgroup->kn",                           # rcu
+    "cg_kn": "cgroup->kn",                        # rcu
 }
 BASE = 0x4000      # los centinelas: múltiplos de 8 que ningún desplazamiento de las pruebas usa
 SENTINELS = {k: BASE + 8 * i for i, k in enumerate(NULLABLE)}

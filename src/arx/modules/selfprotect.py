@@ -9488,7 +9488,11 @@ class Keeper:
         try:
             self.maps = kguard.SessionMaps()
             # gatefix: sin lanzar procesos (el gate no puede preguntar a sudo); lo de sudoers lo dice el guardián
-            self.accounts = kguard.Accounts(local_only=True)
+            from arx.modules import lastknown
+            past = lastknown.Past(config.state_dir() / lastknown.STATE)
+            self.accounts = kguard.Accounts(local_only=True, past=past)
+            global _account_names
+            _account_names = lastknown.Names(past)       # y el nombre de cada una, sin que quien apunta espere al directorio
             self.maps_why = None
         except (OSError, ValueError) as e:
             self.maps = None
@@ -10183,6 +10187,24 @@ class Keeper:
             return False   # no cargó por otra cosa (sin BTF de la tarea, sin sus mapas): el linaje no lo arregla
         return time.monotonic() - float(getattr(self, "kc_lin_retry", -1e9)) >= self.KC_LIN_RETRY_S
 
+    POWERS_S = 1.0
+
+    def _powers_tick(self) -> None:
+        """Lo que un servicio hace por primera vez solo se niega con --enforce, la base madura y ese poder ya aprendido; y
+        nunca con una ventana de una cuenta abierta (la de módulos o una de trabajo) ni durante una transacción de paquetes."""
+        kc, now = self.kc, time.monotonic()
+        if kc is None or getattr(kc, "shield", None) is None or now - getattr(self, "_powers_at", -1e9) < self.POWERS_S:
+            return
+        self._powers_at = now
+        kc.shield.powers_again()
+        wants = bool(getattr(self, "shield_strict", False) and (getattr(self, "shield_powers", None) or {}).get("on"))
+        kc.set_powers_on(wants and not self._any_window() and not package_db_busy())
+
+    def _any_window(self) -> bool:
+        now = time.time()
+        return any(float(getattr(self, k, 0) or 0) > now for k in ("mod_unlocked_until", "unlocked_until")) \
+            or any(_window_record_live(w, now) for w in list(getattr(self, "windows", None) or ()))
+
     def _shield_refresh(self) -> None:
         """0.1.2 · lim-kernel: las excepciones de kshield por ejecutable (runtimes, agentes, herramientas de disco y de
         eBPF, lo aprendido que mande el guardián), los resúmenes de los runtimes, el swap y los cgroups de Arx; y lo que
@@ -10201,13 +10223,15 @@ class Keeper:
                 kc.shield.learned_rt = {str(p): str(k) for p, k in list(rt.items())[:32]
                                         if isinstance(p, str) and isinstance(k, str)}
         try:
-            kc.shield.refresh(getattr(self, "shield_learned", None), suid_pairs=getattr(self, "shield_pairs", None))
+            kc.shield.refresh(getattr(self, "shield_learned", None), suid_pairs=getattr(self, "shield_pairs", None),
+                              powers=getattr(self, "shield_powers", None))
             kc.set_shield_flags(bool(getattr(self, "shield_strict", False)), kshield.strict_devmem() is False)
         except OSError as e:
             self.kc_why = f"{type(e).__name__}: {str(e)[:200]}"
 
     def set_kernel_state(self, sessions, marked, fcaps=None, admins=None, nonadmins=None, zfs=None, exempt=None,
-                         strict_services=None, suid_pairs=None, tpm_origins=None, privileged=None, hibernated=None) -> None:
+                         strict_services=None, suid_pairs=None, tpm_origins=None, privileged=None, hibernated=None,
+                         powers=None) -> None:
         """Del guardián (por el socket, solo arx.service): las sesiones que se hicieron root con un su/sudo/doas/pkexec
         autenticado (rutas de su cgroup de sesión), los procesos que escalaron sin razón, los programas con
         cap_setuid/cap_setgid de fichero aprendidos (bloque 7: el gate comprueba él mismo la capacidad en cada uno) y
@@ -10275,6 +10299,10 @@ class Keeper:
             pairs = [str(x) for x in suid_pairs[:256]]
             changed = changed or pairs != getattr(self, "shield_pairs", None)
             self.shield_pairs = pairs
+        from arx.modules import unitpowers
+        powers = unitpowers.valid(powers)          # si falta o no se entiende, ninguna: entonces solo se apunta
+        if powers != getattr(self, "shield_powers", None):
+            self.shield_powers, changed = powers, True
         if changed:
             self._shield_refresh()
             self._core().at = None                # y en los programas del conjunto, en la vuelta siguiente
@@ -10366,9 +10394,10 @@ class Keeper:
                     self.accounts.watch = watch if isinstance(watch, kguard.SliceWatch) else None
                     admins_, nonadmins, changed = self.accounts.refresh()
                     if changed or not getattr(self, "_accounts_set", False):
-                        maps.set_accounts(admins_, nonadmins, getattr(self.accounts, "last_slices", None))
+                        maps.set_accounts(admins_, nonadmins, getattr(self.accounts, "last_slices", None),
+                                          getattr(self.accounts, "unproven", ()))
                         self._accounts_set = True
-                for step in (self._lineage_tick, self._peek_readers):
+                for step in (self._lineage_tick, self._peek_readers, self._powers_tick):
                     try:
                         step()
                     except Exception as _err:  # noqa: BLE001 - lo del núcleo se lee igual
@@ -12136,8 +12165,11 @@ class Keeper:
                                   req.get("nonadmins"), req.get("zfs"), exempt=req.get("exempt"),
                                   strict_services=req.get("strict_services"), suid_pairs=req.get("suid_pairs"),
                                   tpm_origins=req.get("tpm_origins"), privileged=req.get("privileged"),
-                                  hibernated=req.get("hibernated"))
-            reply = {"ok": True}
+                                  hibernated=req.get("hibernated"), powers=req.get("powers"))
+            refused = getattr(self.__dict__.get("kc"), "powers_refused", None)
+            since = getattr(self.__dict__.get("kc"), "powers_since", None)
+            reply = {"ok": True, "powers_refused": refused() if callable(refused) else [],
+                     "powers_since": since() if callable(since) else {}}
         elif op == "units_state" and is_service(pid):   # 0.1.2: lo aceptado en la base y lo que trae un .deb comprobado
             from arx.modules import snapwrote
             known, progs = self.__dict__.get("known"), self.__dict__.get("programs")
@@ -12350,6 +12382,7 @@ class Keeper:
                      "lineage_counters": self._lin_counters(),
                      "kcover_missing": self.kc.missing() if self.kc is not None else {},
                      "shield_verified": getattr(self, "shield_verified", None),
+                     "powers_held": list(getattr(getattr(self.kc, "shield", None), "powers_notes", None) or ()),
                      "shield_sleepable": dict(getattr(self.kc, "sleepable", {}) or {}) if self.kc is not None else {},
                      "kcover_accounts": self._accounts_status(),
                      "mod_unlocked_until": self.mod_unlocked_until if self.mod_unlocked_until > time.time() else 0,
@@ -15535,12 +15568,17 @@ def _started(birth_ns) -> float | None:
         return None
 
 
+_account_names = None       # lastknown.Names, en el gate: los demás procesos preguntan ellos mismos
+
+
 def _user(uid) -> str | None:
     import pwd
     try:
         if uid is not None and int(uid) & 0x80000000 and int(uid) != 0xFFFFFFFF:   # (kshield.WHO_KTHREAD)
             from arx.modules import kshield
             return kshield.account_label(uid)
+        if uid is not None and _account_names is not None:
+            return _account_names.get(int(uid))
         return pwd.getpwuid(int(uid)).pw_name if uid is not None else None
     except (KeyError, ValueError, TypeError, OverflowError):
         return None
@@ -20341,7 +20379,8 @@ def modules_cmd(cfg: dict, args) -> int:
         print(tr("  kernel cover   {v}", v=tr("{m}: {hooks}", m=mode,
                                               hooks=kguard.describe(kc, st.get("kcover_modes"), enf,
                                                                     st.get("kcover_missing"),
-                                                                    st.get("shield_verified")))
+                                                                    st.get("shield_verified"), st.get("kcover_degraded"),
+                                                                    st.get("powers_held") or ()))
                  if kc else tr("not active: {why}", why=st.get("kcover_why") or tr("the gate is not running"))))
         return 0
     if act == "lock":

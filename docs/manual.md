@@ -3041,6 +3041,13 @@ Debian without sudo is administered with `su -`. A copy of su, a process that es
 that sudo launches before authorising never promotes a session. An unknown account is unknown only inside its own
 session (its user-<uid>.slice); a service that writes a login uid is still a service.
 
+When the directory (sssd, LDAP) does not answer, logging in does not wait for Arx: the answer is looked for apart, and
+until it comes the account counts as it was last known to be, or as administering if its own session carries an
+administration group. A minute later, an account nobody has ever been able to tell about is refused only what no
+account that does not administer does (code held in memory without a file, a setuid file of its own); it keeps its
+login, its programs and `sudo`, and it stops as soon as the directory answers. While no administrator is known on the
+host, nothing is refused to anyone for this.
+
 **Emergency exit.** If the kernel refuses something legitimate, open the window with an Arx account and loosen it:
 `sudo arx protect modules unlock`, then `sudo arx config set kernel.guard observe` (it records everything and refuses
 nothing) or `off`. Editing config.json as root does not loosen it: the gate keeps the stricter mode and reports the
@@ -3067,6 +3074,7 @@ With the bpf LSM and `kernel.guard: enforce`, the kernel itself also refuses, in
 | | Session of someone who does not administer | Service | Administrator's session |
 |---|---|---|---|
 | Running a file with no name (memfd, `O_TMPFILE`, a deleted file of /dev/shm), also through `ld.so /proc/self/fd/N`, and writing one's own `/proc/self/mem` | **Refused** and stopped | **Refused** and stopped | Recorded |
+| An interpreter reading its program from a file with no name (`python3 /proc/self/fd/3`); a pipe and `-c` are not touched | **Refused** | **Refused** | Recorded |
 | A set-uid root program, running for another account, loading code a non-root user can write (PwnKit, Looney Tunables, `sudo --chroot`) | **Refused** | **Refused** | **Refused** |
 | A root credential that no legitimate path gave (DirtyCred, an exploit's `commit_creds`) | **Refused** and stopped | **Refused** (sshd, systemd and journald are never stopped) | **Refused** |
 | `/proc/kcore` | **Refused** | **Refused** | With self-protection on, **refused** without an open window; otherwise recorded |
@@ -3087,6 +3095,19 @@ that reads kernel memory, and so may Arx: an exemption by name holds only for a 
 package installed it (a copy with the same name does not inherit it), and no exemption ever helps a session that does
 not administer. Any other service that does it is learned while the baseline matures (a program of the system's
 folders) or with `arx accept`; the same for a set-uid program and a library it must load.
+
+**What each service does (since 0.1.3).** Three uncommon things are learned per service and program: an interpreter that
+does not generate code on its own turning memory into code (`execmem`), an interpreter reading its program from a file
+that someone other than root can write (`scriptw`), and a program loading such a library (`libw`). While the baseline
+matures (seven days, for each of the three) Arx only takes notes; what each service did is stored by the name of its
+unit (a template's instances share it) and the path of its program, so it survives restarts and package updates.
+Afterwards something new is a `unit_power` finding, and with `kernel.guard: enforce` it is refused, only to a service
+whose observation has finished and that Arx has already seen start in full, and never while a package is being installed or
+with a maintenance window open. What a service had already loaded when Arx started is read from its memory and learned too.
+`arx accept` adds it to that service and it takes effect within seconds (start the service again if it was refused). Java, Node.js, .NET, LuaJIT, PyPy, Ruby with YJIT
+and PHP with `opcache.jit` generate code as part of their work, so their memory is not looked at. What cron and at run belongs to each account, so it is
+never refused; a script that an account other than the one it runs as can change is a low `unit_power` finding, once per
+script, and `arx accept` keeps it as known.
 
 **Lineage.** Two marks the kernel passes to every child before it runs, without the bpf LSM (BTF is enough): a process
 Arx is about to hold, so what it launches in the microsecond before its frozen cell (a double fork included) goes into

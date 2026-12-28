@@ -9188,6 +9188,20 @@ ES = {
         "la sesión de inicio es como Arx distingue a quien administra de quien no; un servicio que se pone la suya intenta hacerse pasar por otro",
     "loaded without the login session (only records): {e}":
         "cargado sin la sesión de inicio (solo apunta): {e}",
+    "loaded without what each service is learned doing (this kernel's verifier refused it): {e}":
+        "cargado sin lo que se aprende de cada servicio (el verificador de este núcleo no lo admitió): {e}",
+    "only recorded until their next start is seen whole":
+        "solo se apuntan hasta ver entero su próximo arranque",
+    "only recorded while the snap they run from is checked":
+        "solo se apuntan mientras se comprueba el snap del que corren",
+    "only recorded until their package answers for the program they run":
+        "solo se apuntan hasta que su paquete responda por el programa que ejecutan",
+    "only recorded: what they were learned doing does not fit in the kernel table":
+        "solo se apuntan: lo que se aprendió de ellas no cabe en la tabla del núcleo",
+    "If the service stopped because of this, start it again after accepting it (systemctl restart {unit})":
+        "Si el servicio se paró por esto, arráncalo de nuevo después de aceptarlo (systemctl restart {unit})",
+    "adopted while the baseline matures, already in use by running services: {items}":
+        "adoptado mientras la base madura, ya lo usaban servicios en marcha: {items}",
     "{who} loaded a BPF program ({type}, {n} instructions) from a session Arx could not classify yet":
         "{who} cargó un programa BPF ({type}, {n} instrucciones) desde una sesión que Arx aún no pudo comprobar",
     "⚠ gate: the kernel cover runs without the login session on this kernel ({hooks}): it only records, it refuses nothing":
@@ -10699,6 +10713,12 @@ ES = {
         "en el swap hay páginas de la memoria de cualquier proceso (llaves, contraseñas, sesiones)",
     "the lineage could not load: {why}":
         "el linaje no se pudo cargar: {why}",
+    "This is because the directory of accounts (LDAP or sssd) could not be asked whether this account administers the "
+    "server: until it answers, it is refused only what no ordinary account does. It corrects itself as soon as the "
+    "directory answers again; if you cannot wait and the account administers, put it in the local sudo or wheel group":
+        "Es por no poder preguntar al directorio de cuentas (LDAP o sssd) si esta cuenta administra el servidor: hasta que "
+        "conteste, solo se le niega lo que no hace ninguna cuenta corriente. Se corrige solo en cuanto el directorio vuelva "
+        "a contestar; si no puedes esperar y la cuenta administra, ponla en el grupo local sudo o wheel",
     "it tried to run a program from memory":
         "intentó ejecutar un programa desde memoria",
     "it tried to become root by injecting code into a set-uid program":
@@ -18041,4 +18061,30 @@ ES = {
     "closing a login that sshd accepted could lock you out: look at the session first":
         "cerrar un acceso que sshd aceptó podría dejarte fuera: mira antes la sesión",
     "logins": "accesos",
+    "log and alert, and refuse it when the kernel shield is on and the service is already known":
+        "apuntar y avisar, y negarlo cuando el escudo del núcleo está puesto y el servicio ya se conoce",
+    "only you know whether the service changed: accepting it adds it to that service alone":
+        "solo tú sabes si el servicio ha cambiado: al aceptarlo se añade solo a ese servicio",
+    "{who} turned memory into code, something this service had not done before: {verdict}":
+        "{who} convirtió memoria en código, algo que este servicio no había hecho antes: {verdict}",
+    "{who} read its program from {name}, a file that someone other than root can write, something this service had not done before: {verdict}":
+        "{who} leyó su programa de {name}, un fichero que puede escribir alguien que no es root, algo que este servicio no había hecho antes: {verdict}",
+    "{who} loaded {name}, a library that someone other than root can write, something this service had not done before: {verdict}":
+        "{who} cargó {name}, una biblioteca que puede escribir alguien que no es root, algo que este servicio no había hecho antes: {verdict}",
+    "{who} read its program from a file without a name ({name}, in memory or already deleted): {verdict}":
+        "{who} leyó su programa de un fichero sin nombre ({name}, en memoria o ya borrado): {verdict}",
+    "this interpreter does not generate code on its own: memory that becomes code is how a program is run without ever being a file":
+        "este intérprete no genera código por su cuenta: memoria que pasa a ser código es la forma de ejecutar un programa sin que llegue a ser un fichero",
+    "{who} ran {name} from {unit}: a file that an account other than the one it runs as can change":
+        "{who} ejecutó {name} desde {unit}: un fichero que puede cambiar una cuenta distinta de la que lo ejecuta",
+    "whoever can change that file decides what the scheduled job does, with the permissions of the account it runs as":
+        "quien puede cambiar ese fichero decide lo que hace la tarea programada, con los permisos de la cuenta que la ejecuta",
+    "If it is yours, arx accept keeps that script as known; if not, give the file to the account that runs it and take the write permission from the rest":
+        "Si es tuyo, arx accept deja ese guion como conocido; si no, da el fichero a la cuenta que lo ejecuta y quita el permiso de escritura al resto",
+    "a service runs the programs that were installed for it; one that others can write is how an intruder gets theirs run":
+        "un servicio ejecuta los programas que se instalaron para él; uno que otros pueden escribir es la forma de que un intruso consiga que se ejecute el suyo",
+    "a service loads the libraries that were installed for it; one that others can write is how an intruder gets code into a program that is trusted":
+        "un servicio carga las bibliotecas que se instalaron para él; una que otros pueden escribir es la forma de que un intruso meta código en un programa de confianza",
+    "If it is yours, arx accept adds it to this service":
+        "Si es tuyo, arx accept lo añade a este servicio",
 }

@@ -66,32 +66,40 @@ import weakref
 from arx import memo, runcmd
 from arx.i18n import tr
 from arx.modules import bpflsm as b
-from arx.modules import fusefence, statsig, vitals
+from arx.modules import fusefence, statsig, unitpowers, vitals
 from arx.textio import textlines
 
 # ── lo que se suma a kguard ───────────────────────────────────────────────────
 HOOKS = {"memexec": "bpf_lsm_bprm_check_security", "mmapx": "bpf_lsm_mmap_file", "memopen": "bpf_lsm_file_open",
-         "credexec": "bpf_lsm_cred_prepare", "memdev": "bpf_lsm_locked_down"}
+         "credexec": "bpf_lsm_cred_prepare", "memdev": "bpf_lsm_locked_down", "mprot": "bpf_lsm_file_mprotect",
+         "heapx": "security_vm_enough_memory_mm"}
+BY_RETURN = ("heapx",)       # sin gancho LSM que un programa pueda usar: por la propia función (fmod_ret), como resumeguard
 # los tipos de registro (la clave del registro de kguard es tipo << 32 | pid); mmapx y memopen deciden el suyo
-KIND = {"memexec": 9, "memmap": 10, "suidmap": 11, "swapread": 12, "selfmem": 13, "credforge": 14, "memdev": 15}
-HOOK_KIND = {"memexec": 9, "mmapx": 10, "memopen": 12, "credexec": 14, "memdev": 15}
+KIND = {"memexec": 9, "memmap": 10, "suidmap": 11, "swapread": 12, "selfmem": 13, "credforge": 14, "memdev": 15,
+        "anonscript": 17, **{name: kind for name, (_bit, kind, _deny) in unitpowers.POWERS.items()}}
+HOOK_KIND = {"memexec": 9, "mmapx": 10, "memopen": 12, "credexec": 14, "memdev": 15, "mprot": 16, "heapx": 16}
 ARGS = {"memexec": ("bprm",), "mmapx": ("file", "prot", "flags"), "memopen": ("file",), "credexec": ("old",),
-        "memdev": ("what",)}
+        "memdev": ("what",), "mprot": ("vma", "prot"), "heapx": ()}
 # Bits de la política en el mapa `state` de kguard (los de kguard llegan a 16)
 F_FILELESS, F_SUIDMAP, F_CREDFORGE, F_MEMDEV, F_SWAP = 32, 64, 128, 256, 512
 F_STRICT_SVC = 1024       # con --enforce y la base madura: también a los servicios no aprendidos (BPF, swap)
 F_DEVMEM_SVC = 2048       # núcleo sin CONFIG_STRICT_DEVMEM: /dev/mem da la RAM, también se niega a los servicios
+F_POWERS = 4096           # los poderes por unidad (unitpowers), con lo aprendido ya terminado y fuera de una ventana
 F_ENFORCE = {"memexec": F_FILELESS, "mmapx": F_FILELESS | F_SUIDMAP, "memopen": F_FILELESS | F_CREDFORGE | F_SWAP,
-             "credexec": F_CREDFORGE, "memdev": F_MEMDEV}
+             "credexec": F_CREDFORGE, "memdev": F_MEMDEV, "mprot": F_POWERS, "heapx": F_POWERS}
 # La política por clase de quien llama (bit = 1 << clase de kguard: 0 desconocido, 1 servicio, 2 no administra,
 # 3 administra): la calcula cada filtro y la deja en la pila (P)
 C_UNKNOWN, C_SERVICE, C_NONADMIN, C_ADMIN = 1, 2, 4, 8
-C_ALL = C_UNKNOWN | C_SERVICE | C_NONADMIN | C_ADMIN
+C_UNPROVEN = 1 << 5        # una cuenta que no se pudo comprobar a tiempo (kguard.CLS_UNPROVEN)
+C_ALL = C_UNKNOWN | C_SERVICE | C_NONADMIN | C_ADMIN | C_UNPROVEN
 
 # Las capacidades que se exceptúan por el ejecutable (mapa `exempt`: clave del ejecutable → bits)
 X_RUNTIME, X_BPFREAD, X_KCORE, X_SWAP, X_DEVMEM, X_SELFMEM, X_AGENT = 1, 2, 4, 8, 16, 32, 64
 X_PKGMGR = 128            # un gestor de paquetes de verdad: el freno de árboles valiosos no le cuenta
 X_DISK = 256              # abrir en crudo los discos de coreguard.DISK (rawdisk): lo mira el conjunto fijado, no estos filtros
+X_INTERP = 512            # un intérprete que no genera código por su cuenta (unitpowers): no exceptúa nada, dice que se le mire
+X_SCRIPT = 1024           # uno que lee su programa de un fichero: lo mismo
+X_FAMILY_SHIFT = 16       # y, en los bits 16-19, su familia (unitpowers.family): cómo se lee su línea de órdenes
 EXEMPT_MAX = 1024
 HASHES_MAX = 256
 CREDEXP_MAX_CAP = 1 << 20
@@ -104,10 +112,12 @@ PROC_SUPER_MAGIC, FUSE_SUPER_MAGIC = 0x9FA0, 0x65735546
 F_SEAL_SHRINK, F_SEAL_GROW, F_SEAL_WRITE = 0x2, 0x4, 0x8
 SEALED = F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_WRITE
 PROT_EXEC, MAP_TYPE, MAP_PRIVATE = 0x4, 0x0F, 0x02
+VM_EXEC = 0x4
+READ_IMPLIES_EXEC = 0x0400000      # la marca de `personality`: lo que se puede leer se puede ejecutar
 MNT_NOSUID = 0x1
 S_ISUID = 0o4000
 S_SWAPFILE = 1 << 8
-FMODE_READ, FMODE_WRITE = 0x1, 0x2
+FMODE_READ, FMODE_WRITE, FMODE_EXEC = 0x1, 0x2, 0x20
 HELPER_CURRENT_TASK = 35
 HELPER_CURRENT_CGROUP = 80
 HELPER_PROBE_READ_KERNEL = 113
@@ -158,6 +168,7 @@ RB_FORCE_WAKEUP = 2
 # kguard suma las sesiones a lo que ya se niega. PX_USER: corre en user.slice; PX_UNIT: lo que arrancó systemd desde una
 # unidad que Arx no conoce (unithome, knownunits), que sigue la regla de una sesión
 PX_LOCK, PX_USER, PX_UNIT = 1 << 10, 1 << 11, 1 << 12
+PX_SVC = 1 << 13          # esto es solo cosa de servicios (unitpowers): lo de una sesión ni se apunta
 C_UNIT = 1 << 4
 LOCK_HIBERNATES = 2       # en el primer campo: puede hibernar sin ventana (coreguard)
 LOCK_UNITS = 4            # y las unidades conocidas ya están dichas
@@ -239,6 +250,7 @@ def offsets(btf: b.BTF) -> dict:
            "mnt_idmap": m("vfsmount", "mnt_idmap") if m("vfsmount", "mnt_idmap") is not None else
            m("vfsmount", "mnt_userns")}
     out.update(_ctime(btf))
+    out.update(unitpowers.offsets(btf))
     out.update(_mkdir_proto(btf))
     out.update(btrfs_offsets(btf.data) if getattr(btf, "data", None) else {})
     return out
@@ -304,7 +316,9 @@ def needs(hook: str) -> tuple:
                                  "cred_fsuid", "task_pid", "start_boottime"),
             "credexec": ("real_cred", "cred_uid", "cred_euid", "cred_suid", "cred_fsuid", "task_pid",
                          "start_boottime"),
-            "memdev": EXE_FIELDS}[hook]
+            "memdev": EXE_FIELDS,
+            "mprot": common + ("vma_flags", "vma_file", "i_nlink") + unitpowers.OFFSETS,
+            "heapx": common + ("personality",) + unitpowers.OFFSETS}[hook]
 
 
 # ── trozos comunes ───────────────────────────────────────────────────────────
@@ -629,7 +643,7 @@ def filter_memexec(off: dict, fds: dict, sleepable: bool = False) -> list:
         b.ldx_dw(2, 10, _v("O_B")), b.insn(0x4F, 2, 1), b.stx_dw(10, 2, _v("O_B")),
         "mx_nd",
         *_name_to_comm2(off, 7, "mx"),
-        *_policy(fds, F_FILELESS, C_SERVICE | C_NONADMIN, "mx"),
+        *_policy(fds, F_FILELESS, C_SERVICE | C_NONADMIN | C_UNPROVEN, "mx"),
         b.ldx_dw(1, 10, P), b.insn(0x4F, 1, 9), b.stx_dw(10, 1, P),
     ]
 
@@ -667,12 +681,14 @@ def _idmapped(off: dict, file_reg: int, yes: str, tag: str) -> list:
 
 
 def filter_mmapx(off: dict, fds: dict, sleepable: bool = False) -> list:
-    arg = off["arg"]["mmapx"]
+    arg, powers = off["arg"]["mmapx"], unitpowers.ready(off, fds)
+    no_file, named = ("mm_nofile", "mm_pw") if powers else ("allow", "allow")
     return [
         *_zero_out(), *_kind(KIND["memmap"]), b.st_dw(10, P, 0),
         b.ldx_dw(2, 6, 8 * arg["prot"]), b.and_imm(2, PROT_EXEC), ("jeq_imm", 2, 0, "allow"),
-        b.ldx_dw(7, 6, 8 * arg["file"]), ("jeq_imm", 7, 0, "allow"),
+        b.ldx_dw(7, 6, 8 * arg["file"]), ("jeq_imm", 7, 0, no_file),
         b.ldx_dw(8, 7, off["f_inode"]), ("jeq_imm", 8, 0, "allow"),
+        *unitpowers.stdin_script(off, fds, 8 * arg["file"], "mm_end"),
         # ¿un set-uid de root que corre para otra cuenta? (cred subjetiva: euid 0 y uid real distinto de 0)
         b.call(HELPER_CURRENT_TASK_BTF), ("jeq_imm", 0, 0, "mm_pv"),
         b.ldx_dw(1, 0, off["task_cred"]), ("jeq_imm", 1, 0, "mm_pv"),
@@ -701,23 +717,90 @@ def filter_mmapx(off: dict, fds: dict, sleepable: bool = False) -> list:
         ("ja", "mm_end"),
         # un fichero anónimo proyectado como código PRIVADO (el cargador): ld.so /proc/self/fd/N
         "mm_pv",
-        b.ldx_dw(2, 6, 8 * arg["flags"]), b.and_imm(2, MAP_TYPE), ("jne_imm", 2, MAP_PRIVATE, "allow"),
-        *_anon_check(off, 8, "allow", "mm"),
+        b.ldx_dw(2, 6, 8 * arg["flags"]), b.and_imm(2, MAP_TYPE), ("jne_imm", 2, MAP_PRIVATE, named),
+        *_anon_check(off, 8, named, "mm"),
         *_anon_ok(off, fds, 8, "allow", "mm"), *_copy_ok(fds, 8, "allow", "mm"),
         b.ldx_dw(4, 8, off["i_sb"]), ("jeq_imm", 4, 0, "allow"),            # (r4 no sobrevive a la consulta)
         b.ldx_dw(2, 8, off["i_ino"]), b.stx_dw(10, 2, _v("O_A")),
         b.ldx_w(2, 4, off["s_dev"]), b.stx_dw(10, 2, _v("O_B")),
         *_runtime_ok(off, fds, 7, 8, "allow", "mm", sleepable),
         *_name_to_comm2(off, 7, "mm"),
-        *_policy(fds, F_FILELESS, C_SERVICE | C_NONADMIN, "mm"),
+        *_policy(fds, F_FILELESS, C_SERVICE | C_NONADMIN | C_UNPROVEN, "mm"),
+        *(_mmap_powers(off, fds) if powers else []),
         "mm_end",
+    ]
+
+
+def _mmap_powers(off: dict, fds: dict) -> list:
+    """Los poderes de un servicio que pasan por mmap con PROT_EXEC (unitpowers): `execmem`, memoria sin fichero (o de uno sin
+    nombre) en un intérprete que no genera código; `libw`, una biblioteca que puede escribir alguien que no es root. Basta con
+    su dueño y sus permisos: quien solo puede escribir en su directorio no puede poner ahí más que ficheros suyos."""
+    return [("ja", "mm_end"),
+            "mm_pw",                                                         # r7 = el fichero, r8 = su inodo
+            b.ldx_w(2, 8, off["i_nlink"]), ("jne_imm", 2, 0, "mm_named"),
+            b.ldx_dw(2, 8, off["i_ino"]), b.stx_dw(10, 2, _v("O_A")), *_name_to_comm2(off, 7, "mma"),
+            "mm_nofile",
+            *_kind(KIND["execmem"]),
+            *exempt(off, fds, X_INTERP, "mm_xm", "mma"), ("ja", "allow"),
+            "mm_xm", *unitpowers.power(off, fds, "execmem", "mpx", "mm_end"),
+            "mm_named",
+            b.ldx_w(2, 8, off["i_uid"]), ("jne_imm", 2, 0, "mm_lw"),
+            _ldx_h(2, 8, off["i_mode"]), b.and_imm(2, 0o022), ("jeq_imm", 2, 0, "allow"),
+            "mm_lw",
+            *exe_key(off, EK, "allow"),
+            b.ldx_dw(2, 8, off["i_ino"]), b.stx_dw(10, 2, _v("O_A")), b.ldx_dw(1, 10, EK), ("jne_reg", 1, 2, "mm_lib"),
+            b.ldx_dw(1, 8, off["i_sb"]), ("jeq_imm", 1, 0, "allow"), b.ldx_w(2, 1, off["s_dev"]), b.ldx_w(1, 10, EK + 8),
+            ("jeq_reg", 1, 2, "allow"),                                      # el propio ejecutable: eso es ejecutarlo
+            "mm_lib", *_name_to_comm2(off, 7, "mml"),
+            *unitpowers.power(off, fds, "libw", "mlx", "mm_end")]
+
+
+def filter_mprot(off: dict, fds: dict, sleepable: bool = False) -> list:
+    """file_mprotect(vma, reqprot, prot): memoria que ya existía y pasa a ser código en un intérprete que no lo genera. `prot`
+    es el efectivo (con READ_IMPLIES_EXEC ya sumado). Lo proyectado de un fichero con nombre y sin tocar no cuenta (las
+    reubicaciones del cargador); lo que ya era código, tampoco."""
+    arg = off["arg"]["mprot"]
+    if not unitpowers.ready(off, fds):
+        return [("ja", "allow")]
+    copied = [b.ldx_dw(2, 7, off["vma_anon"]), ("jne_imm", 2, 0, "mp_anon")] if off.get("vma_anon") is not None else []
+    return [
+        *_zero_out(), *_kind(KIND["execmem"]), b.st_dw(10, P, 0),
+        b.ldx_dw(2, 6, 8 * arg["prot"]), b.and_imm(2, PROT_EXEC), ("jeq_imm", 2, 0, "allow"),
+        b.ldx_dw(7, 6, 8 * arg["vma"]), ("jeq_imm", 7, 0, "allow"),
+        b.ldx_dw(2, 7, off["vma_flags"]), b.and_imm(2, VM_EXEC), ("jne_imm", 2, 0, "allow"),
+        b.ldx_dw(8, 7, off["vma_file"]), ("jeq_imm", 8, 0, "mp_anon"),
+        b.ldx_dw(2, 8, off["f_inode"]), ("jeq_imm", 2, 0, "allow"),
+        b.ldx_dw(3, 2, off["i_ino"]), b.stx_dw(10, 3, _v("O_A")),
+        b.ldx_w(9, 2, off["i_nlink"]), *_name_to_comm2(off, 8, "mpn"), ("jeq_imm", 9, 0, "mp_anon"),
+        *copied, ("ja", "allow"),
+        "mp_anon",
+        *exempt(off, fds, X_INTERP, "mp_xm", "mpa"), ("ja", "allow"),
+        "mp_xm", *unitpowers.power(off, fds, "execmem", "mpp", "mp_end"),
+        "mp_end",
+    ]
+
+
+def filter_heapx(off: dict, fds: dict, sleepable: bool = False) -> list:
+    """security_vm_enough_memory_mm: el montón que crece (brk) no pasa por mmap ni por mprotect, y con READ_IMPLIES_EXEC nace
+    como código. Lo primero, si el proceso lleva esa marca: casi ninguno la lleva, y a los demás no se les mira nada más."""
+    if not unitpowers.ready(off, fds):
+        return [("ja", "allow")]
+    return [
+        b.call(HELPER_CURRENT_TASK_BTF), ("jeq_imm", 0, 0, "allow"),
+        b.ldx_w(2, 0, off["personality"]), b.and_imm(2, READ_IMPLIES_EXEC), ("jeq_imm", 2, 0, "allow"),
+        *_zero_out(), *_kind(KIND["execmem"]), b.st_dw(10, P, 0),
+        *exempt(off, fds, X_INTERP, "hx_xm", "hxa"), ("ja", "allow"),
+        "hx_xm", *unitpowers.power(off, fds, "execmem", "hxp", "hx_end"),
+        "hx_end",
     ]
 
 
 def filter_memopen(off: dict, fds: dict, sleepable: bool = False) -> list:
     arg = off["arg"]["memopen"]
+    script = unitpowers.script(off, fds, 8 * arg["file"], "mo_end") if unitpowers.script_ready(off, fds) else []
+    no_swap = "mo_file" if script else "allow"
     return [
-        *_zero_out(), *_kind(KIND["credforge"]), b.st_dw(10, P, 0),
+        *_zero_out(), *_kind(KIND["credforge"]), b.st_dw(10, P, 0), b.st_dw(10, _v("O_DEC"), 0),
         b.ldx_dw(7, 6, 8 * arg["file"]), ("jeq_imm", 7, 0, "allow"),
         # credforge primero (sale enseguida si la cred no tiene ningún uid 0); sin linaje no hay credforge (revisión de L1,
         # #5: antes quedaba código inalcanzable y memopen no cargaba)
@@ -754,16 +837,16 @@ def filter_memopen(off: dict, fds: dict, sleepable: bool = False) -> list:
         "mo_self",
         *exempt(off, fds, X_SELFMEM, "allow", "mos"),
         *_kind(KIND["selfmem"]),
-        *_policy(fds, F_FILELESS, C_SERVICE | C_NONADMIN, "mos"),
+        *_policy(fds, F_FILELESS, C_SERVICE | C_NONADMIN | C_UNPROVEN, "mos"),
         ("ja", "mo_end"),
         # swapread: leer un fichero de swap (S_SWAPFILE) o el dispositivo de bloques de un swap
         "mo_swap",
         b.mov_reg(2, 9), b.and_imm(2, FMODE_READ), ("jeq_imm", 2, 0, "allow"),
         b.ldx_w(2, 8, off["i_flags"]), b.and_imm(2, S_SWAPFILE), ("jne_imm", 2, 0, "mo_isswap"),
-        *([_ldx_h(2, 8, off["i_mode"]), b.and_imm(2, 0o170000), ("jne_imm", 2, 0o060000, "allow"),
+        *([_ldx_h(2, 8, off["i_mode"]), b.and_imm(2, 0o170000), ("jne_imm", 2, 0o060000, no_swap),
            b.ldx_w(2, 8, off["i_rdev"]), b.stx_w(10, 2, CK),
            b.ld_map_fd(1, fds["swapdevs"]), b.mov_reg(2, 10), b.add_imm(2, CK), b.call(b.HELPER_MAP_LOOKUP),
-           ("jeq_imm", 0, 0, "allow")] if "swapdevs" in fds else [("ja", "allow")]),
+           ("jeq_imm", 0, 0, "allow")] if "swapdevs" in fds else [("ja", no_swap)]),
         "mo_isswap",
         *_kind(KIND["swapread"]),
         b.ldx_w(2, 8, off["i_rdev"]), b.stx_dw(10, 2, _v("O_A")),          # a = el dispositivo (0 si es un fichero)
@@ -771,6 +854,7 @@ def filter_memopen(off: dict, fds: dict, sleepable: bool = False) -> list:
         *exempt(off, fds, X_SWAP, "mow_x", "mow"),
         *_policy(fds, F_SWAP, C_NONADMIN, "mow"), *_svc_policy(off, fds, F_SWAP, "mow"), ("ja", "mo_end"),
         "mow_x", *_exempted(fds, F_SWAP, "mowx", "mo_end"),
+        *(["mo_file", *script] if script else []),
         "mo_end",
     ]
 
@@ -912,7 +996,7 @@ TRACK_FUNCS = ("bpf_lsm_bprm_committing_creds", "bpf_lsm_task_fix_setuid", "bpf_
                "bpf_lsm_file_mprotect", "do_page_mkwrite", "bpf_lsm_file_ioctl", "bpf_lsm_file_ioctl_compat",
                "bpf_lsm_task_kill", "bpf_lsm_ptrace_access_check")
 FILTERS = {"memexec": filter_memexec, "mmapx": filter_mmapx, "memopen": filter_memopen,
-           "credexec": filter_credexec, "memdev": filter_memdev}
+           "credexec": filter_credexec, "memdev": filter_memdev, "mprot": filter_mprot, "heapx": filter_heapx}
 # Estos dos pueden cargarse dormibles (bpf_ima_file_hash solo existe ahí): primero así y, si el núcleo no puede, sin él
 SLEEPABLE = ("memexec", "mmapx")
 
@@ -3951,6 +4035,14 @@ def find_tools(names) -> list[str]:
 _verified_memo = memo.Memo(ttl=86400.0, retry=2.0, retry_max=120.0, size=64)   # por generación de paquetes
 
 
+class SomeUnread(OSError):
+    """Alguna lista de dpkg no se pudo leer: de lo que no salió en las demás (`found`) no se sabe si es de un paquete."""
+
+    def __init__(self, found: dict[str, str]):
+        super().__init__("dpkg lists")
+        self.found = found
+
+
 def _dpkg_owners(paths, info: str = "/var/lib/dpkg/info") -> dict[str, str]:
     """{ruta: paquete} de los .list de dpkg (sin lanzar dpkg-query: el gate no lanza procesos)."""
     import glob
@@ -3961,7 +4053,9 @@ def _dpkg_owners(paths, info: str = "/var/lib/dpkg/info") -> dict[str, str]:
             want.setdefault(v, []).append((p, only, but))
     asked = {p for rows in want.values() for p, _only, _but in rows}
     found: dict[str, str] = {}
-    for lst in sorted(glob.glob(os.path.join(info, "*.list"))):
+    lists = sorted(glob.glob(os.path.join(info, "*.list")))
+    unread = not lists
+    for lst in lists:
         try:
             with open(lst, encoding="utf-8", errors="replace", newline="\n") as f:
                 for line in f:
@@ -3969,47 +4063,59 @@ def _dpkg_owners(paths, info: str = "/var/lib/dpkg/info") -> dict[str, str]:
                         if p not in found and pkgdb._fits(os.path.basename(lst)[:-5], only, but):
                             found[p] = os.path.basename(lst)[:-5]
         except OSError:
+            unread = True
             continue
         if len(found) == len(asked):
             break
+    if unread and len(found) < len(asked):
+        raise SomeUnread(found)
     return found
 
 
 def verified_files(paths) -> frozenset:
-    """Verificación de 5e578fe: las rutas que son ficheros de un paquete y están como las instaló (el md5 de dpkg o los
-    resúmenes de rpm), sin lanzar procesos. Recordado por la generación de la base de paquetes y la identidad de cada
-    fichero, solo si se supo de todos: si el gestor de paquetes no contesta o un resumen no se puede leer, lo probado
-    vale ahora y se vuelve a preguntar al poco (memo), no hasta el cambio de paquetes siguiente."""
+    """Verificación de 5e578fe: las rutas que son ficheros de un paquete y están como las instaló."""
+    return frozenset(p for p, said in file_verdicts(paths).items() if said == "ok")
+
+
+def file_verdicts(paths) -> dict[str, str]:
+    """{ruta: «ok» (está como la instaló su paquete: el md5 de dpkg o los resúmenes de rpm), «altered» (ya no) o «unowned» (de
+    ningún paquete)}, sin lanzar procesos; la que falta, es que ahora no se sabe. Recordado por la generación de la base de
+    paquetes y la identidad de cada fichero, solo si se supo de todos: si el gestor de paquetes no contesta o un resumen no se
+    puede leer, lo probado vale ahora y se vuelve a preguntar al poco (memo), no hasta el cambio de paquetes siguiente."""
     from arx.modules import pkgdb, provenance
     paths = sorted({p for p in paths if isinstance(p, str) and p.startswith("/")})
     if not paths:
-        return frozenset()
+        return {}
     try:
         backend, gen = pkgdb.backend(), pkgdb.generation()
     except Exception:  # noqa: BLE001
-        return frozenset()
+        return {}
 
     def check():
-        out, sure = set(), True
+        out, sure, whole = {}, True, True
         try:
             owners = _dpkg_owners(paths) if backend == "dpkg" else \
                 {p: o for p, o in pkgdb.owners(paths).items() if o} if backend == "rpm" else {}
+        except SomeUnread as e:
+            owners, sure, whole = e.found, False, False
         except Exception:  # noqa: BLE001 - sin respuesta: nada de serie por ahora, y se vuelve a preguntar
-            return memo.Partial(frozenset())
+            return memo.Partial({})
         for p, pkg in owners.items():
             try:
                 ok = provenance._intact_uncached(p, pkg)
             except Exception:  # noqa: BLE001
                 ok = None
-            if ok is True:
-                out.add(p)
-            elif ok is None:
+            if ok is None:
                 sure = False
-        return frozenset(out) if sure else memo.Partial(frozenset(out))
+            else:
+                out[p] = "ok" if ok else "altered"
+        if whole:
+            out.update((p, "unowned") for p in paths if p not in owners)
+        return out if sure else memo.Partial(out)
     if gen is None:
         got = check()
         return got.value if isinstance(got, memo.Partial) else got
-    return _verified_memo.get((backend, gen, tuple(paths), tuple(_sig(p) for p in paths)), check, frozenset())
+    return _verified_memo.get((backend, gen, tuple(paths), tuple(_sig(p) for p in paths)), check, {})
 
 
 def _sig(path: str):
@@ -4045,6 +4151,8 @@ def exempt_sets(learned: dict | None = None,
     for p, bits in named.items():
         if p in ok:
             out[p] = bits
+    for p, bits in unitpowers.interpreters().items():     # estos no exceptúan nada: dicen a quién se le mira
+        out[p] = out.get(p, 0) | bits
     accepts = X_BPFREAD | X_KCORE | X_SWAP | X_DEVMEM | X_SELFMEM | X_RUNTIME | X_DISK
     return out, {p: bits & accepts for p, bits in (learned or {}).items()
                  if isinstance(p, str) and isinstance(bits, int) and p.startswith("/") and procid.trusted_file(p)}
@@ -4430,6 +4538,7 @@ class ShieldMaps:
     """Los mapas propios de los programas de kguard que añade este módulo (las excepciones por ejecutable, los resúmenes
     de los runtimes, los inodos anónimos ya aceptados, los dispositivos de swap, la identidad de Arx y los sockets de
     agentes). Los mantiene el gate."""
+    powers_fd = units_fd = script_fd = opts_fd = None
 
     def __init__(self):
         self.fds: list[int] = []
@@ -4442,10 +4551,16 @@ class ShieldMaps:
             self.suid_ok_fd = self._map(48, 4, 256, b"arx_ks_suidok")
             self.suid_aux_fd = self._map(4, 24, 256, b"arx_ks_suidaux", 9)
             self.agents_fd = self._map(8, 8, 4096, b"arx_ks_agents", 9)
+            self.powers_fd = self._map(unitpowers.KEY, 8, 2 * unitpowers.MAX, b"arx_ks_powers")
+            self.units_fd = self._map(8, unitpowers.NAME, unitpowers.UNITS_MAX, b"arx_ks_units", 9)
+            self.script_fd = self._map(4, unitpowers.SCRATCH_LEN, 1, b"arx_ks_script", 6)     # por CPU
+            self.opts_fd = self._map(4, unitpowers.FAMILIES * 128, 1, b"arx_ks_opts", 2)
+            b.map_update(self.opts_fd, struct.pack("<I", 0), unitpowers.option_table())
         except BaseException:
             self.close()
             raise
         self.exempt: dict[bytes, int] = {}
+        self.powers: dict[bytes, int] = {}
         self.hashes: set[bytes] = set()
         self.swapdevs: set[int] = set()
         self.arxid: set[tuple[int, int]] = set()
@@ -4464,7 +4579,9 @@ class ShieldMaps:
     def fds_dict(self) -> dict:
         return {"exempt": self.exempt_fd, "hashes": self.hashes_fd, "anon_ok": self.anon_ok_fd,
                 "swapdevs": self.swapdevs_fd, "arxid": self.arxid_fd, "agents": self.agents_fd,
-                "suid_ok": self.suid_ok_fd, "suid_aux": self.suid_aux_fd}
+                "suid_ok": self.suid_ok_fd, "suid_aux": self.suid_aux_fd,
+                "powers": self.powers_fd, "unit_names": self.units_fd,
+                "script_buf": self.script_fd, "script_opts": self.opts_fd}
 
     def set_exempt(self, keys: dict[bytes, int]) -> None:
         want = {k: v for k, v in list(keys.items())[:EXEMPT_MAX] if isinstance(k, bytes) and len(k) == 24}
@@ -4474,6 +4591,59 @@ class ShieldMaps:
             if self.exempt.get(k) != v:
                 b.map_update(self.exempt_fd, k, struct.pack("<Q", v))
         self.exempt = want
+
+    def set_powers(self, msg, mountinfo: str | None = None, now: float | None = None) -> None:
+        """Los poderes por unidad (unitpowers): lo aprendido y las unidades observadas, con la clave de ahora de cada
+        ejecutable. Lo que se quita, antes que lo que se pone."""
+        if self.powers_fd is None:
+            return
+        seen, notes = set(self._units().values()), set()
+        exes = [p[1] for p in map(unitpowers.split_item, (msg or {}).get("items") or ()) if p]
+        self.powers_msg, self.powers_snaps, self.powers_at = msg, unitpowers.snap_dirs(exes), time.monotonic()
+        want = unitpowers.entries(msg, lambda p: exe_key_of(p, mountinfo), seen, time.time() if now is None else now, notes)
+        self.powers_notes = sorted(notes)
+        for k in [k for k in self.powers if k not in want]:
+            b.map_delete(self.powers_fd, k)
+            self.powers.pop(k, None)
+        for k, v in want.items():
+            if self.powers.get(k) != v:
+                b.map_update(self.powers_fd, k, struct.pack("<Q", v))
+                self.powers[k] = v
+
+    POWERS_AGAIN_S = 5.0
+
+    def powers_again(self) -> bool:
+        """Vuelve a mirar lo de set_powers si un snap tiene otra revisión montada, o si quedó algo por comprobar."""
+        if self.powers_fd is None or getattr(self, "powers_msg", None) is None:
+            return False
+        left = any(n[2] in ("snap", "package") for n in self.powers_notes)
+        if self.powers_snaps == {d: unitpowers.snap_dirs([d + "/current/x"])[d] for d in self.powers_snaps} \
+                and not (left and time.monotonic() - self.powers_at >= self.POWERS_AGAIN_S):
+            return False
+        self.set_powers(self.powers_msg)
+        return True
+
+    def _units(self) -> dict[int, str]:
+        try:
+            return {struct.unpack("<Q", k)[0]: os.fsdecode(v.split(b"\0")[0])
+                    for k, v in b.map_items(self.units_fd, 8, unitpowers.NAME, limit=unitpowers.UNITS_MAX).items()}
+        except (b.BpfError, OSError):
+            return {}
+
+    def unit_name(self, cg2) -> str:
+        """El nombre que apuntó el programa para ese cgroup: se sabe aunque la unidad ya no exista."""
+        try:
+            raw = b._elem(b.BPF_MAP_LOOKUP_ELEM, self.units_fd, struct.pack("<Q", int(cg2 or 0)), bytes(unitpowers.NAME))
+        except (b.BpfError, OSError):
+            return ""
+        return os.fsdecode(raw.split(b"\0")[0]) if raw else ""
+
+    def exe_of(self, ino, unit: str = "") -> str | None:
+        """La ruta de un programa por su inodo, para un registro cuyo proceso ya no está."""
+        found = {p: k for p, k in getattr(self, "paths_keys", {}).items() if ino and struct.unpack_from("<Q", k)[0] == ino}
+        if len(set(found.values())) == 1:
+            return min(found)                    # dos nombres del mismo fichero (perl): el primero
+        return unitpowers.find_exe(ino, unit)
 
     def set_suid_pairs(self, items) -> None:
         """Los pares «ruta del set-uid|clave hex de la biblioteca» aprendidos o aceptados: el set-uid se comprueba aquí
@@ -4540,7 +4710,8 @@ class ShieldMaps:
         with _live_lock:
             _live_shields.discard(self)
 
-    def refresh(self, learned: dict | None = None, mountinfo: str | None = None, suid_pairs=None) -> dict[str, int]:
+    def refresh(self, learned: dict | None = None, mountinfo: str | None = None, suid_pairs=None,
+                powers=None) -> dict[str, int]:
         """Pone al día las excepciones (claves recalculadas: un fichero retocado deja de valer), los resúmenes de los
         runtimes, los dispositivos de swap y la identidad de Arx. Devuelve las rutas exceptuadas con sus bits."""
         from arx.modules import kguard
@@ -4548,10 +4719,12 @@ class ShieldMaps:
         comms = _comms()
         paths = exempt_paths(learned, comms)
         keys = {}
+        self.paths_keys = {}
         for p, bits in paths.items():
             k = exe_key_of(p, mountinfo)
             if k is not None:
                 keys[k] = keys.get(k, 0) | bits
+                self.paths_keys[p] = k
         # revisión de L1 (punto 5d): el runc de un Docker dentro de un contenedor, por su inodo y solo si es el de su
         # imagen; nunca por su contenido (antes su resumen entraba en `hashes`, que vale en todo el host)
         inner = inner_runtime_verdicts(comms=comms)
@@ -4578,6 +4751,7 @@ class ShieldMaps:
         self.set_arxid(arx_ids())
         if suid_pairs is not None:
             self.set_suid_pairs(suid_pairs)
+        self.set_powers(powers, mountinfo)
         self._runtime_paths = runtimes
         return paths
 
@@ -4738,6 +4912,8 @@ def findings_for(e: dict, target: dict, who: str, user, verdict: str, cls: str) 
         return []
     a, bb, name = e.get("a"), e.get("b"), e.get("comm2") or "?"
     target = {**target, "how": hook}
+    if hook in unitpowers.POWERS:
+        return unitpowers.findings_for(e, target, who, user, verdict, cls)
     if hook == "memexec" and e.get("self_clone"):
         return [{"kind": "fileless_exec", "sev": "low",
                  "detail": tr("{who} ran a sealed copy of itself from memory, a container runtime Arx did not know: "
@@ -4746,13 +4922,20 @@ def findings_for(e: dict, target: dict, who: str, user, verdict: str, cls: str) 
                            "the usual places, and its content is the program it already is, on disk"),
                  "target": {**target, "self_clone": e.get("self_clone")},
                  "fp_key": f"fileless_exec|self_clone|{e.get('exe')}"}]
-    if hook in ("memexec", "memmap", "selfmem"):
+    if hook in ("memexec", "memmap", "selfmem", "anonscript"):
         sev = "crit" if cls in ("nonadmin", "service") else "med" if cls == "unknown" else "info"
+        if hook == "anonscript" and not e.get("denied"):
+            own = unitpowers.own_input(e)
+            if own:
+                return []                            # StandardInputText=: el guion lo trae escrito la unidad
+            sev = "low" if own is None else sev
         detail = {"memexec": tr("{who} tried to run a program that only exists in memory ({name}, no file on disk): "
                                 "{verdict}", who=who, name=name, verdict=verdict),
                   "memmap": tr("{who} tried to load a program that only exists in memory ({name}) through the loader, "
                                "without execve (ld.so /proc/self/fd/N): {verdict}", who=who, name=name,
                                verdict=verdict),
+                  "anonscript": tr("{who} read its program from a file without a name ({name}, in memory or already "
+                                   "deleted): {verdict}", who=who, name=name, verdict=verdict),
                   "selfmem": tr("{who} opened its own memory for writing (/proc/self/mem): rewriting its own code to "
                                 "run something without a file (DDexec): {verdict}", who=who, verdict=verdict)}[hook]
         return [{"kind": "fileless_exec", "sev": sev, "detail": detail,

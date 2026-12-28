@@ -1361,6 +1361,7 @@ class WhoTouchesTheTreeByItsPath(unittest.TestCase):
         ("modules/kshield.py", "deep_levels"): COPY,
         ("modules/kshield.py", "pod_levels"): COPY,
         ("modules/landlock.py", "_unit_pids"): COPY,
+        ("modules/lastknown.py", "session_gids"): COPY,
         ("modules/life.py", "memory_kills"): COPY,
         ("modules/maintenance.py", "<module>"): CONST,
         ("modules/maintenance.py", "MaintenanceProcess._reap"): COPY,
