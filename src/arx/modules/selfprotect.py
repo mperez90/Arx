@@ -3934,6 +3934,19 @@ def _note_limit(ino: int, name: str) -> None:
         _limits_seen[ino] = name
 
 
+def note_unit_limits() -> None:
+    """Al empezar el guardián: los topes de las unidades que hay ahora. En una actualización el gate de antes se va
+    después de que llegue el guardián nuevo, y lo que contó sobre ellos se lee cuando ya no están."""
+    from arx.modules import bpflsm
+    for unit, _role in PROTECTED_UNITS:
+        where = os.path.join(_unit_root(unit), unit)
+        for name in bpflsm.CG_ATTR_FILES:
+            try:
+                _note_limit(_cg_stat(os.path.join(where, name)).st_ino, f"{unit}/{name}")
+            except OSError:
+                continue
+
+
 def _arx_cgfiles(root: str, writer_mode: str | None = None) -> dict[int, int]:
     """cgvista: desde la raíz del árbol, sin cruzar montajes; lo que se vio queda en _cgfiles_view (qué directorios de
     unidad, y si la vista se pudo comprobar con openat2) para que el gate no quite nada con una vista cambiada."""

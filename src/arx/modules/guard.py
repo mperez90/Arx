@@ -3904,6 +3904,7 @@ def run(once: bool = False, interval: int = 30, chat: bool = False, enforce: boo
                                                   before_leave=_leaving).install()
                  if selfprotect.settings(cfg)["enabled"] else None, None)
         if response._is_linux_root():   # verificación de 0c8abc4: el relevo de los secretos al gate que vuelve, en segundos
+            _quietly(selfprotect.note_unit_limits, None)
             _quietly(selfprotect.start_secrets_relay, None)
         if _unit:   # lo que dejó en marcha un guardián que no llegó a pararse en orden
             from arx.modules import maintenance as _maintenance

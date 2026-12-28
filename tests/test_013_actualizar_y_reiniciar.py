@@ -384,6 +384,24 @@ class LoQueSeNegoYYaNoEsta(unittest.TestCase):
                 self.assertEqual((self.said(a, where), self.k.pkg_limits_quiet), ([], 2))
                 self.assertEqual(self.said({**a, "target": 987654322}, where), ["crit"])
 
+    def test_el_guardian_que_llega_recuerda_los_del_gate_de_antes(self):
+        """Actualización: el gate de antes lo cuenta sin decir cuál era y se va; el guardián nuevo ya lo había visto."""
+        there = {f"arx-gate.service/{n}": 700 + i for i, n in enumerate(bpflsm.CG_ATTR_FILES)}
+
+        def cg_stat(path, ns=True):
+            for name, ino in there.items():
+                if path == os.path.join(selfprotect.CGROUP, name):
+                    return SimpleNamespace(st_ino=ino)
+            raise FileNotFoundError(path)
+        a = {"sender": 1, "sig": bpflsm.CG_MARK, "target": 703}
+        event = {"at": 1.0, "action": "self_denied", "n": 36, "uid": 0, "comm": "systemd", **a}
+        with mock.patch.object(selfprotect, "_cg_stat", cg_stat), \
+                mock.patch.object(selfprotect, "_unit_root", lambda unit, root=None: selfprotect.CGROUP):
+            selfprotect.note_unit_limits()
+            there.clear()
+            self.assertEqual([f["sev"] for f in selfprotect.findings([event])], ["info"])
+            self.assertEqual([f["sev"] for f in selfprotect.findings([{**event, "target": 704}])], ["crit"])
+
     def test_al_recorrer_los_cgroups_se_recuerdan_los_topes(self):
         root = os.path.join(str(self.state), "arx.slice")
         d = os.path.join(root, "arx-gate.service")
