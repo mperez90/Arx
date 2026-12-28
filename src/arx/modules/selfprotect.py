@@ -5128,7 +5128,7 @@ class Keeper:
     def _see_orphans(self) -> None:
         """Esperando un conjunto: los de Arx que nadie vivo sujeta (secrets_orphaned), para arx doctor y arx protect status.
         Lo mira el gate, que puede comparar sus programas; desde una sesión, eso pide la ventana. None: no espera."""
-        waits = self.totp_wait and getattr(self, "totp_wait_why", None) not in ("tpm", "sealed") or \
+        waits = getattr(self, "totp_wait", False) and getattr(self, "totp_wait_why", None) not in ("tpm", "sealed") or \
             self.sec is None and str(getattr(self, "sec_state", "") or "").startswith("waiting")
         if not waits:
             self.orphaned = None
@@ -14499,6 +14499,9 @@ def unvouched_text(st: dict | None = None) -> str | None:
     keys = [str(k) for k in st.get("config_unvouched") or []]
     if not keys:
         return None
+    if "off_vouched" in st and st["off_vouched"] is None:      # la foto provisional: aún no sabe qué avaló nadie
+        return tr("  configuration  the gate is still checking what the accounts vouched; until then it enforces config.json "
+                  "without what loosens")
     return tr("  configuration  the gate enforces what an account vouched; config.json says otherwise in {keys} (the "
               "guardian and the commands read the disk): vouch it with  sudo arx protect adopt  or put it back",
               keys=", ".join(keys[:8]) + ("…" if len(keys) > 8 else ""))
