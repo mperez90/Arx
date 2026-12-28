@@ -239,7 +239,7 @@ class OwnThingsAreNotNew(unittest.TestCase):
             self.assertEqual(baseline._in_arx_cgroup(text), mine, text)
 
     def test_modules_the_kernel_loads_for_arxs_own_questions(self):
-        loaded = {"unix_diag": "", "tcp_diag": "", "inet_diag": "", "evil": "", "unix_diag_x": ""}
+        loaded = {"unix_diag": "", "tcp_diag": "", "inet_diag": "", "af_packet_diag": "", "evil": "", "unix_diag_x": ""}
         with mock.patch.object(sensors, "kernel_modules", lambda proc_root="/proc": dict(loaded)):
             got = sensors.detect_kernel_modules(known=(), check_hidden=False)
         self.assertEqual(sorted(f["target"]["module"] for f in got), ["evil", "unix_diag_x"])

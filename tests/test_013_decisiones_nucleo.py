@@ -173,6 +173,15 @@ class Sensors(Kernel):
         self.assertEqual(self.added, ["fmod_ret __hid_bpf_tail_call · hid_tail_call (kernel)"])
         self.assertEqual(th.items(), ["fmod_ret __hid_bpf_tail_call · hid_tail_call (el núcleo)"])
 
+    def test_the_one_of_the_kernel_is_noted_while_learning_too(self):
+        self.hook(2, th.MODIFY_RETURN, 17, "hid_tail_call")
+        self.assertEqual(self.look(learning=True), [])
+        self.assertEqual(self.added, ["fmod_ret __hid_bpf_tail_call · hid_tail_call (kernel)"])
+        self.owner(8, "unit:other.service", "other")
+        self.hook(30, th.LSM_MAC, 11, "gate", [8], kind="lsm")
+        got = self.look(learning=True)
+        self.assertEqual([(f["sev"], "hid_tail_call" in str(f)) for f in got], [("info", False)])
+
     def test_one_that_only_looks_like_it_is_said(self):
         self.owner(8, "unit:other.service", "other")
         for case in ((th.KERNEL_FIRST + 1, 17, "hid_tail_call", (), None), (3, 12, "hid_tail_call", (), None), (3, 17, "hid_tail", (), None),

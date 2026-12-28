@@ -169,7 +169,7 @@ def scan(infos, told=()) -> None:
         of = _whose[prog]
         what = f"{how} {place} · {name}"
         now.append({"item": f"{what} ({of['of']})", "shown": f"{what} ({of['label']})", "kept": f"{what} ({of['alone']})" if of["alone"] and of["ofs"] else "", "sev": severity(how, place),
-                    "prog": prog, "told": prog in told, **{k: of[k] for k in ("who", "sure", "learn", "ofs")},
+                    "prog": prog, "told": prog in told, "native": of["of"] == "kernel", **{k: of[k] for k in ("who", "sure", "learn", "ofs")},
                     "wait": of["sure"] is None and of["asked"] < ASK})
     _now["hooks"] = now
 
@@ -206,8 +206,8 @@ def findings(sets: dict, learning: bool = False) -> list[dict]:
     elif take:
         baseline.update_items(SET, dict.fromkeys(take))
     out = []
-    if ours and (first or learning):
-        out.append({**_finding("info", ours), "why": tr("it was already there: Arx takes it as normal")})
+    if (say := [h for h in ours if not h["native"]]) and (first or learning):      # lo que trae el núcleo se apunta y no se cuenta
+        out.append({**_finding("info", say), "why": tr("it was already there: Arx takes it as normal")})
     if new := [h for h in fresh if h not in ours]:
         out.append({**_finding("high" if any(h["sev"] == "high" for h in new) else "med", new), "set": SET, "item": SEP.join(sorted({h["item"] for h in new})),
                     "why": tr("it can allow, refuse or change operations of the whole server, Arx's included. A sensor of the system or of the "

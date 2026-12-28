@@ -1839,9 +1839,9 @@ def hidden_modules(loaded: dict, sys_root: str = "/sys") -> list[str]:
 
 _NETFILTER = ("nft_", "nf_", "nfnetlink", "nf_tables")
 # H16 (campo rc3): lo que el núcleo carga a demanda cuando el propio Arx pregunta por sus sockets (sock_diag: ctrescape
-# por AF_UNIX; flowwatch y rootcheck por TCP). Del árbol y firmado, como los de netfilter: no es un módulo nuevo del
+# por AF_UNIX; flowwatch y rootcheck por TCP; rawsock por AF_PACKET). Del árbol y firmado, como los de netfilter: no es un módulo nuevo del
 # sistema vigilado. Uno de fuera del árbol o sin firma con ese nombre sigue siendo crítico.
-ARX_AUTOLOADED = frozenset({"unix_diag", "inet_diag", "tcp_diag", "sock_diag"})
+ARX_AUTOLOADED = frozenset({"unix_diag", "inet_diag", "tcp_diag", "af_packet_diag", "sock_diag"})
 
 
 def detect_kernel_modules(known=(), proc_root: str = "/proc", sys_root: str = "/sys",
