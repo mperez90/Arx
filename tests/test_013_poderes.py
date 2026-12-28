@@ -37,6 +37,13 @@ def _finding(**kw):
     return up.findings_for({**EV, **kw}, {"pid": 5}, "job (pid 5)", None, "apuntado", "service")
 
 
+class Case(unittest.TestCase):
+    def enterContext(self, cm):   # Python 3.10
+        got = cm.__enter__()
+        self.addCleanup(cm.__exit__, None, None, None)
+        return got
+
+
 class Names(unittest.TestCase):
     def test_instances_of_a_template_are_learned_as_one(self):
         self.assertEqual(up.stable("web@2.service"), "web@.service")
@@ -121,7 +128,7 @@ class Entries(unittest.TestCase):
         self.assertEqual((len(st["items"]), len(st["hold"])), (up.MAX, 2))
 
 
-class Keys(unittest.TestCase):
+class Keys(Case):
     """Which file of now an item that was learned stands for."""
     K1, K2 = struct.pack("<QQQ", 1, 1, 1), struct.pack("<QQQ", 2, 2, 2)
 
@@ -193,7 +200,7 @@ class Keys(unittest.TestCase):
             self.assertEqual(ask(), (frozenset({self.K1, self.K2}), {}))
 
 
-class Starts(unittest.TestCase):
+class Starts(Case):
     """A service is refused something only after one of its starts was seen from beginning to end."""
 
     def setUp(self):
@@ -703,7 +710,7 @@ class Reading(unittest.TestCase):
             self.assertEqual(sev(), ["crit"])
 
 
-class LastKnown(unittest.TestCase):
+class LastKnown(Case):
     """What the gate does with an account whose directory does not answer."""
 
     def setUp(self):
