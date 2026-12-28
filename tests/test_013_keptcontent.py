@@ -441,6 +441,8 @@ class OwnThread(Base):
                 self.wake()
             self.assertIn(good, seen)
             self.assertIsNot(kc._worker["thread"], first)
+            while not kc.status()["pending"] and time.monotonic() < until:      # se apunta al acabar la vuelta, tras `good`
+                time.sleep(0.02)
             got = kc.status()
             self.assertEqual((got["replaced"], got["waiting_for"], got["pending"]), (1, [bad], 1))
             release.set()

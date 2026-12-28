@@ -66,6 +66,9 @@ class TheGuardianSaysItAsItLeaves(unittest.TestCase):
             p = mock.patch.object(service, name, os.path.join(self.d, name.lower()))
             p.start()
             self.addCleanup(p.stop)
+        p = mock.patch("arx.modules.life.LEAVING", [None])       # goodbye apunta por qué se va, y aquí nadie se va
+        p.start()
+        self.addCleanup(p.stop)
 
     def test_it_leaves_its_mark_and_does_what_the_stop_post_did(self):
         with mock.patch.object(service, "stopped", mock.Mock(return_value=0)) as st:

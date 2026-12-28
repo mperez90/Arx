@@ -325,6 +325,7 @@ class TheGuardianTellsTheGateWhatAWitnessSaid(unittest.TestCase):
     def setUp(self):
         self.asked = []
         for p in (mock.patch.dict(bootclock._told, {}, clear=True), mock.patch.object(life, "in_guard", lambda: True),
+                  mock.patch.object(life, "LEAVING", [None]),
                   mock.patch.object(selfprotect, "ask_gate", lambda req, timeout=None: self.asked.append(req) or {"ok": True})):
             p.start()
             self.addCleanup(p.stop)

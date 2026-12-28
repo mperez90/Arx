@@ -157,7 +157,7 @@ class Taken(unittest.TestCase):
             prof = {"subjects": {"/system.slice/podman.service": {"unit": "podman.service", "status": "watching"}}}
 
             def key(path, *_):
-                return struct.pack("<QIIQ", 900, 5, 0, 22) if path == "/usr/sbin/criu" else None
+                return struct.pack("<QIIQ", *{"/usr/sbin/criu": (900, 5, 0, 22), "/usr/bin/podman": (901, 5, 0, 22)}[path])
             msg = up.state({}, prof)
             self.assertIn("podman.service", msg["units"])
             self.assertEqual(self.take(container, powers=up.entries(msg, key, now=10 ** 9)), (False, None))
