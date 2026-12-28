@@ -61,6 +61,10 @@ DROPIN_DNS_TEXT = ("# Arx self-protection (B4): `systemctl stop|restart arx-dnse
 DROPIN_GATE = "/etc/systemd/system/arx-gate.service.d/50-arx-protect.conf"
 DROPIN_GATE_TEXT = ("# Arx self-protection (B4): `systemctl stop|restart arx-gate` is refused. To lift it:  arx protect "
                     "off\n[Unit]\nRefuseManualStop=yes\n")
+# Lo que la versión siguiente escribe además en la unidad del gate: systemd le guarda dos descriptores entre un proceso y
+# el siguiente. Al actualizar, quien entrega el conjunto al gate nuevo es la versión que se va, y la unidad ya es la nueva:
+# estas dos líneas, con estos valores y en esa unidad, son de Arx
+NEXT_GATE_TEXT = "[Service]\nFileDescriptorStoreMax=2\nFileDescriptorStorePreserve=restart\n"
 # `arx protect limits`: los topes de una unidad de Arx que una cuenta con «configure» acepta. Los guarda el gate (en su
 # estado) y van en un drop-in propio; uno con otro contenido es ajeno (keep_units lo quita)
 LIMITS_UNITS = {"arx": "arx.service", "arx-gate": "arx-gate.service", "arx-dnsearly": "arx-dnsearly.service"}
@@ -2408,8 +2412,9 @@ def own_unit_text(unit: str, program: str, enforce: bool = False) -> str | None:
 
 
 def _own_unit_texts(unit: str, paths: list[str]) -> list[str]:
-    """Lo que Arx pone en esa unidad: su texto, con la orden que lleva (si es la de Arx), y sus drop-ins."""
-    out = {"arx.service": [DROPIN_TEXT], "arx-gate.service": [DROPIN_GATE_TEXT],
+    """Lo que Arx pone en esa unidad: su texto, con la orden que lleva (si es la de Arx), sus drop-ins y lo que le pone
+    además la versión siguiente."""
+    out = {"arx.service": [DROPIN_TEXT], "arx-gate.service": [DROPIN_GATE_TEXT, NEXT_GATE_TEXT],
            "arx-dnsearly.service": [DROPIN_DNS_TEXT]}.get(unit, [])
     words = UNIT_WORDS.get(unit)
     for path in paths if words else ():

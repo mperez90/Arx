@@ -9,15 +9,17 @@ import os
 
 os.environ["ARX_LANG"] = "es"
 
+import hashlib  # noqa: E402
 import re  # noqa: E402
 import shlex  # noqa: E402
 import sys  # noqa: E402
+import tempfile  # noqa: E402
 import unittest  # noqa: E402
 from unittest import mock  # noqa: E402
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
-from arx.modules import arxprog, selfprotect  # noqa: E402
+from arx.modules import arxprog, selfprotect, unitcheck  # noqa: E402
 
 PROGRAM = "/usr/bin/python3 -I -S /usr/lib/arx/arx.pyz"
 EXEC = ("ExecStart",) + selfprotect.UNIT_EXEC_PROPS
@@ -96,6 +98,58 @@ class NoUnitOfArxIsLeftOut(unittest.TestCase):
         self.assertEqual(sorted(found - judged - set(NOT_JUDGED)), [])
         self.assertEqual(sorted(set(NOT_JUDGED) - found), [])            # nada revisado que ya no exista
         self.assertTrue(set(selfprotect.UNIT_WORDS) <= judged)            # las de su identidad, siempre
+
+
+# lo que 0.1.2 reconoce como de Arx en cada unidad, además de las órdenes (ExecStart y ExecStopPost, abajo) y de lo que no
+# decide qué código corre. Al actualizar, la versión que se va juzga con esto la unidad que la nueva acaba de escribir: no
+# se añade nada aquí sin que la versión publicada ya lo reconozca
+KNOWN_TO_012 = {
+    "arx.service": {"Type=simple", "Slice=arx.slice", "NotifyAccess=main"},
+    "arx-gate.service": {"Type=notify", "Slice=arx.slice", "NotifyAccess=main", "WatchdogSignal=SIGKILL",
+                         "RuntimeDirectory=arx", "RuntimeDirectoryMode=0700", "RuntimeDirectoryPreserve=yes",
+                         "FileDescriptorStoreMax=2", "FileDescriptorStorePreserve=restart"},
+    "arx-dnsearly.service": {"Type=notify", "Slice=arx.slice", "NotifyAccess=main"},
+}
+# sha256 de la orden ExecStopPost de arx.service en 0.1.2
+STOP_POST_012 = "ab518b62981c24d2a6e4c1ad678e5327fba55278564336ba79b63ae4710a847f"
+
+
+class WhatTheNextVersionWrites(unittest.TestCase):
+    def setUp(self):
+        p = mock.patch.object(arxprog, "programs", lambda: frozenset({("/usr/lib/arx/arx.pyz",)}))
+        p.start()
+        self.addCleanup(p.stop)
+        d = tempfile.TemporaryDirectory()
+        self.addCleanup(d.cleanup)
+        self.d = d.name
+
+    def foreign(self, unit, *lines):
+        path = os.path.join(self.d, unit)
+        with open(path, "w", encoding="utf-8", newline="\n") as f:
+            f.write("\n".join([selfprotect.own_unit_text(unit, PROGRAM), "[Service]", *lines, ""]))
+        return [x.partition(" (")[0] for x in
+                unitcheck.foreign([path], selfprotect._own_unit_texts(unit, [path]),
+                                  lambda words: selfprotect._unit_command(words, unit))]
+
+    def test_every_line_is_one_0_1_2_knows(self):
+        for unit in selfprotect.UNIT_WORDS:
+            with self.subTest(unit):
+                writes = [(key, value) for section, key, value in unitcheck.directives(selfprotect.own_unit_text(unit, PROGRAM))
+                          if unitcheck.decides_code(section, key, value)]
+                stop = [hashlib.sha256(v.encode()).hexdigest() for k, v in writes if k == "ExecStopPost"]
+                self.assertEqual(stop, [STOP_POST_012] if unit == "arx.service" else [])
+                rest = {f"{k}={v}" for k, v in writes if k not in ("ExecStart", "ExecStopPost")}
+                self.assertEqual(sorted(rest - KNOWN_TO_012[unit]), [])
+
+    def test_the_two_lines_of_the_gate(self):
+        self.assertEqual(self.foreign("arx-gate.service", "FileDescriptorStoreMax=2", "FileDescriptorStorePreserve=restart"), [])
+
+    def test_with_another_value_or_in_another_unit_they_are_not(self):
+        for line in ("FileDescriptorStoreMax=9", "FileDescriptorStorePreserve=yes"):
+            self.assertEqual(self.foreign("arx-gate.service", line), [line.partition("=")[0] + "="])
+        for unit in ("arx.service", "arx-dnsearly.service"):
+            for line in ("FileDescriptorStoreMax=2", "FileDescriptorStorePreserve=restart"):
+                self.assertEqual(self.foreign(unit, line), [line.partition("=")[0] + "="], unit)
 
 
 if __name__ == "__main__":
