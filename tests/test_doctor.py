@@ -1145,7 +1145,8 @@ class DeadlineTests(Host):
             release.wait(30)
             return self.doc._check("auditd", "ok", "late")
         broken = tuple((i, hangs if i == "auditd" else f) for i, f in self.doc.CHECKS)
-        with mock.patch.object(self.doc, "CHECKS", broken), mock.patch.object(self.doc, "BUDGET_S", 0.6):
+        with mock.patch.object(self.doc, "CHECKS", broken), mock.patch.object(self.doc, "BUDGET_S", 0.6), \
+                mock.patch.object(self.doc, "STALL_S", 0.2), mock.patch.object(self.doc, "_host_busy", lambda: False):
             started = time.monotonic()
             result = {c["id"]: c for c in self.doc.run_checks()}
             took = time.monotonic() - started
@@ -1165,13 +1166,27 @@ class DeadlineTests(Host):
         def slow_run(argv, timeout=8):
             release.wait(30)
             return None
-        with mock.patch.object(self.doc, "_run", slow_run), mock.patch.object(self.doc, "BUDGET_S", 0.6):
+        with mock.patch.object(self.doc, "_run", slow_run), mock.patch.object(self.doc, "BUDGET_S", 0.6), \
+                mock.patch.object(self.doc, "STALL_S", 0.2), mock.patch.object(self.doc, "_host_busy", lambda: False):
             started = time.monotonic()
             result = self.doc.run_checks()
         self.assertLess(time.monotonic() - started, 2.0)
         self.assertEqual(len(result), len(IDS))
         self.assertEqual(self.doc.exit_code(result) >= 1, True)
         self.assertIs(self.doc._run, real_run)
+
+    def test_a_busy_host_gets_the_time_its_answers_need(self):
+        def slow(ctx):
+            import time
+            time.sleep(1.5)
+            return self.doc._check("auditd", "ok", "late but fine")
+        some = tuple((i, slow if i == "auditd" else f) for i, f in self.doc.CHECKS)
+        for busy, most, want in ((True, 25.0, "ok"), (True, 0.1, "warn"), (False, 25.0, "warn")):
+            with mock.patch.object(self.doc, "CHECKS", some), mock.patch.object(self.doc, "BUDGET_S", 0.3), \
+                    mock.patch.object(self.doc, "STALL_S", 0.2), mock.patch.object(self.doc, "BUSY_MAX_S", most), \
+                    mock.patch.object(self.doc, "_host_busy", lambda busy=busy: busy):
+                result = {c["id"]: c["status"] for c in self.doc.run_checks()}
+            self.assertEqual(result["auditd"], want, (busy, most))
 
     def test_the_budget_grows_only_for_the_options_that_use_the_network(self):
         self.assertEqual(self.doc._budget(False, False, False), self.doc.BUDGET_S)

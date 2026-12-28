@@ -42,6 +42,8 @@ DPKG_LOCK = "/var/lib/dpkg/lock-frontend"
 REVIVE_TIMER = "/etc/systemd/system/arx-revive.timer"
 CGROUP2_MARK = "/sys/fs/cgroup/cgroup.controllers"
 BUDGET_S = 4.5               # plazo total de las comprobaciones locales: lo que no conteste a tiempo sale ⚠ «sin respuesta»
+BUSY_MAX_S = 25.0            # y lo que se añade, como mucho, en un host ocupado o mientras siguen llegando respuestas
+STALL_S = 1.0                # sin respuestas ni trabajo propio en este rato, y con el host libre: lo que falta está colgado
 KEY_SETS = ("ok4", "watched2")   # sin ellos la tabla `inet arx` existe pero no contiene nada de lo que hace falta
 AUDIT_KEYS = ("arx_ident", "arx_denied", "arx_cfg")   # arx_canary solo si hay señuelos plantados
 
@@ -1861,8 +1863,37 @@ def _budget(model: bool, send_test: bool, network: bool) -> float:
     return BUDGET_S + (40.0 if model else 0.0) + (15.0 if send_test else 0.0) + (8.0 if network else 0.0)
 
 
+def _host_busy() -> bool:
+    """¿Hay más trabajo que procesadores? Entonces una orden sana puede tardar varios segundos en contestar."""
+    try:
+        with open("/proc/pressure/cpu", encoding="ascii", newline="\n") as fh:
+            m = re.search(r"some avg10=([\d.]+)", fh.read())
+        if m and float(m.group(1)) >= 20.0:
+            return True
+    except (OSError, ValueError):
+        pass
+    try:
+        return os.getloadavg()[0] > (os.cpu_count() or 1)
+    except OSError:
+        return False
+
+
+def _wait(threads: list, deadline: float, answered) -> None:
+    """Hasta que contesten todas o se acabe el plazo; pasado el plazo, solo mientras avanza o el host está ocupado."""
+    for t in threads:
+        t.join(max(0.0, deadline - time.monotonic()))
+    last, moved = (answered(), time.process_time()), time.monotonic()
+    while any(t.is_alive() for t in threads) and (now := time.monotonic()) < deadline + BUSY_MAX_S:
+        seen = (answered(), time.process_time())
+        if seen[0] != last[0] or seen[1] - last[1] >= 0.05:
+            last, moved = seen, now
+        elif now - moved >= STALL_S and not _host_busy():
+            return
+        next(t for t in threads if t.is_alive() or t is threads[-1]).join(0.1)
+
+
 def run_checks(model: bool = False, send_test: bool = False, network: bool = False) -> list[dict]:
-    """Todas las comprobaciones, en orden y a la vez, con un plazo total. Ninguna tumba a las demás: una que falla al
+    """Todas las comprobaciones, en orden y a la vez, con un plazo total (más largo en un host ocupado). Ninguna tumba a las demás: una que falla al
     ejecutarse es un ⚠, y una que no contesta a tiempo es un ⚠ «sin respuesta» (no se espera a la colgada)."""
     ctx = {"cfg": config.load_config() or {}, "now": _now(),
            "opts": {"model": model, "send_test": send_test, "network": network}}
@@ -1880,8 +1911,7 @@ def run_checks(model: bool = False, send_test: bool = False, network: bool = Fal
     for t in threads:
         t.start()
     deadline = time.monotonic() + _budget(model, send_test, network)
-    for t in threads:
-        t.join(max(0.0, deadline - time.monotonic()))
+    _wait(threads, deadline, lambda: len(results))
     done = dict(results)  # lo que llegue tarde ya no cuenta
     return [done.get(id_) or _check(id_, WARN, tr("no answer within the time limit"),
                                     tr("run it again; if it persists, look at what that check asks the system"))

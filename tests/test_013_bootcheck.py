@@ -637,6 +637,33 @@ class Caso(unittest.TestCase):
         self.initrd(("usr/bin/setupcon", 0o100755, head + b"id\n" + tail))
         self.assertEqual([k for _p, k in self.items()], ["tampered"])
 
+    def test_lo_que_un_guion_del_paquete_escribe_en_la_imagen(self):
+        """El dhcpcd.conf de la imagen (Ubuntu 24.04) lo escribe un guion de initramfs-tools; el paquete da otro para el servidor."""
+        text, own = b"persistent\nslaac private\n\nduid ll\n", b"# el del servidor\n"
+        hook = b'#!/bin/sh\nmkdir -p "${DESTDIR}/etc"\ncat >"${DESTDIR}/etc/dhcpcd.conf" <<EOF\n' + text + b"EOF\ntrue\n"
+        at = "usr/share/initramfs-tools/hooks/dhcpcd"
+
+        def sums(body):
+            self.put("var/lib/dpkg/info/dhcp-hook.md5sums",
+                     hashlib.md5(body).hexdigest().encode() + b"  " + at.encode() + b"\n")
+        self.put("etc/dhcpcd.conf", own)
+        self.put("var/lib/dpkg/status", b"Package: dhcpcd-base\nConffiles:\n /etc/dhcpcd.conf "
+                 + hashlib.md5(own).hexdigest().encode() + b"\n")
+        self.put(at, hook)
+        sums(hook)
+        self.initrd(("etc/dhcpcd.conf", 0o100644, text))
+        self.assertEqual(self.items(), [])
+        self.initrd(("etc/dhcpcd.conf", 0o100644, text + b"script /x\n"))      # no es lo que él escribe
+        self.assertEqual([k for _p, k in self.items()], ["tampered"])
+        self.initrd(("etc/dhcpcd.conf", 0o100644, text))
+        self.put(at, hook + b"# cambiado\n")                                   # ni vale un guion que no es el del paquete
+        self.assertEqual([k for _p, k in self.items()], ["tampered"])
+        moving = hook.replace(b"duid ll", b"duid $ID")                         # ni lo que depende de otra cosa
+        self.put(at, moving)
+        sums(moving)
+        self.initrd(("etc/dhcpcd.conf", 0o100644, text.replace(b"duid ll", b"duid $ID")))
+        self.assertEqual([k for _p, k in self.items()], ["tampered"])
+
     def test_openssl_cnf_que_se_repite_a_si_mismo(self):
         lines = b"a0 = " + b"x" * 100 + b"\n" + b"".join(b"a%d = $a%d$a%d$a%d$a%d\n" % (n, *(n - 1,) * 4) for n in range(1, 30))
         self.put("etc/pki/tls/openssl.cnf", lines)

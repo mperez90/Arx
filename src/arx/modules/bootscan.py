@@ -280,6 +280,10 @@ class Index:
         self._names = {os.fsencode(p.rsplit("/", 1)[-1]) for p in paths}
         self._roots = {m.group(1) for n in self._names if (m := _SONAME.match(n))}
         self.known = False
+        self.dictated = _dictated(tree)
+        for hook, _md5, _sha in self.dictated.values():
+            self._names.add(os.fsencode(hook.rsplit("/", 1)[-1]))
+            self._paths = self._paths | {canon(hook)}
         rows = tree.rpmdb()
         if rows is not None:
             self._rpm(rows)
@@ -545,6 +549,25 @@ def _early(m) -> bool:
         m.head[:4] == b"\x01\0\0\0" or m.head[:4] == b"DMA\0")
 
 
+# lo que un guion de initramfs-tools escribe entero en la imagen, al pie de la letra: cat >"${DESTDIR}/etc/x.conf" <<EOF … EOF
+_HOOKS = "/usr/share/initramfs-tools/hooks"
+_DICTATED = re.compile(rb"""^[ \t]*cat[ \t]*>[ \t]*"?\$(?:\{DESTDIR\}|DESTDIR)/([\w./+-]+)"?[ \t]*<<[ \t]*(['"]?)(\w+)\2[ \t]*\n(.*?)^\3$""",
+                       re.M | re.S)
+
+
+def _dictated(tree: Tree) -> dict[str, tuple[str, str, str]]:
+    """{ruta canónica en la imagen: (guion, md5 del guion, sha256 de lo que escribe)}. Lo que depende de una variable o de
+    una orden no se sabe de antemano: no está."""
+    out = {}
+    for name in tree.names(_HOOKS):
+        data = tree.read(hook := f"{_HOOKS}/{name}")
+        for m in _DICTATED.finditer(data or b""):
+            if m.group(2) or not re.search(rb"[$`\\]", m.group(4)):
+                out[canon(os.fsdecode(m.group(1)))] = (hook, hashlib.md5(data, usedforsecurity=False).hexdigest(),
+                                                       hashlib.sha256(m.group(4)).hexdigest())
+    return out
+
+
 # ---- abrir cada imagen --------------------------------------------------------------------------------------------------
 
 def _member(path: str, data: bytes, mode: int = 0o100644) -> bootimg.Member:
@@ -805,6 +828,16 @@ def _verdict(tree: Tree, img: _Image, idx: Index, m, tools: dict, sources, v: di
     if _inside(img, m) and (_early(m) or generated(m.path, m.data, live)
                             or m.path.endswith("/hwdb.bin") and m.head[:8] == b"KSLPHHRH"):
         return "gen"
+    if _inside(img, m) and (told := idx.dictated.get(canon(m.path))) is not None:
+        by = idx.path.get(canon(told[0]))              # el guion, tal cual lo puso su paquete
+        if by is not None and by[1] == told[1]:
+            if m.sha256 == told[2]:
+                return "gen"
+            if idx.installed(by[2]) > built:           # la imagen se hizo con el guion de antes
+                v.update(pkg=by[2], src=by[0])
+                if idx.installed(by[2]) > (img.what.get("at") or 0.0):
+                    v["late"] = True
+                return "old"
     if _inside(img, m) and (same := _ossl_flat(tree, m)) is not None:
         return "gen" if same else "data"
     if img.kind in ("espcfg", "grubcfg"):
