@@ -5079,6 +5079,7 @@ class Keeper:
         if self.sec is None:
             self._establish_secrets()
         if self.sec is None:
+            self._see_orphans()
             return
         if str(getattr(self, "sec_state", "") or "").startswith("unpinned") and not getattr(self.sec, "pinned", True):
             self._repin()
@@ -5119,9 +5120,26 @@ class Keeper:
                 vitals.counted("selfprotect.Keeper._sync_set", _err)
         if self.totp_wait:
             self._load_held()
+        self._see_orphans()
         self._kernel_record()                  # tmpleak5: un episodio de antes de tener conjunto
         if getattr(self, "_kernel_due", False):
             self._kernel_settle()
+
+    def _see_orphans(self) -> None:
+        """Esperando un conjunto: los de Arx que nadie vivo sujeta (secrets_orphaned), para arx doctor y arx protect status.
+        Lo mira el gate, que puede comparar sus programas; desde una sesión, eso pide la ventana. None: no espera."""
+        waits = self.totp_wait and getattr(self, "totp_wait_why", None) not in ("tpm", "sealed") or \
+            self.sec is None and str(getattr(self, "sec_state", "") or "").startswith("waiting")
+        if not waits:
+            self.orphaned = None
+        elif self.__dict__.get("orphaned") is None or time.monotonic() >= self.__dict__.get("_orphans_next", 0.0):
+            self.orphaned = secrets_orphaned()
+            self._orphans_next = time.monotonic() + ORPHANS_EVERY_S
+
+    def _orphans_told(self) -> list[str] | None:
+        """Lo que vio _see_orphans, mientras lo siga mirando: con la autoprotección apagada ya no lo hace."""
+        fresh = time.monotonic() < self.__dict__.get("_orphans_next", 0.0) + 2 * ORPHANS_EVERY_S
+        return self.__dict__.get("orphaned") if fresh else None
 
     @staticmethod
     def _mark_made(sec) -> None:
@@ -10637,6 +10655,7 @@ class Keeper:
                      "keys_full": getattr(getattr(self, "signer", None), "full", None),
                      "left_gate_tries": int(getattr(self, "left_gate_tries", 0) or 0),
                      "left_guard_tries": int(getattr(self, "left_guard_tries", 0) or 0),
+                     "orphaned": self._orphans_told(),
                      # el proxy de la configuración que avala este gate (keep_units reconoce así el drop-in de Arx)
                      "proxy": ((self.cfg.get("network") or {}).get("proxy") if isinstance(self.cfg, dict) else None),
                      # M1: los servidores de salida del sistema que Arx nunca corta, y la siembra única
@@ -18369,7 +18388,7 @@ def run(args) -> int:
             print(line)
         if gst.get("totp_held") or gst.get("totp_wait"):
             # verificación de 0c8abc4, puntos 2 y 4: lo que es verdad, también con la autoprotección apagada
-            if gst.get("totp_wait") and gst.get("totp_wait_why") not in ("tpm", "sealed") and secrets_orphaned():
+            if gst.get("totp_wait") and gst.get("totp_wait_why") not in ("tpm", "sealed") and orphaned_seen(gst):
                 print(tr("  code secrets   guarded in the kernel for a gate that is gone and nobody can hand them over: "
                          "no account code can be checked. Way out: restart the server (keeps every code), or each "
                          "account makes its code again:  sudo arx account recover <name>"))
@@ -19164,6 +19183,9 @@ def _set_holder(path: str) -> str:
     return next((v for v in ("arx", "unknown", "other") if v in seen), "none")
 
 
+ORPHANS_EVERY_S = 10.0          # con el gate esperando, cada cuánto mira si alguien vivo sujeta el conjunto
+
+
 def secrets_orphaned() -> list[str]:
     """pinroot (lab), para arx doctor: los conjuntos de Arx ocupados que nadie vivo sujeta, si no hay otro de Arx que
     sujete vivo el guardián o el relevo (o del que systemd no dice ahora quién lo sujeta): con el gate esperando, nadie
@@ -19177,6 +19199,13 @@ def secrets_orphaned() -> list[str]:
     if any(v in ("arx", "unknown") for v in holder.values()):
         return []
     return [p for p, v in holder.items() if v == "none"]
+
+
+def orphaned_seen(gst: dict) -> list[str]:
+    """secrets_orphaned según el gate (su estado), que es quien puede mirarlo; si no lo dice (uno de antes, o con la
+    autoprotección apagada), mirado aquí."""
+    got = gst.get("orphaned")
+    return [str(p) for p in got] if isinstance(got, list) else secrets_orphaned()
 
 
 def _set_held_by_arx(path: str) -> bool:

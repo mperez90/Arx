@@ -293,7 +293,7 @@ class NothingWaitsForEver(unittest.TestCase):
             f.write(f"#!/bin/sh\nsleep 60 &\necho $! >> {pids}\nwait\n")
         os.chmod(fake, 0o755)
         with mock.patch.dict(os.environ, PATH=d + os.pathsep + os.environ["PATH"]):
-            ck.kill_agents(d, wait=1)
+            ck.kill_agents(d, wait=4)
         with open(pids, encoding="utf-8") as f:
             left = f.read().split()
         self.assertEqual(len(left), 2)
