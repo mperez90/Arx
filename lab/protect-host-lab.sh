@@ -13,10 +13,15 @@ fi
 if [ -e /etc/arx ] || [ -e /var/lib/arx ] || dpkg -s arx >/dev/null 2>&1; then
     echo "aquí ya hay un Arx: este laboratorio no lo toca" >&2; exit 2
 fi
-PASS=0; FAIL=0
+PASS=0; FAIL=0; LAB_T0=$(date +%s)
 step() { printf '\n══ %s ══\n' "$*"; }
 pass() { echo "  [OK] $*"; PASS=$((PASS + 1)); }
-fail() { echo "  [FAIL] $*"; FAIL=$((FAIL + 1)); }
+fail() { echo "  [FAIL] $*"; FAIL=$((FAIL + 1)); gate_facts; }
+# con cada fallo, cómo está el gate y lo último que dijo: si arrancó otra vez, cuándo y por qué
+gate_facts() {
+    systemctl show arx-gate -p ActiveState,SubState,MainPID,NRestarts,Result,ExecMainStatus,ActiveEnterTimestamp 2>/dev/null | paste -sd' ' | cut -c1-400
+    timeout 10 journalctl -u arx-gate --since "@$LAB_T0" -n 25 --no-pager -o short-precise 2>/dev/null | cut -c1-260
+}
 check() { local n=$1; shift; if "$@"; then pass "$n"; else fail "$n"; return 1; fi; }
 wait_for() { local n=$1 i; shift; for ((i = 0; i < n; i++)); do "$@" && return 0; sleep 1; done; return 1; }
 apy() { python3 -c "import sys; sys.path.insert(0, '/usr/lib/arx/arx.pyz')
