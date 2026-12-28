@@ -152,6 +152,13 @@ class WhatStatusSays(_Fresh):
         st = self.ask({"op": "status"})
         self.assertEqual(st.get("config_unvouched"), ["ip_response"])
         self.assertIn("ip_response", selfprotect.unvouched_text(st))
+        # con la foto provisional aún no se sabe qué está avalado: ni nombra claves ni manda avalarlas
+        self.k._strict_files = {"config": True}
+        self.addCleanup(setattr, self.k, "_strict_files", {})
+        line = selfprotect.unvouched_text(self.ask({"op": "status"}))
+        self.assertNotIn("ip_response", line)
+        self.assertNotIn("adopt", line)
+        self.k._strict_files = {}
         self.watch(60)
         self.watch(120)
         told = [e for e in self.tampered() if "ip_response" in e.get("what", [])]

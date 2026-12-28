@@ -6031,6 +6031,8 @@ ES = {
         "⚠ gate: su estado no se pudo escribir (lo tiene otro proceso de Arx)",
     "  configuration  the gate enforces what an account vouched; config.json says otherwise in {keys} (the guardian and the commands read the disk): vouch it with  sudo arx protect adopt  or put it back":
         "  configuración  el gate hace cumplir lo que avaló una cuenta; config.json dice otra cosa en {keys} (el guardián y las órdenes leen el disco): aválalo con  sudo arx protect adopt  o déjalo como estaba",
+    "  configuration  the gate is still checking what the accounts vouched; until then it enforces config.json without what loosens":
+        "  configuración  el gate aún comprueba lo que avalaron las cuentas; hasta entonces hace cumplir config.json sin lo que afloja",
     "⚠ Arx's gate does not answer and this process never had what it vouched: it goes on with the configuration without what loosens":
         "⚠ el gate de Arx no contesta y este proceso nunca tuvo lo que avaló: sigue con la configuración sin lo que afloja",
     "  window with an account: Arx's gate is still taking the secrets of the accounts' codes ({state}, {s} s so far):  sudo arx protect status  says when":
