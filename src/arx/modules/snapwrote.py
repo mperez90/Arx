@@ -20,8 +20,9 @@ import threading
 import time
 from collections import namedtuple
 
+from arx import fswalk
 from arx.i18n import tr
-from arx.modules import safepath, snapseal, statsig
+from arx.modules import fusefence, safepath, snapseal, statsig
 
 UNITS = "/etc/systemd/system"
 RULES = "/etc/udev/rules.d"
@@ -167,10 +168,9 @@ def program(path: str, wait: bool = True) -> snapseal.Seller | bool | None:
 def of_pid(pid: int, wait: bool = True) -> snapseal.Seller | bool | None:
     """De quién es el snap del que sale el programa de ese proceso, se vea en la ruta que se vea: dentro de su caja,
     /usr/bin/python3 es el de su snap base."""
-    try:
-        dev = os.stat(f"/proc/{pid}/exe").st_dev
-    except OSError:
+    if (ran := fusefence.stat_proc_exe(pid)) is None:
         return False
+    dev = ran.st_dev
     if os.major(dev) != snapseal.LOOP_MAJOR:
         return False
     for row in _rows():
@@ -221,11 +221,8 @@ def runs(pid: int, script: str | None) -> bool:
     if place(script):
         return trusted(program(script))
     if trusted(of_pid(pid)):                 # su /usr es el de su snap base, que nadie puede escribir
-        got = safepath.stat_as(f"/proc/{pid}/root", script)
-        try:
-            return bool(got) and got[0].st_dev == os.stat(f"/proc/{pid}/exe").st_dev
-        except OSError:
-            return False
+        got, ran = safepath.stat_as(f"/proc/{pid}/root", script), fusefence.stat_proc_exe(pid)
+        return bool(got) and ran is not None and got[0].st_dev == ran.st_dev
     return False
 
 
@@ -251,7 +248,7 @@ def find(ino: int, comm: str) -> str | None:
         return was[1]
     left, hits = WALK_MAX, set()
     for base in sorted(_served()):
-        for top, dirs, files in os.walk(base):
+        for top, dirs, files in fswalk.tree(base):
             left -= len(files) + len(dirs)
             for name in files:
                 if name[:15] == comm:
