@@ -477,6 +477,7 @@ ROUNDS = {
     "arx-kbrake": (kbrake, "_links_loop", ("LINKS_EVERY_S",), kbrake.LINKS_EVERY_S),
     "arx-gate-writer": (gate, "_run", ("WRITER_IDLE_S",), gate.WRITER_IDLE_S),
     "arx-corevouch": (corevouch, "run", ("wait", "TICK_S"), corevouch.IDLE_S),      # TICK_S: si no pudo esperar un aviso
+    "arx-vlive": (selfprotect, "_vlive_loop", ("self._vlive_round()",), selfprotect.LIVE_SEED_S),     # mira si algo pide otra pasada
     "arx-gate-vigil": (gate, "threads_vigil", ("VIGIL_EVERY_S",), gate.VIGIL_EVERY_S),
 }
 # Los que esperan a que alguien llame, los de una sola vez, los que solo están con una ventana de cuenta abierta o un sospechoso (arx-gateown)
@@ -484,10 +485,11 @@ ROUNDS = {
 NO_ROUNDS = {"arx-gate-protect", "arx-gate-client", "arx-gate-leave", "arx-close", "arx-close-", "arx-close-links", "arx-kbrake-load", "arx-burst-load", "arx-gate-burst",
              "arx-gate-burst-dir", "arx-gate-burst-pkg", "arx-gate-burst-who", "arx-still", "arx-still-load", "arx-canary",
              "arx-cg2-options", "arx-gateown", "arx-gatewake", "arx-held", "arx-hibernated", "arx-kdump-accept",
-             "arx-launched", "arx-secrets-relay", "arx-tpm-seal"}
+             "arx-launched", "arx-secrets-relay", "arx-tpm-seal", "arx-vlive-maps"}
 # Los de una sola vez que la vuelta del gate lanza de nuevo cada tanto: (dónde, quién dice cuándo, la espera, el periodo).
 RELAUNCHED = {"arx-hold": (snapkeep, "due", "self.EVERY_S", snapkeep.Held.EVERY_S)}      # con versiones de recuperación en LVM
-ROUNDS_PER_MIN = 872
+# 874: arx-vlive mira dos veces por minuto si algo pide otra pasada; que otro hilo lo avisara sería leer ese mapa en cada vuelta suya.
+ROUNDS_PER_MIN = 874
 
 
 class HowOftenTheGateWakes(unittest.TestCase):
