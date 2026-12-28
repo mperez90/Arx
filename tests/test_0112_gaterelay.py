@@ -2510,6 +2510,13 @@ class ProbesAreNotAttempts(unittest.TestCase):
         self.assertEqual(self.poll(k), [(888, 2)], "lo de otro proceso sigue siendo un intento")
         self.assertEqual(k._probe_ok, set(), "R3: la lista se vacía")
 
+    def test_checking_who_speaks_before_being_registered_is_the_gates_own(self):
+        k = self.attempts()
+        k.sec.attempts = lambda: [
+            {"sender": pid, "n": 1, "sig": bpflsm.PTRACE_MARK, "target": 4641, "uid": 0, "comm": "python3"}
+            for pid in (os.getpid(), 888)]
+        self.assertEqual(self.poll(k), [(888, 1)], "lo de otro proceso se dice como siempre")
+
     def test_r3_one_denial_per_probe_and_only_the_first_time(self):
         k = self.attempts(probe_ok={777})
         k.sec.attempts = lambda: [{"sender": 777, "n": 51, "sig": bpflsm.MAPW_MARK, "target": 0, "uid": 0,
