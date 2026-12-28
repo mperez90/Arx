@@ -368,7 +368,8 @@ def assemble(parts: list) -> bytes:
             # 0.1.2 · lim-kernel: jeq32/jne32 (BPF_JMP32, Linux 5.1+) comparan los 32 bits de abajo: un s_magic con el
             # bit alto puesto (ramfs, hugetlbfs) en un imm de 32 bits se extendería con signo y no casaría nunca
             code = {"ja": 0x05, "jne_imm": 0x55, "jeq_imm": 0x15, "jeq_reg": 0x1D, "jgt_reg": 0x2D,
-                    "jne_reg": 0x5D, "jgt_imm": 0x25, "jeq32_imm": 0x16, "jne32_imm": 0x56, "jset_imm": 0x45}[part[0]]
+                    "jne_reg": 0x5D, "jgt_imm": 0x25, "jeq32_imm": 0x16, "jne32_imm": 0x56, "jset_imm": 0x45,
+                    "jge_reg": 0x3D, "jsle32_imm": 0xD6, "jne32_reg": 0x5E}[part[0]]
             if part[0] == "ja":
                 out += insn(code, 0, 0, rel)
             elif part[0].endswith("_reg"):

@@ -528,6 +528,22 @@ class GuardToGate(unittest.TestCase):
         self.assertEqual((sent[0]["admins"], sent[0]["nonadmins"]), ([1000], [1001]))
         self.assertEqual(sent[1]["nonadmins"], [1001, 1002])
 
+    def test_a_gate_that_starts_again_hears_at_once(self):
+        """Un gate arrancado otra vez no sabe lo de antes: el guardián se lo manda en cuanto lo ve (su proceso principal
+        cambió), sin esperar al minuto."""
+        sent = []
+        gate = [111]
+        kcover._state.update(admins={0, 1000}, nonadmins={1001}, sent=None, sent_at=None)
+        from arx.modules import privwatch
+        with mock.patch.object(selfprotect, "ask_gate", lambda req, timeout=3.0: sent.append(req) or {"ok": True}), \
+                mock.patch.object(selfprotect, "_main_pid", lambda unit: gate[0]), \
+                mock.patch.object(privwatch, "kernel_state", lambda: {"sessions": [], "marked": [], "fcaps": []}):
+            kcover._send_state(100.0)
+            kcover._send_state(101.0)
+            gate[0] = 222
+            kcover._send_state(102.0)
+        self.assertEqual(len(sent), 2)
+
     def test_nothing_about_accounts_before_they_are_computed(self):
         sent = []
         kcover._state.update(admins=None, nonadmins=None, sent=None, sent_at=None)

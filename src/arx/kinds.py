@@ -608,7 +608,8 @@ _NO_PLAN = (
     "valuable_dir_refused",
     "valuable_budget_fixed", "valuable_budget_sealed", "valuable_learning_peak", "valuable_stopped",
     "valuable_tree_moved", "valuable_tree_released", "valuable_window_used", "valuable_tree_unresolved",
-    "valuable_btrfs_blind",
+    "valuable_btrfs_blind", "valuable_live_over", "valuable_reserve_full", "valuable_live_stranger",
+    "valuable_live_unanswered",
     "valuable_no_snapshot", "valuable_refused", "web_inprocess_code"
 )
 

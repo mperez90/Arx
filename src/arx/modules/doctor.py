@@ -1756,6 +1756,13 @@ def check_valuable(c: dict) -> dict:
             parts.append(tr("{tree}: the general budget, {n}", tree=r["tree"], n=r["budget"]))
         else:
             parts.append(tr("{tree}: starts learning when the service takes it", tree=r["tree"]))
+        if r.get("live_day"):
+            parts.append(tr("{tree}: also learning what each account keeps mapped, day {d} of {of}", tree=r["tree"],
+                            d=r["live_day"], of=7))
+    from arx.modules import kshield
+    if not kshield.live_supported():   # ktrees-map: sin bpf_for_each_map_elem, lo proyectado cuenta solo por ventana
+        parts.append(tr("writable shared mappings count once per file and window (this kernel cannot go through the "
+                        "live ones)"))
     blind = vbudget.btrfs_blind([r["tree"] for r in rows])
     if blind:
         return _check("valuable", WARN, "; ".join(parts) + ". " +

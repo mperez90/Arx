@@ -428,12 +428,14 @@ def _send_state(now: float) -> None:
            tuple(st.get("nonadmins") or ()), tuple(st["zfs"]), st["strict_services"],
            tuple(sorted(st["exempt"].items())), tuple(st["suid_pairs"]), tuple(sorted(st["tpm_origins"].items())),
            tuple(map(tuple, st["privileged"])), st["hibernated"], repr(st["powers"]))
-    if sig == _state.get("sent") and now - (_state.get("sent_at") or -1e9) < 60:
+    # un gate nuevo (arrancado otra vez) no sabe nada de esto: se le manda en cuanto se le ve, sin esperar al minuto
+    gate = _quiet(lambda: selfprotect._main_pid("arx-gate.service"), None)
+    if sig == _state.get("sent") and gate == _state.get("sent_gate") and now - (_state.get("sent_at") or -1e9) < 60:
         return
     reply = selfprotect.ask_gate({"op": "kcover_state", **st}, timeout=1.0)
     _quiet(lambda: unitpowers.answered(st["powers"], reply), None)
     if reply is not None:
-        _state.update(sent=sig, sent_at=now)
+        _state.update(sent=sig, sent_at=now, sent_gate=gate)
 
 
 # ── O7: las capacidades de fichero de un paquete verificado ─────────────────

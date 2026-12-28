@@ -57,6 +57,7 @@ from __future__ import annotations
 
 import contextlib
 import ctypes
+import errno
 import hashlib
 import os
 import stat
@@ -239,6 +240,12 @@ def offsets(btf: b.BTF) -> dict:
            "i_generation": m("inode", "i_generation"), "task_sessionid": m("task_struct", "sessionid"),
            "vma_flags": m("vm_area_struct", "vm_flags"), "vma_file": m("vm_area_struct", "vm_file"),
            "vmf_vma": m("vm_fault", "vma"), "d_flags": m("dentry", "d_flags"), "f_flags": m("file", "f_flags"),
+           # ktrees-map: las proyecciones compartidas con escritura que siguen vivas (address_space.i_mmap_writable)
+           "f_mapping": m("file", "f_mapping"), "mapping_host": m("address_space", "host"),
+           # las cuentas de un espacio de usuarios cuentan como su dueño (el de nivel 1, si no es root)
+           "cred_user_ns": m("cred", "user_ns"), "ns_parent": m("user_namespace", "parent"),
+           "ns_level": m("user_namespace", "level"), "ns_owner": m("user_namespace", "owner"),
+           "mmap_writable": m("address_space", "i_mmap_writable"), "i_mapping": m("inode", "i_mapping"),
            "bf_user_path": m("backing_file", "user_path"), "backing_file_tid": btf.find(btf.KIND_STRUCT, "backing_file"),
            "kf_rdonly_cast": btf.find(btf.KIND_FUNC, "bpf_rdonly_cast"),
            "d_sb": m("dentry", "d_sb"),
@@ -1197,7 +1204,10 @@ VT_DV = -144                      # un valor de vdir: [-144, -128) (16 bytes)
 VT_WINDOWS_MAX = 16
 VT_ANC_MAX = 256                  # las carpetas de encima de los árboles (moverlas es sacar el árbol)
 VT_SUB_MANY = 0xFFFFFFFF          # vtrees/vanc: esa clave es de carpetas de varios subvolúmenes (ver vtsub/vansub)
+VT_MOVED = 3                      # vstate[3]: cuántas veces entró en un árbol, movido, algo que puede tener proyecciones vivas
+OVERLAYFS_SUPER_MAGIC = 0x794C7630
 BPF_NOEXIST = 1                   # map_update: solo si no estaba (lo marcado como de antes no vuelve a ser nuevo)
+BPF_EXIST = 2                     # map_update: solo si sigue estando
 VT_OK = -176                      # la clave de vout: [-176, -152) (24 bytes)
 VT_QK, VT_QV = -184, -200         # la clave y un valor nuevo de vcquota
 VT_DK = -224                      # la clave de vdir: [-224, -208) (uid << 32 | árbol, loginuid, 0)
@@ -1212,6 +1222,40 @@ VT_TK = -316                      # la clave de vtotal (el árbol)
 VT_CV = -352                      # un valor nuevo de vcount: [-352, -320) (inicio, cuenta, la ventana anterior)
 VT_ACTORS_MAX = 4096              # los presupuestos aprendidos (por cuenta y árbol)
 VT_STOP_MAX = 1024                # los procesos detenidos que se recuerdan (por proceso y árbol)
+VT_LIVE_MAX = 262144              # ktrees-map: las proyecciones vivas que se siguen (hash sin prealojar, sin echar)
+VT_HOSTUID_MAX = 65536
+VT_CTR_MAX = 65536                # contenedores con hueco (vctr); el hueco, estable mientras viva algo suyo
+LIVE_ROUND_S = 0.25               # la pasada de /proc: trabajo de cada vuelta; la siguiente sigue donde quedó
+LIVE_ROUND_PIDS = 512             # y procesos de cada vuelta, como mucho
+LIVE_FULL_S = 900.0               # la pasada entera de /proc, aunque nada la pida (lo normal: la pide un suceso, _live_due)
+LIVE_PW_TTL_S = 600.0             # lo que dijo NSS de un uid (getpwall, getpwuid), recordado
+LIVE_PW_NEG_TTL_S = 60.0          # que un uid no es de nadie, menos: una cuenta recién creada no espera 10 min
+PASSWD = "/etc/passwd"            # si cambia, lo recordado de NSS se olvida
+VT_LT0 = -312                     # cuándo empezó el recorrido (_vt_live_again)
+LIVE_AGAIN_X = 8                  # cada no contando de verdad deja a deber 8 veces lo que tardó en contarse
+LIVE_AGAIN_FREE_NS = 10 ** 9      # y con más de esto a deber, no se recuenta (quien suelta algo y reintenta, sí)
+LIVE_LEARN_S = 300.0              # la pasada entera mientras algún árbol aprende lo vivo (de ella salen sus muestras)
+LIVE_MAPS_MAX = 16 << 20          # de cada maps, lo compartido con escritura que se guarda; más, y cuenta como sin leer
+LIVE_RELISTS = 3                  # al acabar la lista, los procesos nuevos: se vuelve a mirar como mucho estas veces
+LIVE_TABLES = 64                  # tablas de montaje de otros espacios guardadas a la vez, y carpetas situadas
+LIVE_PLACES = 65536
+VT_ID_CTR = 1 << 62               # la identidad estable de un contenedor (no su hueco), para lo aprendido
+LIVE_READ_S = 2.0                 # lo que se espera a que /proc/PID/maps conteste (toma el mmap_lock del proceso)
+LIVE_READERS_STUCK = 4            # lectores de maps atrapados a la vez; más, y lo demás se salta (y se cuenta)
+LIVE_SEEN_LINES = 4096            # lo último que se le vio a cada proceso en los árboles (cuenta si luego no contesta)
+VT_LIVE_CNT_MAX = 16384           # sus cuentas, por (cuenta, árbol) y por árbol (las de su reserva común)
+VT_POOL = 0xFFFFFFFD              # la «cuenta» de la reserva común de un árbol: las cuentas sin presupuesto aprendido
+VT_LK, VT_LV = -408, -384         # la clave de vlive [-408, -384) (cuenta|árbol, ino, generación) y su valor (16)
+VT_LCK, VT_LPK = -368, -360       # las claves de vlivecnt: cuenta|árbol y reserva|árbol
+VT_LCTX = -352                    # el contexto del recorrido: [-352, -320) (objetivo, árbol, vivas suyas, de la reserva)
+VT_NS, VT_NSI = -248, -256       # el espacio de usuarios que se sube y la vuelta (_vt_userns_owner)
+VT_LG, VT_LCTX_EVICT = -264, -320 # lo que le es suyo a la cuenta (VT_LIVE_G o 0) y [VT_LCTX + 32]: borrar a la marcada
+VT_LIVE_G = 128                   # las proyecciones vivas que una cuenta sin presupuesto aprendido tiene por suyas
+VT_WHO_CTR = 0xC0000000           # la «cuenta» de un contenedor conocido (su hueco en vctr), para lo vivo
+VT_LF_TOP, VT_LF_OVER = 1, 2      # vliveflag: la que más lleva de la reserva; lo sembrado le sobraba
+# 1: un fichero ya contado en esta ventana que se proyecta: solo su proyección viva. Comparte sitio con VT_BIRTH, que es
+# solo de la parada (kind mkwrite, sin lo vivo): la pila de quien llama al recorrido y la suya (32) suman 512 como mucho
+VT_LONLY = -448
 SIGSTOP, SIGKILL, SIGCONT = 19, 9, 18
 HELPER_PID_TGID, HELPER_COMM, HELPER_SEND_SIGNAL, HELPER_ANCESTOR_CGROUP = 14, 16, 109, 123
 PTRACE_MODE_ATTACH = 0x02
@@ -1382,6 +1426,318 @@ def deep_levels(root: str = "/sys/fs/cgroup") -> dict:
     return out
 
 
+NS_GET_PARENT, NS_GET_OWNER_UID = 0xB702, 0xB704
+
+
+def _host_uids() -> set:
+    """Los uid que existen en el host (passwd, y lo de NSS que se pueda enumerar)."""
+    import pwd
+    try:
+        return {p.pw_uid for p in pwd.getpwall()}
+    except OSError:
+        return set()
+
+
+def _uid_resolves(uid: int) -> bool:
+    """¿NSS da una cuenta para ese uid? Con sssd o LDAP sin enumerar (lo normal), getpwall no la da y getpwuid sí."""
+    import pwd
+    try:
+        pwd.getpwuid(int(uid))
+        return True
+    except (KeyError, OverflowError, ValueError, OSError):
+        return False
+
+
+def _ns_ino(proc: str, pid, kind: str = "user") -> int | None:
+    try:
+        return os.stat(f"{proc}/{pid}/ns/{kind}").st_ino
+    except OSError:
+        return None
+
+
+def _userns_owner(proc: str, pid, uid: int, init_ns: int | None) -> int:
+    """La cuenta de un proceso para lo vivo, como en el núcleo (_vt_userns_owner): si su espacio de usuarios no es el
+    inicial, el dueño del de nivel 1 (subiendo con NS_GET_PARENT), salvo que sea root; si no, su uid."""
+    import fcntl
+    if init_ns is None or _ns_ino(proc, pid) in (None, init_ns):
+        return uid
+    try:
+        fd = os.open(f"{proc}/{pid}/ns/user", os.O_RDONLY | getattr(os, "O_CLOEXEC", 0))
+    except OSError:
+        return uid
+    try:
+        for _ in range(33):
+            try:
+                pfd = fcntl.ioctl(fd, NS_GET_PARENT)
+            except OSError:
+                break
+            if os.fstat(pfd).st_ino == init_ns:
+                os.close(pfd)
+                break
+            os.close(fd)
+            fd = pfd
+        owner = struct.unpack("<I", fcntl.ioctl(fd, NS_GET_OWNER_UID, bytes(4)))[0]
+        return owner if owner else uid
+    except OSError:
+        return uid
+    finally:
+        os.close(fd)
+
+
+def _started(proc: str, pid) -> int | None:
+    """El arranque de un proceso (campo 22 de /proc/PID/stat, que no toma su mmap_lock): el mismo pid, otro proceso."""
+    try:
+        with open(f"{proc}/{pid}/stat", encoding="utf-8", errors="replace", newline="\n") as f:
+            return int(f.read(4096).rpartition(")")[2].split()[19])
+    except (OSError, ValueError, IndexError):
+        return None
+
+
+def _mtime_ns(path: str) -> int | None:
+    try:
+        return os.stat(path).st_mtime_ns
+    except OSError:
+        return None
+
+
+def _live_shared(ln: str) -> list | None:
+    """Los campos de una línea de /proc/PID/maps, si es de un fichero proyectado compartido y con escritura."""
+    if "s " not in ln[:80]:
+        return None
+    parts = ln.rstrip("\n").split(None, 5)
+    return parts if (len(parts) == 6 and len(parts[1]) >= 4 and parts[1][1] == "w" and parts[1][3] == "s"
+                     and parts[4] != "0" and parts[5].startswith("/")) else None
+
+
+def _live_lines(text: str) -> list:
+    """De un /proc/PID/maps, lo compartido y con escritura de ficheros: sus campos. También lo que acaba en
+    « (deleted)»: lo escribe el núcleo tras un fichero borrado, y también puede ser el nombre de uno (_live_hit)."""
+    return [parts for ln in text.split("\n") if (parts := _live_shared(ln)) is not None]
+
+
+def _read_shared(path: str, limit: int) -> tuple[str, bool, bool]:
+    """(las líneas de ese maps que valen, hasta `limit`; si tenía alguna; si se cortó)."""
+    out, size, some = [], 0, False
+    with open(path, encoding="utf-8", errors="surrogateescape", newline="\n") as f:
+        for ln in f:
+            some = True
+            if _live_shared(ln) is None:
+                continue
+            size += len(ln)
+            if size > limit:
+                return "".join(out), True, True
+            out.append(ln)
+    return "".join(out), some, False
+
+
+def _read_maps(path: str, limit: int) -> tuple[str, bool]:
+    """Un /proc/PID/maps: (lo que vale, si se cortó). Si no tiene nada (el hilo principal acabó y los demás siguen: la
+    memoria ya no cuelga de él), el de otro hilo suyo."""
+    text, some, cut = _read_shared(path, limit)
+    base, _sep, _name = path.rpartition("/")
+    if some:
+        return text, cut
+    try:
+        tids = [t for t in os.listdir(f"{base}/task") if t.isdigit() and t != os.path.basename(base)]
+    except OSError:
+        return text, cut
+    for t in tids:
+        try:
+            text, some, cut = _read_shared(f"{base}/task/{t}/maps", limit)
+        except OSError:
+            continue
+        if some:
+            return text, cut
+    return "", False
+
+
+def _mount_table(text: str, base: str = "") -> dict:
+    """{punto de montaje: [((mayor, menor), su raíz dentro del sistema de ficheros, tipo), …]} de un mountinfo, en su
+    orden (el último, encima). `base`: la raíz del proceso si no es la de su espacio (sus puntos se dan desde ella)."""
+    from arx.modules import fusefence
+    out: dict = {}
+    for ln in text.split("\n"):
+        left, sep, right = ln.partition(" - ")
+        f = left.split(" ")
+        if not sep or len(f) < 5 or not right:
+            continue
+        major, _c, minor = f[2].partition(":")
+        if not (major.isdigit() and minor.isdigit()):
+            continue
+        point = fusefence._unescape(f[4])
+        if base:
+            point = (base.rstrip("/") + point).rstrip("/") or "/"
+        out.setdefault(point, []).append(((int(major), int(minor)), fusefence._unescape(f[3]), right.split(" ")[0]))
+    return out
+
+
+def _fs_place(path: str, table: dict, dev: tuple | None) -> tuple | None:
+    """(dispositivo, ruta dentro del sistema de ficheros, tipo) de una carpeta, según los montajes de `table`: el más
+    largo que la contiene, y de los puestos en el mismo punto el de encima, que sea de `dev` (el que da maps: uno
+    montado después encima no engaña). En overlay y btrfs decide el montaje (maps puede dar el de abajo). `dev` None:
+    el que esté. None si no hay ninguno."""
+    point, rest = path.rstrip("/") or "/", ""
+    while True:
+        for mdev, root, kind in reversed(table.get(point, ())):
+            if dev is None or mdev == dev or kind in ("overlay", "btrfs"):
+                return mdev, (root.rstrip("/") + rest) or "/", kind
+        if point == "/":
+            return None
+        head, _sep, name = point.rpartition("/")
+        point, rest = head or "/", "/" + name + rest
+
+
+def _maps_dev(field: str) -> tuple | None:
+    major, _c, minor = field.partition(":")
+    try:
+        return int(major, 16), int(minor, 16)
+    except ValueError:
+        return None
+
+
+def _read_mounts(path: str) -> str | None:
+    try:
+        with open(path, encoding="utf-8", errors="surrogateescape", newline="\n") as f:
+            return f.read(64 << 20)
+    except OSError:
+        return None
+
+
+def _ns_rooted(proc: str, pid, ns: int) -> tuple[str, str]:
+    """(proceso, su raíz) de cuyo mountinfo sale la tabla del espacio de montajes `ns`: uno que tenga por raíz la del
+    espacio (él o un antepasado suyo allí), que los ve todos; si no, él, con la raíz que tenga."""
+    p, first = str(pid), None
+    for _ in range(32):
+        try:
+            base = os.readlink(f"{proc}/{p}/root")
+        except OSError:
+            break
+        if base == "/":
+            return p, ""
+        first = first or (p, base)
+        try:
+            with open(f"{proc}/{p}/status", encoding="utf-8", errors="replace", newline="\n") as f:
+                p = next(ln.split()[1] for ln in f.read(8192).split("\n") if ln.startswith("PPid:"))
+        except (OSError, StopIteration, IndexError):
+            break
+        if p == "0" or _ns_ino(proc, p, "mnt") != ns:
+            break
+    return first or (str(pid), "")
+
+
+def _live_doubles(items) -> list:
+    """De unas claves de vlive, las que están sin generación (0) y también con ella: el mismo fichero de la misma cuenta."""
+    known = {k[:16] for k in items if k[16:20] != bytes(4)}
+    return [k for k, v in items.items() if k[16:20] == bytes(4) and k[:16] in known and v[:8] == bytes(8)]
+
+
+class _LiveClosed(Exception):
+    """El freno se cerró mientras la pasada trabajaba: sus descriptores ya no son suyos."""
+
+
+class _MapsReader:
+    """/proc/PID/maps, leído en un hilo aparte con plazo (LIVE_READ_S). Leerlo toma el mmap_lock del proceso, y su
+    dueño, sin privilegios, puede retenerlo: un fallo de página sobre un FUSE que su demonio no contesta, con un munmap
+    esperando en otro hilo, deja a cualquier lector esperando. Un lector que no contesta se abandona (vuelve solo cuando
+    el núcleo lo suelta, y entonces acaba) y su proceso se salta hasta entonces; con LIVE_READERS_STUCK atrapados, lo
+    demás también. Así arx-vlive nunca se queda parado."""
+
+    def __init__(self):
+        self.q = None
+        self.stuck: dict[str, threading.Thread] = {}   # pid → su lector atrapado
+        self.cut: set[str] = set()                     # de quién se leyó solo hasta el tope
+
+    @staticmethod
+    def _serve(q) -> None:
+        while (job := q.get()) is not None:
+            path, limit, box = job
+            try:
+                box["text"], box["cut"] = _read_maps(path, limit)
+            except OSError:
+                box["text"] = None
+            except Exception as _err:  # noqa: BLE001 - el lector no se cae: lo que falle es «no se pudo leer»
+                from arx.modules import vitals
+                vitals.swallowed("kshield._MapsReader._serve", _err)
+                box["text"] = None
+            box["done"].set()
+
+    def read(self, path: str, pid: str, limit: int):
+        """Lo compartido con escritura de ese maps, None si no se pudo leer (el proceso acabó) o False si no contestó a
+        tiempo (se salta). Si pasaba de `limit`, queda en `cut`."""
+        import queue
+        self.cut.discard(pid)
+        self.stuck = {p: t for p, t in self.stuck.items() if t.is_alive()}
+        if pid in self.stuck or len(self.stuck) >= LIVE_READERS_STUCK:
+            return False
+        if self.q is None:
+            self.q = queue.SimpleQueue()
+            self.t = threading.Thread(target=self._serve, args=(self.q,), name="arx-vlive-maps", daemon=True)
+            self.t.start()
+        box = {"done": threading.Event()}
+        self.q.put((path, limit, box))
+        if box["done"].wait(LIVE_READ_S):
+            if box.get("cut"):
+                self.cut.add(pid)
+            return box.get("text")
+        self.q.put(None)             # cuando el núcleo lo suelte, acaba
+        self.stuck[pid], self.q = self.t, None
+        return False
+
+
+def _container_cgroup(proc: str, pid) -> tuple[int, int] | None:
+    """(el id del cgroup, la identidad estable) del contenedor de un proceso, si es de uno que el gate conoce
+    (containers.identify). La identidad sale de su nombre: la misma mientras exista, y nunca la de otro."""
+    from arx.modules import containers
+    try:
+        with open(f"{proc}/{pid}/cgroup", encoding="utf-8", errors="replace", newline="\n") as f:
+            raw = f.read(65536)
+    except OSError:
+        return None
+    box = containers.identify(raw)
+    cg = b.cgroup_id(box["cgroup"]) if box and box.get("cgroup") else None
+    return (cg, _container_identity(box)) if cg is not None else None
+
+
+def _container_identity(box: dict) -> int:
+    name = "\0".join(str(box.get(k) or "") for k in ("runtime", "id", "cgroup"))
+    return int.from_bytes(hashlib.sha256(name.encode("utf-8", "surrogateescape")).digest()[:8], "big") \
+        & (VT_ID_CTR - 1) | VT_ID_CTR
+
+
+FS_IOC_GETVERSION = 0x80087601
+
+
+def _generation(path: str, ino: int | None = None):
+    """i_generation de un fichero (FS_IOC_GETVERSION); None si su sistema de ficheros no la da, y False si no se puede
+    abrir o ya no es el de ese inodo. La ruta la pone quien lo proyectó: se abre sin esperar al demonio de un FUSE que
+    no sea de fiar (fusefence.safe_open)."""
+    import fcntl
+
+    from arx.modules import fusefence
+    fd = fusefence.safe_open(path, os.O_RDONLY | getattr(os, "O_NOATIME", 0) | getattr(os, "O_CLOEXEC", 0))
+    if fd is None and getattr(os, "O_NOATIME", 0):
+        fd = fusefence.safe_open(path, os.O_RDONLY | getattr(os, "O_CLOEXEC", 0))
+    if fd is None:
+        return False
+    try:
+        if ino is not None and os.fstat(fd).st_ino != ino:
+            return False
+        return struct.unpack("<q", fcntl.ioctl(fd, FS_IOC_GETVERSION, bytes(8)))[0] & 0xFFFFFFFF
+    except OSError:
+        return None
+    finally:
+        os.close(fd)
+
+
+def live_supported(btf_path: str = "/sys/kernel/btf/vmlinux") -> bool:
+    """¿Sabe este núcleo bpf_for_each_map_elem (5.13+)? Sin él, las proyecciones cuentan solo por ventana."""
+    try:
+        with open(btf_path, "rb") as f:
+            return "BPF_FUNC_for_each_map_elem" in enum_values(b.BTF(f.read()), "bpf_func_id")
+    except (OSError, ValueError):
+        return False
+
+
 def subvol_dev(path: str, st=None) -> int:
     """El dispositivo del subvolumen de btrfs de esa carpeta (MKDEV del núcleo: lo que da stat), o 0 si no es btrfs."""
     try:
@@ -1518,12 +1874,46 @@ def _vt_who(off: dict, tag: str) -> list:
                   f"{tag}_who"]
 
 
+def _vt_userns_ready(off: dict) -> bool:
+    return all(off.get(k) is not None for k in ("task_cred", "cred_user_ns", "ns_parent", "ns_level", "ns_owner"))
+
+
+def _vt_userns_owner(off: dict, tag: str) -> list:
+    """r0 = uid << 32 de quien escribe (lo trae), solo para lo vivo: si es de un espacio de usuarios, la de su dueño (el owner del espacio de nivel 1,
+    el que cuelga del inicial), salvo que ese dueño sea root (userns-remap: cada uid, la suya). Así muchos uid de un
+    espacio no son muchas cuentas. Sube como mucho 32 niveles (el máximo del núcleo). Usa r0-r3 y la pila: [VT_SK] el uid,
+    [VT_NS] el espacio, [VT_NSI] la vuelta."""
+    def probe(field, size):   # [VT_WHO] = *(r2 + field)
+        return [b.mov_reg(3, 2), b.add_imm(3, off[field]), b.st_dw(10, VT_WHO, 0), *_probe(VT_WHO, size, 3)]
+    return [b.stx_dw(10, 0, VT_SK),
+            b.call(HELPER_CURRENT_TASK), b.mov_reg(2, 0), *probe("task_cred", 8), b.ldx_dw(2, 10, VT_WHO),
+            ("jeq_imm", 2, 0, f"{tag}_nsk"), *probe("cred_user_ns", 8), b.ldx_dw(2, 10, VT_WHO),
+            ("jeq_imm", 2, 0, f"{tag}_nsk"), b.stx_dw(10, 2, VT_NS), b.st_dw(10, VT_NSI, 0),
+            f"{tag}_nsl", b.ldx_dw(2, 10, VT_NS), *probe("ns_level", 4),
+            b.ldx_w(2, 10, VT_WHO), ("jeq_imm", 2, 0, f"{tag}_nsk"), ("jeq_imm", 2, 1, f"{tag}_nso"),
+            b.ldx_dw(2, 10, VT_NS), *probe("ns_parent", 8), b.ldx_dw(2, 10, VT_WHO), ("jeq_imm", 2, 0, f"{tag}_nsk"),
+            b.stx_dw(10, 2, VT_NS), b.ldx_dw(2, 10, VT_NSI), b.add_imm(2, 1), b.stx_dw(10, 2, VT_NSI),
+            ("jgt_imm", 2, 32, f"{tag}_nsk"), ("ja", f"{tag}_nsl"),
+            f"{tag}_nso", b.ldx_dw(2, 10, VT_NS), *probe("ns_owner", 4), b.ldx_w(0, 10, VT_WHO),
+            ("jeq_imm", 0, 0, f"{tag}_nsk"), _lsh(0, 32), ("ja", f"{tag}_nsz"),
+            f"{tag}_nsk", b.ldx_dw(0, 10, VT_SK), f"{tag}_nsz"]
+
+
+def _ctr_name(who) -> str:
+    """El principio de la identidad estable de un contenedor (_ctr_identity), para decirlo."""
+    return f"{int(who) & (VT_ID_CTR - 1):016x}"[:12]
+
+
 def account_label(uid) -> str:
     """El nombre de una cuenta del freno: la local, o la que un servidor de ficheros del núcleo presenta (WHO_KTHREAD)."""
     try:
         n = int(uid)
     except (TypeError, ValueError):
         return str(uid)
+    if n >= VT_ID_CTR:
+        return tr("a container ({id})", id=_ctr_name(n))
+    if n & VT_WHO_CTR == VT_WHO_CTR and n not in (WHO_SWAP, VT_POOL):
+        return tr("a container")
     if n & WHO_KTHREAD:
         return tr("{uid} through a kernel file server", uid=n & ~WHO_KTHREAD)
     try:
@@ -1591,18 +1981,22 @@ def _vt_mapped_dentry(off: dict, fds: dict) -> list:
         "bk_done"]
 
 
-def _vt_write_candidate(off: dict, fds: dict, dentry_in_r7: bool = False) -> list:
+def _vt_write_candidate(off: dict, fds: dict, dentry_in_r7: bool = False, live: bool = False) -> list:
     """r1 = un fichero en el que se escribe (file_permission con MAY_WRITE, o proyectado compartido con escritura): si
     es un fichero regular con datos, no creado en los últimos VT_RECENT_S y dentro de un árbol valioso, a «hit»
     (cuenta), una vez por fichero y ventana (vwritten, solo lo contado). Lo visto fuera de todo árbol va a vout, por
     inodo y directorio y con la misma ventana: la próxima escritura sale con esa sola búsqueda. Si no, a «allow».
-    Con `dentry_in_r7`, el dentry ya está en r7."""
+    Con `dentry_in_r7`, el dentry ya está en r7. Con `live` (una proyección: mmap, mprotect), r1 es el fichero y lo ya
+    contado en esta ventana sigue a «hit» con [VT_LONLY] = 1 (no cuenta otra vez, pero es una proyección viva)."""
     return [
+        *([b.st_dw(10, VT_LONLY, 0)] if live else []),
         *([] if dentry_in_r7 else [b.ldx_dw(7, 1, off["f_path"] + off["path_dentry"])]), ("jeq_imm", 7, 0, "allow"),
         b.ldx_dw(1, 7, off["d_inode"]), ("jeq_imm", 1, 0, "allow"),
         _ldx_h(2, 1, off["i_mode"]), b.and_imm(2, S_IFMT), ("jne_imm", 2, S_IFREG, "allow"),
         b.ldx_dw(2, 1, off["i_size"]), ("jeq_imm", 2, 0, "allow"),
         *_vt_created_key(off, "allow"),
+        *([b.ldx_dw(2, 10, -48), b.stx_dw(10, 2, VT_LK + 8), b.ldx_w(2, 10, -36), b.stx_w(10, 2, VT_LK + 16)]
+          if live else []),
         b.ldx_dw(2, 10, -48), b.stx_dw(10, 2, VT_OK), b.ldx_dw(2, 10, -40), b.stx_dw(10, 2, VT_OK + 8),
         b.ldx_dw(2, 7, off["d_parent"]), ("jeq_imm", 2, 0, "allow"), b.ldx_dw(2, 2, off["d_inode"]),
         ("jeq_imm", 2, 0, "allow"), b.ldx_dw(2, 2, off["i_ino"]), b.stx_dw(10, 2, VT_OK + 16),
@@ -1612,7 +2006,8 @@ def _vt_write_candidate(off: dict, fds: dict, dentry_in_r7: bool = False) -> lis
         b.call(b.HELPER_MAP_LOOKUP), ("jeq_imm", 0, 0, "wseen"), b.ldx_dw(9, 0, 0),   # r9 = ventana (ns)
         b.call(b.HELPER_KTIME), b.insn(0x1F, 0, 8), ("jgt_reg", 9, 0, "allow"),     # fuera, en esta ventana
         "wseen",
-        *_vt_counted(fds, "allow", "wnew"),                                          # contado en esta ventana
+        *_vt_counted(fds, "wcounted" if live else "allow", "wnew"),                  # contado en esta ventana
+        *(["wcounted", b.st_dw(10, VT_LONLY, 1)] if live else []),
         "wnew",
         *_vt_fresh(off, fds, "allow", "wold", "wf"),
         "wold",
@@ -1840,21 +2235,222 @@ def _vt_total(fds: dict) -> list:
             "tt_done"]
 
 
-def _vt_tree_budget(fds: dict) -> list:
+def _vt_tree_budget(fds: dict, tag: str = "tb", slot: int = -40) -> list:
     """r1 = el presupuesto general, r8 = el árbol: si ese árbol tiene uno propio (vtbudget: el suyo, o el techo mientras
-    aprende), r1 = ese; y si esa cuenta tiene uno aprendido en ese árbol (vabudget[{cuenta, árbol}]), ese. r6-r9
+    aprende), r1 = ese; y si esa cuenta tiene uno aprendido en ese árbol (vabudget[{cuenta, árbol}], la clave en [slot]), ese. r6-r9
     siguen igual; usa r0-r5 y [VT_BUD]."""
     if fds.get("vtbudget") is None:
         return []
     out = [b.stx_dw(10, 1, VT_BUD), b.stx_w(10, 8, -4),
            b.ld_map_fd(1, fds["vtbudget"]), b.mov_reg(2, 10), b.add_imm(2, -4), b.call(b.HELPER_MAP_LOOKUP),
-           ("jeq_imm", 0, 0, "tb_own"), b.ldx_dw(2, 0, 0), ("jeq_imm", 2, 0, "tb_own"), b.stx_dw(10, 2, VT_BUD),
-           "tb_own"]
+           ("jeq_imm", 0, 0, f"{tag}_own"), b.ldx_dw(2, 0, 0), ("jeq_imm", 2, 0, f"{tag}_own"),
+           b.stx_dw(10, 2, VT_BUD), f"{tag}_own"]
     if fds.get("vabudget") is not None:
-        out += [b.ld_map_fd(1, fds["vabudget"]), b.mov_reg(2, 10), b.add_imm(2, -40), b.call(b.HELPER_MAP_LOOKUP),
-                ("jeq_imm", 0, 0, "tb_done"), b.ldx_dw(2, 0, 0), ("jeq_imm", 2, 0, "tb_done"),
+        out += [b.ld_map_fd(1, fds["vabudget"]), b.mov_reg(2, 10), b.add_imm(2, slot), b.call(b.HELPER_MAP_LOOKUP),
+                ("jeq_imm", 0, 0, f"{tag}_done"), b.ldx_dw(2, 0, 0), ("jeq_imm", 2, 0, f"{tag}_done"),
                 b.stx_dw(10, 2, VT_BUD)]
-    return out + ["tb_done", b.ldx_dw(1, 10, VT_BUD)]
+    return out + [f"{tag}_done", b.ldx_dw(1, 10, VT_BUD)]
+
+
+def _vt_live_ready(off: dict, fds: dict) -> bool:
+    return all(off.get(k) is not None for k in ("f_mapping", "mapping_host", "mmap_writable", "i_generation")) and \
+        all(fds.get(m) is not None for m in ("vlive", "vlivecnt", "vtlcap", "vabudget", "vhostuid", "vliveflag",
+                                               "vlbudget", "vllearn", "vlscan"))
+
+
+def _vt_live_cnt(fds: dict, slot: int, tag: str) -> list:
+    """r6 = vlivecnt[[slot]] (0 si no hay). Usa r0-r3."""
+    return [b.mov_imm(6, 0), b.ld_map_fd(1, fds["vlivecnt"]), b.mov_reg(2, 10), b.add_imm(2, slot),
+            b.call(b.HELPER_MAP_LOOKUP), ("jeq_imm", 0, 0, f"{tag}_z"), b.ldx_dw(6, 0, 0), f"{tag}_z"]
+
+
+def _vt_live_put(fds: dict, slot: int, src: int, full: str = "lv_deny") -> list:
+    """vlivecnt[[slot]] = r<src> (src: r6-r9); si no cabe, a `full`: se niega (una cuenta sin contador no tendría tope). Usa
+    r0-r5 y [VT_LCTX + 16] de paso."""
+    return [b.stx_dw(10, src, VT_LCTX + 16), b.ld_map_fd(1, fds["vlivecnt"]), b.mov_reg(2, 10), b.add_imm(2, slot),
+            b.mov_reg(3, 10), b.add_imm(3, VT_LCTX + 16), b.mov_imm(4, b.BPF_ANY), b.call(b.HELPER_MAP_UPDATE),
+            ("jne_imm", 0, 0, full)]
+
+
+def _vt_live_scan(fds: dict, evict: int, tag: str) -> list:
+    """El recorrido de vlive (_vt_live_cb) para la cuenta [VT_LCK] en su árbol: [VT_LCTX + 16] sus vivas y
+    [VT_LCTX + 24] las de la reserva, de verdad; con `evict`, además se borra una viva de la cuenta marcada como la que más
+    lleva (el mapa lleno lo paga ella). Las cuentas empiezan en cero leyendo la dirección 0 (el ayudante deja ceros y el
+    verificador no sabe qué hay): con un 0 escrito sigue su valor vuelta a vuelta, y o no termina (desde 6.7) o da por
+    hecho que solo hubo una (antes) y quita ramas. Usa r0-r5."""
+    return [b.mov_reg(1, 10), b.add_imm(1, VT_LCTX + 16), b.mov_imm(2, 24), b.mov_imm(3, 0),
+            b.call(HELPER_PROBE_READ_KERNEL),
+            b.ldx_dw(1, 10, VT_LCTX + 32), b.add_imm(1, evict), b.stx_dw(10, 1, VT_LCTX + 32),
+            b.ldx_dw(1, 10, VT_LCK), b.stx_dw(10, 1, VT_LCTX), b.ldx_w(1, 10, VT_LCK), b.stx_dw(10, 1, VT_LCTX + 8),
+            *b.for_each(fds["vlive"], "lv_cb")]
+
+
+def _vt_live_again(fds: dict, tag: str) -> list:
+    """Antes de recorrer lo vivo por la cuenta [VT_LCK]: si sus recorridos que acabaron en un no le dejan a deber más de
+    LIVE_AGAIN_FREE_NS (vlscan, _vt_live_no), a «deny»; si no, [VT_LT0] = ahora. Usa r0-r3 y r6."""
+    return [b.call(b.HELPER_KTIME), b.stx_dw(10, 0, VT_LT0), b.mov_reg(6, 0), b.add_imm(6, LIVE_AGAIN_FREE_NS),
+            b.ld_map_fd(1, fds["vlscan"]), b.mov_reg(2, 10), b.add_imm(2, VT_LCK), b.call(b.HELPER_MAP_LOOKUP),
+            ("jeq_imm", 0, 0, f"{tag}_ok"), b.ldx_dw(1, 0, 0), ("jgt_reg", 1, 6, "lv_deny"), f"{tag}_ok"]
+
+
+def _vt_live_no(fds: dict) -> list:
+    """Un no tras recorrer: vlscan (hasta cuándo debe la cuenta [VT_LCK]) crece en LIVE_AGAIN_X veces lo que tardó este
+    recorrido, desde ahora o desde lo que ya debía. Así insistir sin parar cuesta como mucho una parte fija de una CPU, con
+    las vivas que haya, y un no suelto no hace esperar a quien enseguida suelta algo y vuelve a pedir."""
+    return [b.call(b.HELPER_KTIME), b.stx_dw(10, 0, VT_LCTX + 24), b.ldx_dw(2, 10, VT_LT0), b.insn(0x1F, 0, 2),
+            b.insn(0x27, 0, 0, 0, LIVE_AGAIN_X), b.stx_dw(10, 0, VT_LCTX + 16),
+            b.ld_map_fd(1, fds["vlscan"]), b.mov_reg(2, 10), b.add_imm(2, VT_LCK), b.call(b.HELPER_MAP_LOOKUP),
+            b.ldx_dw(1, 10, VT_LCTX + 24), ("jeq_imm", 0, 0, "lv_owes"), b.ldx_dw(2, 0, 0),
+            ("jge_reg", 1, 2, "lv_owes"), b.mov_reg(1, 2),
+            "lv_owes", b.ldx_dw(2, 10, VT_LCTX + 16), b.insn(0x0F, 1, 2), b.stx_dw(10, 1, VT_LCTX + 16),
+            b.ld_map_fd(1, fds["vlscan"]), b.mov_reg(2, 10), b.add_imm(2, VT_LCK), b.mov_reg(3, 10),
+            b.add_imm(3, VT_LCTX + 16), b.mov_imm(4, b.BPF_ANY), b.call(b.HELPER_MAP_UPDATE), ("ja", "lv_deny")]
+
+
+def _vt_live(off: dict, fds: dict) -> list:
+    """ktrees-map: una proyección compartida con escritura de un fichero de un árbol (mmap, mprotect) es una proyección
+    viva de esa cuenta en ese árbol (vlive: {cuenta|árbol, ino, generación} → {address_space, de la reserva}). Una llamada
+    en curso (una preadv sobre muchas) solo escribe en lo concedido. La cuenta, solo aquí, es la del dueño del espacio de
+    usuarios (_vt_userns_owner) o, si no existe en el host (vhostuid), su contenedor conocido (vctr: uno para el
+    contenedor entero): [VT_LCK]; lo aprendido se busca con esa misma cuenta. Sus vivas no pasan de su presupuesto (VT_BUD:
+    el aprendido por ventana, vabudget, o el de lo vivo, vlbudget, el mayor; o el del árbol). Sin ninguno aprendido,
+    VT_LIVE_G le son suyas (del host o de un contenedor); lo que pase de eso sale de la reserva del árbol (vtlcap), que es
+    un techo: llena, lo que saldría de ella se niega a todas las cuentas (lo suyo no lo pierde ninguna por lo que haga
+    otra). En un árbol que aún aprende lo vivo (vllearn) se apunta y no se niega. A la marcada «por encima» (lo sembrado le
+    sobraba: VT_LF_OVER), su siguiente nueva. Las cuentas (vlivecnt) solo suben: en el tope se recorren las vivas
+    (bpf_for_each_map_elem: las muertas, fuera) y se cuentan de verdad; tras muchos noes seguidos, ese recorrido
+    espera (_vt_live_no). El mapa lleno: se barre y paga quien más lleva; si aun así no cabe, no. Con la ventana de una cuenta,
+    nada. Las claves: [VT_LK + 8] ino y [VT_LK + 16] generación (de antes), [VT_LV] el address_space; [-40]
+    cuenta|árbol."""
+    ctr = []
+    if fds.get("vctr") is not None:   # un uid que no es del host, dentro de un contenedor que el gate conoce: el contenedor
+        for lv in range(2, 7):
+            ctr += [b.mov_imm(1, lv), b.call(HELPER_ANCESTOR_CGROUP), ("jeq_imm", 0, 0, "lv_noctr"),
+                    b.stx_dw(10, 0, VT_LCTX), b.ld_map_fd(1, fds["vctr"]), b.mov_reg(2, 10), b.add_imm(2, VT_LCTX),
+                    b.call(b.HELPER_MAP_LOOKUP), ("jne_imm", 0, 0, "lv_ctr")]
+        ctr += [("ja", "lv_noctr"),
+                "lv_ctr", b.ldx_w(1, 0, 0), b.insn(0x44, 1, 0, 0, VT_WHO_CTR - (1 << 32)), _lsh(1, 32),
+                b.ldx_w(2, 10, -40), b.insn(0x4F, 1, 2), b.stx_dw(10, 1, VT_LCK), b.st_dw(10, VT_LG, VT_LIVE_G),
+                ("ja", "lv_class")]
+    owner = []
+    if _vt_userns_ready(off):         # el dueño del espacio de usuarios (root y los hilos del núcleo, ellos mismos)
+        owner = [b.ldx_dw(0, 10, -40), b.rsh_imm(0, 32), ("jeq_imm", 0, 0, "lv_own"), b.mov_reg(1, 0),
+                 b.rsh_imm(1, 31), ("jne_imm", 1, 0, "lv_own"), _lsh(0, 32), *_vt_userns_owner(off, "lvo"),
+                 b.ldx_w(2, 10, -40), b.insn(0x4F, 0, 2), b.stx_dw(10, 0, VT_LCK), "lv_own"]
+    return [
+        b.ldx_dw(1, 10, VT_WINF), ("jne_imm", 1, 0, "lv_done"),
+        # de quién cuenta y cuánto le es suyo: aprendida (todo su presupuesto, fuera de la reserva), del host o de un
+        # contenedor (VT_LIVE_G), o ninguna de las dos (todo de la reserva)
+        b.ldx_dw(1, 10, -40), b.stx_dw(10, 1, VT_LCK), *owner,
+        b.st_dw(10, VT_LG, 0), b.st_dw(10, VT_LV + 8, 0),
+        b.ld_map_fd(1, fds["vabudget"]), b.mov_reg(2, 10), b.add_imm(2, VT_LCK), b.call(b.HELPER_MAP_LOOKUP),
+        ("jne_imm", 0, 0, "lv_class"), b.st_dw(10, VT_LV + 8, 1),
+        b.ldx_dw(1, 10, VT_LCK), b.rsh_imm(1, 32), b.stx_w(10, 1, -4),
+        b.ld_map_fd(1, fds["vhostuid"]), b.mov_reg(2, 10), b.add_imm(2, -4), b.call(b.HELPER_MAP_LOOKUP),
+        ("jeq_imm", 0, 0, "lv_nohost"), b.st_dw(10, VT_LG, VT_LIVE_G), ("ja", "lv_class"),
+        "lv_nohost", *ctr,
+        "lv_noctr",
+        "lv_class",
+        # el presupuesto que vale: el del árbol, el aprendido por ventana y el aprendido de lo vivo
+        b.st_w(10, -4, 1), b.ld_map_fd(1, fds["vstate"]), b.mov_reg(2, 10), b.add_imm(2, -4),
+        b.call(b.HELPER_MAP_LOOKUP), ("jeq_imm", 0, 0, "lv_done"), b.ldx_dw(1, 0, 0), b.ldx_w(8, 10, -40),
+        *_vt_tree_budget(fds, "lvb", VT_LCK),
+        b.ld_map_fd(1, fds["vlbudget"]), b.mov_reg(2, 10), b.add_imm(2, VT_LCK), b.call(b.HELPER_MAP_LOOKUP),
+        ("jeq_imm", 0, 0, "lv_go"), b.st_dw(10, VT_LV + 8, 0), b.ldx_dw(2, 0, 0), b.ldx_dw(1, 10, VT_BUD),
+        ("jge_reg", 1, 2, "lv_go"), b.stx_dw(10, 2, VT_BUD),
+        "lv_go",
+        b.ldx_dw(1, 10, VT_LCK), b.stx_dw(10, 1, VT_LK), b.st_w(10, VT_LK + 20, 0),
+        b.ld_map_fd(1, fds["vlive"]), b.mov_reg(2, 10), b.add_imm(2, VT_LK), b.call(b.HELPER_MAP_LOOKUP),
+        ("jeq_imm", 0, 0, "lv_new"), b.ldx_dw(1, 10, VT_LV), b.stx_dw(0, 1, 0), ("ja", "lv_done"),   # ya viva
+        "lv_new",
+        # el árbol aún aprende lo vivo: se apunta (si cabe) y pasa
+        b.ldx_w(1, 10, -40), b.stx_w(10, 1, -4),
+        b.ld_map_fd(1, fds["vllearn"]), b.mov_reg(2, 10), b.add_imm(2, -4), b.call(b.HELPER_MAP_LOOKUP),
+        ("jeq_imm", 0, 0, "lv_fixed"), b.ldx_dw(1, 0, 0), ("jeq_imm", 1, 0, "lv_fixed"), b.st_dw(10, VT_LV + 8, 0),
+        b.ld_map_fd(1, fds["vlive"]), b.mov_reg(2, 10), b.add_imm(2, VT_LK), b.mov_reg(3, 10), b.add_imm(3, VT_LV),
+        b.mov_imm(4, BPF_NOEXIST), b.call(b.HELPER_MAP_UPDATE), ("jne_imm", 0, 0, "lv_done"),
+        *_vt_live_cnt(fds, VT_LCK, "lvl"), b.add_imm(6, 1), *_vt_live_put(fds, VT_LCK, 6, "lv_done"), ("ja", "lv_done"),
+        "lv_fixed",
+        # la marcada «por encima» (lo sembrado le sobraba): no
+        b.ld_map_fd(1, fds["vliveflag"]), b.mov_reg(2, 10), b.add_imm(2, VT_LCK), b.call(b.HELPER_MAP_LOOKUP),
+        b.mov_imm(7, 0), ("jeq_imm", 0, 0, "lv_noflag"), b.ldx_dw(7, 0, 0),
+        "lv_noflag", b.mov_reg(1, 7), b.and_imm(1, VT_LF_OVER), ("jne_imm", 1, 0, "lv_deny"),
+        b.ldx_w(1, 10, -40), b.stx_w(10, 1, VT_LPK), b.mov_imm(1, VT_POOL - (1 << 32)), b.stx_w(10, 1, VT_LPK + 4),
+        # su presupuesto: en el tope, recorrer; si sigue, no
+        *_vt_live_cnt(fds, VT_LCK, "lva"), b.ldx_dw(1, 10, VT_BUD), ("jge_reg", 6, 1, "lv_scan"),
+        "lv_inbud",
+        b.ldx_dw(1, 10, VT_LV + 8), ("jeq_imm", 1, 0, "lv_add"),                    # aprendida: lo suyo
+        b.ldx_dw(1, 10, VT_LG), ("jgt_reg", 1, 6, "lv_mine"),                       # dentro de su mínimo
+        # de la reserva: llena (contada de verdad), no, a ninguna cuenta; lo suyo (VT_LIVE_G) no lo toca nadie
+        *_vt_live_cnt(fds, VT_LPK, "lvp"), b.mov_reg(9, 6),
+        b.st_w(10, -4, 0), b.ldx_w(1, 10, -40), b.stx_w(10, 1, -4),
+        b.ld_map_fd(1, fds["vtlcap"]), b.mov_reg(2, 10), b.add_imm(2, -4), b.call(b.HELPER_MAP_LOOKUP),
+        ("jeq_imm", 0, 0, "lv_add"), b.ldx_dw(1, 0, 0), ("jeq_imm", 1, 0, "lv_add"), ("jgt_reg", 1, 9, "lv_add"),
+        # el recorrido cuenta también las suyas: si ya caben en lo suyo, no salen de la reserva
+        *_vt_live_again(fds, "lvq"),
+        *_vt_live_scan(fds, 0, "lvt"), b.ldx_dw(9, 10, VT_LCTX + 24), b.ldx_dw(6, 10, VT_LCTX + 16),
+        *_vt_live_put(fds, VT_LPK, 9), *_vt_live_put(fds, VT_LCK, 6),
+        b.ldx_dw(1, 10, VT_LG), ("jgt_reg", 1, 6, "lv_mine"),
+        b.st_w(10, -4, 0), b.ldx_w(1, 10, -40), b.stx_w(10, 1, -4),
+        b.ld_map_fd(1, fds["vtlcap"]), b.mov_reg(2, 10), b.add_imm(2, -4), b.call(b.HELPER_MAP_LOOKUP),
+        ("jeq_imm", 0, 0, "lv_add"), b.ldx_dw(1, 0, 0), ("jgt_reg", 1, 9, "lv_add"),
+        "lv_no", *_vt_live_no(fds),
+        "lv_mine", b.st_dw(10, VT_LV + 8, 0),                                       # (lo suyo no cuenta en la reserva)
+        "lv_add",
+        b.ld_map_fd(1, fds["vlive"]), b.mov_reg(2, 10), b.add_imm(2, VT_LK), b.mov_reg(3, 10), b.add_imm(3, VT_LV),
+        b.mov_imm(4, BPF_NOEXIST), b.call(b.HELPER_MAP_UPDATE), ("jeq_imm", 0, 0, "lv_added"),
+        # lleno: se barre (y paga la que más lleva) y otra vez; si no, no
+        *_vt_live_again(fds, "lvg"), *_vt_live_scan(fds, 1, "lvf"),
+        b.ld_map_fd(1, fds["vlive"]), b.mov_reg(2, 10), b.add_imm(2, VT_LK), b.mov_reg(3, 10), b.add_imm(3, VT_LV),
+        b.mov_imm(4, BPF_NOEXIST), b.call(b.HELPER_MAP_UPDATE), ("jne_imm", 0, 0, "lv_no"),
+        "lv_added",
+        *_vt_live_cnt(fds, VT_LCK, "lvc"), b.add_imm(6, 1), *_vt_live_put(fds, VT_LCK, 6),
+        b.ldx_dw(1, 10, VT_LV + 8), ("jeq_imm", 1, 0, "lv_done"),
+        *_vt_live_cnt(fds, VT_LPK, "lvd"), b.add_imm(6, 1), *_vt_live_put(fds, VT_LPK, 6),
+        ("ja", "lv_done"),
+        # en su tope: las vivas de verdad (las muertas, fuera); si sigue en el tope, no
+        "lv_scan", *_vt_live_again(fds, "lvr"),
+        *_vt_live_scan(fds, 0, "lvs"),
+        b.ldx_dw(6, 10, VT_LCTX + 16), *_vt_live_put(fds, VT_LCK, 6), b.ldx_dw(1, 10, VT_BUD), ("jge_reg", 6, 1, "lv_no"),
+        ("ja", "lv_inbud"),
+        "lv_done"]
+
+
+def _vt_live_cb(off: dict, fds: dict) -> list:
+    """El recorrido de vlive (bpf_for_each_map_elem): r1 el mapa, r2 la clave, r3 el valor, r4 la pila de quien llama (en
+    VT_LCTX: {objetivo cuenta|árbol, árbol, vivas suyas, vivas de la reserva, borrar una de la marcada}). Una entrada viva:
+    su address_space sigue siendo el de ese inodo (host, ino y generación) y le quedan proyecciones con escritura
+    (i_mmap_writable > 0); la sembrada desde /proc (sin address_space), viva. Las muertas se borran. Devuelve 0 (seguir)."""
+    return [("sub", [
+        "lv_cb",
+        b.mov_reg(6, 2), b.mov_reg(7, 3), b.mov_reg(8, 4), b.add_imm(8, VT_LCTX),
+        b.mov_reg(9, 1),
+        b.ldx_dw(1, 7, 0), ("jeq_imm", 1, 0, "cb_live"), b.stx_dw(10, 1, -16),
+        b.add_imm(1, off["mapping_host"]), b.mov_reg(3, 1), b.st_dw(10, -8, 0), b.mov_reg(1, 10), b.add_imm(1, -8),
+        b.mov_imm(2, 8), b.call(HELPER_PROBE_READ_KERNEL), b.ldx_dw(3, 10, -8), ("jeq_imm", 3, 0, "cb_dead"),
+        b.stx_dw(10, 3, -24), b.add_imm(3, off["i_ino"]), b.st_dw(10, -8, 0), b.mov_reg(1, 10), b.add_imm(1, -8),
+        b.mov_imm(2, 8), b.call(HELPER_PROBE_READ_KERNEL), b.ldx_dw(1, 10, -8), b.ldx_dw(2, 6, 8),
+        ("jne_reg", 1, 2, "cb_dead"),
+        b.ldx_dw(3, 10, -24), b.add_imm(3, off["i_generation"]), b.st_dw(10, -8, 0), b.mov_reg(1, 10),
+        b.add_imm(1, -8), b.mov_imm(2, 4), b.call(HELPER_PROBE_READ_KERNEL), b.ldx_w(1, 10, -8), b.ldx_w(2, 6, 16),
+        ("jne_reg", 1, 2, "cb_dead"),
+        b.ldx_dw(3, 10, -16), b.add_imm(3, off["mmap_writable"]), b.st_dw(10, -8, 0), b.mov_reg(1, 10),
+        b.add_imm(1, -8), b.mov_imm(2, 4), b.call(HELPER_PROBE_READ_KERNEL), b.ldx_w(1, 10, -8),
+        ("jsle32_imm", 1, 0, "cb_dead"),
+        "cb_live",
+        # el mapa lleno: una viva de la marcada como la que más lleva, fuera (una vez)
+        b.ldx_dw(1, 8, 32), ("jne_imm", 1, 1, "cb_count"),
+        b.ld_map_fd(1, fds["vliveflag"]), b.mov_reg(2, 6), b.call(b.HELPER_MAP_LOOKUP), ("jeq_imm", 0, 0, "cb_count"),
+        b.ldx_dw(1, 0, 0), b.and_imm(1, VT_LF_TOP), ("jeq_imm", 1, 0, "cb_count"),
+        b.st_dw(8, 32, 2), ("ja", "cb_dead"),
+        "cb_count",
+        b.ldx_dw(1, 6, 0), b.ldx_dw(2, 8, 0), ("jne_reg", 1, 2, "cb_pool"),
+        b.ldx_dw(1, 8, 16), b.add_imm(1, 1), b.stx_dw(8, 1, 16),
+        "cb_pool",
+        b.ldx_dw(1, 7, 8), ("jeq_imm", 1, 0, "cb_ret"), b.ldx_w(1, 6, 0), b.ldx_dw(2, 8, 8),
+        ("jne_reg", 1, 2, "cb_ret"), b.ldx_dw(1, 8, 24), b.add_imm(1, 1), b.stx_dw(8, 1, 24),
+        "cb_ret", b.mov_imm(0, 0), b.exit_(),
+        "cb_dead", b.mov_reg(1, 9), b.mov_reg(2, 6), b.call(b.HELPER_MAP_DELETE), b.mov_imm(0, 0), b.exit_()])]
 
 
 def _vt_window_ready(off: dict, fds: dict) -> bool:
@@ -1935,6 +2531,30 @@ def _vt_dir_out(off: dict, fds: dict, src: int = 1, dst: int = 3, outside: str =
         *_vt_dirout(off, fds)]
 
 
+def _vt_moved_in(off: dict, fds: dict, src: int, dst: int) -> list:
+    """En un renombre: lo que entra en un árbol y puede tener proyecciones vivas que el núcleo no contó en él (una carpeta,
+    un fichero con proyecciones compartidas con escritura, o uno de overlayfs, cuyas proyecciones son de su capa) suma uno
+    en vstate[VT_MOVED], y la siguiente vuelta de arx-vlive lee /proc entero. Lo que ya estaba en un árbol está contado en
+    él: un fichero no llega aquí (va a «hit») y una carpeta que sigue en el suyo trae su id en VT_SRC_TREE. Usa r0-r5, r7
+    y r8."""
+    if off.get("mmap_writable") is None or off.get("i_mapping") is None or off.get("s_magic") is None:
+        return []      # (sin ello, ValuableBrake.live_moves es False y la pasada va por reloj)
+    return [
+        b.ldx_dw(7, 6, 8 * src), ("jeq_imm", 7, 0, "mv_no"), b.ldx_dw(8, 6, 8 * dst), ("jeq_imm", 8, 0, "mv_no"),
+        b.ldx_dw(1, 7, off["d_parent"]), b.ldx_dw(2, 8, off["d_parent"]), ("jeq_reg", 1, 2, "mv_no"),
+        b.ldx_dw(1, 7, off["d_inode"]), ("jeq_imm", 1, 0, "mv_no"),
+        _ldx_h(2, 1, off["i_mode"]), b.and_imm(2, S_IFMT), ("jeq_imm", 2, S_IFDIR, "mv_yes"),
+        b.ldx_dw(2, 1, off["i_sb"]), ("jeq_imm", 2, 0, "mv_no"), b.ldx_dw(3, 2, off["s_magic"]),
+        ("jeq_imm", 3, OVERLAYFS_SUPER_MAGIC, "mv_yes"),
+        b.ldx_dw(2, 1, off["i_mapping"]), ("jeq_imm", 2, 0, "mv_no"), b.ldx_w(3, 2, off["mmap_writable"]),
+        ("jsle32_imm", 3, 0, "mv_no"),
+        "mv_yes", b.mov_reg(7, 8), *_vt_walk(off, fds, "mv", "mv_hit", "mv_no"),
+        "mv_hit", b.ldx_w(1, 0, 0), b.ldx_w(2, 10, VT_SRC_TREE), ("jeq_reg", 1, 2, "mv_no"),
+        b.st_w(10, -4, VT_MOVED), b.ld_map_fd(1, fds["vstate"]), b.mov_reg(2, 10), b.add_imm(2, -4),
+        b.call(b.HELPER_MAP_LOOKUP), ("jeq_imm", 0, 0, "mv_no"), b.mov_imm(1, 1), b.atomic_add_dw(0, 1, 0),
+        "mv_no"]
+
+
 def _vt_dirout(off: dict, fds: dict) -> list:
     """«dirout»: algo sale de un árbol (su id en VT_SRC_TREE). Con la ventana de la sesión, a contar uno y apuntarlo;
     sin ella, a negarlo y apuntarlo."""
@@ -1973,6 +2593,7 @@ def valuable_program(off: dict, fds: dict, kind: str, arg: int) -> bytes:
         primera escritura en una página limpia: do_page_mkwrite) cuenta una vez por fichero y ventana; los ioctl que
         sustituyen contenido (file_ioctl), también."""
     write = kind in ("perm", "mmap", "mprotect", "mkwrite")
+    live = kind in ("mmap", "mprotect") and _vt_live_ready(off, fds)   # ktrees-map: las proyecciones vivas
     if kind in ("mprotect", "mkwrite") and any(off.get(k) is None for k in ("vma_flags", "vma_file", "vmf_vma")):
         raise b.BpfError(0, tr("this kernel's BTF lacks what the program needs"))
     if (write or kind in ("open", "rename", "mkdir", "link")) and off.get("i_generation") is None:
@@ -2053,18 +2674,22 @@ def valuable_program(off: dict, fds: dict, kind: str, arg: int) -> bytes:
             out += [b.ldx_dw(3, 6, 0), ("jeq_imm", 3, 0, "allow"), b.ldx_dw(3, 3, off["vmf_vma"])]
         out += [("jeq_imm", 3, 0, "allow"), b.ldx_dw(2, 3, off["vma_flags"]), b.and_imm(2, VM_SHARED),
                 ("jeq_imm", 2, 0, "allow"), b.ldx_dw(1, 3, off["vma_file"]), ("jeq_imm", 1, 0, "allow"),
-                *_vt_mapped_dentry(off, fds), *_vt_write_candidate(off, fds, dentry_in_r7=True)]
+                *([b.ldx_dw(2, 1, off["f_mapping"]), b.stx_dw(10, 2, VT_LV)] if live else []),
+                *_vt_mapped_dentry(off, fds), *_vt_write_candidate(off, fds, dentry_in_r7=True, live=live)]
     elif kind == "mmap":
         out += [b.ldx_dw(2, 6, 8 * MMAP_PROT), b.and_imm(2, PROT_WRITE), ("jeq_imm", 2, 0, "allow"),
                 b.ldx_dw(2, 6, 8 * MMAP_FLAGS), b.and_imm(2, MAP_SHARED), ("jeq_imm", 2, 0, "allow"),
                 b.ldx_dw(1, 6, 0), ("jeq_imm", 1, 0, "allow"),
-                *_vt_write_candidate(off, fds)]
+                *([b.ldx_dw(2, 1, off["f_mapping"]), b.stx_dw(10, 2, VT_LV)] if live else []),
+                *_vt_write_candidate(off, fds, live=live)]
     elif kind == "rename":
-        out += [b.ldx_dw(7, 6, 8 * arg), ("jeq_imm", 7, 0, "src"), b.ldx_dw(1, 7, off["d_inode"]),
+        moved = _vt_moved_in(off, fds, arg, 3)
+        out += [*([b.st_w(10, VT_SRC_TREE, 0)] if moved else []),
+                b.ldx_dw(7, 6, 8 * arg), ("jeq_imm", 7, 0, "src"), b.ldx_dw(1, 7, off["d_inode"]),
                 ("jeq_imm", 1, 0, "src"), _ldx_h(2, 1, off["i_mode"]), b.and_imm(2, S_IFMT),
                 ("jeq_imm", 2, S_IFDIR, "sdir"),
                 "src", *_vt_candidate(off, fds, "dentry", arg, "s", "dst"),
-                "dst", *_vt_candidate(off, fds, "dentry", 3, "d", "allow"),
+                "dst", *moved, *_vt_candidate(off, fds, "dentry", 3, "d", "allow"),
                 *_vt_dir_out(off, fds)]
     else:
         out += _vt_candidate(off, fds, kind, arg, "s", "allow")
@@ -2086,6 +2711,7 @@ def valuable_program(off: dict, fds: dict, kind: str, arg: int) -> bytes:
             *_vt_dir_note(off, fds, DIR_REFUSED, "dno"), ("ja", "deny"),
             "count",
             *_vt_count_window(off, fds),                                         # [VT_WINF]: su sesión tiene ventana
+            *([b.ldx_dw(1, 10, VT_LONLY), ("jne_imm", 1, 0, "lv_only")] if live else []),
             *_vt_total(fds),
             *_vt_cg_key(fds),
             b.call(b.HELPER_KTIME), b.mov_reg(9, 0),                             # r9 = ahora
@@ -2112,6 +2738,7 @@ def valuable_program(off: dict, fds: dict, kind: str, arg: int) -> bytes:
             b.ldx_dw(1, 10, VT_WINF), ("jne_imm", 1, 0, "counted"), ("ja", "brake"),
             "counted",                                                           # con permiso: se apunta para el aviso
             *_vt_cg_count(fds),
+            *(["lv_only", *_vt_live(off, fds)] if live else []),
             b.ldx_dw(1, 10, VT_DIROUT), ("jne_imm", 1, 2, ok),
             *_vt_dir_note(off, fds, DIR_MOVED, "dmv"), ("ja", ok),
             "brake",
@@ -2127,6 +2754,13 @@ def valuable_program(off: dict, fds: dict, kind: str, arg: int) -> bytes:
                 b.ld_map_fd(1, fds["vwritten"]), b.mov_reg(2, 10), b.add_imm(2, VT_WK), b.mov_reg(3, 10),
                 b.add_imm(3, -56), b.mov_imm(4, b.BPF_ANY), b.call(b.HELPER_MAP_UPDATE)]
     out += ["allow", b.mov_imm(0, 0), b.exit_()]
+    if live:   # negado por lo vivo: ese fichero ya contó en esta ventana
+        out += ["lv_deny", b.call(b.HELPER_KTIME), b.stx_dw(10, 0, -56),
+                b.ld_map_fd(1, fds["vwritten"]), b.mov_reg(2, 10), b.add_imm(2, VT_WK), b.mov_reg(3, 10),
+                b.add_imm(3, -56), b.mov_imm(4, b.BPF_ANY), b.call(b.HELPER_MAP_UPDATE),
+                b.mov_imm(0, -b.EPERM), b.exit_()]
+    if live:   # el subprograma del recorrido, después de todo
+        out += _vt_live_cb(off, fds)
     return b.assemble(out)
 
 
@@ -2230,6 +2864,18 @@ def valuable_learning_finding(e: dict) -> dict:
     who = tr("all accounts at once") if e.get("uid") is None else tr("account {user}", user=e.get("user") or e.get("uid"))
     why = tr("it may be an encryptor: Arx does not learn from that window. If it was yours, the brake will stop it at "
              "the learned budget; set this tree's budget then with the command its alert gives")
+    if e.get("live"):   # lo que tiene proyectado a la vez (vbudget.observe_live)
+        cmd = tree_budget_command(tree, suggested_budget(n, e.get("floor")))
+        return {"sev": "high", "kind": "valuable_learning_peak", "set": "valuable_learning_peak",
+                "item": f"{tree}|{e.get('uid')}|live",
+                "detail": tr("while {tree} learns its budget, {who} keeps {n} of its files mapped shared and writable at "
+                             "once, more than {x} times the general budget ({floor})", tree=tree, who=who, n=n,
+                             x=vbudget.HIGH_X, floor=e.get("floor")),
+                "why": tr("one call can write into every file already mapped: Arx learns it only if it lasts an hour. If "
+                          "that load is yours, accept it by setting this tree's budget (it asks for your Arx account):"
+                          "  {cmd}", cmd=cmd),
+                "target": {"tree": tree, "uid": e.get("uid"), "n": n},
+                "fp_key": f"valuable_learning_peak|live|{tree}|{e.get('uid')}|{int(float(e.get('at') or 0)) // 3600}"}
     if e.get("why") == "jump":
         detail = tr("while {tree} learns its budget, {who} changed {n} files in one window, more than {x} times what it "
                     "did before ({peak})", tree=tree, who=who, n=n, x=JUMP_FACTOR, peak=e.get("peak"))
@@ -2252,6 +2898,18 @@ def valuable_fixed_finding(e: dict) -> dict:
     """Bajo: un árbol terminó de aprender; lo que queda para cada cuenta."""
     tree, budgets = str(e.get("tree") or "?"), e.get("budgets") or {}
     vals = sorted(int(v) for v in budgets.values())
+    if e.get("live"):
+        return {"sev": "low", "kind": "valuable_budget_fixed", "set": "valuable_budget_fixed", "item": f"{tree}|live",
+                "detail": tr("{tree} learned what each account keeps mapped shared and writable at once: {n} account(s) "
+                             "between {lo} and {hi} files; any other account, its budget per window", tree=tree,
+                             n=len(vals), lo=vals[0] if vals else e.get("floor"),
+                             hi=vals[-1] if vals else e.get("floor")),
+                "why": tr("for your records: from now on it does not rise by itself; arx doctor shows it") +
+                (tr(". {n} account(s) did more and stay at {cap}: if that load is yours, set it (it asks for your Arx "
+                    "account):  {cmd}", n=len(e["capped"]), cap=e.get("cap"),
+                    cmd=tree_budget_command(tree, max(int(v) for v in e["capped"].values())))
+                 if isinstance(e.get("capped"), dict) and e["capped"] else ""),
+                "target": {"tree": tree, "budgets": budgets}, "fp_key": f"valuable_budget_fixed|live|{tree}"}
     return {"sev": "low", "kind": "valuable_budget_fixed", "set": "valuable_budget_fixed", "item": tree,
             "detail": tr("{tree} learned its budget: {n} account(s) between {lo} and {hi} files per window; any other "
                          "account, {floor}", tree=tree, n=len(vals), lo=vals[0] if vals else e.get("floor"),
@@ -2335,6 +2993,92 @@ def valuable_btrfs_blind_finding(e: dict) -> dict:
             "target": {"trees": trees}, "fp_key": f"valuable_btrfs_blind|{','.join(trees)}"}
 
 
+def _live_who(e: dict) -> str:
+    if int(e.get("who") or 0) >= VT_ID_CTR:
+        return tr("a container ({id}, uid {uid})", id=_ctr_name(e["who"]), uid=e.get("uid"))
+    acct = int(e.get("account") if e.get("account") is not None else e.get("uid") or 0)
+    if acct & 0xFFFFFFFF >= VT_WHO_CTR and acct != WHO_SWAP:
+        return tr("a container (uid {uid})", uid=e.get("uid"))
+    return str(e.get("user") or e.get("uid"))
+
+
+def valuable_live_over_finding(e: dict) -> dict:
+    """Alto: lo proyectado con escritura de una cuenta en un árbol, que el núcleo no vio hacerse (de antes del gate o del
+    árbol, o movido dentro), pasa de su presupuesto: lo que sobra no cuenta como suyo y su siguiente proyección se niega."""
+    tree, who = str(e.get("tree") or "?"), _live_who(e)
+    ident = f"{e.get('who') or e.get('account')}|{tree}|{e.get('since')}"
+    if e.get("learning"):   # medio: aún no se niega nada
+        return {"sev": "med", "kind": "valuable_live_over", "set": "valuable_live_over", "item": f"{who}|{tree}",
+                "detail": tr("{who} has {n} files of {tree} mapped shared and writable, more than its budget ({budget}): "
+                             "Arx is still learning what each account keeps mapped there, and refuses none of it yet",
+                             who=who, n=e.get("n"), tree=tree, budget=e.get("budget")),
+                "why": tr("if it is not yours, look at what that account runs; if it is, nothing to do: Arx learns it "
+                          "while it lasts, or set this tree's budget (it asks for your Arx account):  {cmd}",
+                          cmd=tree_budget_command(tree, suggested_budget(e.get("n"), e.get("budget")))),
+                "target": {"tree": tree, "uid": e.get("uid"), "n": e.get("n")},
+                "fp_key": f"valuable_live_over|{ident}|learning"}
+    return {"sev": "high", "kind": "valuable_live_over", "set": "valuable_live_over", "item": f"{who}|{tree}",
+            "detail": tr("{who} has {n} files of {tree} mapped shared and writable, more than its budget ({budget}): "
+                         "its next new mapping there is refused", who=who, n=e.get("n"), tree=tree,
+                         budget=e.get("budget")),
+            "why": tr("one call can write into every file already mapped; if it is yours, set this tree's budget (it "
+                      "asks for your Arx account):  {cmd}", cmd=tree_budget_command(tree, suggested_budget(
+                          e.get("n"), e.get("budget")))),
+            "target": {"tree": tree, "uid": e.get("uid"), "n": e.get("n")},
+            "fp_key": f"valuable_live_over|{ident}"}
+
+
+def valuable_reserve_full_finding(e: dict) -> dict:
+    """Alto: la reserva común de un árbol (lo que pasa del mínimo de cada cuenta sin presupuesto aprendido) está llena:
+    lo que saldría de ella se niega a todas (su mínimo, no); las cuentas, por lo que llevan, la que más primero."""
+    tree = str(e.get("tree") or "?")
+    accts = e.get("accounts") or []
+    listing = ", ".join(f"{_live_who({**a, 'user': _user_name(a.get('uid'))})}: {a.get('above')}" for a in accts[:8])
+    return {"sev": "high", "kind": "valuable_reserve_full", "set": "valuable_reserve_full", "item": tree,
+            "detail": tr("the shared reserve of {tree} ({reserve} mappings) is full; above their minimum: {listing}",
+                         tree=tree, reserve=e.get("reserve"), listing=listing),
+            "why": tr("past their minimum, new mappings there are refused to every account until some are undone; if it "
+                      "is a load of yours, set this tree's budget (it asks for your Arx account):  {cmd}", cmd=tree_budget_command(
+                          tree, suggested_budget(sum(int(a.get("n") or 0) for a in accts), e.get("reserve")))),
+            "target": {"tree": tree, "accounts": accts[:16]},
+            "fp_key": f"valuable_reserve_full|{tree}|{e.get('since')}"}
+
+
+def valuable_live_unanswered_finding(e: dict) -> dict:
+    """Medio: la pasada de lo proyectado no pudo leer /proc/PID/maps de unos procesos a tiempo (retienen su mmap_lock:
+    un fallo de página sobre un FUSE que no contesta, por ejemplo). Se saltan; lo suyo lo sigue contando el núcleo."""
+    pids = [int(p) for p in (e.get("pids") or [])][:16]
+    return {"sev": "med", "kind": "valuable_live_unanswered", "set": "valuable_live_unanswered", "item": "vlive",
+            "detail": tr("{n} processes did not let Arx read what they have mapped in time ({pids})", n=e.get("n"),
+                         pids=", ".join(str(p) for p in pids)),
+            "why": tr("a process that holds its memory map that long is waiting on something that does not answer (a FUSE "
+                      "mount, for example); look at it (cat /proc/PID/stack, as root) and at whose it is"),
+            "target": {"pids": pids, "n": e.get("n")},
+            "fp_key": f"valuable_live_unanswered|{e.get('since')}"}
+
+
+def valuable_live_stranger_finding(e: dict) -> dict:
+    """Medio: un uid que no existe en el host ni es de un contenedor conocido tiene más proyecciones vivas que el mínimo
+    de una cuenta (en un servidor normal no pasa)."""
+    tree = str(e.get("tree") or "?")
+    return {"sev": "med", "kind": "valuable_live_stranger", "set": "valuable_live_stranger",
+            "item": f"{e.get('uid')}|{tree}",
+            "detail": tr("uid {uid}, which is not an account of this server nor of a known container, has {n} files of "
+                         "{tree} mapped shared and writable", uid=e.get("uid"), n=e.get("n"), tree=tree),
+            "why": tr("look at what runs with that uid (ps -u {uid}); a program that changes its uid to look like many "
+                      "accounts does this", uid=e.get("uid")),
+            "target": {"tree": tree, "uid": e.get("uid"), "n": e.get("n")},
+            "fp_key": f"valuable_live_stranger|{e.get('uid')}|{tree}|{e.get('since')}"}
+
+
+def _user_name(uid) -> str | None:
+    import pwd
+    try:
+        return pwd.getpwuid(int(uid)).pw_name
+    except (KeyError, TypeError, ValueError):
+        return None
+
+
 def valuable_released_finding(e: dict) -> dict:
     """Medio: la carpeta de antes de un árbol valioso deja de protegerse (lo aceptó una cuenta con su orden)."""
     tree = str(e.get("tree") or "?")
@@ -2398,14 +3142,30 @@ class ValuableBrake:
             self.vabudget = self._map(8, 8, VT_ACTORS_MAX, b"arx_vt_abudget")
             self.vtotal = self._map(4, 32, VT_TREES_MAX + 1, b"arx_vt_total", b.BPF_MAP_TYPE_ARRAY)
             self.vwinused = self._map(16, 8, 1024, b"arx_vt_winused", 9)               # LRU
+            # ktrees-map: las proyecciones compartidas con escritura vivas, sin echar ninguna (lleno: se niega)
+            self.vlive = self._map(24, 16, VT_LIVE_MAX, b"arx_vt_live", b.BPF_MAP_TYPE_HASH, BPF_F_NO_PREALLOC)
+            self.vlivecnt = self._map(8, 8, VT_LIVE_CNT_MAX, b"arx_vt_livecnt")
+            self.vtlcap = self._map(4, 8, VT_TREES_MAX + 1, b"arx_vt_lcap", b.BPF_MAP_TYPE_ARRAY)
+            self.vhostuid = self._map(4, 4, VT_HOSTUID_MAX, b"arx_vt_hostuid", b.BPF_MAP_TYPE_HASH,
+                                      BPF_F_NO_PREALLOC)                              # los uid del host (G)
+            self.vctr = self._map(8, 4, VT_CTR_MAX, b"arx_vt_ctr", b.BPF_MAP_TYPE_HASH,
+                                  BPF_F_NO_PREALLOC)                                  # cgroup de un contenedor → hueco
+            self.vliveflag = self._map(8, 8, VT_LIVE_CNT_MAX, b"arx_vt_lflag")       # la que más lleva; por encima
+            self.vlbudget = self._map(8, 8, VT_ACTORS_MAX, b"arx_vt_lbudget")        # lo aprendido de lo vivo
+            self.vllearn = self._map(4, 8, VT_TREES_MAX + 1, b"arx_vt_llearn", b.BPF_MAP_TYPE_ARRAY)
+            self.vlscan = self._map(8, 8, VT_LIVE_CNT_MAX, b"arx_vt_lscan", 9)       # LRU: el último no tras recorrer
             fds = {"vtrees": self.vtrees, "vstate": self.vstate, "vcount": self.vcount, "vbraked": self.vbraked,
                    "vcreated": self.vcreated, "vwritten": self.vwritten, "vdir": self.vdir, "vwin": self.vwin,
                    "vout": self.vout, "vcquota": self.vcquota, "vsb": self.vsb, "vanc": self.vanc, "vstop": self.vstop,
                    "vtbudget": self.vtbudget, "vabudget": self.vabudget, "vtotal": self.vtotal,
                    "vwinused": self.vwinused, "vstopped": self.vstopped, "vcgc": self.vcgc, "vcgdeep": self.vcgdeep,
-                   "vtsub": self.vtsub, "vansub": self.vansub,
+                   "vtsub": self.vtsub, "vansub": self.vansub, "vlive": self.vlive, "vlivecnt": self.vlivecnt,
+                   "vtlcap": self.vtlcap, "vhostuid": self.vhostuid, "vctr": self.vctr,
+                   "vliveflag": self.vliveflag, "vlbudget": self.vlbudget, "vllearn": self.vllearn,
+                   "vlscan": self.vlscan,
                    "vself": self.vself, "arxid": arxid_fd,
                    **({"exempt": exempt_fd} if exempt_fd is not None else {})}
+            ready = self._load_live(off, fds)
             for name, (func, kind, arg) in VALUABLE_HOOKS.items():
                 tid = (off.get("func_ids") or {}).get(func)
                 if tid is None:
@@ -2413,7 +3173,9 @@ class ValuableBrake:
                         self.why[name] = tr("this kernel has no {h} hook", h=func.removeprefix("bpf_lsm_"))
                     continue
                 try:
-                    fd = self._prog_load(name, kind, arg, off, fds, tid)
+                    fd = ready.pop(name) if name in ready else self._prog_load(name, kind, arg, off, fds, tid)
+                    if isinstance(fd, b.BpfError):
+                        raise fd
                     self.fds.append(fd)
                     self.fds.append(b.attach(fd))
                     self.loaded[name] = True
@@ -2430,6 +3192,11 @@ class ValuableBrake:
         self._sb_dev = kguard.sb_dev
         self.windows: dict[bytes, int] = {}
         self.dir_seen: dict[bytes, tuple[int, int]] = {}
+        # lo vivo lo cuenta el núcleo al proyectar, y avisa de lo que entra movido en un árbol: la pasada, por sucesos
+        self.live_kernel = _vt_live_ready(off, fds) and any(
+            self.loaded.get(n) and n not in self.__dict__.get("live_why", {}) for n in ("vt_mmap", "vt_mprotect"))
+        self.live_moves = bool(self.loaded.get("vt_rename") and _vt_moved_in(off, fds, 1, 3) and
+                               "moves" not in self.__dict__.get("live_less", {}))
         self.subvol_ready = _vt_subvol_ready(off)   # sin el BTF de btrfs, un subvolumen vale en todo el disco
 
     def set_cgdeep(self, levels: dict) -> None:
@@ -2443,20 +3210,70 @@ class ValuableBrake:
         for k, v in want.items():
             b.map_update(self.vcgdeep, k, v)
 
+    def _load_live(self, off: dict, fds: dict) -> dict:
+        """{nombre: fd o BpfError} de los dos programas que cuentan lo vivo. Los dos dicen la misma cuenta: si alguno no
+        carga con el dueño del espacio de usuarios (un bucle sobre los espacios), los dos sin él, y cada uid cuenta por el
+        suyo (`live_owner`, también para la pasada de /proc; `live_less` dice por qué)."""
+        self.live_owner, self.live_less = False, {}
+        hooks = [(n, *VALUABLE_HOOKS[n], (off.get("func_ids") or {}).get(VALUABLE_HOOKS[n][0]))
+                 for n in ("vt_mmap", "vt_mprotect")]
+        if not _vt_live_ready(off, fds):
+            return {}
+        out: dict = {}
+        for o in ([off] if _vt_userns_ready(off) else []) + [{**off, "cred_user_ns": None}]:
+            for name, _func, kind, arg, tid in hooks:
+                if tid is not None:
+                    try:
+                        out[name] = self._prog_load(name, kind, arg, o, fds, tid)
+                    except b.BpfError as e:
+                        out[name] = e
+            self.live_owner, why = _vt_userns_ready(o), self.__dict__.get("live_why") or {}
+            if not self.live_owner or not why or not live_supported():
+                break
+            self.live_less["owner"] = next(iter(why.values()))
+            for fd in out.values():
+                if isinstance(fd, int):
+                    self._drop_fd(fd)
+            self.live_why, self.plain = {}, {}
+        return out
+
+    @staticmethod
+    def _drop_fd(fd: int) -> None:
+        with contextlib.suppress(OSError):
+            os.close(fd)
+
     def _prog_load(self, name: str, kind: str, arg: int, off: dict, fds: dict, tid: int, *how) -> int:
         """Carga un programa. Si con la lectura de los ficheros de respaldo (un kfunc) no carga, sin ella: lo demás
-        sigue igual (queda en `plain`)."""
+        sigue igual (queda en `plain`). Y un movimiento, sin mirar si lo que entra en un árbol tiene algo proyectado: la
+        pasada de /proc, entonces, va por reloj (`live_less`)."""
         label = f"arx_{name}"[:15].encode()
         extra = (0, *how) if how else ()
         try:
             return b.prog_load(valuable_program(off, fds, kind, arg), tid, label, *extra)[0]
         except b.BpfError as e:
-            if kind not in ("mprotect", "mkwrite") or not _vt_backing_ready(off, fds):
-                raise
-            fd = b.prog_load(valuable_program({**off, "kf_rdonly_cast": None}, fds, kind, arg), tid, label, *extra,
-                             variant=b"plain")[0]
-            self.__dict__.setdefault("plain", {})[name] = str(e)[:200]
+            first = e
+        if kind in ("mprotect", "mkwrite") and _vt_backing_ready(off, fds):
+            try:
+                fd = b.prog_load(valuable_program({**off, "kf_rdonly_cast": None}, fds, kind, arg), tid, label,
+                                 *extra, variant=b"plain")[0]
+                self.__dict__.setdefault("plain", {})[name] = str(first)[:200]
+                return fd
+            except b.BpfError:
+                off = {**off, "kf_rdonly_cast": None}
+                self.__dict__.setdefault("plain", {})[name] = str(first)[:200]
+        if kind in ("mmap", "mprotect") and _vt_live_ready(off, fds):
+            # ktrees-map: sin bpf_for_each_map_elem (< 5.13) o sin lo que pide, la proyección cuenta como hoy (una vez
+            # por fichero y ventana) y doctor lo dice
+            fd = b.prog_load(valuable_program({**off, "mmap_writable": None}, fds, kind, arg), tid, label, *extra,
+                             variant=b"nolive")[0]
+            self.__dict__.setdefault("live_why", {})[name] = str(first)[:200]
             return fd
+        if kind == "rename" and _vt_moved_in(off, fds, 1, 3):
+            fd = b.prog_load(valuable_program({**off, "mmap_writable": None}, fds, kind, arg), tid, label, *extra,
+                             variant=b"nomoved")[0]
+            self.__dict__.setdefault("live_less", {})["moves"] = str(first)[:200]
+            return fd
+        raise first
 
     def _load_tracing(self, name: str, func: str, kind: str, attach_type: int, off: dict, fds: dict,
                       without: str) -> None:
@@ -2541,15 +3358,19 @@ class ValuableBrake:
                         "refused": refused - old_r, "moved": moved - old_m})
         return out
 
-    def _map(self, k: int, v: int, n: int, name: bytes, kind: int = b.BPF_MAP_TYPE_HASH) -> int:
-        fd = b.map_create(k, v, n, name, kind)
+    def _map(self, k: int, v: int, n: int, name: bytes, kind: int = b.BPF_MAP_TYPE_HASH, flags: int = 0) -> int:
+        fd = b.map_create(k, v, n, name, kind, flags)
         self.fds.append(fd)
         return fd
 
     def set(self, trees, budget: int, window_s: int, accept=False, mountinfo: str | None = None,
             budgets: dict | None = None, actor_budgets: dict | None = None, names: dict | None = None,
-            roots: dict | None = None) -> dict:
-        """Pone los árboles y el presupuesto. Devuelve {ruta: id}. Un árbol es la carpeta que su ruta daba, recordada por
+            roots: dict | None = None, pool_caps: dict | None = None, live_budgets: dict | None = None,
+            live_learning=(), live_watch: bool = False) -> dict:
+        """Pone los árboles y el presupuesto. `pool_caps`: {árbol: las proyecciones vivas que caben, juntas, de las
+        cuentas sin presupuesto aprendido} (vtlcap). De lo vivo: `live_budgets`, {(árbol, cuenta): lo aprendido} (de un
+        contenedor, su identidad estable; al mapa va con el hueco que tenga ahora); `live_learning`, los árboles que aún
+        lo aprenden (se avisa y no se niega); `live_watch`, que hacen falta muestras (LIVE_LEARN_S). Devuelve {ruta: id}. Un árbol es la carpeta que su ruta daba, recordada por
         el nombre que se le dio (`names`: {ruta real: la de la configuración}): si la ruta deja de llevar a ella
         (renombrada, sustituida, un enlace cambiado, un montaje encima, un disco desmontado), se siguen protegiendo las
         dos y queda en `lost` para el aviso. Solo `accept` (los nombres que una cuenta aceptó con su orden; True: todos)
@@ -2649,7 +3470,15 @@ class ValuableBrake:
                 t = next((t for t, j in want.values() if j == i), None)
                 b.map_update(self.vtbudget, struct.pack("<I", i), struct.pack("<Q", own.get(t, 0) if t else 0))
         self.budgets = {t: n for t, n in own.items() if t in {x for x, _i in want.values()}}
-        self.trees = {t: i for t, i in want.values()}
+        with self._live_lock():
+            self._set_budgets({t: i for t, i in want.values()}, budget, window_s, actor_budgets, pool_caps, live_budgets,
+                              live_learning, live_watch)
+        return self.trees
+
+    def _set_budgets(self, trees: dict, budget: int, window_s: int, actor_budgets, pool_caps, live_budgets,
+                     live_learning, live_watch: bool) -> None:
+        """El final de `set`, sin que la pasada de lo vivo escriba a la vez."""
+        self.trees = trees
         self.budget, self.window_s = int(budget), int(window_s)
         if getattr(self, "vabudget", None) is not None:   # lo aprendido de cada cuenta en cada árbol
             ab = {struct.pack("<Q", (int(uid) & 0xFFFFFFFF) << 32 | self.trees[t]): struct.pack("<Q", int(n))
@@ -2661,7 +3490,699 @@ class ValuableBrake:
                 b.map_update(self.vabudget, k, v)
             self.actor_budgets = {(t, int(uid)): int(n) for (t, uid), n in (actor_budgets or {}).items()
                                   if t in self.trees}
-        return self.trees
+        if getattr(self, "vtlcap", None) is not None:   # ktrees-map: la reserva común de cada árbol
+            for i in range(1, VT_TREES_MAX + 1):
+                t = next((t for t, j in self.trees.items() if j == i), None)
+                n = int((pool_caps or {}).get(t) or 0) if t else 0
+                b.map_update(self.vtlcap, struct.pack("<I", i), struct.pack("<Q", n))
+            self.pool_caps = {t: int(n) for t, n in (pool_caps or {}).items() if t in self.trees}
+        self.live_budgets = {(t, int(acct)): int(n) for (t, acct), n in (live_budgets or {}).items() if t in self.trees}
+        self.live_learning = {t for t in live_learning or () if t in self.trees}
+        self.live_watch = bool(live_watch)
+        if getattr(self, "vllearn", None) is not None:
+            learning = {self.trees[t] for t in self.live_learning}
+            for i in range(1, VT_TREES_MAX + 1):
+                b.map_update(self.vllearn, struct.pack("<I", i), struct.pack("<Q", int(i in learning)))
+        self._live_put_budgets()
+
+    def _live_lock(self):
+        """El de los mapas de lo vivo: la pasada va en su hilo, y `set` y `close` en otros. No se sujeta leyendo /proc."""
+        return self.__dict__.setdefault("_live_lk", threading.RLock())
+
+    def _m(self, op: str, *args, **kw):
+        """Una operación de bpflsm sobre los mapas, si el freno sigue abierto (cerrado, sus números de descriptor ya
+        pueden ser de otra cosa: _LiveClosed)."""
+        with self._live_lock():
+            if self.__dict__.get("_closed"):
+                raise _LiveClosed()
+            return getattr(b, op)(*args, **kw)
+
+    def _live_put_budgets(self) -> None:
+        """vlbudget: lo aprendido de lo vivo. El de un contenedor, solo con el hueco que tiene ahora: antes de que el
+        núcleo sepa de su hueco (vctr) y fuera al soltarlo, para que nunca lo use otro."""
+        if getattr(self, "vlbudget", None) is None:
+            return
+        with self._live_lock():
+            slots, want = self.__dict__.get("_ctr_slots") or {}, {}
+            by_id = {i: slots[cg] for cg, i in (self.__dict__.get("_ctr_ids") or {}).items() if cg in slots}
+            for (t, acct), n in (getattr(self, "live_budgets", None) or {}).items():
+                if acct >= VT_ID_CTR:
+                    if acct not in by_id:
+                        continue
+                    acct = VT_WHO_CTR | by_id[acct]
+                if t in self.trees and len(want) < VT_ACTORS_MAX:
+                    want[struct.pack("<Q", (acct & 0xFFFFFFFF) << 32 | self.trees[t])] = struct.pack("<Q", n)
+            self._put_all(self.vlbudget, 8, 8, VT_ACTORS_MAX, want)
+
+    def seed_live(self, proc: str = "/proc", limit: int = LIVE_MAPS_MAX, budget_s: float | None = None,
+                  max_pids: int | None = None, full: bool = False) -> dict:
+        """ktrees-map, la pasada del gate (en su propio hilo, si algo la pide: _live_due; con `full`, siempre): de
+        /proc/*/maps, lo proyectado compartido y con escritura de cada fichero de un árbol, por cuenta: la del uid (o la
+        del dueño de su espacio de usuarios, si el núcleo también la usa), la de su contenedor si el uid no es del host,
+        o la aprendida. Un fichero es de un árbol por su sitio en su sistema de ficheros (el montaje que lo da y su ruta
+        dentro), se llame como se llame en el espacio de montajes del proceso. Es la cuenta exacta:
+          · lo que el núcleo no vio hacerse (proyectado antes de arrancar el gate o de que el árbol se vigilara, o fuera y
+            movido dentro) va a vlive sin address_space, hasta el presupuesto de su cuenta; lo que le sobra no entra y la
+            cuenta queda «por encima» (VT_LF_OVER: su siguiente nueva se niega, y aviso; en un árbol que aún aprende lo
+            vivo, solo el aviso);
+          · lo que el núcleo apuntó y su cuenta ya no tiene en dos pasadas limpias, fuera (otra puede tener el fichero);
+          · con la reserva de un árbol llena, la que más lleva por encima de su mínimo queda marcada (VT_LF_TOP: con el
+            mapa lleno paga ella) y aviso con todas, ordenadas;
+          · un uid que no es del host ni de un contenedor conocido que pasa de VT_LIVE_G: aviso.
+        Pone también los uid del host (vhostuid: los de getpwall y los que NSS resuelve con getpwuid, como los de sssd o
+        LDAP sin enumerar) y los contenedores (vctr: cada uno con su hueco, el mismo de una pasada a otra mientras quede
+        algo vivo suyo).
+        Por vueltas: cada llamada hace como mucho `budget_s` segundos o `max_pids` procesos (al menos uno) y la siguiente
+        sigue donde quedó; sin topes, la pasada entera. Lo que pasa del presupuesto de una cuenta solo se cuenta (sin abrir
+        el fichero ni guardar su clave). Si los árboles o los presupuestos cambian a mitad, empieza de nuevo. Devuelve
+        {"done", "seeded", "over", "full", "strangers"}: lo de los avisos, con done=True al acabar una pasada; e "idle" si
+        nada la pedía."""
+        out: dict = {"done": False, "seeded": 0, "over": [], "full": [], "strangers": []}
+        try:
+            return self._seed_live(out, proc, limit, budget_s, max_pids, full)
+        except _LiveClosed:
+            self._live_cycle = None
+            return {"done": True, "seeded": 0, "over": [], "full": [], "strangers": []}
+
+    def _seed_live(self, out: dict, proc: str, limit: int, budget_s, max_pids, full: bool) -> dict:
+        if getattr(self, "vlive", None) is None or not getattr(self, "trees", None):
+            self._live_cycle = None
+            return {**out, "done": True}
+        cy = self.__dict__.get("_live_cycle")
+        if cy is None and not full and not self._live_due(proc):
+            return {**out, "done": True, "idle": True}
+        if cy is None or cy["proc"] != proc or cy["fp"] != self._live_fingerprint():
+            cy = self._live_begin(proc)
+            if cy is None:
+                return {**out, "done": True}
+        t0, n = time.monotonic(), 0
+        while cy["i"] < len(cy["pids"]) or self._live_relist(cy, proc):
+            pid = cy["pids"][cy["i"]]
+            cy["i"] += 1
+            n += 1
+            self._live_pid(cy, proc, pid, limit)
+            if (max_pids is not None and n >= max_pids and cy["i"] < len(cy["pids"])) \
+                    or (budget_s is not None and time.monotonic() - t0 >= budget_s and cy["i"] < len(cy["pids"])):
+                return out
+        self._live_cycle = None
+        with self._live_lock():
+            if cy["fp"] != self._live_fingerprint():
+                return out   # cambiaron a mitad: la siguiente empieza de nuevo
+            last = self._live_commit(cy, out)
+        last["hot"] = self._live_hot(last)
+        out["done"] = True
+        return out
+
+    def _live_relist(self, cy: dict, proc: str) -> bool:
+        """Al acabar la lista: ¿hay procesos nuevos por leer? (los hijos nacidos mientras tanto). Los que queden tras
+        LIVE_RELISTS vueltas no se leen: lo apuntado de sus cuentas no se da por suelto en esta pasada."""
+        try:
+            new = sorted({p for p in os.listdir(proc) if p.isdigit()} - cy["listed"], key=int)
+        except OSError:
+            cy["lost"] = True
+            return False
+        if not new:
+            return False
+        if cy["relists"] < LIVE_RELISTS:
+            cy["relists"] += 1
+            cy["listed"].update(new)
+            cy["pids"] += new
+            return True
+        for pid in new[:LIVE_ROUND_PIDS]:
+            got = self._live_account(cy, proc, pid)
+            if got is None:
+                cy["lost"] = cy["lost"] or os.path.exists(f"{proc}/{pid}")
+            else:
+                cy["kept"].update(self._live_accounts_of(got))
+        cy["lost"] = cy["lost"] or len(new) > LIVE_ROUND_PIDS
+        return False
+
+    def _live_due(self, proc: str) -> bool:
+        """¿Hace falta leer el maps de todos los procesos? Solo si algo pudo cambiar lo que dijo la última pasada: el
+        núcleo cuenta lo que se proyecta desde que el freno está cargado, así que queda
+          · otros árboles o presupuestos (o ninguna pasada aún), y un passwd cambiado;
+          · algo movido dentro de un árbol (vstate[VT_MOVED], lo apunta vt_rename antes de que el cambio de nombre acabe: por
+            eso una vuelta más, `again`);
+          · un proceso que no contestó en la última;
+          · la reserva de un árbol que se llena, o una cuenta desconocida que pasa de VT_LIVE_G (el aviso);
+          · lo sembrado, y lo de las cuentas marcadas, que ya no esté: solo se vuelve a leer el maps de esos procesos;
+          · y cada LIVE_FULL_S, aunque nada lo pida (LIVE_LEARN_S mientras algún árbol aprende lo vivo).
+          · los huecos de contenedor, agotados (los de los que ya no están se sueltan en la pasada).
+        De paso, los procesos nuevos: el hueco de su contenedor o su uid del host, sin leer su maps; y lo sembrado sin
+        generación que el núcleo ya apuntó con la suya (_live_twins)."""
+        last = self.__dict__.get("_live_last")
+        if last is None or last["proc"] != proc or last["fp"] != self._live_fingerprint():
+            return True
+        if time.monotonic() - last["at"] >= (LIVE_LEARN_S if getattr(self, "live_watch", False) else LIVE_FULL_S):
+            return True
+        if not getattr(self, "live_kernel", True):
+            return False       # el núcleo no lleva lo vivo (cuenta una vez por fichero y ventana): la pasada, solo aviso
+        if not getattr(self, "live_moves", True) or last["again"] or last["unanswered"]:
+            return True
+        if _mtime_ns(PASSWD) != self.__dict__.get("_pw_mtime") or self._live_mark() != last["mark"]:
+            return True
+        try:
+            pids = {p for p in os.listdir(proc) if p.isdigit()}
+        except OSError:
+            return False
+        last["strange"].clear()                       # (lo que no resolvía NSS se vuelve a mirar: LIVE_PW_NEG_TTL_S)
+        self._live_twins(last)
+        self._live_new(last, proc, pids)
+        if len(self.__dict__.get("_ctr_slots") or {}) >= VT_CTR_MAX - 1:
+            return True
+        hot = self._live_hot(last)
+        if hot - last["hot"]:
+            return True
+        last["hot"] = hot
+        return self._live_gone(last, proc, pids)
+
+    def _live_mark(self) -> int:
+        """vstate[VT_MOVED]: lo que vt_rename vio entrar en un árbol."""
+        got = self._m("map_items", self.vstate, 4, 8, limit=8).get(struct.pack("<I", VT_MOVED))
+        return struct.unpack("<Q", got)[0] if got else 0
+
+    def _live_twins(self, last: dict) -> None:
+        """Lo sembrado sin generación (su sistema de ficheros no la da, o no se pudo abrir) y proyectado otra vez: el
+        núcleo lo apunta con la suya y sería dos. Si la cuenta de una de esas cuentas subió, se busca y queda la del
+        núcleo."""
+        if not last["blind"]:
+            return
+        with self._live_lock():
+            counts = {k: struct.unpack("<Q", v)[0]
+                      for k, v in self._m("map_items", self.vlivecnt, 8, 8, limit=VT_LIVE_CNT_MAX).items()}
+            if all(counts.get(k, 0) <= n for k, n in last["blind"].items()):
+                return
+            items = self._m("map_items", self.vlive, 24, 16, limit=VT_LIVE_MAX)
+            for k in _live_doubles(items):
+                self._m("map_delete", self.vlive, k)
+                less = [k[:8]]
+                if struct.unpack_from("<Q", items[k], 8)[0]:
+                    less.append(struct.pack("<Q", (VT_POOL << 32) | (struct.unpack_from("<Q", k)[0] & 0xFFFFFFFF)))
+                for ck in less:
+                    if counts.get(ck):
+                        counts[ck] -= 1
+                        self._m("map_update", self.vlivecnt, ck, struct.pack("<Q", counts[ck]))
+            last["blind"] = {k: counts.get(k, 0) for k in last["blind"]}
+
+    def _live_new(self, last: dict, proc: str, pids: set) -> None:
+        """Los procesos que no estaban en la última vuelta: su contenedor tiene su mínimo desde ya, y una cuenta que solo da
+        NSS vale como del host. Como mucho LIVE_ROUND_PIDS; los demás, en la siguiente. Cada uno se mira en dos vueltas: el
+        que se vio recién creado aún podía no estar en su cgroup o con su uid."""
+        new = sorted(pids - last["pids"], key=int)[:LIVE_ROUND_PIDS]
+        again, last["young"] = (last["young"] & pids) - set(new), set(new)
+        last["pids"] = (last["pids"] & pids) | last["young"]
+        for pid in [*sorted(again, key=int), *new]:
+            slots, hosts = len(self.__dict__.setdefault("_ctr_slots", {})), len(last["hosts"])
+            who = self._live_account(last, proc, pid)
+            if who is None:
+                continue
+            if len(self._ctr_slots) != slots:
+                self._live_put_budgets()              # antes que su hueco: con él, ya vale lo aprendido suyo
+                self._m("map_update", self.vctr, struct.pack("<Q", who[2]), struct.pack("<I", self._ctr_slots[who[2]]))
+            if len(last["hosts"]) != hosts:
+                self._m("map_update", self.vhostuid, struct.pack("<I", who[0]), struct.pack("<I", 1))
+
+    def _live_hot(self, last: dict) -> set:
+        """Las cuentas de vlivecnt que piden aviso: la reserva llena de un árbol y una cuenta desconocida que pasa de
+        VT_LIVE_G. La que NSS ya da por buena pasa a ser del host."""
+        names = {i: t for t, i in self.trees.items()}
+        caps, hot = getattr(self, "pool_caps", None) or {}, set()
+        for k, v in self._m("map_items", self.vlivecnt, 8, 8, limit=VT_LIVE_CNT_MAX).items():
+            (who_tree,), (n,) = struct.unpack("<Q", k), struct.unpack("<Q", v)
+            who, t = who_tree >> 32, names.get(who_tree & 0xFFFFFFFF)
+            if t is None or not n:
+                continue
+            if who == VT_POOL:
+                if caps.get(t) and n >= int(caps[t]):
+                    hot.add(k)
+            elif who & WHO_KTHREAD or (t, who) in last["learned"] or (t, who) in last["live"] or who in last["hosts"]:
+                continue                              # un contenedor (VT_WHO_CTR), el propio núcleo, o una cuenta conocida
+            elif self._live_is_host(last, who):
+                self._m("map_update", self.vhostuid, struct.pack("<I", who), struct.pack("<I", 1))
+            elif n > VT_LIVE_G:
+                hot.add(k)
+        return hot
+
+    def _live_gone(self, last: dict, proc: str, pids: set) -> bool:
+        """¿Falta algo de lo que la última pasada dejó sembrado, o de una cuenta marcada?"""
+        for pid, (started, idents) in last["watch"].items():
+            if pid not in pids or _started(proc, pid) != started:
+                return True
+            text = self._live_maps(proc, pid, last["limit"])
+            if not text or idents - {(ln[3], ln[4], ln[5]) for ln in _live_lines(text)}:
+                return True
+        return False
+
+    def _live_maps(self, proc: str, pid: str, limit: int):
+        reader = self.__dict__.get("_maps_reader") or self.__dict__.setdefault("_maps_reader", _MapsReader())
+        return reader.read(f"{proc}/{pid}/maps", pid, limit)
+
+    def _live_fingerprint(self) -> tuple:
+        """Lo que la pasada toma del freno: si cambia a mitad, lo contado ya no vale."""
+        return (tuple(sorted((getattr(self, "trees", None) or {}).items())), getattr(self, "budget", None),
+                tuple(sorted((getattr(self, "budgets", None) or {}).items())),
+                tuple(sorted((getattr(self, "actor_budgets", None) or {}).items())),
+                tuple(sorted((getattr(self, "pool_caps", None) or {}).items())),
+                tuple(sorted((getattr(self, "live_budgets", None) or {}).items())),
+                tuple(sorted(getattr(self, "live_learning", None) or ())))
+
+    def _live_hosts(self) -> set:
+        """Los uid de getpwall, recordados LIVE_PW_TTL_S (con LDAP que enumera, pedirlos cuesta)."""
+        got = self.__dict__.get("_pw_all")
+        now = time.monotonic()
+        if got is None or now - got[1] >= LIVE_PW_TTL_S:
+            got = self._pw_all = (_host_uids(), now)
+        return got[0]
+
+    def _live_is_host(self, cy: dict, uid: int) -> bool:
+        """¿Es una cuenta del host? Las de getpwall, y las que resuelve getpwuid (recordado LIVE_PW_TTL_S por uid)."""
+        if uid in cy["hosts"]:
+            return True
+        if uid in cy["strange"]:
+            return False
+        cache = self.__dict__.setdefault("_pw_uid", {})
+        now = time.monotonic()
+        got = cache.get(uid)
+        if got is None or now - got[1] >= (LIVE_PW_TTL_S if got[0] else LIVE_PW_NEG_TTL_S):
+            if len(cache) >= VT_HOSTUID_MAX:
+                cache.clear()
+            got = cache[uid] = (_uid_resolves(uid), now)
+        (cy["hosts"] if got[0] else cy["strange"]).add(uid)
+        return got[0]
+
+    def _live_slot(self, cg: int, ident: int | None = None) -> int | None:
+        """El hueco del contenedor de ese cgroup: el que ya tenía, o el primero libre. `ident`: quién es."""
+        with self._live_lock():
+            slots = self.__dict__.setdefault("_ctr_slots", {})
+            if cg not in slots:
+                used = set(slots.values())
+                free = next((i for i in range(1, VT_CTR_MAX) if i not in used), None)
+                if free is None:
+                    return None
+                slots[cg] = free
+            if ident is not None:
+                self.__dict__.setdefault("_ctr_ids", {})[cg] = ident
+            return slots[cg]
+
+    def _live_begin(self, proc: str) -> dict | None:
+        mark, at = self._live_mark(), time.monotonic()   # antes que nada: lo que entre desde aquí pide otra pasada
+        try:
+            pids = sorted((p for p in os.listdir(proc) if p.isdigit()), key=int)
+        except OSError:
+            return None
+        pw = _mtime_ns(PASSWD)
+        if pw != self.__dict__.get("_pw_mtime"):   # passwd cambió (una cuenta nueva): lo de NSS, otra vez
+            self._pw_mtime = pw
+            self.__dict__.pop("_pw_all", None)
+            self.__dict__.pop("_pw_uid", None)
+        cy = {"proc": proc, "fp": self._live_fingerprint(), "pids": pids, "i": 0, "ids": dict(self.trees),
+              "trees": sorted(self.trees.items(), key=lambda ti: -len(ti[0])),
+              "learned": {(t, uid) for t, uid in (getattr(self, "actor_budgets", None) or {})},
+              "live": set(getattr(self, "live_budgets", None) or {}),
+              "learning": set(getattr(self, "live_learning", None) or ()),
+              "hosts": set(self._live_hosts()), "strange": set(), "ctrs": set(), "found": {}, "per": {}, "gens": {},
+              "counted": 0, "init_ns": _ns_ino(proc, 1), "unanswered": [], "mark": mark, "at": at, "limit": 0,
+              "whose": {}, "keys": {}, "blind": set(), "listed": set(pids), "relists": 0, "lost": False,
+              "kept": set(), "shown": {}, "nshown": 0,
+              "tables": {}, "placed": {}, "table_of": (None, None), "mnt_ns": _ns_ino(proc, "self", "mnt")}
+        # dónde está cada árbol: su sistema de ficheros y su ruta dentro (sin mountinfo que leer, solo por el nombre)
+        raw = _read_mounts(f"{proc}/self/mountinfo")
+        cy["mounts"], cy["coords"] = _mount_table(raw or ""), None
+        if cy["mounts"]:
+            at_ = [(_fs_place(t, cy["mounts"], None), t, tid) for t, tid in cy["trees"]]
+            cy["coords"] = sorted(((p[0], p[1], t, tid) for p, t, tid in at_ if p), key=lambda c: -len(c[1]))
+        self._live_cycle = cy
+        return cy
+
+    def _live_account(self, cy: dict, proc: str, pid: str) -> tuple | None:
+        """(su cuenta, si es del host, el cgroup de su contenedor) de un proceso, o None si ya no está."""
+        try:
+            with open(f"{proc}/{pid}/status", encoding="utf-8", errors="replace", newline="\n") as f:
+                uid = next(int(ln.split()[1]) for ln in f.read(8192).split("\n") if ln.startswith("Uid:"))
+        except (OSError, StopIteration, ValueError, IndexError):
+            return None
+        # el dueño de su espacio de usuarios, solo si los programas cargados también cuentan por él: la misma cuenta
+        who = _userns_owner(proc, pid, uid, cy["init_ns"]) if getattr(self, "live_owner", True) else uid
+        # de quién: getpwall; si no, su contenedor (todos: el que aún no proyectó nada también tiene su mínimo); y solo
+        # fuera de un contenedor, getpwuid (nss-mymachines da por cuentas los uid de los contenedores de machined)
+        if who in cy["hosts"]:
+            return who, True, None
+        box = _container_cgroup(proc, pid)
+        if box is not None and self._live_slot(*box) is not None:
+            cy["ctrs"].add(box[0])
+            return who, False, box[0]
+        return who, self._live_is_host(cy, who), None
+
+    def _live_accounts_of(self, got: tuple) -> set:
+        """Las cuentas con las que el núcleo pudo apuntar lo de un proceso: la suya y la de su contenedor."""
+        who, _host, ctr = got
+        return {who} | ({VT_WHO_CTR | self._ctr_slots[ctr]} if ctr is not None else set())
+
+    def _live_table(self, cy: dict, proc: str, pid: str) -> tuple:
+        """(su nombre, los montajes) del espacio de montajes de un proceso: maps da las rutas de allí."""
+        if cy["table_of"][0] != pid:
+            got, ns = ("", cy["mounts"]), _ns_ino(proc, pid, "mnt")
+            if ns is not None and ns != cy["mnt_ns"]:
+                src, base = _ns_rooted(proc, pid, ns)
+                key = (ns, base)
+                if key not in cy["tables"]:
+                    if len(cy["tables"]) >= LIVE_TABLES:
+                        cy["tables"].clear()
+                    cy["tables"][key] = _mount_table(_read_mounts(f"{proc}/{src}/mountinfo") or "", base)
+                got = (key, cy["tables"][key])
+            cy["table_of"] = (pid, got)
+        return cy["table_of"][1]
+
+    def _live_place(self, cy: dict, proc: str, pid: str, folder: str, dev: str) -> tuple:
+        """(tipo del sistema de ficheros, dónde) de una carpeta de un maps; dónde es (árbol, id, su ruta en el host), False
+        si no es de ningún árbol o None si ningún montaje la da."""
+        name, table = self._live_table(cy, proc, pid)
+        k, memo = (name, folder, dev), cy["placed"]
+        if k not in memo:
+            if len(memo) >= LIVE_PLACES:
+                memo.clear()
+            at = _fs_place(folder, table, _maps_dev(dev))
+            hit = None
+            if at is not None:
+                inside = at[1].rstrip("/") + "/"
+                hit = next(((t, tid, t.rstrip("/") + "/" + inside[len(root.rstrip("/")) + 1:])
+                            for d, root, t, tid in cy["coords"]
+                            if d == at[0] and inside.startswith(root.rstrip("/") + "/")), False)
+            memo[k] = (at[2] if at else "", hit)
+        return memo[k]
+
+    def _live_hit(self, cy: dict, proc: str, pid: str, parts: list) -> tuple:
+        """(tipo, (árbol, id, el fichero en el host, su inodo) o None) de una línea de maps. Con el montaje sabido basta su
+        sitio; sin él (un montaje ya quitado de su espacio), o con el nombre « (deleted)», tiene que estar allí y ser él."""
+        path, ino = parts[5], int(parts[4])
+        folder, _sep, name = path.rpartition("/")
+        kind, hit = self._live_place(cy, proc, pid, folder or "/", parts[3]) if cy["coords"] is not None else ("", None)
+        sure = not name.endswith(" (deleted)")
+        if hit is False:
+            return kind, None
+        if hit is None:
+            hit = next(((t, i, folder + "/") for t, i in cy["trees"] if path.startswith(t.rstrip("/") + "/")), None)
+            if hit is None:
+                return kind, None
+            if cy["coords"] is not None:
+                sure = False
+                if _maps_dev(parts[3]) not in {c[0] for c in cy["coords"] if c[2] == hit[0]}:
+                    return kind, None
+        file, ino = hit[2] + name, None if kind == "overlay" else ino   # overlay: maps y stat pueden dar otro inodo
+        if not sure and self._live_gen(cy, file, ino) is False:
+            return kind, None
+        return kind, (hit[0], hit[1], file, ino)
+
+    @staticmethod
+    def _live_gen(cy: dict, file: str, ino: int | None):
+        """La generación de ese fichero (_generation), recordada en la pasada. maps escribe un salto de línea como \\012."""
+        k = (file, ino)
+        if k not in cy["gens"]:
+            got = _generation(file, ino)
+            if got is False and "\\012" in file:
+                got = _generation(file.replace("\\012", "\n"), ino)
+            cy["gens"][k] = got
+        return cy["gens"][k]
+
+    def _live_class(self, cy: dict, t: str, acct: int, stable: int) -> tuple[int, int]:
+        """(lo que le es suyo, si lo demás sale de la reserva) de una cuenta en un árbol, como en el núcleo (_vt_live)."""
+        if (t, acct) in cy["learned"] or (t, stable) in cy["live"] or t in cy["learning"]:
+            return 0, 0
+        return (VT_LIVE_G if acct in cy["hosts"] or acct & VT_WHO_CTR == VT_WHO_CTR else 0), 1
+
+    def _live_pid(self, cy: dict, proc: str, pid: str, limit: int) -> None:
+        """Un proceso de la pasada: su cuenta y, si es de un contenedor, su hueco; lo suyo proyectado en los árboles."""
+        got = self._live_account(cy, proc, pid)
+        if got is None:
+            # sigue ahí y no se sabe de quién es: nada se da por suelto en esta pasada (el que acabó ya no tiene nada)
+            cy["lost"] = cy["lost"] or os.path.exists(f"{proc}/{pid}")
+            return
+        who, host, ctr = got
+        both = self._live_accounts_of(got)
+        cy["limit"] = limit
+        text = self._live_maps(proc, pid, limit)
+        seen = self.__dict__.setdefault("_live_seen", {})
+        if text is False:
+            # no contesta: no sale gratis. Lo que se le vio la última vez (el mismo proceso: su arranque) cuenta otra
+            # vez; si nunca se le vio, lo de su cuenta se queda como estaba (la pasada solo añade: _live_commit)
+            cy["unanswered"].append(int(pid))
+            last = seen.get(pid)
+            if last is None or last[0] != _started(proc, pid):
+                return
+            lines = last[1]
+        elif text is None:
+            seen.pop(pid, None)
+            cy["kept"] |= both
+            return
+        else:
+            lines = _live_lines(text)
+            if pid in getattr(self.__dict__.get("_maps_reader"), "cut", ()):   # más de lo que se guarda: lo leído cuenta, y lo demás no se da por suelto
+                cy["unanswered"].append(int(pid))
+        if len(lines) + cy["nshown"] <= 2 * VT_LIVE_MAX:
+            cy["nshown"] += len(lines)
+            for acct in both if lines else ():
+                cy["shown"].setdefault(acct, set()).update(int(p[4]) for p in lines)
+        else:
+            cy["lost"] = True
+        mine = []
+        for parts in lines:
+            kind, hit = self._live_hit(cy, proc, pid, parts)
+            if kind == "overlay":
+                cy["kept"] |= both             # el inodo que da maps puede no ser el que apunta el núcleo
+            if hit is None:
+                continue
+            mine.append(parts)
+            t, tid, file, ino = hit
+            acct = who if ctr is None or (t, who) in cy["learned"] else VT_WHO_CTR | self._ctr_slots[ctr]
+            stable = who if acct == who else self.__dict__.get("_ctr_ids", {}).get(ctr, acct)
+            st = cy["per"].get((t, acct))
+            if st is None:
+                g, pool = self._live_class(cy, t, acct, stable)
+                cap = max(self._budget_of(t, acct if acct == who else None) or self.budget,
+                          (getattr(self, "live_budgets", None) or {}).get((t, stable), 0))
+                st = cy["per"][(t, acct)] = {"n": 0, "above": 0, "g": g, "uid": who, "pool": pool, "seen": set(),
+                                             "cap": cap, "who": stable, "known": host or acct != who}
+            ident = (parts[3], parts[4])   # el dispositivo y el inodo, como los da maps
+            cy["whose"].setdefault(pid, {})[ident] = (t, acct, parts[5])
+            if ident in st["seen"]:
+                continue
+            if st["n"] >= st["cap"] and cy["counted"] >= VT_LIVE_MAX:
+                continue
+            st["seen"].add(ident)
+            cy["counted"] += 1
+            st["n"] += 1
+            if st["n"] > st["cap"]:
+                continue                   # pasado su presupuesto: contado, sin abrir el fichero ni guardar la clave
+            gen = self._live_gen(cy, file, ino)
+            key = struct.pack("<QQII", ((acct & 0xFFFFFFFF) << 32) | tid, int(parts[4]), int(gen or 0), 0)
+            if gen is None or gen is False:
+                cy["blind"].add(key)
+            cy["found"].setdefault(key, bool(st["pool"] and st["n"] > st["g"]))
+            cy["keys"][(t, acct, ident)] = key
+        if text is not False:
+            if mine:
+                seen[pid] = (_started(proc, pid), mine[:LIVE_SEEN_LINES])
+            else:
+                seen.pop(pid, None)
+
+    def _live_since(self, kind: str, who, tree: str, now: dict) -> int:
+        """Desde cuándo dura eso (un episodio, un aviso): `now` junta los que siguen en esta pasada."""
+        k = (kind, who, tree)
+        now[k] = self.__dict__.setdefault("_live_episodes", {}).get(k) or int(time.time())
+        return now[k]
+
+    def _live_commit(self, cy: dict, out: dict) -> dict:
+        """Lo de una pasada entera, a los mapas: lo sembrado, las marcas, los uid del host, los huecos y las cuentas. Si
+        algún proceso no dejó leer su maps (unanswered), la pasada solo añade: lo de él no se puede dar por desaparecido
+        (lo sembrado se queda, las marcas se juntan con las de antes, ningún uid del host se suelta); si no, un proceso
+        que retiene su mmap_lock haría olvidar lo suyo y proyectar otro presupuesto entero encima. Su contenedor sí se
+        sabe (su cgroup se lee antes que su maps, y no toma el mmap_lock): su hueco sigue."""
+        ids, per = cy["ids"], cy["per"]
+        partial = bool(cy["unanswered"])
+        alive = set(cy["pids"])
+        seen = self.__dict__.setdefault("_live_seen", {})
+        for pid in [p for p in seen if p not in alive]:   # lo de los que ya no están, fuera
+            del seen[pid]
+        flags: dict[bytes, int] = {}
+        marked: set = set()          # las cuentas cuya marca se quita en cuanto suelten algo
+        now: dict = {}               # los avisos que siguen: (qué, cuenta, árbol) → desde cuándo
+        for (t, acct), st in per.items():   # cada cuenta, hasta su presupuesto: lo que sobra la deja «por encima»
+            cap = st["cap"]
+            st["above"] = max(0, min(st["n"], cap) - st["g"]) if st["pool"] else 0
+            if st["n"] > cap:
+                learning = t in cy["learning"]
+                if not learning:
+                    flags[struct.pack("<Q", ((acct & 0xFFFFFFFF) << 32) | ids[t])] = VT_LF_OVER
+                marked.add((t, acct))
+                out["over"].append({"tree": t, "account": acct, "who": st["who"], "uid": st["uid"], "n": st["n"],
+                                    "budget": cap, "learning": learning, "since": self._live_since(
+                                        "learning-over" if learning else "over", st["who"], t, now)})
+            elif not st["known"] and st["n"] > VT_LIVE_G and not ({(t, acct), (t, st["who"])} & (cy["learned"] | cy["live"])):
+                out["strangers"].append({"tree": t, "who": st["who"], "uid": st["uid"], "n": st["n"],
+                                         "since": self._live_since("stranger", st["who"], t, now)})
+        for t, tid in ids.items():   # la reserva de cada árbol: llena, se marca a la que más lleva (y paga el mapa lleno)
+            cap = int((getattr(self, "pool_caps", None) or {}).get(t) or 0)
+            holders = sorted(((st["above"], acct, st) for (tt, acct), st in per.items() if tt == t and st["above"]),
+                             key=lambda x: -x[0])
+            if cap and sum(h[0] for h in holders) >= cap:
+                top = holders[0][1]
+                k = struct.pack("<Q", ((top & 0xFFFFFFFF) << 32) | tid)
+                flags[k] = flags.get(k, 0) | VT_LF_TOP
+                marked |= {(t, acct) for _above, acct, _st in holders}
+                out["full"].append({"tree": t, "reserve": cap, "since": self._live_since("full", None, t, now),
+                                    "accounts": [{"account": acct, "who": st["who"], "uid": st["uid"], "above": above, "n": st["n"]}
+                                                 for above, acct, st in holders]})
+        final = self._live_entries(cy, out, partial)
+        slots = self.__dict__.setdefault("_ctr_slots", {})
+        self._live_marks(cy, final, {VT_WHO_CTR | s: cg for cg, s in slots.items()})
+        counts: dict[bytes, int] = {}
+        live_slots: set = set()
+        for k, v in final.items():
+            who_tree = struct.unpack_from("<Q", k)[0]
+            ck = struct.pack("<Q", who_tree)
+            counts[ck] = counts.get(ck, 0) + 1
+            if struct.unpack_from("<Q", v, 8)[0]:
+                pk = struct.pack("<Q", (VT_POOL << 32) | (who_tree & 0xFFFFFFFF))
+                counts[pk] = counts.get(pk, 0) + 1
+            if (who_tree >> 32) & VT_WHO_CTR == VT_WHO_CTR:
+                live_slots.add((who_tree >> 32) & ~VT_WHO_CTR & 0xFFFFFFFF)
+        for cg, slot in list(slots.items()):   # un hueco se suelta cuando ni su contenedor ni nada vivo suyo quedan
+            if cg not in cy["ctrs"] and slot not in live_slots:
+                del slots[cg]
+                self.__dict__.get("_ctr_ids", {}).pop(cg, None)
+        hosts = set(cy["hosts"])
+        if partial:   # lo de antes, con lo de ahora
+            for k, v in self._m("map_items", self.vliveflag, 8, 8, limit=VT_LIVE_CNT_MAX).items():
+                if (struct.unpack("<Q", k)[0] & 0xFFFFFFFF) not in {ids[t] for t in cy["learning"] if t in ids}:
+                    flags[k] = flags.get(k, 0) | struct.unpack("<Q", v)[0]
+            hosts |= {struct.unpack("<I", k)[0]
+                      for k in self._m("map_items", self.vhostuid, 4, 4, limit=VT_HOSTUID_MAX)}
+        self._put_all(self.vliveflag, 8, 8, VT_LIVE_CNT_MAX, {k: struct.pack("<Q", v) for k, v in flags.items()})
+        self._put_all(self.vhostuid, 4, 4, VT_HOSTUID_MAX, {struct.pack("<I", u): struct.pack("<I", 1)
+                                                            for u in sorted(hosts)[:VT_HOSTUID_MAX]})
+        self._live_put_budgets()     # antes que los huecos: uno nuevo empieza con lo suyo, y lo de uno soltado ya no está
+        self._put_all(self.vctr, 8, 4, VT_CTR_MAX, {struct.pack("<Q", cg): struct.pack("<I", slot)
+                                                    for cg, slot in slots.items()})
+        self._put_all(self.vlivecnt, 8, 8, VT_LIVE_CNT_MAX, {k: struct.pack("<Q", n) for k, n in counts.items()},
+                      zero=True)
+        old = self.__dict__.get("_live_episodes") or {}
+        if cy["unanswered"]:
+            out["unanswered"] = {"n": len(cy["unanswered"]), "pids": cy["unanswered"][:16],
+                                 "since": self._live_since("unanswered", None, "", now)}
+        self._live_episodes = {**old, **now} if partial else now
+        sown = {k for k, v in final.items() if struct.unpack_from("<Q", v)[0] == 0}
+        watch = {}
+        for pid, mine in cy["whose"].items():
+            idents = {(*i, path) for i, (t, acct, path) in mine.items()
+                      if (t, acct) in marked or cy["keys"].get((t, acct, i)) in sown}
+            if idents and pid in seen:
+                watch[pid] = (seen[pid][0], idents)
+        prev = self.__dict__.get("_live_last") or {}
+        self._live_last = {
+            **{k: cy[k] for k in ("proc", "fp", "at", "mark", "hosts", "strange", "ctrs", "learned", "live", "init_ns",
+                                  "limit")},
+            "pids": alive, "unanswered": partial, "again": cy["mark"] != prev.get("mark", 0), "watch": watch, "hot": set(),
+            "young": {p for p in alive if p not in prev.get("pids", ())} if prev else set(),
+            "blind": {k[:8]: counts.get(k[:8], 0) for k in cy["blind"] & sown},
+            "n": {(t, st["who"]): st["n"] for (t, _acct), st in per.items()}}
+        return self._live_last
+
+    def _live_entries(self, cy: dict, out: dict, partial: bool) -> dict:
+        """vlive al día: fuera lo sembrado que ya no se ve (con todo leído) y lo que el núcleo apuntó y su cuenta ya no
+        tiene en dos pasadas limpias; dentro lo nuevo. Un fichero sembrado sin generación que el núcleo ya apuntó con la
+        suya es uno: queda la del núcleo. Devuelve lo que queda."""
+        found = cy["found"]
+        items = self._m("map_items", self.vlive, 24, 16, limit=VT_LIVE_MAX)
+        final = dict(items)
+
+        def drop(k):
+            self._m("map_delete", self.vlive, k)
+            final.pop(k, None)
+
+        clean, old, unseen = not partial and not cy["lost"], self.__dict__.get("_live_unseen") or {}, {}
+        for k, v in items.items():
+            who_tree, ino = struct.unpack_from("<QQ", k)
+            acct = who_tree >> 32
+            if struct.unpack_from("<Q", v)[0] == 0:
+                if not partial and k not in found:
+                    drop(k)
+            elif acct & WHO_KTHREAD and acct & VT_WHO_CTR != VT_WHO_CTR:
+                continue                          # de un hilo del núcleo: no sale en ningún maps
+            elif acct in cy["kept"] or ino in cy["shown"].get(acct, ()):
+                continue
+            elif not clean:
+                if k in old:
+                    unseen[k] = old[k]
+            elif k in old:
+                drop(k)
+            else:
+                unseen[k] = 1
+        self._live_unseen = unseen
+        for k in _live_doubles({**final, **{k: bytes(16) for k in found if k not in final}}):
+            found.pop(k, None)
+            if k in final:
+                drop(k)
+        for k, pool in found.items():
+            if k in final:
+                continue
+            v = struct.pack("<QQ", 0, int(pool))
+            try:
+                self._m("map_update", self.vlive, k, v, BPF_NOEXIST)
+            except OSError as err:
+                if err.errno != errno.EEXIST:
+                    break                         # lleno: lo que no entra, lo niega el núcleo al proyectar
+                v = struct.pack("<QQ", 1, int(pool))      # el núcleo acaba de apuntarlo
+            else:
+                out["seeded"] += 1
+            final[k] = v
+        return final
+
+    def _live_marks(self, cy: dict, final: dict, ctr_of: dict) -> None:
+        """Lo que cada cuenta tiene de la reserva, según lo que es ahora (una que pasa a tener presupuesto aprendido deja
+        de ocuparla): en vlive cambian de marca las que hagan falta, primero las sembradas."""
+        names, by = {i: t for t, i in cy["ids"].items()}, {}
+        for k in final:
+            by.setdefault(struct.unpack_from("<Q", k)[0], []).append(k)
+        for who_tree, keys in by.items():
+            acct, t = who_tree >> 32, names.get(who_tree & 0xFFFFFFFF)
+            if t is None:
+                continue
+            g, pool = self._live_class(cy, t, acct, self.__dict__.get("_ctr_ids", {}).get(ctr_of.get(acct), acct))
+            want = max(0, len(keys) - g) if pool else 0
+            have = [k for k in keys if struct.unpack_from("<Q", final[k], 8)[0]]
+            if len(have) == want:
+                continue
+            on = len(have) < want
+            pick = [k for k in keys if bool(struct.unpack_from("<Q", final[k], 8)[0]) != on]
+            pick.sort(key=lambda k: struct.unpack_from("<Q", final[k])[0] != 0)
+            for k in pick[:abs(len(have) - want)]:
+                v = final[k][:8] + struct.pack("<Q", int(on))
+                try:
+                    self._m("map_update", self.vlive, k, v, BPF_EXIST)
+                except OSError:
+                    continue                      # el núcleo la acaba de quitar
+                final[k] = v
+
+    def _put_all(self, fd, ks: int, vs: int, limit: int, want: dict, zero: bool = False) -> None:
+        """Deja en el mapa exactamente `want`. Con `zero` (cuentas que el núcleo puede estar subiendo), lo que sobra se
+        queda primero a 0 y se borra si a la vez siguiente sigue a 0."""
+        with self._live_lock():
+            for k, v in self._m("map_items", fd, ks, vs, limit=limit).items():
+                if k in want:
+                    continue
+                if zero and any(v):
+                    self._m("map_update", fd, k, bytes(vs))
+                else:
+                    self._m("map_delete", fd, k)
+            for k, v in want.items():
+                self._m("map_update", fd, k, v)
+
+    def live_sample(self) -> tuple | None:
+        """(cuándo, {(árbol, cuenta): proyecciones vivas}) de la última pasada entera, para aprender lo que hace falta a la
+        vez: lo que tenían los procesos, no lo apuntado (que incluye lo que el núcleo aún no recorrió). La cuenta de un
+        contenedor, su identidad estable."""
+        last = self.__dict__.get("_live_last")
+        return (last["at"], dict(last["n"])) if last else None
 
     @staticmethod
     def _put_keyed(main: int, sub: int | None, ids: dict, main_max: int, sub_max: int) -> None:
@@ -2814,12 +4335,14 @@ class ValuableBrake:
         return out
 
     def close(self) -> None:
-        for fd in reversed(self.fds):
-            try:
-                os.close(fd)
-            except OSError:
-                pass
-        self.fds = []
+        with self._live_lock():      # la pasada de lo vivo, en su hilo: ni a mitad de una escritura ni después
+            self._closed = True
+            for fd in reversed(self.fds):
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+            self.fds = []
 
 
 SNAP_KEEP = 24

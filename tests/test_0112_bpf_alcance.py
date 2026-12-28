@@ -65,7 +65,10 @@ def cfg_problems(code: bytes) -> list[str]:
                 out.append(f"insn {at}: sigue más allá del final")
             elif t not in succ:
                 out.append(f"insn {at}: salta a {t}, fuera del programa o dentro de un ld_imm64")
-    seen, todo = set(), [0]
+    # las llamadas de vuelta (ld_imm64 con BPF_PSEUDO_FUNC, la de bpf_for_each_map_elem): el núcleo las recorre como
+    # subprogramas, desde su primera instrucción
+    seen, todo = set(), [0] + [i + 1 + struct.unpack_from("<i", code, 8 * i + 4)[0] for i in succ
+                               if code[8 * i] == 0x18 and code[8 * i + 1] >> 4 == 4]
     while todo:
         x = todo.pop()
         if x in seen or x not in succ:
@@ -464,6 +467,14 @@ class Analyzer(unittest.TestCase):
         code = bpflsm.insn(0x05, 0, 0, 1) + bpflsm.ld_map_fd(1, 3) + bpflsm.exit_()
         self.assertTrue(any("dentro de un ld_imm64" in p for p in cfg_problems(code)))
 
+    def test_a_callback_is_reachable_through_its_pseudo_func(self):
+        cb = bpflsm.insn(0x18, 2, 4, 0, 3) + bpflsm.insn(0, 0, 0, 0, 0)    # r2 = la llamada de vuelta (pc + 1 + 3)
+        code = bpflsm.assemble([cb, bpflsm.mov_imm(0, 0), bpflsm.exit_(), bpflsm.mov_imm(0, 0), bpflsm.exit_()])
+        self.assertEqual(cfg_problems(code), [])
+        plain = bpflsm.insn(0x18, 2, 0, 0, 3) + bpflsm.insn(0, 0, 0, 0, 0)  # un ld_imm64 cualquiera: no lleva a nada
+        code = bpflsm.assemble([plain, bpflsm.mov_imm(0, 0), bpflsm.exit_(), bpflsm.mov_imm(0, 0), bpflsm.exit_()])
+        self.assertEqual(cfg_problems(code), ["insn 4 inalcanzable", "insn 5 inalcanzable"])
+
     def test_clean_program(self):
         code = bpflsm.assemble([("jeq_imm", 1, 0, "a"), bpflsm.mov_imm(0, 1), "a", bpflsm.exit_()])
         self.assertEqual(cfg_problems(code), [])
@@ -630,7 +641,8 @@ class NotSilent(unittest.TestCase):
                             "setgroups": "watched at commit_creds (fentry): this kernel has no task_fix_setgroups"},
                        retried={"setuid": "loaded without the exemption for learned file capabilities",
                                 "ptrace": "loaded without the login session (only records): EACCES",
-                                "blk": "not loaded"})
+                                "blk": "not loaded"},
+                       valuable=None)
         self.assertEqual(sorted(selfprotect.kguard_degraded(kc)), ["ptrace", "setuid"])   # blk no cargó: va en missing
         self.assertEqual(selfprotect.kguard_degraded(None), {})
 

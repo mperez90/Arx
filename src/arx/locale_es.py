@@ -11114,6 +11114,47 @@ ES = {
     "load the btrfs module with its BTF (a kernel of your distribution has it) or give each of those trees its own disk":
         "carga el módulo de btrfs con su BTF (lo trae un núcleo de tu distribución) o da a cada uno de esos árboles su "
         "propio disco",
+    "a container ({id})":
+        "un contenedor ({id})",
+    "a container": "un contenedor",
+    "a container ({id}, uid {uid})":
+        "un contenedor ({id}, uid {uid})",
+    "{who} has {n} files of {tree} mapped shared and writable, more than its budget ({budget}): Arx is still learning what each account keeps mapped there, and refuses none of it yet":
+        "{who} tiene {n} ficheros de {tree} proyectados en modo compartido y con escritura, más que su presupuesto ({budget}): Arx aún está aprendiendo lo que cada cuenta mantiene proyectado ahí, y todavía no niega nada de eso",
+    "if it is not yours, look at what that account runs; if it is, nothing to do: Arx learns it while it lasts, or set this tree's budget (it asks for your Arx account):  {cmd}":
+        "si no es tuyo, mira qué ejecuta esa cuenta; si lo es, no hay nada que hacer: Arx lo aprende mientras dure, o fija el presupuesto de este árbol (pide tu cuenta de Arx):  {cmd}",
+    "while {tree} learns its budget, {who} keeps {n} of its files mapped shared and writable at once, more than {x} times the general budget ({floor})":
+        "mientras {tree} aprende su presupuesto, {who} mantiene a la vez {n} de sus ficheros proyectados en modo compartido y con escritura, más de {x} veces el presupuesto general ({floor})",
+    "one call can write into every file already mapped: Arx learns it only if it lasts an hour. If that load is yours, accept it by setting this tree's budget (it asks for your Arx account):  {cmd}":
+        "una sola llamada puede escribir en todos los ficheros ya proyectados: Arx lo aprende solo si dura una hora. Si esa carga es tuya, acéptala fijando el presupuesto de este árbol (pide tu cuenta de Arx):  {cmd}",
+    "{tree} learned what each account keeps mapped shared and writable at once: {n} account(s) between {lo} and {hi} files; any other account, its budget per window":
+        "{tree} aprendió lo que cada cuenta mantiene a la vez proyectado en modo compartido y con escritura: {n} cuenta(s) entre {lo} y {hi} ficheros; las demás, su presupuesto por ventana",
+    "a container (uid {uid})":
+        "un contenedor (uid {uid})",
+    "{who} has {n} files of {tree} mapped shared and writable, more than its budget ({budget}): its next new mapping there is refused":
+        "{who} tiene {n} ficheros de {tree} proyectados compartidos y con escritura, más que su presupuesto ({budget}): "
+        "su siguiente proyección nueva ahí se niega",
+    "one call can write into every file already mapped; if it is yours, set this tree's budget (it asks for your Arx account):  {cmd}":
+        "una sola llamada puede escribir en todo lo ya proyectado; si es tuyo, fija el presupuesto de este árbol (pide "
+        "tu cuenta de Arx):  {cmd}",
+    "the shared reserve of {tree} ({reserve} mappings) is full; above their minimum: {listing}":
+        "la reserva común de {tree} ({reserve} proyecciones) está llena; por encima de su mínimo: {listing}",
+    "past their minimum, new mappings there are refused to every account until some are undone; if it is a load of yours, set this tree's budget (it asks for your Arx account):  {cmd}":
+        "pasado su mínimo, las proyecciones nuevas ahí se niegan a todas las cuentas hasta que se deshagan algunas; si es "
+        "una carga tuya, fija el presupuesto de este árbol (pide tu cuenta de Arx):  {cmd}",
+    "uid {uid}, which is not an account of this server nor of a known container, has {n} files of {tree} mapped shared and writable":
+        "el uid {uid}, que no es una cuenta de este servidor ni de un contenedor conocido, tiene {n} ficheros de {tree} "
+        "proyectados compartidos y con escritura",
+    "{n} processes did not let Arx read what they have mapped in time ({pids})":
+        "{n} procesos no dejaron a Arx leer a tiempo lo que tienen proyectado ({pids})",
+    "a process that holds its memory map that long is waiting on something that does not answer (a FUSE mount, for example); look at it (cat /proc/PID/stack, as root) and at whose it is":
+        "un proceso que retiene su mapa de memoria tanto tiempo espera algo que no contesta (un montaje FUSE, por "
+        "ejemplo); míralo (cat /proc/PID/stack, como root) y de quién es",
+    "look at what runs with that uid (ps -u {uid}); a program that changes its uid to look like many accounts does this":
+        "mira qué corre con ese uid (ps -u {uid}); así hace un programa que cambia de uid para parecer muchas cuentas",
+    "writable shared mappings count once per file and window (this kernel cannot go through the live ones)":
+        "las proyecciones compartidas con escritura cuentan una vez por fichero y ventana (este núcleo no puede recorrer "
+        "las vivas)",
     "{tree}: the general budget, {n}":
         "{tree}: el presupuesto general, {n}",
     "{tree} is not a valuable tree of the configuration (kernel.valuable): nothing changed.":
@@ -11241,6 +11282,8 @@ ES = {
         "sin árboles valiosos configurados (kernel.valuable)",
     "{tree}: its own budget, {n}":
         "{tree}: su propio presupuesto, {n}",
+    "{tree}: also learning what each account keeps mapped, day {d} of {of}":
+        "{tree}: aprendiendo también lo que cada cuenta mantiene proyectado, día {d} de {of}",
     "{tree}: learning, day {d} of {of} (ceiling {c})":
         "{tree}: aprendiendo, día {d} de {of} (techo {c})",
     "{tree}: fixed at up to {n} ({a} account(s); any other, {floor})":

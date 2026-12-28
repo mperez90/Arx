@@ -4965,11 +4965,18 @@ TOTP_FILE = "gate-totp.json"
 def kguard_degraded(kc) -> dict:
     """Revisión de kshieldfix (S2, T1): los ganchos que cargaron en una variante menor porque el verificador rechazó la
     completa, como los apunta KernelCover al reintentar ({gancho: motivo}). No se deduce de `why`: setgroups vigilado
-    por fentry (núcleos sin task_fix_setgroups) o memexec sin el resumen de ficheros son lo que da ese núcleo."""
+    por fentry (núcleos sin task_fix_setgroups) o memexec sin el resumen de ficheros son lo que da ese núcleo. Con ellos,
+    los del freno de los árboles que cargaron sin contar lo que sigue proyectado (ValuableBrake.live_why), si el núcleo
+    lo permite: donde no hay bpf_for_each_map_elem es la forma de ese núcleo, y lo dice arx doctor (check_valuable)."""
+    from arx.modules import kshield
     if kc is None:
         return {}
-    loaded = getattr(kc, "loaded", {}) or {}
-    return {h: str(w)[:200] for h, w in sorted((getattr(kc, "retried", {}) or {}).items()) if h in loaded}
+    out = {}
+    for who, attr in ((kc, "retried"), *(((getattr(kc, "valuable", None), "live_why"),) if kshield.live_supported()
+                                         else ())):
+        loaded = getattr(who, "loaded", None) or {}
+        out.update({h: str(w)[:200] for h, w in (getattr(who, attr, None) or {}).items() if h in loaded})
+    return dict(sorted(out.items()))
 
 
 def _totp_path() -> Path:
@@ -10564,9 +10571,12 @@ class Keeper:
             learner = self._vlearner()
             keys = kc.valuable_tree_keys() if hasattr(kc, "valuable_tree_keys") else {}
             budgets, actors = learner.plan(v["trees"], v.get("budgets") or {}, v["budget"], keys)
+            live, live_learning, live_watch = learner.live_plan(v["trees"], v.get("budgets") or {}, keys)
             self._vt_cfg = (list(v["trees"]), dict(v.get("budgets") or {}), int(v["budget"]), int(v["window_s"]))
             kc.set_valuable(v["trees"], v["budget"], v["window_s"], accept=accept, budgets=budgets,
-                            actor_budgets=actors, names=v.get("names") or {}, roots=learner.state.get("roots") or {})
+                            actor_budgets=actors, names=v.get("names") or {}, roots=learner.state.get("roots") or {},
+                            pool_caps=learner.pool_caps(v["trees"], v.get("budgets") or {}, v["budget"]),
+                            live_budgets=live, live_learning=live_learning, live_watch=live_watch)
             released = kc.valuable_released() if hasattr(kc, "valuable_released") else []
             self._vt_released_last = [tree for tree, _key in released]
             for tree, key in released:
@@ -10629,7 +10639,7 @@ class Keeper:
         self._event("valuable_budget_sealed", **rec)
 
     def _valuable_learn(self, kc) -> None:
-        """Cada LEARN_READ_S, si algún árbol aprende: las ventanas acabadas, al aprendiz."""
+        """Cada LEARN_READ_S, si algún árbol aprende: las ventanas acabadas, al aprendiz; y cada pasada nueva de lo vivo."""
         cfg = self.__dict__.get("_vt_cfg")
         learner = self.__dict__.get("_vlearn")
         mono = time.monotonic()
@@ -10638,11 +10648,14 @@ class Keeper:
         trees, explicit, floor, window_s = cfg
         dt = mono - self.__dict__.get("_vlearn_read", mono)
         self._vlearn_read = mono
-        if not any((learner.state["trees"].get(t) or {}).get("phase") == "learning"
-                   for t in trees if t not in explicit):
-            return
-        done = kc.valuable_windows_done() if hasattr(kc, "valuable_windows_done") else {}
-        evs = learner.observe(done, dt, trees, explicit, floor, int(window_s) * 1_000_000_000)
+        evs = []
+        if any((learner.state["trees"].get(t) or {}).get("phase") == "learning" for t in trees if t not in explicit):
+            done = kc.valuable_windows_done() if hasattr(kc, "valuable_windows_done") else {}
+            evs += learner.observe(done, dt, trees, explicit, floor, int(window_s) * 1_000_000_000)
+        if learner.live_learning(trees) and hasattr(kc, "valuable_live_sample"):
+            sample = kc.valuable_live_sample()   # ktrees-map: lo proyectado a la vez (la misma muestra, una vez)
+            if sample:
+                evs += learner.observe_live(sample[0], sample[1], trees, explicit, floor)
         now = time.time()
         for e in evs:
             if e.get("uid") is not None:
@@ -10707,11 +10720,74 @@ class Keeper:
                     self._event("valuable_window_used", tree=tree, n=int(n), account=w.get("account"),
                                 loginuid=w.get("loginuid"), since=w.get("since"))
 
+    def _vlive_start(self) -> None:
+        """ktrees-map: la pasada de /proc/*/maps (kshield.seed_live) en su propio hilo, arx-vlive: lo que cueste no para
+        al hilo que lee el núcleo y da los turnos del gate (arx-kcover)."""
+        if getattr(self, "vlive_thread", None) is None:
+            from arx.modules import turns
+            self.vlive_thread = threading.Thread(target=vitals.keep, args=(self._vlive_loop,), name="arx-vlive",
+                                                 daemon=True)
+            turns.essential("vlive", self.vlive_thread)   # (su turno: no esencial, turns.RULES)
+            self.vlive_thread.start()
+
+    def _vlive_loop(self) -> None:
+        while True:
+            time.sleep(self._vlive_round())
+
+    def _vlive_round(self) -> float:
+        """Una vuelta de la pasada: como mucho LIVE_ROUND_S de trabajo (y LIVE_ROUND_PIDS procesos). A medias, la
+        siguiente sigue donde quedó tras LIVE_ROUND_PAUSE_S; entera, deja su informe para los avisos (los recoge
+        _valuable_tick). Cada LIVE_SEED_S se mira si algo pide otra. Devuelve cuánto esperar."""
+        from arx.modules import kshield, turns
+        kc = getattr(self, "kc", None)
+        if kc is None or not hasattr(kc, "valuable_seed_live"):
+            turns.mark("vlive")
+            return LIVE_SEED_S
+        try:
+            rep = kc.valuable_seed_live(budget_s=kshield.LIVE_ROUND_S, max_pids=kshield.LIVE_ROUND_PIDS)
+        except Exception as _err:  # noqa: BLE001 - este hilo nunca tumba el gate
+            vitals.swallowed("selfprotect.Keeper._vlive_round", _err)
+            turns.failed("vlive", _err)
+            return LIVE_SEED_S
+        turns.mark("vlive")
+        if not rep:
+            return LIVE_SEED_S
+        if not rep.get("done"):
+            return LIVE_ROUND_PAUSE_S
+        if rep.get("idle"):   # nada pedía la pasada: lo que dijo la última sigue valiendo
+            self._vlive_last = (time.monotonic(), (self.__dict__.get("_vlive_last") or (0, 0))[1])
+            return LIVE_SEED_S
+        with self.lock:
+            q = self.__dict__.setdefault("_vlive_reports", [])
+            q.append(rep)
+            del q[:-LIVE_REPORTS_KEPT]
+            self._vlive_last = (time.monotonic(), int((rep.get("unanswered") or {}).get("n") or 0))
+        return LIVE_SEED_S
+
+    def _vlive_status(self) -> dict | None:
+        """arx-vlive: hace cuánto acabó su última pasada y cuántos procesos no contestaron en ella (arx doctor)."""
+        if getattr(self, "vlive_thread", None) is None:
+            return None
+        last = self.__dict__.get("_vlive_last")
+        return {"age_s": round(time.monotonic() - last[0], 1) if last else None,
+                "unanswered": last[1] if last else 0}
+
     def _valuable_tick(self, kc) -> None:
         try:
             self._valuable_learn(kc)
         except Exception as _err:  # noqa: BLE001
             vitals.swallowed("selfprotect.Keeper._valuable_tick", _err)
+        if hasattr(kc, "valuable_seed_live"):
+            self._vlive_start()   # ktrees-map: lo proyectado antes de que el freno lo viera (la pasada va en su hilo)
+            with self.lock:
+                reps, self._vlive_reports = self.__dict__.get("_vlive_reports") or [], []
+            for rep in reps:
+                for kind, key in (("valuable_live_over", "over"), ("valuable_reserve_full", "full"),
+                                  ("valuable_live_stranger", "strangers")):
+                    for item in rep.get(key) or []:
+                        self._event(kind, **item, **({"user": _user(item["uid"])} if "uid" in item else {}))
+                if rep.get("unanswered"):
+                    self._event("valuable_live_unanswered", **rep["unanswered"])
         try:
             got = kc.valuable_attempts()
             dirs = kc.valuable_dir_attempts() if hasattr(kc, "valuable_dir_attempts") else []
@@ -13247,6 +13323,7 @@ class Keeper:
                      "powers_held": list(getattr(getattr(self.kc, "shield", None), "powers_notes", None) or ()),
                      "shield_sleepable": dict(getattr(self.kc, "sleepable", {}) or {}) if self.kc is not None else {},
                      "kcover_accounts": self._accounts_status(),
+                     "vlive": self._vlive_status(),
                      "mod_unlocked_until": self.mod_unlocked_until if self.mod_unlocked_until > time.time() else 0,
                      "tpm": self._tpm_status()}
             # lo que mira el gate de las aperturas sensibles (filewatch.gate_word): el guardián lo sabe por aquí
@@ -16685,7 +16762,8 @@ _account_names = None       # lastknown.Names, en el gate: los demás procesos p
 def _user(uid) -> str | None:
     import pwd
     try:
-        if uid is not None and int(uid) & 0x80000000 and int(uid) != 0xFFFFFFFF:   # (kshield.WHO_KTHREAD)
+        if uid is not None and (int(uid) >= 1 << 62 or int(uid) & 0x80000000) and int(uid) != 0xFFFFFFFF:
+            # (kshield.VT_ID_CTR: un contenedor; kshield.WHO_KTHREAD: un servidor de ficheros del núcleo)
             from arx.modules import kshield
             return kshield.account_label(uid)
         if uid is not None and _account_names is not None:
@@ -16913,6 +16991,9 @@ def _peer_pid(c: socket.socket) -> int | None:
 
 WINDOWS_KEPT = 16          # B101: las ventanas de cuenta que se recuerdan, con su sesión
 LEARN_READ_S = 10.0        # cada cuánto se leen las ventanas acabadas de los árboles que aprenden
+LIVE_SEED_S = 30.0         # ktrees-map: cada cuánto se miran en /proc/*/maps las proyecciones que el núcleo no vio hacerse
+LIVE_ROUND_PAUSE_S = 0.25  # entre una vuelta y la siguiente de una pasada a medias (cede la CPU)
+LIVE_REPORTS_KEPT = 4      # los informes de pasadas enteras que esperan a _valuable_tick
 STOPPED_STATE = "valuable-stopped.json"   # lo que el freno detuvo y el gate reanuda al acabar su ventana
 LOGIND_SESSIONS = "/run/systemd/sessions"
 

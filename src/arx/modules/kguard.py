@@ -1682,7 +1682,9 @@ class KernelCover:
         return not self.pin_waits
 
     def set_valuable(self, trees, budget: int, window_s: int, accept=False, budgets: dict | None = None,
-                     actor_budgets: dict | None = None, names: dict | None = None, roots: dict | None = None) -> dict:
+                     actor_budgets: dict | None = None, names: dict | None = None, roots: dict | None = None,
+                     pool_caps: dict | None = None, live_budgets: dict | None = None, live_learning=(),
+                     live_watch: bool = False) -> dict:
         """Revisión de L1 (punto 5c): el freno de árboles valiosos, cargado la primera vez que hay árboles; sin árboles se
         suelta. {árbol: id}."""
         vb = getattr(self, "valuable", None)
@@ -1704,7 +1706,19 @@ class KernelCover:
                 return {}
             self.why.update(vb.why)
         return vb.set(trees, budget, window_s, accept=accept, budgets=budgets, actor_budgets=actor_budgets, names=names,
-                      roots=roots)
+                      roots=roots, pool_caps=pool_caps, live_budgets=live_budgets, live_learning=live_learning,
+                      live_watch=live_watch)
+
+    def valuable_seed_live(self, **kw) -> dict:
+        """ktrees-map: lo proyectado con escritura antes de que el freno lo viera, de /proc/*/maps (kshield.seed_live,
+        por vueltas: `budget_s`, `max_pids`)."""
+        vb = getattr(self, "valuable", None)
+        return vb.seed_live(**kw) if vb is not None and hasattr(vb, "seed_live") else {}
+
+    def valuable_live_sample(self) -> tuple | None:
+        """La última pasada entera: (cuándo, {(árbol, cuenta estable): proyecciones a la vez}) (kshield.live_sample)."""
+        vb = getattr(self, "valuable", None)
+        return vb.live_sample() if vb is not None and hasattr(vb, "live_sample") else None
 
     def valuable_attempts(self) -> list[dict]:
         vb = getattr(self, "valuable", None)

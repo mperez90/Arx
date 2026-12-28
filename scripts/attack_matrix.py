@@ -68,7 +68,7 @@ NO_TECHNIQUE: dict[str, str] = {k: why for why, names in (
         "self_check_unavailable self_guard_incomplete self_image_new self_life_quiet self_life_twin "
         "self_state_unsaved self_unit_known self_units_enforced self_unsigned_build self_writes_untaken "
         "sensor_hung sensor_loss valuable_btrfs_blind valuable_budget_fixed "
-        "valuable_budget_sealed valuable_learning_peak valuable_tree_unresolved"),
+        "valuable_budget_sealed valuable_learning_peak valuable_live_unanswered valuable_tree_unresolved"),
     (_ACCOUNT, "account_contained account_lock_orphan account_locked account_reverted ai_pending block_decisions confirm "
         "hot_stop log_rekey remote_breakglass self_accounts self_authorized self_config_off_refused self_permit "
         "self_refused self_unlock_refused self_unlock_stale self_unlocked valuable_tree_released valuable_window_used "
@@ -80,7 +80,8 @@ NO_TECHNIQUE: dict[str, str] = {k: why for why, names in (
         "listen_ports maintainers_tampered manifest_mismatch manifest_tamper package_installed package_removed "
         "pkg_replaced_unsigned "
         "privileged_unchecked processes profile_doc root_unexplained rootkit_cgroups_unseen run0_session saturation "
-        "smbd_untrusted unverified_change valuable_brake valuable_dir_moved valuable_dir_refused valuable_stopped "
+        "smbd_untrusted unverified_change valuable_brake valuable_dir_moved valuable_dir_refused "
+        "valuable_live_over valuable_live_stranger valuable_reserve_full valuable_stopped "
         "valuable_tree_moved web_inprocess_code"),
     (_WEAK, "boot_module_unsigned container_image integrity_watch_added kube_audit_missing kubelet_stale modules_signed "
         "pkg_distro_changed pkg_distro_mixed pkg_distro_unknown pkg_index_unsupported pkg_key_revoked pkg_unverified "

@@ -177,6 +177,278 @@ class Upgrade(unittest.TestCase):
             self.assertIn("presupuesto general, 200", doctor.check_valuable({"cfg": {}})["detail"])
 
 
+class LiveReserve(unittest.TestCase):
+    """ktrees-map: la reserva común de las cuentas sin presupuesto aprendido, por árbol."""
+
+    def test_by_phase(self):
+        lr = learner()
+        lr.plan([T, "/b", "/c"], {"/b": 300}, 200)
+        self.assertEqual(lr.pool_caps([T, "/b"], {"/b": 300}, 200), {T: vbudget.CEILING, "/b": 600})
+        run_days(lr, 7.01, [(1000, 100)])
+        self.assertEqual(lr.pool_caps([T], {}, 200), {T: 400})
+        legacy = vbudget.Learner(boot="b1")
+        legacy.plan([T], {}, 200)
+        self.assertEqual(legacy.pool_caps([T], {}, 200), {T: 400})
+
+    def samples(self, lr, counts, hours, start=0.0, explicit=None, floor=200):
+        """Pasadas de lo vivo cada 300 s durante esas horas: lo que contaron, y los avisos."""
+        evs = []
+        for i in range(int(hours * 12) + 1):
+            evs += lr.observe_live(start + 300.0 * i, counts, [T], explicit or {}, floor)
+        return evs
+
+    def test_what_is_mapped_at_once_is_learned_too(self):
+        kc, calls = Keeper.kc(Keeper())
+        k = Keeper.keeper(Keeper(), kc)
+        k._vlearn.plan([T], {}, 200)
+        k._vlearn.live_plan([T], {})
+        k._vt_cfg = ([T], {}, 200, 60)
+        with mock.patch.object(vbudget, "save", return_value={"state": {}, "root": "r"}):
+            for at in (300.0, 600.0, 600.0):                                   # (la última, la misma pasada)
+                kc.valuable_live_sample = lambda at=at: (at, {(T, 1000): 600})
+                k._vlearn_read = 0.0
+                k._valuable_learn(kc)
+        live = k._vlearn.state["live"][T]
+        self.assertEqual((live["peaks"], live["watched_s"]), ({"1000": 600}, 300.0))
+        self.assertEqual(k._vlearn.state["trees"][T]["tops"], {})              # y no se mezcla con lo de las ventanas
+
+    def test_a_tree_already_fixed_learns_what_stays_mapped_on_its_own(self):
+        lr = learner()
+        lr.plan([T], {}, 200)
+        run_days(lr, 7.01, [(1000, 100)])
+        before = json.dumps(lr.state["trees"], sort_keys=True)
+        self.assertEqual(lr.live_plan([T], {}), ({}, {T}, True))
+        self.assertEqual(lr.status([T], {}, 200)[0]["live_day"], 1)
+        evs = self.samples(lr, {(T, 1000): 450, (T, 7): 30}, 7 * 24)
+        self.assertEqual([(e["action"], e["live"]) for e in evs], [("valuable_budget_fixed", True)])
+        self.assertEqual(lr.live_plan([T], {}), ({(T, 1000): 900, (T, 7): 200}, set(), False))
+        self.assertEqual(json.dumps(lr.state["trees"], sort_keys=True), before)   # lo de antes, igual
+        self.assertNotIn("live_day", lr.status([T], {}, 200)[0])
+        self.assertFalse(lr.live_learning([T]))
+
+    def test_a_tree_with_its_own_budget_learns_what_stays_mapped(self):
+        lr = learner()
+        lr.plan([T], {T: 300}, 200)
+        self.assertEqual(lr.live_plan([T], {T: 300}), ({}, {T}, True))
+        self.samples(lr, {(T, 1000): 700}, 7 * 24, explicit={T: 300})
+        self.assertEqual(lr.live_plan([T], {T: 300})[0], {(T, 1000): 1400})
+
+    def test_both_periods_end_together_in_a_new_tree(self):
+        lr = learner()
+        lr.plan([T], {}, 200)
+        self.assertEqual(lr.live_plan([T], {}), ({}, set(), True))             # aprende con su techo
+        self.samples(lr, {(T, 1000): 150}, 6.5 * 24)
+        self.assertEqual(lr.state["live"][T]["phase"], "learning")
+        evs = run_days(lr, 7.01, [(1000, 100)])
+        self.assertEqual([e.get("live", False) for e in evs if e["action"] == "valuable_budget_fixed"], [False, True])
+        self.assertEqual(lr.live_plan([T], {})[1:], (set(), False))
+
+    def test_a_steady_load_is_told_once_and_learned(self):
+        """Más de HIGH_X veces el general, siempre igual: un aviso mientras dure, y al cabo de una hora se aprende."""
+        lr = learner()
+        lr.plan([T], {}, 200)
+        lr.live_plan([T], {})
+        evs = self.samples(lr, {(T, 1000): 1200}, 24)
+        self.assertEqual([(e["action"], e["n"], e["live"]) for e in evs], [("valuable_learning_peak", 1200, True)])
+        self.assertEqual(lr.state["live"][T]["peaks"], {"1000": 1200})
+        evs = lr.observe_live(90000.0, {(T, 1000): 10}, [T], {}, 200)
+        evs += lr.observe_live(90300.0, {(T, 1000): 1200}, [T], {}, 200)
+        self.assertEqual([e["n"] for e in evs], [1200])                        # volvió: otro aviso
+
+    def test_a_burst_is_not_learned(self):
+        lr = learner()
+        lr.plan([T], {}, 200)
+        lr.live_plan([T], {})
+        self.samples(lr, {(T, 1000): 40}, 2)
+        lr.observe_live(7500.0, {(T, 1000): 4000}, [T], {}, 200)               # en una sola pasada
+        lr.observe_live(7800.0, {(T, 1000): 40}, [T], {}, 200)
+        self.assertEqual(lr.state["live"][T]["peaks"], {"1000": 40})
+        lr.observe_live(8100.0, {(T, 1000): 4000}, [T], {}, 200)               # en dos: hasta cinco veces el general
+        lr.observe_live(8400.0, {(T, 1000): 4000}, [T], {}, 200)
+        self.assertEqual(lr.state["live"][T]["peaks"], {"1000": 1000})
+        watched = lr.state["live"][T]["watched_s"]
+        lr.observe_live(8400.0 + 2 * vbudget.LIVE_GAP_S, {(T, 1000): 4000}, [T], {}, 200)   # un hueco sin pasadas
+        self.assertEqual(lr.state["live"][T]["watched_s"], watched)
+
+    def test_what_stays_mapped_is_kept_in_the_state(self):
+        lr = learner()
+        lr.plan([T], {}, 200)
+        self.assertEqual(lr.live_plan([], {}), ({}, set(), False))
+        self.assertNotIn("live", vbudget._clean(lr.state))
+        self.assertEqual(vbudget.root(lr.state), vbudget.root(vbudget._clean(lr.state)))   # sin nada vivo, la de antes
+        lr.live_plan([T], {})
+        a, z = json.loads(json.dumps(lr.state)), json.loads(json.dumps(lr.state))
+        a["live"][T].update(watched_s=50.0, peaks={"1000": 9, "7": 3})
+        z["live"][T].update(watched_s=90.0, peaks={"1000": 5})
+        got = vbudget.merge(a, z)["live"][T]
+        self.assertEqual((got["watched_s"], got["peaks"]), (90.0, {"1000": 5}))
+        z["live"][T] = {"phase": "fixed", "watched_s": 1.0, "peaks": {}, "budgets": {"1000": 200}}
+        self.assertEqual(vbudget.merge(a, z)["live"][T]["budgets"], {"1000": 200})
+        a["live"]["relativa"] = a["live"][T]
+        a["live"]["/x"] = {"phase": "otra"}
+        self.assertEqual(list(vbudget._clean(a)["live"]), [T])
+        legacy = {k: v for k, v in a.items() if k != "live"}                   # un estado de antes
+        self.assertEqual(vbudget.Learner(legacy, boot="b1").live_plan([T], {}), ({}, set(), True))
+
+    def test_the_pass_has_its_own_thread_and_the_tick_does_not_wait_for_it(self):
+        """Revisión de ab40f6a (3): la pasada de /proc no va en el hilo que lee el núcleo y da los turnos del gate
+        (arx-kcover): _valuable_tick arranca su hilo (una vez) y solo recoge lo que dejó."""
+        from arx.modules import selfprotect
+        kc, calls = Keeper.kc(Keeper())
+        k = Keeper.keeper(Keeper(), kc)
+        k.kc = kc
+        seeded, started = [], []
+        kc.valuable_seed_live = lambda **kw: seeded.append(kw) or {"done": True}
+        kc.valuable_attempts = lambda: []
+        k._valuable_learn = lambda kc_: None
+
+        class T:
+            def __init__(self, target, name, daemon, args=()):
+                started.append((target, args, name, daemon))
+
+            def start(self):
+                pass
+        with mock.patch.object(selfprotect.threading, "Thread", T):
+            selfprotect.Keeper._valuable_tick(k, kc)
+            selfprotect.Keeper._valuable_tick(k, kc)
+        self.assertEqual([(n, d) for _t, _a, n, d in started], [("arx-vlive", True)])
+        self.assertEqual(started[0][:2], (selfprotect.vitals.keep, (k._vlive_loop,)))   # si falla, vuelve a empezar
+        self.assertEqual(seeded, [])
+
+    def test_a_round_says_how_long_to_wait(self):
+        from arx.modules import kshield, selfprotect
+        kc, calls = Keeper.kc(Keeper())
+        k = Keeper.keeper(Keeper(), kc)
+        k.kc = kc
+        got = []
+        kc.valuable_seed_live = lambda **kw: got.append(kw) or {"done": False}
+        self.assertEqual(k._vlive_round(), selfprotect.LIVE_ROUND_PAUSE_S)        # a medias: sigue enseguida
+        self.assertEqual(got, [{"budget_s": kshield.LIVE_ROUND_S, "max_pids": kshield.LIVE_ROUND_PIDS}])
+        self.assertEqual(k.__dict__.get("_vlive_reports") or [], [])
+        kc.valuable_seed_live = lambda **kw: {"done": True, "over": [1]}
+        for _ in range(selfprotect.LIVE_REPORTS_KEPT + 2):
+            self.assertEqual(k._vlive_round(), selfprotect.LIVE_SEED_S)           # entera: la siguiente, a su hora
+        self.assertEqual(len(k._vlive_reports), selfprotect.LIVE_REPORTS_KEPT)    # (nadie los recogió: los últimos)
+        k._vlive_reports, k._vlive_last = [], (0.0, 2)                            # nada pedía la pasada: la última vale
+        kc.valuable_seed_live = lambda **kw: {"done": True, "idle": True}
+        self.assertEqual(k._vlive_round(), selfprotect.LIVE_SEED_S)
+        self.assertEqual((k._vlive_reports, k._vlive_last[1]), ([], 2))
+        self.assertGreater(k._vlive_last[0], 0)
+        kc.valuable_seed_live = lambda **kw: {}
+        self.assertEqual(k._vlive_round(), selfprotect.LIVE_SEED_S)               # sin freno: nada que hacer
+
+        def boom(**kw):
+            raise OSError(9, "x")
+        kc.valuable_seed_live = boom
+        with mock.patch.object(selfprotect.vitals, "swallowed") as sw:
+            self.assertEqual(k._vlive_round(), selfprotect.LIVE_SEED_S)
+        self.assertEqual(sw.call_args[0][0], "selfprotect.Keeper._vlive_round")
+        k.kc = None
+        self.assertEqual(k._vlive_round(), selfprotect.LIVE_SEED_S)
+
+    def test_the_kernel_cover_passes_the_round_on(self):
+        from arx.modules import kguard
+        kc = kguard.KernelCover.__new__(kguard.KernelCover)
+        got = []
+        kc.valuable = types.SimpleNamespace(seed_live=lambda **kw: got.append(kw) or {"done": True})
+        self.assertEqual(kc.valuable_seed_live(budget_s=0.25, max_pids=9), {"done": True})
+        self.assertEqual(got, [{"budget_s": 0.25, "max_pids": 9}])
+        kc.valuable = None
+        self.assertEqual(kc.valuable_seed_live(budget_s=1), {})
+
+    def test_the_pass_has_its_turn(self):
+        """Revisión de ab40f6a (137225e2, 2): arx-vlive da su vuelta en turns («vlive», no esencial): la que acaba la
+        marca, la que falla lo cuenta; parado, el estado del gate lo dice y nada saca al gate."""
+        from arx.modules import gate, selfprotect, turns
+        self.assertEqual(turns.RULES["vlive"][1:], (True, False))
+        self.assertNotIn("vlive", gate.VIGIL_NOW + gate.VIGIL_LATER)
+        turns._turns.pop("vlive", None)
+        self.addCleanup(turns._turns.pop, "vlive", None)
+        kc, calls = Keeper.kc(Keeper())
+        k = Keeper.keeper(Keeper(), kc)
+        k.kc = kc
+
+        class T:
+            def __init__(self, target, name, daemon, args=()):
+                pass
+
+            def start(self):
+                pass
+
+            def is_alive(self):
+                return True
+        with mock.patch.object(selfprotect.threading, "Thread", T):
+            k._vlive_start()
+        self.assertIs(turns.essentials()["vlive"], k.vlive_thread)
+        kc.valuable_seed_live = lambda **kw: {"done": False}
+        k._vlive_round()
+        self.assertIsNotNone(turns._turns["vlive"].last)
+        turns._turns["vlive"].last = None
+
+        def boom(**kw):
+            raise OSError(5, "x")
+        kc.valuable_seed_live = boom
+        with mock.patch.object(selfprotect.vitals, "swallowed"):
+            k._vlive_round()
+        self.assertEqual((turns._turns["vlive"].fails, turns._turns["vlive"].last), (1, None))
+        k.kc = None
+        k._vlive_round()
+        self.assertEqual(turns._turns["vlive"].fails, 0)
+        self.assertIn("vlive", turns.status())
+
+    def test_the_loop_waits_what_the_round_says(self):
+        from arx.modules import selfprotect
+        k = Keeper.keeper(Keeper(), Keeper.kc(Keeper())[0])
+        waits = iter([0.25, 30.0])
+        slept = []
+        k._vlive_round = lambda: next(waits)
+
+        def sleep(s):
+            slept.append(s)
+            if len(slept) == 2:
+                raise StopIteration
+        with mock.patch.object(selfprotect.time, "sleep", sleep), self.assertRaises(StopIteration):
+            selfprotect.Keeper._vlive_loop(k)
+        self.assertEqual(slept, [0.25, 30.0])
+
+    def test_the_pass_says_what_is_over_full_or_strange(self):
+        from arx.modules import gate, selfprotect
+        kc, calls = Keeper.kc(Keeper())
+        k = Keeper.keeper(Keeper(), kc)
+        k.kc = kc
+        k.vlive_thread = object()                                                # (ya corre)
+        kc.valuable_seed_live = lambda **kw: {"done": True,
+                                              "over": [{"tree": T, "account": 1000, "uid": 1000, "n": 5, "budget": 2}],
+                                              "full": [{"tree": T, "reserve": 4, "accounts": [
+                                                  {"account": 2001, "uid": 2001, "above": 3, "n": 3}]}],
+                                              "strangers": [{"tree": T, "uid": 4242, "n": 200}]}
+        kc.valuable_attempts = lambda: []
+        k._valuable_learn = lambda kc_: None
+        selfprotect.Keeper._valuable_tick(k, kc)
+        self.assertEqual(k.events, [])                                           # aún no hubo pasada
+        k._vlive_round()
+        selfprotect.Keeper._valuable_tick(k, kc)
+        acts = sorted(e["action"] for e in k.events)
+        self.assertEqual(acts, ["valuable_live_over", "valuable_live_stranger", "valuable_reserve_full"])
+        kinds = {f["kind"]: f["sev"] for f in gate.findings(k.events)}
+        self.assertEqual(kinds, {"valuable_live_over": "high", "valuable_reserve_full": "high",
+                                 "valuable_live_stranger": "med"})
+        selfprotect.Keeper._valuable_tick(k, kc)
+        self.assertEqual(len(k.events), 3)                                       # cada informe, una vez
+        self.assertEqual(k._vlive_status()["unanswered"], 0)
+        kc.valuable_seed_live = lambda **kw: {"done": True, "unanswered": {"n": 2, "pids": [11, 12]}}
+        k._vlive_round()
+        selfprotect.Keeper._valuable_tick(k, kc)
+        self.assertEqual(k.events[-1]["action"], "valuable_live_unanswered")
+        self.assertEqual({f["kind"]: f["sev"] for f in gate.findings(k.events[-1:])},
+                         {"valuable_live_unanswered": "med"})
+        st = k._vlive_status()
+        self.assertEqual(st["unanswered"], 2)
+        self.assertLess(st["age_s"], 60)
+        k.vlive_thread = None
+        self.assertIsNone(k._vlive_status())
+
+
 class NewTrees(unittest.TestCase):
     def fixed(self):
         lr = learner()
@@ -344,6 +616,10 @@ class Status(unittest.TestCase):
                 {"tree": T, "mode": "learning", "day": 2, "of": 7, "ceiling": 5000}]):
             c = doctor.check_valuable({"cfg": {}})
         self.assertIn("día 2 de 7", c["detail"])
+        with mock.patch.object(vbudget, "status_from_disk", return_value=[
+                {"tree": T, "mode": "fixed", "budget": 400, "actors": 1, "floor": 200, "live_day": 3}]):
+            c = doctor.check_valuable({"cfg": {}})
+        self.assertIn("mantiene proyectado, día 3 de 7", c["detail"])
 
 
 class Keeper(unittest.TestCase):
@@ -353,7 +629,8 @@ class Keeper(unittest.TestCase):
         from arx.modules import selfprotect
         k = types.SimpleNamespace(lock=threading.Lock(), events=[], windows=[], kc=kc)
         for name in ("_vlearner", "_vlearn_seal", "_valuable_learn", "_valuable_sync", "_valuable_window_closed",
-                     "_valuable_windows", "_event", "_vt_resume_load", "_window_session_ended"):
+                     "_valuable_windows", "_event", "_vt_resume_load", "_window_session_ended", "_vlive_start",
+                     "_vlive_loop", "_vlive_round", "_vlive_status"):
             setattr(k, name, types.MethodType(getattr(selfprotect.Keeper, name), k))
         k._vlearn = learner()
         k._vt_resume = {}
@@ -380,6 +657,7 @@ class Keeper(unittest.TestCase):
                 mock.patch.object(vbudget, "save", return_value={"state": {}, "root": "r"}):
             k._valuable_sync(kc)
             self.assertEqual(calls[-1]["budgets"], {T: vbudget.CEILING})
+            self.assertEqual(calls[-1]["pool_caps"], {T: vbudget.CEILING})   # ktrees-map: la reserva del árbol
             self.assertEqual([e["action"] for e in k.events], ["valuable_budget_sealed"])
             k._vlearn.state["trees"][T]["watched_s"] = vbudget.LEARN_S - 1
             k._vlearn.state["trees"][T]["tops"] = {"1000": [[150, 1, "b1"]]}

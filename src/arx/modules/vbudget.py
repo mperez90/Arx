@@ -20,6 +20,12 @@ el presupuesto general, como antes.
 Un árbol que se añade dentro o encima de uno ya fijado (o el mismo, por otra ruta o con su carpeta sustituida) no vuelve
 a empezar con el techo: aprende con el presupuesto de ese como techo.
 
+Lo proyectado con escritura que sigue vivo (ktrees-map) se aprende aparte, con su propio periodo de LEARN_S: también en un
+árbol ya fijado, con `budget` propio o de antes de que se contara. Mientras, el freno avisa de lo vivo y no lo niega; en un
+árbol que aún aprende sus ventanas vale su techo, y los dos se fijan a la vez. Las muestras son las pasadas de
+/proc/*/maps, y de cada cuenta vale lo que mantuvo LIVE_SHORT_S seguidos (hasta HIGH_X veces el general) o LIVE_LONG_S (lo
+que sea): una ráfaga no se aprende. La cuenta de un contenedor es su identidad estable, nunca su hueco.
+
 El estado va sellado a valuable-budget.json y, cada vez que cambia lo que decide (y como mucho cada SEAL_EVERY_S mientras
 aprende), al registro encadenado (`valuable_budget_sealed`). Al arrancar vale lo más prudente de los dos: un fichero
 cambiado o borrado no sube un presupuesto ni vuelve a empezar el aprendizaje.
@@ -44,6 +50,10 @@ TICK_MAX_S = 120.0       # lo que cuenta como vigilado entre dos lecturas, como 
 SEAL_EVERY_S = 3600.0
 TOPS = 8                 # las ventanas más altas que se guardan de cada cuenta
 ACTORS_MAX = 64          # las cuentas que se recuerdan por árbol (las de más pico)
+LIVE_SHORT_S = 240.0     # lo vivo: lo que una cuenta tuvo entre dos pasadas (kshield.LIVE_LEARN_S) seguidas
+LIVE_LONG_S = 3600.0     # y lo que tiene que durar para aprenderse por encima de HIGH_X × el general
+LIVE_GAP_S = 1200.0      # más entre dos muestras: no se sabe qué hubo en medio, se empieza de nuevo
+LIVE_WITH = 0.9          # al fijarse las ventanas de un árbol, lo vivo también, si lleva esto de su periodo
 STATE = "valuable-budget.json"
 SEAL = "arx-valuable-budget"
 KIND = "valuable_budget_sealed"
@@ -91,6 +101,16 @@ def _clean(state) -> dict:
         except (TypeError, ValueError):
             continue
         out["trees"][path] = st
+    live = (state or {}).get("live") if isinstance(state, dict) else None
+    for path, t in (live or {}).items() if isinstance(live, dict) else ():
+        if isinstance(path, str) and path.startswith("/") and isinstance(t, dict) and t.get("phase") in ("learning", "fixed"):
+            try:
+                st = {"phase": t["phase"], "watched_s": max(0.0, float(t.get("watched_s") or 0)),
+                      "peaks": {str(int(a)): max(0, int(n)) for a, n in (t.get("peaks") or {}).items()},
+                      "budgets": {str(int(a)): max(1, min(CEILING, int(n))) for a, n in (t.get("budgets") or {}).items()}}
+            except (TypeError, ValueError, AttributeError):
+                continue
+            out.setdefault("live", {})[path] = st   # (sin lo vivo, como los estados de antes: su raíz no cambia)
     return out
 
 
@@ -146,6 +166,15 @@ def merge(a: dict | None, b: dict | None) -> dict:
         if x.get("legacy") or y.get("legacy"):
             m["legacy"] = True
         out["trees"][path] = m
+    for path in sorted(set(a.get("live") or {}) | set(b.get("live") or {})):
+        x, y = (a.get("live") or {}).get(path), (b.get("live") or {}).get(path)
+        if x is None or y is None or x["phase"] != y["phase"]:
+            m = copy.deepcopy(next((z for z in (x, y) if z and z["phase"] == "fixed"), None) or x or y)
+        else:
+            m = {"phase": x["phase"], "watched_s": max(x["watched_s"], y["watched_s"]),
+                 **{k: {acct: min(x[k][acct], y[k][acct]) for acct in sorted(set(x[k]) & set(y[k]))}
+                    for k in ("peaks", "budgets")}}
+        out.setdefault("live", {})[path] = m
     return out
 
 
@@ -156,6 +185,9 @@ class Learner:
         self.state = _clean(state)
         self.boot = boot or _now_boot()
         self.flagged_totals: list[tuple[str, int, int]] = []   # (árbol, inicio, ventana ns) de lo de todas a la vez
+        self._live_at: float | None = None      # lo vivo: la última muestra, y las de LIVE_LONG_S
+        self._live_samples: list[tuple[float, dict]] = []
+        self._live_told: set = set()
         self.dirty = False
         self.decisive = False   # cambió lo que decide (fijado, un techo, un árbol nuevo): sellar ya
 
@@ -188,6 +220,39 @@ class Learner:
                 for uid, n in st["budgets"].items():
                     actors[(t, int(uid))] = n
         return budgets, actors
+
+    def pool_caps(self, trees, explicit: dict, floor: int) -> dict:
+        """ktrees-map: {árbol: proyecciones vivas que caben, juntas, de las cuentas sin presupuesto aprendido}: con el suyo
+        propio, 2 × ese; aprendiendo, el techo; aprendido o el general (de antes), 2 × el general."""
+        out = {}
+        for t in trees:
+            st = self.state["trees"].get(t) or {}
+            out[t] = 2 * int(explicit[t]) if t in explicit else \
+                int(st.get("ceiling") or CEILING) if st.get("phase") == "learning" else 2 * max(1, int(floor))
+        return out
+
+    def live_plan(self, trees, explicit: dict, keys: dict | None = None) -> tuple[dict, set, bool]:
+        """Lo vivo, para el freno: ({(árbol, cuenta): lo aprendido}, los árboles que lo aprenden sin negar, si hacen falta
+        muestras). Después de `plan`. Un árbol que aún aprende sus ventanas no está entre los que no niegan: su techo."""
+        live, keys = self.state.setdefault("live", {}) if trees else {}, keys or {}
+        roots = self.state.get("roots") or {}
+        budgets, learning, watch = {}, set(), False
+        for t in trees:
+            if t not in live:   # la misma carpeta por otra ruta no vuelve a empezar
+                mine = set(keys.get(t) or []) | set(roots.get(t) or [])
+                same = next((live[p] for p in sorted(live) if mine & set(roots.get(p) or [])), None)
+                live[t] = copy.deepcopy(same) or {"phase": "learning", "watched_s": 0.0, "peaks": {}, "budgets": {}}
+                self.dirty = self.decisive = True
+            if live[t]["phase"] == "fixed":
+                budgets.update({(t, int(acct)): n for acct, n in live[t]["budgets"].items()})
+                continue
+            watch = True
+            if t in explicit or (self.state["trees"].get(t) or {}).get("phase") != "learning":
+                learning.add(t)
+        return budgets, learning, watch
+
+    def live_learning(self, trees) -> bool:
+        return any(((self.state.get("live") or {}).get(t) or {}).get("phase") == "learning" for t in trees)
 
     def _new(self, path: str, keys, explicit: dict, floor: int) -> dict:
         """Un árbol que no estaba: aprende con el techo, salvo si es la misma carpeta que uno ya conocido (otra ruta,
@@ -271,7 +336,73 @@ class Learner:
             st = self.state["trees"][t]
             if st["watched_s"] >= LEARN_S:
                 out.append(self._fix(t, st, floor))
+                live = (self.state.get("live") or {}).get(t) or {}
+                if live.get("phase") == "learning" and live["watched_s"] >= LIVE_WITH * LEARN_S:
+                    out.append(self._fix_live(t, live, floor, st["ceiling"]))
         return out
+
+    def observe_live(self, at: float, counts: dict, trees, explicit: dict, floor: int) -> list[dict]:
+        """Una muestra de lo vivo ({(árbol, cuenta): proyecciones a la vez}) tomada en `at` (monotónico). Los avisos:
+        en un árbol que aprende sus ventanas, una cuenta por encima de HIGH_X veces el general, una vez mientras dure (en
+        los demás ya lo dice el freno: valuable_live_over); y un árbol que termina."""
+        out: list[dict] = []
+        last = self._live_at
+        if last is not None and at <= last:
+            return out
+        self._live_at = at
+        gap = last is None or at - last > LIVE_GAP_S
+        if gap:
+            self._live_samples = []
+        self._live_samples.append((at, dict(counts)))
+        short = self._live_since(at - LIVE_SHORT_S)
+        long = self._live_since(at - LIVE_LONG_S)
+        if long:   # de antes de la más nueva que ya cubre la hora, nada hace falta
+            self._live_samples = long
+        high, told = HIGH_X * max(1, int(floor)), set()
+        for t in trees:
+            st = (self.state.get("live") or {}).get(t)
+            if st is None or st["phase"] != "learning":
+                continue
+            window = self.state["trees"].get(t) or {}
+            ceiling = window["ceiling"] if t not in explicit and window.get("phase") == "learning" else CEILING
+            if not gap:
+                st["watched_s"] += at - last
+                self.dirty = True
+            for (tree, acct), n in sorted(counts.items()):
+                if tree != t:
+                    continue
+                kept = max([min(high, _kept(short, t, acct)), _kept(long, t, acct)])
+                if kept > st["peaks"].get(str(acct), 0):
+                    st["peaks"][str(acct)] = kept
+                if n > high and t not in explicit and window.get("phase") == "learning":
+                    told.add((t, acct))
+                    if (t, acct) not in self._live_told:
+                        out.append({"action": "valuable_learning_peak", "tree": t, "uid": int(acct), "n": int(n),
+                                    "ceiling": ceiling, "why": "high", "floor": int(floor), "live": True,
+                                    "peak": st["peaks"].get(str(acct), 0)})
+            for drop in sorted(st["peaks"], key=lambda a: st["peaks"][a])[:max(0, len(st["peaks"]) - ACTORS_MAX)]:
+                st["peaks"].pop(drop)
+            if st["watched_s"] >= LEARN_S:
+                out.append(self._fix_live(t, st, floor, ceiling))
+        self._live_told = told
+        return out
+
+    def _live_since(self, start: float) -> list:
+        """Las muestras desde `start`, con la última de antes: lo que cubre todo ese tiempo. Vacía si aún no lo cubren."""
+        i = next((i for i in range(len(self._live_samples) - 1, -1, -1) if self._live_samples[i][0] <= start), None)
+        return self._live_samples[i:] if i is not None else []
+
+    def _fix_live(self, tree: str, st: dict, floor: int, ceiling: int) -> dict:
+        """Como _fix, con lo que cada cuenta mantuvo proyectado a la vez."""
+        lo = max(1, int(floor))
+        hi = max(lo, min(ceiling, math.ceil(SUSPECT * ceiling) - 1))
+        want = {acct: 2 * n for acct, n in st["peaks"].items() if n}
+        st["budgets"] = {acct: max(lo, min(hi, n)) for acct, n in want.items()}
+        st["phase"], st["peaks"] = "fixed", {}
+        self.dirty = self.decisive = True
+        capped = {acct: n for acct, n in want.items() if n > hi}
+        return {"action": "valuable_budget_fixed", "tree": tree, "budgets": dict(st["budgets"]), "floor": lo, "live": True,
+                **({"capped": capped, "cap": hi} if capped else {})}
 
     def _overlaps(self, tree: str, top, window_ns: int) -> bool:
         return any(t == tree and top[2] == self.boot and abs(top[1] - s) < max(w, window_ns)
@@ -296,6 +427,7 @@ class Learner:
         out = []
         for t in trees:
             st = self.state["trees"].get(t)
+            live = (self.state.get("live") or {}).get(t) or {}
             if t in explicit:
                 out.append({"tree": t, "mode": "explicit", "budget": int(explicit[t])})
             elif st is None:
@@ -309,7 +441,14 @@ class Learner:
                 vals = sorted(st["budgets"].values())
                 out.append({"tree": t, "mode": "fixed", "budget": max(vals) if vals else int(floor),
                             "actors": len(vals), "floor": int(floor)})
+            if live.get("phase") == "learning" and out[-1]["mode"] not in ("learning", "new"):
+                out[-1]["live_day"] = min(7, int(live["watched_s"] // 86400) + 1)
         return out
+
+
+def _kept(samples: list, tree: str, acct) -> int:
+    """Lo que esa cuenta tuvo durante todas esas muestras."""
+    return min((int(counts.get((tree, acct), 0)) for _at, counts in samples), default=0)
 
 
 def _related(a: str, b: str) -> bool:
