@@ -757,6 +757,8 @@ SOFT_CALLS = {
     "modules/sensors.py:_log_vanished", "modules/sensors.py:_audit_save",
     "modules/intel.py:_failed", "modules/intel.py:_ok", "modules/intel.py:check", "modules/intel.py:report",
     "modules/intel.py:_unmark",
+    # 0.1.3: los avisos que esperan al token del bot. Sin sitio, el proceso que los tiene los envía desde su memoria
+    "notify.py:keep_waiting", "notify.py:_waiting_sent",
     "modules/authsvc.py:scan", "modules/burst.py:_save", "modules/canaries.py:_save", "modules/crowdsec.py:_persist",
     "modules/exfil.py:sweep", "modules/filewatch.py:_gate_events", "modules/metrics.py:count_verdicts",
     "modules/pkgtx.py:save_deferred", "modules/pkgtx.py:note_rpm_ops", "modules/profile.py:_save",

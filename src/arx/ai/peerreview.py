@@ -105,4 +105,4 @@ def ai_ready(cfg: dict | None) -> bool:
         provs = engine.Engine(cfg if cfg is not None else config.load_config()).providers_in_order()
     except Exception:  # noqa: BLE001
         return False
-    return any(p == "local" or config.get_api_key(p) for p in provs)
+    return any(p == "local" or config.has_api_key(p) for p in provs)

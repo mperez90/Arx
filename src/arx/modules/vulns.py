@@ -843,6 +843,9 @@ def _review_cli(cfg: dict, new: bool = False, tick_s: float = 30.0) -> int:
         print(tr("Nothing changed since the last review ({when} UTC); this is it. To ask again:  arx vulns review --new",
                  when=time.strftime("%Y-%m-%d %H:%M", time.gmtime(prev.get("at") or 0))))
         return _print_review(prev)
+    from arx.modules import destkeys
+    if not destkeys.account_for("operate", "vulns review", destkeys.ai_entries(cfg)):
+        return 1
     print(tr("Asking your model for a security review of this server (a summary of verified facts, {anon})…",
              anon=tr("anonymized") if (cfg.get("ai") or {}).get("anonymize") else tr("not anonymized; to anonymize: ai.anonymize")))
     box: dict = {}

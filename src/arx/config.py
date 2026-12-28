@@ -1915,7 +1915,8 @@ RUN_OVERLAY_NAMES = frozenset({
     "gate_files_cursor.json", "intel.json", "verdict_stats.json", "audit-deferred.json", "rpm-ops.json",
     "profiles.json", "ransomware-touched.json", "rootcheck.json", "profile-gate-last.json", "profile-last.json",
     "audit-tail.json", "cfg-writers.json", "sensor_cursors.json", "tamper-journald.json", "trust.json",
-    "webroots.json", "witness_state.json", "deferred-alerts.json", "notify_status.json", "telemetry.json",
+    "webroots.json", "witness_state.json", "deferred-alerts.json", "waiting-alerts.json", "notify_status.json",
+    "telemetry.json",
     "secret-readers.json", "riskbook.json",
     "ai_usage.json",   # 0.1.2 · límites (L4-2): la cuenta del modelo, compartida con la CLI también con el disco lleno
 })
@@ -3150,12 +3151,14 @@ def get_api_key(provider: str) -> str | None:
     env = os.environ.get(f"ARX_{provider.upper()}_API_KEY")
     if env:
         return env
-    v = load_secrets().get(provider)
-    if isinstance(v, str) and v:
-        from arx.modules import selfprotect
-        if not selfprotect.dest_secret_ok(f"ai.{provider}", v):
-            return None
-    return v
+    from arx.modules import destkeys
+    return destkeys.get(f"ai.{provider}")      # 0.1.3: la guarda el gate, si está en marcha
+
+
+def has_api_key(provider: str) -> bool:
+    """¿Hay llave de ese proveedor? Sin pedirla: con la autoprotección la guarda el gate y solo la da a quien la usa."""
+    from arx.modules import destkeys
+    return bool(os.environ.get(f"ARX_{provider.upper()}_API_KEY")) or destkeys.known(f"ai.{provider}")
 
 
 def redact(key: str | None) -> str:

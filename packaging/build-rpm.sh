@@ -411,6 +411,7 @@ if [ "\$1" -eq 0 ] && [ -d /run/systemd/system ]; then
         exit 1
       fi
     done
+    systemctl stop arx-down.service 2>/dev/null || true
     rm -f /etc/systemd/system/arx.service /etc/systemd/system/arx-firewall.service \\
       /etc/systemd/system/arx-down.service /etc/systemd/system/arx-revive.service \\
       /etc/systemd/system/arx-revive.timer /etc/systemd/system/arx-maintenance.slice /etc/systemd/system/arx.slice \\

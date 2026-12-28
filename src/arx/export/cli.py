@@ -223,10 +223,11 @@ def _add(args) -> int:
     ok, why = config_cli.official_save(cfg, f"export add {args.name}", asked=asked)
     if not ok:
         if new_secrets:                           # sin el destino, tampoco quedan sus secretos
+            from arx.modules import destkeys
             sec = config.load_secrets()
             for k in new_secrets:
-                sec.pop(sinks.secret_key(args.name, k), None)
-            config.save_secrets(sec)
+                destkeys.drop(sec, sinks.secret_key(args.name, k))
+            destkeys.save(sec)
         print("⛔ " + why)
         return 1
     from arx.modules import response
@@ -264,6 +265,11 @@ def send_test(name: str) -> str | None:
 
 
 def _test(args) -> int:
+    from arx.export import sinks
+    from arx.modules import destkeys
+    fields = sorted({f for fs in sinks.SECRET_FIELDS.values() for f in fs})
+    if not destkeys.account_for("operate", f"export test {args.name}", [f"export.{args.name}.{f}" for f in fields]):
+        return 1
     err = send_test(args.name)
     if err is None:
         print(tr("✓ test event delivered to {n}", n=printable(args.name)))
@@ -292,8 +298,9 @@ def _rm(args) -> int:
         return 1
     sec = config.load_secrets()
     fields = sorted({f for fs in sinks.SECRET_FIELDS.values() for f in fs})
-    if [sec.pop(sinks.secret_key(args.name, f)) for f in fields if sinks.secret_key(args.name, f) in sec]:
-        config.save_secrets(sec)
+    from arx.modules import destkeys
+    if any([destkeys.drop(sec, sinks.secret_key(args.name, f)) for f in fields]):
+        destkeys.save(sec)
     runner.forget(args.name)
     from arx.modules import response
     response.record({"kind": "export_removed", "sev": "med", "detail": tr("export destination {n} removed",

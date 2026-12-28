@@ -8956,6 +8956,28 @@ ES = {
         'leer los secretos de los códigos de las cuentas de Arx',
     "  code secrets   guarded in the kernel for the previous gate; this one waits for the guardian to hand them over (meanwhile no account code can be checked)":
         '  secretos TOTP   guardados en el núcleo para el gate anterior; este espera a que el guardián se los pase (mientras, no se puede comprobar ningún código de cuenta)',
+    "  destinations   the gate keeps the keys and tokens of {n} in its own file and gives them only to Arx's guardian and "
+    "to an order of an Arx account":
+        "  destinos       el gate guarda las claves y los tokens de {n} en su propio fichero y solo se los da al guardián de "
+        "Arx y a una orden de una cuenta de Arx",
+    "  destinations   the gate keeps the keys and tokens of {n} and cannot give them now: the guardian goes on with what "
+    "it has in memory":
+        "  destinos       el gate guarda las claves y los tokens de {n} y ahora no puede darlos: el guardián sigue con lo "
+        "que tiene en memoria",
+    "  destinations   the keys and tokens of {n} are in /etc/arx/secrets.json (0600, root only)":
+        "  destinos       las claves y los tokens de {n} están en /etc/arx/secrets.json (0600, solo root)",
+    "Until then Arx goes on with the one an account set, which its gate keeps.":
+        "Mientras tanto Arx sigue con el que puso una cuenta, que lo guarda su gate.",
+    "set it again with the usual command:  arx setup, arx ai key set, arx export add":
+        "vuelve a ponerlo con la orden de siempre:  arx setup, arx ai key set, arx export add",
+    "{n} alerts could not go out by Telegram yet: the guardian sends them as soon as it can":
+        "{n} avisos aún no han podido salir por Telegram: el guardián los envía en cuanto puede",
+    "no keys or tokens of destinations": "no hay claves ni tokens de destinos",
+    "Arx's gate keeps the ones of {n}, out of /etc/arx/secrets.json":
+        "el gate de Arx guarda los de {n}, fuera de /etc/arx/secrets.json",
+    "the gate cannot give them now: the guardian goes on with what it has in memory":
+        "el gate ahora no puede darlos: el guardián sigue con lo que tiene en memoria",
+    "in /etc/arx/secrets.json (0600): {n}": "en /etc/arx/secrets.json (0600): {n}",
     "  code secrets   only the gate opens them; the kernel keeps refusing them to everyone else, also with the gate stopped (pinned in bpffs)":
         '  secretos TOTP   solo los abre el gate; el núcleo se los sigue negando a todos los demás, también con el gate parado (fijado en bpffs)',
     "  code secrets   only the gate opens them while it runs (mount bpffs at /sys/fs/bpf to keep them guarded when it stops)":
@@ -11688,6 +11710,16 @@ ES = {
         "esa versión solo los lee de ahí. Si nadie vuelve a esa versión, el guardián los vuelve a quitar cuando acaba el permiso",
     " The secrets of the accounts' codes ({n}) are back in /etc/arx/secrets.json for that version.":
         " Los secretos de los códigos de las cuentas ({n}) vuelven a estar en /etc/arx/secrets.json para esa versión.",
+    " The secrets of the destinations ({n}: AI, bot, exports) are back in /etc/arx/secrets.json.":
+        " Los secretos de los destinos ({n}: IA, bot, exportaciones) vuelven a estar en /etc/arx/secrets.json.",
+    " ⚠ These are not back in /etc/arx/secrets.json yet: {n}. Do not go on: repeat this order in a moment (and look at "
+    "the free space of /etc/arx).":
+        " ⚠ Estos aún no han vuelto a /etc/arx/secrets.json: {n}. No sigas: repite esta orden dentro de un momento (y "
+        "mira el espacio libre de /etc/arx).",
+    "⚠ Arx's gate keeps the bot's token and it was not given to the witness: it goes on with the one it had, if any. "
+    "Repeat with an Arx account:  sudo arx witness install":
+        "⚠ El token del bot lo guarda el gate de Arx y no se le ha dado al testigo: sigue con el que tuviera, si lo tenía. "
+        "Repítelo con una cuenta de Arx:  sudo arx witness install",
     # 0.1.2 · canarios
     'canary echo key on disk in clear although this machine has a TPM':
         'llave del eco de los canarios en claro en disco aunque esta máquina tiene TPM',
@@ -18368,4 +18400,37 @@ ES = {
         "las partes del núcleo que aquí nada usa son donde un intruso busca la forma de llegar a root",
     "If it is yours, arx accept lets it through from then on":
         "Si es tuyo, arx accept lo deja pasar desde entonces",
+    # 0.1.3 (secretos de destino): los guarda el gate
+    "These alerts could not go out until now:":
+        "Estos avisos no pudieron salir hasta ahora:",
+    "({n} more did not fit; they are in  sudo arx history)":
+        "({n} más no cupieron; están en  sudo arx history)",
+    "{entry} is kept by Arx's gate, which is not giving it now: what is pending for {n} waits":
+        "{entry} lo guarda el gate de Arx, que ahora no lo entrega: lo pendiente para {n} espera",
+    "⚠ {entry} is kept by Arx's gate and the gate is not answering: what needs it waits and is sent when it is back. Arx tries again every few seconds":
+        "⚠ {entry} lo guarda el gate de Arx y el gate no contesta: lo que lo necesita espera y sale cuando vuelva. Arx lo reintenta cada pocos segundos",
+    "Arx's gate keeps {n} and this order has no Arx account: it goes on without it":
+        "El gate de Arx guarda {n} y esta orden no tiene cuenta de Arx: sigue sin ello",
+    "⚠ secrets.json had another value for {n} that no account set: the one an account set is back in its place":
+        "⚠ secrets.json tenía otro valor para {n} que no puso ninguna cuenta: vuelve a estar en su sitio el que puso una cuenta",
+    "⚠ Arx's gate could not remove {n} now and still keeps it. Run the command again in a moment.":
+        "⚠ El gate de Arx no pudo quitar {n} ahora y lo sigue guardando. Repite la orden dentro de un momento.",
+    "live test not done: Arx's gate keeps the key and this order has no Arx account":
+        "prueba en vivo no hecha: el gate de Arx guarda la clave y esta orden no tiene cuenta de Arx",
+    "run it in a terminal with your Arx account:  sudo arx doctor --model":
+        "ejecútala en una terminal con tu cuenta de Arx:  sudo arx doctor --model",
+    "Arx's gate no longer has {n}: its file is missing or cannot be read":
+        "El gate de Arx ya no tiene {n}: su fichero falta o no se puede leer",
+    "what uses it is stopped: alerts wait in Arx until it is set again. Set it with the usual command (arx setup, arx ai key set, arx export add) or, if you did not change anything, look at who removed the file":
+        "lo que lo usa está parado: los avisos esperan en Arx hasta que se ponga de nuevo. Ponlo con la orden de siempre (arx setup, arx ai key set, arx export add) o, si no has cambiado nada, mira quién quitó el fichero",
+    "{prov}: Arx's gate keeps its key and is not giving it to this order now":
+        "{prov}: su clave la guarda el gate de Arx y ahora no se la da a esta orden",
+    "kept: the guardian sends it": "guardado: lo envía el guardián",
+    "⛔ Arx's gate keeps {n} and did not give it to this order. Repeat it in a moment; the guardian goes on using it":
+        "⛔ El gate de Arx guarda {n} y no se lo ha dado a esta orden. Repítela en un momento; el guardián sigue usándolo",
+    "Arx's gate keeps {n}: with an Arx account this order uses it; Enter goes on without it.":
+        "El gate de Arx guarda {n}: con una cuenta de Arx, esta orden lo usa; Intro sigue sin él.",
+    "kept by Arx's gate": "la guarda el gate de Arx",
+    "the bot token is kept by Arx's gate, which is not giving it now":
+        "el token del bot lo guarda el gate de Arx, que ahora no lo entrega",
 }

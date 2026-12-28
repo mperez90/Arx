@@ -1943,14 +1943,24 @@ CREDS_DIR = "/etc/arx/witness-credentials"
 
 def _write_creds() -> bool:
     """Solo lo que el testigo necesita para avisarte: los canales (Telegram, webhook) y el idioma. Nunca las llaves de
-    API, la licencia ni el hash de tu palabra (revisión de seguridad de la fase 3)."""
-    cfg, sec = config.load_config() or {}, config.load_secrets() or {}
-    if not (cfg.get("notify") or sec.get("telegram_bot_token")):
+    API, la licencia ni el hash de tu palabra (revisión de seguridad de la fase 3). El token del bot, si lo guarda el gate
+    de este servidor, con una cuenta; sin ella se queda el que el testigo ya tuviera."""
+    from arx import notify
+    from arx.modules import destkeys
+    cfg = config.load_config() or {}
+    ready = destkeys.account_for("operate", "witness install", [notify.BOT_TOKEN])
+    token = notify.bot_token()
+    if not ready:
+        print(tr("⚠ Arx's gate keeps the bot's token and it was not given to the witness: it goes on with the one it had, "
+                 "if any. Repeat with an Arx account:  sudo arx witness install"))
+    if not (cfg.get("notify") or token):
         return False
     os.makedirs(CREDS_DIR, mode=0o700, exist_ok=True)
-    for name, data in (("config.json", {k: cfg[k] for k in ("notify", "language") if k in cfg}),
-                       ("secrets.json", {k: sec[k] for k in ("telegram_bot_token",) if k in sec})):
-        config.write_file(os.path.join(CREDS_DIR, name), json.dumps(data))
+    config.write_file(os.path.join(CREDS_DIR, "config.json"),
+                      json.dumps({k: cfg[k] for k in ("notify", "language") if k in cfg}))
+    path = os.path.join(CREDS_DIR, "secrets.json")
+    if ready or not os.path.exists(path):
+        config.write_file(path, json.dumps({"telegram_bot_token": token} if token else {}))
     return True
 
 

@@ -1066,6 +1066,8 @@ def cli(args: list[str]) -> int:
                          "«configure»."))
                 return 1
             gatesign.set_auth(creds.gate)
+        from arx.modules import destkeys
+        destkeys.account_for("configure", "network sync", destkeys.ai_entries(cfg), optional=True)
         if _running.is_set():
             return 0
         _running.set()

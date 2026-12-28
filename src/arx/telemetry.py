@@ -194,6 +194,7 @@ def _kinds(days: int, now: float | None = None) -> dict:
 
 
 def _health(days: int, now: float | None = None) -> dict:
+    from arx import notify
     from arx.modules import metrics
 
     since = (time.time() if now is None else now) - days * 86400
@@ -213,7 +214,10 @@ def _health(days: int, now: float | None = None) -> dict:
         if kind == "notify_result" and isinstance(e.get("results"), dict):
             for ch, r in e["results"].items():
                 d = delivery.setdefault(str(ch), {"ok": 0, "failed": 0})
-                d["ok" if r == "ok" else "failed"] += 1
+                if r == notify.WAITING:         # guardado hasta que el gate dé el token: ni salió ni falló
+                    d["waiting"] = d.get("waiting", 0) + 1
+                else:
+                    d["ok" if r == "ok" else "failed"] += 1
     return {**out, "restart_state": restarts, "alert_delivery": delivery}
 
 

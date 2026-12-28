@@ -208,7 +208,7 @@ def upgrade_notice(cfg: dict | None = None) -> str | None:
     if not notify.channels(cfg):
         return None
     res = notify.send(text, cfg) or {}
-    if isinstance(res, dict) and not any(v == "ok" for v in res.values()):
+    if isinstance(res, dict) and not notify.taken(res):
         return None      # verificación: ningún canal lo tomó; se intenta en el barrido siguiente
     mark_told()
     return text

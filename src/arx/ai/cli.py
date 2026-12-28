@@ -111,7 +111,7 @@ def status(cfg: dict) -> int:
         print(tr("  models         triage {t} · decision {d}", t=", ".join(f"{p}/{tri.model_for(p)}" for p in provs),
                  d=", ".join(f"{p}/{dec.model_for(p)}" for p in provs)))
     print(tr("  keys           {v}  (arx ai key set <provider>)",
-             v=" · ".join(f"{p} {'✓' if config.get_api_key(p) else '—'}" for p, _ in KEY_PROVIDERS)))
+             v=" · ".join(f"{p} {'✓' if config.has_api_key(p) else '—'}" for p, _ in KEY_PROVIDERS)))
     from arx.ai import health   # B106
     for prov, st in health.failing(cfg):
         print(tr("  provider       ✗ {v}", v=health.describe(prov, st)))
@@ -376,12 +376,12 @@ def key_set(cfg: dict, prov: str, model: str | None, from_stdin: bool, test: boo
         print(tr("That does not look like an API key. Nothing changed."))
         return 1
     from arx import accounts
-    from arx.modules import setup
+    from arx.modules import destkeys, setup
     # la cuenta, antes de escribir nada (también la llave): a quién se le mandan los incidentes es suyo
     if accounts.authorize("configure", f"ai key set {prov}") is None:
         return 1
     sec = config.load_secrets() or {}
-    old_key = sec.get(prov)
+    old_key = destkeys.known(f"ai.{prov}", sec)
     prev = dict(cfg.get("providers") or {})
     providers = {**prev, prov: model or prev.get(prov) or dict(KEY_PROVIDERS)[prov]}
     order = [p for p in (cfg.get("fallback_order") or list(prev)) if p in providers]
@@ -413,7 +413,6 @@ def key_remove(cfg: dict, prov: str) -> int:
     if accounts.authorize("configure", f"ai key remove {prov}") is None:
         return 1
     sec = config.load_secrets() or {}
-    had = prov in sec
     providers = {p: m for p, m in (cfg.get("providers") or {}).items() if p != prov}
     order = [p for p in (cfg.get("fallback_order") or []) if p != prov]
     ai = dict(cfg.get("ai") or {})
@@ -423,9 +422,10 @@ def key_remove(cfg: dict, prov: str) -> int:
     if not _saved({**cfg, "providers": providers, "fallback_order": order, "ai": ai}, f"ai key remove {prov}",
                   asked=True):
         return 1
+    from arx.modules import destkeys
+    had = destkeys.drop(sec, prov)
     if had:
-        sec.pop(prov, None)
-        config.save_secrets(sec)
+        destkeys.save(sec)
     print(tr("✓ {prov} removed", prov=prov) if had or prov in (cfg.get("providers") or {}) else
           tr("{prov} was not configured", prov=prov))
     if not providers:
@@ -438,9 +438,12 @@ def key_test(cfg: dict, prov: str | None) -> int:
     if not provs:
         print(tr("  no model configured: the deterministic layer defends on its own. Run:  arx setup"))
         return 1
+    from arx.modules import destkeys
+    if not destkeys.account_for("operate", "ai test", destkeys.ai_entries({"fallback_order": provs})):
+        return 1
     bad = 0
     for p in provs:
-        if not config.get_api_key(p) and p != "local":
+        if not config.has_api_key(p) and p != "local":
             print(tr("✗ {prov}: no key", prov=p))
             bad += 1
             continue
@@ -532,6 +535,9 @@ def pending_cmd(cfg: dict, sub: str, rid: str | None, option: str | None) -> int
         from arx.modules import guard as _guard
         if not cfg.get("providers"):
             print(tr("No model configured: arx ai key set <provider>"))
+            return 1
+        from arx.modules import destkeys
+        if not destkeys.account_for("operate", "ai pending run", destkeys.ai_entries(cfg)):
             return 1
         got = pendings.run_once(cfg, baseline.load())
         done = pendings.apply_queued(cfg, enforce=_guard.mode_seen() is not False)

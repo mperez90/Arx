@@ -1091,6 +1091,9 @@ def run_cli(fmt: str = "text", output: str | None = None, ai: bool = True, momen
     if not _is_root():
         print(tr("arx report needs root (it reads every process, /etc/shadow, the kernel and every account)"))
         return 2
+    if ai and _ai_configured():
+        from arx.modules import destkeys
+        destkeys.account_for("operate", "report", destkeys.ai_entries(config.load_config()), optional=True)
     if fmt == "text" and output is None:
         print(tr("▸ Arx is reviewing this server (it changes nothing; it takes a minute)…"), flush=True)
     rep = build(moment=moment, ai=ai and _ai_configured())

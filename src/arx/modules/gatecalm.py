@@ -19,7 +19,7 @@ from arx.modules import selfprofile, statsig, sweepwatch, vitals
 CALM_S = 20.0           # con todo igual, cada cuánto se da la vuelta entera
 # lo que solo pregunta: contestarlo no cambia nada de lo que mira la vuelta. units_state llega cada minuto y va a sus
 # hilos: lo que de ahí le toca a la vuelta es la señal «known», y lo que se guarda, la de los ficheros
-ONLY_ASKS = frozenset({"status", "windows", "names", "grant_check", "permit_check", "secrets_state", "dest_check",
+ONLY_ASKS = frozenset({"status", "windows", "names", "grant_check", "permit_check", "secrets_state", "dest_check", "dest_get",
                        "work_list", "bind_owner", "dns_asked", "config", "config_gen", "lineage", "units_state",
                        "version_drops"})
 

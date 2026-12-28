@@ -300,15 +300,18 @@ def enabled(cfg: dict | None = None) -> bool:
     n = cfg.get("notify") or {}
     sec = config.load_secrets()
     from arx import notify
-    # S6: con el token que avaló una cuenta (si no, el lector no llama a la API con uno vacío)
+    # S6: con el token que avaló una cuenta (si no, el lector no llama a la API con uno vacío). 0.1.3: también si lo
+    # guarda el gate y ahora no lo da: el lector espera a que lo dé
     return bool(n.get("telegram_interactive") and n.get("telegram_chat_id")
-                and (sec.get("telegram_totp") or accounts.exist()) and notify.bot_token())
+                and (sec.get("telegram_totp") or accounts.exist()) and (notify.bot_token() or notify.token_waits()))
 
 
 def _api(cfg: dict, method: str, payload: dict, post=_post, timeout: int = 15) -> dict:
     base = (cfg.get("notify") or {}).get("telegram_api") or API
     from arx import notify
     token = notify.bot_token() or ""
+    if not token and notify.token_waits():
+        raise OSError(tr("the bot token is kept by Arx's gate, which is not giving it now"))
     return post(f"{base}/bot{token}/{method}", payload, timeout=timeout)
 
 
@@ -1005,7 +1008,7 @@ _read_by_other: dict = {"at": [], "clean": [], "webhook": False, "started": None
 
 def _token_mark() -> str:
     """Una huella corta del token, para saber si ya se cambió (nunca el token)."""
-    return hashlib.sha256(b"arx-bot:" + str(config.load_secrets().get("telegram_bot_token") or "").encode()).hexdigest()[:10]
+    return hashlib.sha256(b"arx-bot:" + (notify.bot_token() or "").encode()).hexdigest()[:10]
 
 
 def _seen_at(wall: float) -> dict:
@@ -1044,7 +1047,7 @@ def shared_token(now: float | None = None) -> dict | None:
     """{since, webhook} si otro lee los mensajes del bot con el token que hay ahora; None si no, o si ya se cambió."""
     st = _load().get("read_by_other")
     now = time.time() if now is None else now
-    return st if isinstance(st, dict) and st.get("token") == _token_mark() \
+    return st if isinstance(st, dict) and (st.get("token") == _token_mark() or notify.token_waits()) \
         and _ago(st, now) < SHARED_KEEP_S else None
 
 
@@ -1146,6 +1149,9 @@ def loop(cfg: dict) -> None:
         pass
     while True:
         try:
+            if notify.token_waits() and not notify.bot_token():   # lo guarda el gate: se le vuelve a pedir en un momento
+                time.sleep(3)
+                continue
             poll_once(cfg)
             fails = 0
             note_poll("ok")

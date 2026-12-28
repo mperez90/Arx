@@ -443,6 +443,7 @@ if [ "$1" = "remove" ] || [ "$1" = "purge" ]; then
       done
       systemctl list-units --type=scope --all --plain --no-legend 2>/dev/null \
         | awk '$1 ~ /^arx-maint-.*\.scope$/ {print $1}' | xargs -r systemctl stop 2>/dev/null || true
+      systemctl stop arx-down.service 2>/dev/null || true
       rm -f /etc/systemd/system/arx.service /etc/systemd/system/arx-firewall.service \
         /etc/systemd/system/arx-down.service /etc/systemd/system/arx-revive.service \
         /etc/systemd/system/arx-revive.timer /etc/systemd/system/arx-maintenance.slice /etc/systemd/system/arx.slice \

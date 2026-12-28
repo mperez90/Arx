@@ -210,7 +210,7 @@ def down(cfg: dict | None, now: float | None = None) -> dict | None:   # `now`: 
     se ha probado, no se afirma nada (None): no se da por caído lo que no se ha visto fallar."""
     cfg = cfg if cfg is not None else (config.load_config() or {})
     provs = [p for p in (cfg.get("fallback_order") or list(cfg.get("providers") or {}))
-             if p == "local" or config.get_api_key(p)]   # sin clave no se le llama nunca: no cuenta ni a favor ni en contra
+             if p == "local" or config.has_api_key(p)]   # sin clave no se le llama nunca: no cuenta ni a favor ni en contra
     if not provs:
         return None
     data = load()

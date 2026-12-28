@@ -448,9 +448,12 @@ def cmd_notify(args: argparse.Namespace) -> int:
     if not chans:
         print(tr("No alert channels configured. Run:  arx setup  (step 6)"))
         return 1
+    from arx.modules import destkeys
+    if "telegram" in chans and not destkeys.account_for("operate", "notify test", [notify.BOT_TOKEN]):
+        return 1
     res = notify.send(tr("Alert test: if you can read this, Arx can reach you. ✓"))
     for ch, r in res.items():
-        print(f"  {ch:<9} {r}")
+        print(f"  {ch:<9} " + (tr("kept: the guardian sends it") if r == notify.WAITING else r))
     return 0 if all(r == "ok" for r in res.values()) else 1
 
 
@@ -1301,8 +1304,14 @@ def cmd_verify_disk(args: argparse.Namespace) -> int:
 
 
 def cmd_doctor(args: argparse.Namespace) -> int:
-    from arx.modules import doctor
-    return doctor.run(as_json=args.json, model=args.model, send_test=args.send_test, network=args.network)
+    from arx import config, notify
+    from arx.modules import destkeys, doctor
+    want = [*(destkeys.ai_entries(config.load_config()) if args.model else []), *([notify.BOT_TOKEN] if args.send_test else [])]
+    if want:   # una sola cuenta para lo que esta orden prueba de verdad
+        action = ("doctor model send-test" if args.model else "doctor send-test") if args.send_test else "doctor model"
+        destkeys.account_for("operate", action, want, optional=True)
+    return doctor.run(as_json=args.json, model=args.model, send_test=args.send_test, network=args.network,
+                      **({"no_key": True} if args.model and destkeys.none_usable(config.load_config()) else {}))
 
 
 def cmd_fleet(args: argparse.Namespace) -> int:

@@ -1147,7 +1147,7 @@ sudo arx service uninstall
 | `arx.service` | the guardian (`arx guard`), hardened, restarted on failure |
 | `arx-firewall.service` | puts Arx's containment back in the kernel early at boot |
 | `arx-dnsearly.service` | listens to the DNS answers this host receives from boot, before the network comes up, for the guardian |
-| `arx-down.service` | reports Arx's real restart state when it fails |
+| `arx-down.service` | reports Arx's real restart state when it fails; if the alert has to wait for the gate or the network, it is tried again for up to 30 minutes, and after that the guardian sends it when it is back; it ends at once if you stop Arx |
 | `arx-revive.timer` | every 15 minutes, starts Arx again if it is down after a failure |
 | `arx-maintenance.slice` | apt and dpkg checks run here, outside the guardian's memory |
 
@@ -1903,7 +1903,20 @@ takes it, and then Arx removes it from there. For what is critical, a key (`arx 
 code. To go back to a version before 0.1.2 (`arx authorize-upgrade --to …`), your account's permit leaves that account's
 secret in `/etc/arx/secrets.json` right before the downgrade, and stores its key so that version can check it: with it
 you sign in to that version, and from there you enroll the other accounts again. If `/etc` is kept in a repository
-(etckeeper), exclude `arx/secrets.json`. A backup or antivirus tool that walks `/var/lib` (restic, borg, rsnapshot,
+(etckeeper), exclude `arx/secrets.json`.
+
+The gate keeps the **keys and tokens of the destinations** too (the AI providers', the Telegram bot's, the exports', the
+threat lists'), in that same file. With self-protection on, the bpf LSM active and an Arx account, it takes the ones an
+account set and Arx removes them from `/etc/arx/secrets.json` once the gate has them on disk; you do nothing. The gate
+gives them to Arx's guardian and to an order that uses them (`arx guard --chat`, `arx ai test`, `arx notify test`, `arx export
+test`…) after asking for your Arx account. You set or change one with the usual commands (`arx ai key set`, `arx setup`,
+`arx export add`); one written into the file by hand is not used until you accept it (`sudo arx protect adopt`), and Arx
+goes on with the one it had. If the gate stops, the guardian goes on with what it has in memory; if the guardian starts
+without it, the alerts wait and go out as soon as the gate is back; the alert that the guardian is down does the same. With a permit to go back to an earlier version or to
+remove Arx, or when you turn self-protection off, they return to `/etc/arx/secrets.json`. Keys given in environment
+variables work as before. `arx protect status` and `arx doctor` say who keeps them.
+
+A backup or antivirus tool that walks `/var/lib` (restic, borg, rsnapshot,
 clamscan, AIDE…) runs into that file. The kernel always refuses it; the alert depends on which program it is, and a
 Python, Perl or shell program is its script and the package that installed it, not the interpreter:
 
@@ -4953,7 +4966,7 @@ BotFather with `/deletebot` if you no longer need it.
 | Path | What |
 |---|---|
 | `/etc/arx/config.json` | configuration (0600) |
-| `/etc/arx/secrets.json` | model keys, bot token, local keys (0600); an account's authenticator key only until the gate holds it |
+| `/etc/arx/secrets.json` | model keys, bot token, local keys (0600); an account's authenticator key, and with self-protection on the destinations' keys and tokens, only until the gate holds them |
 | `/var/lib/arx/gate-totp.json` | the accounts' authenticator keys, the gate's (0600; with the bpf LSM, only the gate opens it; encrypted with a key sealed by the TPM where there is one) |
 | `/sys/fs/bpf/arx-sec-*` | that file's guard in the kernel, pinned (it goes at reboot, when self-protection is turned off, or when Arx is removed) |
 | `/var/lib/arx/baseline.json` | the baseline |

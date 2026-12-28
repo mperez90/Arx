@@ -3,7 +3,7 @@
 Sin alertas, "Arx te avisa a las 3 a.m." sería un print en un log. Este módulo manda los
 hallazgos NUEVOS (no cada barrido) por los canales que el operador configuró en el setup:
 
-  · Telegram: bot token (secrets.json → `telegram_bot_token`) + chat_id (config). Para gobernar
+  · Telegram: bot token (`telegram_bot_token`, de secrets.json o del gate) + chat_id (config). Para gobernar
     Arx desde el chat (modules/telegram.py) el bot debe ser solo suyo: Telegram solo deja a un
     programa leer sus mensajes.
   · Webhook: POST JSON {"source": "arx", "host", "text"} a la URL configurada
@@ -14,6 +14,7 @@ detiene la defensa. Transporte inyectable para test (sin red).
 """
 from __future__ import annotations
 
+import http.client
 import json
 import socket
 import time
@@ -25,6 +26,8 @@ from arx import __version__, config, redact
 from arx.i18n import tr
 from arx.statelock import serialized
 
+BOT_TOKEN = "notify.telegram_bot_token"
+WAITING = "waiting"      # el resultado de un canal cuyo aviso quedó guardado: lo envía el guardián (flush_waiting)
 SEV_RANK = {"crit": 0, "high": 1, "med": 2, "low": 3, "info": 4}
 _ICON = {"crit": "🔴", "high": "🟠", "med": "🟡", "low": "⚪", "info": "⚪"}
 
@@ -48,18 +51,22 @@ def settings(cfg: dict | None = None) -> dict:
 
 
 def bot_token() -> str | None:
-    """El token del bot de Telegram, si es el que avaló una cuenta (selfprotect.dest_secret_ok); si no, ninguno."""
-    v = config.load_secrets().get("telegram_bot_token")
-    if not (isinstance(v, str) and v):
-        return None
-    from arx.modules import selfprotect
-    return v if selfprotect.dest_secret_ok("notify.telegram_bot_token", v) else None
+    """El token del bot de Telegram, si es el que avaló una cuenta (selfprotect.dest_secret_ok); si no, ninguno. Lo
+    guarda secrets.json o, con la autoprotección en marcha, el gate (destkeys)."""
+    from arx.modules import destkeys
+    return destkeys.get(BOT_TOKEN)
+
+
+def token_waits() -> bool:
+    """¿Hay token, pero lo guarda el gate y ahora no lo da? (se reinicia, o este proceso no es el guardián)"""
+    from arx.modules import destkeys
+    return destkeys.waiting(BOT_TOKEN, configured=True)
 
 
 def channels(cfg: dict | None = None) -> list[str]:
     n = settings(cfg)
     out = []
-    if n.get("telegram_chat_id") and bot_token():
+    if n.get("telegram_chat_id") and (bot_token() or token_waits()):
         out.append("telegram")
     if n.get("webhook_url"):
         out.append("webhook")
@@ -89,6 +96,13 @@ def muted(now: float | None = None) -> bool:
 
 
 RETRY_WAITS = (2, 5)  # VPS real: un «Connection reset by peer» suelto perdía la alerta (B42)
+
+
+def _passing(e: BaseException) -> bool:
+    """¿Es un fallo que se arregla repitiendo? La red, un 429 o un 5xx; otro 4xx (token o chat mal), no."""
+    if isinstance(e, urllib.error.HTTPError):
+        return e.code == 429 or e.code >= 500
+    return isinstance(e, (OSError, http.client.HTTPException)) and not isinstance(e, http.client.InvalidURL)
 
 
 def _deliver(fn, deadline: float | None = None) -> None:
@@ -141,8 +155,10 @@ def keyboard(offers: list[dict] | None, cfg: dict | None = None) -> dict | None:
 
 
 def send(text: str, cfg: dict | None = None, post=None, budget_s: float | None = None,
-         actions: list[dict] | None = None) -> dict:
-    """Envía `text` (redactado) por todos los canales. Devuelve {canal: ok|error}.
+         actions: list[dict] | None = None, only: str | None = None, keep: bool = False) -> dict:
+    """Envía `text` (redactado) por todos los canales. Devuelve {canal: ok|error|waiting}: «waiting», el token del bot
+    lo guarda el gate y ahora no lo da; el aviso queda guardado y lo envía el guardián. `only`: solo por ese canal.
+    `keep`: el de Telegram que falla por algo pasajero (_passing) se guarda igual.
 
     `budget_s` reparte el tiempo restante entre los canales pendientes; el transporte real recibe
     ese resto como timeout de socket. Así un canal lento no deja al siguiente sin intento ni al
@@ -156,14 +172,8 @@ def send(text: str, cfg: dict | None = None, post=None, budget_s: float | None =
     host = socket.gethostname()
     results: dict = {}
     failed_with: dict = {}
-    pending = channels(cfg)
+    pending = [ch for ch in channels(cfg) if only in (None, ch)]
     deadline = time.monotonic() + max(0.0, budget_s) if budget_s is not None else None
-    kb = None
-    if actions and "telegram" in pending:
-        try:  # E7: los botones son un extra; si no se pueden preparar, el aviso sale igual, sin ellos
-            kb = keyboard(actions, cfg)
-        except Exception:  # noqa: BLE001
-            kb = None
     for index, ch in enumerate(pending):
         channel_deadline = None
         if deadline is not None:
@@ -173,11 +183,19 @@ def send(text: str, cfg: dict | None = None, post=None, budget_s: float | None =
             if ch == "telegram":
                 token = bot_token()
                 if not token:
-                    raise KeyError("telegram_bot_token")
+                    if not token_waits():
+                        raise KeyError("telegram_bot_token")
+                    keep_waiting(text, actions)
+                    results[ch], failed_with[ch] = WAITING, WAITING
+                    continue
                 url = f"{n.get('telegram_api') or 'https://api.telegram.org'}/bot{token}/sendMessage"
                 from arx.modules import telegram as _tg   # el chat en vigor: el de un grupo que pasó a supergrupo
                 body = {"chat_id": _tg.chat_id({"notify": n}) or n["telegram_chat_id"], "text": f"🛡 Arx · {host}\n{text}",
                         "disable_web_page_preview": True}
+                try:  # E7: los botones son un extra; si no se pueden preparar, el aviso sale igual, sin ellos
+                    kb = keyboard(actions, cfg) if actions else None
+                except Exception:  # noqa: BLE001
+                    kb = None
                 if kb:
                     body["reply_markup"] = kb
             else:
@@ -210,14 +228,201 @@ def send(text: str, cfg: dict | None = None, post=None, budget_s: float | None =
                 bare = {k: v for k, v in body.items() if k != "reply_markup"}
                 _deliver(lambda: attempt(bare), channel_deadline)
             results[ch] = "ok"
-        except (urllib.error.URLError, TimeoutError, OSError, KeyError, ValueError) as e:
+        except (urllib.error.URLError, TimeoutError, OSError, KeyError, ValueError, http.client.HTTPException) as e:
             if isinstance(e, urllib.error.HTTPError):
                 e.close()
+            if keep and ch == "telegram" and _passing(e):
+                keep_waiting(text, actions)
+                results[ch], failed_with[ch] = WAITING, type(e).__name__
+                continue
             # el error puede contener la URL con el token del bot → redactar también
             results[ch] = redact.scrub(f"error: {e}")
             failed_with[ch] = type(e).__name__
     _record_results(results, failed_with)
     return results
+
+
+def taken(results) -> bool:
+    """¿Salió por algún canal, o quedó guardado para salir? (quien lo vuelve a intentar si no)"""
+    return isinstance(results, dict) and any(r in ("ok", WAITING) for r in results.values())
+
+
+# ── los que esperan ──────────────────────────────────────────────────────────
+# El token del bot lo guarda el gate. Mientras no lo da (se reinicia, o el aviso es de un proceso de Arx que no es el
+# guardián), el aviso queda aquí, ya redactado, y lo envía el guardián en cuanto lo tiene, diciendo desde cuándo esperaba.
+# El de la caída del guardián espera aquí también cuando lo que falla es la red (send(keep=True)).
+WAITING_MAX = 200
+WAITING_KEEP_S = 7 * 86400          # con Telegram ya sin configurar: lo que se guardan
+WAITING_PER_PASS = 10               # Telegram admite unos 20 mensajes por minuto en un grupo
+WAITING_RETRY_S = (30, 60, 300, 900)
+_flush_mem: dict = {"next": float("-inf"), "fails": 0}
+_unsaved: list = []                 # los que no cupieron en el disco (un proceso que sigue vivo los envía igual)
+_URGENT = ("🔴", "🚨")
+
+
+def _num(x, top: float = 1e9) -> float:
+    """Un número del fichero; 0 si no lo es o se sale."""
+    return x if isinstance(x, (int, float)) and not isinstance(x, bool) and 0 <= x <= top else 0
+
+
+def _waiting_path():
+    return config.state_dir() / "waiting-alerts.json"
+
+
+def _waiting_load() -> dict:
+    d = config.read_json(_waiting_path(), {})
+    items = d.get("items") if isinstance(d, dict) else None
+    return {"items": [e for e in items if isinstance(e, dict) and isinstance(e.get("text"), str)]
+            if isinstance(items, list) else [], "dropped": int(_num(d.get("dropped"))) if isinstance(items, list) else 0}
+
+
+@serialized("notify_waiting", soft=True)
+def keep_waiting(text: str, actions: list[dict] | None = None) -> None:
+    """Guarda un aviso ya redactado, con lo que ofrecían sus botones. El mismo texto no se repite: se cuenta. De más de
+    WAITING_MAX salen los más antiguos que no son críticos, y se dice cuántos."""
+    from arx import obstime
+    try:
+        acts = json.loads(json.dumps([a for a in actions or () if isinstance(a, dict)]))
+    except (TypeError, ValueError):
+        acts = []
+    cur = _waiting_load()
+    items = cur["items"]
+    same = next((e for e in items if e["text"] == text), None)
+    if same is not None:
+        same["n"] = max(1, int(_num(same.get("n")))) + 1
+        same["plazo"] = obstime.stamp(WAITING_KEEP_S)
+        if acts:
+            same["actions"] = acts
+    else:
+        items.append({"at": time.time(), "text": text, "plazo": obstime.stamp(WAITING_KEEP_S),
+                      **({"actions": acts} if acts else {})})
+    while len(items) > WAITING_MAX:
+        items.pop(next((i for i, e in enumerate(items) if not any(u in e["text"] for u in _URGENT)), 0))
+        cur["dropped"] += 1
+    try:
+        saved = config.write_json(_waiting_path(), cur, soft=True)
+    except OSError:
+        saved = False
+    if not saved and len(_unsaved) < WAITING_MAX and same is None:
+        _unsaved.append(items[-1])
+
+
+def waiting_count() -> int:
+    """Cuántos avisos esperan a salir por Telegram."""
+    return len({e["text"] for e in (*_waiting_load()["items"], *_unsaved)})
+
+
+def waiting_saved() -> bool:
+    """¿Están todos en el disco? (no: alguno solo lo tiene este proceso)"""
+    return not _unsaved
+
+
+@serialized("notify_waiting", soft=True)
+def _waiting_sent(texts: set, dropped: int, part: tuple | None = None) -> None:
+    """Los que ya salieron se quitan. `part` = (texto, i, n): salió la parte i de n de uno que no cabe en un mensaje; lo
+    que falle después sigue por la siguiente."""
+    from arx.modules import treeops
+    _unsaved[:] = [e for e in _unsaved if e["text"] not in texts]
+    cur = _waiting_load()
+    if part:
+        for e in (*cur["items"], *_unsaved):
+            if e["text"] == part[0]:
+                e["part"], e["of"] = part[1:]
+    left = [e for e in cur["items"] if e["text"] not in texts]
+    cur = {"items": left, "dropped": max(0, cur["dropped"] - dropped)}
+    try:
+        if not left and not cur["dropped"]:
+            treeops.remove(_waiting_path(), missing_ok=True)
+        else:
+            config.write_json(_waiting_path(), cur, soft=True)
+    except OSError:
+        config.write_json(_waiting_path(), cur, soft=True)
+
+
+def _pieces(text: str, room: int) -> list[str]:
+    """`text` en trozos de hasta `room`, cortado por líneas si se puede."""
+    out = []
+    while len(text) > room:
+        at = text.rfind("\n", room // 2, room + 1)
+        cut = at if at > 0 else room
+        out.append(text[:cut])
+        text = text[cut + (at > 0):]
+    return [*out, text]
+
+
+PART_HEAD = 80     # lo que se deja en cada parte para su cabecera: el corte no depende de ella, y así no cambia
+
+
+def _waiting_packs(items: list, dropped: int, room: int = 3600) -> list[tuple[str, set, tuple | None]]:
+    """Los avisos que esperan, juntados en mensajes que caben: [(texto, los que acaban en él, la parte que es)]. Uno que no
+    cabe va en varios (los que aún no salieron: _waiting_sent); uno con botones, en el suyo."""
+    out: list = []
+    body, mine = "", set()
+    for e in items:
+        n = max(1, int(_num(e.get("n"))))
+        top = f"⏳ {time.strftime('%Y-%m-%d %H:%M', time.gmtime(_num(e.get('at'), 253402300799)))} UTC" + \
+            (f" · ×{n}" if n > 1 else "")
+        one = top + "\n" + e["text"]
+        alone = len(one) > room or bool(e.get("actions"))
+        if body and (alone or len(body) + len(one) + 2 > room):
+            out.append((body, mine, None))
+            body, mine = "", set()
+        if len(one) > room:
+            parts = _pieces(e["text"], room - PART_HEAD)
+            of, gone = len(parts), int(_num(e.get("part"))) if _num(e.get("of")) == len(parts) else 0
+            out += [(f"{top} ({i}/{of})\n{p}", {e["text"]} if i == of else set(), None if i == of else (e["text"], i, of))
+                    for i, p in enumerate(parts, 1) if i > gone or i == of]
+        elif alone:
+            out.append((one, {e["text"]}, None))
+        else:
+            body, mine = (body + "\n\n" if body else "") + one, mine | {e["text"]}
+    if body:
+        out.append((body, mine, None))
+    if out:
+        head = tr("These alerts could not go out until now:")
+        if dropped:
+            head += " " + tr("({n} more did not fit; they are in  sudo arx history)", n=dropped)
+        out[0] = (head + "\n\n" + out[0][0], *out[0][1:])
+    return out
+
+
+def flush_waiting(cfg: dict | None = None, post=None, now: float | None = None, budget_s: float | None = None) -> int:
+    """En cada barrido del guardián: envía los que esperaban, si ya hay token. Cuántos salieron. Uno sale del
+    fichero cuando Telegram lo aceptó. `budget_s`: lo que puede tardar en total (el resto, a la vez siguiente)."""
+    end = None if budget_s is None else time.monotonic() + budget_s
+    if not _unsaved and not _waiting_path().exists() and not _waiting_load()["items"]:
+        return 0
+    now = time.monotonic() if now is None else now
+    if now < _flush_mem["next"]:
+        return 0
+    cur = _waiting_load()
+    known = {e["text"] for e in cur["items"]}
+    items = cur["items"] + [e for e in _unsaved if e["text"] not in known]
+    n = settings(cfg)
+    if not (n.get("telegram_chat_id") and bot_token()):
+        if not (n.get("telegram_chat_id") and token_waits()):   # sin Telegram: no hay por dónde; no se guardan siempre
+            from arx import obstime
+            over = [(e["text"], obstime.left(e.get("plazo"))) for e in items]
+            old = {text for text, s in over if s is not None and s <= 0}    # sin saber cuánto le queda, se guarda
+            if old:
+                _waiting_sent(old, cur["dropped"])
+        return 0
+    sent, dropped = 0, cur["dropped"]
+    offers = {e["text"]: e["actions"] for e in items if isinstance(e.get("actions"), list)}
+    for text, mine, part in _waiting_packs(items, dropped)[:WAITING_PER_PASS]:
+        room = 20.0 if end is None else min(20.0, end - time.monotonic())
+        if room < 1:
+            return sent
+        acts = [a for a in offers.get(next(iter(mine)), ()) if isinstance(a, dict)] if len(mine) == 1 else []
+        if send(text, cfg, post=post, budget_s=room, only="telegram",
+                **({"actions": acts} if acts else {})).get("telegram") != "ok":
+            _flush_mem["next"] = now + WAITING_RETRY_S[min(_flush_mem["fails"], len(WAITING_RETRY_S) - 1)]
+            _flush_mem["fails"] += 1
+            return sent
+        _waiting_sent(mine, dropped, part)
+        sent, dropped = sent + len(mine), 0
+    _flush_mem.update(next=float("-inf"), fails=0)
+    return sent
 
 
 # Los ids de chat de Telegram: un supergrupo es -100 y el id del canal (por debajo de -10¹²); un grupo básico, negativo

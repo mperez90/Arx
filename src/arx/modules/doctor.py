@@ -636,7 +636,7 @@ def check_model(c: dict) -> dict:
     if not providers:
         return _check("model", WARN, tr("no model configured: Arx works without one (it only loses the second opinion "
                                         "on new logins)"), tr("optional:  sudo arx setup"))
-    keyless = [p for p in providers if p != "local" and not config.get_api_key(p)]
+    keyless = [p for p in providers if p != "local" and not config.has_api_key(p)]
     total = int(cfg.get("llm_daily_budget", guard.LLM_DAILY_BUDGET))
     from arx import engine
     from arx.ai import usage
@@ -691,7 +691,9 @@ def check_model(c: dict) -> dict:
             status = _worst(status, WARN)
             fix = fix or tr("some verdicts did not come back valid: try  arx doctor --model  and check the provider")
     if c["opts"].get("model"):
-        result = _live_verdict(cfg)
+        result = _live_verdict(cfg) if not c["opts"].get("no_key") else {
+            "status": WARN, "detail": tr("live test not done: Arx's gate keeps the key and this order has no Arx account"),
+            "fix": tr("run it in a terminal with your Arx account:  sudo arx doctor --model")}
         parts.append(result["detail"])
         status = _worst(status, result["status"])
         fix = result["fix"] or fix
@@ -788,8 +790,10 @@ def check_alerts(c: dict) -> dict:
         fixes.append(telegram.allow_command("<id>", c["cfg"]))
     if c["opts"].get("send_test"):
         results = notify.send(tr("Arx doctor: test message. If you can read this, alerts reach you. ✓"), c["cfg"])
-        bad = {ch: r for ch, r in results.items() if r != "ok"}
-        parts.append(tr("test message: {r}", r=", ".join(f"{ch} {'ok' if ch not in bad else 'FAILED'}" for ch in results)))
+        bad = {ch: r for ch, r in results.items() if r not in ("ok", notify.WAITING)}
+        parts.append(tr("test message: {r}", r=", ".join(
+            f"{ch} {'FAILED' if ch in bad else 'ok' if r == 'ok' else tr('kept: the guardian sends it')}"
+            for ch, r in results.items())))
         if bad:
             status = WARN
             fixes.append(tr("a test message did not arrive: sudo arx setup (step 6)"))
@@ -1518,6 +1522,33 @@ def check_peer_identity(c: dict) -> dict:
     return _check("peer_identity", OK, tr("who is at the other end of each connection of the gate is checked") + note)
 
 
+def check_dest_keys(c: dict) -> dict:
+    """0.1.3: quién guarda las claves y los testigos de los destinos (IA, bot, exportaciones), y si algún aviso espera
+    al del bot. Solo nombres."""
+    from arx import notify
+    from arx.modules import destkeys, selfprotect
+    st = selfprotect.ask_gate({"op": "status"}) or {}
+    lost = destkeys.missing(st)
+    got = destkeys.where(st)
+    status, parts, fix = OK, [], ""
+    if got:
+        who, held, here = got
+        if held:
+            parts.append(tr("Arx's gate keeps the ones of {n}, out of /etc/arx/secrets.json", n=", ".join(held[:12])))
+        if who == "silent":
+            status, fix = WARN, tr("look at  sudo arx protect status  and  journalctl -u arx-gate")
+            parts.append(tr("the gate cannot give them now: the guardian goes on with what it has in memory"))
+        if here:
+            parts.append(tr("in /etc/arx/secrets.json (0600): {n}", n=", ".join(here[:12])))
+    if lost:
+        status, fix = WARN, tr("set it again with the usual command:  arx setup, arx ai key set, arx export add")
+        parts.append(tr("Arx's gate no longer has {n}: its file is missing or cannot be read", n=", ".join(lost[:12])))
+    if (n := notify.waiting_count()):
+        status, fix = WARN, fix or tr("look at  sudo arx protect status  and  journalctl -u arx-gate")
+        parts.append(tr("{n} alerts could not go out by Telegram yet: the guardian sends them as soon as it can", n=n))
+    return _check("dest_keys", status, "; ".join(parts) or tr("no keys or tokens of destinations"), fix)
+
+
 def check_gate_secrets(c: dict) -> dict:
     """0.1.2 (gatepin): el conjunto que guarda en el núcleo los secretos de los códigos de las cuentas, según el gate
     (status.secrets): con los programas de ahora, esperando a que se lo pasen, o con los de un gate anterior que aún no
@@ -1975,7 +2006,7 @@ def check_dnf5(c: dict) -> dict:
 
 
 CHECKS = (("version", check_version), ("service", check_service), ("gate_pin", check_gate_pin), ("gate_secrets", check_gate_secrets),
-          ("peer_identity", check_peer_identity), ("exec_watch", check_exec_watch),
+          ("dest_keys", check_dest_keys), ("peer_identity", check_peer_identity), ("exec_watch", check_exec_watch),
           ("file_watch", check_file_watch), ("vitals", check_vitals), ("auditd", check_auditd), ("maintenance", check_maintenance),
           ("baseline", check_baseline), ("self", check_self), ("model", check_model), ("alerts", check_alerts),
           ("accounts", check_accounts), ("tpm_half", check_tpm_half), ("boot", check_boot),
@@ -2026,11 +2057,11 @@ def _wait(threads: list, deadline: float, answered) -> None:
         next(t for t in threads if t.is_alive() or t is threads[-1]).join(0.1)
 
 
-def run_checks(model: bool = False, send_test: bool = False, network: bool = False) -> list[dict]:
+def run_checks(model: bool = False, send_test: bool = False, network: bool = False, no_key: bool = False) -> list[dict]:
     """Todas las comprobaciones, en orden y a la vez, con un plazo total (más largo en un host ocupado). Ninguna tumba a las demás: una que falla al
     ejecutarse es un ⚠, y una que no contesta a tiempo es un ⚠ «sin respuesta» (no se espera a la colgada)."""
     ctx = {"cfg": config.load_config() or {}, "now": _now(),
-           "opts": {"model": model, "send_test": send_test, "network": network}}
+           "opts": {"model": model, "send_test": send_test, "network": network, "no_key": no_key}}
     results: dict[str, dict] = {}
 
     def work(id_: str, fn) -> None:
@@ -2077,8 +2108,9 @@ def render(checks: list[dict], color: bool = False) -> str:
     return "\n".join(lines) + "\n"
 
 
-def run(as_json: bool = False, model: bool = False, send_test: bool = False, network: bool = False) -> int:
-    checks = run_checks(model=model, send_test=send_test, network=network)
+def run(as_json: bool = False, model: bool = False, send_test: bool = False, network: bool = False,
+        no_key: bool = False) -> int:
+    checks = run_checks(model=model, send_test=send_test, network=network, no_key=no_key)
     if as_json:
         print(json.dumps({"checks": checks, "summary": summary(checks)}, ensure_ascii=False, indent=1))
     else:

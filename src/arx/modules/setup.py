@@ -180,9 +180,12 @@ def show() -> int:
     print(f"  lang           {lang()}")
     print(f"  dir            {config.config_dir()}")
     print(tr("  fallback order {v}", v=' → '.join(cfg.get('fallback_order', [])) or tr("(none)")))
+    from arx.modules import destkeys
+    kept = [p for p in cfg.get("providers", {}) if config.has_api_key(p) and not config.load_secrets().get(p)
+            and not os.environ.get(f"ARX_{p.upper()}_API_KEY")]
     for prov, model in cfg.get("providers", {}).items():
         print(tr("  {prov:<12} model {model}  ·  key {v}",
-                 prov=prov, model=model, v=config.redact(config.get_api_key(prov))))
+                 prov=prov, model=model, v=tr("kept by Arx's gate") if prov in kept else config.redact(config.get_api_key(prov))))
     print(tr("  auth word      {v}",
              v=tr("configured") if cfg.get('auth_word') else tr("NOT configured")))
     print(tr("  scope          {scope}", scope=cfg.get('scope', tr("(the whole host)"))))
@@ -197,7 +200,7 @@ def show() -> int:
              soft=tr("{n} tokens/day", n=ai["soft_budget_tokens"]) if ai.get("soft_budget_tokens") else tr("none"),
              hard=ai_usage.money(ai_usage.hard_caps(cfg)["usd"])))
     n = cfg.get("notify") or {}
-    tg = tr("yes") if n.get("telegram_chat_id") and config.load_secrets().get("telegram_bot_token") else "no"
+    tg = tr("yes") if n.get("telegram_chat_id") and destkeys.known("notify.telegram_bot_token") else "no"
     print(tr("  alerts         telegram {tg} · webhook {v} · from sev {min_sev}",
              tg=tg, v=tr("yes") if n.get('webhook_url') else 'no', min_sev=n.get('min_sev', 'high')))
     print(tr("  chat control   {v}",
@@ -420,6 +423,7 @@ def _set_life(way: str) -> None:
 def _run() -> int:
 
     cfg = config.load_config_disk()
+    from arx.modules import destkeys
     store = config.load_secrets()
     start_secrets = copy.deepcopy(store)   # para saber al final qué cambió el asistente (07-#3)
     chosen = _ask("Language / Idioma (en/es)", cfg.get("lang") or lang(), key="lang").lower()
@@ -453,7 +457,7 @@ def _run() -> int:
         key = _ask_secret(tr("   API key for {prov} (empty = skip)", prov=prov), key=f"{prov}_key")
         if key:
             store[prov] = key
-        if key or prov in store:
+        if key or prov in store or destkeys.known(f"ai.{prov}", store):
             providers[prov] = _ask(tr("   Model for {prov}", prov=prov), default_model, key=f"{prov}_model")
     if not providers:
         print(tr("   No providers: Arx defends exactly the same. What would need the model to judge waits for you, and "
@@ -570,7 +574,7 @@ def _run() -> int:
         else:
             print(tr("   ⚠ Could not check that token now (is it right? is there a connection?). "
                      "Saving it anyway."))
-    if tg_token or store.get("telegram_bot_token"):
+    if tg_token or destkeys.known("notify.telegram_bot_token", store):
         notify_cfg["telegram_chat_id"] = _ask(tr("   Telegram chat_id to alert"),
                                               notify_cfg.get("telegram_chat_id"), key="telegram_chat_id")
         interactive = _ask(tr("   Control Arx from that chat? (query, and authorize with a "

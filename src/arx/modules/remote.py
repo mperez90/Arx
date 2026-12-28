@@ -324,7 +324,7 @@ def tell_new_networks(cfg: dict) -> str | None:
                 name=v.get("name") or did, id=did, net=net, ip=v.get("ip"),
                 at=time.strftime("%Y-%m-%d %H:%M", time.gmtime(float(v.get("at") or 0)))) for did, net, v in waiting]
     text = "\n".join(lines)
-    if "ok" not in notify.send(text, cfg, budget_s=20).values():
+    if not notify.taken(notify.send(text, cfg, budget_s=20)):
         return None                    # no salió por ninguno: otra vez en la próxima vuelta
     for _did, _net, v in waiting:
         v["told"] = True

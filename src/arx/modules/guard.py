@@ -2620,6 +2620,9 @@ def _chat(cfg: dict) -> int:
     if not eng.providers_in_order():
         print(tr("The chat needs an LLM provider. Run:  arx setup"))
         return 1
+    from arx.modules import destkeys
+    if not destkeys.account_for("operate", "chat", destkeys.ai_entries(cfg)):
+        return 1
     print(tr("Arx · chat  (type 'exit' to finish)"))
     history: list[dict] = []
     while True:
@@ -3024,7 +3027,7 @@ class SlowLayer:
                 return
             st["at"] = now
             r = notify.send(tr("⚠ Arx cannot check its configuration: look at  sudo arx doctor"), ncfg)
-            st["told"] = st["told"] or any(v == "ok" for v in r.values())
+            st["told"] = st["told"] or notify.taken(r)
             return
         if st["logged"]:
             print(tr("✓ Arx can check its configuration again: what waited goes out now"), flush=True)
@@ -3191,6 +3194,7 @@ class SlowLayer:
                        and not o.get("learned") and not o.get("windowed")]   # 0.1.3: C goes into its window's summary
         _quietly(self._held_notice, None)   # sin nada avalado: un aviso fijo, y lo demás espera
         self._flush_deferred()  # cada barrido, aunque no haya lote nuevo (M7)
+        _quietly(lambda: notify.flush_waiting(self.cfg), None)   # 0.1.3: los que esperaban al token del bot
         assessment, fresh, errors = None, [], []
         while True:  # lo que el hilo del modelo terminó desde el barrido anterior, cada lote una vez y en su orden
             try:

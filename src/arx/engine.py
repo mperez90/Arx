@@ -593,6 +593,12 @@ class Engine:
                 pass
         return resp
 
+    def _no_key(self, prov: str) -> str:
+        from arx.modules import destkeys
+        if self.model_for(prov) and destkeys.waiting(f"ai.{prov}"):
+            return tr("{prov}: Arx's gate keeps its key and is not giving it to this order now", prov=prov)
+        return tr("{prov}: no key or model", prov=prov)
+
     def ask(self, messages: list[dict], system: str | None = None) -> tuple[str, str]:
         """Devuelve (respuesta, proveedor_usado). Lanza ProviderError si todos fallan."""
         errors: list[str] = []
@@ -600,7 +606,7 @@ class Engine:
             key = config.get_api_key(prov) or ("" if prov == "local" else None)  # un servidor local puede no pedir clave
             model = self.model_for(prov)
             if key is None or not model:
-                errors.append(tr("{prov}: no key or model", prov=prov))
+                errors.append(self._no_key(prov))
                 continue
             try:
                 url, headers, payload = _build(prov, key, model, system, messages, self.max_tokens, self.cfg, self.role)
@@ -631,7 +637,7 @@ class Engine:
             key = config.get_api_key(prov) or ("" if prov == "local" else None)
             model = self.model_for(prov)
             if key is None or not model:
-                errors.append(tr("{prov}: no key or model", prov=prov))
+                errors.append(self._no_key(prov))
                 continue
             try:
                 obj, how = self._json_from(prov, key, model, system, messages, schema, name, tokens)

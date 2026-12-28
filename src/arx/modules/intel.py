@@ -60,17 +60,16 @@ _done = threading.Condition()
 def settings(cfg: dict | None = None) -> dict:
     cfg = config.load_config() if cfg is None else cfg
     a = ((cfg.get("intel") or {}).get("abuseipdb") or {}) if isinstance(cfg.get("intel"), dict) else {}
-    return {"enabled": bool(key()) and not a.get("off"), "report": bool(a.get("report")),
+    from arx.modules import destkeys
+    return {"enabled": bool(key() or destkeys.waiting("intel.abuseipdb")) and not a.get("off"),
+            "report": bool(a.get("report")),
             "daily_checks": int(a.get("daily_checks") or DAILY_CHECKS)}
 
 
 def key() -> str | None:
     """La llave de AbuseIPDB, si es la que avaló una cuenta (selfprotect.dest_secret_ok); si no, ninguna."""
-    v = config.load_secrets().get(SECRET)
-    if not (isinstance(v, str) and v):
-        return None
-    from arx.modules import selfprotect
-    return v if selfprotect.dest_secret_ok("intel.abuseipdb", v) else None
+    from arx.modules import destkeys
+    return destkeys.get("intel.abuseipdb")
 
 
 def public_ip(ip) -> str | None:
@@ -182,13 +181,16 @@ def cached(ip: str, now: float | None = None) -> dict | None:
 
 def _http(method: str, path: str, params: dict) -> dict:
     data = None
+    have = key()
+    if not have:            # la guarda el gate y ahora no la da: sin ella no se pregunta
+        raise OSError("the AbuseIPDB key is not available")
     url = f"{API}/{path}"
     if method == "GET":
         url += "?" + urllib.parse.urlencode(params)
     else:
         data = urllib.parse.urlencode(params, doseq=False).encode()
     req = urllib.request.Request(url, data=data, method=method, headers={
-        "Key": key() or "", "Accept": "application/json", "User-Agent": f"arx/{__version__}"})
+        "Key": have, "Accept": "application/json", "User-Agent": f"arx/{__version__}"})
     with urllib.request.urlopen(req, timeout=TIMEOUT_S) as r:  # noqa: S310 (URL fija, https)
         return json.loads(r.read(256 * 1024) or b"{}")
 

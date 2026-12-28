@@ -1169,7 +1169,7 @@ sudo arx service uninstall
 | `arx.service` | el guardián (`arx guard`), endurecido, reiniciado si falla |
 | `arx-firewall.service` | repone la contención de Arx en el kernel al principio del arranque |
 | `arx-dnsearly.service` | escucha las respuestas DNS que recibe este host desde el arranque, antes de que haya red, para el guardián |
-| `arx-down.service` | informa del estado real de reinicio de Arx cuando falla |
+| `arx-down.service` | informa del estado real de reinicio de Arx cuando falla; si el aviso tiene que esperar al gate o a la red, se reintenta durante 30 minutos como mucho, y después lo envía el guardián cuando vuelve; acaba en cuanto paras Arx |
 | `arx-revive.timer` | cada 15 minutos, vuelve a arrancar Arx si quedó caído tras un fallo |
 | `arx-maintenance.slice` | aquí corren las comprobaciones con apt y dpkg, fuera de la memoria del guardián |
 
@@ -1918,7 +1918,20 @@ toma el gate, y entonces Arx la quita de ahí. Para lo crítico, una llave (`arx
 código. Para volver a una versión anterior a 0.1.2 (`arx authorize-upgrade --to …`), el permiso de tu cuenta deja en
 `/etc/arx/secrets.json`, justo antes de la bajada, el secreto de esa cuenta, y guarda su clave de forma que esa versión
 la compruebe: con ella entras en esa versión, y desde ella das de alta de nuevo a las demás cuentas. Si `/etc` va en un
-repositorio (etckeeper), excluye `arx/secrets.json`. Una herramienta de copias o un antivirus que recorre `/var/lib`
+repositorio (etckeeper), excluye `arx/secrets.json`.
+
+El gate guarda también las **claves y los tokens de los destinos** (los de los proveedores de IA, el del bot de Telegram,
+los de las exportaciones y los de las listas de amenazas), en ese mismo fichero. Con la autoprotección puesta, el LSM bpf
+activo y una cuenta de Arx, toma los que puso una cuenta, y Arx los quita de `/etc/arx/secrets.json` cuando el gate ya los
+tiene en el disco; tú no haces nada. El gate se los da al guardián de Arx y a una orden que los use (`arx guard --chat`, `arx ai
+test`, `arx notify test`, `arx export test`…) después de pedirte tu cuenta de Arx. Los pones o cambias con las órdenes de
+siempre (`arx ai key set`, `arx setup`, `arx export add`); uno escrito a mano en el fichero no se usa hasta que lo aceptes
+(`sudo arx protect adopt`), y Arx sigue con el que tenía. Si el gate se para, el guardián sigue con lo que tiene en
+memoria; si el guardián arranca sin él, los avisos esperan y salen en cuanto el gate vuelve; el aviso de que el guardián cayó hace lo mismo. Con un permiso para volver a
+una versión anterior o para quitar Arx, o al apagar la autoprotección, vuelven a `/etc/arx/secrets.json`. Las claves dadas
+en variables de entorno funcionan como antes. `arx protect status` y `arx doctor` dicen quién los guarda.
+
+Una herramienta de copias o un antivirus que recorre `/var/lib`
 (restic, borg, rsnapshot, clamscan, AIDE…) tropieza con ese fichero. El núcleo se lo niega siempre; el aviso depende de
 qué programa es, y un programa de Python, Perl o shell es su guion y el paquete que lo instaló, no el intérprete:
 
@@ -5031,7 +5044,7 @@ BotFather con `/deletebot` si ya no lo necesitas.
 | Ruta | Qué |
 |---|---|
 | `/etc/arx/config.json` | configuración (0600) |
-| `/etc/arx/secrets.json` | claves de modelo, token del bot, claves locales (0600); la clave del autenticador de una cuenta solo hasta que la tiene el gate |
+| `/etc/arx/secrets.json` | claves de modelo, token del bot, claves locales (0600); la clave del autenticador de una cuenta y, con la autoprotección puesta, las claves y los tokens de los destinos, solo hasta que los tiene el gate |
 | `/var/lib/arx/gate-totp.json` | las claves del autenticador de las cuentas, del gate (0600; con el LSM bpf, solo lo abre el gate; cifrado con una llave sellada por el TPM donde lo hay) |
 | `/sys/fs/bpf/arx-sec-*` | la guarda de ese fichero en el núcleo, fijada (se va al reiniciar, al apagar la autoprotección o al quitar Arx) |
 | `/var/lib/arx/baseline.json` | la línea base |

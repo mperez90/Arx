@@ -1250,6 +1250,9 @@ NO_CONFIG_OPS = frozenset({
     "gate-backend", "network-status", "network-reviews", "network-preview", "proposals-list", "protect-on",
     "protect-status", "protect-tpm-sync", "protect-tree-accept", "protect-limits", "protect-modules",
     "protect-modules-status", "vulns-list", "vulns-on", "vulns-review", "vulns-update",
+    # 0.1.3: solo usan un secreto de destino que guarda el gate (DEST_USES)
+    "ai-test", "ai-pending-run", "chat", "doctor-model", "doctor-send-test", "doctor-model-send-test", "export-test-",
+    "intel-check", "notify-test", "report", "users-explain", "witness-install",
 })
 
 
@@ -1383,6 +1386,15 @@ def dest_entries(sec) -> dict[str, str]:
 _dest_memo = memo.Memo(ttl=300.0, retry=2.0, retry_max=60.0, size=64, stale=True)   # (entrada, secreto) → avalado
 _dest_told: set = set()
 DEST_ASK_S = 1.0
+DEST_GONE_MAX = 64      # nombres de los que quitó una cuenta que el gate recuerda
+DEST_MISS_MAX = 12      # valores que no cuadran que contesta el gate en un minuto a quien no es el guardián
+# 0.1.3: qué orden, con el pase de una cuenta, recibe del gate los secretos que usa ({arg}: el de la orden)
+DEST_USES = {"chat": ("ai.",), "ai-test": ("ai.",), "ai-key-set-": ("ai.{arg}",), "ai-pending-run": ("ai.",),
+             "report": ("ai.",), "users-explain": ("ai.",), "vulns-review": ("ai.",), "network-sync": ("ai.",),
+             "doctor-model": ("ai.",), "doctor-send-test": ("notify.",), "doctor-model-send-test": ("ai.", "notify."),
+             "notify-test": ("notify.",), "witness-install": ("notify.",), "export-test-": ("export.{arg}.",),
+             "export-add-": ("export.{arg}.",), "intel-": ("intel.",), "setup": ("",)}
+DEST_PERMS = frozenset({"operate", "decide", "maintain", "configure"})    # quien solo lee no recibe ninguno
 
 
 def dest_secret_ok(entry: str, value) -> bool:
@@ -1418,6 +1430,24 @@ def dest_secret_ok(entry: str, value) -> bool:
 
 def dest_print(key: bytes, entry: str, value: str) -> str:
     return hmac.new(key, f"{entry}\0{value}".encode("utf-8", "backslashreplace"), hashlib.sha256).hexdigest()
+
+
+def dest_used(op: str, entry: str) -> bool:
+    """¿El pase de esa orden le da ese secreto?"""
+    from arx import accounts
+    for o, pats in DEST_USES.items():
+        if not (op.startswith(o) if o.endswith("-") else op == o):
+            continue
+        for pat in pats:
+            if "{arg}" not in pat:
+                if entry.startswith(pat):
+                    return True
+                continue
+            head, _, rest = entry.partition(".")
+            name = rest.rsplit(".", 1)[0] if head == "export" else rest
+            if head == pat.split(".", 1)[0] and accounts._slug(name) == op[len(o):]:
+                return True
+    return False
 
 
 def dest_covered(op: str, entry: str) -> bool:
@@ -2227,6 +2257,22 @@ def _started_as_relay(pid: int, argv: list[str] | None) -> bool:
     return arxprog.is_relay(argv) and len(cmds) == 1 and \
         arxprog.command_of(cmds[0].split()) == arxprog.program_of(argv) and \
         (pids == [str(pid)] or pids == ["0"] and _born_with(RELAY_UNIT, pid))
+
+
+DOWN_UNIT = "arx-down.service"
+
+
+def _reports_down(pid) -> bool:
+    """¿Es el proceso que systemd lanzó para avisar de que el guardián cayó (arx-down.service, `arx service down`)? Lo
+    dice systemd en el momento, sin la caché: esa unidad casi nunca corre. Fuera del cerrojo del estado."""
+    st = _stat(pid) if isinstance(pid, int) else None
+    if not st or st[0] != 1 or os.path.basename(_proc_cgroup(pid) or "") != DOWN_UNIT:
+        return False
+    from arx import sdbus
+    sh = sdbus.show(DOWN_UNIT, ("MainPID", "ExecStart")) or {}
+    cmds = re.findall(r"argv\[\]=([^;]*)", str(sh.get("ExecStart") or ""))
+    got = arxprog.command_of(cmds[0].split()) if len(cmds) == 1 else None
+    return str(sh.get("MainPID")) == str(pid) and got is not None and got[1] == ["service", "down"]
 
 
 def _born_with(unit: str, pid: int) -> bool:
@@ -5371,6 +5417,9 @@ def load_totp(path: Path | None = None, strict: bool = False, key: bytes | None 
             if strict:
                 raise TotpSealed(str(path)) from None
             return {}
+    if isinstance(meta, dict) and isinstance(box, dict):
+        dest = box.get(DEST_BOX)
+        meta["dest"] = {str(e): v for e, v in dest.items() if isinstance(v, str) and v} if isinstance(dest, dict) else {}
     return {str(k): v for k, v in (box or {}).items() if isinstance(v, str) and v} if isinstance(box, dict) else {}
 
 
@@ -5390,6 +5439,16 @@ TOTP_PRINT_LOCKED = "locked"   # S1: la huella de una cuenta que tiene que rehac
 # Desde esta versión los secretos TOTP viven con el gate (664c069; todas las candidatas de 0.1.2 lo llevan, desde la
 # primera). Bajar a una anterior necesita tenerlos otra vez en secrets.json.
 TOTP_IN_GATE_SINCE = "0.1.2rc1"
+# 0.1.3: los secretos de destino, en el cuerpo del mismo fichero, con este nombre (ninguna cuenta lo puede llevar; un gate
+# anterior solo toma de ahí lo que es texto). Una versión anterior a esta los lee de secrets.json: al bajar, vuelven a él
+DEST_BOX = "dest:"
+DEST_IN_GATE_SINCE = "0.1.3rc2"
+
+
+def dest_back_for(to: str | None) -> bool:
+    """¿El Arx `to` lee los secretos de destino de secrets.json? Como totp_back_for: solo por la versión de destino."""
+    from arx.modules import upgrade_permit as up
+    return bool(to) and up.valid_version(str(to)) and up.version_key(str(to)) < up.version_key(DEST_IN_GATE_SINCE)
 
 
 def totp_back_for(to: str | None) -> bool:
@@ -5428,6 +5487,28 @@ def _totp_ident() -> tuple[int, int] | None:
         os.close(fd)
 
 
+_dest_salvaged: dict = {}     # los secretos de destino de un fichero dejado aparte, antes de borrarlo (_drop_unlocked)
+
+
+def _dest_salvage(path: Path, conj: str) -> None:
+    """Los secretos de destino de un fichero de códigos dejado aparte (gate-totp.json.locked-<conjunto>), leídos antes de
+    borrarlo: los códigos se rehacen con las 12 palabras; estos los tendría que volver a poner una persona. Solo se
+    entregan si casan con las huellas del estado (o si una cuenta los acepta)."""
+    meta: dict = {}
+    with contextlib.suppress(Exception):
+        load_totp(path, meta=meta)
+        if not meta.get("dest") and meta.get("v") == 2:
+            from arx import tpmseal
+            side = _totp_key_path().with_name(f"{TOTP_KEY_FILE}.locked-{conj}")
+            auth = tpmseal.auth_path().with_name(f"{tpmseal.AUTH_FILE}.locked-{conj}")
+            old = auth.read_bytes()[:64] if auth.exists() else None
+            if side.exists():
+                key = tpmseal.unseal(TOTP_KEY_NAME, side.read_bytes(), auth=old)
+                load_totp(path, key=key, open_key=False, meta=meta)
+    for e, v in (meta.get("dest") or {}).items():
+        _dest_salvaged.setdefault(e, v)
+
+
 def _drop_unlocked() -> None:
     """Los ficheros dejados aparte (gate-totp.json.locked-<conjunto>, y con él su llave de datos y tpm-auth.key: relevo)
     cuyo conjunto ya no existe (tras reiniciar): su inodo ya no lo guarda nadie y se puede liberar. rev-gatepin16 (V5):
@@ -5446,6 +5527,8 @@ def _drop_unlocked() -> None:
             if n.startswith(f"{stem}.locked-") and n[len(f"{stem}.locked-"):] not in live:
                 if stem == tpmseal.AUTH_FILE and not _reseal_with_old_auth(base.with_name(n)):
                     continue      # sin poder volver a sellarlo ahora (el TPM no contesta): otra vez, en otro arranque
+                if stem == TOTP_FILE:
+                    _dest_salvage(base.with_name(n), n[len(f"{stem}.locked-"):])
                 with contextlib.suppress(OSError):
                     treeops.remove(base.with_name(n), missing_ok=False)
 
@@ -5635,6 +5718,10 @@ class Keeper:
         self.totp_inode: tuple[int, int] | None = None    # revisión de L3: el fichero de los secretos TOTP
         self._totp_sig: str | None = None
         self.totp_saved: dict = {}                        # lo que ya está escrito en él (solo eso se quita del disco)
+        # 0.1.3: los secretos de destino que guarda en ese fichero: los que tiene, y los que ya están escritos en él
+        self.dest_box: dict = dict(_dest_salvaged)
+        self.dest_saved: dict = {}
+        self.dest_inode: tuple[int, int] | None = None
         # verificación de 0c8abc4, punto 2: los secretos, en un conjunto fijado del núcleo que sobrevive al gate. Si un
         # gate anterior lo dejó guardado, este no lo lee hasta el relevo del guardián (totp_wait): mientras, ni lo
         # reescribe ni comprueba códigos
@@ -5667,6 +5754,7 @@ class Keeper:
         except Exception:  # noqa: BLE001
             held = {}
         self._held_start = dict(held)
+        self._dest_loaded(meta.get("dest"))
         # Y3: con el cargador estricto y sin tocar el disco. Y2: si no se acepta, el gate no arranca «sin cuentas» (eso
         # tomaría las primeras que aparezcan): las da por desconocidas, lo avisa y no adopta ningunas hasta reiniciarse
         self.accts_unknown: dict | None = None
@@ -5681,8 +5769,8 @@ class Keeper:
             self.accts, self.accts_unknown = {"accounts": {}, "secrets": {}, "doc": {}}, {"unreadable": True}
         except Exception:  # noqa: BLE001
             self.accts = {"accounts": {}, "secrets": {}, "doc": {}}
-        if held:                                          # lo que ya está en el disco no se reescribe al arrancar
-            self._totp_sig = _totp_sig(held)
+        if held or self.dest_saved:                       # lo que ya está en el disco no se reescribe al arrancar
+            self._totp_sig = _totp_sig(self._totp_body(held, self.dest_saved))
             self.totp_saved = dict(held)
             self.totp_inode = _totp_ident()
         # 0.1.2 (01-H2): el gate es el único que comprueba credenciales. Su estado (contadores de códigos, fallos por
@@ -5812,6 +5900,11 @@ class Keeper:
     def _held(self) -> dict:
         return dict(self.accts.get("secrets") or {})
 
+    def _totp_body(self, held: dict, box: dict | None = None) -> dict:
+        """Lo que va en el fichero: los secretos de los códigos y, si guarda alguno, los de destino (DEST_BOX)."""
+        box = self.__dict__.get("dest_box") if box is None else box
+        return {**held, DEST_BOX: dict(box)} if box else dict(held)
+
     def _secrets_expected(self) -> bool:
         """¿Debe guardar el núcleo el fichero? (autoprotección puesta y LSM bpf): entonces no se escribe sin él."""
         from arx.modules import bpflsm
@@ -5829,7 +5922,8 @@ class Keeper:
             return
         self._totp_key_again()
         held = self._held()
-        sig = _totp_sig(held)
+        box = dict(self.__dict__.get("dest_box") or {})
+        sig = _totp_sig(self._totp_body(held))
         now = _totp_ident()
         if self.totp_inode is not None and now != self.totp_inode:
             with self.lock:   # alguien lo cambió o lo quitó: vuelve lo del gate
@@ -5839,6 +5933,7 @@ class Keeper:
             if self._write_totp(held):
                 self._totp_sig = sig
                 self.totp_saved = held
+                self.dest_saved, self.dest_inode = box, self.totp_inode
         if self.sec is not None and self.totp_inode is not None:
             try:
                 self._set_files(lambda: {self._totp_guard_key()} | self._extra_guard())
@@ -5971,6 +6066,7 @@ class Keeper:
     def _totp_doc(self, held: dict) -> dict:
         """Con TPM: el cuerpo cifrado (ChaCha20-Poly1305) con la llave de datos, que en claro solo vive en la memoria
         del gate (abierta o creada al arrancar; sellada en gate-totp.key). Sin TPM, sin cifrar (lo dice `arx protect`)."""
+        held = self._totp_body(held)
         key = getattr(self, "_totp_key", None)
         if key is None:
             if _tpm_present():
@@ -6843,6 +6939,8 @@ class Keeper:
                 except OSError as e:
                     set_trouble(tr("discard the vacant one"), e, p)
         _drop_unlocked()
+        for e, v in _dest_salvaged.items():
+            self.__dict__.setdefault("dest_box", {}).setdefault(e, v)
         self._load_held()
         self._record_set()
         self._seal_programs()
@@ -7462,6 +7560,7 @@ class Keeper:
         self._totp_sig = None
         self.totp_saved = {}
         self.totp_inode = None
+        self.dest_saved, self.dest_inode = {}, None       # lo de destino que ya tenía en memoria va al fichero nuevo
         if getattr(self, "_state_unverified", False):
             # U1: lo que el gate guarda desde aquí es suyo (su estado, sellado otra vez; el fichero, el que escribe). S1:
             # las cuentas que aún tienen que rehacer su código, con una huella que ninguna semilla da: una de secrets.json
@@ -8012,7 +8111,8 @@ class Keeper:
             self.accts = {**self.accts, "secrets": {n: v for n, v in (snap.get("secrets") or {}).items() if n in mine}}
         except Exception as _err:  # noqa: BLE001
             vitals.swallowed("selfprotect.Keeper._totp_settle", _err)
-        self._totp_sig, self.totp_saved = _totp_sig(pending), dict(pending)
+        self._totp_sig = _totp_sig(self._totp_body(pending, self.__dict__.get("dest_saved") or {}))
+        self.totp_saved = dict(pending)
         self.totp_inode = _totp_ident()
         self._vouch_seeds()                 # S1: lo de secrets.json para las demás, con la misma regla
 
@@ -8024,9 +8124,10 @@ class Keeper:
         if getattr(self, "_totp_key", None) is None and getattr(self, "_totp_key_retry", False):
             self._totp_key = totp_data_key(create=False)   # U2: con el conjunto ya, tpm-auth.key se deja leer
             self._totp_key_retry = self._totp_key is None and (_auth_denied() or _totp_key_unanswered["now"])
+        meta: dict = {}
         try:
             held = load_totp(strict=True, key=getattr(self, "_totp_key", None), open_key=False,
-                             plain_ok=getattr(self, "_totp_plain_ok", True))
+                             plain_ok=getattr(self, "_totp_plain_ok", True), meta=meta)
         except TotpPlain:
             self._totp_refuse(set(getattr(self, "totp_saved", None) or {}))
             return
@@ -8035,6 +8136,7 @@ class Keeper:
             return
         except Exception:  # noqa: BLE001
             held = {}
+        self._dest_loaded(meta.get("dest"))
         if held and getattr(self, "_auth_recheck", None) is not None:
             # rev-gatepin15: con el estado aún sin comprobar (el conjunto acaba de llegar y _recheck_auth no ha leído
             # todavía las huellas), tampoco ahora: se compara con ellas en cuanto se comprueba (_totp_settle)
@@ -8049,7 +8151,8 @@ class Keeper:
         for n in self.accts.get("accounts") or {}:
             if isinstance(held.get(n), str) and held[n]:
                 sec[n] = held[n]
-        self._totp_sig = _totp_sig(held) if held else None
+        saved = self.__dict__.get("dest_saved") or {}
+        self._totp_sig = _totp_sig(self._totp_body(held, saved)) if held or saved else None
         self.totp_saved = dict(held)
         self.totp_inode = _totp_ident()
         self.totp_wait = False
@@ -8175,7 +8278,7 @@ class Keeper:
 
     def _leave_set(self, reason: str | None, why: str | None) -> None:
         if self.sec is None:
-            if why == "remove" and self._totp_handed_back():
+            if why == "remove" and (self._totp_handed_back() or self._dest_handed_back()):
                 self._drop_handed_back()     # B2: también sin conjunto fijado (sin bpf-lsm)
             return
         with self.__dict__.setdefault("_leaving", threading.Lock()):
@@ -8203,7 +8306,7 @@ class Keeper:
             if reason in ("off", "remove"):
                 doing = tr("remove it")
                 sec.unpin()             # quitar Arx con permiso o la protección apagada: el conjunto se quita entero
-            if reason == "remove" and self._totp_handed_back():
+            if reason == "remove" and (self._totp_handed_back() or self._dest_handed_back()):
                 # bajando a un Arx que los lee de secrets.json: lo devuelto, ya allí, sale del fichero. Después de quitar
                 # la guarda: un inodo que se libera con el núcleo aún listándolo envenena otro fichero
                 self._drop_handed_back()
@@ -8235,15 +8338,21 @@ class Keeper:
         p = (getattr(self, "permits", None) or {}).get("downgrade") or {}
         held = dict(getattr(self, "totp_saved", None) or {})
         try:
-            disk = (read_capped(config.secrets_path()) or {}).get("accounts_totp") or {}
+            whole = read_capped(config.secrets_path()) or {}
+            disk = whole.get("accounts_totp") or {}
         except (OSError, ValueError, RecursionError):
-            disk = {}
+            whole, disk = {}, {}
         gone = [n for n in (p.get("totp_names") or []) if isinstance(n, str) and held.get(n)
                 and isinstance(disk, dict) and disk.get(n) == held[n]]
-        if not gone:
+        # 0.1.3: y los de destino devueltos con ese permiso o con el de quitar Arx
+        box, back = self.__dict__.setdefault("dest_box", {}), dest_entries(whole)
+        out = [e for e, v in box.items() if back.get(e) == v] if self._dest_handed_back() else []
+        if not gone and not out:
             return []
+        for e in out:
+            box.pop(e)
         rest = {n: v for n, v in held.items() if n not in gone}
-        if not rest:
+        if not rest and not box:
             for path in (_totp_path(), _totp_key_path()):
                 with contextlib.suppress(OSError):
                     treeops.remove(path, missing_ok=False)
@@ -8255,7 +8364,7 @@ class Keeper:
         except OSError as e:
             vitals.counted("selfprotect.Keeper._drop_handed_back", e)
             return []
-        self.totp_saved = rest
+        self.totp_saved, self.dest_saved = rest, dict(box)
         return gone
 
     def _sync_cgfiles(self, procs: dict[int, int]) -> None:
@@ -9216,7 +9325,7 @@ class Keeper:
         units = ["arx.service"] + ([dnsearly.UNIT] if dnsearly.installed(ask=False) else [])
         down = [u for u in units if (_systemd_show(u, ("ActiveState",)).get("ActiveState") or "") in STOPPED]
         started = self._start_units(down, "replace") if down else []
-        if p.get("totp_back"):
+        if p.get("totp_back") or p.get("dest_back"):
             # el gate no escribe /etc/arx: lo devuelto para la bajada sale de secrets.json en su unidad de un solo uso
             # (sin esperar a que vuelva el guardián: los códigos no se quedan legibles mientras tanto)
             from arx.modules import service
@@ -9237,15 +9346,17 @@ class Keeper:
         """Un permiso de bajada que devolvió los secretos de los códigos y caducó: nadie bajó de versión con él (o la
         transacción ya acabó). Lo devuelto sale de secrets.json ya, en la unidad de un solo uso (el gate no escribe
         /etc/arx), sin esperar a que el guardián lo vea."""
-        p = self.permits.get("downgrade")
-        if not isinstance(p, dict) or not p.get("totp_back") or obstime.alive(p, ttl_max=PERMIT_TTL_S):
-            return
-        if p.get("used_at") and not _bound_dead(p) and isinstance((p.get("used_by") or {}).get("via_pid"), int):
-            return                                        # su transacción sigue: la acaba ella
         from arx.modules import service
-        self.permits.pop("downgrade", None)
-        self._start_units([service.SCRUB_UNIT], "replace")
-        self._persist_auth()
+        for what in ("downgrade", "remove"):
+            p = self.permits.get(what)
+            if not isinstance(p, dict) or not (p.get("totp_back") or p.get("dest_back")) \
+                    or obstime.alive(p, ttl_max=PERMIT_TTL_S):
+                continue
+            if p.get("used_at") and not _bound_dead(p) and isinstance((p.get("used_by") or {}).get("via_pid"), int):
+                continue                                  # su transacción sigue: la acaba ella
+            self.permits.pop(what, None)
+            self._start_units([service.SCRUB_UNIT], "replace")
+            self._persist_auth()
 
     def _stale_planned_stop(self) -> None:
         """La marca de la parada planeada que dejó una transacción ya acabada (bien): con el guardián en marcha y nadie
@@ -12696,11 +12807,13 @@ class Keeper:
             # su hilo lo haya mirado
             reply = {"ok": True, "met": self._vouch().meet(pid)}
         else:
-            if op in ("wrote", "tree_remove", "tree_replace", "version_drop"):
+            if op in ("wrote", "tree_remove", "tree_replace", "version_drop", "dest_get"):
                 # un guardián recién arrancado que el gate aún no reconoce: lo de systemd se relee aquí, antes del
                 # cerrojo del estado (S1), para que lo reconozca desde su primer anuncio
                 is_service_now(pid)
+            down = op == "dest_get" and _reports_down(pid)
             with self.state_lock:
+                self._down_pid = pid if down else None
                 reply = self._dispatch(op, req, pid)
                 if op in ("wrote", "refresh", "adopt_accounts", "trust", "distrust"):
                     self._persist_if_changed()   # V3: lo avalado cambió: sellado ya
@@ -12834,6 +12947,8 @@ class Keeper:
             reply = self._dest_wrote(req, pid)
         elif op == "dest_check":                    # ¿ese secreto es el que avaló una cuenta?
             reply = self._dest_check(req, pid, has_accounts)
+        elif op == "dest_get":                      # 0.1.3: los que guarda el gate, a quien puede usarlos
+            reply = self._dest_get(req, pid)
         elif op == "unlock" and has_accounts:   # rc14: con cuentas, solo una cuenta abre (la palabra no)
             reply = self._unlock_account(req, pid)
         elif op == "unlock" and getattr(self, "accts_unknown", None) is not None:
@@ -13006,6 +13121,7 @@ class Keeper:
                      "distrusted": getattr(self, "distrust", None) is not None, "vouchers": self._vouchers(),
                      # lo escrito: lo que el guardián puede quitar (nada mientras están devueltos para una bajada)
                      "totp_held": {} if self._totp_handed_back() else totp_prints(self.totp_saved),
+                     **self._dest_status(),
                      "totp_kernel": bool(self.sec is not None and self.totp_inode is not None
                                          and self.sec.lists(*self.totp_inode)),
                      "totp_wait": self.totp_wait, "totp_wait_why": self.totp_wait_why, "secrets": self.sec_state,
@@ -14412,6 +14528,9 @@ class Keeper:
                 **({"dest_prints": self.auth["dest_prints"]} if isinstance(self.auth.get("dest_prints"), dict)
                    else {}),
                 **({"dest_key": self.auth["dest_key"]} if isinstance(self.auth.get("dest_key"), str) else {}),
+                # 0.1.3: los que una cuenta quitó y el fichero del gate aún podía llevar
+                **({"dest_gone": self.auth["dest_gone"]} if self.auth.get("dest_gone") else {}),
+                **({"dest_kept": self.auth["dest_kept"]} if self.auth.get("dest_kept") else {}),
                 **({"host": self.auth["host"]} if isinstance(self.auth.get("host"), dict) else {})}
 
     def _auth_digest(self) -> str | None:
@@ -14970,6 +15089,175 @@ class Keeper:
             self.auth["dest_key"] = d["dest_key"]
         if isinstance(d.get("dest_prints"), dict):
             self.auth["dest_prints"] = {str(e): h for e, h in d["dest_prints"].items() if isinstance(h, str)}
+        if isinstance(d.get("dest_gone"), list):
+            self.auth["dest_gone"] = [e for e in d["dest_gone"] if isinstance(e, str)][-DEST_GONE_MAX:]
+        if isinstance(d.get("dest_kept"), list):
+            self.auth["dest_kept"] = [e for e in d["dest_kept"] if isinstance(e, str)]
+
+    # ── 0.1.3: los secretos de destino que guarda el gate (dest_box, en el fichero de los secretos de los códigos) ──
+    # Cuál vale lo dice siempre su huella avalada: uno de un fichero de antes, o de una entrada que nadie avaló, está
+    # «aparte»: se conserva, no se entrega y lo acepta una cuenta (protect adopt), como uno puesto a mano en secrets.json
+    def _dest_ok(self, entry: str, value) -> bool:
+        prints = self.auth.get("dest_prints")
+        want = prints.get(entry) if isinstance(prints, dict) else None
+        return isinstance(want, str) and isinstance(value, str) and not getattr(self, "_dest_wait", False) and \
+            hmac.compare_digest(want, dest_print(self._dest_key(), entry, value))
+
+    def _dest_loaded(self, saved: dict | None) -> None:
+        """Lo que hay escrito en el fichero (None: no se pudo leer). Al que el gate ya tiene y vale no lo cambia."""
+        if saved is None:
+            return
+        box = self.__dict__.setdefault("dest_box", {})
+        for e, v in saved.items():
+            if e not in box or not ("auth" in self.__dict__ and self._dest_ok(e, box[e])):
+                box[e] = v
+        self.dest_saved, self.dest_inode = dict(saved), _totp_ident()
+        self._dest_moved()
+
+    def _dest_moved(self) -> None:
+        self._dest_gen = getattr(self, "_dest_gen", 0) + 1     # quien guarda uno en memoria lo vuelve a pedir
+
+    def _dest_vouched(self) -> dict:
+        """{entrada: secreto} de los que guarda y valen."""
+        return {e: v for e, v in (self.__dict__.get("dest_box") or {}).items() if self._dest_ok(e, v)}
+
+    def _dest_aside(self) -> dict:
+        """{entrada: huella} de los que guarda y ninguna cuenta avaló."""
+        box = self.__dict__.get("dest_box") or {}
+        gone = self.auth.get("dest_gone") or ()
+        return {e: dest_print(self._dest_key(), e, v) for e, v in box.items()
+                if e not in gone and not self._dest_ok(e, v)}
+
+    def _dest_handed_back(self) -> bool:
+        """¿Están devueltos a secrets.json, con el permiso de una cuenta para bajar de versión o quitar Arx?"""
+        return any(isinstance(p, dict) and p.get("dest_back") and obstime.alive(p, ttl_max=PERMIT_TTL_S)
+                   for p in ((getattr(self, "permits", None) or {}).get(w) for w in ("downgrade", "remove")))
+
+    def _dest_may_take(self) -> bool:
+        """Solo con cuentas, la autoprotección puesta y el fichero guardado por el conjunto del núcleo; y con lo suyo
+        ya leído y comprobado. Si no, siguen en secrets.json."""
+        return bool(self.accts.get("accounts")) and isinstance(self.auth.get("dest_prints"), dict) \
+            and not getattr(self, "_dest_wait", False) and getattr(self, "_auth_recheck", None) is None \
+            and not getattr(self, "totp_wait", False) and not getattr(self, "_exiting", False) \
+            and getattr(self, "sec", None) is not None and self.protected_now() and self._secrets_expected() \
+            and not self._dest_handed_back() and not config.disk_resting()
+
+    def _dest_take(self) -> None:
+        """Toma de secrets.json los avalados que aún no tiene, y los escribe en su fichero. Quitarlos de allí le toca al
+        guardián, cuando este gate le diga que los tiene escritos (dest_check)."""
+        box = self.__dict__.setdefault("dest_box", {})
+        if not self._dest_may_take():
+            self._dest_give_back()
+            return
+        for e in [e for e in self.auth.get("dest_gone") or () if e in box and not self._dest_ok(e, box[e])]:
+            box.pop(e)
+        key = (statsig.settling_at(config.secrets_path()), tuple(sorted(self.auth["dest_prints"].items())))
+        if key != getattr(self, "_dest_took", None):
+            try:
+                sec = dest_entries(read_capped(config.secrets_path()))
+            except (TooLarge, ValueError, RecursionError, OSError):
+                return
+            self._dest_took = key
+            self._dest_disk = {e: self._dest_ok(e, v) for e, v in sec.items()}
+            for e, v in sec.items():
+                if box.get(e) != v and self._dest_ok(e, v):
+                    box[e] = v
+                    self._dest_moved()
+        if box != (self.__dict__.get("dest_saved") or {}):
+            with self.state_lock:
+                self._sync_totp()
+        self._dest_note()
+
+    def _dest_note(self) -> None:
+        """Los nombres de los que guarda, en su estado sellado: si un día su fichero no está o no se puede leer, el que
+        falta se sabe (no es uno que nadie configuró)."""
+        box, prints = self.__dict__.get("dest_box") or {}, self.auth.get("dest_prints") or {}
+        saved = self.__dict__.get("dest_saved") or {}
+        kept = sorted(e for e in set(self.auth.get("dest_kept") or ()) | set(saved) if e in prints and (
+            e in box or not self.__dict__.get("_dest_disk", {}).get(e)))
+        if kept != (self.auth.get("dest_kept") or []):
+            self.auth["dest_kept"] = kept
+            self._dest_dirty = not self._persist_auth()
+
+    def _dest_give_back(self) -> None:
+        """Con la autoprotección apagada: los que el guardián ya devolvió a secrets.json (el mismo valor) salen del
+        fichero del gate."""
+        if not self.__dict__.get("dest_box") or self.protected_now() or getattr(self, "totp_wait", False):
+            return
+        try:
+            disk = dest_entries(read_capped(config.secrets_path()))
+        except (TooLarge, ValueError, RecursionError, OSError):
+            return
+        back = [e for e, v in self.dest_box.items() if disk.get(e) == v or self._dest_ok(e, disk.get(e))]
+        for e in back:
+            self.dest_box.pop(e)
+        if back:
+            self._dest_moved()
+            with self.state_lock:
+                self._sync_totp()
+            self.auth["dest_kept"] = [e for e in self.auth.get("dest_kept") or [] if e not in back]
+            self._dest_dirty = not self._persist_auth()
+
+    def _dest_written(self, entry: str, value) -> bool:
+        """¿Lo tiene en memoria y en el disco, en un fichero que el núcleo guarda, con su huella sellada? Solo entonces
+        se quita de secrets.json."""
+        ino = self.__dict__.get("dest_inode")
+        return self.dest_box.get(entry) == value and (self.__dict__.get("dest_saved") or {}).get(entry) == value \
+            and ino is not None and ino == self.totp_inode == _totp_ident() and self._dest_may_take() \
+            and bool(self.sec.lists(*ino)) and not getattr(self, "_dest_dirty", False) \
+            and getattr(self, "auth_unsaved", None) is None
+
+    def _dest_get(self, req: dict, pid) -> dict:
+        """Los secretos de destino que guarda: al guardián registrado; a una orden de Arx con el pase de una cuenta dado
+        para usarlos (DEST_USES); y los de avisar, a la unidad que avisa de que el guardián cayó (si no volviera, nadie
+        más podría decirlo). `entries`: los que pide (sin ellas, todos)."""
+        if os.geteuid() == 0 and not _peer_is_root(pid):
+            return {"ok": False, "why": "root"}
+        guard = is_service(pid)
+        down = not guard and pid is not None and self.__dict__.get("_down_pid") == pid
+        g = None if guard or down else self._grant(req.get("grant"), pid)
+        if not guard:
+            if not down and (not g or not g["full"] or g.get("relayed") or g.get("perm") not in DEST_PERMS):
+                return {"ok": False, "why": "grant"}
+            why = _is_arx_order(self, pid)
+            if why is not None:
+                return {"ok": False, "why": "wait" if why == arxprog.PENDING else "grant"}
+        box = self.__dict__.get("dest_box") or {}
+        want = [str(e) for e in req["entries"][:64]] if isinstance(req.get("entries"), list) else sorted(box)
+        if not guard and (bad := [e for e in want if not (e.startswith("notify.") if down else dest_used(g["op"], e))]):
+            return {"ok": False, "why": "grant", "refused": bad[:8]}
+        if getattr(self, "_dest_wait", False) or getattr(self, "totp_wait", False):
+            return {"ok": False, "why": "wait"}
+        return {"ok": True, "gen": self._dest_mark(),
+                "secrets": {e: box[e] for e in want if e in box and self._dest_ok(e, box[e])},
+                "unvouched": sorted(e for e in want if e in box and not self._dest_ok(e, box[e])),
+                "lost": sorted(e for e in self.auth.get("dest_kept") or () if e not in box)}
+
+    def _dest_status(self) -> dict:
+        """Para `status`: los nombres (nunca valores ni huellas) de los que guarda escritos; «dest_return», los que el
+        guardián tiene que devolver a secrets.json porque la autoprotección está apagada; «dest_aside», los que tiene y no
+        da (sin avalar, o ya devueltos con un permiso); «dest_waits», aún no ha podido leer su fichero;
+        «dest_gone», los que quitó una cuenta."""
+        box = self.__dict__.get("dest_box") or {}
+        waits = bool(getattr(self, "_dest_wait", False) or getattr(self, "totp_wait", False))
+        out: dict = {"dest_held": [], "dest_gen": self._dest_mark(), **({"dest_waits": True} if waits else {})}
+        if gone := sorted(e for e in self.auth.get("dest_gone") or () if e not in box):
+            out["dest_gone"] = gone
+        handed = self._dest_handed_back()
+        if not (handed or waits) and \
+                (lost := sorted(e for e in self.auth.get("dest_kept") or () if e not in box)):
+            out["dest_lost"] = lost
+        if not box:
+            return out
+        off = not self.protected_now()
+        good = sorted(self._dest_vouched())
+        held = [] if off or handed else good
+        aside = sorted(set(box) - set(good if off else held))
+        return {**out, "dest_held": held, **({"dest_return": good} if off and good else {}),
+                **({"dest_aside": aside} if aside else {})}
+
+    def _dest_mark(self) -> str:
+        return f"{getattr(self, 'started', 0)}:{getattr(self, '_dest_gen', 0)}"
 
     def _dest_key(self) -> bytes:
         k = self.auth.get("dest_key")
@@ -15026,16 +15314,20 @@ class Keeper:
         if getattr(self, "_dest_wait", False):
             return {"ok": False, "why": "wait"}      # S9: sin el estado comprobado aún: la orden lo repite después
         prints = dict(self.auth.get("dest_prints") or {})
-        held = []
+        held: list = []
+        gone = list(self.auth.get("dest_gone") or [])
         if isinstance(req.get("adopt"), dict):
             now = self._dest_now()
             if now is None:
                 return {"ok": False, "why": "unreadable"}
+            aside = self._dest_aside()
             for e, h in req["adopt"].items():
-                if not dest_covered(g["op"], str(e)) or now.get(e) != h:
+                if not dest_covered(g["op"], str(e)) or now.get(e, aside.get(e)) != h:
                     held.append(str(e))              # otra cosa que lo enseñado: no se toma
                 elif h is None:
                     prints.pop(e, None)
+                    self.__dict__.setdefault("dest_box", {}).pop(e, None)
+                    gone.append(e)
                 else:
                     prints[e] = h
         else:
@@ -15044,19 +15336,44 @@ class Keeper:
                 return {"ok": False, "why": "content"}
             key = self._dest_key()
             sent = {str(e): dest_print(key, str(e), v) for e, v in content.items() if isinstance(v, str) and v}
+            box = self.__dict__.setdefault("dest_box", {})
+            # 0.1.3: con el gate guardándolos, que falte en secrets.json no es quitarlo: lo que la orden quita lo dice
+            drop = [str(e) for e in req["drop"][:64]] if isinstance(req.get("drop"), list) else []
+            for e in drop:
+                if e in sent or not dest_covered(g["op"], e):
+                    held.append(e)
+                    continue
+                prints.pop(e, None)
+                box.pop(e, None)
+                gone.append(e)
+                self._dest_moved()
             for e in sorted(set(prints) | set(sent)):
                 if prints.get(e) == sent.get(e):
                     continue
                 if e not in sent:
-                    prints.pop(e, None)              # quitar un destino nunca manda datos a nadie
+                    if e not in box and e not in (self.auth.get("dest_kept") or ()):
+                        prints.pop(e, None)          # quitar un destino nunca manda datos a nadie
                 elif dest_covered(g["op"], e):
                     prints[e] = sent[e]
                 else:
                     held.append(e)
-        if prints != (self.auth.get("dest_prints") or {}):
-            self.auth["dest_prints"] = prints
+        gone = list(dict.fromkeys(e for e in gone if e not in prints))[-DEST_GONE_MAX:]
+        if prints != (self.auth.get("dest_prints") or {}) or gone != (self.auth.get("dest_gone") or []):
+            self.auth["dest_prints"], self.auth["dest_gone"] = prints, gone
+            if self.auth.get("dest_kept"):
+                self.auth["dest_kept"] = [e for e in self.auth["dest_kept"] if e in prints]
             self._dest_sig = None                    # el vigilante compara el disco con esto en el repaso siguiente
             self._persist_auth()
+            self._dest_moved()
+        if isinstance(req.get("content"), dict) and self._dest_may_take():
+            for e, v in req["content"].items():      # lo que escribió ella, aunque otro cambie el fichero entretanto
+                if isinstance(v, str) and self.__dict__.setdefault("dest_box", {}).get(e) != v and self._dest_ok(e, v):
+                    self.dest_box[e] = v
+                    self._dest_moved()
+        try:
+            self._dest_take()                        # lo que la orden acaba de escribir, ya en el gate
+        except Exception as _err:  # noqa: BLE001 - lo avalado está dicho; el repaso siguiente lo toma
+            vitals.swallowed("selfprotect.Keeper._dest_wrote", _err)
         return {"ok": not held, **({"held": held[:24]} if held else {})}
 
     def _dest_check(self, req: dict, pid, has_accounts: bool) -> dict:
@@ -15073,9 +15390,17 @@ class Keeper:
         entry, value = str(req.get("entry") or ""), req.get("value")
         if not isinstance(value, str):
             return {"ok": False, "why": "value"}
-        want = prints.get(entry)
-        return {"ok": True, "match": isinstance(want, str) and hmac.compare_digest(
-            want, dest_print(self._dest_key(), entry, value))}
+        now = time.monotonic()
+        miss = self.__dict__.setdefault("_dest_miss", [])
+        miss[:] = [t for t in miss if 0 <= now - t < 60.0]
+        if len(miss) >= DEST_MISS_MAX and not is_service(pid):
+            return {"ok": False, "why": "wait"}
+        match = self._dest_ok(entry, value)
+        if not match:
+            miss.append(now)
+        return {"ok": True, "match": match,
+                **({"held": True} if match and entry in (self.__dict__.get("dest_box") or {})
+                   and self._dest_written(entry, value) else {})}
 
     def _dest_watch(self) -> None:
         """En cada repaso, si secrets.json cambió: lo que no cuadra con lo avalado se dice una vez por contenido."""
@@ -15086,7 +15411,9 @@ class Keeper:
             return
         if getattr(self, "_dest_dirty", False):
             self._dest_dirty = not self._persist_auth()
-        sig = statsig.settling_at(config.secrets_path())
+        self._dest_take()
+        aside = {} if getattr(self, "totp_wait", False) else self._dest_aside()
+        sig = (statsig.settling_at(config.secrets_path()), tuple(sorted(aside)))
         if sig == getattr(self, "_dest_sig", None):
             return
         self._dest_sig = sig
@@ -15098,12 +15425,14 @@ class Keeper:
             return
         self._dest_unreadable_told = False
         prints = self.auth["dest_prints"]
+        now = {**aside, **now}
         bad = sorted(e for e, h in now.items() if prints.get(e) != h)
         told = getattr(self, "_dest_seen", None) or set()
         fresh = [e for e in bad if (e, now[e]) not in told]
         self._dest_seen = {(e, now[e]) for e in bad}
         if fresh:
-            self._event("self_dest_unvouched", entries=fresh[:24])
+            self._event("self_dest_unvouched", entries=fresh[:24],
+                        **({"kept": True} if any(e in (self.__dict__.get("dest_box") or {}) for e in fresh) else {}))
 
     def _diff(self, req: dict, pid) -> dict:
         """Lo que hay en disco y el gate no reconoce, para `arx protect adopt` (con un pase «configure»)."""
@@ -15134,7 +15463,9 @@ class Keeper:
             cur = _project_raw(key, raws[key])
             out[key] = cur if cur != self.files.get(key) and not _hardens_state(key, cur) else None
         now, prints = self._dest_now() or {}, self.auth.get("dest_prints") or {}
-        out["dest"] = sorted(e for e in set(now) | set(prints) if prints.get(e) != now.get(e))
+        now = {**self._dest_aside(), **now}          # lo que guarda el gate y nadie avaló, como lo puesto a mano
+        kept = {e for e in self._dest_vouched() if e not in now}         # lo que guarda y no está allí: en su sitio
+        out["dest"] = sorted(e for e in (set(now) | set(prints)) - kept if prints.get(e) != now.get(e))
         out["dest_seen"] = {e: now.get(e) for e in out["dest"]}   # S3: lo que se enseña, para adoptar solo eso
         return out
 
@@ -15516,6 +15847,14 @@ class Keeper:
             self.permits[what]["totp_names"] = sorted(out["totp"])   # B2: al irse, solo eso sale de su fichero
             self._event("self_totp_handed_back", account=g["account"], to=self.permits[what]["to"],
                         n=len(out["totp"]))
+        if what == "remove" or dest_back_for(self.permits[what]["to"]):
+            # 0.1.3: los de destino, igual: a la orden que lo pidió, que los escribe en secrets.json antes de parar nada.
+            # Son de la máquina, no de una cuenta: vuelven todos (sin ellos, esa versión no podría avisar)
+            if back := self._dest_vouched():
+                out["dest"] = back
+                self.permits[what]["dest_back"] = True
+            if short := sorted(e for e in self.auth.get("dest_kept") or () if e not in back):
+                out["dest_short"] = short        # guardados y que ahora no puede dar (espera a su llave): se dice
         return out
 
     def _resealed(self) -> dict:
@@ -20904,7 +21243,9 @@ def findings(events: list[dict]) -> list[dict]:
                         "detail": tr("{entries} in secrets.json changed without an Arx account: Arx does not use them "
                                      "(data goes only to the destinations an account vouched)", entries=entries),
                         "why": tr("a key or token there decides which account receives Arx's data. If it was you:  "
-                                  "sudo arx protect adopt"),
+                                  "sudo arx protect adopt")
+                               + ((" " + tr("Until then Arx goes on with the one an account set, which its gate keeps."))
+                                  if e.get("kept") else ""),
                         "fp_key": f"self_tamper|dest|{entries}|{int(float(e.get('at') or 0)) // 3600}"})
         elif a == "self_dest_taken":   # la primera vez: lo que hay se da por avalado (o, sin referencia, nada)
             entries = ", ".join(str(x) for x in (e.get("entries") or [])[:8])
@@ -21688,6 +22029,18 @@ def run(args) -> int:
                              names=", ".join(gst["programs_sealed"])))
                 print(tr("  gate memory    locked (never written to swap)") if gst.get("memory_locked") else
                       tr("  gate memory    not locked"))
+        from arx.modules import destkeys   # los de los destinos: quién los tiene
+        if (dest := destkeys.where(gst)):
+            who, held, here = dest
+            if who == "gate":
+                print(tr("  destinations   the gate keeps the keys and tokens of {n} in its own file and gives them only to "
+                         "Arx's guardian and to an order of an Arx account", n=", ".join(held[:12])))
+            elif who == "silent":
+                print(tr("  destinations   the gate keeps the keys and tokens of {n} and cannot give them now: the guardian "
+                         "goes on with what it has in memory", n=", ".join(held[:12])))
+            if here:
+                print(tr("  destinations   the keys and tokens of {n} are in /etc/arx/secrets.json (0600, root only)",
+                         n=", ".join(here[:12])))
         from arx.redact import printable
         sec_st = str(gst.get("secrets") or "")   # gatepin: el conjunto, si no está como debe
         m = re.match(r"^kernel \((?:old programs|not mended): (.*)\)$", sec_st, re.S)
@@ -24245,6 +24598,9 @@ def keep_dropin(cfg_at_start: dict | None) -> list[dict]:
             st = gate_status()
             extra = gate_restart_findings(st)
         extra += gate_health_findings(st)
+        if not _gate_seen.get("tainted"):
+            from arx.modules import destkeys
+            extra += destkeys.sweep(st)
     except Exception:  # noqa: BLE001 - mirar al gate nunca rompe el barrido
         st, extra = None, []
     extra = early + extra

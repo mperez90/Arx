@@ -4227,6 +4227,9 @@ def explain_cli(name: str, ai: bool = True, as_json: bool = False) -> int:
         print(tr("There is no account {name} on this server. See them all with:  arx users", name=printable(name)))
         return 1
     a = next(x for x in inventory(ctx) if x["name"] == name)
+    if ai:
+        from arx.modules import destkeys
+        destkeys.account_for("operate", "users explain", destkeys.ai_entries(config.load_config()), optional=True)
     ex = (explain_ai(a, ctx) if ai else None) or explain_template(a, ctx)
     if as_json:
         _raw().write(json.dumps({"account": a, "explanation": ex}, ensure_ascii=False, indent=1) + "\n")

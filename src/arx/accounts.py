@@ -2198,17 +2198,36 @@ def last_announced(key: str, forget: bool = False) -> dict | None:
     return _ANNOUNCED.pop(key, None) if forget else _ANNOUNCED.get(key)
 
 
+def tell_dest(content: dict | None = None) -> None:
+    """Le dice al gate los secretos de destino que esta orden escribió (por omisión, los que hay) y los que quitó, que
+    también salen de donde los guarda él (0.1.3)."""
+    from arx.modules import destkeys, selfprotect
+    gone = destkeys.take_drops()
+    if not _GATE["seen"] or not _GATE.get("grant"):
+        _tell_not_dropped(destkeys.undrop(gone))
+        return
+    _ANNOUNCED["dest"] = _ask_gate({"op": "dest_wrote", "grant": _GATE["grant"],
+                                    "content": selfprotect.dest_entries(config.load_secrets() if content is None else content),
+                                    **({"drop": gone} if gone else {})}, timeout=10.0)
+    if gone and (_ANNOUNCED["dest"] is None or _ANNOUNCED["dest"].get("why") == "wait"):
+        _tell_not_dropped(destkeys.undrop(gone))
+    _tell_dest_held(_ANNOUNCED["dest"])
+
+
+def _tell_not_dropped(names: list) -> None:
+    if names:
+        print(tr("⚠ Arx's gate could not remove {n} now and still keeps it. Run the command again in a moment.",
+                 n=", ".join(names[:8])), file=sys.stderr)
+
+
 def _on_write(path) -> None:
     """Cada escritura de config.json, mode.json o pause.json hecha por un proceso que habla con el gate se le anuncia
     (config._write_observers). Las de cuentas no pasan por aquí: cada operación declara qué cuentas tocó."""
     if getattr(path, "name", "") == "secrets.json" and _GATE["seen"] and _GATE.get("grant") and not _GATE.get("quiet"):
         try:   # los secretos de destino que esta orden escribió: el gate renueva las huellas de los suyos
             if path.parent == config.config_dir() and (got := config.written_content(path)) is not None:
-                from arx.modules import selfprotect
                 # S3: lo que esta orden escribió (no lo que haya en el disco cuando el gate lo atienda)
-                _ANNOUNCED["dest"] = _ask_gate({"op": "dest_wrote", "grant": _GATE["grant"],
-                                                "content": selfprotect.dest_entries(got)}, timeout=10.0)
-                _tell_dest_held(_ANNOUNCED["dest"])
+                tell_dest(got)
         except Exception:  # noqa: BLE001 - anunciar nunca rompe una escritura
             pass
     key = _WATCHED.get(getattr(path, "name", ""))

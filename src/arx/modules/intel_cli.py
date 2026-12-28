@@ -15,6 +15,7 @@ import time
 
 from arx import config
 from arx.i18n import tr
+from arx.modules import destkeys
 from arx.redact import printable
 
 WARNING = (
@@ -67,7 +68,7 @@ def _status(_args=None) -> int:
     s = intel.settings()
     st = intel._load()
     today = time.strftime("%Y-%m-%d", time.gmtime())
-    if not intel.key():
+    if not destkeys.known("intel.abuseipdb"):
         print(tr("AbuseIPDB: off (no key). To check the reputation of the IPs in your alerts:  "
                  "arx intel abuseipdb --key"))
         return 0
@@ -110,8 +111,8 @@ def _abuseipdb(args) -> int:
         if accounts.authorize("configure", "intel abuseipdb off") is None or not _set(asked=True, report=None, off=None):
             return 1
         sec = config.load_secrets()
-        if sec.pop(intel.SECRET, None) is not None:
-            config.save_secrets(sec)
+        if destkeys.drop(sec, intel.SECRET):
+            destkeys.save(sec)
         response.record({"kind": "intel_off", "sev": "info", "detail": tr("AbuseIPDB turned off")})
         print(tr("✓ AbuseIPDB off: no checks, no reports, key forgotten."))
         return 0
@@ -130,7 +131,7 @@ def _abuseipdb(args) -> int:
         intel.clear_pause()           # una clave nueva: se vuelve a intentar ya
         print(tr("✓ key saved. The IPs in your alerts now carry their AbuseIPDB reputation. Reporting stays off."))
     if args.report == "on":
-        if not intel.key():
+        if not destkeys.known("intel.abuseipdb"):
             print(tr("First the key:  arx intel abuseipdb --key"))
             return 1
         print(tr(WARNING))
@@ -217,8 +218,10 @@ def _check(args) -> int:
     if not intel.public_ip(args.ip):
         print(tr("{ip} is not a public IP: nothing to check.", ip=printable(args.ip)))
         return 1
-    if not intel.key():
+    if not destkeys.known("intel.abuseipdb"):
         print(tr("First the key:  arx intel abuseipdb --key"))
+        return 1
+    if not destkeys.account_for("operate", "intel check", ["intel.abuseipdb"]):
         return 1
     rep = intel.check(args.ip)
     if not rep:

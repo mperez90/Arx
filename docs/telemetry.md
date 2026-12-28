@@ -64,7 +64,7 @@ identifier from a fixed list:
 | `kinds.<type>.seen`, `accepted`, `reverted` | per finding type of the catalog: how many new findings, how many you accepted as normal, and how many times you undid what Arx had done (for example `listen_ports: seen 3, accepted 1, reverted 0`). At most 100 types |
 | `health.self_down`, `self_stopped`, `self_tamper`, `self_check_unavailable` | how often Arx failed, was stopped, saw its own files change, or could not check itself |
 | `health.restart_state` | failures by systemd restart state (`scheduled`, `recovered`, `exhausted`…) |
-| `health.alert_delivery` | per channel type, how many alerts were accepted or failed |
+| `health.alert_delivery` | per channel type, how many alerts were accepted, failed or left waiting for the channel's token |
 | `counts.*` | how many canaries, vaccines, proposals, blocks, known findings, pending Tier 2 actions, quarantined files and locked accounts exist, and whether the safety brake is tripped |
 
 ## What a report never contains

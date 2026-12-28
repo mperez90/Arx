@@ -325,12 +325,18 @@ DefaultDependencies=no
 After=sysinit.target local-fs.target
 Conflicts=shutdown.target
 Before=shutdown.target
+StartLimitIntervalSec=0
 
 [Service]
 Type=oneshot
 ExecStart={exec_start} service down
 # notify.send gets 45 s in total; keep ample margin for JSONL persistence and slow storage.
 TimeoutStartSec=90
+# An alert that still waits (the token of its channel, the network) is tried again for up to 30 minutes, until it goes
+# out, arx.service runs or somebody stops it.
+Restart=on-failure
+RestartSec=30
+RestartPreventExitStatus=1 2
 """
 
 
@@ -1693,21 +1699,24 @@ def _tamper(detail: str, key: str) -> dict:
 NOTIFY_BUDGET_S = 45
 
 
-def _notify_and_record(event: str, text: str, notify_send=None) -> None:
+def _notify_and_record(event: str, text: str, notify_send=None, keep: bool = False) -> dict:
     """Conserva el resultado por canal sin sustituir el incidente crítico que motivó el aviso.
 
     «ok» acredita que el canal aceptó el envío local, no que una persona lo haya leído. El presupuesto
-    deja margen para escribir todos los resultados; response.record redacta también valores anidados.
+    deja margen para escribir todos los resultados; response.record redacta también valores anidados. `keep`: lo que no
+    sale por la red queda guardado (notify.send).
     """
     from arx import notify
     from arx.modules import response
     try:
-        results = notify_send(text) if notify_send is not None else notify.send(text, budget_s=NOTIFY_BUDGET_S)
+        results = notify_send(text) if notify_send is not None else \
+            notify.send(text, budget_s=NOTIFY_BUDGET_S, **({"keep": True} if keep else {}))
     except Exception as e:  # avisar nunca puede impedir registrar el incidente ni romper ExecStopPost
         results = {"notifier": f"error: {e}"}
     if not isinstance(results, dict):
         results = {"notifier": "error: notifier returned no per-channel result"}
     response.record({"kind": "notify_result", "sev": "info", "event": event, "results": results})
+    return results
 
 
 def _restart_status() -> dict:
@@ -1763,19 +1772,146 @@ def _down_detail(status: dict) -> str:
               "journalctl -u arx")
 
 
+DOWN_KEY_WAIT_S = 15.0      # lo que el aviso de la caída espera a que el gate le dé el token, antes de guardarlo
+DOWN_RUN_S = 70.0           # lo que sigue pidiéndolo después (la unidad tiene 90 s)
+DOWN_SEND_S = 25.0          # lo que se deja libre para enviarlo cuando llegue
+DOWN_AGAIN = 75             # el aviso sigue guardado: la unidad se repite (Restart=on-failure)
+DOWN_MAX_S = 1800.0         # lo que la unidad se repite por una misma caída; después, el aviso guardado sale con el guardián
+DOWN_GAP_S = 300.0          # entre una repetición y la siguiente no pasa más: una marca sin acabar y más vieja no es de esta
+DOWN_TOLD = "down-told.json"
+
+
+def _down_incident() -> str | None:
+    """Qué caída de arx.service es esta (el arranque del sistema y cuándo acabó su proceso); None si systemd no lo dice."""
+    from arx.modules import selfprotect
+    try:
+        r = runcmd.run(["systemctl", "show", "arx.service", "--no-pager",
+                        "--property=InvocationID,ExecMainExitTimestampMonotonic"],
+                       capture_output=True, text=True, timeout=5)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    values = dict(line.split("=", 1) for line in textlines(r.stdout) if "=" in line) if r.returncode == 0 else {}
+    at = values.get("ExecMainExitTimestampMonotonic")
+    return f"{selfprotect._boot_id()}:{values.get('InvocationID')}:{at}" if at and at != "0" else None
+
+
+def _down_told_path() -> Path | None:
+    d = config.run_dir()
+    return None if d is None else d / DOWN_TOLD
+
+
+def _down_round() -> dict:
+    """La caída que la unidad ya contó en este arranque del sistema: {id, at (monotónico), kept (el aviso quedó en el
+    disco), done (la unidad acabó con ella)}; vacío si no hay ninguna."""
+    from arx.modules import selfprotect
+    path = _down_told_path()
+    d = config.read_json(path, {}) if path is not None else {}
+    at = d.get("at") if isinstance(d, dict) else None
+    ok = isinstance(at, (int, float)) and not isinstance(at, bool) and 0 <= at <= time.monotonic() and \
+        isinstance(d.get("id"), str) and d.get("boot") == selfprotect._boot_id()
+    return d if ok and (d.get("done") or time.monotonic() - at < DOWN_MAX_S + DOWN_GAP_S) else {}
+
+
+def _unknown_down() -> str:
+    """Una caída de la que systemd no dice cuál es: el arranque del sistema y «?»."""
+    from arx.modules import selfprotect
+    return f"{selfprotect._boot_id()}:?"
+
+
+def _same_down(a: str, b: str) -> bool:
+    """¿La misma caída? Con una que systemd no supo decir cuál era, dentro de las repeticiones, se cuenta como la misma."""
+    return a == b or _unknown_down() in (a, b)
+
+
+def _mark_down(d: dict) -> None:
+    path = _down_told_path()
+    if path is None:
+        return
+    try:
+        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        config.write_json(path, d)
+    except Exception as _err:  # noqa: BLE001 - sin la marca se vuelve a decir; nunca se deja de decir
+        vitals.swallowed("service._mark_down", _err)
+
+
+def _down_over(status: dict) -> bool:
+    """¿Ya no hay caída que contar? El guardián volvió (él envía lo guardado), o alguien lo paró a propósito: tras una
+    caída, arx.service queda «failed» o esperando su reinicio, nunca «inactive»."""
+    return status["restart_state"] == "recovered" or status.get("active_state") == "inactive"
+
+
+def _down_deliver(began: float, incident: str) -> int:
+    """El aviso de la caída quedó guardado porque ahora no puede salir (el gate no da el token, o falla la red): se
+    intenta mientras quepa en el plazo de la unidad, y si no sale, la unidad se repite. Con el guardián otra vez en
+    marcha, o parado a propósito, la unidad acaba y lo guardado lo envía el guardián."""
+    from arx import notify
+    from arx.modules import destkeys, response
+    while True:
+        if _down_over(_restart_status()):
+            return 0
+        if not notify.waiting_count():      # ya salió; si arx.service volvió a caer entretanto, eso también se dice
+            return 0 if _same_down(_down_incident() or incident, incident) else DOWN_AGAIN
+        if "telegram" not in notify.channels():
+            return 0
+        left = DOWN_RUN_S - (time.monotonic() - began)
+        if left < DOWN_SEND_S:
+            return DOWN_AGAIN
+        destkeys.wait_for([notify.BOT_TOKEN], left - DOWN_SEND_S)
+        if _down_over(_restart_status()):
+            return 0
+        if notify.flush_waiting(budget_s=max(1.0, DOWN_RUN_S - (time.monotonic() - began))):
+            response.record({"kind": "notify_result", "sev": "info", "event": "self_down", "results": {"telegram": "ok"}})
+            continue
+        time.sleep(2)
+
+
 def down(notify_send=None) -> int:
-    """OnFailure: registra si el reinicio está programado, recuperado, agotado o indeterminado."""
+    """OnFailure: registra si el reinicio está programado, recuperado, agotado o indeterminado, y avisa. Si el aviso queda
+    guardado, no acaba con 0 hasta que sale, el guardián vuelve o se para a propósito (_down_deliver), o pasan
+    DOWN_MAX_S desde que se contó esa caída."""
+    if notify_send is not None:
+        return _down(notify_send, None, {})
+    incident, told = _down_incident() or _unknown_down(), _down_round()
+    rc = _down(None, incident, told)
+    if rc == 0 and (told := _down_round()) and not told.get("done"):
+        _mark_down({**told, "done": True})
+    return rc
+
+
+def _down(notify_send, incident: str | None, told: dict) -> int:
     import socket
-    from arx.modules import response
+
+    from arx import notify
+    from arx.modules import destkeys, response, selfprotect
+    began, at = time.monotonic(), None
+    if told and told.get("done"):       # esa ya acabó: solo vale para no contarla otra vez
+        if told["id"] == incident != _unknown_down():
+            return 0
+    elif told:                          # la unidad se está repitiendo
+        if _restart_status().get("active_state") == "inactive":
+            return 0
+        if _same_down(told["id"], incident):
+            if began - told["at"] >= DOWN_MAX_S:
+                return 0
+            at = told["at"]
+            if told.get("kept"):
+                return _down_deliver(began, incident)
     status = _restart_status()
     detail = _down_detail(status)
     response.record({"kind": "self_down", "sev": "crit", "detail": detail,
                      "restart_state": status["restart_state"], "active_state": status["active_state"],
                      "sub_state": status["sub_state"], "systemd_result": status["result"],
                      "restarts": status["restarts"]})
-    _notify_and_record("self_down", tr("🛑 Arx failure on {host}: {detail}",
-                                      host=socket.gethostname(), detail=detail), notify_send)
-    return 0
+    if notify_send is None:
+        destkeys.wait_for([notify.BOT_TOKEN], DOWN_KEY_WAIT_S)
+    results = _notify_and_record("self_down", tr("🛑 Arx failure on {host}: {detail}",
+                                                host=socket.gethostname(), detail=detail), notify_send,
+                                 keep=notify_send is None)
+    if notify_send is not None or (results or {}).get("telegram") != notify.WAITING:
+        return 0
+    _mark_down({"id": incident, "boot": selfprotect._boot_id(), "at": began if at is None else at,
+                "kept": notify.waiting_saved()})
+    return _down_deliver(began, incident)
 
 
 def _restart_job() -> bool:
@@ -2268,6 +2404,7 @@ def uninstall() -> int:
     # 0.1.2: el vigía del DNS se va con el guardián, mientras el gate (que dice si la ventana está abierta) sigue
     systemctl("disable", "--now", "arx-revive.timer", "arx-txwatch.timer", "arx", "arx-firewall", "arx-dnsearly",
               check=False)
+    systemctl("stop", "arx-down.service", check=False)      # un aviso que se repetía hasta salir
     # 0.1.2: el código de `systemctl` no dice si se fue (sale con 0 aunque el proceso negara la parada y siga): sin el
     # guardián de verdad parado, no se quita nada más y la autoprotección vuelve a quedar como estaba
     alive = [u for u in ("arx.service", "arx-dnsearly.service") if not selfprotect.unit_gone(u)]

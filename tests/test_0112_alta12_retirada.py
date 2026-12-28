@@ -387,7 +387,8 @@ class TheServiceLeavesNothingOfArx(unittest.TestCase):
         self.assertIn("arx-gate.service", reset[0])
         self.assertLess(verbs.index("daemon-reload"), verbs.index("reset-failed"))
         stopped = [c[1] for c in self.calls if c[0] == "stop"]
-        self.assertEqual(stopped, ["arx-maintenance.slice", "arx.slice"])        # la que tiene procesos, no
+        # la que tiene procesos, no; antes, la unidad que avisa de una parada (se repite hasta entregar el aviso)
+        self.assertEqual(stopped, ["arx-down.service", "arx-maintenance.slice", "arx.slice"])
 
     def test_while_the_gate_holds_the_removal_its_unit_and_slices_stay(self):
         from arx.modules import gate
@@ -396,7 +397,7 @@ class TheServiceLeavesNothingOfArx(unittest.TestCase):
             self.run_it()
         self.assertNotIn(gate.UNIT_PATH + ".d", self.rmdirs)
         self.assertNotIn("arx-gate.service", [x for c in self.calls if c[0] == "reset-failed" for x in c])
-        self.assertEqual([c for c in self.calls if c[0] == "stop"], [])
+        self.assertEqual([c for c in self.calls if c[0] == "stop"], [("stop", "arx-down.service")])
 
 
 class OnlyArxsAuditRulesGo(unittest.TestCase):

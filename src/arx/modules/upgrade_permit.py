@@ -162,17 +162,25 @@ def issue(what: str, to: str | None, creds: tuple, cfg: dict | None = None, now:
             n = restore_totp(r["totp"])
             extra += tr(" The secrets of the accounts' codes ({n}) are back in /etc/arx/secrets.json for that "
                         "version.", n=n)
+        extra += _dest_back(r.get("dest"), r.get("dest_short"))
     else:
         p = {"what": what, "to": to if what == "downgrade" else None, "until": now + TTL_S, "by": name,
              "plazo": obstime.stamp(TTL_S)}
         p["mac"] = _mac(p)
         config.write_json(_path(), p)
-        if what == "downgrade" and selfprotect.totp_back_for(to):
-            # sin gate que conteste: si su fichero se deja leer (sin guarda del núcleo), los secretos vuelven igual
-            n = restore_totp(selfprotect.load_totp())
-            if n:
-                extra += tr(" The secrets of the accounts' codes ({n}) are back in /etc/arx/secrets.json for that "
-                            "version.", n=n)
+        # sin gate que conteste: si su fichero se deja leer (sin guarda del núcleo), los secretos vuelven igual
+        kept: dict = {}
+        back = what == "remove" or selfprotect.dest_back_for(to)
+        codes = selfprotect.load_totp(meta=kept) if back else {}
+        if what == "downgrade" and selfprotect.totp_back_for(to) and (n := restore_totp(codes)):
+            extra += tr(" The secrets of the accounts' codes ({n}) are back in /etc/arx/secrets.json for that "
+                        "version.", n=n)
+        from arx.modules import destkeys
+        sec = config.load_secrets()
+        here, dest = selfprotect.dest_entries(sec), kept.get("dest") or {}
+        # los que guardaba el gate y aquí no se dejan leer: se dicen por su nombre
+        short = [e for e in destkeys._marked(sec) if e not in here and e not in dest] if back else []
+        extra += _dest_back({e: v for e, v in dest.items() if e not in here}, short)
     detail = (tr("{by} allowed removing Arx for 15 min", by=name) if what == "remove" else
               tr("{by} allowed installing Arx {to} again for 15 min", by=name, to=to) if same_version(to, __version__)
               else tr("{by} allowed going back to Arx {to} for 15 min", by=name, to=to))
@@ -180,12 +188,35 @@ def issue(what: str, to: str | None, creds: tuple, cfg: dict | None = None, now:
     _notify("⚠ Arx: " + detail + ". " + tr("If it wasn't you, someone has that account's key and code."))
     if not for_gate.get("grant") and what == "remove" and selfprotect.settings(cfg)["enabled"]:
         r = selfprotect.ask_relaying({"op": "unlock", **for_gate, "minutes": TTL_S // 60}, timeout=15) or {}
-        extra = (tr(" The self-protection window is open too, while this session lasts.") if r.get("ok") else
-                 tr(" ⚠ The gate did not open the self-protection window ({why}): open it too with  sudo arx protect "
-                    "unlock", why=r.get("why") or "?"))
+        extra += (tr(" The self-protection window is open too, while this session lasts.") if r.get("ok") else
+                  tr(" ⚠ The gate did not open the self-protection window ({why}): open it too with  sudo arx protect "
+                     "unlock", why=r.get("why") or "?"))
     return True, "✓ " + detail + "." + extra + (tr(" Now:  sudo apt remove arx  (or dnf remove arx)")
                                                 if what == "remove" else
                                                 tr(" Now install that version with your package manager."))
+
+
+def _dest_back(values, short=()) -> str:
+    """Los secretos de destino que guardaba el gate (IA, bot, exportación, reputación), otra vez en secrets.json antes de
+    parar o cambiar nada; lo que se dice de ello."""
+    from arx.modules import destkeys
+    values = values if isinstance(values, dict) else {}
+    short = [str(e) for e in short or ()][:12]
+    out = ""
+    if values:
+        try:
+            back = destkeys.put_back(values)
+        except OSError:
+            back = False
+        if back:
+            out = tr(" The secrets of the destinations ({n}: AI, bot, exports) are back in /etc/arx/secrets.json.",
+                     n=len(values))
+        else:
+            short = sorted({*short, *values})
+    if short:
+        out += tr(" ⚠ These are not back in /etc/arx/secrets.json yet: {n}. Do not go on: repeat this order in "
+                  "a moment (and look at the free space of /etc/arx).", n=", ".join(short))
+    return out
 
 
 OLD_SCRYPT_N_MAX = 2 ** 15   # lo que leen las versiones anteriores a selfprotect.TOTP_IN_GATE_SINCE (64 MiB de memoria)

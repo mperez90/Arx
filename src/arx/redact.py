@@ -229,9 +229,19 @@ def invalidate_known() -> None:
     _known_cache.update(sig=None, at=-1e9)
 
 
+_given: set = set()     # los que este proceso tiene en memoria sin estar en secrets.json (los que da el gate, 0.1.3)
+
+
+def remember(value: str) -> None:
+    """Un secreto que este proceso recibió de otro sitio que secrets.json: también se redacta por su valor exacto."""
+    if isinstance(value, str) and len(value) >= 6 and value not in _given:
+        _given.add(value)
+        invalidate_known()
+
+
 def known_secrets() -> list[str]:
-    """Valores exactos a redactar: secretos de config + llave/activation_id de licencia. Se vuelven a leer solo si
-    cambió el fichero de secretos (antes, dos lecturas de disco en cada `record`)."""
+    """Valores exactos a redactar: secretos de config + llave/activation_id de licencia, y los que dio el gate. Se
+    vuelven a leer solo si cambió el fichero de secretos (antes, dos lecturas de disco en cada `record`)."""
     import time
     path = config.secrets_path()
     now = time.monotonic()
@@ -252,7 +262,7 @@ def known_secrets() -> list[str]:
         sig = (sig, None)
     if sig == _known_cache["sig"] and sig != (None, None):   # solo dos `stat`: sin leer ni parsear nada
         return _known_cache["vals"]
-    vals: list[str] = []
+    vals: list[str] = list(_given)
     for v in config.load_secrets().values():
         if isinstance(v, str) and len(v) >= 6:
             vals.append(v)

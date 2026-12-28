@@ -349,7 +349,8 @@ the bpf LSM active (lsm=…,bpf on Ubuntu).
 Send every event of the sealed incident log out, as a stable JSON event (arx.event/1): syslog (RFC 5424 or 3164,
 UDP, TCP or TLS; JSON or CEF), a JSON Lines file, Slack, Discord, Teams, signed webhooks, email (SMTP with STARTTLS)
 and a Prometheus textfile. Each destination keeps its own cursor in the log, so nothing is lost while it is down.
-Secrets (webhook URLs, SMTP password, signing key) live in secrets.json.
+Secrets (webhook URLs, SMTP password, signing key) live in secrets.json or, with self-protection on, in the gate's own
+file.
 .B rm
 asks for an account.
 .TP

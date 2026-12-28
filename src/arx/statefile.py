@@ -373,6 +373,7 @@ _ENTRIES = (
     StateFile("vault", "response", shape="dir"),
     StateFile("verdict_stats.json", "metrics", run_overlay=True),
     StateFile("vulns", "vulns", shape="dir"),
+    StateFile("waiting-alerts.json", "notify", run_overlay=True, lock="notify_waiting"),
     StateFile("watch.json", "guard", run_overlay=True),
     StateFile("webapps.json", "webapps"),
     StateFile("webbook.json", "webbook"),
