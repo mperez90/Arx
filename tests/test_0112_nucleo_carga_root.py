@@ -89,6 +89,8 @@ SINCE = {
     "arx_brk_ftruncate": ((6, 2), "el gancho file_truncate"),
     "arx_self_tpmf": ((6, 2), "el gancho file_truncate"),
     "arx_tree_ftrunc": ((6, 2), "el gancho file_truncate"),
+    "arx_ks_exe_acl": ((6, 2), "el gancho inode_set_acl; antes, una ACL entra por setxattr"),
+    "arx_ks_exe_rmac": ((6, 2), "el gancho inode_remove_acl; antes, una ACL se quita por removexattr"),
     "arx_vt_ioctl32": ((6, 8), "el gancho file_ioctl_compat"),
     "arx_sec_ioctl32": ((6, 8), "el gancho file_ioctl_compat"),
 }
@@ -709,7 +711,8 @@ class EveryProgram(unittest.TestCase):
                 "arx_scr_free", "arx_uh_fork", "arx_uh_exec", "arx_uh_free",
                 *(f"arx_{n}" for n in unitchain.LINKS), *hooks, "arx_ks_trk_exec", "arx_ks_trk_setuid",
                 "arx_ks_trkcomm", "arx_ks_agent_listen", "arx_ks_agent_accept", "arx_ks_agent_free",
-                "arx_ks_exe_attr", "arx_ks_exe_xattr", "arx_ks_exe_rmxatt", "arx_ks_script_l", "arx_ks_link_tex",
+                "arx_ks_exe_attr", "arx_ks_exe_xattr", "arx_ks_exe_rmxatt", "arx_ks_exe_acl",
+                "arx_ks_exe_rmac", "arx_ks_script_l", "arx_ks_link_tex",
                 *(f"arx_ks_{n}" for n in kshield.PIN_GUARD)]
         with open(bpflsm.BTF_PATH, "rb") as f:
             hashes = "BPF_FUNC_ima_file_hash" in kshield.enum_values(bpflsm.BTF(f.read()), "bpf_func_id")
@@ -917,7 +920,7 @@ class EveryProgram(unittest.TestCase):
         for lsm in (True, False):
             with self.subTest(lsm=lsm), self.every("arx_tpm_once"):
                 once_denies_the_second(self, lsm)
-        cg = tempfile.mkdtemp(prefix="arx-load-", dir="/sys/fs/cgroup")
+        cg = tempfile.mkdtemp(prefix="arx-load-", dir=CGROUP2)
         self.addCleanup(os.rmdir, cg)
         pin = early_pins(self)["SYSCTL_PIN"]
         with self.every("arx_sysctl"), mock.patch.object(tpmlock, "_cg_root", lambda: cgroupfs.Root(cg, magic=None)), \
