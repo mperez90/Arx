@@ -1787,6 +1787,54 @@ class TheSetsNobodyIsGoingToHandOver(unittest.TestCase):
             self.assertEqual(selfprotect.secrets_orphaned(), [])
 
 
+class TheGateLooksForThem(unittest.TestCase):
+    """Comparar los programas de un conjunto los carga, y desde una sesión eso pide la ventana: lo mira el gate."""
+
+    def keeper(self, **st):
+        k = selfprotect.Keeper({})
+        k.sec, k.sec_state, k.totp_wait, k.totp_wait_why = None, "waiting (arx-sec-5)", False, None
+        k.__dict__.update(st)
+        return k
+
+    def test_while_it_waits_and_now_and_then(self):
+        k, clock = self.keeper(), [100.0]
+        look = mock.Mock(side_effect=[["/a"], ["/b"]])
+        with mock.patch.object(selfprotect, "secrets_orphaned", look), \
+                mock.patch.object(selfprotect.time, "monotonic", lambda: clock[0]):
+            k._see_orphans()
+            clock[0] += selfprotect.ORPHANS_EVERY_S - 1
+            k._see_orphans()
+            self.assertEqual((k.orphaned, look.call_count), (["/a"], 1))
+            clock[0] += 1
+            k._see_orphans()
+            self.assertEqual((k.orphaned, look.call_count), (["/b"], 2))
+            self.assertEqual(k._orphans_told(), ["/b"])
+            clock[0] += 3 * selfprotect.ORPHANS_EVERY_S
+            self.assertIsNone(k._orphans_told())             # ya no lo mira nadie: no se da por actual
+            k.sec_state = "kernel"
+            k._see_orphans()
+        self.assertEqual((k.orphaned, look.call_count), (None, 2))
+
+    def test_only_when_another_set_keeps_them(self):
+        for st, looks in (({"sec_state": "off"}, 0), ({"sec_state": "error: x"}, 0),
+                          ({"sec": mock.Mock(), "sec_state": "kernel", "totp_wait": True, "totp_wait_why": "kernel"}, 1),
+                          ({"sec": mock.Mock(), "sec_state": "kernel", "totp_wait": True, "totp_wait_why": "tpm"}, 0)):
+            with self.subTest(**{k: str(v) for k, v in st.items()}), \
+                    mock.patch.object(selfprotect, "secrets_orphaned", mock.Mock(return_value=[])) as look:
+                k = self.keeper(**st)
+                k._see_orphans()
+                self.assertEqual((look.call_count, k.orphaned), (looks, [] if looks else None))
+
+    def test_what_the_gate_says_is_not_looked_at_again(self):
+        look = mock.Mock(return_value=["/mirado"])
+        with mock.patch.object(selfprotect, "secrets_orphaned", look):
+            self.assertEqual(selfprotect.orphaned_seen({"orphaned": ["/gate"]}), ["/gate"])
+            self.assertEqual(selfprotect.orphaned_seen({"orphaned": []}), [])
+            look.assert_not_called()
+            self.assertEqual(selfprotect.orphaned_seen({"orphaned": None}), ["/mirado"])     # con la protección apagada
+            self.assertEqual(selfprotect.orphaned_seen({}), ["/mirado"])                     # un gate de antes
+
+
 class WhatDoctorSaysOfTheSet(unittest.TestCase):
     def check(self, state, orphaned=(), guard=True):
         from arx.modules import doctor

@@ -1397,7 +1397,7 @@ def check_gate_secrets(c: dict) -> dict:
     # con la autoprotección apagada el gate no guarda ni espera ninguno, pero uno que quedó de un gate anterior, sin
     # nadie vivo que lo sujete, le sigue negando los secretos
     if state in ("", "off") and not (st.get("totp_wait") and st.get("totp_wait_why") not in ("tpm", "sealed")
-                                     and selfprotect.secrets_orphaned()):
+                                     and selfprotect.orphaned_seen(st)):
         return _check("gate_secrets", OK, tr("the accounts' code secrets are not guarded in the kernel here "
                                              "(self-protection off or no bpf LSM)"))
     full = st.get("keys_full") if isinstance(st.get("keys_full"), dict) else None
@@ -1427,7 +1427,7 @@ def check_gate_secrets(c: dict) -> dict:
                                                "previous gate ({why}); the gate tries again by itself", why=m.group(1)),
                       tr("if it lasts, look at  journalctl -u arx-gate"))
     if state in ("", "off") or state.startswith("waiting"):
-        orphaned = selfprotect.secrets_orphaned()
+        orphaned = selfprotect.orphaned_seen(st)
         if orphaned:   # pinroot (lab): nadie vivo lo sujeta, nadie se lo va a pasar
             return _check("gate_secrets", FAIL, tr("the gate waits for the set that guards the accounts' code secrets, "
                                                    "and nobody alive holds it ({sets}): nobody is going to hand it "
