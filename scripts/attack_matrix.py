@@ -66,12 +66,13 @@ NO_TECHNIQUE: dict[str, str] = {k: why for why, names in (
         "log_gate_late log_keep_rule log_queue_overflow log_rotated log_seal_bound log_seal_gap log_unsealed_bound "
         "own_memory pkg_manifest_sealed pkg_seal_tampered pkg_seal_unconfirmed profile_extended "
         "self_check_unavailable self_guard_incomplete self_image_new self_life_quiet self_life_twin "
-        "self_state_unsaved self_unit_known self_units_enforced self_unsigned_build self_writes_untaken "
+        "self_state_signed self_state_unread self_state_unsaved self_unit_known self_units_enforced self_unsigned_build self_writes_untaken "
         "sensor_hung sensor_loss valuable_btrfs_blind valuable_budget_fixed "
         "valuable_budget_sealed valuable_learning_peak valuable_live_unanswered valuable_tree_unresolved"),
     (_ACCOUNT, "account_contained account_lock_orphan account_locked account_reverted ai_pending block_decisions confirm "
         "hot_stop log_rekey remote_breakglass self_accounts self_authorized self_config_off_refused self_permit "
-        "self_refused self_unlock_refused self_unlock_stale self_unlocked valuable_tree_released valuable_window_used "
+        "self_refused self_unlock_refused self_unlock_stale self_unlocked silence_ended "
+        "valuable_tree_released valuable_window_used "
         "work_window_closed work_window_opened"),
     (_CHANGE, "account_habit actions_flood bpf_load canary_echo canary_echo_hijack canary_tampered clock_behind dns_new "
         "risk_book_clock "

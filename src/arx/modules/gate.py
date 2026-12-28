@@ -60,7 +60,7 @@ import sys
 import threading
 import time
 
-from arx import cgroupfs, config, fswalk, obstime, runcmd, tpmseal
+from arx import cgroupfs, config, fswalk, obstime, runcmd, stateseal, tpmseal
 from arx.i18n import tr
 from arx.modules import actorkey, fanfd, fusefence, gatebreak, gateown, lastknown, procid, statsig, turns, unitpath, vitals, \
     zonewalk
@@ -4774,6 +4774,7 @@ def _verifier_only(cfg: dict | None, fg=None, opens: str = "off") -> int:
                                 watch_path=str(config.state_dir() / "watch.json"))
     _ready_state["hook"] = lambda k=keeper: _anchor_ready(k)   # gate-vuelve (1): READY, al núcleo
     config.set_in_force(getattr(keeper, "in_force_here", None))   # en el gate, lo en vigor: lo que él tiene avalado
+    stateseal.hold(getattr(keeper, "manifest_holds", None))      # y de lo que decide, las huellas de su manifiesto
     keeper.fg = fg
     from arx.modules import gatesign
     keeper.signer = gatesign.Signer(keeper, starting=True)   # 0.1.2: las llaves que firman (tras el primer repaso)
@@ -5278,6 +5279,7 @@ def _run_service(cfg: dict | None = None) -> int:
         _ready_state["hook"] = lambda k=keeper: _anchor_ready(k)   # gate-vuelve (1): READY, al núcleo
         config.hold_writes(getattr(keeper, "_trees_shut", None))   # sin registrar aún, lo que ya está en los árboles de Arx espera
         config.set_in_force(getattr(keeper, "in_force_here", None))   # en el gate, lo en vigor: lo que él tiene avalado
+        stateseal.hold(getattr(keeper, "manifest_holds", None))      # y de lo que decide, las huellas de su manifiesto
         from arx.modules import gatesign
         keeper.signer = gatesign.Signer(keeper, starting=True)   # 0.1.2: las llaves que firman (tras el primer repaso)
         g.keeper = keeper

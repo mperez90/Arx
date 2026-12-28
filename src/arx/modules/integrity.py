@@ -23,7 +23,7 @@ import subprocess
 import time
 import zlib
 
-from arx import config, fsname, memo, redact, runcmd
+from arx import config, fsname, memo, redact, runcmd, stateseal
 from arx.i18n import tr
 from arx.modules import cfgsem
 from arx.modules import statsig
@@ -942,6 +942,7 @@ def register_own(path: str, content: str | bytes) -> None:
     data = own_artifacts()
     data[path] = hashlib.sha256(raw).hexdigest()
     config.write_json(_own_path(), data)
+    stateseal.now()       # el fichero va detrás: un corte entre los dos no lo deja sin anotar
 
 
 def place_own(path: str, text: str, mode: int = 0o644, owner: tuple[int, int] | None = None) -> None:
@@ -972,6 +973,7 @@ def forget_own(path: str) -> None:
     data = own_artifacts()
     if data.pop(path, None) is not None:
         config.write_json(_own_path(), data)
+        stateseal.now()
 
 
 def retire_own(path: str) -> None:

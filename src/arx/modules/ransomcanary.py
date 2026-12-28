@@ -24,7 +24,7 @@ import stat
 import time
 import zipfile
 
-from arx import config
+from arx import config, stateseal
 from arx.modules import safepath
 
 MAX_DIRS = 500             # directorios con cebo, como mucho (los que más ficheros tienen primero; ~20 MB)
@@ -275,6 +275,7 @@ def place(roots: list[str], cfg: dict | None = None, now: float | None = None) -
     s = settings(cfg)
     if not s["enabled"]:
         return {"placed": 0, "kept": 0, "first": 0}
+    stateseal.ensure("ransom-canaries.json")   # sin poder apuntarlos, no se pone ninguno
     now = time.time() if now is None else now
     items = {c["path"]: c for c in load()}
     sbs: dict[int, dict | None] = {}
@@ -325,6 +326,8 @@ def place(roots: list[str], cfg: dict | None = None, now: float | None = None) -
     for p in [p for p in items if p not in wanted]:   # un directorio que ya no lo merece: el cebo se va
         _remove_one(items.pop(p))
     _save(list(items.values()))
+    if placed:
+        stateseal.now()
     return {"placed": placed, "kept": kept, "first": first, "total": len(items)}
 
 

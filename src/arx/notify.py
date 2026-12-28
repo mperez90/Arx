@@ -84,6 +84,9 @@ def mute(hours: int, now: float | None = None) -> None:
     now = time.time() if now is None else now
     from arx import obstime
     hours = max(0, min(int(hours), MUTE_MAX_H))
+    if hours <= 0:   # volver a avisar: sin silencio (y lo que solo endurece no pide cuenta)
+        config.remove_state(_mute_path())
+        return
     config.write_json(_mute_path(), {"at": now, "until": now + hours * 3600,
                                      **({"plazo": obstime.stamp(hours * 3600)} if hours else {})})   # con 0, ya acabó
 
@@ -521,11 +524,10 @@ def defer_findings(items: list) -> None:
 @serialized("notify_deferred", soft=True)
 def take_deferred() -> list:
     """Devuelve y VACÍA lo diferido (al terminar las horas de silencio)."""
-    from arx.modules import treeops
     cur = config.read_json(_deferred_path(), []) or []
     if cur:
         try:
-            treeops.remove(_deferred_path(), missing_ok=False)
+            config.remove_state(_deferred_path())
         except OSError:
             config.write_json(_deferred_path(), [], soft=True)
     return cur

@@ -50,6 +50,18 @@ def _logged_mark() -> float:
     return max(ts) if ts else 0.0
 
 
+def _filed_vouched() -> bool:
+    """¿Da el gate por bueno trusttime.json tal como está? (sin gate con cuentas, sí, como siempre). Uno escrito a mano
+    con una hora del futuro pondría el suelo de las firmas por delante y todas caducarían."""
+    try:
+        from arx import accounts
+        return bool(accounts.attested("trusttime"))
+    except Exception as e:  # noqa: BLE001 - sin poder preguntarlo, no se da por bueno
+        from arx.modules import vitals
+        vitals.swallowed("trusttime._filed_vouched", e)
+        return False
+
+
 def mark() -> float:
     p = str(_path())
     with _lock:
@@ -57,6 +69,8 @@ def mark() -> float:
             return _mem["t"]
     d = config.read_json(_path(), {})
     filed = float(d.get("t") or 0) if isinstance(d, dict) and isinstance(d.get("t"), (int, float)) else 0.0
+    if filed and not _filed_vouched():
+        filed = 0.0     # lo del fichero, solo si el gate lo da por bueno (lo escribe el guardián): si no, el registro
     logged = _logged_mark()
     with _lock:
         if _mem["t"] is None or _mem["path"] != p:

@@ -44,7 +44,6 @@ from datetime import datetime, timezone
 from arx import __version__, config, consensus, ed25519
 from arx.i18n import tr
 from arx.modules import logchain, logcursor
-from arx.modules import treeops
 
 DEFAULT_INTERVAL_S = 60
 MIN_INTERVAL_S, MAX_INTERVAL_S = 15, 600
@@ -296,10 +295,7 @@ def set_pause(seconds: float, reason: str, now: float | None = None) -> dict:
 
 
 def end_pause() -> None:
-    try:
-        treeops.remove(_pause_path(), missing_ok=False)
-    except FileNotFoundError:
-        pass
+    config.remove_state(_pause_path())
 
 
 # ── el latido ────────────────────────────────────────────────────────────────

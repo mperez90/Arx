@@ -16,11 +16,13 @@ SRC = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "src")
 
 # (módulo, función, llamada, origen) -> por qué su origen no es un temporal de treeops
 RENAMES = {
+    ("arx/stateseal.py", "_keep_good", "os.replace", "tmp"): "el temporal de config._temp_path (treeops.temp_for)",
+    ("arx/stateseal.py", "_put", "os.replace", "tmp"): "el temporal de config._whole_temp (treeops.temp_for)",
     ("arx/config.py", "writing", "os.replace", "tmp"): "el temporal de _temp_path (treeops.temp_for)",
     ("arx/config.py", "write_file", "os.replace", "tmp"): "el temporal de _temp_path (treeops.temp_for)",
     ("arx/config.py", "_first", "os.replace", "tmp"): "el temporal de _temp_path (treeops.temp_for), sin enlaces duros",
     ("arx/config.py", "Prepared.commit", "os.replace", "self.tmp"): "el temporal de _temp_path (treeops.temp_for)",
-    ("arx/config.py", "_write_json_locked", "os.replace", "tmp"): "el temporal de _temp_path (treeops.temp_for); en un "
+    ("arx/config.py", "_write_json_core", "os.replace", "tmp"): "el temporal de _temp_path (treeops.temp_for); en un "
                                                                    "montaje dentro del árbol, junto al fichero",
     ("arx/config.py", "secret_once", "os.replace", "path"): "apartar un secreto propio dañado: si el núcleo lo niega, "
                                                             "falla y se dice (solo lo crean el gate y el guardián)",

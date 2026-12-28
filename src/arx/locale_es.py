@@ -18523,4 +18523,60 @@ ES = {
     "kept by Arx's gate": "la guarda el gate de Arx",
     "the bot token is kept by Arx's gate, which is not giving it now":
         "el token del bot lo guarda el gate de Arx, que ahora no lo entrega",
+    'Arx sealed what it learned and accepted as it is now ({n} files): from now on a change made without an Arx account is not used, and it is said':
+        'Arx selló lo que aprendió y aceptó tal como está ahora ({n} ficheros): desde ahora, un cambio hecho sin una cuenta de Arx no se usa, y se dice',
+    '{file} was changed without an Arx account ({what}): Arx did not use it and already put back the last good one':
+        '{file} se cambió sin una cuenta de Arx ({what}): Arx no lo usó y ya volvió a poner la última buena',
+    ' (while Arx was not running)':
+        ' (mientras Arx no estaba en marcha)',
+    "what Arx learned and accepted decides what it says nothing about: changing it by hand is root touching Arx's state, a sign of an intrusion":
+        'lo que Arx aprendió y aceptó decide de qué no dice nada: cambiarlo a mano es root tocando el estado de Arx, señal de una intrusión',
+    "Arx has not been able to read what it learned for {m} min ({files}: {err}): it goes on with the last good copy":
+        'Arx lleva {m} min sin poder leer lo que aprendió ({files}: {err}): sigue con la última copia buena',
+    "the files are there but the system does not let them be read (the disk, or no memory or file descriptors left); check the disk and the kernel log, and restart Arx when it is solved":
+        'los ficheros están, pero el sistema no deja leerlos (el disco, o no queda memoria o descriptores de fichero); mira el disco y el registro del núcleo, y reinicia Arx cuando esté resuelto',
+    "Arx cannot read what it learned ({file}: {err}), nor its last good copy: it does not start watching until it can, and tries again every few seconds":
+        'Arx no puede leer lo que aprendió ({file}: {err}), ni su última copia buena: no empieza a vigilar hasta que pueda, y vuelve a intentarlo cada pocos segundos',
+    "the files are there but the system does not let them be read (the disk, or no memory or file descriptors left); Arx does not learn again from zero because of it. Check the disk and the kernel log: it goes on by itself as soon as they can be read":
+        'los ficheros están, pero el sistema no deja leerlos (el disco, o no queda memoria o descriptores de fichero); Arx no vuelve a aprender de cero por eso. Mira el disco y el registro del núcleo: sigue solo en cuanto se dejen leer',
+    "Arx cannot read what it learned ({file}: {err}): no sweep was made":
+        'Arx no puede leer lo que aprendió ({file}: {err}): no se ha hecho ningún barrido',
+    "  what Arx learned can be read again: it starts watching":
+        '  lo que Arx aprendió se deja leer otra vez: empieza a vigilar',
+    "Arx itself wrote {file} while this order was working: nothing was written; run it again":
+        'el propio Arx escribió {file} mientras esta orden trabajaba: no se ha escrito nada; vuelve a lanzarla',
+    "Arx's gate did not take the change ({why}): nothing was written to {file}; try again in a moment":
+        'el gate de Arx no aceptó el cambio ({why}): no se ha escrito nada en {file}; vuelve a intentarlo en un momento',
+    "Arx sealed what it learned as it is now ({n} files): the gate's state could not be checked, so what was there before is not known":
+        'Arx selló lo que aprendió tal como está ahora ({n} ficheros): el estado del gate no se pudo comprobar, así que no se sabe qué había antes',
+    "what Arx takes as normal decides what it says nothing about; if someone changed it while the gate's state was lost, Arx now takes that as good. Review arx status and the gate's journal":
+        'lo que Arx toma por normal decide de qué no dice nada; si alguien lo cambió mientras el estado del gate estaba perdido, Arx ahora lo da por bueno. Revisa arx status y el registro del gate',
+    '{file} appeared without an Arx account ({what}): Arx does not use it':
+        '{file} apareció sin una cuenta de Arx ({what}): Arx no lo usa',
+    '{file} was changed without an Arx account ({what}) and there is no good copy to put back: Arx does not use it and starts it again from nothing':
+        '{file} se cambió sin una cuenta de Arx ({what}) y no hay copia buena que volver a poner: Arx no lo usa y lo empieza de nuevo desde cero',
+    'changing {file} changes what Arx learned or accepted: it needs an Arx account (nothing was written)':
+        'cambiar {file} cambia lo que Arx aprendió o aceptó: hace falta una cuenta de Arx (no se escribió nada)',
+    'not JSON ({n} bytes)':
+        'no es JSON ({n} bytes)',
+    "Arx's gate has not taken what the guard learned for {m} min ({files}): Arx keeps it in memory and asks again on every round":
+        'el gate de Arx lleva {m} min sin tomar lo que aprendió el guardián ({files}): Arx lo guarda en memoria y lo vuelve a pedir en cada vuelta',
+    "the gate does not answer or does not recognize the guard; look at arx status and the gate's journal":
+        'el gate no contesta o no reconoce al guardián; mira arx status y el registro del gate',
+    "{file} is not what Arx's gate holds (it was changed outside Arx): nothing was written; Arx's guard puts back the last good one":
+        '{file} no es lo que tiene el gate de Arx (se cambió fuera de Arx): no se escribió nada; el guardián de Arx vuelve a poner la última buena',
+    "Arx's gate is still checking its sealed state: nothing was written to {file}; try again in a moment":
+        'el gate de Arx aún está comprobando su estado sellado: no se escribió nada en {file}; vuelve a probar en un momento',
+    'If the change was yours, seal it again with your Arx account:  {cmd}':
+        'Si el cambio fue tuyo, vuelve a sellarlo con tu cuenta de Arx:  {cmd}',
+    'If the change was yours, make it with the Arx command that does it, with your Arx account':
+        'Si el cambio fue tuyo, hazlo con la orden de Arx que lo hace, con tu cuenta de Arx',
+    '{comm} (pid {pid}) ended the silence of {file} without an Arx account (ending one needs none)':
+        '{comm} (pid {pid}) quitó el silencio de {file} sin una cuenta de Arx (quitarlo no la pide)',
+    '{file} was not what Arx had written: Arx did not use it and works it out again':
+        '{file} no era lo que Arx había escrito: Arx no lo usó y lo calcula de nuevo',
+    'Arx keeps there what it already worked out, so as not to do it twice; nothing is lost, but someone who can change it is root on this server. If it was not you, look at who was on the server then':
+        'Arx guarda ahí lo que ya calculó, para no hacerlo dos veces; no se pierde nada, pero quien puede cambiarlo es root en este servidor. Si no fuiste tú, mira quién estaba en el servidor en ese momento',
+    "Arx's gate could not save its own state (is the disk full?): nothing was written to {file}; free some space and try again":
+        'el gate de Arx no pudo guardar su propio estado (¿está lleno el disco?): no se escribió nada en {file}; libera espacio y vuelve a probar',
 }

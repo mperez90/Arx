@@ -49,6 +49,9 @@ def cmd_recon(args: argparse.Namespace) -> int:
 def cmd_learn(args: argparse.Namespace) -> int:
     from arx.modules import baseline
     if getattr(args, "auto_tick", False):  # lo ejecuta el temporizador (M3)
+        from arx import stateseal
+        if stateseal.governs():
+            return 0   # base-firmada: con un gate que firma, aprende el guardián en sus barridos (sin cuenta, root no)
         return baseline.auto_tick()
     if getattr(args, "cancel", False):  # `arx learn --cancel` a secas también cancela: nunca toma una muestra
         return baseline.auto_cancel()
@@ -64,13 +67,17 @@ def cmd_learn(args: argparse.Namespace) -> int:
             return 1
         return baseline.close_cobred_window(by=who)
     # rc14: sobre una base sellada, aprender absorbe lo que cambió y volver a sellar guarda como buenas las copias de
-    # los ficheros críticos de ahora: afloja (decide)
-    if not args.status and ((baseline.load() or {}).get("meta") or {}).get("sealed") \
-            and not _account_ok("decide", "learn on a sealed baseline"):
+    # los ficheros críticos de ahora: afloja (decide). 0.1.2 (base-firmada): con cuentas, siempre (aprender sin sellar
+    # también cambia lo que Arx da por normal, y la base solo vale con lo que el gate da por bueno). Una sola petición:
+    # el pase de `learn --auto` vale para lo que apunta
+    from arx.modules import service
+    units = getattr(args, "auto", False) and service.needs_account()
+    sealed = bool(((baseline.load() or {}).get("meta") or {}).get("sealed"))
+    if not args.status and (sealed or not units) \
+            and not _account_ok("decide", "learn on a sealed baseline" if sealed else "learn"):
         return 1
     if getattr(args, "auto", False):
-        from arx.modules import service
-        if service.needs_account() and not _account_ok("configure", "learn --auto"):   # escribe unidades de Arx
+        if units and not _account_ok("configure", "learn --auto"):   # escribe unidades de Arx
             return 1
         return baseline.auto_start(days=args.days)
     return baseline.run(samples=args.samples, interval=args.interval,
@@ -1891,8 +1898,12 @@ def main(argv: list[str] | None = None) -> int:
     except config.LockTimeout as e:   # Y1: otro proceso de Arx tiene el cerrojo de lo que esta orden escribe
         print("⛔ " + str(e))
         return 1
-    except PermissionError:   # una de ANY_ACCOUNT que esta vez sí iba a leer lo de Arx
-        if not _closed(argv):
+    except PermissionError as e:
+        from arx import stateseal
+        if isinstance(e, stateseal.NotSealed):   # base-firmada: lo que decide no se escribe sin que el gate lo acepte
+            if not getattr(e, "said", False):
+                print("⛔ " + str(e))
+        elif not _closed(argv):   # una de ANY_ACCOUNT que esta vez sí iba a leer lo de Arx
             raise
         return 1
 

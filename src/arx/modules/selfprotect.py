@@ -235,11 +235,13 @@ REQUEST_SMALL = 16384      # lo que vale para cualquiera (revisión de gatefix, 
 # y solo entonces pide el cuerpo. Un cuerpo cada vez (BODIES_MAX), de hasta BODY_MAX bytes y BODY_MIB de memoria una vez
 # leído (heavy_max la descuenta del MemoryMax de la unidad).
 BODY_OPS = ("base", "wrote", "sign_beat", "sign_node", "lc_seal", "lc_check",   # 0.1.2 (gatesign): lo que firma el gate
-            "dest_wrote")   # lo que escribió una orden en secrets.json (sus secretos de destino)
+            "dest_wrote",   # lo que escribió una orden en secrets.json (sus secretos de destino)
+            "manifest_begin")   # base-firmada: lo que una orden sin pase va a dejar escrito
 BODY_MAX = 16 << 20
 BODY_MIB = 64
 BODIES_MAX = 1
 NUMBER_CHARS_MAX = config.NUMBER_CHARS_MAX   # las cifras de un número (un entero enorme retiene el GIL al leerlo)
+MANIFEST_BODY_MAX = 1024   # lo que se lee sin pase en un manifest_begin: lo que endurece (stateseal.HARDENS) es {} o nada
 BODY_SLOT_WAIT_S = 2.0     # lo que se espera el hueco de un cuerpo antes de contestar «busy» (menos que el cliente)
 # lo más que se lee de cada fichero vigilado y lo que puede ocupar en memoria una vez leído (WATCH_MIB, que heavy_max
 # también descuenta): el cargador estricto de config (STRICT_CAPS), el mismo para el gate, el guardián y la CLI
@@ -281,7 +283,14 @@ EXPECT_MAX = 8
 # a mano y el canal le obedecía; ahora un cambio que no anuncie alguien con cuenta es un aviso crítico y lo sensible
 # por ese canal solo vale con la lista que el gate reconoce.
 # lo que da Keeper._sealed_memory: con todo ello se compara si hay algo nuevo que sellar (_persist_if_changed)
-SEALED_KEYS = ("accounts_photo", "photos", "reseal", "returned")
+# lo que se sella para el arranque siguiente: la foto de las cuentas, la de cada fichero vigilado y el manifiesto de lo que
+# decide (base-firmada: nombre → huella y versión, con lo anunciado aún sin confirmar)
+SEALED_PARTS = ("accounts_photo", "photos", "manifest")
+SEALED_KEYS = (*SEALED_PARTS, "reseal", "returned")
+MANIFEST_OPS = ("manifest_seed", "manifest_begin", "manifest_commit")
+MANIFEST_PENDING_MAX = 8          # lo anunciado y sin confirmar que se acepta de cada fichero
+MANIFEST_PERMS = ("operate", "decide", "maintain", "configure")   # el pase de una orden que cambia lo que decide
+_SHA_RE = re.compile(r"[0-9a-f]{64}")
 WATCHED = ("accounts", "config", "mode", "pause", "remote", "pkgseal", "pkgseal-keys", "trusttime", "maintainers")
 CHANGED_UNDER_LOCK_EVERY_S = 300   # K1: el aviso de un fichero cambiado bajo el cerrojo de una orden, como mucho tan a menudo
 # Revisión C2 de L3: el sello de los manifiestos de paquete, la copia de las llaves fijadas y la hora de confianza solo
@@ -397,11 +406,40 @@ def _enforced(cfg) -> dict:
             "protect": ((cfg.get("protect") or {}).get("enabled") is True)}
 
 
+def _manifest_files(d, none_ok: bool) -> dict:
+    """{nombre: huella} de una petición: solo los que deciden, con una huella de verdad (o None, si vale «no existe»)."""
+    if not isinstance(d, dict):
+        return {}
+    return {n: h for n, h in d.items() if n in config.SEALED_NAMES and
+            ((isinstance(h, str) and _SHA_RE.fullmatch(h)) or (none_ok and h is None))}
+
+
+def _manifest_of(m) -> dict | None:
+    """El manifiesto sellado, limpio (lo que no tiene su forma no se toma)."""
+    if not isinstance(m, dict):
+        return None
+    files = {n: {"sha": e.get("sha"), "v": int(e.get("v") or 0)} for n, e in (m.get("files") or {}).items()
+             if n in config.SEALED_NAMES and isinstance(e, dict) and
+             (e.get("sha") is None or (isinstance(e.get("sha"), str) and _SHA_RE.fullmatch(e["sha"])))
+             and isinstance(e.get("v", 0), int)}
+    pending = {}
+    for n, ps in (m.get("pending") or {}).items():
+        if n in config.SEALED_NAMES and isinstance(ps, list):
+            ok = [{"sha": p["sha"], "by": "service" if p.get("by") == "service" else "order", "seq": int(p["seq"])}
+                  for p in ps if isinstance(p, dict) and isinstance(p.get("seq"), int) and
+                  (p.get("sha") is None or (isinstance(p.get("sha"), str) and _SHA_RE.fullmatch(p["sha"])))]
+            if ok:
+                pending[n] = ok[-MANIFEST_PENDING_MAX:]
+    seq = m.get("seq") if isinstance(m.get("seq"), int) else 0
+    seq = max([seq, *(e["v"] for e in files.values()), *(p["seq"] for ps in pending.values() for p in ps)])
+    return {"files": files, "pending": pending, "seq": seq}
+
+
 def _sealed_print(memory) -> str | None:
     """La huella de lo sellado (para el testigo): de las fotos de las cuentas y de los ficheros vigilados."""
     if not isinstance(memory, dict) or not memory:
         return None
-    body = {k: memory.get(k) for k in ("accounts_photo", "photos") if k in memory}
+    body = {k: memory.get(k) for k in SEALED_PARTS if k in memory}
     return hashlib.sha256(json.dumps(body, sort_keys=True, default=str).encode()).hexdigest()[:32] if body else None
 
 
@@ -1229,7 +1267,7 @@ OP_KEYS = {
 NO_CONFIG_OPS = frozenset({
     "account-", "ai-pending", "authorize", "authorize---accept-lockout", "authorize-upgrade-", "blocks",
     "close-the-7-day-learning-window-of-the-",
-    "config", "fleet-enroll", "learn---auto", "learn-as-normal", "learn-on-a-sealed-baseline", "license-", "log-anchor",
+    "change-", "config", "fleet-enroll", "learn", "learn---auto", "learn-as-normal", "learn-on-a-sealed-baseline", "license-", "log-anchor",
     "network-sync", "pause", "proposals-revert", "protect-adopt-accounts", "protect-limits-", "protect-modules-lock",
     "protect-modules-unlock", "protect-recover-set", "protect-reseal", "protect-revert", "protect-tree-accept-",
     "protect-trust", "protect-unlock", "protect-lock", "recover", "remote", "remote-add", "restore", "service-install",
@@ -5809,6 +5847,8 @@ class Keeper:
         self.started = time.time()
         self.program = _program_id()    # el que corre este gate (el del disco puede cambiar después)
         self.files: dict = {}        # lo último autenticado de cada fichero vigilado (WATCHED)
+        # base-firmada: el manifiesto de lo que decide, de un estado sellado que se pudo comprobar (si no, ninguno)
+        self.manifest = _manifest_of((getattr(self, "sealed", None) or {}).get("manifest"))
         self.expect: dict = {}   # fichero de SERVICE_ONLY → {huella: monotonic} anunciada por el guardián antes
         self._baseline_files(against_seal=True)
         self._accounts_against_seal()
@@ -12777,7 +12817,8 @@ class Keeper:
         slot = False
         if "body" in req:
             why = self._body_why(req, pid)
-            if why is None:
+            small, why = why == "small", None if why == "small" else why
+            if why is None and not small:   # (uno pequeño no gasta memoria: no espera a los demás ni los hace esperar)
                 slot = self.bodies.acquire(timeout=max(0.0, min(BODY_SLOT_WAIT_S, until - time.monotonic())))
                 why = None if slot else "busy"
             if why is None:
@@ -12805,8 +12846,8 @@ class Keeper:
         return any(relay_sender(pid, p) for p in bpflsm.secret_sets())
 
     def _body_why(self, req: dict, pid) -> str | None:
-        """W1: ¿se lee el cuerpo de esta petición? None: sí; «skip»: no hace falta (sin pase ni guardián, lo que traiga
-        no se usa: se atiende la cabecera sola); otra cosa: se rechaza."""
+        """W1: ¿se lee el cuerpo de esta petición? None: sí; «small»: sí, sin gastar el hueco de los cuerpos; «skip»: no
+        hace falta (sin pase ni guardián, lo que traiga no se usa: se atiende la cabecera sola); otra cosa: se rechaza."""
         n = req.get("body")
         if type(n) is not int or not 0 <= n <= BODY_MAX or req.get("op") not in BODY_OPS or "content" in req:
             return "body"
@@ -12820,7 +12861,10 @@ class Keeper:
             if self._grant(req.get("grant"), pid) is not None:
                 return None
             # Y5: el anuncio que repite la misma orden con el pase del gate de antes (mismo proceso)
-            return None if req.get("relay") and self._relay_grant(req.get("grant"), pid) is not None else "skip"
+            if req.get("relay") and self._relay_grant(req.get("grant"), pid) is not None:
+                return None
+        # base-firmada: sin pase, lo que se va a escribir se mira (¿endurece?), y lo que endurece es pequeño
+        return "small" if req.get("op") == "manifest_begin" and n <= MANIFEST_BODY_MAX else "skip"
 
     def _read_body(self, c: socket.socket, n: int, rest: bytes, until: float) -> tuple:
         """W1: pide el cuerpo, lo lee (n bytes, en el plazo de la petición) y lo parsea si cabe en BODY_MIB."""
@@ -12915,7 +12959,7 @@ class Keeper:
             # su hilo lo haya mirado
             reply = {"ok": True, "met": self._vouch().meet(pid)}
         else:
-            if op in ("wrote", "tree_remove", "tree_replace", "version_drop", "dest_get"):
+            if op in ("wrote", "tree_remove", "tree_replace", "version_drop", "dest_get", *MANIFEST_OPS):
                 # un guardián recién arrancado que el gate aún no reconoce: lo de systemd se relee aquí, antes del
                 # cerrojo del estado (S1), para que lo reconozca desde su primer anuncio
                 is_service_now(pid)
@@ -12925,6 +12969,12 @@ class Keeper:
                 reply = self._dispatch(op, req, pid)
                 if op in ("wrote", "refresh", "adopt_accounts", "trust", "distrust"):
                     self._persist_if_changed()   # V3: lo avalado cambió: sellado ya
+                elif op in MANIFEST_OPS and not self._persist_if_changed() and reply.get("ok") \
+                        and op in ("manifest_seed", "manifest_begin"):
+                    # quien pregunta no escribe hasta que lo que anunció esté guardado aquí: un gate que arrancara después
+                    # no lo conocería
+                    reply = {"ok": False, "manifest": True, "why": "unsaved", "state": reply.get("state"),
+                             "files": reply.get("files") if op == "manifest_begin" else {}}
         c.sendall((json.dumps(reply) + "\n").encode())
 
     def _dispatch(self, op, req: dict, pid) -> dict:
@@ -12958,6 +13008,8 @@ class Keeper:
             reply = {"ok": True, "counter": n}
         elif op == "attest":
             reply = self._attest(str(req.get("file") or ""), req.get("seen"))
+        elif op in ("manifest", "manifest_seed", "manifest_begin", "manifest_commit"):
+            reply = self._manifest_op(op, req, pid)
         elif op == "permit" and has_accounts:
             reply = self._permit(req, pid)
         elif op == "permit_check":
@@ -13619,7 +13671,7 @@ class Keeper:
         # pueda comprobar (decirlo solo endurece); lo demás, solo de un estado bueno
         self.sealed = {"governs": bool(d.get("governs") or raw.get("governs")), "verdict": verdict, "missing": missing}
         if not unverifiable:
-            for k in ("accounts_photo", "photos"):
+            for k in SEALED_PARTS:
                 if isinstance(d.get(k), dict):
                     self.sealed[k] = d.get(k)
             if d.get("reseal") and _reseal_valid(d.get("reseal")):
@@ -14110,9 +14162,11 @@ class Keeper:
         with self.state_lock:
             sealed = self.__dict__.setdefault("sealed", {})
             sealed["verdict"] = verdict
-            for k in ("accounts_photo", "photos"):
+            for k in SEALED_PARTS:
                 if isinstance(d.get(k), dict):
                     sealed[k] = d.get(k)
+            if getattr(self, "manifest", None) is None:
+                self.manifest = _manifest_of(sealed.get("manifest"))
             if d.get("reseal") and _reseal_valid(d.get("reseal")):
                 sealed["reseal"] = d.get("reseal")
             photos = {} if sealed.get("reseal") else (sealed.get("photos") or {})
@@ -14170,7 +14224,7 @@ class Keeper:
                 # cuentasfix4c: la huella de lo sellado (lo de ahora y lo que encontró al arrancar) y si el estado lleva
                 # el sello del TPM: el testigo avisa desde fuera si cambia con el gate parado
                 "sealed": _sealed_print(getattr(self, "_sealed_last", None)),
-                "sealed_start": _sealed_print({k: sealed.get(k) for k in ("accounts_photo", "photos") if k in sealed}),
+                "sealed_start": _sealed_print({k: sealed.get(k) for k in SEALED_PARTS if k in sealed}),
                 "tpm": sealed.get("verdict") == "ok",
                 # W5: cómo encontró su estado al arrancar (el testigo avisa si uno que tenía sellado aparece sin él)
                 "state": sealed.get("verdict"), "missing": bool(sealed.get("missing"))}
@@ -14577,10 +14631,10 @@ class Keeper:
         if isinstance(waiting, dict):
             # A1: con el estado aún sin comprobar se vuelve a sellar lo que dejó el gate de antes, no lo de ahora (lo
             # tomado del disco sin aflojar es provisional hasta comprobarlo)
-            return {k: waiting[k] for k in ("accounts_photo", "photos") if k in waiting}
+            return {k: waiting[k] for k in SEALED_PARTS if k in waiting}
         if not getattr(self, "_seal_ready", False):
             # al arrancar, hasta comparar el disco con lo sellado no se sella nada nuevo (lo del disco aún no está avalado)
-            return {k: old[k] for k in ("accounts_photo", "photos") if k in old}
+            return {k: old[k] for k in SEALED_PARTS if k in old}
         out = {}
         if self.accts.get("accounts"):
             out["accounts_photo"] = _accounts_photo(self.accts)
@@ -14592,6 +14646,11 @@ class Keeper:
             if key in files and not _unknown(files.get(key)):
                 photos[key] = files.get(key)
         out["photos"] = photos
+        man = getattr(self, "manifest", None)
+        if isinstance(man, dict):
+            out["manifest"] = copy.deepcopy(man)   # lo sellado se compara después con lo de ahora: su propia copia
+        elif isinstance(old.get("manifest"), dict):
+            out["manifest"] = old["manifest"]
         if getattr(self, "_reseal", None):
             out["reseal"] = self._reseal
         ret = (getattr(self, "sealed", None) or {}).get("returned")
@@ -14599,13 +14658,14 @@ class Keeper:
             out["returned"] = ret
         return out
 
-    def _persist_if_changed(self) -> None:
+    def _persist_if_changed(self) -> bool:
         """V3: lo avalado cambió (una adopción, lo que solo endurece, lo que vuelve): se sella ya, no al guardarse el
-        estado la próxima vez."""
+        estado la próxima vez. False si había algo que guardar y no se pudo."""
         if not self.accts.get("accounts") and not getattr(self, "accts_unknown", None):
-            return
+            return True
         if self._sealed_memory() != getattr(self, "_sealed_last", None):
-            self._persist_auth()
+            return bool(self._persist_auth())
+        return True
 
     def _auth_body(self) -> dict:
         """Lo que se guarda del verificador en gate-auth.json (sin el sello)."""
@@ -15033,6 +15093,156 @@ class Keeper:
         return {"ok": ok, **({} if ok else {"why": "grant", **({"held": list(held)[:32]} if held else {}),
                                             **({"extra": {k: v[:8] for k, v in list(extra.items())[:16] if v}}
                                                if any(extra.values()) else {})})}
+
+    # ── base-firmada: el manifiesto de lo que decide ────────────────────────────────────────────────────────────────
+    def _manifest_state(self) -> str:
+        """«off» (sin cuentas: nada que firmar), «wait» (el estado sellado aún sin comprobar), «sealed», «none» (aún no hay
+        manifiesto: la primera vez) o «lost» (gobernaba y su estado no se pudo comprobar)."""
+        recheck = getattr(self, "_auth_recheck", None)
+        if not (getattr(self, "accts", None) or {}).get("accounts"):
+            # las cuentas que no se dejan leer no son «sin cuentas»: lo que hay firmado se guarda hasta saberlo
+            return "wait" if getattr(self, "accts_unknown", None) is not None \
+                or (isinstance(recheck, dict) and recheck.get("governs") is True) else "off"
+        if recheck is not None or getattr(self, "auth_seal", None) == "unavailable":
+            return "wait"
+        if isinstance(getattr(self, "manifest", None), dict):
+            return "sealed"
+        sealed = getattr(self, "sealed", None) or {}
+        lost = ("forged", "gone", "previous", "reinstalled", "rolled_back", "key_lost")
+        return "lost" if sealed.get("governs") and sealed.get("verdict") in lost else "none"
+
+    def _manifest_reply(self, names=None, state: str | None = None) -> dict:
+        st = state or self._manifest_state()
+        out = {"ok": True, "manifest": True, "state": st}
+        man = self.manifest if st == "sealed" else None
+        if isinstance(man, dict):
+            files, pend = man["files"], man["pending"]
+            want = set(names) if names is not None else set(files) | set(pend)
+            out["files"] = {n: dict(files[n]) for n in sorted(want) if n in files}
+            out["pending"] = {n: [dict(p) for p in pend[n]] for n in sorted(want) if pend.get(n)}
+        return out
+
+    def _manifest_accepts(self, name: str) -> set:
+        man = self.manifest
+        cur = (man["files"].get(name) or {}).get("sha", "?")
+        return {cur, *(p["sha"] for p in man["pending"].get(name) or [])}
+
+    def manifest_holds(self, name: str) -> set | None:
+        """Para lo que lee el propio gate (stateseal.hold): las huellas que valen de `name`; None sin manifiesto, o si aún no
+        lo tiene."""
+        if self._manifest_state() != "sealed" or name not in self.manifest["files"]:
+            return None
+        return self._manifest_accepts(name)
+
+    def _manifest_done(self, name: str, sha) -> None:
+        """Lo anunciado ya está en el disco: pasa a ser lo bueno (si nadie anunció después algo que ya se confirmó)."""
+        man = self.manifest
+        pend = man["pending"].get(name) or []
+        hit = next((p for p in pend if p["sha"] == sha), None)
+        if hit is None:
+            return
+        cur = man["files"].get(name) or {"sha": None, "v": 0}
+        if hit["seq"] > int(cur.get("v") or 0):
+            man["files"][name] = {"sha": sha, "v": hit["seq"]}
+        rest = [p for p in pend if p["seq"] > hit["seq"]]
+        if rest:
+            man["pending"][name] = rest
+        else:
+            man["pending"].pop(name, None)
+
+    def _manifest_pass(self, req: dict, pid) -> bool:
+        """¿Trae el pase completo de una cuenta activa que puede cambiar lo que Arx aprendió o aceptó?"""
+        g = self._grant(req.get("grant"), pid)
+        a = ((self.accts.get("accounts") or {}).get(g["account"]) or {}) if g else {}
+        return bool(g and g.get("full") and g.get("perm") in MANIFEST_PERMS and a.get("status") == "active")
+
+    def _manifest_op(self, op: str, req: dict, pid) -> dict:
+        """manifest (leerlo), manifest_seed (el guardián: lo que aún no está, como está), manifest_begin (antes de los
+        rename: las huellas nuevas, que valen junto a la de ahora hasta confirmarse) y manifest_commit (ya en el disco)."""
+        from arx import stateseal
+        names = [n for n in req.get("names") if n in config.SEALED_NAMES] \
+            if isinstance(req.get("names"), list) else None
+        st = self._manifest_state()
+        if st == "off" and getattr(self, "manifest", None) is not None:
+            # sin cuentas nadie anuncia lo que escribe: lo de cuando las había no dice nada de lo que haya cuando vuelvan
+            self.manifest = None
+            (getattr(self, "sealed", None) or {}).pop("manifest", None)
+        if op == "manifest":
+            out = self._manifest_reply(names, st)
+            if req.get("grant"):      # una orden larga pregunta si su pase aún vale antes de escribir
+                out["granted"] = self._manifest_pass(req, pid)
+            return out
+        if st in ("off", "wait"):
+            return {"ok": False, "manifest": True, "why": st, "state": st}
+        service = is_service(pid)
+        if op == "manifest_seed":
+            if not service:
+                return {"ok": False, "manifest": True, "why": "grant"}
+            files = _manifest_files(req.get("files"), none_ok=True)
+            new = self.manifest is None
+            if new:
+                self.manifest = {"files": {}, "pending": {}, "seq": 0}
+            added = [n for n in files if n not in self.manifest["files"]]
+            for n in added:
+                self.manifest["files"][n] = {"sha": files[n], "v": 0}
+            return {**self._manifest_reply(list(files), "sealed"), "new": bool(added) and new, "lost": st == "lost",
+                    "added": added}
+        if self.manifest is None:
+            return {"ok": False, "manifest": True, "why": "wait", "state": st}
+        done = _manifest_files(req.get("done"), none_ok=True)
+        for n, sha in done.items():
+            self._manifest_done(n, sha)
+        if service:   # el guardián que arranca: lo que anunció el de antes y no llegó al disco (que es lo de ahora)
+            for n, sha in _manifest_files(req.get("settle"), none_ok=True).items():
+                cur = self.manifest["files"].get(n)
+                if cur is not None and cur.get("sha") == sha and self.manifest["pending"].get(n):
+                    # lo de una orden, solo si el guardián tiene el cerrojo de los anuncios: ninguna está a medias
+                    rest = [] if req.get("orders") is True else \
+                        [p for p in self.manifest["pending"][n] if p["by"] != "service"]
+                    if rest:
+                        self.manifest["pending"][n] = rest
+                    else:
+                        self.manifest["pending"].pop(n, None)
+        files_out = {n: dict(self.manifest["files"][n]) for n in done if n in self.manifest["files"]}
+        if op == "manifest_commit":
+            return {"ok": True, "manifest": True, "files": files_out}
+        want = _manifest_files(req.get("files"), none_ok=True)
+        if not want:
+            return {"ok": False, "manifest": True, "why": "files", "files": files_out}
+        if not service:
+            if not self._manifest_pass(req, pid):
+                content = req.get("content") if isinstance(req.get("content"), dict) else {}
+                refused = [n for n in want if n not in content or not stateseal.hardens(n, content[n])
+                           or (want[n] is None) != (content[n] is None)
+                           or (want[n] is not None
+                               and hashlib.sha256(config.serialized(content[n])).hexdigest() != want[n])]
+                own = _is_arx_order(self, pid) if refused else None
+                if own == arxprog.PENDING:
+                    return {"ok": False, "manifest": True, "why": "later", "files": files_out}
+                if refused and not (own is None and _package_order(pid)):
+                    # (la actualización del paquete, que pone los ficheros de Arx y los anota, no lleva cuenta)
+                    return {"ok": False, "manifest": True, "why": "grant", "names": refused, "files": files_out}
+                # sin pase solo se quita un silencio, y queda dicho quién lo quitó (quién lo puso sigue en el registro:
+                # el fichero no lo guarda)
+                for n in (n for n in want if n in stateseal.SILENCES and n not in refused):
+                    self._event("self_silence_ended", file=n, peer=pid, comm=_comm(pid) if pid else None)
+        unseeded = [n for n in want if n not in self.manifest["files"]]
+        if unseeded:
+            return {"ok": False, "manifest": True, "why": "wait", "names": unseeded, "files": files_out}
+        base = _manifest_files(req.get("base"), none_ok=True)
+        changed = [n for n in want if n not in base or base[n] not in self._manifest_accepts(n)]
+        if changed:
+            return {"ok": False, "manifest": True, "why": "changed", "names": changed, "files": files_out}
+        seq = {}
+        for n, sha in want.items():
+            self.manifest["seq"] += 1
+            pend = self.manifest["pending"].setdefault(n, [])
+            # lo mismo anunciado otra vez (la anterior no llegó al disco): una entrada, con el número de ahora
+            pend[:] = [p for p in pend if p["sha"] != sha]
+            pend.append({"sha": sha, "by": "service" if service else "order", "seq": self.manifest["seq"]})
+            del pend[:-MANIFEST_PENDING_MAX]
+            seq[n] = self.manifest["seq"]
+        return {"ok": True, "manifest": True, "seq": seq, "files": files_out}
 
     def _only_hardens(self, key: str, cur) -> bool:
         """¿Lo anunciado solo endurece respecto de lo que el gate tiene? (el criterio de config.write_lock_or)"""
@@ -20615,6 +20825,12 @@ def findings(events: list[dict]) -> list[dict]:
                                      path=str(e.get("path") or "?")[:200]),
                         "why": tr("Arx's files change only through Arx and its accounts"),
                         "fp_key": f"self_tamper|tree_refused|{e.get('path')}|{int(float(e.get('at') or 0)) // 3600}"})
+        elif a == "self_silence_ended":   # base-firmada: un silencio quitado por una orden sin pase (solo endurece)
+            out.append({"sev": "info", "kind": "silence_ended", "item": str(e.get("file") or "")[:64],
+                        "detail": tr("{comm} (pid {pid}) ended the silence of {file} without an Arx account (ending one "
+                                     "needs none)", comm=e.get("comm") or "?", pid=e.get("peer"),
+                                     file=str(e.get("file") or "?")[:64]),
+                        "fp_key": f"silence_ended|{e.get('file')}|{int(float(e.get('at') or 0))}"})
         elif a == "self_reseal_unused":   # Y3: el permiso se consultó, pero no se instaló otra versión
             out.append({"sev": "med", "kind": "self_tamper",
                         "detail": tr("the permit to go back to another version or to remove Arx was used, but the "

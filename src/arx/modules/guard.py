@@ -1429,10 +1429,16 @@ def _detectors_010(base: dict, snap: dict, sets: dict) -> list[dict]:
     out += _quietly(lambda: _selfprotect_keep(), [])              # B4: el drop-in que niega systemctl stop
     out += _quietly(_needrestart_keep, [])                        # needrestart, si llega después: no toca a Arx
     out += _quietly(_places_findings, [])                         # 0.1.2 · apagado: sus directorios, borrados o cambiados
+    out += _quietly(_stateseal_findings, [])                      # base-firmada: lo que decide, cambiado a mano
     out += _quietly(_vulns_tick, [])                              # C1: vulnerabilidades conocidas (cada día)
     from arx.modules import webbook, webrce
     out = _quietly(lambda: webbook.annotate(out), out)            # quién escribió cada script y cuándo se pidió
     return _quietly(lambda: webrce.one_per_script(out), out)      # un script visto por dos caminos es uno
+
+
+def _stateseal_findings() -> list[dict]:
+    from arx import stateseal
+    return stateseal.findings()
 
 
 def _places_findings() -> list[dict]:
@@ -3581,6 +3587,58 @@ def _start_learning(base: dict | None) -> dict:
     return base
 
 
+FIRST_BASE_WAITS_S = (1, 2, 5, 10, 30)   # entre intento e intento de leer la base al arrancar; después, siempre el último
+
+
+def _first_base(cfg: dict, once: bool) -> tuple[dict, bool] | None:
+    """La base con la que arranca el guardián y si está aprendiendo. Si está y ahora no se deja leer, ni ella ni su copia
+    buena (stateseal.Unreadable), no es que no haya: se dice una vez y se vuelve a intentar, con el latido del servicio
+    vivo y sin tomar muestras ni empezar otra. Con `once`, que no es el servicio, tras unos intentos devuelve None."""
+    from arx import stateseal
+    from arx.modules import gate as _gate
+    tries = 0
+    while True:
+        try:
+            base = baseline.load()
+            learning = not base or not base["meta"].get("sealed")
+            if learning:
+                base = _start_learning(base)
+        except stateseal.Unreadable as e:
+            tries += 1
+            last = once and tries > 2
+            if last or (tries == 2 and not once):   # lo que se arregla solo en un segundo no se dice
+                _quietly(lambda e=e: _base_unread_notice(cfg, e, once), None)
+            if last:
+                return None
+            if not once:
+                _quietly(lambda: _gate._sd_notify("WATCHDOG=1"), None)
+            time.sleep(FIRST_BASE_WAITS_S[min(tries, len(FIRST_BASE_WAITS_S)) - 1])
+            continue
+        if tries > 1 and not once:
+            print(tr("  what Arx learned can be read again: it starts watching"), flush=True)
+        return base, learning
+
+
+def _base_unread_notice(cfg: dict, e: OSError, once: bool) -> None:
+    """La base no se deja leer al arrancar: a la consola y, si es el servicio, al registro y a los canales (sin esperar
+    por ellos). Con la huella del aviso de cada barrido (stateseal.findings): si sigue así después, no sale otra vez."""
+    from arx import stateseal
+    name, err = os.path.basename(str(e.filename or "")) or "baseline.json", e.strerror or str(e)
+    if once:
+        print("  ⚠ " + tr("Arx cannot read what it learned ({file}: {err}): no sweep was made", file=name, err=err), flush=True)
+        return
+    text = tr("Arx cannot read what it learned ({file}: {err}), nor its last good copy: it does not start watching "
+              "until it can, and tries again every few seconds", file=name, err=err)
+    print("  ⚠ " + text, flush=True)
+    response.handle({"kind": "self_state_unread", "sev": "high", "item": name, "detail": text,
+                     "why": tr("the files are there but the system does not let them be read (the disk, or no memory or "
+                               "file descriptors left); Arx does not learn again from zero because of it. Check the disk "
+                               "and the kernel log: it goes on by itself as soon as they can be read"),
+                     "fp_key": stateseal.UNREAD_KEY})
+    threading.Thread(target=lambda: _quietly(lambda: notify.send(text, cfg, budget_s=30.0), None),
+                     name="arx-base-unread-notice", daemon=True).start()
+
+
 def _learning_step(base: dict, cfg: dict, once: bool) -> tuple[bool, dict]:
     """Una muestra por hora mientras se aprende; madura y pasados los días, se sella sola y el guardián sigue ya con
     todo (sin reiniciarse). Devuelve (¿sigue aprendiendo?, base)."""
@@ -3594,7 +3652,7 @@ def _learning_step(base: dict, cfg: dict, once: bool) -> tuple[bool, dict]:
     state = baseline.auto_state()
     if state and base["meta"].get("samples") and baseline.auto_due_to_seal(base, state):
         if _quietly(lambda: baseline.run(seal=True), 1) == 0:
-            _quietly(lambda: treeops.remove(baseline._auto_path()), None)
+            _quietly(lambda: config.remove_state(baseline._auto_path()), None)
             msg = tr("Arx: the baseline is mature and sealed. From now on it also watches what is new on this "
                      "server, not only the unequivocal.")
             print(msg)
@@ -3783,12 +3841,12 @@ def run(once: bool = False, interval: int = 30, chat: bool = False, enforce: boo
     if not once:
         from arx.ai import privacy
         privacy.warm(cfg)
-    base = baseline.load()
     # rc7, minuto cero: sin base sellada no se espera a nadie. Se vigila ya lo inequívoco y se aprende a la vez; la base
     # se sella sola cuando madura (los días de `baseline_days`).
-    learning = not base or not base["meta"].get("sealed")
-    if learning:
-        base = _start_learning(base)
+    first = _first_base(cfg, once)
+    if first is None:
+        return 1
+    base, learning = first
     protect = not cfg.get("observe_only")   # solo para probar: nada automático, ni siquiera lo inequívoco
     if base["meta"].get("migrated_from_v1"):
         print(tr("⚠ Baseline from an earlier version: executables are not watched until you "
@@ -3951,6 +4009,8 @@ def run(once: bool = False, interval: int = 30, chat: bool = False, enforce: boo
         _gate_admins_bg[0] = True            # 04-M6: quién administra (para el gate), en su hilo, no en el del barrido
         sensors.defer_window_writes(True)    # 04-B4: las ventanas de autenticación, a disco cada minuto como mucho
         import atexit
+        from arx import stateseal as _stateseal   # base-firmada: lo que decide, anunciado y escrito al parar (lo último:
+        atexit.register(lambda: _quietly(lambda: _stateseal.flush(final=True), 0))   # atexit va al revés)
         atexit.register(lambda: _quietly(sensors.flush_windows, None))
         from arx.modules import netnew as _netnew   # 0.1.2 · lim-red (L2-8): y al parar
         from arx.modules import dnstunnel as _dnstunnel

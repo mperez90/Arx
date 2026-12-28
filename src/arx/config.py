@@ -308,6 +308,16 @@ def read_json(path: Path, default=None):
     aparta, se devuelve su copia `.bak` (que vuelve a su sitio) y queda anotado para el guardián; si no hay copia sana,
     `default`, también anotado."""
     path = Path(path)
+    if path.name in SEALED_NAMES:
+        from arx import stateseal   # base-firmada: en el guardián, lo que casa con el manifiesto (o la última buena)
+        got = stateseal.read(path)
+        if got is stateseal.DEFAULT:
+            return {} if default is None else default
+        if got is not None:
+            try:
+                return _parse_for(path, got)
+            except (ValueError, RecursionError):
+                return {} if default is None else default
     if _overlay:
         raw = _overlaid(path)
         if raw is not None:
@@ -323,6 +333,9 @@ def read_json(path: Path, default=None):
     try:
         fd = os.open(path, os.O_RDONLY | getattr(os, "O_CLOEXEC", 0))
     except OSError:
+        if path.name in SEALED_NAMES:
+            from arx import stateseal
+            stateseal.seen(path, None)
         return {} if default is None else default
     cap = strict_cap(path)
     try:
@@ -333,6 +346,9 @@ def read_json(path: Path, default=None):
         return {} if default is None else default
     finally:
         os.close(fd)
+    if path.name in SEALED_NAMES:
+        from arx import stateseal   # una orden: de esta huella parte lo que escriba (el gate la comprueba)
+        stateseal.seen(path, raw)
     try:
         return _parse_for(path, raw, st.st_size)
     except (ValueError, RecursionError):
@@ -1852,6 +1868,18 @@ def _remember_unwritten(key: str, raw: bytes, path: Path) -> None:
         _only_memory.add(key)
 
 
+def remove_state(path) -> None:
+    """Quita un fichero del estado. Lo que decide (SEALED_NAMES), como cualquier escritura suya: el guardián, en su
+    barrido y anunciado; una orden, anunciado antes."""
+    path = Path(path)
+    if path.name in SEALED_NAMES:
+        from arx import stateseal
+        if stateseal.remove(path):
+            return
+    from arx.modules import treeops
+    treeops.remove(path)
+
+
 def write_json_or_run(path: Path, data) -> bool:
     """Verificación final N3: estricta en el disco y, si no cabe (disco lleno, en el servicio), estricta en /run/arx: la
     copia en memoria (tmpfs) tiene que quedar o lanza. True si quedó en el disco; False si espera en /run (y en la capa
@@ -1907,18 +1935,35 @@ RUN_OVERLAY_MAX_BYTES = 16 << 20   # /run es pequeño (un 10 % de la RAM): lo qu
 # en memoria, sin copia en /run (se degrada, no se abre nada).
 RUN_OVERLAY_NAMES = frozenset({
     "findings.json", "active_blocks.json", "net_strikes.json", "pending_tier2.json", "tier1_actions.json",
-    "own-identity-writes.json", "block-decisions.json", "ssh-peers.json", "watch.json", "guard_mode.json",
-    "ai_notices.json", "ai_health_notice.json", "daily_report.json", "llm_usage.json", "learn-auto.json",
-    "maturation-hwm.json", "export.json", "export_prom.json", "authsvc-cursors.json", "authsvc-origins.json",
-    "authsvc-pg.json", "authlogs.json", "authwatch.json", "integrity_bursts.json", "canaries.json",
-    "crowdsec.json", "exfil.json",
-    "gate_files_cursor.json", "intel.json", "verdict_stats.json", "audit-deferred.json", "rpm-ops.json",
-    "profiles.json", "ransomware-touched.json", "rootcheck.json", "profile-gate-last.json", "profile-last.json",
-    "audit-tail.json", "cfg-writers.json", "sensor_cursors.json", "tamper-journald.json", "trust.json",
-    "webroots.json", "witness_state.json", "deferred-alerts.json", "waiting-alerts.json", "notify_status.json",
+    "own-identity-writes.json", "block-decisions.json", "watch.json", "guard_mode.json",
+    "ai_notices.json", "ai_health_notice.json", "daily_report.json", "llm_usage.json",
+    "export.json", "export_prom.json", "authsvc-cursors.json",
+    "authsvc-pg.json", "authlogs.json", "authwatch.json",
+    "crowdsec.json",
+    "gate_files_cursor.json", "verdict_stats.json", "audit-deferred.json", "rpm-ops.json",
+    "ransomware-touched.json", "rootcheck.json", "profile-gate-last.json", "profile-last.json",
+    "audit-tail.json", "sensor_cursors.json", "tamper-journald.json",
+    "witness_state.json", "waiting-alerts.json", "notify_status.json",
     "telemetry.json",
-    "secret-readers.json", "riskbook.json",
+    "riskbook.json",
     "ai_usage.json",   # 0.1.2 · límites (L4-2): la cuenta del modelo, compartida con la CLI también con el disco lleno
+})
+# 0.1.3 (base-firmada): los ficheros del estado que deciden (statefile, decides="seal" o "cache"): solo valen con la huella
+# que el gate tiene en su manifiesto (stateseal). Lo recalculable (CACHE_NAMES), si no casa, se tira; lo demás vuelve a su
+# última buena. Ninguno tiene copia en /run.
+CACHE_NAMES = frozenset({
+    "ai_verdicts.json", "cryptprobe.json", "intel.json", "selfnet.json", "smbprobe.json", "trust.json",
+})
+SEALED_NAMES = CACHE_NAMES | frozenset({
+    "access-book.json", "authsvc-origins.json", "baseline.json", "box-programs.json", "canaries.json",
+    "cfg-writers.json", "decided_marks.json", "decisions.json", "deferred-alerts.json", "dns_seen.json",
+    "dnslong.json", "egress.json", "exfil.json", "flow_openings.json", "human_cleared.json", "image-loads-seen.json",
+    "integrity_bursts.json", "learn-auto.json", "localnet.json", "maturation-hwm.json", "netmemory.json",
+    "netnew.json", "nft_table.json", "notify_mute.json", "own-artifacts.json", "past.json", "pkg-accounts.json",
+    "pkg-story.json", "profiles.json", "python-modules.json", "ransom-canaries.json", "secret-readers.json",
+    "smb-monitors.json", "ssh-peers.json", "sshd_accepted.json", "unit-powers-accepted.json", "unit-powers-seen.json",
+    "users-known.json", "users-tx.json", "webapps.json", "webbook.json", "webpages.json", "webroots-lap.json",
+    "webroots-signed.json", "webroots.json", "witness_pause.json", "work-windows.json",
 })
 RUN_OVERLAY_PREFIXES = ("sensor-window-", "tier1_actions-")
 _run_rejected: list[dict] = []   # copias de /run descartadas (las recoge vitals y las avisa)
@@ -2075,10 +2120,18 @@ def adopt_run_overlays() -> int:
 
 def flush_overlays() -> int:
     """Lo que esperaba en memoria, a disco, cuando vuelve a caber (lo llama el guardián en cada vuelta). Solo lo que el
-    disco aún no ha cambiado; devuelve cuántos ficheros quedaron escritos."""
-    if not _overlay:
-        return 0
+    disco aún no ha cambiado; devuelve cuántos ficheros quedaron escritos. Antes, lo que decide (stateseal: un anuncio
+    al gate por vuelta, si algo cambió)."""
     done = 0
+    if _degrade[0]:
+        from arx import stateseal
+        try:
+            done += stateseal.flush()
+        except Exception as e:  # noqa: BLE001 - lo que decide sigue en memoria; la vuelta siguiente lo reintenta
+            from arx.modules import vitals
+            vitals.swallowed("config.flush_overlays.stateseal", e)
+    if not _overlay:
+        return done
     for key in list(_overlay):
         wrote = False
         with _write_lock(key):   # R-N3: nadie escribe ese fichero mientras; y solo si la capa sigue siendo la misma
@@ -2561,7 +2614,23 @@ def serialized(data) -> bytes:
 
 
 def _write_json_locked(path: Path, data, soft: bool, despite_rest: bool = False) -> tuple[bool, bool]:
-    """write_json con el cerrojo de ese fichero ya tomado. Devuelve (quedó con `data`, se escribió ahora)."""
+    """write_json con el cerrojo de ese fichero ya tomado. Devuelve (quedó con `data`, se escribió ahora). Lo que decide
+    (SEALED_NAMES, base-firmada): el guardián lo deja en memoria hasta su barrido (stateseal.flush, que lo anuncia al
+    gate antes de los rename); una orden lo anuncia antes de su rename y lo confirma después. Sin gate que gobierne, como
+    siempre."""
+    path = Path(path)
+    if path.name in SEALED_NAMES:
+        from arx import stateseal
+        seal = stateseal.staging(path, serialized(data))
+        if seal is stateseal.STAGED:
+            return True, False
+        if seal is not None:
+            with seal:
+                return _write_json_core(path, data, soft, despite_rest)
+    return _write_json_core(path, data, soft, despite_rest)
+
+
+def _write_json_core(path: Path, data, soft: bool, despite_rest: bool = False) -> tuple[bool, bool]:
     from arx.modules import treeops
     # sin sangría: en Python ≤ 3.12 `indent` obliga al codificador en Python puro (el doble de lento en u24, con el
     # estado escrito en cada barrido); sin ella, el de C en todas las versiones. `jq .` lo lee igual

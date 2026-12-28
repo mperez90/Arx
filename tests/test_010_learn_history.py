@@ -66,6 +66,7 @@ class Sampling(_Dirs):
                 "gauges": {}}
         with mock.patch.object(baseline, "load", lambda: base), mock.patch.object(baseline, "snapshot", lambda: snap), \
                 mock.patch.object(baseline, "save", lambda b: None), \
+                mock.patch.object(baseline, "_watched_now", lambda fresh: {}), \
                 mock.patch.object(baseline, "fold", lambda b, s, **k: b["sets"].update(
                     {"login_users": {u: 1 for u in s["sets"]["login_users"]}})), \
                 mock.patch.object(sensors, "accepted_logins", accepted), redirect_stdout(io.StringIO()):

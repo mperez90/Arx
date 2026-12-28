@@ -58,7 +58,7 @@ import struct
 import subprocess
 import time
 
-from arx import config, runcmd
+from arx import config, runcmd, stateseal
 from arx.i18n import tr
 from arx.modules import fusefence, statsig
 from arx.statelock import serialized
@@ -576,6 +576,7 @@ def seccomp_test(lib: str, off: int) -> tuple[str, dict]:
         st["seccomp_test"] = {"key": key, "result": res}
         try:
             config.write_json(config.state_dir() / STATE, st)
+            stateseal.now()      # cuesta calcularlo: no se repite tras un corte
         except OSError:
             pass
     return res, why
@@ -1389,6 +1390,7 @@ def _save_record(marks: list) -> None:
         st = status()
         st["touched_record"] = _seal_told({"boot": _boot_id(), "n": len(marks), "sha": _record_digest(marks)})
         config.write_json(config.state_dir() / STATE, st)
+        stateseal.now()          # antes de confirmar su llave
         if isinstance(st["touched_record"].get("tpm"), dict):
             from arx import tpmseal
             tpmseal.state_key_commit(RECORD_SEAL)

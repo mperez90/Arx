@@ -261,7 +261,7 @@ class ReadAndWrite(unittest.TestCase):
             e.path()
 
     def test_the_version_is_recorded_inside_its_lock(self):
-        e = statefile.StateFile("demo-lock.json", "statefile", version=2, migrations=(lambda d: d,))
+        e = statefile.StateFile("demo-lock.json", "statefile", version=2, migrations=(lambda d: d,), decides="no")
         held = []
         real = config.locked
 
@@ -295,7 +295,7 @@ class ReadAndWrite(unittest.TestCase):
         def to3(d):
             calls.append(3)
             return {**d, "v3": True}
-        e = statefile.StateFile("demo-migrate.json", "statefile", version=3, migrations=(to2, to3))
+        e = statefile.StateFile("demo-migrate.json", "statefile", version=3, migrations=(to2, to3), decides="no")
         config.write_json(e.path(), [1, 2])                       # lo que dejó una versión sin versiones
         self.assertEqual(e.read([]), {"items": [1, 2], "v3": True})
         self.assertEqual(calls, [2, 3])

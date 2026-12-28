@@ -734,6 +734,8 @@ SOFT_CALLS = {
     "modules/vitals.py:memory_restart_done",
     # revisión A6: las credenciales de privwatch al parar; sin disco, el arranque siguiente hace su foto como antes
     "modules/privwatch.py:save_exit",
+    # lo que esperaba en memoria al quitarse las cuentas; sin disco sigue en memoria y se reintenta en el barrido siguiente
+    "stateseal.py:_write_plain_staged",
     # la tabla del cortafuegos: con qué puertos y con qué texto quedó entera; sin disco se compara como tras un arranque
     "modules/tablestate.py:pinned", "modules/tablestate.py:_remember",
     # las opciones de cgroup2 de este arranque (en /run); sin sitio, la base es la que ve el guardián al arrancar

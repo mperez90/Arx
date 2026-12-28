@@ -19,6 +19,7 @@ Identidades estables (para no inundar de falsos positivos):
 """
 from __future__ import annotations
 
+import copy
 import glob
 import hashlib
 import os
@@ -32,7 +33,6 @@ from arx.i18n import tr
 from arx.modules import recon, safepath, statsig
 from arx.textio import textlines
 from arx.statelock import serialized
-from arx.modules import treeops
 
 # Severidad del desvío según qué conjunto introduce algo nuevo.
 KIND_SEV = {
@@ -578,21 +578,27 @@ def sample() -> dict:
     snap["sets"]["login_users"] = sorted(set(snap["sets"]["login_users"])
                                          | sensors.accepted_logins(since=_logins_since(base)))
     snap, left = clean_sample(snap)
-    if left:
-        base["meta"]["not_learned"] = (base["meta"].get("not_learned") or [])[-180:] + left[:20]
-    fold(base, snap)
-    save(base)
-    return base
+    return _save_taken(base, [(snap, left, _watched_now(fresh="integrity_files" not in base))], sealed_too=False)
 
 
-def fold(baseline: dict, snap: dict, check_integrity: bool = True) -> dict:
+def _watched_now(fresh: bool) -> dict:
+    """Los ficheros vigilados en el momento de una muestra: se guarda con ella, y al plegarla más tarde cuenta lo que
+    había entonces. `fresh`: es la primera, se leen todos de nuevo."""
+    from arx.modules import integrity
+    return {"at": _now(), "fp": integrity_fingerprint(), "own": integrity.own_artifacts(),
+            "files": integrity.snapshot(cached=not fresh)[0]}
+
+
+def fold(baseline: dict, snap: dict, check_integrity: bool = True, watched: dict | None = None) -> dict:
+    """Una muestra en la base. `watched`: lo de `_watched_now` al tomarla; sin ello, lo de este momento."""
+    at = watched["at"] if watched else _now()
     baseline["meta"]["samples"] += 1
-    baseline["meta"]["updated"] = _now()
+    baseline["meta"]["updated"] = at
     # M3: cuántos elementos NUEVOS aporta esta muestra (para la estabilidad de la madurez), antes de incorporarlos
     new_count = sum(1 for key, observed in snap["sets"].items()
                     for item in observed if item not in baseline["sets"].get(key, {}))
     log = baseline["meta"].setdefault("sample_log", [])
-    log.append({"at": _now(), "new": new_count})
+    log.append({"at": at, "new": new_count})
     del log[:-200]  # acotado
     for key, observed in snap["sets"].items():
         d = baseline["sets"].setdefault(key, {})
@@ -604,26 +610,26 @@ def fold(baseline: dict, snap: dict, check_integrity: bool = True) -> dict:
         g["max"] = max(g["max"], val)
         g["sum"] += val
         g["n"] += 1
-    fp = integrity_fingerprint()
+    fp = watched["fp"] if watched else integrity_fingerprint()
     if "integrity_files" not in baseline:  # B77: estado por fichero, desde la primera muestra
         from arx.modules import integrity
-        baseline["integrity_files"] = integrity.snapshot()[0]
+        baseline["integrity_files"] = dict(watched["files"]) if watched else integrity.snapshot()[0]
         baseline["meta"]["integrity_groups"] = sorted(integrity.GROUP_NAMES)  # qué se vigilaba al aprender
     if not baseline.get("integrity"):
         baseline["integrity"] = fp
     elif check_integrity:
         changed = [k for k in set(fp) | set(baseline["integrity"]) if fp.get(k) != baseline["integrity"].get(k)]
-        paths = _learning_file_changes(baseline.get("integrity_files") or {})
+        paths = _learning_file_changes(baseline.get("integrity_files") or {}, watched)
         groups = {g for _p, g in paths}
         if changed or paths:
-            alert = {"at": _now(), "changed": sorted(set(changed) | groups)}
+            alert = {"at": at, "changed": sorted(set(changed) | groups)}
             if paths:
                 alert["paths"] = sorted(p for p, _g in paths)
             baseline.setdefault("integrity_alerts", []).append(alert)
     return baseline
 
 
-def _learning_file_changes(first: dict[str, dict]) -> list[tuple[str, str]]:
+def _learning_file_changes(first: dict[str, dict], watched: dict | None = None) -> list[tuple[str, str]]:
     """W0 (0.1.0): mientras se aprende, cada fichero vigilado contra la primera muestra, como hace el guardián después
     de sellar. La huella antigua por grupo solo cubre los grupos de las primeras versiones: un cambio en rc.local, el
     inicio de shell, ld.so.conf.d, un drop-in de systemd o cron.daily durante el aprendizaje pasaba sin aviso.
@@ -632,8 +638,8 @@ def _learning_file_changes(first: dict[str, dict]) -> list[tuple[str, str]]:
     from arx.modules import integrity
     if not first:
         return []
-    now, _overflow = integrity.snapshot(cached=True)
-    own = integrity.own_artifacts()
+    now = watched["files"] if watched else integrity.snapshot(cached=True)[0]
+    own = watched["own"] if watched else integrity.own_artifacts()
     out = []
     for path in set(first) | set(now):
         before, after = first.get(path), now.get(path)
@@ -1195,7 +1201,7 @@ def auto_cancel() -> int:
     left: list[str] = []
     service.remove_auto_timer(left)
     try:
-        treeops.remove(_auto_path())
+        config.remove_state(_auto_path())
     except OSError as e:
         left.append(f"{_auto_path()} ({e.strerror or type(e).__name__})")
     if left:
@@ -1220,7 +1226,7 @@ def auto_tick() -> int:
         run(seal=True)  # madura: el sellado no interactivo es limpio
         service.remove_auto_timer()
         try:
-            treeops.remove(_auto_path(), missing_ok=False)
+            config.remove_state(_auto_path())
         except OSError:
             pass
         cfg = config.load_config()
@@ -1308,6 +1314,24 @@ def earlier_logins(baseline: dict) -> set[str]:
     from arx.modules import sensors
     known = set((baseline.get("sets") or {}).get("login_users") or {})
     return sensors.accepted_logins("-30d") - known
+
+
+def _save_taken(first: dict, taken: list, include_history: bool = False, sealed_too: bool = True) -> dict:
+    """Las muestras tomadas ([(muestra, lo que no se aprende, ficheros vigilados)]) sobre la base como está ahora: entre
+    tomarlas y guardarlas pudo escribirla otro (el guardián que aprende, una orden). `first`: la que había al empezar,
+    por si no hay ninguna en el disco. `sealed_too` False: si se selló mientras tanto, se queda como está."""
+    with config.locked("baseline"):
+        b = load() or copy.deepcopy(first)
+        if b["meta"].get("sealed") and not sealed_too:
+            return b
+        if include_history:
+            b["meta"]["learn_history"] = True
+        for snap, left, watched in taken:
+            if left:
+                b["meta"]["not_learned"] = (b["meta"].get("not_learned") or [])[-180:] + left[:20]
+            fold(b, snap, watched=watched)
+        save(b)
+    return b
 
 
 def run(samples: int = 1, interval: int = 0, seal: bool = False, status: bool = False,
@@ -1410,8 +1434,10 @@ def run(samples: int = 1, interval: int = 0, seal: bool = False, status: bool = 
         return 0
 
     from arx.modules import sensors
+    first = copy.deepcopy(baseline)
     if include_history:
         baseline["meta"]["learn_history"] = True
+    taken: list[tuple[dict, list, dict]] = []
     for i in range(max(1, samples)):
         snap = snapshot()
         # lo normal también son los accesos sin terminal que ya ocurrieron: scp, Ansible, túneles. M01: solo desde que
@@ -1421,13 +1447,14 @@ def run(samples: int = 1, interval: int = 0, seal: bool = False, status: bool = 
                                              | sensors.accepted_logins(since=_logins_since(baseline)))
         snap, left = clean_sample(snap)   # rc7: lo de un ataque no se aprende, tampoco con `arx learn`
         if left:
-            baseline["meta"]["not_learned"] = (baseline["meta"].get("not_learned") or [])[-180:] + left[:20]
             print(tr("  ⚠ not learned (it looks like an attack, not like normal): {items}",
                      items=", ".join(left[:5]) + (" …" if len(left) > 5 else "")))
-        fold(baseline, snap)
+        taken.append((snap, left, _watched_now(fresh=not taken and "integrity_files" not in first)))
         if i < samples - 1 and interval > 0:
             time.sleep(interval)
-    save(baseline)
+    from arx import stateseal
+    stateseal.ensure("baseline.json")   # tras un rato tomando muestras el pase pudo caducar: la cuenta, antes de guardar
+    baseline = stateseal.again(lambda: _save_taken(first, taken, include_history))
     print(tr("✓ {samples} sample(s) taken. Running total: {samples2}.",
              samples=samples, samples2=baseline['meta']['samples']))
     summary(baseline)

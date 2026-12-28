@@ -24,7 +24,7 @@ import sys
 from datetime import datetime, timezone
 from pathlib import Path
 
-from arx import config
+from arx import config, stateseal
 from arx.i18n import tr
 from arx.modules import recon, vitals
 
@@ -156,6 +156,7 @@ def plant(locations: list[str]) -> list[dict]:
 
 
 def _plant_local(locations: list[str]) -> list[dict]:
+    stateseal.ensure("canaries.json")    # sin poder apuntarlos, no se pone ninguno
     st = _load()
     planted = st.get("canaries", [])
     known = {c["path"] for c in planted}
@@ -176,6 +177,7 @@ def _plant_local(locations: list[str]) -> list[dict]:
         known.add(str(p))
     st["canaries"] = planted
     _save(st)
+    stateseal.now()
     from arx.modules import sensors
 
     try:   # revisión de la pista, H18: sin poder poner la regla de auditd, los cebos quedan igual (el atime mira)
