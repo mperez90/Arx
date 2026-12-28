@@ -30,7 +30,10 @@ AKEY = "frase larga de la administradora"
 LKEY = "frase larga del subadministrador"
 T0 = 1_800_000_000.0
 SK = "sk-ssh-ed25519@openssh.com"
-CLI, GUARD, GATE = 4242, 1111, 2222
+# por encima del mayor pid que da Linux (PID_MAX_LIMIT, 4194304): ni otro proceso de la máquina, ni un hilo o un hijo que
+# nazca a mitad de la prueba, puede tener estos números
+NOPID = 4194304
+CLI, GUARD, GATE = NOPID + 4242, NOPID + 1111, NOPID + 2222
 
 
 def code_for(secret, t=None):

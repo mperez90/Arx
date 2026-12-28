@@ -16,7 +16,7 @@ sys.path.insert(0, os.path.dirname(__file__))
 
 from arx import accounts, config  # noqa: E402
 from arx.modules import selfprotect  # noqa: E402
-from _cuentas_fake import KEY, _Gate, code_at  # noqa: E402
+from _cuentas_fake import CLI, KEY, _Gate, code_at  # noqa: E402
 
 
 class WhatTheCheckerDoesNotHaveYet(_Gate):
@@ -30,7 +30,7 @@ class WhatTheCheckerDoesNotHaveYet(_Gate):
     def test_the_gate_says_it_is_pending_and_counts_nothing(self):
         self._without_its_secret()
         r = self.k._authorize({"account": "mperez", "perm": "decide", "key": KEY,
-                               "code": code_at(self.secrets["mperez"], self.now)}, 4242)
+                               "code": code_at(self.secrets["mperez"], self.now)}, CLI)
         self.assertEqual(r, {"ok": False, "why": "pending", "wait": 0})
         self.assertFalse(any(self._fails().values()))                       # ningún fallo apuntado
         self.assertNotIn("self_auth_refused", [e["action"] for e in self.k.events])
@@ -38,12 +38,12 @@ class WhatTheCheckerDoesNotHaveYet(_Gate):
     def test_it_does_not_say_whether_the_key_was_good(self):
         self._without_its_secret()
         bad = self.k._authorize({"account": "mperez", "perm": "decide", "key": "otra",
-                                 "code": code_at(self.secrets["mperez"], self.now)}, 4242)
+                                 "code": code_at(self.secrets["mperez"], self.now)}, CLI)
         self.assertEqual(bad["why"], "pending")
 
     def test_an_account_that_does_not_exist_answers_as_always(self):
         self.start()
-        r = self.k._authorize({"account": "nadie", "perm": "decide", "key": KEY, "code": "123456"}, 4242)
+        r = self.k._authorize({"account": "nadie", "perm": "decide", "key": KEY, "code": "123456"}, CLI)
         self.assertEqual(r["why"], "account")
 
     def test_only_for_a_while_and_then_it_is_said_in_critical(self):
@@ -53,7 +53,7 @@ class WhatTheCheckerDoesNotHaveYet(_Gate):
         clock = [1000.0]
         with mock.patch.object(selfprotect, "_boot_clock", lambda: clock[0]):
             ask = lambda: self.k._authorize({"account": "mperez", "perm": "decide", "key": KEY,  # noqa: E731
-                                             "code": code_at(self.secrets["mperez"], self.now)}, 4242)
+                                             "code": code_at(self.secrets["mperez"], self.now)}, CLI)
             self.assertEqual(ask()["why"], "pending")
             clock[0] += selfprotect.PENDING_MAX_S - 1
             self.assertEqual(ask()["why"], "pending")
@@ -76,7 +76,7 @@ class WhatTheCheckerDoesNotHaveYet(_Gate):
 
     def test_with_its_secret_a_wrong_code_still_counts(self):
         self.start()
-        r = self.k._authorize({"account": "mperez", "perm": "decide", "key": KEY, "code": "000000"}, 4242)
+        r = self.k._authorize({"account": "mperez", "perm": "decide", "key": KEY, "code": "000000"}, CLI)
         self.assertEqual(r["why"], "denied")
         self.assertTrue(any(self._fails().values()))
 

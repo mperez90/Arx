@@ -32,6 +32,7 @@ from arx import config  # noqa: E402
 from arx.modules import bpflsm, gate, selfprotect  # noqa: E402
 
 ROOT = os.path.join(os.path.dirname(__file__), "..")
+CLI = 4194304 + 500   # mayor que cualquier pid de Linux: ningún proceso de la máquina puede tenerlo
 
 
 class _Env(unittest.TestCase):
@@ -137,10 +138,10 @@ class TheGuardTellsTheGate(_Env):
 
     def test_the_gate_takes_it_only_from_the_guard(self):
         k = selfprotect.Keeper({"auth_word": config.hash_word("w")})
-        with mock.patch.object(selfprotect, "is_service", lambda pid: pid == 500):
+        with mock.patch.object(selfprotect, "is_service", lambda pid: pid == CLI):
             self.handle(k, {"op": "package_stop"}, 777)
             self.assertEqual(k.package_stop_until, 0.0)
-            self.assertTrue(self.handle(k, {"op": "package_stop"}, 500).get("ok"))
+            self.assertTrue(self.handle(k, {"op": "package_stop"}, CLI).get("ok"))
         self.assertGreater(k.package_stop_until, time.monotonic() + selfprotect.PACKAGE_STOP_S - 5)
 
 
@@ -638,7 +639,7 @@ class ThePackageStopLasts(_Env):
         self.assertEqual(selfprotect.PACKAGE_STOP_S, 300)
         k = selfprotect.Keeper({"auth_word": config.hash_word("w")})
         with mock.patch.object(selfprotect, "is_service", lambda pid: True):
-            TheGuardTellsTheGate.handle(self, k, {"op": "package_stop"}, 500)
+            TheGuardTellsTheGate.handle(self, k, {"op": "package_stop"}, CLI)
         self.assertLessEqual(k.package_stop_until, time.monotonic() + selfprotect.PACKAGE_STOP_S)
 
 
@@ -1344,7 +1345,7 @@ class TheLimitsAnAccountAccepts(_Env):
 
     def grant(self, k, action, perm="configure", full=True):
         from arx import accounts
-        k.grants["t"] = {"account": "ana", "perm": perm, "op": accounts._slug(action), "full": full, "pid": 500,
+        k.grants["t"] = {"account": "ana", "perm": perm, "op": accounts._slug(action), "full": full, "pid": CLI,
                          "exp": time.time() + 60, "spent": False}
 
     def test_the_gate_keeps_them_and_opens_a_short_window(self):
@@ -1352,7 +1353,7 @@ class TheLimitsAnAccountAccepts(_Env):
         props = {"MemoryMax": "768M"}
         self.grant(k, selfprotect.limits_action("arx-gate.service", props))
         with mock.patch.object(k, "_persist_auth", lambda now=False: True):
-            r = k._unit_limits({"unit": "arx-gate.service", "set": props, "grant": "t"}, 500)
+            r = k._unit_limits({"unit": "arx-gate.service", "set": props, "grant": "t"}, CLI)
         self.assertTrue(r.get("ok"))
         self.assertEqual(k.auth["unit_limits"], {"arx-gate.service": props})
         self.assertGreater(k.unlocked_until, time.time())
@@ -1361,12 +1362,12 @@ class TheLimitsAnAccountAccepts(_Env):
     def test_a_grant_for_other_limits_or_other_permission_does_not_count(self):
         k = self.keeper()
         self.grant(k, selfprotect.limits_action("arx-gate.service", {"MemoryMax": "1G"}))
-        r = k._unit_limits({"unit": "arx-gate.service", "set": {"MemoryMax": "768M"}, "grant": "t"}, 500)
+        r = k._unit_limits({"unit": "arx-gate.service", "set": {"MemoryMax": "768M"}, "grant": "t"}, CLI)
         self.assertEqual(r, {"ok": False, "why": "grant"})
         self.grant(k, selfprotect.limits_action("arx.service", {"MemoryMax": "768M"}), perm="maintain")
-        r = k._unit_limits({"unit": "arx.service", "set": {"MemoryMax": "768M"}, "grant": "t"}, 500)
+        r = k._unit_limits({"unit": "arx.service", "set": {"MemoryMax": "768M"}, "grant": "t"}, CLI)
         self.assertEqual(r, {"ok": False, "why": "grant"})
-        r = k._unit_limits({"unit": "sshd.service", "set": {"MemoryMax": "768M"}, "grant": "t"}, 500)
+        r = k._unit_limits({"unit": "sshd.service", "set": {"MemoryMax": "768M"}, "grant": "t"}, CLI)
         self.assertEqual(r, {"ok": False, "why": "limits"})
         self.assertFalse(k.auth.get("unit_limits"))
 
@@ -1817,7 +1818,7 @@ class TheLimitsWindow(_Env):
 
     def grant(self, k, action, full=True):
         from arx import accounts
-        k.grants["t"] = {"account": "ana", "perm": "configure", "op": accounts._slug(action), "full": full, "pid": 500,
+        k.grants["t"] = {"account": "ana", "perm": "configure", "op": accounts._slug(action), "full": full, "pid": CLI,
                          "exp": time.time() + 60, "spent": False}
 
     def test_an_open_window_is_left_as_it_was(self):
@@ -1827,7 +1828,7 @@ class TheLimitsWindow(_Env):
         props = {"MemoryMax": "768M"}
         self.grant(k, selfprotect.limits_action("arx-gate.service", props))
         with mock.patch.object(k, "_persist_auth", lambda now=False: True):
-            r = k._unit_limits({"unit": "arx-gate.service", "set": props, "grant": "t"}, 500)
+            r = k._unit_limits({"unit": "arx-gate.service", "set": props, "grant": "t"}, CLI)
         self.assertEqual((r["ok"], r["opened"]), (True, False))
         self.assertAlmostEqual(k.unlocked_until, until, delta=1.0)   # la misma (su hora de pared, calculada ahora)
 
@@ -1835,7 +1836,7 @@ class TheLimitsWindow(_Env):
         k = self.keeper()
         props = {"MemoryMax": "768M"}
         self.grant(k, selfprotect.limits_action("arx-gate.service", props), full=False)
-        r = k._unit_limits({"unit": "arx-gate.service", "set": props, "grant": "t"}, 500)
+        r = k._unit_limits({"unit": "arx-gate.service", "set": props, "grant": "t"}, CLI)
         self.assertEqual(r, {"ok": False, "why": "grant"})
 
     def test_what_is_accepted_is_written_down_at_once(self):
@@ -1844,7 +1845,7 @@ class TheLimitsWindow(_Env):
         self.grant(k, selfprotect.limits_action("arx-gate.service", props))
         saved = []
         with mock.patch.object(k, "_persist_auth", lambda now=False: saved.append(now) or True):
-            self.assertTrue(k._unit_limits({"unit": "arx-gate.service", "set": props, "grant": "t"}, 500)["ok"])
+            self.assertTrue(k._unit_limits({"unit": "arx-gate.service", "set": props, "grant": "t"}, CLI)["ok"])
         self.assertEqual(saved, [True])
         self.assertLessEqual(k.unlocked_until, time.time() + selfprotect.LIMITS_WINDOW_S)
         self.assertLessEqual(selfprotect.LIMITS_WINDOW_S, 30)

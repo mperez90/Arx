@@ -25,6 +25,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 from arx import accounts, config  # noqa: E402
 from arx.modules import gate, selfprotect, service  # noqa: E402
 
+CLI = 4194304 + 500   # mayor que cualquier pid de Linux: ningún proceso de la máquina puede tenerlo
 GATE = "arx-gate.service"
 GUARD = "arx.service"
 
@@ -75,7 +76,7 @@ class TheGrantForTheLimits(_Env):
         return k
 
     def grant(self, k, action, perm="configure", full=True):
-        k.grants["t"] = {"account": "ana", "perm": perm, "op": accounts._slug(action), "full": full, "pid": 500,
+        k.grants["t"] = {"account": "ana", "perm": perm, "op": accounts._slug(action), "full": full, "pid": CLI,
                          "exp": time.time() + 60, "spent": False}
 
     def test_a_partial_grant_does_not_count(self):
@@ -83,7 +84,7 @@ class TheGrantForTheLimits(_Env):
         props = {"MemoryMax": "768M"}
         self.grant(k, selfprotect.limits_action(GATE, props), full=False)
         with mock.patch.object(k, "_persist_auth", lambda now=False: self.fail("no se guarda nada")):
-            r = k._unit_limits({"unit": GATE, "set": props, "grant": "t"}, 500)
+            r = k._unit_limits({"unit": GATE, "set": props, "grant": "t"}, CLI)
         self.assertEqual(r, {"ok": False, "why": "grant"})
         self.assertFalse(k.auth.get("unit_limits"))
         self.assertIn("self_auth_refused", [e["action"] for e in k.events])
@@ -98,7 +99,7 @@ class TheGrantForTheLimits(_Env):
             f.write(str(600 << 20))                                     # ocupa 600M ahora
         with mock.patch.object(selfprotect, "CGROUP", cg), \
                 mock.patch.object(k, "_persist_auth", lambda now=False: self.fail("no se guarda nada")):
-            r = k._unit_limits({"unit": GATE, "set": props, "grant": "t"}, 500)
+            r = k._unit_limits({"unit": GATE, "set": props, "grant": "t"}, CLI)
         self.assertEqual(r, {"ok": False, "why": "in use"})
         self.assertFalse(k.auth.get("unit_limits"))
         self.assertFalse(k.grants["t"]["spent"])                         # el pase sigue sin gastar
@@ -106,7 +107,7 @@ class TheGrantForTheLimits(_Env):
             f.write(str(300 << 20))
         with mock.patch.object(selfprotect, "CGROUP", cg), \
                 mock.patch.object(k, "_persist_auth", lambda now=False: True):
-            self.assertTrue(k._unit_limits({"unit": GATE, "set": props, "grant": "t"}, 500).get("ok"))
+            self.assertTrue(k._unit_limits({"unit": GATE, "set": props, "grant": "t"}, CLI).get("ok"))
 
     def test_what_is_accepted_is_kept_at_once(self):
         k = self.keeper()
@@ -115,7 +116,7 @@ class TheGrantForTheLimits(_Env):
         calls = []
         with mock.patch.object(k, "_persist_auth",
                                lambda now=False: calls.append((now, dict(k.auth.get("unit_limits") or {}))) or True):
-            r = k._unit_limits({"unit": GATE, "set": props, "grant": "t"}, 500)
+            r = k._unit_limits({"unit": GATE, "set": props, "grant": "t"}, CLI)
         self.assertTrue(r.get("ok"))
         self.assertEqual(calls, [(True, {GATE: props})])     # al momento, ya con los topes dentro
 

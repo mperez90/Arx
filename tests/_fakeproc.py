@@ -115,7 +115,8 @@ def _own_ids() -> set[int]:
 
 
 def _written_ints(test) -> set[int]:
-    """Los enteros que escriben la prueba y los setUp de su clase y de las de base: entre ellos, sus pids inventados."""
+    """Los enteros que escriben la prueba y los setUp de su clase y de las de base, también por el nombre de una constante
+    de su módulo: entre ellos, sus pids inventados."""
     out: set[int] = set()
     for fn in (getattr(test, getattr(test, "_testMethodName", ""), None),
                *(c.__dict__["setUp"] for c in type(test).__mro__ if "setUp" in c.__dict__)):
@@ -123,7 +124,11 @@ def _written_ints(test) -> set[int]:
             tree = ast.parse(textwrap.dedent(inspect.getsource(fn)))
         except (OSError, TypeError, SyntaxError):
             continue
-        out |= {n.value for n in ast.walk(tree) if isinstance(n, ast.Constant) and type(n.value) is int and n.value > 1}
+        names = getattr(inspect.unwrap(fn), "__globals__", {})
+        for n in ast.walk(tree):
+            v = n.value if isinstance(n, ast.Constant) else names.get(n.id) if isinstance(n, ast.Name) else None
+            if type(v) is int and v > 1:
+                out.add(v)
     return out
 
 

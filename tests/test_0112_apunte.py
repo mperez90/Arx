@@ -21,6 +21,8 @@ import _fakeproc  # noqa: E402
 
 RAN: list = []
 
+NAMED = 7001   # un pid inventado, con nombre
+
 
 def _invents():
     """Una prueba con un pid inventado (dentro de una función: el cargador de la suite no la corre por su cuenta)."""
@@ -61,6 +63,18 @@ class APidThatIsThisProcess(unittest.TestCase):
 
     def test_the_integers_of_the_test_and_its_setup_count(self):
         self.assertIn(7000, _fakeproc._written_ints(_invents()))
+
+    def test_a_constant_of_its_module_counts_by_its_name(self):
+        """El pid que la prueba pone por el nombre de una constante, también con un doble puesto por decorador."""
+        class Named(unittest.TestCase):
+            def test_with_a_name(self):
+                RAN.append(NAMED)
+
+            @mock.patch.object(os, "getpid", lambda: 1)
+            def test_with_a_name_and_a_double(self):
+                RAN.append(NAMED)
+        for name in ("test_with_a_name", "test_with_a_name_and_a_double"):
+            self.assertIn(NAMED, _fakeproc._written_ints(Named(name)))
 
     def test_its_own_threads_count_too(self):
         if not sys.platform.startswith("linux"):
