@@ -67,13 +67,14 @@ def cmd_learn(args: argparse.Namespace) -> int:
             return 1
         return baseline.close_cobred_window(by=who)
     # rc14: sobre una base sellada, aprender absorbe lo que cambió y volver a sellar guarda como buenas las copias de
-    # los ficheros críticos de ahora: afloja (decide). 0.1.2 (base-firmada): con cuentas, siempre (aprender sin sellar
-    # también cambia lo que Arx da por normal, y la base solo vale con lo que el gate da por bueno). Una sola petición:
-    # el pase de `learn --auto` vale para lo que apunta
+    # los ficheros críticos de ahora: afloja (decide). 0.1.2 (base-firmada): si un gate firma lo que decide (o lo firmaba
+    # y ahora calla), siempre: aprender sin sellar también cambia lo que Arx da por normal. El primer aprendizaje, antes
+    # de que haya gate, no pide nada. Una sola petición: el pase de `learn --auto` vale para lo que apunta
+    from arx import stateseal
     from arx.modules import service
     units = getattr(args, "auto", False) and service.needs_account()
     sealed = bool(((baseline.load() or {}).get("meta") or {}).get("sealed"))
-    if not args.status and (sealed or not units) \
+    if not args.status and (sealed or (not units and stateseal.governs())) \
             and not _account_ok("decide", "learn on a sealed baseline" if sealed else "learn"):
         return 1
     if getattr(args, "auto", False):

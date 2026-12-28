@@ -40,7 +40,7 @@ OUTSIDE = {
     ("arx/modules/service.py", "_take_memory_mark", "os.unlink", "MEMORY_RESTART"): "/run/arx",
     ("arx/modules/service.py", "clear_upgrade_mark", "os.unlink", "UPGRADE_MARK"): "/run/arx",
     ("arx/modules/service.py", "_stopped", "os.unlink", "PLANNED_STOP"): "/run/arx",
-    ("arx/modules/service.py", "uninstall", "os.unlink", "PLANNED_STOP"): "/run/arx",
+    ("arx/modules/service.py", "_uninstall", "os.unlink", "PLANNED_STOP"): "/run/arx",
     ("arx/modules/intrusion.py", "_drop_jobs", "os.unlink", "os.path.join(LINGER_DIR, user)"): "/var/lib/systemd/linger",
     ("arx/modules/selfprotect.py", "Keeper._package_tx_dead", "os.unlink", "mark"): "/run/arx",
     ("arx/modules/selfprotect.py", "Keeper._stale_planned_stop", "os.unlink", "PLANNED_STOP"): "/run/arx",

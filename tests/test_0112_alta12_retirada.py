@@ -373,6 +373,24 @@ class TheServiceLeavesNothingOfArx(unittest.TestCase):
         self.assertFalse(os.path.exists(timer))
         self.assertIn(("disable", "--now", "arx-learn.timer"), self.calls)   # no apunta a un programa que ya no está
 
+    def test_what_arx_notes_of_itself_is_forgotten_with_the_gate_still_there(self):
+        """El gate firma lo que Arx apunta de sí mismo: todo lo que la retirada olvida va antes de pararlo."""
+        from arx import stateseal
+        from arx.modules import gate, ransomcanary, tpmlock
+        seen = []
+
+        def note(what):
+            seen.append((what, stateseal._st["removing"], ("disable", "--now", "arx-gate") in self.calls))
+        with mock.patch.object(service, "_seal_extra", lambda paths, add: [note(p) for p in paths]), \
+                mock.patch.object(service, "remove_auto_timer", lambda left: note("timer")), \
+                mock.patch.object(ransomcanary, "remove_all", lambda: note("canaries") or 0):
+            self.assertEqual(self.run_it(), 0)
+        self.assertEqual({w for w, *_ in seen},
+                         {service.DNSEARLY_UNIT_PATH, gate.UNIT_PATH, tpmlock.UNIT_PATH, "timer", "canaries"})
+        self.assertEqual({s[1:] for s in seen}, {(True, False)})
+        self.assertIn(("disable", "--now", "arx-gate"), self.calls)
+        self.assertFalse(stateseal._st["removing"])                 # y solo mientras dura
+
     def test_nothing_of_arx_is_left(self):
         from arx.modules import gate
         self.assertEqual(self.run_it(), 0)

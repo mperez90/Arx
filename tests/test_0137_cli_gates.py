@@ -84,12 +84,18 @@ class Gates(unittest.TestCase):
             rc, au, _t = self._run(["learn", "--status"], "arx.modules.baseline.run")
             self.assertEqual(rc, "ran")
             au.assert_not_called()
-        with mock.patch.object(baseline, "load", lambda: {"meta": {"sealed": False}}):
+        with mock.patch.object(baseline, "load", lambda: {"meta": {"sealed": False}}), \
+                mock.patch("arx.stateseal.governs", return_value=True):
             rc, au, _t = self._run(["learn"], "arx.modules.baseline.run")
-            self.assertEqual((rc, au.call_args.args), (1, ("decide", "learn")), "con cuentas, aprender pide la cuenta")
+            self.assertEqual((rc, au.call_args.args), (1, ("decide", "learn")), "con su gate, aprender pide la cuenta")
             with mock.patch("arx.accounts.governed", return_value=False):
                 rc, au, _t = self._run(["learn"], "arx.modules.baseline.run")
             self.assertEqual(rc, "ran", "sin cuentas, el aprendizaje inicial no pide nada")
+            with mock.patch("arx.stateseal.governs", return_value=False):
+                for argv in (["learn"], ["learn", "--seal"]):
+                    rc, au, _t = self._run(argv, "arx.modules.baseline.run")
+                    self.assertEqual(rc, "ran", "con cuentas y sin gate todavía, la primera base tampoco")
+                    au.assert_not_called()
 
     def test_removing_the_service_needs_configure_or_the_removal_permit(self):
         from arx.modules import upgrade_permit

@@ -2376,6 +2376,12 @@ def _gate_holds_removal() -> bool:
 
 
 def uninstall() -> int:
+    from arx import stateseal
+    with stateseal.removing():
+        return _uninstall()
+
+
+def _uninstall() -> int:
     if not (_systemd_available() and _is_root()):
         print(tr("Requires Linux + root with systemd. On the server:"))
         print(f"  sudo systemctl disable --now arx arx-gate arx-dnsearly arx-firewall arx-revive.timer && sudo rm -f "
@@ -2440,7 +2446,18 @@ def uninstall() -> int:
     if keep_gate:
         print(tr("arx-gate keeps running until the package is removed: it holds the permit to remove Arx. Now:  sudo "
                  "apt remove arx  (or dnf remove arx)"))
-    else:
+    # lo que Arx apunta de sí mismo lo firma el gate: se olvida antes de pararlo, o quedaría como estaba
+    from arx.modules import gate, tpmlock
+    _seal_extra([*(() if keep_gate else (gate.UNIT_PATH,)), tpmlock.UNIT_PATH], add=False)
+    remove_auto_timer(left)   # el temporizador de learn --auto apuntaría cada hora a un programa que ya no está
+    try:   # rc8: los cebos contra ransomware son de Arx: sin Arx no quedan ficheros ocultos en tus carpetas
+        from arx.modules import ransomcanary
+        n = ransomcanary.remove_all()
+        if n:
+            print(tr("✓ {n} ransomware bait file(s) removed from your data folders.", n=n))
+    except Exception:  # noqa: BLE001
+        pass
+    if not keep_gate:
         systemctl("disable", "--now", "arx-gate", check=False)
         if not selfprotect.unit_gone("arx-gate.service"):
             # 0.1.2: el gate negó su parada y sigue: lo suyo (el conjunto, el linaje en bpffs) no se suelta bajo él
@@ -2458,13 +2475,6 @@ def uninstall() -> int:
             except Exception:  # noqa: BLE001
                 pass
     maintenance.stop_all()
-    try:   # rc8: los cebos contra ransomware son de Arx: sin Arx no quedan ficheros ocultos en tus carpetas
-        from arx.modules import ransomcanary
-        n = ransomcanary.remove_all()
-        if n:
-            print(tr("✓ {n} ransomware bait file(s) removed from your data folders.", n=n))
-    except Exception:  # noqa: BLE001
-        pass
     try:  # la marca vale solo para esta parada: si Arx ya estaba parado, no puede tragarse la siguiente
         os.unlink(PLANNED_STOP)
     except OSError:
@@ -2481,19 +2491,15 @@ def uninstall() -> int:
             print(tr("  nftables did not answer: remove Arx's table by hand with  sudo nft delete table inet arx"))
         except OSError as e:
             print(tr("  could not run nft ({e}): remove Arx's table by hand with  sudo nft delete table inet arx", e=e))
-    from arx.modules import gate
-    from arx.modules import tpmlock
     systemctl("disable", tpmlock.UNIT, check=False)       # su lectura temprana de la mitad del TPM
     for unit in (*_units(), *(() if keep_gate else (gate.UNIT_PATH,)), DNSEARLY_UNIT_PATH, tpmlock.UNIT_PATH):
         _taken(unit, left)
-    _seal_extra([*(() if keep_gate else (gate.UNIT_PATH,)), DNSEARLY_UNIT_PATH, tpmlock.UNIT_PATH], add=False)
     for unit in selfprotect.LIMITS_UNITS.values():   # los topes que aceptó una cuenta (arx protect limits)
         _taken(selfprotect.dropin_limits(unit), left)
     # y los de sus slices, y el drop-in de su proxy: sin ellos, sus directorios vacíos tampoco quedan
     for path in (PROXY_DROPIN, *(os.path.join(f"{s}.d", selfprotect.LIMITS_DROPIN_NAME)
                                  for s in (SLICE_PATH, MAINTENANCE_SLICE_PATH))):
         _taken(path, left)
-    remove_auto_timer(left)   # el temporizador de learn --auto apuntaría cada hora a un programa que ya no está
     for d in (*DROPIN_DIRS, *(() if keep_gate else (gate.UNIT_PATH + ".d",))):   # sin sus drop-ins, sus directorios
         _taken(d, left, rmdir=True)                                                # vacíos tampoco quedan
     try:   # lo que vio el vigía del DNS es de esta instalación: una posterior empieza de cero

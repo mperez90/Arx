@@ -23,6 +23,7 @@ buena, la repone y lo dice en crítico.
 """
 from __future__ import annotations
 
+import contextlib
 import errno
 import hashlib
 import json
@@ -81,7 +82,8 @@ class Unreadable(OSError):
 
 _lock = threading.RLock()
 _starting = threading.RLock()   # uno cada vez compara el disco con el manifiesto (_sync); se toma antes que LOCK
-_st: dict = {"mode": None, "at": -1e18, "since": None, "cli": None, "grant": None, "spent": set()}
+_st: dict = {"mode": None, "at": -1e18, "since": None, "cli": None, "grant": None, "spent": set(),
+             "removing": False}
 _mem: dict = {}       # nombre → {"sha": huella o None (no existe), "v": versión del gate}
 _done: dict = {}      # nombre → huella ya en el disco, por confirmar
 _staged: dict = {}    # ruta → (bytes, firma del fichero al dejarlo en memoria, desde cuándo)
@@ -1124,7 +1126,7 @@ class _Order:
     def open(self) -> bool:
         """El anuncio, con el cerrojo ya tomado. False: el gate no lo quiso y no es algo que se cambie a mano (lo que una
         orden apunta de paso): se deja sin escribir. Lanza NotSealed si sí lo es."""
-        hand, signed = self.name in BY_HAND, False
+        hand, signed = self.name in BY_HAND and not _st["removing"], False
         while True:
             try:
                 self._cm = config.locked(LOCK, timeout=LOCK_WAIT_S)
@@ -1171,6 +1173,8 @@ class _Order:
         if grant:
             req["grant"] = grant
         else:
+            if _st["removing"]:
+                req["removal"] = True      # lo comprueba el gate: con su permiso de retirada en vigor
             try:
                 new = None if self.raw is None else json.loads(self.raw.decode("utf-8"))
             except (ValueError, UnicodeDecodeError):
@@ -1347,16 +1351,33 @@ BY_HAND = frozenset({
 })
 
 
+# Lo que la desinstalación del servicio olvida, con el permiso de retirada que dio la cuenta: sus unidades, sus cebos y el
+# aprendizaje automático.
+REMOVAL = frozenset({"own-artifacts.json", "ransom-canaries.json", "learn-auto.json"})
+
+
+@contextlib.contextmanager
+def removing():
+    """Alrededor de la desinstalación del servicio, que su cuenta ya autorizó antes: lo que olvida se anuncia con el permiso
+    de retirada del gate. Si el gate no lo toma (o ya no está), se queda sin apuntar: no deja la retirada a medias."""
+    before, _st["removing"] = _st["removing"], True
+    try:
+        yield
+    finally:
+        _st["removing"] = before
+
+
 def _order(path: Path, name: str, raw: bytes | None):
     """Una orden: el anuncio, si gobierna un gate con manifiesto (None: como siempre; STAGED: se queda sin escribir)."""
     m = _cli_mode()
     if m == "off":
         return None
-    if not _grant() and (name not in BY_HAND or _sha(raw) == _sha(_read(path))):
+    leaving = _st["removing"] and name in REMOVAL
+    if not _grant() and not leaving and (name not in BY_HAND or _sha(raw) == _sha(_read(path))):
         return STAGED
     order = _Order(path, name, raw)
     if m == "wait":
-        if name not in BY_HAND:
+        if name not in BY_HAND or _st["removing"]:
             return STAGED
         raise _said_now(order._text("silent"), "silent")
     return order if order.open() else STAGED
@@ -1391,7 +1412,7 @@ def hardens(name: str, new) -> bool:
 
 def _reset_for_tests() -> None:
     with _lock:
-        _st.update(mode=None, at=-1e18, since=None, cli=None, grant=None, spent=set())
+        _st.update(mode=None, at=-1e18, since=None, cli=None, grant=None, spent=set(), removing=False)
         _hold[0] = None
         for d in (_mem, _done, _staged, _bad, _seen, _going, _base, _blind, _waited):
             d.clear()

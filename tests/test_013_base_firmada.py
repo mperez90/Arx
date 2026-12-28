@@ -15,12 +15,13 @@ import socket  # noqa: E402
 import sys  # noqa: E402
 import tempfile  # noqa: E402
 import threading  # noqa: E402
+import time  # noqa: E402
 import unittest  # noqa: E402
 from unittest import mock  # noqa: E402
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
-from arx import accounts, config, stateseal, statefile  # noqa: E402
+from arx import accounts, config, obstime, stateseal, statefile  # noqa: E402
 from arx.modules import selfprotect  # noqa: E402
 
 SERVICE, ORDER = 4242, 5151
@@ -681,6 +682,59 @@ class AnOrder(_Base):
                 mock.patch.object(selfprotect, "_package_order", lambda pid: True):
             config.write_json(own, {"/etc/x": "a" * 64})
         self.assertEqual(self.gate.k.manifest["files"]["own-artifacts.json"]["sha"], stateseal._sha(own.read_bytes()))
+
+    def _removal(self, permit=True, argv=("service", "uninstall"), arx=None):
+        """El gate, con (o sin) el permiso de retirada de una cuenta, ante esta orden."""
+        self.gate.k.permits = {"remove": {"what": "remove", "by": "mperez", "until": time.time() + 600,
+                                          "plazo": obstime.stamp(600, persist=False)}} if permit else {}
+        for name, value in (("_is_arx_order", lambda k, pid: arx), ("_package_order", lambda pid: False),
+                            ("_exe_argv", lambda pid: ("/usr/bin/python3", ["/usr/bin/python3", selfprotect.arxprog.PACKAGED, *argv]))):
+            p = mock.patch.object(selfprotect, name, value)
+            p.start()
+            self.addCleanup(p.stop)
+
+    def test_the_removal_an_account_permitted_forgets_what_it_removes(self):
+        self.as_order()
+        own = config.state_dir() / "own-artifacts.json"
+        self._removal()
+        with self.assertRaises(stateseal.NotSealed):          # fuera de la desinstalación, como siempre
+            config.write_json(own, {"/etc/x": "a" * 64})
+        with stateseal.removing():
+            config.write_json(own, {"/etc/x": "a" * 64})
+        self.assertFalse(stateseal._st["removing"])
+        self.assertEqual(self.gate.k.manifest["files"]["own-artifacts.json"]["sha"], stateseal._sha(own.read_bytes()))
+        self.as_guard()
+        self.assertEqual(self.crit(), [])
+
+    def test_a_removal_the_gate_does_not_take_is_not_left_halfway(self):
+        self.as_order()
+        own = config.state_dir() / "own-artifacts.json"
+        for kw in ({"permit": False}, {"argv": ("status",)}, {"arx": "no es Arx"}):
+            with self.subTest(**kw):
+                self._removal(**kw)
+                with stateseal.removing():
+                    config.write_json(own, {"/etc/x": "a" * 64})      # ni se escribe ni se para
+                self.assertFalse(own.exists())
+                self.assertNotIn("own-artifacts.json", self.gate.k.manifest["pending"])
+
+    def test_the_removal_permit_is_only_for_what_the_removal_forgets(self):
+        self.as_order()
+        self._removal()
+        before = self.base.read_bytes()
+        with stateseal.removing():
+            config.write_json(self.base, self.a_baseline(("tcp 22 all", "tcp 3 all")))
+        r = self.gate.k._manifest_op("manifest_begin", {"files": {"baseline.json": "a" * 64}, "removal": True}, ORDER)
+        self.assertEqual((r["ok"], r["why"]), (False, "grant"))
+        self.assertEqual(self.base.read_bytes(), before)
+
+    def test_a_removal_with_the_gate_gone(self):
+        self.as_order()
+        self._removal()
+        self.gate.down = True
+        own = config.state_dir() / "own-artifacts.json"
+        with mock.patch.object(accounts, "governs_mark", lambda: True), stateseal.removing():
+            config.write_json(own, {"/etc/x": "a" * 64})
+        self.assertFalse(own.exists())
 
     def test_while_the_gate_checks_which_program_asks(self):
         self.as_order()

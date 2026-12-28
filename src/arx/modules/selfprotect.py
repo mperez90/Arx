@@ -4941,6 +4941,13 @@ def _package_order(pid: int) -> bool:
         and upgrade_permit.asking_manager(pid) is not None
 
 
+def _removal_order(pid: int) -> bool:
+    """¿Es la orden que quita el servicio de Arx (`arx service uninstall`, del paquete o a mano, o `arx uninstall`)?"""
+    got = _exe_argv(pid)
+    args = arxprog.arx_args(got[1]) if got is not None else None
+    return args is not None and (args[:2] == ["service", "uninstall"] or args[:1] == ["uninstall"])
+
+
 def _no_writer(fd: int) -> bool:
     """¿Nadie tiene ese fichero abierto para escribir? Lo dice el núcleo: con un escritor no concede un permiso de lectura."""
     import fcntl
@@ -15156,6 +15163,12 @@ class Keeper:
         a = ((self.accts.get("accounts") or {}).get(g["account"]) or {}) if g else {}
         return bool(g and g.get("full") and g.get("perm") in MANIFEST_PERMS and a.get("status") == "active")
 
+    def _removal_notes(self, req: dict, names: list[str], pid) -> bool:
+        """¿Es la desinstalación del servicio, con el permiso de retirada de una cuenta en vigor, que olvida lo suyo?"""
+        from arx import stateseal
+        return req.get("removal") is True and set(names) <= stateseal.REMOVAL and _removal_order(pid) \
+            and obstime.alive((getattr(self, "permits", None) or {}).get("remove"), ttl_max=PERMIT_TTL_S)
+
     def _manifest_op(self, op: str, req: dict, pid) -> dict:
         """manifest (leerlo), manifest_seed (el guardián: lo que aún no está, como está), manifest_begin (antes de los
         rename: las huellas nuevas, que valen junto a la de ahora hasta confirmarse) y manifest_commit (ya en el disco)."""
@@ -15219,8 +15232,9 @@ class Keeper:
                 own = _is_arx_order(self, pid) if refused else None
                 if own == arxprog.PENDING:
                     return {"ok": False, "manifest": True, "why": "later", "files": files_out}
-                if refused and not (own is None and _package_order(pid)):
-                    # (la actualización del paquete, que pone los ficheros de Arx y los anota, no lleva cuenta)
+                if refused and not (own is None and (_package_order(pid) or self._removal_notes(req, refused, pid))):
+                    # (la actualización del paquete, que pone los ficheros de Arx y los anota, no lleva cuenta; la
+                    # retirada, la que ya dio su permiso)
                     return {"ok": False, "manifest": True, "why": "grant", "names": refused, "files": files_out}
                 # sin pase solo se quita un silencio, y queda dicho quién lo quitó (quién lo puso sigue en el registro:
                 # el fichero no lo guarda)
