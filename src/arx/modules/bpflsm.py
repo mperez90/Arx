@@ -1938,6 +1938,7 @@ SEC_HOOKS = {"open": "bpf_lsm_file_open", "unlink": "bpf_lsm_inode_unlink", "ren
              "switch": "bpf_lsm_file_open", "core": "bpf_lsm_locked_down", "kread": "bpf_lsm_kernel_read_file",
              "kload": "bpf_lsm_kernel_load_data", "swap": "bpf_lsm_file_open", "trace": "bpf_lsm_bpf",
              "probe": "bpf_lsm_perf_event_alloc",
+             "claim": "bpf_lsm_bpf",               # el valor de salida del conjunto (sec_claim_program)
              # las versiones de recuperación (keepguard)
              "keep_unlink": "bpf_lsm_inode_unlink", "keep_rmdir": "bpf_lsm_inode_rmdir",
              "keep_create": "bpf_lsm_inode_create", "keep_mkdir": "bpf_lsm_inode_mkdir",
@@ -1954,7 +1955,7 @@ SEC_LINKS = ("l_open", "l_unlink", "l_rename", "l_umount", "l_map", "l_kill", "l
              "l_mount", "l_mvmount", "l_free", "l_tree_free", "l_tree_unlink", "l_tree_rmdir", "l_tree_rename",
              "l_tree_ptrunc", "l_tree_ftrunc", "l_tree_link", "l_tree_open", "l_tree_setattr",
              "l_sigio", "l_limit", "l_switch", "l_core", "l_kread", "l_kload", "l_swap", "l_trace", "l_probe",
-             *(f"l_{h}" for h in KEEP_HOOKS))
+             "l_claim", *(f"l_{h}" for h in KEEP_HOOKS))
 SEC_SYSCTL = "c_sysctl"     # el programa de sysctl del gate (sysctlguard), fijado en el conjunto: no tiene enlace
 # revisión gatepin (rev-gatepin7): un descriptor de un fichero de `files` que alguien no registrado llegue a tener (el
 # reto del relevo pasa uno sin acceso por SCM_RIGHTS) no sirve para ioctl (FS_IOC_SETFLAGS: inmutable) ni para flock,
@@ -1979,7 +1980,7 @@ SEC_OPTIONAL_HOOKS = ("kill", "ptrace", "ioctl", "lock", "ioctl32", "bpf", "prog
                       "tree_free", "tree_unlink", "tree_rmdir", "tree_rename", "tree_ptrunc",
                       "tree_ftrunc", "tree_link", "tree_open", "tree_setattr",
                       "sigio", "limit", "switch", "core", "kread", "kload", "swap", "trace", "probe",
-                      *KEEP_HOOKS)                       # los de los árboles:
+                      "claim", *KEEP_HOOKS)                       # los de los árboles:
                                                                              # file_truncate, desde Linux 6.2)
 RELAY_OK_SIGNALS = (0, 17, 18, 23, 28, 15, 2)   # las inofensivas, y SIGTERM y SIGINT (decide él: StopPolicy)
 PIN_MARK = 250             # 250 = quitar, mover o desmontar lo fijado de los secretos (252 es el TPM, L3)
@@ -2022,7 +2023,8 @@ DM_SCHEMA = 15             # las instantáneas de LVM (keepguard._tables), y `ke
 GLANCE_SCHEMA = 16         # el guardián registrado abre cualquier programa de sysctl (sec_prog_program)
 HALF_SCHEMA = 17           # el mapa `half`: el valor de las dos mitades del TPM entre un gate y el siguiente; y adjuntarse a
                            # PID 1 mientras lo guarda (PID1_HOLDS, ptrace_program)
-SET_SCHEMA = HALF_SCHEMA
+EXIT_SCHEMA = 18           # el mapa `exit` (el valor de salida) y el programa que lo admite (sec_claim_program)
+SET_SCHEMA = EXIT_SCHEMA
 ROOT_MARK = 246            # 246 = crear en bpffs algo con el nombre de un conjunto de los secretos (247 es EXEW_MARK)
 LEAD_GATE, LEAD_RELAY = 0, 1
 MAX_GONE = 64
@@ -2089,7 +2091,9 @@ def sec_offsets(btf: BTF) -> dict | None:
         out[keepguard.LAZY] = None
     if any(v is None for k, v in out.items() if k not in SEC_OPTIONAL_HOOKS and k not in extra and k not in mount):
         return None
-    for hook, needs in (("prog", prog), ("switch", switch), *guarded.items()):
+    # sec_claim_program mira que quien lo presenta corre en la unidad del gate (coreguard._starting)
+    claim = {k: more.get(k) for k in coreguard.WHERE_UNIT}
+    for hook, needs in (("prog", prog), ("switch", switch), ("claim", claim), *guarded.items()):
         if None in needs.values():
             out[hook] = None
     return {**more, **kept, **guarded["core"], **guarded["swap"], **guarded["probe"], **out, **prog, **switch}
@@ -2956,11 +2960,18 @@ def sec_umount_program(off: dict, m: dict) -> bytes:
     ])
 
 
-def sec_map_program(off: dict, m: dict) -> bytes:
+def sec_map_program(off: dict, m: dict, claims: bool = True) -> bytes:
     """bpf_map: un descriptor para escribir en un mapa del conjunto (su id en `ids`) solo el gate o el guardián
     registrados. Vacante, nadie (verificación de c0dbcc0, baja: un conjunto vacante solo se descarta). Para leer,
     cualquiera, salvo lo marcado IDS_ANY_FD (lo negado del gate, que su programa escribe: un descriptor de lectura
-    bastaría para escribirlo desde otro programa): ese, solo el registrado, también vacante (nadie)."""
+    bastaría para escribirlo desde otro programa): ese, solo el registrado, también vacante (nadie). Desde EXIT_SCHEMA, también quien acaba de presentar el
+    valor de salida (sec_claim_program lo deja en `exit`): con eso se registra. `claims`: False en los de antes."""
+    claimed = [] if m.get("exit") is None or not claims else [
+        # [r10-16, r10): {su tgid, ROLE_RELAY (el último que miró _sec_who), su comienzo en ticks}
+        st_w(10, -12, ROLE_GATE), *_exit_key(EXIT_CLAIMED), ld_map_fd(1, m["exit"]), mov_reg(2, 10),
+        add_imm(2, EXIT_AT), call(HELPER_MAP_LOOKUP), ("jeq_imm", 0, 0, "refuse"),
+        ldx_dw(1, 0, 0), ldx_dw(2, 10, -16), ("jne_reg", 1, 2, "refuse"),
+        ldx_dw(1, 0, 8), ldx_dw(2, 10, -8), ("jeq_reg", 1, 2, "allow"), "refuse"]
     return assemble([
         mov_reg(6, 1),
         ldx_dw(1, 6, 0),                       # bpf_map
@@ -2979,6 +2990,7 @@ def sec_map_program(off: dict, m: dict) -> bytes:
         "strict",                              # lo negado del gate: para leer o escribir, solo el registrado
         "who",
         *_sec_who(off, m["who"], (ROLE_GATE, ROLE_GUARD, ROLE_RELAY), "allow"),
+        *claimed,
         mov_imm(7, MAPW_MARK),
         *_sec_tail(m["tries"]),
     ])
@@ -3170,6 +3182,101 @@ def sec_mount_program(off: dict, m: dict) -> bytes:
         mov_imm(7, PIN_MARK),
         *_sec_tail(m["tries"]),
     ])
+
+
+# ── el valor de salida (EXIT_SCHEMA) ──
+# Un conjunto ocupado cuyos registrados han muerto todos no lo podía tomar nadie hasta reiniciar. El gate que lo tiene deja
+# en `exit` un valor al azar, y en disco lo mismo cifrado para la llave de cada cuenta de seguridad (setexit): quien trae las
+# palabras de una abre el suyo, y el gate que espera lo presenta aquí con la orden EXIT_CMD de bpf(2), que el núcleo no
+# conoce. Las claves de `exit`: {EXIT_VALUE, el valor}; {EXIT_CLAIMED, 0}: quien lo presentó (su clave de `who`), hasta
+# que se registra; {EXIT_GUARD, n}: la clave de cada guardián registrado (`lead` solo lleva el gate y el relevo).
+EXIT_VALUE, EXIT_CLAIMED, EXIT_GUARD = 1, 2, 3
+EXIT_LEN, EXIT_GUARDS = 32, 8               # tantos guardianes como caben en `who`
+EXIT_CMD = 0x41525845
+EXIT_ASK = struct.Struct("<II32s32s")      # el id de `who` del conjunto, 0, el valor que hay y el que queda en su lugar
+EXIT_AT = -236                             # la clave que miran los programas, en la pila: [r10-236, r10-200)
+
+
+def _exit_key(kind: int, n: int = 0) -> list:
+    """La clave {kind, n, 0…} de `exit` en [r10+EXIT_AT, +36)."""
+    return [st_w(10, EXIT_AT, kind), st_w(10, EXIT_AT + 4, n), st_w(10, EXIT_AT + 8, 0),
+            *[st_dw(10, EXIT_AT + at, 0) for at in (12, 20, 28)]]
+
+
+def exit_key(kind: int, body: bytes | int = 0) -> bytes:
+    return struct.pack("<I", kind) + (body if isinstance(body, bytes) else struct.pack("<I", body)).ljust(EXIT_LEN, b"\0")
+
+
+def sec_claim_program(off: dict, m: dict) -> bytes:
+    """bpf(EXIT_CMD): un proceso de la unidad del gate, recién arrancado por systemd, presenta el valor de salida de este
+    conjunto (EXIT_ASK lo nombra por el id de su `who`). Si está ocupado y ningún registrado vive, el valor se quita de
+    `exit` (borrarlo es compararlo entero, y solo le sale a uno), queda el siguiente en su lugar y su clave en
+    {EXIT_CLAIMED}: sec_map_program ya le da los mapas. Contesta EINPROGRESS (hecho), EBUSY (vive alguien) o EPERM; las
+    demás órdenes, y las de otro conjunto, siguen."""
+    from arx.modules import coreguard
+    if m.get("exit") is None or m.get("lead") is None or m.get("gone") is None:
+        return assemble([mov_imm(0, 0), exit_()])
+    at = EXIT_AT - 4                           # EXIT_ASK entero en [r10-240, r10-168)
+    guards: list = []
+    for n in range(EXIT_GUARDS):
+        nxt = f"guard_next{n}"
+        guards += [*_exit_key(EXIT_GUARD, n), ld_map_fd(1, m["exit"]), mov_reg(2, 10), add_imm(2, EXIT_AT),
+                   call(HELPER_MAP_LOOKUP), ("jeq_imm", 0, 0, nxt),
+                   ldx_dw(1, 0, 0), stx_dw(10, 1, -40), ldx_dw(1, 0, 8), stx_dw(10, 1, -32),
+                   ld_map_fd(1, m["who"]), mov_reg(2, 10), add_imm(2, -40), call(HELPER_MAP_LOOKUP),
+                   ("jeq_imm", 0, 0, nxt),
+                   ld_map_fd(1, m["gone"]), mov_reg(2, 10), add_imm(2, -40), call(HELPER_MAP_LOOKUP),
+                   ("jeq_imm", 0, 0, "busy"), nxt]
+    return assemble([
+        mov_reg(6, 1),
+        ldx_w(8, 6, 0),
+        ("jne32_imm", 8, EXIT_CMD, "allow"),
+        ldx_w(2, 6, 16), ("jgt_imm", 2, EXIT_ASK.size - 1, "sized"), ("ja", "allow"), "sized",
+        ldx_dw(9, 6, 8),                       # attr: la copia del núcleo
+        ("jeq_imm", 9, 0, "allow"),
+        mov_reg(3, 9), mov_reg(1, 10), add_imm(1, at), mov_imm(2, 8), call(HELPER_PROBE_READ_KERNEL),
+        ("jne_imm", 0, 0, "allow"),
+        ld_map_fd(1, m["ids"]), mov_reg(2, 10), add_imm(2, at), call(HELPER_MAP_LOOKUP),
+        ("jeq_imm", 0, 0, "allow"),            # no es de este conjunto
+        mov_imm(7, MAPW_MARK), ldx_w(8, 10, at),
+        # quién: su clave de `who` queda en [r10-16, r10) y registrado no lo presenta nadie
+        *_sec_who(off, m["who"], (ROLE_GUARD, ROLE_RELAY, ROLE_GATE), "busy"),
+        *_sec_vacant(m["occupied"], "refuse"),
+        *_sec_lead_live(m, "busy"),
+        *guards,
+        call(HELPER_CURRENT_TASK), mov_reg(6, 0), stx_dw(10, 7, -160), stx_dw(10, 9, -152),
+        *coreguard._starting(off, "arx"),      # gasta r6, r7 y [r10-88, r10-32)
+        ldx_dw(7, 10, -160), ("ja", "refuse"),
+        "arx",
+        ldx_dw(7, 10, -160),
+        ldx_dw(3, 10, -152), mov_reg(1, 10), add_imm(1, at), mov_imm(2, EXIT_ASK.size),
+        call(HELPER_PROBE_READ_KERNEL),
+        ("jne_imm", 0, 0, "refuse"),
+        ldx_dw(1, 10, at + 40), *[x for n in (48, 56, 64) for x in (ldx_dw(2, 10, at + n), or_reg(1, 2))],
+        ("jeq_imm", 1, 0, "refuse"),           # el siguiente, a ceros: no lo hay
+        st_w(10, EXIT_AT, EXIT_VALUE),         # {EXIT_VALUE, el valor}
+        ld_map_fd(1, m["exit"]), mov_reg(2, 10), add_imm(2, EXIT_AT), call(HELPER_MAP_DELETE),
+        ("jne_imm", 0, 0, "refuse"),
+        st_w(10, EXIT_AT + 32, EXIT_VALUE),    # {EXIT_VALUE, el siguiente}: el final del de antes ya no hace falta
+        ld_map_fd(1, m["exit"]), mov_reg(2, 10), add_imm(2, EXIT_AT + 32), mov_reg(3, 10), add_imm(3, -16),
+        mov_imm(4, BPF_ANY), call(HELPER_MAP_UPDATE),
+        *_exit_key(EXIT_CLAIMED),
+        ld_map_fd(1, m["exit"]), mov_reg(2, 10), add_imm(2, EXIT_AT), mov_reg(3, 10), add_imm(3, -16),
+        mov_imm(4, BPF_ANY), call(HELPER_MAP_UPDATE),
+        mov_imm(0, -errno.EINPROGRESS), exit_(),
+        "busy", mov_imm(0, -errno.EBUSY), exit_(),
+        "refuse",
+        *_sec_tail(m["tries"]),
+    ])
+
+
+def exit_claim(who_id: int, value: bytes, following: bytes) -> int:
+    """Presenta el valor de salida al núcleo. Devuelve el errno: EINPROGRESS si lo admitió (sec_claim_program)."""
+    try:
+        _sys(EXIT_CMD, EXIT_ASK.pack(int(who_id), 0, bytes(value), bytes(following)))
+    except OSError as e:
+        return e.errno or 0
+    return 0
 
 
 def sec_free_program(off: dict, m: dict) -> bytes:
@@ -3827,6 +3934,7 @@ SEC_PROGRAMS = (("open", "l_open", sec_open_program, b"arx_sec_open"),
                 ("swap", "l_swap", _core("swap_program"), b"arx_sec_swap"),
                 ("trace", "l_trace", _core("trace_program"), b"arx_sec_trace"),
                 ("probe", "l_probe", _core("probe_program"), b"arx_sec_probe"),
+                ("claim", "l_claim", sec_claim_program, b"arx_sec_claim"),
                 *((h, f"l_{h}", _keep(h), os.fsencode(f"arx_{h}"[:15])) for h in KEEP_HOOKS))
 
 
@@ -4347,15 +4455,17 @@ SEC_MAP_SPECS = {"who": (16, 4, MAX_WHO, b"arx_sec_who"), "files": (16, 4, MAX_S
                  "keep": (16, 4, 1024, b"arx_sec_keep"),
                  # el valor de las dos mitades del TPM entre un gate que se va y el siguiente, cuando systemd no lo
                  # guarda (half_put): {hasta (CLOCK_BOOTTIME, s), valor}; el gate que llega lo toma y lo pone a ceros
-                 "half": (4, HALF_VALUE, 1, b"arx_sec_half")}
+                 "half": (4, HALF_VALUE, 1, b"arx_sec_half"),
+                 # el valor de salida del conjunto (sec_claim_program)
+                 "exit": (4 + EXIT_LEN, 16, 16, b"arx_sec_exit")}
 # el tipo y los flags de los que no son HASH (las 4-tuplas de arriba se desempaquetan en muchos sitios)
 SEC_MAP_KINDS = {"roots": (BPF_MAP_TYPE_ARRAY, 0), "store": (BPF_MAP_TYPE_LPM_TRIE, BPF_F_NO_PREALLOC)}
 SEC_RDONLY_PROG = ("who", "files", "pins", "ids", "occupied", "episode", "anchors", "knobs", "lead", "progs",
                    "roots", "store", "tx", "code", "core", "coreok", "swaps", "corepid", "keep", "half")
 # ni para leer a quien no esté registrado (IDS_ANY_FD): `gone` lo escribe un programa (sec_free); `left` (los árboles), el
 # programa de task_free y el gate: con un descriptor, root se daría «se fue con permiso» y abriría los árboles;
-# `half` lleva el valor
-SEC_ANY_FD = ("gone", "left", "half")
+# `half` y `exit` llevan un valor que nadie más tiene (`exit` lo escribe también sec_claim_program)
+SEC_ANY_FD = ("gone", "left", "half", "exit")
 # tmpleak5: el episodio del gate sin poder guardar sus contadores (P5), donde root no lo quita con el gate parado: un
 # mapa más del conjunto, fijado en su directorio (no se quita ni se mueve) y en `ids` (solo el gate o el guardián lo
 # escriben). Clave {tipo, 0, id del episodio}: EPISODE_OPEN con {desde, sha256 de la marca de /run} mientras dura;
@@ -4373,7 +4483,7 @@ TREE_MAPS = ("roots", "left", "store", "tx", "allow", "code")
 # paquetes con una transacción comprobada y los servicios que son un guion de un paquete comprobado. `progs` (gate-vuelve) no lo usa ningún
 # programa: el gate registrado lo crea en un conjunto que no lo tenga (SecretGuard.ensure_map)
 SEC_OPTIONAL = ("episode", "anchors", "knobs", "judged", "lead", "gone", "killed", "core", "coreok", "swaps",
-                "corepid", "progs", "keep", "half") + TREE_MAPS
+                "corepid", "progs", "keep", "half", "exit") + TREE_MAPS
 SEC_NEW_MAPS = {SYSCTL_SCHEMA: ("knobs", "judged"),   # los que trae cada esquema: al subir, nacen vacíos (upgrade_programs)
                 ROOT_SCHEMA: ("lead", "gone"),
                 TREE_SCHEMA: TREE_MAPS,
@@ -4381,7 +4491,8 @@ SEC_NEW_MAPS = {SYSCTL_SCHEMA: ("knobs", "judged"),   # los que trae cada esquem
                 VOUCH_SCHEMA: ("coreok", "corepid"),
                 KEEP_SCHEMA: ("keep",),
                 DM_SCHEMA: ("keep",),
-                HALF_SCHEMA: ("half",)}
+                HALF_SCHEMA: ("half",),
+                EXIT_SCHEMA: ("exit",)}
 KNOB_SYSRQ, KNOB_OPEN, KNOB_NEW_VALUE, KNOB_OPEN_TO_ALL = 0, 1, 2, 3
 
 
@@ -5412,6 +5523,7 @@ class SecretGuard:
         if not self.path or getattr(self, "schema", 1) >= SET_SCHEMA:
             return True
         self._new_maps()
+        self._exit_guards(self.who, prune=True)      # antes de que haya un valor (setrecover.sync), los que ya están
         self.mend([link for _hook, link, _build, _kname in SEC_PROGRAMS], btf_path)
         map_update(self.fds["occupied"], struct.pack("<I", 0), struct.pack("<I", SET_SCHEMA))
         self.schema = SET_SCHEMA
@@ -5669,6 +5781,124 @@ class SecretGuard:
                     pass
         return gone
 
+    def exit_ready(self) -> bool:
+        """¿Admite este conjunto un valor de salida? Con su mapa y los programas que lo miran (l_claim, l_map) y el que
+        apunta a los que mueren (l_free); un conjunto de antes o un núcleo sin alguno, no."""
+        return "exit" in self.fds and getattr(self, "schema", SET_SCHEMA) >= EXIT_SCHEMA and \
+            all(link in self.fds for link in ("l_claim", "l_free", "l_map"))
+
+    def exit_values(self) -> set[bytes]:
+        """Los valores de salida que admite ahora."""
+        fd = self.fds.get("exit")
+        return set() if fd is None else {k[4:] for k in map_items(fd, *SEC_MAP_SPECS["exit"][:3])
+                                         if k[:4] == struct.pack("<I", EXIT_VALUE)}
+
+    def exit_put(self, values) -> None:
+        """Exactamente esos (dos como mucho: el que hay y el que lo sustituye): primero los nuevos, después fuera los demás."""
+        want = [bytes(v) for v in values]
+        if len(want) > 2 or any(len(v) != EXIT_LEN or not any(v) for v in want):
+            raise ValueError("exit values")
+        have = self.exit_values()
+        for v in want:
+            if v not in have:
+                map_update(self.fds["exit"], exit_key(EXIT_VALUE, v), b"\0" * 16)
+        for v in have - set(want):
+            map_delete(self.fds["exit"], exit_key(EXIT_VALUE, v))
+
+    def _exit_guards(self, entries, prune: bool) -> None:
+        """Los guardianes registrados, en `exit`: con uno vivo no se admite el valor. Los que llegan se apuntan antes de
+        registrarlos y los que se van se quitan después (`prune`). Con los mismos que ya constan en ese mapa, nada."""
+        fd = self.fds.get("exit")
+        if fd is None:
+            return
+        guards = sorted(e for e in entries if e[1] == ROLE_GUARD)
+        now = (self.ids.get("exit"), guards)
+        if self.__dict__.get("_exit_noted") == now:
+            return
+        self.__dict__["_exit_noted"] = None
+        want = {exit_key(EXIT_GUARD, n): who_key(*e) for n, e in enumerate(guards[:EXIT_GUARDS])}
+        for k, v in want.items():
+            map_update(fd, k, v)
+        if len(guards) > EXIT_GUARDS:          # no caben: sin valor no hay quien lo presente
+            self.exit_put(())
+        if prune:
+            left = [k for k in map_items(fd, *SEC_MAP_SPECS["exit"][:3])
+                    if k[:4] == struct.pack("<I", EXIT_GUARD) and k not in want and not map_delete(fd, k)]
+            if not left and len(guards) <= EXIT_GUARDS and now[0] is not None:
+                self.__dict__["_exit_noted"] = now
+
+    @classmethod
+    def claim(cls, path: str, value: bytes, following: bytes, me: tuple[int, int],
+              btf_path: str = BTF_PATH) -> tuple[int, "SecretGuard | None"]:
+        """Presenta el valor de salida del conjunto `path` y, si el núcleo lo admite, registra a `me` (tgid, comienzo en
+        ticks) como su gate. (errno, conjunto): EINPROGRESS con el conjunto adoptado; con otro, None. EINPROGRESS y None: lo
+        admitió, pero algo falló al adoptarlo y `me` ya no consta (unclaim, withdraw). Lo que lanza un OSError es anterior a
+        presentarlo."""
+        fd = obj_get(os.path.join(path, "who"), BPF_F_RDONLY)
+        try:
+            code = exit_claim(map_info(fd)["id"], value, following)
+        finally:
+            os.close(fd)
+        if code != errno.EINPROGRESS:
+            return code, None
+        g = None
+        try:
+            g = cls._claimed(path, btf_path)
+            g.set_who({(me[0], ROLE_GATE, me[1])})
+            map_delete(g.fds["exit"], exit_key(EXIT_CLAIMED))
+            return code, g
+        except BaseException as e:
+            from arx.modules import vitals
+            try:
+                g.withdraw(me) if g is not None else cls.unclaim(path)
+            except OSError as again:
+                vitals.counted("bpflsm.SecretGuard.claim", again)
+            finally:
+                if g is not None:
+                    g.close()
+            if not isinstance(e, OSError):
+                raise
+            vitals.counted("bpflsm.SecretGuard.claim", e)
+            return code, None
+
+    @classmethod
+    def _claimed(cls, path: str, btf_path: str) -> "SecretGuard":
+        """El conjunto que acaba de admitir a este proceso, con los ids de sus mapas leídos de él."""
+        ids = {}
+        for name in SEC_MAPS + SEC_OPTIONAL:
+            try:
+                fd = obj_get(os.path.join(path, name))
+            except OSError as e:
+                if name in SEC_OPTIONAL and e.errno == errno.ENOENT:
+                    continue
+                raise
+            try:
+                ids[name] = map_info(fd)["id"]
+            finally:
+                os.close(fd)
+        return cls.adopt(path, ids, btf_path)
+
+    @staticmethod
+    def unclaim(path: str) -> None:
+        """Quien fue admitido y no llegó a registrarse deja de constar en `exit`."""
+        fd = obj_get(os.path.join(path, "exit"))
+        try:
+            map_delete(fd, exit_key(EXIT_CLAIMED))
+        finally:
+            os.close(fd)
+
+    def withdraw(self, me: tuple[int, int]) -> None:
+        """El gate `me` = (tgid, comienzo), admitido con el valor de salida, se retira sin haberlo tomado: fuera de `who`, de
+        `lead` y de `exit`. El conjunto sigue ocupado y con lo que guarda: el valor siguiente lo abre. Lanza si sigue en `who`."""
+        mine = who_key(me[0], ROLE_GATE, me[1])
+        map_delete(self.fds["who"], mine)
+        if "exit" in self.fds:
+            map_delete(self.fds["exit"], exit_key(EXIT_CLAIMED))
+        self.who = {struct.unpack("<IIQ", k) for k in map_items(self.fds["who"], 16, 4, MAX_WHO, whole=True)}
+        self.set_lead()
+        if struct.unpack("<IIQ", mine) in self.who:
+            raise OSError(errno.EIO, "the gate is still registered in the set")
+
     def half_put(self, until: float, value: bytes) -> bool:
         """El valor de las dos mitades del TPM, para el gate siguiente de este arranque, hasta `until` (CLOCK_BOOTTIME).
         Solo el gate, el guardián y el relevo registrados tienen un descriptor de `half` (IDS_ANY_FD). False sin él."""
@@ -5914,12 +6144,14 @@ class SecretGuard:
     def set_who(self, entries) -> None:
         """Exactamente esos registrados: {(tgid, rol, comienzo en ticks)}."""
         want = {(int(a), int(b), int(c)) for a, b, c in list(entries)[:MAX_WHO]}
+        self._exit_guards(self.who | want, prune=False)
         for e in self.who - want:
             map_delete(self.fds["who"], who_key(*e))
         for e in want - self.who:
             map_update(self.fds["who"], who_key(*e), struct.pack("<I", 1))
         self.who = want
         self.set_lead()
+        self._exit_guards(want, prune=True)
 
     def _norm(self, files) -> set:
         gen = getattr(self, "schema", SET_SCHEMA) >= GEN_SCHEMA   # G1: los programas viejos solo buscan sin generación

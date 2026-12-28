@@ -122,6 +122,7 @@ TRACE_LINKS = ("raw_tracepoint", "tracing", "iter", "perf", "kprobe_multi", "kre
 # ── los programas ────────────────────────────────────────────────────────────
 WHERE = ("real_parent", "task_fs", "fs_root", "path_dentry", "thread_pid", "pid_level", "pid_numbers", "upid_ns", "child_reaper",
          "cgroups", "dfl_cgrp", "cg_level", "kn", "cg_self", "css_parent", "kn_name")      # lo de _starting y _apart
+WHERE_UNIT = ("real_parent", "cgroups", "dfl_cgrp", "cg_level", "kn", "cg_self", "css_parent", "kn_name")   # lo de _starting
 TRACEFS = ("f_path", "d_name", "qstr_name", "s_magic")                                     # lo de swap_program para PROBE_FILES
 
 

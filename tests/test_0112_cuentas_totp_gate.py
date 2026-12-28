@@ -353,14 +353,14 @@ class V0c8_ThePinnedSetAssembles(unittest.TestCase):
     MAPS = {name: 3 + i for i, name in enumerate((
         "who", "files", "pins", "ids", "occupied", "tries", "knobs", "judged", "lead", "gone",
         "left", "roots", "store", "tx", "allow", "code",        # los árboles de Arx
-        "core", "coreok", "swaps", "corepid", "keep"))}
+        "core", "coreok", "swaps", "corepid", "keep", "exit"))}
 
     def test_jumps_stay_inside_and_the_marks_are_there(self):
         import struct
         from arx.modules import coreguard, procguard
         # gatepin (relevo): task_kill apunta la señal misma (en r7 desde el contexto), no una marca
         marks = {"open": bpflsm.SECRET_MARK, "unlink": bpflsm.PIN_MARK, "rename": bpflsm.PIN_MARK,
-                 "umount": bpflsm.PIN_MARK, "map": bpflsm.MAPW_MARK, "kill": -bpflsm.EPERM,
+                 "umount": bpflsm.PIN_MARK, "map": bpflsm.MAPW_MARK, "claim": bpflsm.MAPW_MARK, "kill": -bpflsm.EPERM,
                  "ptrace": bpflsm.PTRACE_MARK,
                  # rev-gatepin7: ioctl y bloqueos con la misma regla (y la misma marca) que abrir los secretos
                  "ioctl": bpflsm.SECRET_MARK, "lock": bpflsm.SECRET_MARK,
@@ -910,10 +910,10 @@ class C0d_MapsNoProgramWrites(unittest.TestCase):
                                                        "roots", "store", "tx", "code",                    # los árboles de Arx
                                                        "core", "coreok", "swaps", "corepid", "keep", "half"})
         self.assertEqual(set(bpflsm.SEC_MAP_SPECS) - set(bpflsm.SEC_RDONLY_PROG),
-                         {"tries", "judged", "gone", "left", "allow", "killed"},
+                         {"tries", "judged", "gone", "left", "allow", "killed", "exit"},
                          "los que escriben sus programas")
-        self.assertEqual(bpflsm.SEC_ANY_FD, ("gone", "left", "half"),
-                         "los que deciden y el valor de las dos mitades: ni para leer sin estar registrado")
+        self.assertEqual(bpflsm.SEC_ANY_FD, ("gone", "left", "half", "exit"),
+                         "los que deciden, el valor de las dos mitades y el de salida: ni para leer sin estar registrado")
 
     def test_a_vacant_set_gives_no_write_descriptor(self):
         """Ejecutado (0.1.2 · gatepin: un descriptor para escribir, vacante, nunca; lo negado del gate, ni para

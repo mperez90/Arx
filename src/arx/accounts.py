@@ -378,7 +378,10 @@ SEED_SCRYPT_N = 2 ** 15
 def _seed_hash(ent: bytes) -> dict:
     if not isinstance(ent, bytes) or len(ent) != 16:
         raise ValueError("a recovery seed is 16 bytes of entropy")
-    return hash_pw(ent.hex(), n=SEED_SCRYPT_N)
+    from arx import setexit
+    # 0.1.3: junto al hash, la llave pública que sale de las mismas palabras (con otra sal y otra etiqueta): para ella
+    # guarda el gate la salida de su conjunto del núcleo (modules/setrecover)
+    return {**hash_pw(ent.hex(), n=SEED_SCRYPT_N), **setexit.words_public(ent)}
 
 
 # ── TOTP por cuenta ──────────────────────────────────────────────────────────

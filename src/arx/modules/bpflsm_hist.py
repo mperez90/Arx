@@ -14,7 +14,7 @@ from arx.modules.bpflsm import (  # noqa: F401
     _tree_granted, add_imm, and_imm, assemble, atomic_add_dw, call, div_imm, exit_, ld_map_fd, ldx_dw, ldx_w, mov_imm,
     mov_reg, one_target, rsh_imm, st_dw, st_w, stx_dw, stx_w, tree_code_program, tree_rename_program, tree_trunc_program,
     tree_unlink_program)
-from arx.modules.bpflsm import SEC_PROGRAMS, sec_open_program, sec_prog_program
+from arx.modules.bpflsm import SEC_PROGRAMS, sec_map_program, sec_open_program, sec_prog_program
 from arx.modules.bpflsm import _sec_tail as _sec_tail_now
 from arx.modules.keepguard import ioctl_program as keep_ioctl_program
 
@@ -773,6 +773,11 @@ def _v_prog_d3b0add4(off: dict, m: dict) -> bytes:
     return sec_prog_program(off, m, looks=False)
 
 
+def _v_map_849d6b0f(off: dict, m: dict) -> bytes:
+    """El que da los mapas del conjunto, hasta el esquema 17: sin quien acaba de presentar el valor de salida."""
+    return sec_map_program(off, m, claims=False)
+
+
 OLD_BUILDS = {
     "l_free": (_v_free_2c8f2019, _v_free_238f02b5,),
     "l_ptrace": (_v_ptrace_a2d824ca, _v_ptrace_7340bf5a,),
@@ -780,7 +785,7 @@ OLD_BUILDS = {
     "l_ioctl": (_v_open_ce9c4381, _v_open_24807a19, _v_open_0f8ed0e5, _v_open_4ff3c0ec, _v_open_c21920dc),
     "l_ioctl32": (_v_open_24807a19, _v_open_0f8ed0e5, _v_open_4ff3c0ec, _v_open_c21920dc),
     "l_lock": (_v_open_ce9c4381, _v_open_24807a19, _v_open_0f8ed0e5, _v_open_4ff3c0ec, _v_open_c21920dc),
-    "l_map": (_v_map_047bf4da, _v_map_25536b52, _v_map_3ff39c5a, _v_map_7a8e1e6b, _v_map_97b756e2, _v_map_f811ca94,),
+    "l_map": (_v_map_047bf4da, _v_map_25536b52, _v_map_3ff39c5a, _v_map_7a8e1e6b, _v_map_97b756e2, _v_map_f811ca94, _v_map_849d6b0f),
     "l_open": (_v_open_ce9c4381, _v_open_c5c46f5e, _v_open_24807a19, _v_open_0f8ed0e5, _v_open_4ff3c0ec, _v_open_c21920dc),
     "l_rename": (_v_pin_1054d671, _v_pin_40243182, _v_pin_c7b24251, _v_rename_082b6510,),
     "l_umount": (_v_umount_af1a6ffb, _v_umount_1d745d7d, _v_umount_a7892f18,),
@@ -803,7 +808,7 @@ DIGEST_OFF = {'s_magic': 20, 'group_leader': 1, 'start': 2, 'f_inode': 3, 'i_ino
               'f_mode': 28, 'ia_valid': 29, 'setattr_dentry': 1, 'd_sb': 34, 's_root': 35, 'i_mode': 36,
               'btrfs': {'btrfs_root': 1, 'btrfs_vfs_inode': 2, 'btrfs_anon_dev': 3}}
 DIGEST_MAPS = {'who': 3, 'files': 4, 'pins': 5, 'ids': 6, 'occupied': 7, 'tries': 8, 'episode': 9, 'gone': 10,
-               'lead': 11, 'left': 12, 'roots': 13, 'store': 14, 'tx': 15, 'allow': 16, 'code': 17, 'keep': 18}
+               'lead': 11, 'left': 12, 'roots': 13, 'store': 14, 'tx': 15, 'allow': 16, 'code': 17, 'keep': 18, 'exit': 20}
 DIGESTS = {
     "_v_free_2c8f2019": "2c8f2019",
     "_v_free_238f02b5": "238f02b5",
@@ -839,6 +844,7 @@ DIGESTS = {
     "_v_tree_open_69d08f6f": "69d08f6f",
     "_v_tree_setattr_2ec722bf": "2ec722bf",
     "_v_keep_ioctl_370642dc": "370642dc",
+    "_v_map_849d6b0f": "849d6b0f",
 }
 
 
@@ -868,6 +874,7 @@ def schema_11(link: str) -> tuple:
 
 # el de abrir cambió en el esquema 14: el de entonces sale del de los esquemas 12 y 13
 # el de los programas de sysctl, en el 16
-_THEN = {sec_open_program: _v_open_c21920dc, sec_prog_program: _v_prog_d3b0add4}
+_THEN = {sec_open_program: _v_open_c21920dc, sec_prog_program: _v_prog_d3b0add4,
+         sec_map_program: _v_map_849d6b0f}
 _SCHEMA_11 = {link: one_target()(_THEN.get(build, build))
               for _hook, link, build, _name in SEC_PROGRAMS if link in SCHEMA_11}

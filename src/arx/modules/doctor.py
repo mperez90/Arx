@@ -1549,6 +1549,19 @@ def check_dest_keys(c: dict) -> dict:
     return _check("dest_keys", status, "; ".join(parts) or tr("no keys or tokens of destinations"), fix)
 
 
+def _exit_lacking(st: dict) -> dict | None:
+    """0.1.3 (setrecover): las cuentas de antes, que aún no tienen con qué recuperar ese conjunto sin reiniciar."""
+    box = st.get("set_exit") if isinstance(st.get("set_exit"), dict) else {}
+    names = [str(n) for n in box.get("without") or []] if box.get("ready") else []
+    if not names:
+        return None
+    return _check("gate_secrets", WARN, tr("the accounts' code secrets are guarded in the kernel; these accounts are from "
+                                           "an earlier version and their 12 words do not serve yet to recover that set "
+                                           "without a restart: {names}", names=", ".join(names)),
+                  tr("low priority: each of them gets it the next time it renews its words:  sudo arx account recover "
+                     "<name>"))
+
+
 def check_gate_secrets(c: dict) -> dict:
     """0.1.2 (gatepin): el conjunto que guarda en el núcleo los secretos de los códigos de las cuentas, según el gate
     (status.secrets): con los programas de ahora, esperando a que se lo pasen, o con los de un gate anterior que aún no
@@ -1578,6 +1591,9 @@ def check_gate_secrets(c: dict) -> dict:
                                                "already out of its set as it left, tried to open them {n} time(s) and "
                                                "the kernel refused it", n=left),
                       tr("if it repeats, look at  journalctl -u arx-gate  around the last restart"))
+    lacking = _exit_lacking(st) if state == "kernel" else None
+    if lacking:
+        return lacking
     if state == "kernel":
         from arx.modules import secretreads
         told = secretreads.summary_line()
@@ -1593,12 +1609,12 @@ def check_gate_secrets(c: dict) -> dict:
     if state in ("", "off") or state.startswith("waiting"):
         orphaned = selfprotect.orphaned_seen(st)
         if orphaned:   # pinroot (lab): nadie vivo lo sujeta, nadie se lo va a pasar
+            from arx.modules import setrecover
             return _check("gate_secrets", FAIL, tr("the gate waits for the set that guards the accounts' code secrets, "
                                                    "and nobody alive holds it ({sets}): nobody is going to hand it "
                                                    "over, and meanwhile no account code can be checked",
                                                    sets=", ".join(os.path.basename(p) for p in orphaned)),
-                          tr("way out: restart the server (keeps every code), or each account makes its code again "
-                             "with its 12 recovery words:  sudo arx account recover <name>"))
+                          setrecover.way_out(st))
         if not selfprotect.guard_running():
             return _check("gate_secrets", FAIL, tr("the gate waits for the set that guards the accounts' code secrets "
                                                    "and Arx's guard, the one that hands it over, is not running: no "

@@ -1908,9 +1908,18 @@ La memoria del gate está bloqueada (nunca va al swap), y donde el servidor tien
 llave que sella el TPM. `arx protect` dice el estado de todo esto.
 
 Si el gate vuelve sin el guardián allí para responder por él (parado con tu ventana, caído o muerto), espera y Arx lo
-avisa. Para salir: reiniciar el servidor conserva todos los códigos; sin reiniciar, cada cuenta rehace el suyo con sus
-12 palabras (`sudo arx account recover <nombre>`), y entonces el gate empieza un fichero nuevo. Si el TPM no abre la
-llave del fichero, el gate tampoco sobrescribe nada y espera: reinícialo cuando el TPM vuelva, o recupera las cuentas
+avisa. Para salir sin reiniciar (desde 0.1.3): `sudo arx protect recover-set` pide en el terminal una cuenta y sus 12
+palabras de recuperación, y el gate recupera su conjunto. Todos los códigos siguen valiendo, las palabras no se gastan y
+el responsable de seguridad recibe el aviso de que se usó. Para eso, el gate deja en su conjunto un valor al azar que
+sirve una vez, y lo guarda en el disco (`/var/lib/arx/set-exit.json`) cifrado para las palabras de cada cuenta; las
+palabras no se guardan nunca. Con palabras equivocadas toca esperar, igual que en `arx account recover`. Justo después de
+irse la guarda, los ficheros pueden seguir cerrados dos minutos: la orden los espera sola.
+
+Una cuenta de antes de 0.1.3 puede hacerlo desde la próxima vez que renueve sus palabras (`sudo arx account recover
+<nombre>`); `arx doctor` dice cuáles aún no pueden. Cuando ninguna puede (el conjunto es de una versión anterior),
+reiniciar el servidor conserva todos los códigos, o cada cuenta rehace el suyo con sus 12 palabras, y entonces el gate
+empieza un fichero nuevo. `sudo arx protect status` y `arx doctor` dicen qué salida tiene este servidor. Si el TPM no
+abre la llave del fichero, el gate tampoco sobrescribe nada y espera: reinícialo cuando el TPM vuelva, o recupera las cuentas
 igual. Al quitar Arx con permiso o apagar la autoprotección con tu cuenta, la guarda se va.
 
 Una clave nueva (un alta, una recuperación con las 12 palabras) se escribe en `/etc/arx/secrets.json` solo hasta que la
@@ -4454,6 +4463,7 @@ sudo arx protect unlock [--minutes N]   # abrirla un rato para parar o reiniciar
 sudo arx protect lock            # cerrar la ventana ya
 sudo arx protect adopt           # hacer tuyo lo que se cambió a mano en los ficheros de Arx (una cuenta con configure)
 sudo arx protect trust           # responder del gate cuando volvió con otras cuentas (una cuenta con accounts de antes)
+sudo arx protect recover-set     # el gate espera sus secretos y nadie los sujeta: las 12 palabras de una cuenta, sin reiniciar
 sudo arx protect reseal          # antes de cambiar el firmware o Secure Boot: la llave del TPM del estado del gate se renueva sin aviso crítico
 sudo arx protect tpm-sync        # (lo ejecuta dpkg al terminar cada operación) espera a que el gate tenga los usuarios del TPM de ahora
 sudo arx protect limits          # los topes de memoria y de tareas de las unidades de Arx: los suyos, los aceptados y los de ahora

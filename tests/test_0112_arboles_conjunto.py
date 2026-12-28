@@ -599,7 +599,7 @@ class TheMapsOfTheTreesInTheSet(_Maps, unittest.TestCase):
                                                 "real_parent", "p_type", "p_len", "p_insns", "p_aux", "a_id",
                                                 "a_dst"))}
         off.update({h: 1 for h in bpflsm.SEC_HOOKS})
-        off.update(dict.fromkeys((*coreguard.HOOKS, "switch")))        # este núcleo no da lo de los de coreguard
+        off.update(dict.fromkeys((*coreguard.HOOKS, "switch", "claim")))        # este núcleo no da lo de los de coreguard
         with mock.patch.object(bpflsm, "map_create", create), \
                 mock.patch.object(bpflsm, "map_info", lambda fd: {"id": fd}), \
                 mock.patch.object(bpflsm, "sec_offsets", lambda btf: off), \

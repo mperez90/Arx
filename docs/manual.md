@@ -1892,9 +1892,17 @@ their environment. The gate's memory is locked (it never goes to swap), and wher
 encrypted with a key the TPM seals. `arx protect` shows the state of all this.
 
 If the gate comes back with no guardian there to vouch for it (stopped with your window, failed or killed), it waits
-and Arx alerts. Way out: restarting the server keeps every code; without a restart, each account makes its code again
-with its 12 words (`sudo arx account recover <name>`), and then the gate starts a new file. If the TPM does not open the
-file's key, the gate does not overwrite anything either and waits: restart it when the TPM is back, or recover the
+and Arx alerts. Way out, without a restart (since 0.1.3): `sudo arx protect recover-set` asks on the terminal for an
+account and its 12 recovery words, and the gate takes its set back. Every code keeps working, the words are not spent,
+and the security owner gets an alert that it was used. For this, the gate leaves in its set a random value that works
+once, and saves it on the disk (`/var/lib/arx/set-exit.json`) encrypted for the words of each account; the words
+themselves are never stored. Wrong words make you wait, as in `arx account recover`. Right after the guard went, the
+files may stay closed for two minutes: the command waits for them by itself.
+
+An account from before 0.1.3 can do it from the next time it renews its words (`sudo arx account recover <name>`);
+`arx doctor` lists the ones that cannot yet. When no account can (the set is from an earlier version), restarting the
+server keeps every code, or each account makes its code again with its 12 words, and then the gate starts a new file.
+`sudo arx protect status` and `arx doctor` say which way out this server has. If the TPM does not open the file's key, the gate does not overwrite anything either and waits: restart it when the TPM is back, or recover the
 accounts all the same. Removing Arx with a permit, or turning self-protection off with your account, takes the guard
 away.
 
@@ -4388,6 +4396,7 @@ sudo arx protect unlock [--minutes N]   # open it for a while to stop or restart
 sudo arx protect lock            # close the window now
 sudo arx protect adopt           # make yours what was changed by hand in Arx's files (an account with configure)
 sudo arx protect trust           # vouch for the gate after it came back with other accounts (an account with accounts from before)
+sudo arx protect recover-set     # the gate waits for its secrets and nobody holds them: an account's 12 words, without a restart
 sudo arx protect reseal          # before a firmware or Secure Boot change: the gate state's TPM key is renewed without a critical alert
 sudo arx protect tpm-sync        # (dpkg runs it after each operation) waits until the gate has the TPM users of now
 sudo arx protect limits          # the memory and task limits of Arx's units: as they declare them, accepted, and now

@@ -1726,10 +1726,10 @@ class TheSetCarriesItWhenSystemdCannot(_Gate):
                 mock.patch.object(self.bl, "replace_pin", lambda fd, path: pinned.append(path)):
             sec.ensure_maps()
         self.assertIn("half", sec.fds)
-        self.assertEqual(pinned, ["/sys/fs/bpf/arx-sec-1/half"])
+        self.assertEqual(pinned[0], "/sys/fs/bpf/arx-sec-1/half")
         self.assertEqual(self.m.maps[5][struct.pack("<I", 900 + sec.fds["half"])], struct.pack("<I", self.bl.IDS_ANY_FD))
         self.assertEqual(self.bl.SEC_NEW_MAPS[self.bl.HALF_SCHEMA], ("half",))
-        self.assertEqual((self.bl.HALF_SCHEMA, self.bl.SET_SCHEMA), (17, 17), "el mapa llega con este esquema")
+        self.assertEqual(self.bl.HALF_SCHEMA, 17, "el mapa llega con este esquema")
 
     def test_only_from_the_recorded_set_and_with_a_state_to_believe(self):
         from unittest import mock

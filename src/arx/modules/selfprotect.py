@@ -1231,8 +1231,8 @@ NO_CONFIG_OPS = frozenset({
     "close-the-7-day-learning-window-of-the-",
     "config", "fleet-enroll", "learn---auto", "learn-as-normal", "learn-on-a-sealed-baseline", "license-", "log-anchor",
     "network-sync", "pause", "proposals-revert", "protect-adopt-accounts", "protect-limits-", "protect-modules-lock",
-    "protect-modules-unlock", "protect-reseal", "protect-revert", "protect-tree-accept-", "protect-trust",
-    "protect-unlock", "protect-lock", "recover", "remote", "remote-add", "restore", "service-install",
+    "protect-modules-unlock", "protect-recover-set", "protect-reseal", "protect-revert", "protect-tree-accept-",
+    "protect-trust", "protect-unlock", "protect-lock", "recover", "remote", "remote-add", "restore", "service-install",
     "service-refresh-maintenance", "service-uninstall", "sigma-rm-", "telemetry-", "unblock", "undo", "unlock",
     "vaccines-remove", "vulns-apply", "vulns-undo",
     "witness-alerts", "witness-pause", "witness-test", "yara-",
@@ -6142,6 +6142,7 @@ class Keeper:
         if self.totp_wait:
             self._load_held()
         self._keep_intents()
+        self._exit_sync()
         self._see_orphans()
         self._kernel_record()                  # tmpleak5: un episodio de antes de tener conjunto
         if getattr(self, "_kernel_due", False):
@@ -6196,10 +6197,15 @@ class Keeper:
     def _write_waiting(self) -> None:
         """Lo que esperaba a que los árboles se abrieran a este gate (_trees_shut): el estado y los demás ficheros (_put_state).
         Si no se puede escribir, se dice como cualquier fallo (salvo si todo lo que esperaba era `loose`) y se repite cada
-        WAITING_AGAIN_S."""
+        WAITING_AGAIN_S. Al abrirse, un conjunto que nació sin fijar porque no se podía anotar se fija en la vuelta siguiente."""
         if not (getattr(self, "_auth_later", False) or getattr(self, "_put_later", None)) or \
-                time.monotonic() < getattr(self, "_waiting_next", 0.0) or self._trees_shut():
+                time.monotonic() < getattr(self, "_waiting_next", 0.0):
             return
+        was, self._trees_were_shut = getattr(self, "_trees_were_shut", False), self._trees_shut()
+        if self._trees_were_shut:
+            return
+        if was and str(getattr(self, "sec_state", "") or "").startswith("unpinned"):
+            self._repin_at, self._repin_wait = 0.0, REPIN_FIRST_S
         self._waiting_next = time.monotonic() + WAITING_AGAIN_S
         if getattr(self, "_auth_later", False):
             loose, self._auth_later, self._later_loose = getattr(self, "_later_loose", False), False, True
@@ -6221,6 +6227,11 @@ class Keeper:
         else:
             later.pop(name, None)
 
+    def _claim_set(self, path: str, value: bytes, following: bytes) -> tuple:
+        """Presenta el valor de salida del conjunto que nadie sujeta (setrecover): (errno, conjunto con este gate, o None)."""
+        from arx.modules import bpflsm
+        return bpflsm.SecretGuard.claim(path, value, following, self._me())
+
     def _see_orphans(self) -> None:
         """Esperando un conjunto: los de Arx que nadie vivo sujeta (secrets_orphaned), para arx doctor y arx protect status.
         Lo mira el gate, que puede comparar sus programas; desde una sesión, eso pide la ventana. None: no espera."""
@@ -6236,6 +6247,23 @@ class Keeper:
         """Lo que vio _see_orphans, mientras lo siga mirando: con la autoprotección apagada ya no lo hace."""
         fresh = time.monotonic() < self.__dict__.get("_orphans_next", 0.0) + 2 * ORPHANS_EVERY_S
         return self.__dict__.get("orphaned") if fresh else None
+
+    def _set_exit_told(self) -> dict | None:
+        """0.1.3 (setrecover): quién puede recuperar con sus palabras el conjunto que nadie sujeta, para el estado."""
+        from arx.modules import setrecover
+        try:
+            return setrecover.status(self)
+        except Exception as _err:  # noqa: BLE001 - el estado del gate se contesta igual
+            vitals.swallowed("selfprotect.Keeper._set_exit_told", _err)
+            return None
+
+    def _exit_sync(self) -> None:
+        """0.1.3 (setrecover): el valor de salida de este conjunto y sus sobres, al día con las cuentas."""
+        from arx.modules import setrecover
+        try:
+            setrecover.sync(self)
+        except Exception as _err:  # noqa: BLE001 - sin él, el conjunto sigue igual de guardado: se sale como antes
+            vitals.counted("selfprotect.Keeper._exit_sync", _err)
 
     @staticmethod
     def _mark_made(sec) -> None:
@@ -12767,6 +12795,10 @@ class Keeper:
         if op in ("authorize", "code") and self.accts.get("accounts"):
             with self.heavy:                      # scrypt, fuera del cerrojo del estado y de pocos en pocos
                 reply = self._authorize(req, pid, code_only=op == "code")
+        elif op == "recover_set" and self.accts.get("accounts"):   # 0.1.3: el conjunto sin nadie, con las 12 palabras de una cuenta
+            from arx.modules import setrecover
+            with self.heavy:
+                reply = setrecover.recover(self, req, pid)
         elif op == "windows" and is_service(pid):
             # 0.1.3 (F2): the change windows of Arx accounts with the kernel session that opened each one, only to the
             # guardian (the action log attributes to the Arx account what that session did inside it); status never
@@ -13131,7 +13163,7 @@ class Keeper:
                      "left_gate_tries": int(getattr(self, "left_gate_tries", 0) or 0),
                      "relay_tries": int(getattr(self, "relay_tries", 0) or 0),
                      "left_guard_tries": int(getattr(self, "left_guard_tries", 0) or 0),
-                     "orphaned": self._orphans_told(),
+                     "orphaned": self._orphans_told(), "set_exit": self._set_exit_told(),
                      # el proxy de la configuración que avala este gate (keep_units reconoce así el drop-in de Arx)
                      "proxy": (proxies := self.vouched_proxies())[0], "proxies": proxies,
                      # M1: los servidores de salida del sistema que Arx nunca corta, y la siembra única
@@ -21088,6 +21120,25 @@ def findings(events: list[dict]) -> list[dict]:
                                   "for one"),
                         "target": {"pid": e.get("peer")},
                         "fp_key": f"self_tamper|handover_refused|{int(float(e.get('at') or 0)) // 600}"})
+        elif a == "self_set_recovered":   # 0.1.3 (setrecover): con las palabras, sin reiniciar
+            out.append({"sev": "high", "kind": "self_accounts",
+                        "detail": tr("the account {a} used its 12 recovery words to give Arx's gate back the kernel set "
+                                     "that guards the accounts' codes, which nobody alive held: every code works again",
+                                     a=e.get("account") or "?"),
+                        "why": tr("if it was not {a}, someone has their words: make new ones with  sudo arx account "
+                                  "recover {a}  and look at who was root on this server at that time",
+                                  a=e.get("account") or "?"),
+                        "target": {"pid": e.get("peer")},
+                        "fp_key": f"self_accounts|set_recovered|{int(float(e.get('at') or 0))}"})
+        elif a == "self_set_recover_refused":
+            out.append({"sev": "high", "kind": "self_accounts",
+                        "detail": tr("the account {a} gave its 12 recovery words to recover the kernel set that guards "
+                                     "the accounts' codes, and it was not recovered ({why})",
+                                     a=e.get("account") or "?", why=e.get("why") or "?"),
+                        "why": tr("no account code can be checked until it is: restart the server (keeps every code). If "
+                                  "it was not {a}, someone has their words", a=e.get("account") or "?"),
+                        "target": {"pid": e.get("peer")},
+                        "fp_key": f"self_accounts|set_recover_refused|{int(float(e.get('at') or 0)) // 3600}"})
         elif a == "self_totp_abandoned":   # verificación de c0dbcc0: la salida sin reiniciar
             lost = ", ".join(e.get("lost") or []) or "—"
             out.append({"sev": "high", "kind": "self_accounts",
@@ -21328,6 +21379,8 @@ def register(sub) -> None:
     ta = s.add_parser("tree-accept", help=tr("take the folder a valuable tree's path leads to now, and stop protecting "
                                              "the one from before (an account with configure)"))
     ta.add_argument("tree")
+    s.add_parser("recover-set", help=tr("with the 12 recovery words of an account: give the gate back the kernel set that "
+                                        "nobody alive holds, without restarting the server"))
     ph = s.add_parser("hibernate", help=tr("whether this server hibernates without a window: allow or ask (an account with "
                                            "configure)"))
     ph.add_argument("value", choices=["allow", "ask"])
@@ -21985,9 +22038,9 @@ def run(args) -> int:
         if gst.get("totp_held") or gst.get("totp_wait"):
             # verificación de 0c8abc4, puntos 2 y 4: lo que es verdad, también con la autoprotección apagada
             if gst.get("totp_wait") and gst.get("totp_wait_why") not in ("tpm", "sealed") and orphaned_seen(gst):
+                from arx.modules import setrecover
                 print(tr("  code secrets   guarded in the kernel for a gate that is gone and nobody can hand them over: "
-                         "no account code can be checked. Way out: restart the server (keeps every code), or each "
-                         "account makes its code again:  sudo arx account recover <name>"))
+                         "no account code can be checked; {way}", way=setrecover.way_out(gst)))
             elif not st["enabled"]:
                 print(tr("  code secrets   in the gate's file (self-protection is off:  arx protect on)"))
             elif gst.get("totp_wait") and gst.get("totp_wait_why") == "tpm":
@@ -22123,6 +22176,9 @@ def run(args) -> int:
         return trust_cmd()
     if cmd == "tree-accept":
         return tree_accept_cmd(args.tree)
+    if cmd == "recover-set":
+        from arx.modules import setrecover
+        return setrecover.command(args)
     if cmd == "hibernate":
         return hibernate_cmd(args.value == "allow")
     if cmd == "lock":
@@ -23109,15 +23165,15 @@ def secrets_handover(st: dict) -> list[dict]:
                            "gate:  sudo systemctl restart arx-gate. If it is not coming back, each account makes its "
                            "code again with its 12 words:  sudo arx account recover <name>"),
                  "fp_key": f"self_tamper|secrets_sealed|{st.get('started')}"}]
+    from arx.modules import setrecover
     return [{"sev": "crit", "kind": "self_tamper",
              "detail": tr("Arx's gate cannot read the secrets of the accounts' codes: the kernel keeps them in a set this "
                           "gate does not hold (the one of the gate that was running before, or one that is not Arx's), "
                           "and the guardian could not hand it over ({why})", why=why),
              "why": tr("while this lasts nobody can use an Arx account's code. It happens when the gate came back while "
                        "the guardian was not there to vouch for it (stopped, failed or killed), when the gate may carry "
-                       "foreign code, or when the set is not Arx's (look at the critical about the sets in /sys/fs/bpf). Way "
-                       "out: restart the server (keeps every code), or each account makes its code again with its 12 "
-                       "words:  sudo arx account recover <name>  (the codes of the others are then left behind)"),
+                       "foreign code, or when the set is not Arx's (look at the critical about the sets in /sys/fs/bpf)")
+             + "; " + setrecover.way_out(st),
              "fp_key": f"self_tamper|secrets_wait|{st.get('started')}"}]
 
 

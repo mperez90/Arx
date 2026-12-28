@@ -8992,8 +8992,8 @@ ES = {
         '  memoria del gate sin bloquear',
     "  code secrets   in the gate's file (self-protection is off:  arx protect on)":
         '  secretos TOTP   en el fichero del gate (la autoprotección está apagada:  arx protect on)',
-    "  code secrets   guarded in the kernel for a gate that is gone and nobody can hand them over: no account code can be checked. Way out: restart the server (keeps every code), or each account makes its code again:  sudo arx account recover <name>":
-        '  secretos TOTP   guardados en el núcleo para un gate que ya no está, y nadie puede pasarlos: no se puede comprobar el código de ninguna cuenta. Salida: reiniciar el servidor (conserva todos los códigos), o que cada cuenta rehaga su código:  sudo arx account recover <nombre>',
+    "  code secrets   guarded in the kernel for a gate that is gone and nobody can hand them over: no account code can be checked; {way}":
+        "  secretos TOTP   guardados en el núcleo para un gate que ya no está, y nadie puede pasarlos: no se puede comprobar el código de ninguna cuenta; {way}",
     "⚠ Arx: the set that guards the code secrets{where}: could not {what} ({e})":
         "⚠ Arx: el conjunto que guarda los secretos de los códigos{where}: no se pudo {what} ({e})",
     "leave it to the guardian":
@@ -11635,8 +11635,8 @@ ES = {
         "solo el gate guarda esos secretos. Si nadie lo paró a propósito, arráncalo y mira:  journalctl -u arx-gate",
     "Arx's gate cannot read the secrets of the accounts' codes: the kernel keeps them in a set this gate does not hold (the one of the gate that was running before, or one that is not Arx's), and the guardian could not hand it over ({why})":
         "el gate de Arx no puede leer los secretos de los códigos de las cuentas: el núcleo los guarda en un conjunto que este gate no tiene (el del gate que corría antes, o uno que no es de Arx), y el guardián no pudo pasárselo ({why})",
-    "while this lasts nobody can use an Arx account's code. It happens when the gate came back while the guardian was not there to vouch for it (stopped, failed or killed), when the gate may carry foreign code, or when the set is not Arx's (look at the critical about the sets in /sys/fs/bpf). Way out: restart the server (keeps every code), or each account makes its code again with its 12 words:  sudo arx account recover <name>  (the codes of the others are then left behind)":
-        "mientras dure, nadie puede usar el código de una cuenta de Arx. Pasa cuando el gate volvió sin el guardián allí para responder por él (parado, caído o muerto), cuando el gate puede llevar código ajeno, o cuando el conjunto no es de Arx (mira el crítico sobre los conjuntos de /sys/fs/bpf). Salida: reiniciar el servidor (conserva todos los códigos), o que cada cuenta rehaga su código con sus 12 palabras:  sudo arx account recover <nombre>  (los códigos de las demás se quedan atrás)",
+    "while this lasts nobody can use an Arx account's code. It happens when the gate came back while the guardian was not there to vouch for it (stopped, failed or killed), when the gate may carry foreign code, or when the set is not Arx's (look at the critical about the sets in /sys/fs/bpf)":
+        "mientras dure, nadie puede usar el código de una cuenta de Arx. Pasa cuando el gate volvió sin el guardián allí para responder por él (parado, caído o muerto), cuando el gate puede llevar código ajeno, o cuando el conjunto no es de Arx (mira el crítico sobre los conjuntos de /sys/fs/bpf)",
     "Arx's gate was handed a set that is not the one recorded in its sealed state for this boot ({path}: {why}): it let it go and keeps the secrets of the codes in its own":
         "al gate de Arx le pasaron un conjunto que no es el anotado en su estado sellado para este arranque ({path}: {why}): lo soltó y guarda los secretos de los códigos en el suyo",
     "only the set the gate made in this boot is handed over; look at who made that one:  ls -l /sys/fs/bpf":
@@ -12657,6 +12657,53 @@ ES = {
         "mira  arx protect status",
     "the gate waits for the set that guards the accounts' code secrets, and nobody alive holds it ({sets}): nobody is going to hand it over, and meanwhile no account code can be checked":
         "el gate espera el conjunto que guarda los secretos de los códigos de las cuentas, y nadie vivo lo sujeta ({sets}): nadie se lo va a pasar, y mientras no se puede comprobar el código de ninguna cuenta",
+    "way out, without restarting: sudo arx protect recover-set  with the 12 recovery words of one of these accounts: {names} (every code keeps working, and the words too)":
+        "salida, sin reiniciar: sudo arx protect recover-set  con las 12 palabras de recuperación de una de estas cuentas: {names} (todos los códigos siguen valiendo, y las palabras también)",
+    "the gate did not recover the set ({why}): run the order again; if it fails again, restart the server, which keeps every code":
+        "el gate no recuperó el conjunto ({why}): repite la orden; si vuelve a fallar, reinicia el servidor, que "
+        "conserva todos los códigos",
+    "Accounts that can recover it: {names}":
+        "Cuentas que pueden recuperarlo: {names}",
+    "Its 12 recovery words, separated by spaces: ":
+        "Sus 12 palabras de recuperación, separadas por espacios: ",
+    "arx: run it as root:  {cmd}":
+        "arx: ejecútalo como root:  {cmd}",
+    "Account: ":
+        "Cuenta: ",
+    "✓ Recovered: the gate holds the set again and the codes of every account work. Your words stay the same.":
+        "✓ Recuperado: el gate vuelve a tener el conjunto y los códigos de todas las cuentas valen. Tus palabras siguen siendo las mismas.",
+    "✓ Recovered: the gate holds the set again; it is still opening the codes (sudo arx protect status).":
+        "✓ Recuperado: el gate vuelve a tener el conjunto; aún está abriendo los códigos (sudo arx protect status).",
+    "the gate is not waiting for a set that nobody holds: there is nothing to recover (sudo arx protect status)":
+        "el gate no espera ningún conjunto que nadie sujete: no hay nada que recuperar (sudo arx protect status)",
+    "too many failed attempts: wait {n} s and try again":
+        "demasiados intentos fallidos: espera {n} s y vuelve a intentarlo",
+    "that account has no key for this yet (it gets one the next time it renews its words): use another account, or restart the server, which keeps every code":
+        "esa cuenta aún no tiene llave para esto (la gana la próxima vez que renueve sus palabras): usa otra cuenta, o reinicia el servidor, que conserva todos los códigos",
+    "this set has nothing saved for that account (it is from an earlier version, or the account came later): use another account, or restart the server, which keeps every code":
+        "este conjunto no tiene nada guardado para esa cuenta (es de una versión anterior, o la cuenta llegó después): usa otra cuenta, o reinicia el servidor, que conserva todos los códigos",
+    "somebody of Arx alive still holds that set: it hands it over by itself (sudo arx protect status)":
+        "alguien de Arx aún vivo sujeta ese conjunto: lo pasa él solo (sudo arx protect status)",
+    "the kernel did not take the saved value: restart the server, which keeps every code":
+        "el núcleo no admitió el valor guardado: reinicia el servidor, que conserva todos los códigos",
+    "the gate could not write its state to the disk: make room and try again":
+        "el gate no pudo escribir su estado en el disco: haz sitio y vuelve a intentarlo",
+    "the previous gate left Arx's files closed for two minutes: waiting for them…":
+        "el gate anterior dejó cerrados los ficheros de Arx durante dos minutos: esperando a que se abran…",
+    "with the 12 recovery words of an account: give the gate back the kernel set that nobody alive holds, without restarting the server":
+        "con las 12 palabras de recuperación de una cuenta: devuelve al gate el conjunto del núcleo que nadie vivo sujeta, sin reiniciar el servidor",
+    "the account {a} used its 12 recovery words to give Arx's gate back the kernel set that guards the accounts' codes, which nobody alive held: every code works again":
+        "la cuenta {a} usó sus 12 palabras de recuperación para devolver al gate de Arx el conjunto del núcleo que guarda los códigos de las cuentas, que nadie vivo sujetaba: todos los códigos vuelven a valer",
+    "if it was not {a}, someone has their words: make new ones with  sudo arx account recover {a}  and look at who was root on this server at that time":
+        "si no fue {a}, alguien tiene sus palabras: haz otras con  sudo arx account recover {a}  y mira quién era root en este servidor en ese momento",
+    "the account {a} gave its 12 recovery words to recover the kernel set that guards the accounts' codes, and it was not recovered ({why})":
+        "la cuenta {a} dio sus 12 palabras de recuperación para recuperar el conjunto del núcleo que guarda los códigos de las cuentas, y no se recuperó ({why})",
+    "no account code can be checked until it is: restart the server (keeps every code). If it was not {a}, someone has their words":
+        "hasta que se recupere no se puede comprobar el código de ninguna cuenta: reinicia el servidor (conserva todos los códigos). Si no fue {a}, alguien tiene sus palabras",
+    "the accounts' code secrets are guarded in the kernel; these accounts are from an earlier version and their 12 words do not serve yet to recover that set without a restart: {names}":
+        "los secretos de los códigos de las cuentas se guardan en el núcleo; estas cuentas son de una versión anterior y sus 12 palabras aún no sirven para recuperar ese conjunto sin reiniciar: {names}",
+    "low priority: each of them gets it the next time it renews its words:  sudo arx account recover <name>":
+        "prioridad baja: cada una lo gana la próxima vez que renueve sus palabras:  sudo arx account recover <nombre>",
     "way out: restart the server (keeps every code), or each account makes its code again with its 12 recovery words:  sudo arx account recover <name>":
         "salida: reiniciar el servidor (conserva todos los códigos), o que cada cuenta rehaga su código con sus 12 palabras de recuperación:  sudo arx account recover <nombre>",
     "the accounts' code secrets are guarded in the kernel only while the gate runs ({state}): another process held the place of those sets when it made its own; the gate tries again by itself":

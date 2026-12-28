@@ -201,6 +201,7 @@ _ENTRIES = (
     StateFile("forensics", "forensics", shape="dir"),
     StateFile("gate-auth.json", "selfprotect"),
     StateFile("gate-seen.json", "selfprotect"),
+    StateFile("set-exit.json", "setrecover"),
     StateFile("gate-totp.json", "selfprotect", kernel_guarded=True),
     # el de un gate anterior cuyo guardián sigue en bpffs
     StateFile("gate-totp.json.locked-{}", "selfprotect", kernel_guarded=True),
