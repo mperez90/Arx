@@ -638,7 +638,7 @@ class _ShapeKernel:
         at = self.other_hook if link == "l_open" and self.other_hook else hook   # el mismo programa, en otro gancho
         return pfd, ("linfo", at), ("pinfo", tag, at)
 
-    def prog_load(self, insns, btf_id, kname):
+    def prog_load(self, insns, btf_id, kname, **_kw):
         return self._fd(("loaded", insns, btf_id)), ""
 
     def obj_info(self, fd, size=88):

@@ -1169,7 +1169,7 @@ class KernelCover:
                             try:
                                 bare = {k: v for k, v in fds.items() if k != "fcaps"}
                                 fd, _log = b.prog_load(program(hook, self.off, bare, True), self.off["hooks"][hook],
-                                                       f"arx_kc_{hook}"[:15].encode())
+                                                       f"arx_kc_{hook}"[:15].encode(), variant=b"nofcaps")
                                 self.modes[hook] = "full"
                                 self.why[hook] = tr("loaded without the exemption for learned file capabilities "
                                                     "(this kernel's verifier refused it): {e}", e=str(first_err)[:160])
@@ -1179,7 +1179,7 @@ class KernelCover:
                     if fd is None:
                         # sin bpf_get_current_task_btf (< 5.11): sin loginuid ni clase, solo apunta (bloque 10)
                         fd, _log = b.prog_load(program(hook, self.off, fds, False), self.off["hooks"][hook],
-                                               f"arx_kc_{hook}"[:15].encode())
+                                               f"arx_kc_{hook}"[:15].encode(), variant=b"nolu")
                         self.modes[hook] = "nolu"
                         self.why[hook] = tr("loaded without the login session (only records): {e}",
                                             e=str(first_err)[:160])

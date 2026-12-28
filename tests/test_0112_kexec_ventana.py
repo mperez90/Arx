@@ -773,7 +773,7 @@ class Requests(unittest.TestCase):
         """En un núcleo que no los deja leer desde ahí, se apunta lo demás."""
         tried = []
 
-        def load(prog, *a):
+        def load(prog, *a, **_kw):
             tried.append(prog)
             if len(tried) < 3:
                 raise b.BpfError(13, "no")
