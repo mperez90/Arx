@@ -17,7 +17,7 @@ from unittest import mock  # noqa: E402
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
-from arx.modules import admins, guard, kguard, kshield, lastknown, unitpowers as up  # noqa: E402
+from arx.modules import admins, guard, kguard, kshield, lastknown, rareasks, unitpowers as up  # noqa: E402
 
 NOW = datetime.now(timezone.utc)
 EV = {"hook": "scriptw", "unit": "web@2.service", "exe": "/usr/bin/python3.13", "comm2": "job.py", "denied": False}
@@ -25,6 +25,11 @@ EV = {"hook": "scriptw", "unit": "web@2.service", "exe": "/usr/bin/python3.13", 
 
 def _ago(days):
     return (NOW - timedelta(days=days)).isoformat()
+
+
+def _fixed():
+    """Lo que vale siempre, sin nada aprendido (rareasks): va en todo mensaje admitido."""
+    return {k for _u, _n, k, _v in rareasks.learned((), {})}
 
 
 def _base(power_days=30, sealed=True, items=()):
@@ -68,7 +73,7 @@ class Entries(unittest.TestCase):
 
     def _entries(self, msg, **kw):
         with mock.patch.object(up, "exe_keys", lambda paths, *a: {p: frozenset({self.KEY}) for p in paths}):
-            return up.entries(msg, lambda p: self.KEY, **kw)
+            return {k: v for k, v in up.entries(msg, lambda p: self.KEY, **kw).items() if k not in _fixed()}
 
     def test_what_is_learned_the_observed_units_and_the_horizon(self):
         msg = {"v": up.VERSION, "items": [up.item("a.service", "/usr/bin/python3.13", "execmem")], "units": ["a.service"],
@@ -364,7 +369,7 @@ class Smaller(unittest.TestCase):
                 mock.patch.object(b, "prog_load", lambda *a, **kw: (9, "")):
             kc.retried, kc.why = {}, {}
             kc._load_shield("mmapx", {"powers": 3, "unit_names": 4, "exempt": 5})
-        self.assertEqual((set(kc.powers_since()), kc.retried), ({"execmem", "libw"}, {}))
+        self.assertEqual((set(kc.powers_since()), kc.retried), ({"execmem", "libw", "scriptw"}, {}))
 
     def test_the_next_starts_load_the_same_form_without_asking_again(self):
         """The refusal stays with the form that was refused: the shorter one keeps loading after each restart."""
@@ -402,7 +407,7 @@ class Smaller(unittest.TestCase):
         kc = object.__new__(kguard.KernelCover)
         kc.shield, kc.modes = object(), {"mmapx": "full", "mprot": "full", "memopen": "full"}
         kc.powers_at = {"mmapx": 5.0, "mprot": 9.0, "heapx": 20.0}         # heapx ya no está
-        self.assertEqual(kc.powers_since(), {"execmem": 9.0, "libw": 5.0})
+        self.assertEqual(kc.powers_since(), {"execmem": 9.0, "libw": 5.0, "scriptw": 5.0})
         kc.powers_at = {"mprot": 9.0}                                      # mmapx cargó sin esa parte
         self.assertEqual(kc.powers_since(), {"execmem": 9.0})
         kc.shield = None
@@ -422,7 +427,8 @@ class Learning(unittest.TestCase):
             st = up.state(_base(8), {"subjects": {
                 "system.slice/a.service": {"unit": "a.service", "status": "watching"},
                 "system.slice/b.service": {"unit": "b.service", "status": "observing"}}})
-            self.assertEqual((sorted(st["on"]), st["units"]), (sorted(up.POWERS), ["a.service"]))
+            self.assertEqual((sorted(st["on"]), st["units"]), (sorted(set(up.POWERS) - set(up.ASKS)), ["a.service"]))
+            self.assertEqual(sorted(up.state(_base(15), {})["on"]), sorted(up.POWERS))      # lo que pide al núcleo, dos semanas
             self.assertIsNotNone(up.valid(st))
 
     def test_while_it_is_learned_it_is_adopted_and_not_reported(self):
@@ -447,7 +453,7 @@ class Findings(unittest.TestCase):
         self.assertIn("arx accept", f["why"])
         self.assertEqual(f["sev"], "high")
         self.assertEqual(_finding(unit="run-u12.service")[0]["sev"], "med")
-        for hook in up.POWERS:
+        for hook in set(up.POWERS) - set(up.ASKS):
             self.assertEqual(_finding(hook=hook)[0]["target"]["power"], hook)
 
     def test_a_program_whose_path_is_not_known_goes_by_its_name(self):
@@ -456,8 +462,9 @@ class Findings(unittest.TestCase):
         self.assertIn("arx accept", f["why"])
         with mock.patch.object(up, "_known", {f["item"]}):
             self.assertEqual((_finding(exe=None, comm="app 1|x\n"), len(_finding(exe=None, comm="other"))), ([], 1))
-        msg = {"v": up.VERSION, "items": [f["item"]], "units": ["web@.service", "db.service"], "on": list(up.POWERS)}
-        got = {(k[:up.NAME].rstrip(b"\0"), struct.unpack_from("<Q", k, up.NAME)[0]) for k in up.entries(msg, lambda p: None)}
+        msg = {"v": up.VERSION, "items": [f["item"]], "units": ["web@.service", "db.service"], "on": ["execmem", "scriptw", "libw"]}
+        got = {(k[:up.NAME].rstrip(b"\0"), struct.unpack_from("<Q", k, up.NAME)[0])
+               for k in set(up.entries(msg, lambda p: None)) - _fixed()}
         self.assertNotIn((b"web@.service", up.POWERS["scriptw"][0]), got)       # se apunta: no se podría dejar pasar solo a él
         self.assertEqual(len(got), 5)
 

@@ -9270,6 +9270,23 @@ ES = {
         "solo se apuntan mientras se comprueba el snap del que corren",
     "only recorded until their package answers for the program they run":
         "solo se apuntan hasta que su paquete responda por el programa que ejecutan",
+    "only recorded for a day, as they or the kernel have just been updated":
+        "solo se apuntan durante un día, porque ellas o el núcleo se acaban de actualizar",
+    "this kernel cannot keep a note per task (Linux 5.11 or later), so what each service loads into it is not told apart":
+        "este núcleo no puede guardar una nota por tarea (Linux 5.11 o posterior), así que no se distingue lo que carga cada servicio en él",
+    "no longer known which": "ya no se sabe cuál",
+    ", reads kernel memory": ", lee la memoria del núcleo",
+    ", writes to the memory of processes": ", escribe en la memoria de procesos",
+    "{who}, in a container of an image new to this server ({image}), loaded a program into the kernel ({what}): {verdict}":
+        "{who}, en un contenedor de una imagen nueva en este servidor ({image}), cargó un programa en el núcleo ({what}): {verdict}",
+    "{who}, in a container of {image}, loaded into the kernel a program that image had not loaded before ({what}): {verdict}":
+        "{who}, en un contenedor de {image}, cargó en el núcleo un programa que esa imagen no había cargado antes ({what}): {verdict}",
+    "{who} loaded into the kernel a program this service had not loaded before ({what}): {verdict}":
+        "{who} cargó en el núcleo un programa que este servicio no había cargado antes ({what}): {verdict}",
+    "a program inside the kernel can watch every process, change what they see and hide itself":
+        "un programa dentro del núcleo puede vigilar cada proceso, cambiar lo que ven y esconderse",
+    "If it is yours, arx accept adds it to this image": "Si es tuyo, arx accept lo añade a esta imagen",
+    "If it is yours, arx accept adds it to this service": "Si es tuyo, arx accept lo añade a este servicio",
     "only recorded: what they were learned doing does not fit in the kernel table":
         "solo se apuntan: lo que se aprendió de ellas no cabe en la tabla del núcleo",
     "If the service stopped because of this, start it again after accepting it (systemctl restart {unit})":
@@ -11139,6 +11156,19 @@ ES = {
         "{exe} (pid {pid}) ya corría como root cuando se armó el escudo del núcleo y nada lo explica: su padre {parent} (uid {uid}) no es root, no es un programa set-uid y no consta ninguna elevación",
     "a root obtained before Arx was watching (a kernel exploit, a backdoor) keeps it: from now on it counts as legitimate. Look at it; if it is a tool of yours that elevates without logging it: arx accept":
         "un root conseguido antes de que Arx vigilara (un exploit del núcleo, una puerta trasera) lo conserva: desde ahora cuenta como legítimo. Revísalo; si es una herramienta tuya que eleva sin apuntarlo: arx accept",
+    "rewritten in place since Arx first saw it: the first container it starts from memory is refused, and from the second on it is let through":
+        "reescrito en su sitio desde que Arx lo vio por primera vez: el primer contenedor que arranca desde memoria se niega, "
+        "y a partir del segundo pasa",
+    "{n} container runtimes beyond the ones Arx reads: the first container each of them starts from memory may be refused, and from the second on it is let through":
+        "{n} runtimes de contenedores además de los que Arx lee: puede que se niegue el primer contenedor que cada uno arranca "
+        "desde memoria, y a partir del segundo pasa",
+    "{who} is a container runtime that was rewritten in place since Arx first saw it, and it ran a sealed copy of itself from memory: the first try was refused, from now on it is let through":
+        "{who} es un runtime de contenedores que alguien reescribió en su sitio desde que Arx lo vio por primera vez, y "
+        "ejecutó una copia sellada de sí mismo desde memoria: el primer intento se negó y a partir de ahora pasa",
+    "an update brings a new file; writing over the runtime itself is what a container that got out does to run its own code as root. If you did not do it, stop the containers, install the runtime again and look at what ran from {when}":
+        "una actualización trae un fichero nuevo; escribir encima del propio runtime es lo que hace un contenedor que se "
+        "sale para ejecutar su código como root. Si no fuiste tú, para los contenedores, instala el runtime otra vez y mira "
+        "qué se ejecutó desde el {when}",
     "Docker inside a container runs a runc that is not the one its image shipped ({why}): it may not start containers from memory":
         "Docker dentro de un contenedor ejecuta un runc que no es el que trae su imagen ({why}): puede que no arranque contenedores desde memoria",
     "the kernel braked account {user} in {tree}: it reached {reached} files deleted, renamed, truncated or written in {window} s and its budget there is {budget} ({n} refused)":
@@ -18307,6 +18337,16 @@ ES = {
         "un servicio ejecuta los programas que se instalaron para él; uno que otros pueden escribir es la forma de que un intruso consiga que se ejecute el suyo",
     "a service loads the libraries that were installed for it; one that others can write is how an intruder gets code into a program that is trusted":
         "un servicio carga las bibliotecas que se instalaron para él; una que otros pueden escribir es la forma de que un intruso meta código en un programa de confianza",
-    "If it is yours, arx accept adds it to this service":
-        "Si es tuyo, arx accept lo añade a este servicio",
+    "refuse, to services and to sessions that do not administer, the socket families and the kernel modules loaded on demand that nothing here used in the first 14 days":
+        "negar, a los servicios y a las sesiones de quien no administra, las familias de socket y los módulos del núcleo cargados a petición que nada usó aquí en los primeros 14 días",
+    "{who} asked the kernel for something no session on this server had used before ({way}): {verdict}":
+        "{who} pidió al núcleo algo que ninguna sesión de este servidor había usado antes ({way}): {verdict}",
+    "{who}, in a container, asked the kernel for something no container on this server had used before ({way}): {verdict}":
+        "{who}, en un contenedor, pidió al núcleo algo que ningún contenedor de este servidor había usado antes ({way}): {verdict}",
+    "{who} asked the kernel for something this service had not used before ({way}): {verdict}":
+        "{who} pidió al núcleo algo que este servicio no había usado antes ({way}): {verdict}",
+    "parts of the kernel that nothing here uses are where an intruder looks for a way to become root":
+        "las partes del núcleo que aquí nada usa son donde un intruso busca la forma de llegar a root",
+    "If it is yours, arx accept lets it through from then on":
+        "Si es tuyo, arx accept lo deja pasar desde entonces",
 }

@@ -26,6 +26,9 @@ con setresuid(-1, 1, -1) (PERM_SUDOERS), y la unidad del gate no tiene CAP_SETUI
 en Debian 13: «PERM_SUDOERS: setresuid(-1, 1, -1): Operation not permitted» y «unable to open /etc/sudoers: Operation
 not permitted»; con CAP_SETUID funciona; NoNewPrivileges no influye siendo root). Dársela sería aflojar el gate, y el
 gate no debe lanzar procesos: esa parte se la calcula el guardián y se la pasa por su socket (kguard.Accounts.tell).
+0.1.3 (A39): sin sudo sí se sabe algo más, y hace falta en una instalación nueva, antes de que el guardián haya calculado
+nada: a quién no puede nombrar ninguna regla (`sudo_may_name` lee sudoers). Si ninguna lo nombra, no administra; si alguna
+podría, sigue en None. Lo que da cada regla lo dice sudo, no este módulo.
 
 API: `account_is_admin(name, uid=None) -> True | False | None` (None: no se puede decidir), `admin_names()` (las
 cuentas locales que administran) e `invalidate()`.
@@ -52,6 +55,7 @@ SUDOERS_D = ("/etc/sudoers.d",)
 WATCHED = ("/etc/group", "/etc/passwd")
 NSSWITCH = "/etc/nsswitch.conf"
 USERDB = ("/etc/userdb", "/run/userdb")   # registros JSON de systemd-userdb (nss-systemd): también locales
+SUDOERS_OTHER = ("/etc/sudoers-rs", "/usr/local/etc/sudoers")
 SUDO_CONF = "/etc/sudo.conf"              # sudoers_file= puede llevar las reglas a otro sitio
 HOSTNAME_FILES = ("/etc/hostname",)
 ALTFILES = ("/usr/lib/passwd", "/usr/lib/group", "/lib/passwd", "/lib/group")   # libnss-altfiles
@@ -162,7 +166,7 @@ def network_sources(path: str | None = None) -> bool:
 def signature() -> tuple:
     """La firma de todo lo que decide quién administra: si cambia, nada de lo guardado vale. Con NSS local, aun así,
     la respuesta caduca en ADMIN_LOCAL_TTL_S (lo que la firma no recoja se ve en ese plazo)."""
-    paths = [*SUDOERS, *PAM_SU, *DOAS_CONF, *WATCHED, NSSWITCH, SUDO_CONF, *HOSTNAME_FILES, *ALTFILES, HOMED]
+    paths = [*SUDOERS, *PAM_SU, *DOAS_CONF, *WATCHED, NSSWITCH, SUDO_CONF, *SUDOERS_OTHER, *HOSTNAME_FILES, *ALTFILES, HOMED]
     sudoers = list(SUDOERS)
     for d in SUDOERS_D:
         paths.append(d)
@@ -668,6 +672,77 @@ def _by_sudo(name: str) -> bool | None:
     return None
 
 
+_NOT_USERS = re.compile(r"^(?:Defaults|Cmnd_Alias|Cmd_Alias|Host_Alias|Runas_Alias)\b|^[@#]include(?:dir)?\s")
+
+
+def _sudo_files() -> list[str]:
+    """Todos los ficheros de reglas de sudo, con lo que incluyen."""
+    files = list(SUDOERS)
+    for d in SUDOERS_D:
+        files += sorted(glob.glob(os.path.join(d, "*")))
+    return [f for f in (*files, *_includes(files)) if not os.path.isdir(f)]
+
+
+def _sudo_elsewhere() -> bool:
+    """¿Las reglas están en otro sitio: el fichero de sudo-rs o de un sudo compilado aquí, o lo que diga sudo.conf (otro
+    fichero, u otro programa que decide)?"""
+    if any(os.path.lexists(p) for p in SUDOERS_OTHER):
+        return True
+    try:
+        with open(SUDO_CONF, encoding="utf-8", errors="replace", newline="\n") as f:
+            lines = [ln.split() for ln in textlines(f.read(1 << 20))]
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return True
+    return any(w[0] == "Plugin" and (len(w) != 3 or os.path.basename(w[2]) != "sudoers.so") for w in lines if w)
+
+
+def _names_it(item: str, name: str, uid: int, gids: set[int], groups: set[str]) -> bool:
+    """¿Puede ser esa cuenta un elemento de una lista de usuarios de sudoers? Lo que no se sabe leer, sí."""
+    item = item.lstrip("!").lower()          # sudo no distingue mayúsculas en cuentas ni grupos (case_insensitive_user)
+    if '"' in item or "\\" in item:
+        return True
+    if item.startswith("%#"):
+        return not item[2:].isdigit() or int(item[2:]) in gids
+    if item.startswith("%"):
+        return item[1:2] in ("", ":") or item[1:] in {g.lower() for g in groups}
+    if item.startswith("#"):
+        return not item[1:].isdigit() or int(item[1:]) == uid
+    return item in ("", "all", name.lower()) or item.startswith("+") or not _NAME_RE.match(item)
+
+
+def sudo_may_name(name: str, uid: int, gids: set[int], groups: set[str]) -> bool:
+    """¿Podría alguna regla de sudo ser de esta cuenta? Solo dice que no cuando ninguna línea de ningún fichero la nombra, ni
+    a ella, ni a su número, ni a un grupo suyo, ni a todos. Un alias de usuarios cuenta como si lo usara una regla. Con
+    reglas que pueden venir de un directorio, o que no se pueden leer, sí."""
+    if network_sources() or _sudo_elsewhere():
+        return True
+    for path in _sudo_files():
+        try:
+            with open(path, encoding="utf-8", errors="replace", newline="\n") as f:
+                text = f.read((1 << 20) + 1)
+        except FileNotFoundError:
+            continue
+        except OSError:
+            return True
+        if len(text) > 1 << 20:
+            return True
+        for line in textlines(text.replace("\\\n", " ")):
+            line = line.strip()
+            if not line or _NOT_USERS.match(line) or re.match(r"#(?!\d)", line):
+                continue
+            if line.startswith("User_Alias"):
+                lists = [part.partition("=")[2] for part in line[len("User_Alias"):].split(":")]
+                if "%:" in line:
+                    return True
+            else:
+                lists = [re.sub(r"\s*,\s*", ",", re.sub(r"!\s+", "!", line)).split(None, 1)[0]]
+            if any(_names_it(i.strip(), name, uid, gids, groups) for users in lists for i in users.split(",")):
+                return True
+    return False
+
+
 def _decide(name: str, uid: int | None, use_sudo: bool = True) -> bool | None:
     import pwd
     gid = None
@@ -683,9 +758,13 @@ def _decide(name: str, uid: int | None, use_sudo: bool = True) -> bool | None:
     groups = _by_groups(name, gid)
     if groups:
         return True
-    if _by_doas(name, _group_names(name, gid)):
+    names = _group_names(name, gid)
+    if _by_doas(name, names):
         return True   # doas: su ÚLTIMA regla que la nombra es un permit que equivale a root (un deny después, no)
-    sudo = _by_sudo(name) if use_sudo else None
+    if use_sudo:
+        sudo = _by_sudo(name)
+    else:
+        sudo = None if names is None or sudo_may_name(name, uid, _groups_of(name, gid) or set(), names) else False
     if sudo:
         return True
     if groups is None or sudo is None:

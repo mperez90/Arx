@@ -57,16 +57,18 @@ BPF_CGROUP_SYSCTL = 18     # el attach_type de los programas de sysctl de un cgr
 BPF_MAP_TYPE_HASH = 1
 BPF_MAP_TYPE_ARRAY = 2
 BPF_MAP_TYPE_INODE_STORAGE = 28
+BPF_MAP_TYPE_TASK_STORAGE = 29
 BPF_PROG_TYPE_LSM = 29
 BPF_PROG_TYPE_TRACING, BPF_TRACE_FENTRY, BPF_TRACE_FEXIT, BPF_MODIFY_RETURN = 26, 24, 25, 26
 BPF_LSM_MAC = 27
 BPF_ANY, BPF_NOEXIST = 0, 1
-BPF_PSEUDO_MAP_FD = 1
+BPF_PSEUDO_MAP_FD, BPF_PSEUDO_FUNC = 1, 4
 HELPER_MAP_LOOKUP, HELPER_MAP_UPDATE, HELPER_CGROUP_ID, HELPER_ANCESTOR_CGROUP = 1, 2, 80, 123
 HELPER_MAP_DELETE = 3
 HELPER_KTIME, HELPER_PID_TGID, HELPER_UID_GID, HELPER_COMM = 5, 14, 15, 16
 HELPER_PROBE_READ_KERNEL_STR = 115
 HELPER_CURRENT_TASK_BTF = 158
+HELPER_FOR_EACH_MAP_ELEM = 164
 UNIT_LEVELS = (2, 3)      # system.slice/x.service, arx.slice/arx.service (nivel 2) o system.slice/y.slice/x.service (3)
 MAX_PROTECT = 4096
 MAX_DENIED = 4096
@@ -303,8 +305,41 @@ def ld_map_fd(dst, fd):
     return insn(0x18, dst, BPF_PSEUDO_MAP_FD, 0, fd) + insn(0, 0, 0, 0, 0)
 
 
+def for_each(map_fd: int, func: str) -> list:
+    """bpf_for_each_map_elem (Linux 5.13+): llama a la función `func` con cada elemento de ese mapa hasta que devuelve 1. En
+    ella r2 apunta a la clave y r4 es la pila de quien la llama. El verificador comprueba la función una vez, y no una por
+    vuelta como con un bucle. Usa r0-r5."""
+    return [ld_map_fd(1, map_fd), ("func", 2, func), mov_reg(3, 10), mov_imm(4, 0), call(HELPER_FOR_EACH_MAP_ELEM)]
+
+
+def _placed(parts: list) -> list:
+    """Las funciones (("sub", partes), donde estén) van detrás del programa, cada una seguida."""
+    main = [p for p in parts if not (isinstance(p, tuple) and p[0] == "sub")]
+    return main + [i for p in parts if isinstance(p, tuple) and p[0] == "sub" for i in p[1]]
+
+
+def functions(insns: bytes) -> list[int]:
+    """Dónde empieza cada función del programa: él mismo y las que se pasan a un ayudante."""
+    starts = {0}
+    for at in range(0, len(insns), 8):
+        if insns[at] == 0x18 and insns[at + 1] >> 4 == BPF_PSEUDO_FUNC:
+            starts.add(at // 8 + 1 + struct.unpack_from("<i", insns, at + 4)[0])
+    return sorted(starts)
+
+
+def function_btf(n: int) -> bytes:
+    """El BTF de `n` funciones estáticas que devuelven un int (tipos 3 a 2 + n): lo pide el núcleo para aceptar una."""
+    names = b"\0int\0" + b"".join(b"f%d\0" % i for i in range(n))
+    types = struct.pack("<IIII", 1, 1 << 24, 4, 1 << 24 | 32) + struct.pack("<III", 0, 13 << 24, 1)
+    for i in range(n):
+        types += struct.pack("<III", names.index(b"\0f%d\0" % i) + 1, 12 << 24, 2)
+    return struct.pack("<HBBIIIII", 0xEB9F, 1, 0, 24, 0, len(types), len(types), len(names)) + types + names
+
+
 def assemble(parts: list) -> bytes:
-    """Instrucciones (bytes), etiquetas (str) y saltos a etiqueta: ("ja", etq), ("jne_imm"|"jeq_imm", reg, imm, etq)."""
+    """Instrucciones (bytes), etiquetas (str), saltos a etiqueta: ("ja", etq), ("jne_imm"|"jeq_imm", reg, imm, etq); la
+    dirección de una función, ("func", reg, etq), y su cuerpo, ("sub", partes)."""
+    parts = _placed(parts)
     labels, pos = {}, 0
     for part in parts:
         if isinstance(part, str):
@@ -312,13 +347,17 @@ def assemble(parts: list) -> bytes:
                 raise ValueError(f"duplicate BPF label: {part}")
             labels[part] = pos
         else:
-            pos += 1 if isinstance(part, tuple) else len(part) // 8
+            pos += (2 if part[0] == "func" else 1) if isinstance(part, tuple) else len(part) // 8
     out, pos = bytearray(), 0
     for part in parts:
         if isinstance(part, str):
             continue
         if isinstance(part, tuple):
             rel = labels[part[-1]] - pos - 1
+            if part[0] == "func":
+                out += insn(0x18, part[1], BPF_PSEUDO_FUNC, 0, rel) + insn(0, 0, 0, 0, 0)
+                pos += 2
+                continue
             # 0.1.2 · lim-kernel: jeq32/jne32 (BPF_JMP32, Linux 5.1+) comparan los 32 bits de abajo: un s_magic con el
             # bit alto puesto (ramfs, hugetlbfs) en un imm de 32 bits se extendería con signo y no casaría nunca
             code = {"ja": 0x05, "jne_imm": 0x55, "jeq_imm": 0x15, "jeq_reg": 0x1D, "jgt_reg": 0x2D,
@@ -644,14 +683,18 @@ INT_AND_U64 = struct.pack("<HBBIIIII", 0xEB9F, 1, 0, 24, 0, 32, 32, 9) + \
     struct.pack("<IIII", 1, 1 << 24, 4, 32) + struct.pack("<IIII", 5, 1 << 24, 8, 64) + b"\0int\0u64\0"
 
 
-def inode_storage_create(name: bytes) -> int:
+def btf_load(btf: bytes) -> int:
+    buf = ctypes.create_string_buffer(btf, len(btf))
+    return _sys(BPF_BTF_LOAD, _attr([(0, "Q", ctypes.addressof(buf)), (16, "I", len(btf))]))
+
+
+def inode_storage_create(name: bytes, kind: int | None = None) -> int:
     """Un mapa que guarda un número de 64 bits en el propio inodo: nace con la primera nota y muere con él, así que otro
     fichero con el mismo número de inodo no hereda nada. Fuera del núcleo se escribe por un descriptor del fichero; un
-    programa LSM, por su inodo. El núcleo lo pide sin tope y con los tipos de su clave y su valor en BTF."""
-    buf = ctypes.create_string_buffer(INT_AND_U64, len(INT_AND_U64))
-    btf_fd = _sys(BPF_BTF_LOAD, _attr([(0, "Q", ctypes.addressof(buf)), (16, "I", len(INT_AND_U64))]))
+    programa LSM, por su inodo. Con `kind` BPF_MAP_TYPE_TASK_STORAGE, lo mismo en una tarea. El núcleo lo pide sin tope y con los tipos de su clave y su valor en BTF."""
+    btf_fd = btf_load(INT_AND_U64)
     try:
-        a = bytearray(_attr([(0, "I", BPF_MAP_TYPE_INODE_STORAGE), (4, "I", 4), (8, "I", 8), (12, "I", 0),
+        a = bytearray(_attr([(0, "I", BPF_MAP_TYPE_INODE_STORAGE if kind is None else kind), (4, "I", 4), (8, "I", 8), (12, "I", 0),
                              (16, "I", BPF_F_NO_PREALLOC), (48, "I", btf_fd), (52, "I", 1), (56, "I", 2)]))
         a[28:28 + 16] = name[:15].ljust(16, b"\0")
         return _sys(BPF_MAP_CREATE, bytes(a))
@@ -964,6 +1007,19 @@ def _prog_load(insns: bytes, attach_btf_id: int, name: bytes = b"arx_gate_tmpfs"
                          (8, "Q", ctypes.addressof(ibuf)), (16, "Q", ctypes.addressof(lbuf)), (44, "I", flags),
                          (68, "I", BPF_LSM_MAC if attach_type is None else attach_type), (108, "I", attach_btf_id)]))
     a[48:48 + 16] = name[:15].ljust(16, b"\0")
+    starts = functions(insns)
+    if len(starts) > 1:                                      # con funciones: su BTF y dónde empieza cada una
+        info = ctypes.create_string_buffer(b"".join(struct.pack("<II", at, 3 + i) for i, at in enumerate(starts)))
+        btf_fd = btf_load(function_btf(len(starts)))
+        try:
+            struct.pack_into("<IIQI", a, 72, btf_fd, 8, ctypes.addressof(info), len(starts))
+            return _prog_try(a, name, ptype)
+        finally:
+            os.close(btf_fd)
+    return _prog_try(a, name, ptype)
+
+
+def _prog_try(a: bytearray, name: bytes, ptype: int) -> tuple[int, str]:
     try:
         fd, text = _sys(BPF_PROG_LOAD, bytes(a)), ""
     except BpfError as e:

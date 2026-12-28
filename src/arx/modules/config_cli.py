@@ -122,6 +122,10 @@ def _schema() -> dict[str, dict]:
                           "doc": tr("with kernel.guard enforce, also refuse reading the memory of sshd or sudo, writing "
                                     "a mounted disk and using another person's SSH agent to sessions that do not "
                                     "administer")},
+        # 0.1.3 · poderes: aflojarlo pide la misma ventana que kernel.guard
+        "kernel.autoload": {"type": "choice", "choices": ["enforce", "observe"], "default": "enforce", "harden": ["enforce"],
+                            "doc": tr("refuse, to services and to sessions that do not administer, the socket families and "
+                                      "the kernel modules loaded on demand that nothing here used in the first 14 days")},
         # 0.1.2: el proxy de las conexiones de Arx, en un drop-in suyo (service.PROXY_DROPIN); vacío, sin proxy. Cambiarlo
         # pide la cuenta, como cualquier clave que no solo endurece
         "network.proxy": {"type": "proxy", "default": "",

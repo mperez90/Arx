@@ -57,6 +57,7 @@ REVIEWED = {
     "modules.execcaps:_cache": KEYED,
     "modules.execwatch:_PAM_SEEN": STATE,
     "modules.execwatch:_seen": STATE,
+    "modules.bpfasks:_seen": STATE,
     "modules.fusefence:_cache": KEYED,
     "modules.guard:_base_seen": STATE,
     "modules.guard:_sudoers_cache": KEYED,

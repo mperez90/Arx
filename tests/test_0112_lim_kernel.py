@@ -39,7 +39,7 @@ OFF = {"hooks": {h: i for i, h in enumerate(kguard.HOOKS, 1)}, "loginuid": 2000,
        "d_parent": 24, "qstr_name": 8, "i_uid": 4, "mm": 2152, "exe_file": 952, "i_sb": 40, "s_dev": 16,
        "cred_user_ns": 136, "ns_level": 200, "cred_group_info": 152, "gi_ngroups": 4, "gi_gid": 8, "sk_peer_cred": 600,
        "ctime_sec": 120, "ctime_nsec": 128, "ctime_nsec_w": 4, "bprm_file": 64, "bprm_cred": 72, "f_path": 64,
-       "path_mnt": 0, "mnt_flags": 16, "i_nlink": 72, "i_flags": 12, "i_size": 80, "s_magic": 96, "seals": 4,
+       "path_mnt": 0, "mnt_flags": 16, "i_nlink": 72, "i_flags": 12, "i_link": 568, "i_size": 80, "s_magic": 96, "seals": 4,
        "shmem_vfs": 128, "proc_pid": 0, "proc_vfs": 72, "pid_numbers": 112, "upid_nr": 0, "pid_tasks": 16,
        "task_pid_links": 1500, "task_cred": 1904,
        "real_cred": 1896, "task_pid": 1376, "real_parent": 1392, "task_fs": 1900, "nsproxy": 2008, "thread_pid": 1480, "pid_level": 4,
@@ -50,14 +50,17 @@ OFF = {"hooks": {h: i for i, h in enumerate(kguard.HOOKS, 1)}, "loginuid": 2000,
                "ptrace": {"child": 0, "mode": 1}, "blk": {"file": 0}, "blkpg": {"file": 0, "cmd": 1},
                "agent": {"other": 1}, "userns": {}, "memexec": {"bprm": 0}, "mmapx": {"file": 0, "prot": 2, "flags": 3},
                "memopen": {"file": 0}, "credexec": {"old": 1}, "memdev": {"what": 0}, "mprot": {"vma": 0, "prot": 2},
-               "heapx": {}},
+               "heapx": {}, "sockfam": {"family": 0, "type": 1, "protocol": 2, "kern": 3}, "autoload": {"kmod_name": 0},
+               "bpfask": {"cmd": 0}, "bpfprog": {"prog": 0}},
        "cgroups": 2400, "dfl_cgrp": 136, "cg_level": 200, "cg_self": 0, "cg_ancestors": 1200, "css_parent": 56, "cg_kn": 240,
        "kn_name": 16, "arg_start": 360, "arg_end": 368, "vma_anon": 104, "vma_flags": 32, "vma_file": 136, "task_files": 2880,
-       "files_fdt": 32, "fdt_fd": 8, "fdt_max": 0, "fdt_cloexec": 16, "personality": 1108, "task_nameidata": 3000, "nd_name": 200, "filename_name": 0}
+       "files_fdt": 32, "fdt_fd": 8, "fdt_max": 0, "fdt_cloexec": 16, "fdt_open": 24, "personality": 1108, "task_nameidata": 3000, "nd_name": 200, "filename_name": 0,
+       "prog_type": 4, "prog_attach": 8, "prog_len": 12, "prog_aux": 56, "aux_func": 208}
 NAMES = ("state", "seq", "admins", "victims", "mounted", "log", "marked", "nonadmins", "sessions", "fcaps", "userns",
          "slices", "sgids", "exempt", "hashes", "anon_ok", "swapdevs", "arxid", "agents", "credexp", "shield_state",
          "holds", "ctrs", "escapes", "esc_seq", "lineage_state", "suid_ok", "suid_aux", "copies", "copies_beat",
-         "copies_ring", "powers", "unit_names", "script_buf", "script_opts", "unproven")
+         "copies_ring", "powers", "unit_names", "script_buf", "script_opts", "unproven", "steps", "aliases", "tasknote",
+         "exe_changes", "given", "links", "exe_names", "script_runs")
 FDS = {k: n for n, k in enumerate(NAMES, 3)}
 
 
@@ -1235,14 +1238,16 @@ class ThirdVerification(unittest.TestCase):
             self.assertTrue(sm.learn_runtime("/opt/odd/runc"))
             self.assertFalse(sm.learn_runtime("/opt/odd/runc"))           # ya estaba
         put = {}
+        ino, _dev, nsec, sec = struct.unpack("<QIIq", key)
+        sm.hashes = set()
         sm.set_exempt = put.update
         sm.set_hashes = lambda h: put.__setitem__("hashed", h)
         sm.set_swapdevs = sm.set_arxid = lambda *a: None
         with mock.patch.object(kshield, "exempt_paths", return_value={}), \
                 mock.patch.object(kshield, "inner_runtime_verdicts", return_value=[]), \
                 mock.patch.object(kshield, "swap_devices", return_value=set()), \
-                mock.patch.object(kshield, "runtime_hashes", side_effect=lambda paths: {p.encode().ljust(32, b"_")
-                                                                                     for p in paths}), \
+                mock.patch.object(kshield, "runtime_mark", side_effect=lambda p: (
+                    ino, 0, sec * 10 ** 9 + nsec, "x", frozenset({p.encode().ljust(32, b"_")}))), \
                 mock.patch.object(kshield, "exe_key_of", return_value=key), \
                 mock.patch.object(kshield, "_trusted_chain", return_value=True):
             sm.refresh()

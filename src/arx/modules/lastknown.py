@@ -144,6 +144,39 @@ class Asker:
                 self.cv.notify_all()
 
 
+class First:
+    """A39: ¿administra esa cuenta, según lo que hay en los ficheros de aquí? Para el gate de una instalación nueva, mientras
+    el guardián no le haya dicho quién administra. Lo llama quien contesta a cada apertura: con cuentas de un directorio no
+    se pregunta nada, y lo demás se pregunta en el hilo de Asker, con un plazo. None es que no se sabe: también lo que
+    depende de una regla de sudo."""
+
+    WAIT_S = 1.0
+
+    def __init__(self, local: Local | None = None, judge=None):
+        self.local = local or Local()
+        self.asker = Asker(judge or self._judge)
+
+    def _judge(self, uid: int, sig) -> bool | None:
+        from arx.modules import admins
+        self.local.read()
+        acc = self.local.names.get(uid)
+        return None if acc is None else admins.account_is_admin(acc[0], uid, sig=sig, use_sudo=False)
+
+    def __call__(self, uid: int) -> bool | None:
+        from arx.modules import admins
+        if uid == 0:
+            return True
+        if admins.network_sources():
+            return None
+        sig = admins.signature()
+        with self.asker.cv:
+            hit = self.asker.answers.get(uid)
+        if hit is not None and hit[0] == sig:
+            return hit[1]
+        self.asker.ask(uid, sig)
+        return self.asker.value(uid, self.WAIT_S)[1]
+
+
 def session_gids(uid: int, proc: str = "/proc", root: str | None = None) -> set[int]:
     """Los grupos que llevan los procesos de la sesión de esa cuenta (su user-<uid>.slice, con su loginuid y su cuenta):
     los puso el login. Vacío si no hay ninguno."""

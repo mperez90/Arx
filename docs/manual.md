@@ -1745,6 +1745,7 @@ The keys:
 | `flood.throttle_per_s` | 1–1000 | 5 | flood protection threshold: throttle_per_s |
 | `kernel.guard` | enforce / observe / off | enforce | the kernel refuses becoming root or taking a group through an abused capability, to sessions that do not administer and to services (bpf LSM; 10.6) |
 | `kernel.strict` | true / false | false | with `kernel.guard` on enforce, also refuse reading the memory of sshd or sudo, writing a mounted disk and using another person's SSH agent, to sessions that do not administer |
+| `kernel.autoload` | enforce / observe | enforce | refuse, to services and to sessions that do not administer, the socket families and the kernel modules loaded on demand that nothing here used in the first 14 days |
 | `llm_daily_budget` | 0–10000 | 48 | at most this many incident queries to the model a day |
 | `llm_lock_min_confidence` | 0–100 | 70 | confidence the model needs before Arx locks an account on its word |
 | `llm_min_interval_s` | 0–3600 | 300 | what is new within this many seconds goes to the model in one query |
@@ -3115,6 +3116,17 @@ with a maintenance window open. What a service had already loaded when Arx start
 and PHP with `opcache.jit` generate code as part of their work, so their memory is not looked at. What cron and at run belongs to each account, so it is
 never refused; a script that an account other than the one it runs as can change is a low `unit_power` finding, once per
 script, and `arx accept` keeps it as known.
+
+Two more are learned for fourteen days, by what was asked and not by program: opening a socket of an uncommon family
+(`netfam`: Bluetooth, AF_ALG, TIPC and the like) and making the kernel load a module that was not there (`autoload`). A service
+has its own list; the sessions of people share one, so what any of them used stays available to all; containers share
+another, where root is recorded and not refused. Root outside a container is not looked at, nor is a module the kernel
+asks for on its own. `sudo arx config set kernel.autoload observe` only records them, and asks for the same window as `kernel.guard`.
+
+So are the programs each service loads into the kernel (`bpfload`), by their type, what they attach to and whether they read kernel
+memory or write to that of processes. A container goes by its image, whatever its name or version: an image new to the
+server gives a single finding, and once accepted what it loads is learned for fourteen days. For a day after the service, the image
+or the kernel is updated, what they load is learned again. It needs Linux 5.11 or later.
 
 **Lineage.** Two marks the kernel passes to every child before it runs, without the bpf LSM (BTF is enough): a process
 Arx is about to hold, so what it launches in the microsecond before its frozen cell (a double fork included) goes into

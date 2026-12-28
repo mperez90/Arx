@@ -232,8 +232,8 @@ class NobodyLoadsElsewhere(unittest.TestCase):
         self.assertEqual(got, self.KNOWN)
 
     def test_the_command_that_loads(self):
-        """BPF_PROG_LOAD (5) solo en _prog_load, por bpflsm._sys. A ese solo lo llama prog_load, que lleva la cuenta de lo
-        sellado (y _raw_load, por prog_load)."""
+        """BPF_PROG_LOAD (5) solo en _prog_try, por bpflsm._sys. A ese solo lo llama _prog_load, y a ese, prog_load, que
+        lleva la cuenta de lo sellado (y _raw_load, por prog_load)."""
         users = set()
         for name, tree in self.trees:
             for fn in ast.walk(tree):
@@ -246,7 +246,7 @@ class NobodyLoadsElsewhere(unittest.TestCase):
                         what = a.value if isinstance(a, ast.Constant) else getattr(a, "attr", getattr(a, "id", None))
                         if what in (5, "BPF_PROG_LOAD"):
                             users.add((name, fn.name, getattr(c.func, "attr", getattr(c.func, "id", ""))))
-        self.assertEqual(users, {("bpflsm.py", "_prog_load", "_sys")})
+        self.assertEqual(users, {("bpflsm.py", "_prog_try", "_sys")})
         callers = set()
         for name, tree in self.trees:
             for fn in ast.walk(tree):
@@ -258,6 +258,10 @@ class NobodyLoadsElsewhere(unittest.TestCase):
                                  not (isinstance(f.value, ast.Name) and f.value.id == "self")):
                             callers.add((name, fn.name))          # el de bpflsm (kshield tiene un método suyo)
         self.assertEqual(callers, {("bpflsm.py", "prog_load")})
+        last = {(name, fn.name) for name, tree in self.trees for fn in ast.walk(tree) if isinstance(fn, ast.FunctionDef)
+                for c in ast.walk(fn) if isinstance(c, ast.Call) and
+                getattr(c.func, "attr", getattr(c.func, "id", "")) == "_prog_try"}
+        self.assertEqual(last, {("bpflsm.py", "_prog_load")})
 
 
 class TheGuard(Kernel):

@@ -296,6 +296,12 @@ def shield_report(st: dict) -> dict:
             missing[f"inner_runtime:{r.get('path')}"] = tr("Docker inside a container runs a runc that is not the one "
                                                           "its image shipped ({why}): it may not start containers "
                                                           "from memory", why=r.get("why") or "?")
+    for path in st.get("rewritten_runtimes") or []:
+        missing[f"runtime:{path}"] = tr("rewritten in place since Arx first saw it: the first container it starts from memory "
+                                        "is refused, and from the second on it is let through")
+    if st.get("unlooked_runtimes"):
+        missing["runtimes"] = tr("{n} container runtimes beyond the ones Arx reads: the first container each of them starts from "
+                                 "memory may be refused, and from the second on it is let through", n=st["unlooked_runtimes"])
     ver = st.get("shield_verified") or {}
     return {"missing": missing, "bad": list(ver.get("bad") or []), "canary": ver.get("canary"), "full": full,
             "quiet": bool(ver.get("quiet")),

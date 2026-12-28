@@ -45,11 +45,17 @@ class VM:
         return {k: self.get(self.live[(fd, k)], m.value) if (fd, k) in self.live else v for k, v in m.items.items()}
 
     def run(self, code: bytes, ctx: int = CTX, limit: int = 20000) -> int:
+        self.insns = [struct.unpack("<BBhi", code[i:i + 8]) for i in range(0, len(code), 8)]
+        self.left, self.unset = limit, set()
         r = [0] * 11
-        r[1], r[10], pc = ctx, STACK, 0
-        self.unset = set(range(STACK - 512, STACK))         # lo que se lee de la pila, antes se escribió
-        insns = [struct.unpack("<BBhi", code[i:i + 8]) for i in range(0, len(code), 8)]
-        for _ in range(limit):
+        r[1] = ctx
+        return self._function(0, r, STACK)
+
+    def _function(self, pc: int, r: list, stack: int) -> int:
+        insns, r[10] = self.insns, stack
+        self.unset.update(range(stack - 512, stack))        # lo que se lee de la pila, antes se escribió
+        while self.left > 0:
+            self.left -= 1
             op, regs, off, imm = insns[pc]
             d, s = regs & 15, regs >> 4
             pc += 1
@@ -58,12 +64,12 @@ class VM:
                 self._there((r[s] + off) & M64)
                 r[d] = int.from_bytes(self.get((r[s] + off) & M64, size), "little")
             elif op == 0x18:
-                r[d] = (imm & 0xFFFFFFFF) | ((insns[pc][3] & 0xFFFFFFFF) << 32) if s == 0 else imm
+                r[d] = (imm & 0xFFFFFFFF) | ((insns[pc][3] & 0xFFFFFFFF) << 32) if s == 0 else pc + imm if s == 4 else imm
                 pc += 1
-            elif op in (0x63, 0x7B, 0x62, 0x7A):
-                n = 4 if op in (0x63, 0x62) else 8
+            elif op in (0x63, 0x7B, 0x62, 0x7A, 0x72, 0x73, 0x6A, 0x6B):
+                n = {0x60: 4, 0x78: 8, 0x70: 1, 0x68: 2}[op & 0xF8]
                 self._there((r[d] + off) & M64)
-                self.put(r[d] + off, ((r[s] if op in (0x63, 0x7B) else imm) & ((1 << 8 * n) - 1)).to_bytes(n, "little"))
+                self.put(r[d] + off, ((r[s] if op & 1 else imm) & ((1 << 8 * n) - 1)).to_bytes(n, "little"))
             elif op == 0xDB:
                 self._there((r[d] + off) & M64)
                 self.put(r[d] + off, ((int.from_bytes(self.get(r[d] + off, 8), "little") + r[s]) & M64).to_bytes(8, "little"))
@@ -109,9 +115,9 @@ class VM:
             if k not in m.items:
                 return 0
             if (r[1], k) not in self.live:
-                self.heap += 256
-                self.live[(r[1], k)] = self.heap
+                self.live[(r[1], k)] = self.heap = self.heap + 256
                 self.put(self.heap, m.items[k])
+                self.heap += m.value & ~0xFF
             return self.live[(r[1], k)]
         if fn == 2:                                         # map_update_elem
             m = self.maps[r[1]]
@@ -119,7 +125,27 @@ class VM:
             if r[4] == 1 and k in m.items:                  # BPF_NOEXIST
                 return -errno.EEXIST
             m.items[k] = self.get(r[3], m.value)
+            self.live.pop((r[1], k), None)                  # quien lo busque ahora, lo nuevo
             return 0
+        if fn == 3:                                         # map_delete_elem
+            m, k = self.maps[r[1]], self.get(r[2], self.maps[r[1]].key)
+            self.live.pop((r[1], k), None)
+            return 0 if m.items.pop(k, None) is not None else -errno.ENOENT
+        if fn == 156:                                       # task_storage_get: r2 = la tarea; r4 = 1, crearla
+            m, k = self.maps[r[1]], struct.pack("<I", self.tid)
+            if k not in m.items:
+                if not r[4]:
+                    return 0
+                m.items[k] = bytes(m.value)
+            self.put(0x7FFF00, k)
+            return self._call(1, [0, r[1], 0x7FFF00])
+        if fn == 164:                                       # for_each_map_elem: r2 = la función
+            for n, (k, v) in enumerate(list(self.maps[r[1]].items.items()), 1):
+                self.put(0x700000, k)
+                self.put(0x700100, v)
+                if self._function(r[2], [0, r[1], 0x700000, 0x700100, r[3], *[0] * 6], r[10] - 0x1000):
+                    return n
+            return len(self.maps[r[1]].items)
         if fn == 5:
             return self.now
         if fn == 14:
@@ -133,11 +159,13 @@ class VM:
             return self.task
         if fn == 80:                                        # get_current_cgroup_id
             return self.cgroup
+        if fn == 123:                                       # get_current_ancestor_cgroup_id
+            return self.cgroup + r[1]
         if fn == 175:                                       # task_pt_regs
             return self.regs
-        if fn == 113 and r[3] < 0x1000:                     # una dirección que no se puede leer
+        if fn in (112, 113) and r[3] < 0x1000:                     # una dirección que no se puede leer
             return -14
-        if fn == 113:                                       # probe_read_kernel
+        if fn in (112, 113):                                   # probe_read_kernel
             if r[3] in self.unreadable:
                 return -14
             self.put(r[1], self.get(r[3], r[2]))

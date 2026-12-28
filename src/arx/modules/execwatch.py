@@ -878,7 +878,8 @@ def webshell(ev: dict) -> bool:
 # Nunca el código en línea (`-c`, `-e`, `-m`…: es otra cosa), ni un hijo de un gestor de paquetes de verdad (los
 # scriptlets de rpm son `/bin/sh /var/tmp/rpm-tmp.XXXX`).
 _SCRIPT_INTERPRETER_RE = re.compile(r"^(?:sh|dash|bash|zsh|ksh|mksh|ash|python[0-9.]*|perl[0-9.]*|php[0-9.]*|"
-                                    r"ruby[0-9.]*|node|nodejs|lua[0-9.]*|tclsh[0-9.]*)$")
+                                    r"ruby[0-9.]*|node|nodejs|lua[0-9.]*|tclsh[0-9.]*|"
+                                    r"awk|gawk|mawk|nawk|original-awk)$")
 # Por familia de intérprete: las letras de código en línea (también agrupadas: `bash -ec`, `perl -pe`), las opciones
 # que se llevan el argumento siguiente (`bash -O extglob`, `python3 -W ignore`, `perl -I /tmp`, `ruby -r x`) y la que
 # nombra el script (`php -f /tmp/x.php`).
@@ -889,18 +890,25 @@ _SHELL_LONG = frozenset({"debug", "debugger", "dump-po-strings", "dump-strings",
                          "noediting", "noprofile", "norc", "posix", "protected", "rcfile", "restricted", "verbose",
                          "version", "wordexp"})
 _SHELL_LONG_ARG = frozenset({"emulate", "init-file", "rcfile"})
+_AWKS = ("awk", "gawk", "mawk", "nawk", "original-awk")
 _FAMILIES = (
     (_SHELLS, "c", {"-o", "+o", "-O", "+O", "--rcfile", "--init-file"}, None),
     (("python",), "cm", {"-W", "-X", "--check-hash-based-pycs"}, None),
-    (("perl",), "eE", {"-I", "-M", "-m", "-x"}, None),
-    (("php",), "r", {"-c", "-d", "-z", "-t"}, "-f"),
-    (("ruby",), "e", {"-I", "-r", "-C", "-E", "-x"}, None),
+    (("perl",), "eE", {"-I", "-M", "-m"}, None),
+    (("php",), "rBRE", {"-c", "-d", "-z", "-t", "-S", "-T", "-b", "--php-ini", "--define", "--zend-extension", "--docroot",
+                        "--server"}, "fF"),
+    (("ruby",), "e", {"-I", "-r", "-C", "-E", "-X", "--encoding", "--external-encoding", "--internal-encoding"}, None),
     (("node", "nodejs"), "ep", {"-r", "--require", "--import", "--loader", "--experimental-loader", "-C",
                                 "--conditions", "--input-type"}, None),
     (("lua",), "e", {"-l"}, None),
     (("tclsh",), "", set(), None),
+    (_AWKS, "", {"-f", "-E", "-i", "-l", "-W", "-F", "-v", "-e"}, None),
 )
-_INLINE_LONG = frozenset({"--command", "--eval", "--print"})
+# las letras cuyo valor, si lo llevan, va siempre pegado (`perl -i.bak`, `ruby -W0`): lo que las sigue no son más letras
+_GLUED = {"perl": "xiFCDV:", "ruby": "iFx:"}
+_ONE_MORE = {"ruby": "K"}      # las que se llevan solo el carácter que las sigue (`ruby -Ku`)
+_INLINE_LONG = frozenset({"--command", "--eval", "--print", "--run", "--process-code", "--process-begin", "--process-end"})
+_SCRIPT_LONG = ("--file", "--process-file")      # las largas de php que nombran su script
 WRITABLE_ZONES = ("/tmp/", "/var/tmp/", "/dev/shm/", "/run/shm/", "/run/user/")
 # un script que es una tubería o una sustitución de procesos (`bash <(curl …)`): /dev/fd/63, /proc/self/fd/63
 _FD_SCRIPT_RE = re.compile(r"^/(?:dev/fd|proc/(?:self|\d+)/fd)/\d+$")
@@ -911,7 +919,7 @@ def _in_writable_zone(path: str) -> bool:
 
 
 def _family(interp: str) -> tuple[str, set, str | None]:
-    """(letras en línea, opciones con argumento, opción que nombra el script) de un intérprete."""
+    """(letras en línea, opciones con argumento, letras que nombran el script) de un intérprete."""
     for names, letters, takes_arg, script_flag in _FAMILIES:
         if any(interp == n or (n in ("python", "perl", "php", "ruby", "lua", "tclsh") and interp.startswith(n))
                for n in names):
@@ -947,21 +955,76 @@ def _shell_script(args: list[str]) -> tuple[str | None, bool]:
     return (args[i] if i < len(args) and not stdin else None), False
 
 
+def _awk_script(args: list[str]) -> tuple[str | None, bool]:
+    """Lo mismo, como lo lee awk: su programa es el primer argumento, salvo con `-f`, `-E` o sus nombres largos; lo que
+    queda son sus datos."""
+    i, inline = 0, True
+    while i < len(args) and args[i].startswith("-") and args[i] not in ("-", "--"):
+        arg, i = args[i], i + 1
+        if arg.startswith("--"):
+            name, given, value = arg[2:].partition("=")
+            takes = name in ("file", "exec", "include", "load", "source", "assign", "field-separator")
+            script = name in ("file", "exec")
+        else:
+            at = next((n for n, c in enumerate(arg[1:], 1) if c in "fEilWFvedDLop"), len(arg) - 1)
+            name, value = arg[at], arg[at + 1:]
+            given, takes, script = value, name in "fEilWFve", name in "fE"
+            if name == "W" and (value or args[i:i + 1] == ["exec"]):       # mawk -W exec X, gawk -W file=X
+                i, value = (i, value) if value else (i + 1, "exec")
+                name, given, value = value.partition("=")
+                takes = script = name in ("file", "exec")
+        if takes and not given:
+            value, i = args[i] if i < len(args) else "", i + 1
+        if script:
+            if value and value not in ("-", "/dev/stdin"):
+                return value, False
+            inline = False
+    return None, inline
+
+
+def _grouped(arg: str, inline: str, takes_arg: set, glued: str, one: str, names: str) -> tuple[bool, int, int]:
+    """Un argumento de letras (`-pe`, `-MData::Dumper`): (¿hay código en línea?, cuántos argumentos ocupa, dónde empieza el
+    nombre del script o 0). La primera que lleva valor se queda con lo que la sigue o, si no la sigue nada, con el argumento
+    siguiente."""
+    skip = False
+    for at, letter in enumerate(arg[1:], 2):
+        if skip:
+            skip = False
+            continue
+        if letter in inline:
+            return True, 1, 0
+        if letter in names:
+            return False, 1, at
+        if letter in glued:
+            break
+        if arg[0] + letter in takes_arg:
+            return False, 1 if arg[at:] else 2, 0
+        skip = letter in one
+    return False, 1, 0
+
+
 def _script_argument(interp: str, argv: list) -> tuple[str | None, bool]:
     """(el script que nombra la línea de órdenes, ¿es código en línea?). (None, False): lee el programa de su entrada
     (`python3 - datos.json`), y lo demás son sus argumentos."""
     inline, takes_arg, script_flag = _family(interp)
+    glued, one = (next((letters for name, letters in of.items() if interp.startswith(name)), "") for of in (_GLUED, _ONE_MORE))
     args = [a for a in argv if isinstance(a, str)][1:]
     if interp in _SHELLS:
         return _shell_script(args)
+    if interp in _AWKS:
+        return _awk_script(args)
     i = 0
     while i < len(args):
         arg = args[i]
-        if arg in _INLINE_LONG or (arg.startswith("-") and not arg.startswith("--") and len(arg) > 1
-                                   and any(c in inline for c in arg[1:])):
+        code, took, at = _grouped(arg, inline, takes_arg, glued, one, script_flag or "") \
+            if arg.startswith("-") and not arg.startswith("--") else (False, 1, 0)
+        long, given, value = arg.partition("=")
+        if long in _INLINE_LONG or code:
             return None, True   # código en línea (`sh -c`, `bash -ec`, `python3 -m`, `perl -pe`, `php -r`…)
-        if script_flag and arg == script_flag:
-            return (args[i + 1] if i + 1 < len(args) else None), False
+        if script_flag and long in _SCRIPT_LONG and given:
+            return value or None, False
+        if at or script_flag and long in _SCRIPT_LONG:
+            return (at and arg[at:]) or (args[i + 1] if i + 1 < len(args) else None), False
         if arg in takes_arg:   # `--rcfile=/x` lleva el valor dentro: es una opción más
             i += 2   # la opción y su valor
             continue
@@ -970,7 +1033,7 @@ def _script_argument(interp: str, argv: list) -> tuple[str | None, bool]:
         if arg == "--":
             return (args[i + 1] if i + 1 < len(args) else None), False
         if arg.startswith("-") or arg.startswith("+"):
-            i += 1
+            i += took
             continue
         return arg, False
     return None, False

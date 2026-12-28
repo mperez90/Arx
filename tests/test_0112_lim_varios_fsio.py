@@ -66,6 +66,9 @@ ALLOWED = {
     ("modules/admins.py", "_doas_rules"): "doas.conf (root)",
     ("modules/admins.py", "_includes"): "lo que sudoers incluye (@include, #includedir: root)",
     ("modules/admins.py", "network_sources"): "/etc/nsswitch.conf (root)",
+    ("modules/admins.py", "_sudo_files"): "sudoers.d (root)",
+    ("modules/admins.py", "_sudo_elsewhere"): "/etc/sudo.conf y las reglas de otro sudo (root)",
+    ("modules/admins.py", "sudo_may_name"): "sudoers, sudoers.d y lo que incluyen (root)",
     ("modules/execcaps.py", "_man_text"): "páginas de manual del sistema (root)",
     ("modules/execcaps.py", "systemd_version"): "bibliotecas de systemd (root)",
 }

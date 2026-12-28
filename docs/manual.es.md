@@ -1759,6 +1759,7 @@ Las claves:
 | `flood.throttle_per_s` | 1–1000 | 5 | umbral de la protección contra avalanchas: throttle_per_s |
 | `kernel.guard` | enforce / observe / off | enforce | el núcleo niega hacerse root o tomar un grupo con una capacidad abusada a las sesiones de quien no administra y a los servicios (LSM bpf; 10.6) |
 | `kernel.strict` | true / false | false | con `kernel.guard` en enforce, negar también leer la memoria de sshd o sudo, escribir un disco montado y usar el agente de SSH de otra persona a las sesiones de quien no administra |
+| `kernel.autoload` | enforce / observe | enforce | negar, a los servicios y a las sesiones de quien no administra, las familias de socket y los módulos del núcleo cargados a petición que nada usó aquí en los primeros 14 días |
 | `llm_daily_budget` | 0–10000 | 48 | como mucho, cuántas consultas de incidentes al modelo al día |
 | `llm_lock_min_confidence` | 0–100 | 70 | confianza que necesita el modelo para que Arx bloquee una cuenta por su juicio |
 | `llm_min_interval_s` | 0–3600 | 300 | lo nuevo dentro de estos segundos va al modelo en una sola consulta |
@@ -3147,6 +3148,18 @@ mantenimiento abierta. Lo que un servicio ya tenía cargado cuando arrancó Arx 
 `opcache.jit` generan código como parte de su trabajo, así que su memoria no se mira. Lo que ejecutan cron y at es de cada
 cuenta y nunca se niega; un guion que puede cambiar una cuenta distinta de la que lo ejecuta es un hallazgo `unit_power` bajo,
 uno por guion, y `arx accept` lo deja como conocido.
+
+Otras dos se aprenden durante catorce días, por lo que se pide y no por programa: abrir un socket de una familia poco común
+(`netfam`: Bluetooth, AF_ALG, TIPC y parecidas) y hacer que el núcleo cargue un módulo que no estaba (`autoload`). Cada servicio
+tiene su lista; las sesiones de las personas comparten una, así que lo que usó cualquiera de ellas sigue valiendo para todas; los
+contenedores comparten otra, y en ella lo de root se apunta y no se niega. A root fuera de un contenedor no se le mira, ni
+tampoco a los módulos que el núcleo pide por su cuenta. `sudo arx config set kernel.autoload observe` solo lo apunta, y pide la
+misma ventana que `kernel.guard`.
+
+También los programas que cada servicio carga en el núcleo (`bpfload`), por su tipo, dónde se enganchan y si leen la memoria del
+núcleo o escriben en la de los procesos. De un contenedor cuenta la imagen, sea cual sea su nombre o su versión: una imagen nueva
+en el servidor da un solo hallazgo, y una vez aceptada se aprende lo que cargue durante catorce días. Durante un día tras
+actualizarse el servicio, la imagen o el núcleo, lo que cargan se vuelve a aprender. Hace falta Linux 5.11 o posterior.
 
 **Linaje.** Dos marcas que el núcleo pasa a cada hijo antes de que corra, sin el LSM bpf (basta con BTF): la de un
 proceso que Arx va a retener, para que lo que lance en el microsegundo antes de su celda congelada (también con doble

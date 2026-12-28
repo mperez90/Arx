@@ -62,7 +62,8 @@ import time
 
 from arx import cgroupfs, config, fswalk, obstime, runcmd, tpmseal
 from arx.i18n import tr
-from arx.modules import actorkey, fanfd, fusefence, gatebreak, gateown, procid, statsig, turns, unitpath, vitals, zonewalk
+from arx.modules import actorkey, fanfd, fusefence, gatebreak, gateown, lastknown, procid, statsig, turns, unitpath, vitals, \
+    zonewalk
 from arx.modules.fusefence import Served as _Foreign
 from arx.textio import kernel_set, textlines, textread
 from arx.statelock import serialized
@@ -466,8 +467,17 @@ class Policy:
         self.immutable = set(s["immutable"])
         self.learned: set[tuple[str, str]] = set()   # (ruta de la unidad, forma de la ruta) aprendidas (`Apart`)
         self.admins = read_admins() if admins is None else admins
+        self.first = None         # A39: con `admins` sin saberse, quién dice lo que se sabe ya de una cuenta (lastknown.First)
         self._hashes: collections.OrderedDict = collections.OrderedDict()
         self._halfway: collections.OrderedDict = collections.OrderedDict()   # firma → (lo leído hasta ahora, por dónde va)
+
+    def administers(self, uid: int) -> bool:
+        """¿Administra, o podría? Lo que no se sabe cuenta como que sí: a esa cuenta no se le niega nada."""
+        if uid == 0:
+            return True
+        if self.admins is not None:
+            return uid in self.admins
+        return self.first is None or self.first(uid) is not False
 
     def allowed(self, path: str, unit: str | None, digest, uid: int | None = None) -> bool:
         """`unit`: la ruta del cgroup de su unidad. Una regla con un nombre es de la unidad de este sistema; la de uno que
@@ -765,12 +775,12 @@ _USER_SLICE_RE = re.compile(r"^(user\.slice/user-(\d+)\.slice)(?:/|$)")
 def _decide_session(path: str, pid: int, zone: dict, policy: Policy, w: dict, digest, kernel_cgroups,
                     kernel_devs) -> tuple[bool, str, dict]:
     """B2: la sesión de una cuenta sin administración no ejecuta desde una zona escribible. root y quien
-    administra pasan, y todas mientras el guardián no haya dicho quién administra."""
+    administra pasan, y mientras el guardián no haya dicho quién administra, también todas las que podrían."""
     uid = _uid(pid)
     if uid is None:
         raise Unknown("uid")
     w = {**w, "uid": uid}
-    if uid == 0 or policy.admins is None or uid in policy.admins:
+    if policy.administers(uid):
         return False, "", w
     m = _USER_SLICE_RE.match(w.get("cgroup") or "")
     if kernel_cgroups and kernel_devs and m and zone.get("dev") in kernel_devs and \
@@ -1379,6 +1389,8 @@ class Gate:
         admins = self.said.get("admins")
         self.policy = Policy(self.cfg, admins=None if admins is None else set(admins))
         self.policy.learned = self.apart.habits
+        if admins is None:
+            self.policy.first = lastknown.First()
 
     def opens(self) -> dict:
         """Qué aperturas sensibles retiene (lo que enseña su estado y lo que contesta al guardián)."""
@@ -1606,11 +1618,10 @@ class Gate:
                     sec.prune_ids()          # lo que entró en «ids» sin quedar fijado, fuera; otro intento después
 
     def _kernel_users(self) -> set[int]:
-        """B2: las cuentas sin administración con sesión, cuyo exec desde un tmpfs decide el núcleo. Sin la lista de
-        quien administra, ninguna; las que tienen permisos propios (`arx gate allow --user`), fanotify (sabe de rutas)."""
+        """B2: las cuentas sin administración con sesión, cuyo exec desde un tmpfs decide el núcleo. Las que tienen permisos
+        propios (`arx gate allow --user`), fanotify (sabe de rutas)."""
         from arx.modules import bpflsm, selfprotect
-        admins = self.policy.admins
-        if admins is None:
+        if self.policy.admins is None and self.policy.first is None:
             return set()
         own = {int(a["uid"]) for a in self.policy.allow if a.get("uid") is not None}
         out = set()
@@ -1621,7 +1632,7 @@ class Gate:
                 names = [n for n, _isdir in r.listdir(base)]
             for name in names:
                 m = re.fullmatch(r"user-(\d+)\.slice", name)
-                if m and int(m.group(1)) not in admins | own | {0}:
+                if m and int(m.group(1)) not in own and not self.policy.administers(int(m.group(1))):
                     out.add(int(m.group(1)))
         except OSError:
             return set()

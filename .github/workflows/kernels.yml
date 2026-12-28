@@ -20,6 +20,7 @@ on:
     paths:
       - src/arx/modules/authorwatch.py
       - src/arx/modules/bindtrace.py
+      - src/arx/modules/bpfasks.py
       - src/arx/modules/bpfgrant.py
       - src/arx/modules/bpflsm.py
       - src/arx/modules/coreguard.py
@@ -41,6 +42,7 @@ on:
       - src/arx/modules/privgate.py
       - src/arx/modules/privwatch.py
       - src/arx/modules/procguard.py
+      - src/arx/modules/rareasks.py
       - src/arx/modules/rawsock.py
       - src/arx/modules/readerlog.py
       - src/arx/modules/resumeguard.py
@@ -55,6 +57,7 @@ on:
       - src/arx/modules/udpwatch.py
       - src/arx/modules/unithome.py
       - src/arx/modules/unitchain.py
+      - src/arx/modules/unitpowers.py
       - src/arx/modules/webopen.py
       - tests/test_0112_copia_sellada_root.py
       - tests/test_0112_nucleo_carga_root.py

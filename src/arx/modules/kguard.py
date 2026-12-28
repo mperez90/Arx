@@ -48,7 +48,7 @@ import time
 from arx import memo, runcmd
 from arx.i18n import tr
 from arx.modules import bpflsm as b
-from arx.modules import lastknown, sealedcopy, statsig, unitpowers
+from arx.modules import bpfasks, lastknown, rareasks, sealedcopy, statsig, unitpowers
 from arx.textio import textlines
 
 HOOKS = {"setuid": "bpf_lsm_task_fix_setuid", "ptrace": "bpf_lsm_ptrace_access_check", "blk": "bpf_lsm_file_open",
@@ -64,10 +64,12 @@ from arx.modules import kshield as _ks  # noqa: E402
 HOOKS.update(_ks.HOOKS)
 KIND.update({h: _ks.HOOK_KIND[h] for h in _ks.HOOKS})
 KIND_NAME.update({v: k for k, v in _ks.KIND.items()})
+LAST = ("memexec", "memopen", "mmapx")      # los más largos de comprobar: al final, para que ninguno espere por ellos
 SHIELD_HOOKS = tuple(_ks.HOOKS)
 SUB_HOOK = {"memexec": "memexec", "memmap": "mmapx", "suidmap": "mmapx", "swapread": "memopen", "selfmem": "memopen",
             "credforge": "memopen", "memdev": "memdev", "execmem": "mmapx", "libw": "mmapx", "scriptw": "memopen",
-            "anonscript": "memopen"}   # el tipo de registro → el programa que lo apunta
+            "anonscript": "memopen", "netfam": "sockfam", "autoload": "autoload",
+            "bpfload": "bpfprog"}   # el tipo de registro → el programa que lo apunta
 # Qué se niega en cada gancho (con la política en «enforce» y sabiendo quién administra): sesiones de quien no
 # administra siempre; servicios (sin loginuid) solo en setuid (un servicio no tiene por qué pasar a root con setuid)
 # Tercera ronda (punto 13): setgid/setgroups solo a sesiones COMPROBADAS que no administran (y solo hacia un grupo
@@ -148,6 +150,7 @@ def settings(cfg: dict | None) -> dict:
     # 0.1.2 · lim-kernel: con «enforce», también lo inequívoco de kshield (ejecutar desde memoria, código escribible en
     # un set-uid, una credencial falsificada, /proc/kcore, swap y BPF que lee el núcleo según la clase)
     return {"mode": mode, "strict": strict,
+            "rare": str(k.get("autoload", "enforce")).lower() != "observe",
             "enforce_hooks": CREDENTIAL_HOOKS + SHIELD_HOOKS + (STRICT_HOOKS if strict else ()) if mode == "enforce"
             else ()}
 
@@ -190,7 +193,12 @@ def offsets(btf: b.BTF) -> dict:
                                    "qstr_name", "sk_peer_cred", "cred_euid")),
             "userns": ((), ())}
     out.update(_ks.offsets(btf))
-    out["func_ids"] = {f: btf.find(btf.KIND_FUNC, f) for f in _ks.TRACK_FUNCS + ("commit_creds",)}
+    out["func_ids"] = {f: btf.find(btf.KIND_FUNC, f) for f in _ks.TRACK_FUNCS + ("commit_creds", *_ks.EXE_CHANGES.values(),
+                                                                                              unitpowers.LINK_HOOK, unitpowers.LINK_TEXT)}
+    changes = {n: kbrake.func_params(btf, f) or [] for n, f in _ks.EXE_CHANGES.items()}
+    out["dentry_arg"] = {n: p.index("dentry") for n, p in changes.items() if "dentry" in p}
+    text = kbrake.func_params(btf, unitpowers.LINK_TEXT) or []
+    out["link_arg"] = text.index("link") if "link" in text else None
     need.update({h: (_ks.ARGS[h], _ks.needs(h)) for h in SHIELD_HOOKS})
     for hook, func in HOOKS.items():
         tid = btf.find(btf.KIND_FUNC, func)
@@ -234,7 +242,8 @@ SIGSTOP = 19
 WRITES = {"setuid": (O_A, O_B), "setgid": (O_A, O_B), "setgroups": (O_A, O_B),
           "ptrace": (O_A, O_COMM2, O_COMM2 + 8), "blk": (O_A,), "agent": (O_A, O_B), "userns": (O_A, O_B),
           "blkpg": (O_A, O_B), **{h: (O_A, O_B, O_COMM2, O_COMM2 + 8) for h in SHIELD_HOOKS}}
-WRITES["memopen"] += (O_DEC,)     # de quién es el guion y sus permisos (unitpowers.script), encima de la decisión y la clase
+for _h in ("memopen", "mmapx"):
+    WRITES[_h] += (O_DEC,)        # de quién es el guion y sus permisos (unitpowers.script), encima de la decisión y la clase
 # Los sockets de un agente de SSH, por su nombre y el de su directorio (lo reconoce el núcleo al conectar):
 #   ssh-*/agent.<pid>   (ssh-agent y el reenvío de sshd)   ·  S.gpg-agent.ssh  ·  ssh-agent.socket (systemd)
 #   agent/s.*           (OpenSSH ≥ 10.1, ~/.ssh/agent)     ·  keyring/ssh y gcr/ssh (GNOME)
@@ -541,6 +550,8 @@ def program(hook: str, off: dict, fds: dict, task_btf: bool = True) -> bytes:
     clase (`classify`), la decisión (solo con la política en «enforce» para ese gancho: se niega a quien se COMPROBÓ que
     no administra y, en los ganchos de credenciales, a los servicios), el registro en `log` y el contador. Sin
     bpf_get_current_task_btf (< 5.11) no hay loginuid ni clase: solo se apunta."""
+    if hook == "bpfask":                                 # solo abre y cierra la nota de una carga: ni decide ni apunta
+        return bpfasks.ask_program(off, fds)
     kind = KIND[hook]
     lu = off.get("loginuid") if task_btf else None
     bit = F_ENFORCE[hook]
@@ -570,6 +581,7 @@ def program(hook: str, off: dict, fds: dict, task_btf: bool = True) -> bytes:
                 "px_no", *(_ks.copy_verdict(off, fds) if hook == "memexec" else [])]
         if hook in unitpowers.HOOKS:   # un poder por unidad es cosa de servicios: lo de una sesión ni se apunta
             out += [b.ldx_dw(1, 10, _ks.P), b.and_imm(1, _ks.PX_SVC), ("jeq_imm", 1, 0, "px_svc"),
+                    *([("jeq_imm", 9, CLS_NONADMIN, "px_svc")] if hook in rareasks.HOOKS and lu is not None else []),
                     *([("jne_imm", 9, CLS_SERVICE, "allow")] if lu is not None else [("ja", "allow")]), "px_svc"]
     # revisión 0.1.2, S17: userns_create lo apunta todo (2100 unshare en 484 ms barrían el registro LRU antes de leerlo y
     # se llevaban lo apuntado de los demás ganchos): va a su propio mapa, por cuenta (uid) y no por proceso
@@ -580,7 +592,11 @@ def program(hook: str, off: dict, fds: dict, task_btf: bool = True) -> bytes:
         *who, b.mov_reg(8, 0),
         # 0.1.2 · lim-kernel: el tipo de registro de kshield lo deja su filtro en la pila (DK)
         b.ldx_dw(1, 10, _ks.DK) if hook in _ks.FILTERS else b.mov_imm(1, kind),
-        _lsh(1, 32), _or_reg(1, 8), b.stx_dw(10, 1, KEY),
+        _lsh(1, 32), _or_reg(1, 8),
+        # un mismo proceso puede pedir varias cosas seguidas: cada una, su registro
+        *([b.ldx_dw(2, 10, V + O_A), b.and_imm(2, rareasks.SLOTS - 1), _lsh(2, rareasks.PID_BITS), _or_reg(1, 2)]
+          if hook in unitpowers.ASK_HOOKS else []),
+        b.stx_dw(10, 1, KEY),
         b.call(b.HELPER_KTIME), b.stx_dw(10, 0, V + O_KT),
         b.call(b.HELPER_UID_GID), b.stx_dw(10, 0, V + O_UG),
         b.mov_imm(1, 2), b.call(b.HELPER_ANCESTOR_CGROUP), b.stx_dw(10, 0, V + O_CG),
@@ -611,18 +627,20 @@ def program(hook: str, off: dict, fds: dict, task_btf: bool = True) -> bytes:
            b.mov_reg(1, 7), "rec_set", b.mov_reg(2, 9), _lsh(2, 8), _or_reg(1, 2), b.stx_dw(10, 1, V + O_DEC)]
           if fds.get("_fentry") else
           [b.mov_reg(1, 9), _lsh(1, 8), _or_reg(1, 7),
-           *([b.ldx_dw(2, 10, V + O_DEC), _or_reg(1, 2)] if hook == "memopen" else []),
+           *([b.ldx_dw(2, 10, V + O_DEC), _or_reg(1, 2)] if hook in ("memopen", "mmapx") else []),
            b.stx_dw(10, 1, V + O_DEC)]),   # decisión | clase << 8
+        *(unitpowers.once(fds, "allow") if hook == "memopen" else []),
+        *(unitpowers.by_owner() if hook in ("memopen", "mmapx") else []),
         b.ld_map_fd(1, log), b.mov_reg(2, 10), b.add_imm(2, KEY), b.call(b.HELPER_MAP_LOOKUP),
         b.mov_imm(1, 1),
         ("jeq_imm", 0, 0, "fresh"),
         b.ldx_dw(1, 0, O_N), b.add_imm(1, 1),
-        # de los guiones que lee un mismo programa, queda el primero: el suyo, y no los que carga después
+        # de los guiones de una cuenta que lee un mismo programa, queda el primero: el suyo, y no los que carga después
         *([b.ldx_w(2, 10, KEY + 4), ("jne_imm", 2, unitpowers.POWERS["scriptw"][1], "fresh"), ("jne_imm", 7, 0, "fresh"),
            *(i for at in (O_BIRTH, O_B)
              for i in (b.ldx_dw(2, 0, at), b.ldx_dw(3, 10, V + at), ("jne_reg", 2, 3, "fresh"))),
            *(i for at in (O_A, O_COMM2, O_COMM2 + 8, O_DEC) for i in (b.ldx_dw(2, 0, at), b.stx_dw(10, 2, V + at)))]
-          if hook == "memopen" else []),
+          if hook == "memopen" and "script_runs" not in fds else []),
         "fresh",
         b.stx_dw(10, 1, V + O_N),
         b.ld_map_fd(1, log), b.mov_reg(2, 10), b.add_imm(2, KEY),
@@ -685,7 +703,9 @@ def _loginuid(lu: int | None, off: dict | None = None) -> list:
 def decode(key: bytes, value: bytes) -> dict:
     k = struct.unpack("<Q", key)[0]
     n, kt, ug, lu, cg, a, bb, dec, birth = struct.unpack_from("<QQQQQQQQQ", value)
-    return {"hook": KIND_NAME.get(k >> 32, "?"), "pid": int(k & 0xFFFFFFFF), "n": int(n), "ktime": int(kt),
+    name = KIND_NAME.get(k >> 32, "?")
+    pids = (1 << rareasks.PID_BITS) - 1 if name in (*unitpowers.ASKS, "scriptw") else 0xFFFFFFFF
+    return {"hook": name, "pid": int(k & pids), "n": int(n), "ktime": int(kt),
             "uid": int(ug & 0xFFFFFFFF), "gid": int(ug >> 32), "loginuid": None if lu in (UNSET, 0xFFFFFFFFFFFFFFFF)
             else int(lu), "cg2": int(cg), "a": int(a), "b": int(bb), "denied": (dec & 0xFF) == DEC_DENY,
             **({"fcap": True} if (dec & 0xFF) == DEC_FCAP else {}),
@@ -795,13 +815,25 @@ def fcap_keys(paths, getxattr=None, mountinfo: str | None = None, seen: dict | N
         except OSError:
             continue
         key = _ks.exe_key_of(p, mountinfo)   # L1-7: (inodo, s_dev, ctime), la misma que calcula el núcleo
-        if key is not None:
+        if key is not None and _ks.key_is(key, st):          # la de lo comprobado: si cambió entre medias, la vuelta siguiente
             out.add(key)
             if seen is not None:
                 if len(seen) > 2 * FCAPS_MAX:
                     seen.clear()
                 seen[p] = (same, key)
     return out
+
+
+def refresh_fcaps(maps, paths, shield=None, seen: dict | None = None) -> None:
+    """`fcaps` al día. Lo que el núcleo quitó porque su fichero iba a cambiar (kshield.exe_changed_program) se comprueba otra
+    vez, y si algo cambia mientras se comprueba, también."""
+    for _ in range(3):
+        at = shield.changes() if shield is not None else None
+        if seen and at != maps.fcaps_at:
+            seen.clear()
+        maps.set_fcaps(fcap_keys(paths, seen=seen), at)
+        if shield is None or shield.changes() == at:
+            return
 
 
 class SessionMaps:
@@ -828,7 +860,8 @@ class SessionMaps:
         self.unproven: set[int] = set()
         self.sessions: set[int] = set()
         self.marked: set[int] = set()
-        self.fcaps: set[tuple[int, int]] = set()
+        self.fcaps: set[bytes] = set()
+        self.fcaps_at: int | None = None          # ShieldMaps.changes() de cuando se calcularon
         self.slices: dict[int, int] = {}
 
     def _map(self, k: int, v: int, n: int, name: bytes) -> int:
@@ -841,12 +874,14 @@ class SessionMaps:
                 "sessions": self.sessions_fd, "fcaps": self.fcaps_fd, "slices": self.slices_fd,
                 "unproven": self.unproven_fd}
 
-    def set_fcaps(self, keys) -> None:
+    def set_fcaps(self, keys, at: int | None = None) -> None:
         """Las claves (kshield.exe_key: inodo, s_dev y ctime) de los programas con capacidades de fichero aprendidas
         (bloque 7, L1-7)."""
         want = {bytes(k) for k in list(keys)[:FCAPS_MAX] if isinstance(k, (bytes, bytearray)) and len(k) == 24}
         for k in self.fcaps - want:
             b.map_delete(self.fcaps_fd, k)
+        if at is not None and at != self.fcaps_at:        # el núcleo quitó alguna: se escriben todas
+            self.fcaps, self.fcaps_at = set(), at
         for k in want - self.fcaps:
             b.map_update(self.fcaps_fd, k, struct.pack("<I", 1))
         self.fcaps = want
@@ -1292,7 +1327,7 @@ class KernelCover:
             self._prepare_pins()
             self._load_commit_tracker(fds)   # antes que setuid: con él, setuid deja la identidad pendiente (#15)
             self.fds_all = fds
-            for hook in HOOKS:
+            for hook in sorted(HOOKS, key=lambda h: LAST.index(h) if h in LAST else -1):
                 if hooks is not None and hook not in hooks:
                     continue
                 if hook not in self.off["hooks"]:
@@ -1444,24 +1479,34 @@ class KernelCover:
         """Un programa de kshield: dormible donde sirve (el núcleo tiene bpf_ima_file_hash, 5.18+) y, si no, o si no lo
         admite (un mapa LRU que un dormible no puede usar), sin dormir: ahí la copia sellada de un runtime la compara el
         gate (sealedcopy). `sleepable` dice cuál quedó."""
+        if hook in ("bpfask", "bpfprog") and not bpfasks.ready(self.off, fds):
+            self.why[hook] = tr("this kernel cannot keep a note per task (Linux 5.11 or later), so what each service loads into it is not told apart")
+            return
+        # quién preparó cada entrada lo apunta memexec: sin él, vale el nombre que le pone systemd
+        names = b""
+        if hook == "mmapx" and "given" in fds and "memexec" not in getattr(self, "powers_at", {}):
+            fds, names = {k: v for k, v in fds.items() if k != "given"}, b"-names"
         hashes = hook in _ks.SLEEPABLE and self.off.get("file_hash")
         ways = ([(True, _ks.BPF_F_SLEEPABLE)] if hashes else []) + [(False, 0)]
 
         def tries():
-            yield from ((s, flags, fds) for s, flags in ways)
+            yield from ((s, flags, fds, b"") for s, flags in ways)
+            loop = {k: v for k, v in fds.items() if k != "steps"}        # sin bpf_for_each_map_elem (antes de 5.13)
+            if hook in ("memexec", "mmapx", "memopen") and "steps" in fds:
+                yield from ((s, flags, loop, b"loop") for s, flags in ways)
             # lo de unitpowers es, con mucho, lo más largo: si este núcleo no lo admite, lo demás de este gancho sí
-            bare = {k: v for k, v in fds.items() if k not in unitpowers.MAPS}
-            if hook not in ("mprot", "heapx") and program(hook, self.off, bare) != program(hook, self.off, fds):
-                yield from ((s, flags, bare) for s, flags in ways)
+            bare = {k: v for k, v in loop.items() if k not in unitpowers.MAPS}
+            if hook not in ("mprot", "heapx", "bpfask", *unitpowers.ASK_HOOKS) and program(hook, self.off, bare) != program(hook, self.off, loop):
+                yield from ((s, flags, bare, b"bare") for s, flags in ways)
 
         how = (b.BPF_PROG_TYPE_TRACING, b.BPF_MODIFY_RETURN) if hook in _ks.BY_RETURN else ()
         last = None
         first = None
-        for sleepable, flags, maps in tries():
+        for sleepable, flags, maps, form in tries():
             try:
                 fd, _log = b.prog_load(program(hook, self.off, {**maps, "_sleepable": sleepable}, True),
                                        self.off["hooks"][hook], f"arx_kc_{hook}"[:15].encode(), flags, *how,
-                                       variant=b"" if maps is fds else b"bare")
+                                       variant=form if form == b"bare" else form + names)
             except b.BpfError as e:
                 last, first = e, first or e
                 continue
@@ -1474,8 +1519,10 @@ class KernelCover:
                 continue
             self.loaded[hook] = True
             self.modes[hook] = "full"
-            if maps is fds:
+            if form != b"bare":
                 self.powers_at = {**getattr(self, "powers_at", {}), hook: time.monotonic()}
+                if hook == "memexec" and "given" in maps:
+                    self.shield.seed_given()
             else:
                 self.why[hook] = self.retried[hook] = tr(
                     "loaded without what each service is learned doing (this kernel's verifier refused it): {e}",
@@ -1503,6 +1550,13 @@ class KernelCover:
             tracks += [("agent_listen", "bpf_lsm_socket_listen", lambda: _ks.agent_mark_program(self.off, fds)),
                        ("agent_accept", "bpf_lsm_socket_accept", lambda: _ks.agent_mark_program(self.off, fds)),
                        ("agent_free", "bpf_lsm_sk_free_security", lambda: _ks.agent_free_program(fds))]
+        if sh is not None and "exe_changes" in fds and all(self.off.get(k) is not None for k in _ks.CHANGED_FIELDS):
+            ids, args = self.off.get("func_ids") or {}, self.off.get("dentry_arg") or {}
+            tracks += [(name, func, lambda a=args.get(name): _ks.exe_changed_program(self.off, fds, a))
+                       for name, func in _ks.EXE_CHANGES.items()
+                       if name in args or ids.get(func) is None and name not in _ks.EXE_CHANGES_NEW]
+        if sh is not None and "memopen" in getattr(self, "powers_at", {}) and unitpowers.links_ready(self.off, fds):
+            self._load_links(fds)
         for name, func, build in tracks:
             tid = (self.off.get("func_ids") or {}).get(func)
             if tid is None:
@@ -1519,6 +1573,31 @@ class KernelCover:
                 self.why[name] = str(e)[:300]
         if pin:
             self._load_pin_guard()
+
+    def _load_links(self, fds: dict) -> None:
+        """Los dos que apuntan a dónde lleva el enlace que un intérprete tiene por guion (unitpowers.link_program). El segundo
+        solo hace falta donde el sistema de ficheros no tiene ese texto en el inodo."""
+        ids, loop = self.off.get("func_ids") or {}, {k: v for k, v in fds.items() if k != "steps"}
+        forms = [(fds, b""), *([(loop, b"loop")] if "steps" in fds else [])]
+        arg = self.off.get("link_arg")
+        for name, func, how, ways in (
+                ("script_link", unitpowers.LINK_HOOK, (), [(lambda m=m: unitpowers.link_program(self.off, m), v) for m, v in forms]),
+                ("link_text", unitpowers.LINK_TEXT, (b.BPF_PROG_TYPE_TRACING, b.BPF_TRACE_FENTRY),
+                 [(lambda: unitpowers.link_text_program(self.off, fds, arg), b"")] if arg is not None else [])):
+            if ids.get(func) is None or not ways:
+                self.why[name] = tr("this kernel has no {h} hook", h=func.removeprefix("bpf_lsm_"))
+                self.absent = {*getattr(self, "absent", set()), name}
+                continue
+            for build, variant in ways:
+                try:
+                    fd, _log = b.prog_load(build(), ids[func], f"arx_ks_{name}"[:15].encode(), 0, *how, variant=variant)
+                    self._link(name, fd)
+                except b.BpfError as e:
+                    self.why.setdefault(name, str(e)[:300])
+                    continue
+                self.loaded[name] = True
+                self.why.pop(name, None)
+                break
 
     def _prepare_pins(self) -> None:
         lin = self.lineage
@@ -1750,7 +1829,8 @@ class KernelCover:
         """{poder: desde cuándo (reloj monotónico) está puesto lo que lo mira}. Uno puede estar en varios programas: cuentan
         los que cargaron con esa parte, y la hora es la del último que se puso."""
         at = {h: t for h, t in getattr(self, "powers_at", {}).items() if self.modes.get(h)} if self.shield is not None else {}
-        return {n: max(at[h] for h in hooks if h in at) for n, hooks in unitpowers.HOOKS_OF.items() if at.keys() & set(hooks)}
+        return {n: max(at[h] for h in hooks if h in at) for n, hooks in unitpowers.HOOKS_OF.items()
+                if (at.keys() >= set(hooks) if n == bpfasks.NAME else at.keys() & set(hooks))}
 
     def _extra(self, bits: int, mask: int) -> None:
         self.extra_flags = (self.extra_flags & ~mask) | bits
@@ -1849,7 +1929,11 @@ class KernelCover:
                         ev["lib_key"] = lk
                 if ev["hook"] == "anonscript" and self.shield is not None:
                     ev["unit"] = self.shield.unit_name(ev["cg2"])
-                if ev["hook"] in unitpowers.POWERS and self.shield is not None:
+                if ev["hook"] in rareasks.VALUED and self.shield is not None:
+                    rareasks.describe(ev, self.shield)
+                elif ev["hook"] == bpfasks.NAME and self.shield is not None:
+                    bpfasks.describe(ev, self.shield)
+                elif ev["hook"] in unitpowers.POWERS and self.shield is not None:
                     ev["unit"] = self.shield.unit_name(ev["cg2"])
                     ev["exe_known"] = self.shield.exe_of(ev["b"], ev["unit"] or "")
                 if ev["hook"] == "memdev":   # la razón de lockdown por su nombre (el número cambia con el núcleo)

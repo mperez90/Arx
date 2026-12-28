@@ -341,15 +341,15 @@ class WhatTheGateReadsAgain(unittest.TestCase):
             with open(p, "w"):
                 pass
         sh = kshield.ShieldMaps.__new__(kshield.ShieldMaps)
-        sh.hashes, sh.learned_rt = set(), {}
-        kept = {}
+        sh.hashes, sh.learned_rt, sh.exempt = set(), {}, {}
+        kept, mark = {}, kshield.runtime_mark
         for name in ("exempt", "hashes", "swapdevs", "arxid"):
             setattr(sh, f"set_{name}", lambda v, name=name: kept.__setitem__(name, v))
         mounts = f"1 0 0:31 / / rw - x x rw\nmal\n3 1 0:x / {d} rw - x x rw\n2 1 0:45 / {d} rw - x x rw\n"
         with mock.patch.object(kguard, "own_mountinfo", return_value=mounts) as read, mock.patch.object(kshield, "_comms", return_value={}) as walk, \
                 mock.patch.object(kshield, "find_tools", lambda names: [p for p in tools if os.path.basename(p) in names]), \
                 mock.patch.object(kshield, "verified_files", frozenset), mock.patch.object(kshield, "RUNTIME_GLOBS", ()), \
-                mock.patch.object(kshield, "RUNTIME_CONFIGS", ()), mock.patch.object(kshield, "runtime_hashes", lambda paths: set(paths)), \
+                mock.patch.object(kshield, "RUNTIME_CONFIGS", ()), mock.patch.object(kshield, "runtime_mark", lambda p: (*mark(p)[:4], {p})), \
                 mock.patch.object(kshield, "swap_devices", set), mock.patch.object(kshield, "arx_ids", set), \
                 mock.patch.object(kshield.unitpowers, "interpreters", dict):
             self.assertEqual(sorted(sh.refresh()), sorted(tools))
@@ -370,7 +370,7 @@ class WhatTheGateReadsAgain(unittest.TestCase):
         def keys(seen, now=far):
             with mock.patch.object(statsig, "_clock", lambda: now), mock.patch.object(kguard, "own_mountinfo", return_value=""), \
                     mock.patch.object(kshield, "exe_key_of", lambda p, mountinfo=None: b"k" * 24), \
-                    mock.patch.object(kguard, "FCAPS_MAX", 2):
+                    mock.patch.object(kshield, "key_is", lambda key, st: True), mock.patch.object(kguard, "FCAPS_MAX", 2):
                 return kguard.fcap_keys([true, "/no/such"], getxattr=lambda p, name: asked.append(p) or setid, seen=seen)
         seen: dict = {}
         self.assertEqual([keys(seen), keys(seen), len(asked)], [{b"k" * 24}, {b"k" * 24}, 1])

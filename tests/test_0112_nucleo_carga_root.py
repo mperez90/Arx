@@ -709,6 +709,7 @@ class EveryProgram(unittest.TestCase):
                 "arx_scr_free", "arx_uh_fork", "arx_uh_exec", "arx_uh_free",
                 *(f"arx_{n}" for n in unitchain.LINKS), *hooks, "arx_ks_trk_exec", "arx_ks_trk_setuid",
                 "arx_ks_trkcomm", "arx_ks_agent_listen", "arx_ks_agent_accept", "arx_ks_agent_free",
+                "arx_ks_exe_attr", "arx_ks_exe_xattr", "arx_ks_exe_rmxatt", "arx_ks_script_l", "arx_ks_link_tex",
                 *(f"arx_ks_{n}" for n in kshield.PIN_GUARD)]
         with open(bpflsm.BTF_PATH, "rb") as f:
             hashes = "BPF_FUNC_ima_file_hash" in kshield.enum_values(bpflsm.BTF(f.read()), "bpf_func_id")

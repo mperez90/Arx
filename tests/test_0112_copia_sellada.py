@@ -239,7 +239,7 @@ class WhoAsks(unittest.TestCase):
     def test_it_is_only_part_of_memexec(self):
         for hook in kguard.SHIELD_HOOKS:
             fds = {**dict.fromkeys(("seq", "log", "nonadmins", "sessions", "slices", "admins", "marked", "credexp",
-                                    "shield_state"), 9), **FDS}
+                                    "shield_state", "tasknote", "powers", "unit_names", "aliases"), 9), **FDS}
             code = kguard.program(hook, OFF, fds)
             self.assertEqual(struct.pack("<BBhi", 0x85, 0, 0, kshield.HELPER_RINGBUF_OUTPUT) in
                              [code[i:i + 8] for i in range(0, len(code), 8)], hook == "memexec", hook)

@@ -22,7 +22,8 @@ sys.path.insert(0, os.path.dirname(__file__))
 
 from arx.modules import (bindtrace, bpfgrant, bpflsm, bpflsm_hist, coreguard, cryptprobe, dnsasked, doctor, execscript,  # noqa: E402
                          kbrake, keepguard, kguard, kshield, landtrace, modguard, origin, ownmark, piprun, procguard, readerlog, resumeguard,
-                         rushguard, sealedcopy, selfprotect, smbprobe, sysctlguard, tpmlock, unitchain, unithome, webopen)
+                         rushguard, sealedcopy, selfprotect, smbprobe, sysctlguard, tpmlock, unitchain, unithome, unitpowers,
+                         webopen)
 from test_0112_lim_kernel import OFF  # noqa: E402
 
 
@@ -40,7 +41,7 @@ def cfg_problems(code: bytes) -> list[str]:
         imm = struct.unpack_from("<i", code, 8 * i + 4)[0]
         cls = op & 0x07
         if op == 0x18:                                   # ld_imm64: dos huecos
-            succ[i] = [i + 2]
+            succ[i] = [i + 2] + ([i + 1 + imm] if code[8 * i + 1] >> 4 == 4 else [])     # la función que se pasa a otra
             i += 2
             continue
         if cls in (0x05, 0x06):                          # JMP, JMP32
@@ -227,6 +228,11 @@ def sweep(check=None, extra: dict | None = None) -> tuple[list, list]:
         if shield:
             run(f"agent_mark [{name}]", lambda f=fds: kshield.agent_mark_program(O, f))
             run(f"agent_free [{name}]", lambda f=fds: kshield.agent_free_program(f))
+            for off_label, off in (("off", O), ("todo", FO)):
+                run(f"exe_changed [{name}] {off_label}", lambda f=fds, o=off: kshield.exe_changed_program(o, f, 1))
+                if unitpowers.links_ready(off, fds):
+                    run(f"script_link [{name}] {off_label}", lambda f=fds, o=off: unitpowers.link_program(o, f))
+                    run(f"link_text [{name}] {off_label}", lambda f=fds, o=off: unitpowers.link_text_program(o, f, 2))
     run("track_commit", lambda: kshield.track_commit_program({"credexp": 9, "pending": 10}))
     for vname, (_func, kind, arg) in kshield.VALUABLE_HOOKS.items():
         for fds in ({"vtrees": 3, "vstate": 4, "vcount": 5, "vbraked": 6, "arxid": 7, "exempt": 8, "vcreated": 9, "vwritten": 10, "vdir": 11, "vwin": 12, "vout": 13, "vcquota": 14, "vsb": 15, "vanc": 16, "vstop": 17, "vtbudget": 18, "vabudget": 19, "vtotal": 20, "vwinused": 21},

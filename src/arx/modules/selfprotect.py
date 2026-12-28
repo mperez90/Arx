@@ -4873,6 +4873,12 @@ TREE_ALLOW_NS = 5_000_000_000   # árboles de Arx: lo que dura la autorización 
 FCAPS_STATE = "kcover-fcaps.json"
 WAITING_AGAIN_S = 10.0        # lo que esperaba a los árboles y no se pudo escribir (_write_waiting): cada cuánto se repite
 RUNTIMES_STATE = "kshield-runtimes.json"   # verificación de dd5b203: los runtimes aprendidos por self_clone
+
+
+def _runtimes_state(shield) -> dict:
+    """Lo que se guarda en RUNTIMES_STATE: los aprendidos y cómo era cada runtime la primera vez."""
+    seen = shield.first_seen
+    return {"runtimes": dict(shield.learned_rt), **({"seen": dict(seen)} if isinstance(seen, dict) and seen else {})}
 KEXEC_LEFT_S = 900.0        # pasado esto, lo que dijo el gate de un kernel que quedó cargado ya no manda descargarlo
 RESUMED_S = 1.0             # lo que el servidor tiene que haber dormido para que la ventana de módulos se cierre al volver
 CRASH_GONE_S = 5.0          # lo que se espera, con el kernel de volcado descargado, a que se cargue otra vez
@@ -10374,6 +10380,7 @@ class Keeper:
     def _learn_self_clones(self, kc, events) -> None:
         """Revisión de L1 (#3): un memfd negado que era la copia sellada de sí mismo de un runtime que Arx no conocía (un
         runc con otra ruta u otro nombre): su resumen entra en `hashes` y la próxima vez pasa. Se dice."""
+        from arx.modules import kshield
         shield = getattr(kc, "shield", None)
         if shield is None:
             return
@@ -10387,11 +10394,16 @@ class Keeper:
                 shield.add_hash(digest)   # el hallazgo (bajo) sale del propio registro (kshield.findings_for)
                 # verificación de dd5b203: y su programa, por su clave (vale sin bpf_ima_file_hash, y tras reiniciar el
                 # gate: se guarda en su estado)
-                if isinstance(ev.get("self_clone_exe"), str) and shield.learn_runtime(ev["self_clone_exe"]):
-                    learned = True
+                exe = ev.get("self_clone_exe")
+                if isinstance(exe, str):
+                    at = kshield.rewritten_at(shield, exe)
+                    if at is not None:
+                        ev["self_clone_rewritten"] = at
+                    if shield.learn_runtime(exe):
+                        learned = True
         if learned:
             try:
-                self._put_state(RUNTIMES_STATE, lambda: {"runtimes": dict(shield.learned_rt)})
+                self._put_state(RUNTIMES_STATE, lambda: _runtimes_state(shield))
             except OSError:
                 pass
             self._shield_refresh()
@@ -10760,6 +10772,7 @@ class Keeper:
                 self.events.append({"at": time.time(), "action": "self_kcover_config_refused", "want": mode})
             mode = prev
         self.kc_mode = mode
+        self._sync_rare_locked(st.get("rare", True))
         if mode == "off":
             if self.kc is not None:
                 kc, self.kc = self.kc, None
@@ -10837,6 +10850,17 @@ class Keeper:
 
     POWERS_S = 1.0
 
+    def _sync_rare_locked(self, refuse: bool) -> None:
+        """`kernel.autoload`: ¿se niega lo que nadie pedía aquí al núcleo, o solo se apunta? Aflojarlo pide la misma ventana."""
+        prev = getattr(self, "kc_rare", None)
+        if prev and not refuse and self.mod_unlocked_until <= time.time():
+            with self.lock:
+                self.events.append({"at": time.time(), "action": "self_kcover_config_refused", "want": "autoload=observe"})
+            refuse = True
+        self.kc_rare = refuse
+        if prev is not None and prev != refuse:
+            self._shield_refresh()
+
     def _powers_tick(self) -> None:
         """Lo que un servicio hace por primera vez solo se niega con --enforce, la base madura y ese poder ya aprendido; y
         nunca con una ventana de una cuenta abierta (la de módulos o una de trabajo) ni durante una transacción de paquetes."""
@@ -10860,7 +10884,7 @@ class Keeper:
         kc = self.kc
         if kc is None or getattr(kc, "shield", None) is None:
             return
-        from arx.modules import kshield
+        from arx.modules import kshield, rareasks
         if not getattr(kc.shield, "_rt_loaded", False):
             # verificación de dd5b203: los runtimes aprendidos antes de este arranque (refresh vuelve a comprobar cada
             # uno: el mismo fichero, de root, con su cadena de directorios de root)
@@ -10870,10 +10894,17 @@ class Keeper:
             if isinstance(rt, dict):
                 kc.shield.learned_rt = {str(p): str(k) for p, k in list(rt.items())[:32]
                                         if isinstance(p, str) and isinstance(k, str)}
+            seen = saved.get("seen") if isinstance(saved, dict) else None
+            if isinstance(seen, dict):
+                kc.shield.first_seen = {p: v for p, v in list(seen.items())[:kshield.RUNTIMES_MAX] if isinstance(v, list)
+                                        and [type(x) for x in v] == [int, int, str]}
+        before = kc.shield.first_seen
         try:
             kc.shield.refresh(getattr(self, "shield_learned", None), suid_pairs=getattr(self, "shield_pairs", None),
-                              powers=getattr(self, "shield_powers", None))
+                              powers=rareasks.allowed(getattr(self, "shield_powers", None), getattr(self, "kc_rare", True)))
             kc.set_shield_flags(bool(getattr(self, "shield_strict", False)), kshield.strict_devmem() is False)
+            if kc.shield.first_seen != before:
+                self._put_state(RUNTIMES_STATE, lambda: _runtimes_state(kc.shield))
         except OSError as e:
             self.kc_why = f"{type(e).__name__}: {str(e)[:200]}"
 
@@ -11031,7 +11062,8 @@ class Keeper:
                         # O7: al terminar una transacción de dpkg/rpm, el inodo nuevo de cada fcap entra ya, no a los
                         # 60-90 s del barrido del guardián. L1-7: cada segundo (la clave lleva el ctime: un chmod o un
                         # enlace de root la cambia y, comprobada otra vez la capacidad, vuelve a valer al momento)
-                        maps.set_fcaps(kguard.fcap_keys(self.fcap_paths, seen=self.__dict__.setdefault("_fcap_seen", {})))
+                        kguard.refresh_fcaps(maps, self.fcap_paths, getattr(kc, "shield", None),
+                                             self.__dict__.setdefault("_fcap_seen", {}))
                     # revisión de L1 (#3): las excepciones de kshield, al momento si cambió la base de paquetes o se
                     # actualizó un runtime conocido (antes, hasta 30 s sin poder arrancar contenedores)
                     shield = getattr(kc, "shield", None) if kc is not None else None
@@ -12837,7 +12869,9 @@ class Keeper:
                                   hibernated=req.get("hibernated"), powers=req.get("powers"))
             refused = getattr(self.__dict__.get("kc"), "powers_refused", None)
             since = getattr(self.__dict__.get("kc"), "powers_since", None)
-            reply = {"ok": True, "powers_refused": refused() if callable(refused) else [],
+            from arx.modules import rareasks
+            names = refused() if callable(refused) else []
+            reply = {"ok": True, "powers_refused": rareasks.refused(names, self.__dict__.get("kc_rare", True)),
                      "powers_since": since() if callable(since) else {}}
         elif op == "units_state" and is_service(pid):   # 0.1.2: lo aceptado en la base y lo que trae un .deb comprobado
             from arx.modules import snapwrote
@@ -13049,6 +13083,8 @@ class Keeper:
                      "lineage_pinned": bool(getattr(self.lin, "pinned", False)),
                      "inner_runtimes": [{k: v for k, v in r.items() if k != "key"}
                                         for r in (getattr(getattr(self.kc, "shield", None), "inner", None) or [])][:16],
+                     "rewritten_runtimes": list(getattr(getattr(self.kc, "shield", None), "rewritten", None) or ())[:16],
+                     "unlooked_runtimes": len(getattr(getattr(self.kc, "shield", None), "unlooked", None) or ()),
                      "lineage_continued": bool(getattr(self.kc, "continued", False)) if self.kc is not None else False,
                      "lineage_counters": self._lin_counters(),
                      "kcover_missing": self.kc.missing() if self.kc is not None else {},
