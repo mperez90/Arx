@@ -2275,7 +2275,7 @@ def _may_run_systemctl() -> bool:
     DNS), ni si al otro lado del socket privado de systemd hay otro (systemctl le preguntaría a ese mismo)."""
     from arx import sdbus
     from arx.modules import pkgdb
-    return not pkgdb.NO_PROCESSES and sdbus.foreign() is None
+    return not pkgdb.NO_PROCESSES and sdbus.foreign() is None and not sdbus.unsettled()
 
 
 def _systemd_main(unit: str) -> int | None:

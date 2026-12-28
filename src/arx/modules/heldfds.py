@@ -32,6 +32,7 @@ from arx.modules import fusefence, procguard, rawdisk, vitals
 EVERY_S = 3600.0
 PAUSE_S = 0.001                 # entre un proceso y el siguiente
 MAX_HELD, MAX_TABLES = 32, 64
+KCMP_VM = 1
 KCMP, KCMP_FILES = {"x86_64": 312, "aarch64": 272}, 2
 READ, WRITE, ANY, IOCTL = 1, 2, 3, 4            # IOCTL: abierto solo para eso, ni para leer ni para escribir
 O_PATH_FLAG = 0o10000000        # en fdinfo: un descriptor que no sirve para leer ni para escribir
@@ -149,11 +150,16 @@ def _namespace(proc: str, pid) -> str | None:
         return None
 
 
-def _same_table(a: int, b: int) -> bool | None:
+def same_memory(a: int, b: int) -> bool | None:
+    """¿Son esos dos procesos la misma memoria? (un hijo de vfork o posix_spawn antes de su exec). None: no se sabe."""
+    return _same_table(a, b, KCMP_VM)
+
+
+def _same_table(a: int, b: int, what: int = KCMP_FILES) -> bool | None:
     """¿Usan esos dos hilos la misma tabla de descriptores? None si el núcleo no lo dice (kcmp)."""
     nr = KCMP.get(os.uname().machine)
     try:
-        got = -1 if nr is None else fusefence._libc().syscall(*(ctypes.c_long(x) for x in (nr, a, b, KCMP_FILES, 0, 0)))
+        got = -1 if nr is None else fusefence._libc().syscall(*(ctypes.c_long(x) for x in (nr, a, b, what, 0, 0)))
     except (OSError, AttributeError):
         return None
     return None if got < 0 else got == 0

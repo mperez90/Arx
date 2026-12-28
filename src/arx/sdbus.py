@@ -42,6 +42,7 @@ PRIVATE = "/run/systemd/private"
 TIMEOUT_S = 0.8                # lo que se espera una respuesta en cada intento (la carrera de BEGIN: otro intento)
 DEADLINE_S = 2.5               # lo que puede durar una consulta entera, con sus intentos
 BEGIN_PAUSE_S = 0.02
+HELD_AGAIN_S = (0.01, 0.02, 0.05, 0.1, 0.2)   # las pausas entre miradas a quién más tiene la conexión
 TRIES = 3
 AUTH_MAX = 512
 REPLY_MAX = 1 << 20
@@ -384,7 +385,8 @@ TCP_LISTEN = 10
 DUMP_MAX = 1 << 20                # lo más que se lee de un volcado de sock_diag
 DIAG_TIMEOUT_S = 0.5
 FOREIGN_KEEP_S = 600.0            # lo que cuenta un «no es systemd» para quien decide si puede preguntar de otro modo
-_bus: dict = {"vfs": None, "foreign": None}
+CHANGING_KEEP_S = 5.0
+_bus: dict = {"vfs": None, "foreign": None, "changing": None}
 
 
 def _diag(ino: int, show: int, timeout: float = DIAG_TIMEOUT_S) -> dict[int, bytes] | None:
@@ -559,14 +561,15 @@ def _unique_listener(vfs: tuple[int, int], proc: str = "/proc", timeout: float =
     return len(named) == 1 and named[0] == vfs
 
 
-def _held_elsewhere(ino: int, proc: str = "/proc") -> bool | None:
-    """¿Tiene ese socket algún proceso además de PID 1? (quien contestara en lugar de systemd tendría que tener la
-    conexión para leerla y escribirla). None si algún proceso no se deja leer."""
+def _holders(ino: int, proc: str = "/proc") -> dict[tuple[str, str], bool] | None:
+    """{(pid, arranque): si es hijo de PID 1} de los procesos, además de PID 1, que tienen ese socket. None si algún
+    proceso no se deja leer."""
     want = f"socket:[{ino}]"
     try:
         pids = [p for p in os.listdir(proc) if p.isdigit() and p != "1"]
     except OSError:
         return None
+    out = {}
     for pid in pids:
         try:
             dfd = os.open(f"{proc}/{pid}/fd", os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
@@ -577,17 +580,68 @@ def _held_elsewhere(ino: int, proc: str = "/proc") -> bool | None:
         try:
             for name in os.listdir(dfd):
                 try:
-                    if os.readlink(name, dir_fd=dfd) == want:
-                        return True
+                    if os.readlink(name, dir_fd=dfd) != want:
+                        continue
                 except PermissionError:
                     return None
                 except OSError:
                     continue
+                parent, started = _parent_and_start(pid, proc)
+                out[(pid, started)] = parent in ("1", "")   # sin padre: acabó entre medias
+                break
         except OSError:
             continue
         finally:
             os.close(dfd)
-    return False
+    return out
+
+
+def _parent_and_start(pid: str, proc: str = "/proc") -> tuple[str, str]:
+    try:
+        with open(f"{proc}/{pid}/stat", "rb") as f:
+            rest = f.read(4096).rsplit(b")", 1)[1].split()
+        return rest[1].decode("ascii"), rest[19].decode("ascii")
+    except (OSError, IndexError, ValueError):
+        return "", ""
+
+
+def _is_pid1_itself(pid: str) -> bool:
+    """¿Ese proceso es todavía systemd, con la misma memoria? (el hijo de posix_spawn hasta su exec)."""
+    try:
+        from arx.modules import heldfds
+    except ImportError:
+        return False
+    return heldfds.same_memory(1, int(pid)) is True
+
+
+def _held_elsewhere(ino: int, proc: str = "/proc", deadline: float | None = None) -> bool | None:
+    """¿Tiene ese socket algún proceso además de PID 1? (quien contestara en lugar de systemd tendría que tener la
+    conexión para leerla y escribirla). None si no se pudo saber.
+
+    Cada vez que systemd lanza una unidad, su hijo tiene una copia de todos los descriptores de PID 1 hasta el exec
+    (medido en systemd 257: hasta 3 ms). Por eso lo visto se mira otra vez, con pausas: vale que no lo tenga nadie en
+    una mirada entera, y cuenta quien lo conserve en todas. Si en cada una lo tenía otro hijo de PID 1, no se sabe."""
+    first, others, whole = None, False, False
+    for pause in (0.0, *HELD_AGAIN_S):
+        if pause:
+            if deadline is not None and time.monotonic() + pause >= deadline:
+                break
+            time.sleep(pause)
+        seen = _holders(ino, proc)
+        if seen is None:
+            return None
+        if proc == "/proc":
+            seen = {k: child for k, child in seen.items() if not (child and _is_pid1_itself(k[0]))}
+        if not seen:
+            return False
+        others = others or not all(seen.values())
+        first = set(seen) if first is None else first & set(seen)
+    else:
+        whole = True
+    if others or (first and whole):
+        return True
+    _bus["changing"] = time.monotonic()
+    return None
 
 
 def _owner_ok(st) -> bool:
@@ -648,6 +702,13 @@ def foreign(within: float = FOREIGN_KEEP_S) -> dict | None:
     return dict(f)
 
 
+def unsettled(within: float = CHANGING_KEEP_S) -> bool:
+    """¿Se vio hace nada la conexión en hijos de PID 1, cada vez en otro? No se acusa a nadie, pero lo que contestara
+    `systemctl` por el mismo socket tampoco vale."""
+    at = _bus["changing"]
+    return at is not None and time.monotonic() - at <= within
+
+
 def verified() -> tuple[int, int] | None:
     """La identidad del socket privado comprobada en este proceso (por los descriptores de PID 1)."""
     return _bus["vfs"]
@@ -690,7 +751,7 @@ def _check_peer(s: socket.socket, deadline: float | None = None, proc: str = "/p
             raise Error("unverified")
         if not unique:
             raise _foreign("listener", peer=peer)
-        other = _held_elsewhere(peer, proc)
+        other = _held_elsewhere(peer, proc, deadline)
         if other is None:
             raise Error("unverified")
         if other:

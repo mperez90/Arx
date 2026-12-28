@@ -45,8 +45,8 @@ class _Clean(unittest.TestCase):
         self.addCleanup(gate._rested.clear)
         self.addCleanup(gate._backlog.update, on=None)
         self.addCleanup(config._rest.update, on=False, held=None)
-        self.addCleanup(sdbus._bus.update, vfs=None, foreign=None)
-        sdbus._bus.update(vfs=None, foreign=None)
+        self.addCleanup(sdbus._bus.update, vfs=None, foreign=None, changing=None)
+        sdbus._bus.update(vfs=None, foreign=None, changing=None)
         config._rest["on"] = False
 
 
@@ -155,7 +155,7 @@ class WhoAnswers(_Clean):
                 mock.patch.object(sdbus, "_vfs_of", lambda ino, timeout=0: vfs), \
                 mock.patch.object(sdbus, "_unique_listener", lambda v, proc="/proc", timeout=0:
                                   self.asked.append(v) or unique), \
-                mock.patch.object(sdbus, "_held_elsewhere", lambda ino, proc="/proc": elsewhere), \
+                mock.patch.object(sdbus, "_held_elsewhere", lambda ino, proc="/proc", deadline=None: elsewhere), \
                 mock.patch.object(sdbus, "published", lambda path=None: published):
             return sdbus._check_peer(s)
 
@@ -223,6 +223,45 @@ class WhoAnswers(_Clean):
         self.assertTrue(sdbus._held_elsewhere(42, proc))
         with mock.patch.object(sdbus.os, "readlink", side_effect=PermissionError(13, "denied")):
             self.assertIsNone(sdbus._held_elsewhere(42, proc))
+
+    def held_in_each_look(self, *looks, **kw):
+        """Lo que se decide si cada mirada a los procesos encuentra eso; y las pausas que hizo."""
+        looks, self.pauses = list(looks), []
+        with mock.patch.object(sdbus, "_holders", lambda ino, proc="/proc": looks.pop(0) if looks[1:] else looks[0]), \
+                mock.patch.object(sdbus.time, "sleep", self.pauses.append), \
+                mock.patch.object(sdbus, "_is_pid1_itself", lambda pid: pid == "4194999"):
+            return sdbus._held_elsewhere(42, **kw)
+
+    def test_a_child_of_systemd_before_its_exec_does_not_count(self):
+        """El hijo que lanza una unidad tiene los descriptores de PID 1 hasta el exec."""
+        child, stays = {("4195000", "7"): True}, {("4195001", "7"): False}
+        self.assertIs(self.held_in_each_look({}), False)
+        self.assertEqual(self.pauses, [])
+        self.assertIs(self.held_in_each_look(child, {}), False)
+        self.assertEqual(self.pauses, [sdbus.HELD_AGAIN_S[0]])
+        self.assertIs(self.held_in_each_look({("4194999", "7"): True}), False, "aún es systemd: la misma memoria")
+        self.assertEqual(self.pauses, [])
+        self.assertIsNone(self.held_in_each_look(child, None))
+        self.assertIsNone(self.held_in_each_look(*({(str(4195000 + n), "7"): True} for n in range(9))),
+                          "cada vez otro hijo de PID 1: no se sabe")
+        self.assertFalse(selfprotect._may_run_systemctl())    # systemctl preguntaría por el mismo socket
+        sdbus._bus["changing"] -= sdbus.CHANGING_KEEP_S + 1
+        self.assertFalse(sdbus.unsettled())
+        self.assertTrue(selfprotect._may_run_systemctl())
+        for looks in ((child,), (stays,), (stays, {("4195002", "7"): False}, {("4195003", "7"): True})):
+            self.assertIs(self.held_in_each_look(*looks), True, looks)
+            self.assertEqual(self.pauses, list(sdbus.HELD_AGAIN_S))
+        self.assertIs(self.held_in_each_look(child, {}, deadline=time.monotonic()), None, "sin tiempo para otra mirada")
+        self.assertEqual(self.pauses, [])
+
+    def test_whose_child_holds_the_connection(self):
+        proc = os.path.join(self.d, "proc")
+        for pid, parent in (("300", "1"), ("301", "300")):
+            os.makedirs(os.path.join(proc, pid, "fd"))
+            os.symlink("socket:[42]", os.path.join(proc, pid, "fd", "5"))
+            with open(os.path.join(proc, pid, "stat"), "w", encoding="ascii") as f:
+                f.write(f"{pid} (a) b) S {parent} " + " ".join(str(n) for n in range(5, 40)))
+        self.assertEqual(sdbus._holders(42, proc), {("300", "22"): True, ("301", "22"): False})
 
     def test_a_socket_that_is_not_pid_1s_is_not_systemd(self):
         with self.assertRaises(sdbus.Foreign):
