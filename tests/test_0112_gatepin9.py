@@ -423,12 +423,41 @@ class EarlierProgramsAreKnown(unittest.TestCase):
         from arx.modules import bpflsm_hist as h
         noting = {link for hook, link, build, _n in bpflsm.SEC_PROGRAMS
                   if hook not in bpflsm.KEEP_HOOKS       # los de keepguard son del esquema 13
-                  and build(h.DIGEST_OFF, h.DIGEST_MAPS) != bpflsm.one_target()(build)(h.DIGEST_OFF, h.DIGEST_MAPS)}
+                  and build(h.WHOLE_OFF, h.WHOLE_MAPS) != bpflsm.one_target()(build)(h.WHOLE_OFF, h.WHOLE_MAPS)}
         self.assertEqual(noting, set(h.SCHEMA_11))
         for link, digest in h.SCHEMA_11.items():
             [build] = h.schema_11(link)
             self.assertIn(build, bpflsm.old_builds(link), link)
-            self.assertEqual(hashlib.sha1(build(h.DIGEST_OFF, h.DIGEST_MAPS)).hexdigest()[:8], digest, link)
+            self.assertEqual(hashlib.sha1(build(h.WHOLE_OFF, h.WHOLE_MAPS)).hexdigest()[:8], digest, link)
+
+    # 0.1.3rc1 tal como salió: sus mapas, un núcleo 6.8, y el resumen de cada programa sacado de su propio código. No se
+    # recalculan con el de ahora: cada versión que salga deja aquí los suyos
+    RC1_MAPS = {n: 3 + i for i, n in enumerate(("who", "files", "pins", "ids", "occupied", "tries", "episode", "anchors",
+                                                "knobs", "judged", "lead", "gone", "progs"))}
+    RC1_OFF = {"a_dst": 128, "a_id": 32, "d_inode": 48, "d_name": 32, "d_parent": 24, "f_inode": 168, "group_leader": 1656,
+               "i_generation": 592, "i_ino": 80, "i_sb": 56, "m_group": 312, "m_id": 300, "m_mnt": 32, "m_parent": 16,
+               "map_id": 52, "mnt_sb": 8, "p_aux": 56, "p_dentry": 8, "p_insns": 72, "p_len": 12, "p_type": 4, "pid": 1592,
+               "qstr_name": 8, "s_dev": 16, "s_magic": 96, "start": 1944, "tgid": 1596}
+    RC1 = {"l_open": "2eaac7e8", "l_unlink": "aef86b92", "l_rename": "8ea2bad6", "l_umount": "6b8f9dd4",
+           "l_map": "0ea03fa7", "l_kill": "1e6af2bc", "l_ptrace": "c04a31a6", "l_ioctl": "2eaac7e8", "l_lock": "2eaac7e8",
+           "l_ioctl32": "2eaac7e8", "l_bpf": "ed8ef969", "l_prog": "67960eff", "l_rmdir": "aef86b92",
+           "l_mkdir": "6319ba9b", "l_symlink": "6319ba9b", "l_create": "6319ba9b", "l_link": "a55d3655",
+           "l_renin": "37d75208", "l_mount": "b04f0272", "l_mvmount": "b04f0272", "l_free": "29e05ae8"}
+
+    def test_every_program_of_013rc1_is_known(self):
+        import hashlib
+        builds = {link: build for _hook, link, build, _n in bpflsm.SEC_PROGRAMS}
+        for link, digest in self.RC1.items():
+            known = {hashlib.sha1(b(self.RC1_OFF, self.RC1_MAPS)).hexdigest()[:8]
+                     for b in (builds[link], *bpflsm.old_builds(link))}
+            self.assertIn(digest, known, link)
+
+    def test_with_every_map_none_is_the_empty_program(self):
+        """Con lo que miran al completo, ninguno de los que se comparan aquí es el que solo deja pasar."""
+        from arx.modules import bpflsm_hist as h
+        empty = bpflsm.assemble([bpflsm.mov_imm(0, 0), bpflsm.exit_()])
+        for link in h.SCHEMA_11:
+            self.assertNotEqual(h.schema_11(link)[0](h.WHOLE_OFF, h.WHOLE_MAPS), empty, link)
 
     def test_the_links_know_them(self):
         from arx.modules import bpflsm_hist as h
@@ -438,11 +467,11 @@ class EarlierProgramsAreKnown(unittest.TestCase):
         self.assertIn(h._v_open_c5c46f5e, bpflsm.old_builds("l_open"), "y el de release")
         for link in ("l_open", "l_ioctl", "l_ioctl32", "l_lock"):
             self.assertIn(h._v_open_4ff3c0ec, bpflsm.old_builds(link), "el de 0.1.3rc1")
-        off = {**h.DIGEST_OFF, "s_magic": 20, "d_name": 21, "qstr_name": 22, "p_dentry": 23, "d_parent": 24, "pid": 25,
+        off = {**h.WHOLE_OFF, "s_magic": 20, "d_name": 21, "qstr_name": 22, "p_dentry": 23, "d_parent": 24, "pid": 25,
                "real_parent": 26, "f_path": 27, "f_mode": 28, "ia_valid": 29, "setattr_dentry": 1,
                "m_mnt": 30, "m_id": 31, "m_group": 32, "m_parent": 33,
                "d_sb": 34, "s_root": 35, "i_mode": 36, "btrfs": {"btrfs_root": 1, "btrfs_vfs_inode": 2, "btrfs_anon_dev": 3}}
-        m = {**h.DIGEST_MAPS, "keep": 18, "lead": 10, "gone": 11, "left": 12, "roots": 13, "store": 14, "tx": 15, "allow": 16,
+        m = {**h.WHOLE_MAPS, "keep": 20, "lead": 10, "gone": 11, "left": 12, "roots": 13, "store": 14, "tx": 15, "allow": 16,
              "code": 17}
         for _hook, link, build, _n in bpflsm.SEC_PROGRAMS:
             self.assertNotIn(build(off, m), [b(off, m) for b in bpflsm.old_builds(link)], "el de ahora no es anterior")

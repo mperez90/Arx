@@ -825,17 +825,22 @@ DIGESTS = {
 }
 
 
+# con todo lo que un constructor mira: uno al que le falta un mapa puede dar otro programa, o el vacío
+WHOLE_OFF = {**DIGEST_OFF, "p_type": 40, "p_aux": 41, "a_dst": 42, "p_len": 43, "p_insns": 44, "a_id": 45,
+             "sysctl_entry": 46, "procname": 47}
+WHOLE_MAPS = {**DIGEST_MAPS, "knobs": 18, "judged": 19}
 # los del esquema 11 (0.1.3rc1) que apuntan lo que niegan: los constructores de ahora, como apuntaban entonces
-# (one_target). Con el resumen de cada uno, para que quien cambie uno de los de ahora deje aquí el de antes
+# (one_target). Con el resumen de cada uno (WHOLE_OFF/WHOLE_MAPS), para que quien cambie uno de los de ahora deje aquí el
+# de antes
 SCHEMA_11 = {
     "l_open": "4ff3c0ec", "l_unlink": "924cf598", "l_rename": "19569dc9", "l_umount": "7c22cc8f",
-    "l_map": "3031ccfe", "l_kill": "9fe70cd1", "l_ptrace": "06bc7aa5", "l_ioctl": "4ff3c0ec", "l_lock": "4ff3c0ec",
-    "l_ioctl32": "4ff3c0ec", "l_bpf": "fbff9347", "l_rmdir": "924cf598", "l_mkdir": "ba78cb9d",
+    "l_map": "3031ccfe", "l_kill": "91f32f46", "l_ptrace": "06bc7aa5", "l_ioctl": "4ff3c0ec", "l_lock": "4ff3c0ec",
+    "l_ioctl32": "4ff3c0ec", "l_bpf": "ec27d904", "l_rmdir": "924cf598", "l_mkdir": "ba78cb9d",
     "l_symlink": "ba78cb9d", "l_create": "ba78cb9d", "l_link": "198f5907", "l_renin": "065f600c",
     "l_mount": "d010e3d4", "l_mvmount": "d010e3d4", "l_tree_unlink": "8be75f6c", "l_tree_rmdir": "8be75f6c",
     "l_tree_rename": "8cd070e3", "l_tree_ptrunc": "830c388d", "l_tree_ftrunc": "2250b3e3",
     "l_tree_link": "bb7b6029", "l_tree_open": "474c0b2e", "l_tree_setattr": "b5c5a94d", "l_sigio": "cce092b6",
-    "l_limit": "f57b5daf",
+    "l_limit": "f57b5daf", "l_prog": "55804a67", "l_switch": "55fefa93",
 }
 
 
