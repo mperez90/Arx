@@ -9699,6 +9699,12 @@ class Keeper:
             if no is not None and not no.ok and no.code != "unit":        # su unidad vale; lo que ha ejecutado, no
                 e.update(_unit_chain(no))
 
+    def _kernel_knows(self, pid: int) -> bool:
+        """¿Es Arx para el núcleo (modguard._is_arx, la misma lista)? No «who» del conjunto: un gate que lo espera aún
+        no está ahí y ya carga lo suyo."""
+        st, mg = _stat(pid), getattr(self, "mg", None)
+        return st is not None and (pid, st[1]) in (getattr(mg, "procs", None) or ())
+
     def _would_refuse(self, e: dict, known, homes) -> None:
         """Lo que se deja pasar a un servicio mientras Arx solo mira: si se le habría negado, por qué."""
         if known is None or homes is None or e.get("denied") or not self._units_seen() or self._units_ready():
@@ -9709,8 +9715,8 @@ class Keeper:
         got = homes.of(int(e["pid"]))
         if got is None or not 0 < got["home"] < 1 << 63:
             return
-        if e.get("kind") == "bpf_load" and any(registered_as(int(e["pid"]), role) for role in (1, 2)):
-            return                                    # igual que el núcleo (modguard._is_arx): a Arx no se le niega
+        if e.get("kind") == "bpf_load" and self._kernel_knows(int(e["pid"])):
+            return                                    # a Arx no se le niega
         progs = self.__dict__.get("programs")
         if known.standing(got["home"], got["launch"], ask=False) is False:
             e.update(known.denied(got["home"], "", got["launch"]), would=True)

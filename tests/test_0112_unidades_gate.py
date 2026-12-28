@@ -1290,7 +1290,11 @@ class Keeper(_Gate):
             self.assertEqual(told(True, verdict, read), [read])
         self.assertEqual(told(None, None, read), [read])
         # el guardián: el núcleo tampoco se lo niega
-        with mock.patch.object(selfprotect, "registered_as", side_effect=lambda pid, role: (pid, role) == (7, 1)):
+        # y el gate que espera el conjunto, sin estar aún en su «who»: la lista es la que mira el núcleo
+        with mock.patch.object(selfprotect, "_stat", lambda pid: ("S", 70) if pid == 7 else None), \
+                mock.patch.object(self.k, "mg", mock.Mock(procs={(7, 71)}), create=True):
+            self.assertTrue(told(True, no, bpf)[0]["would"])   # otro proceso con ese pid
+            self.k.mg.procs = {(7, 70)}
             self.assertEqual(told(True, no, bpf), [bpf])
             self.assertEqual(told(False, no, bpf), [bpf])
             self.assertTrue(told(True, no, read)[0]["would"])  # la memoria del núcleo, como a todos
