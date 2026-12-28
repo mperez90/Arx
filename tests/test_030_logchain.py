@@ -162,6 +162,39 @@ class Tamper(Base):
         self.edit_line(-2, lambda r: r.replace(b"sin sello", b"inventado"))
         self.assertFalse(logchain.verify(self.log)["ok"])
 
+    def _sealed_after_an_unsealed_one(self):
+        """a, una sin sellar y b, que la ata; el estado, el de antes de b."""
+        self.write(1)
+        logchain.append_unsealed(self.log, {"kind": "incident", "detail": "sin sello"}, "OSError: lleno")
+        saved = rd(logchain._state_path())
+        logchain.append(self.log, {"kind": "incident", "sev": "low", "detail": "b"}, now=1_000_000.0)
+        wr(logchain._state_path(), saved)
+
+    def test_a_sealed_line_that_binds_the_ones_before_is_adopted(self):
+        self._sealed_after_an_unsealed_one()
+        for _ in range(2):
+            info = logchain.append(self.log, {"kind": "incident", "sev": "low", "detail": "c"}, now=1_000_000.0)
+            self.assertFalse(info["tamper"])
+        rep = logchain.verify(self.log)
+        self.assertTrue(rep["ok"], rep["problems"])
+        self.assertEqual(rep["unsealed"], 1)
+
+    def test_and_the_next_ones_are_bound_apart(self):
+        self._sealed_after_an_unsealed_one()
+        logchain.append_unsealed(self.log, {"kind": "incident", "detail": "otra"}, "OSError: lleno")
+        self.assertFalse(logchain.append(self.log, {"kind": "incident", "sev": "low", "detail": "c"},
+                                         now=1_000_000.0)["tamper"])
+        self.assertEqual(self.lines()[-1]["logchain"]["unsealed"]["n"], 1)
+        rep = logchain.verify(self.log)
+        self.assertTrue(rep["ok"], rep["problems"])
+        self.assertEqual(rep["unsealed"], 2)
+
+    def test_what_it_binds_has_to_be_what_is_there(self):
+        self._sealed_after_an_unsealed_one()
+        self.edit_line(-2, lambda r: r.replace(b"sin sello", b"inventado"))
+        self.assertTrue(logchain.append(self.log, {"kind": "incident", "sev": "low", "detail": "c"},
+                                        now=1_000_000.0)["tamper"])
+
     def test_losing_the_state_starts_over_loudly(self):
         self.write(2)
         os.unlink(logchain._state_path())

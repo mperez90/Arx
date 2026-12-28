@@ -1597,7 +1597,7 @@ def _tail_start(fd: int, size: int) -> int:
 def _foreign(fd: int, st: dict, k: tuple[int, bytes], size: int, path=None) -> tuple[list[dict], dict | None, int]:
     """Bytes que aparecieron tras lo último que Arx anotó. Tres casos:
       · líneas selladas que siguen la cadena con la llave de ahora: Arx las escribió y murió antes de anotar el estado
-        (se adoptan);
+        (se adoptan, también la que ata justo las sin sellar que lleva delante);
       · líneas que Arx escribió sin sellar porque la cadena falló (FIELD = {"error": …}): se atan a la siguiente con
         su número y su sha256;
       · un trozo al final, sin su salto, y las llaves por línea dicen que se gastaron las de unas líneas que no están: un
@@ -1617,7 +1617,9 @@ def _foreign(fd: int, st: dict, k: tuple[int, bytes], size: int, path=None) -> t
     if parts and parts[-1] == b"":
         parts.pop()
     seen_unsealed: list[bytes] = []
+    ends = 0
     for i, raw in enumerate(parts):
+        ends += len(raw) + 1
         partial = i == len(parts) - 1 and not data.endswith(b"\n")
         obj = None if partial else parse(raw)
         chain = (obj or {}).get(FIELD)
@@ -1626,11 +1628,13 @@ def _foreign(fd: int, st: dict, k: tuple[int, bytes], size: int, path=None) -> t
             raw_unsealed.update(raw + b"\n")
             seen_unsealed.append(raw)
             continue
-        if (isinstance(chain, dict) and not unsealed and chain.get("seq") == st["seq"] + 1
+        tie = {"n": unsealed, "sha256": raw_unsealed.hexdigest()} if unsealed else {}
+        if (isinstance(chain, dict) and (chain.get("unsealed") or {}) == tie and chain.get("seq") == st["seq"] + 1
                 and chain.get("prev") == st["head"] and chain.get("ep") == ep
                 and _mac_matches(k, obj)):
             _advance(st, obj)
-            upto += len(raw) + 1
+            upto = start + ends      # con las de antes sin sellar, que esta ya ata
+            unsealed, raw_unsealed = 0, hashlib.sha256()
             continue
         info = _tree_info(st, k) if partial else None
         if info and fsseal.relation(info, st["seq"], st["head"])[0] == "gap":
