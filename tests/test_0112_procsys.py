@@ -183,7 +183,7 @@ class Detached(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     procsys.mount_detached(fs)
                 call.assert_not_called()
-        self.assertEqual(procsys.MOUNTABLE, ("proc",))
+        self.assertEqual(procsys.MOUNTABLE, ("proc", "tracefs", "debugfs"))
 
     def test_the_four_steps(self):
         calls = []
@@ -231,8 +231,9 @@ class Detached(unittest.TestCase):
                 if not isinstance(n, ast.Call):
                     continue
                 name = n.func.attr if isinstance(n.func, ast.Attribute) else getattr(n.func, "id", "")
-                if name == "mount_detached" and not (n.args and isinstance(n.args[0], ast.Constant)
-                                                     and n.args[0].value == "proc"):
+                # tracewatch lee en un montaje suyo las listas de tracefs y debugfs, que son una sola instancia en todo el núcleo
+                single = ("tracefs", "debugfs") if rel == os.path.join("modules", "tracewatch.py") else ("proc",)
+                if name == "mount_detached" and not (n.args and isinstance(n.args[0], ast.Constant) and n.args[0].value in single):
                     bad.append((rel, n.lineno))
                 if name == "mount" and len(n.args) >= 3 and not (isinstance(n.args[2], ast.Constant)
                                                                  and n.args[2].value is None):

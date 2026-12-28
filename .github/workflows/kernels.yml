@@ -42,6 +42,7 @@ on:
       - src/arx/modules/privgate.py
       - src/arx/modules/privwatch.py
       - src/arx/modules/procguard.py
+      - src/arx/modules/proctrace.py
       - src/arx/modules/rareasks.py
       - src/arx/modules/rawsock.py
       - src/arx/modules/readerlog.py

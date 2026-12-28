@@ -164,16 +164,21 @@ def from_links() -> set[tuple[int, int, int]]:
     return out
 
 
-def task_fd_site(pid: int, fd: int) -> tuple[int, int, int] | None:
-    """BPF_TASK_FD_QUERY: el sitio del uprobe de ese descriptor perf con programa BPF, o None si no es un uprobe."""
+def fd_query(pid: int, fd: int) -> tuple[int, int, str, int]:
+    """BPF_TASK_FD_QUERY: (programa, tipo, función o fichero, desplazamiento) de ese descriptor perf con programa BPF."""
     name = ctypes.create_string_buffer(4096)
     attr = bytearray(128)
     struct.pack_into("<IIIIQ", attr, 0, pid, fd, 0, 4096, ctypes.addressof(name))
     _bpf(BPF_TASK_FD_QUERY, attr)
-    if struct.unpack_from("<I", attr, 28)[0] not in (FD_UPROBE, FD_URETPROBE):
-        return None
-    k = _key(name.value.decode("utf-8", "surrogateescape"))
-    return (*k, struct.unpack_from("<Q", attr, 32)[0]) if k else None
+    prog, kind, off = struct.unpack_from("<IIQ", attr, 24)
+    return prog, kind, name.value.decode("utf-8", "surrogateescape"), off
+
+
+def task_fd_site(pid: int, fd: int) -> tuple[int, int, int] | None:
+    """El sitio del uprobe de ese descriptor perf con programa BPF, o None si no es un uprobe."""
+    _prog, kind, name, off = fd_query(pid, fd)
+    k = _key(name) if kind in (FD_UPROBE, FD_URETPROBE) else None
+    return (*k, off) if k else None
 
 
 def from_perf_fds(proc: str = PROC) -> set[tuple[int, int, int]]:

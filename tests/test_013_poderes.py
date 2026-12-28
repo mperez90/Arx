@@ -427,8 +427,8 @@ class Learning(unittest.TestCase):
             st = up.state(_base(8), {"subjects": {
                 "system.slice/a.service": {"unit": "a.service", "status": "watching"},
                 "system.slice/b.service": {"unit": "b.service", "status": "observing"}}})
-            self.assertEqual((sorted(st["on"]), st["units"]), (sorted(set(up.POWERS) - set(up.ASKS)), ["a.service"]))
-            self.assertEqual(sorted(up.state(_base(15), {})["on"]), sorted(up.POWERS))      # lo que pide al núcleo, dos semanas
+            self.assertEqual((sorted(st["on"]), st["units"]), (sorted(set(up.POWERS) - set(up.SLOW)), ["a.service"]))
+            self.assertEqual(sorted(up.state(_base(15), {})["on"]), sorted(up.POWERS))      # los que se miran dos semanas
             self.assertIsNotNone(up.valid(st))
 
     def test_while_it_is_learned_it_is_adopted_and_not_reported(self):

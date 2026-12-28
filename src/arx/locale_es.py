@@ -9275,6 +9275,9 @@ ES = {
     "this kernel cannot keep a note per task (Linux 5.11 or later), so what each service loads into it is not told apart":
         "este núcleo no puede guardar una nota por tarea (Linux 5.11 o posterior), así que no se distingue lo que carga cada servicio en él",
     "no longer known which": "ya no se sabe cuál",
+    ", can change what a function returns": ", puede cambiar lo que devuelve una función",
+    "this one can change the answer of the functions that decide in the kernel, those Arx relies on among them":
+        "este puede cambiar la respuesta de las funciones que deciden en el núcleo, también de las que usa Arx",
     ", reads kernel memory": ", lee la memoria del núcleo",
     ", writes to the memory of processes": ", escribe en la memoria de procesos",
     "{who}, in a container of an image new to this server ({image}), loaded a program into the kernel ({what}): {verdict}":
@@ -13735,6 +13738,16 @@ ES = {
     "a BPF program decides or changes what the kernel answers: {items}":
         "un programa BPF decide o cambia lo que contesta el núcleo: {items}",
     "; no process has it open": "; ningún proceso lo tiene abierto",
+    "something new watches functions of the kernel or of Arx: {items}": "algo nuevo mira funciones del núcleo o de Arx: {items}",
+    "; no process shows it as its own": "; ningún proceso lo enseña como suyo",
+    "a probe reads what passes through the function it is on: arguments, names, contents. perf, bpftrace, SystemTap and monitoring "
+    "agents set them every day: if it is yours, arx accept. If it is not, look at who set it with  bpftool link show  and  "
+    "cat /sys/kernel/tracing/kprobe_events":
+        "una sonda lee lo que pasa por la función en la que está: argumentos, nombres, contenidos. perf, bpftrace, SystemTap y los "
+        "agentes de monitorización las ponen a diario: si es tuya, arx accept. Si no, mira quién la puso con  bpftool link show  y  "
+        "cat /sys/kernel/tracing/kprobe_events",
+    "perf, bpftrace and monitoring agents watch the kernel this way: if it is yours, arx accept":
+        "perf, bpftrace y los agentes de monitorización miran así el núcleo: si es tuyo, arx accept",
     "it can allow, refuse or change operations of the whole server, Arx's included. A sensor of the system or of the containers does "
     "it by design: if it is yours, arx accept. If it is not, look at it with  bpftool prog show id {id}  and at who started the program "
     "that loaded it":
@@ -18323,6 +18336,12 @@ ES = {
         "{who} leyó su programa de {name}, un fichero que puede escribir alguien que no es root, algo que este servicio no había hecho antes: {verdict}",
     "{who} loaded {name}, a library that someone other than root can write, something this service had not done before: {verdict}":
         "{who} cargó {name}, una biblioteca que puede escribir alguien que no es root, algo que este servicio no había hecho antes: {verdict}",
+    "{who} took hold of another process ({name}), to read its memory or change it, something this service had not done before: {verdict}":
+        "{who} tomó otro proceso ({name}) para leer su memoria o cambiarla, algo que este servicio no había hecho antes: {verdict}",
+    "a service has no business in the memory of another one: that is where its passwords and keys are, and a way to run code as it":
+        "a un servicio no se le ha perdido nada en la memoria de otro: ahí están sus contraseñas y sus claves, y es una forma de ejecutar código en su nombre",
+    "{name}, pid {pid}, of {unit}": "{name}, pid {pid}, de {unit}",
+    "{name}, pid {pid}": "{name}, pid {pid}",
     "{who} read its program from a file without a name ({name}, in memory or already deleted): {verdict}":
         "{who} leyó su programa de un fichero sin nombre ({name}, en memoria o ya borrado): {verdict}",
     "this interpreter does not generate code on its own: memory that becomes code is how a program is run without ever being a file":

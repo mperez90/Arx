@@ -1234,12 +1234,14 @@ def sweep(now: float | None = None, force: str | None = None) -> list[dict]:
         own = {p for p in _pids() if response._is_own_process(p)}
         with section("rootcheck.medium"):
             out += check_processes() + check_bpf(own_pids=own) + check_listeners() + check_born_hidden()
-        from arx.modules import nethooks, tracehooks
+        from arx.modules import nethooks, tracehooks, tracewatch
         with section("rootcheck.net_hooks"):
             links = nethooks.link_infos()
             nethooks.scan(_state["bpf_told"], links)
         with section("rootcheck.trace_hooks"):
             tracehooks.scan(links, _state["bpf_told"])
+        with section("rootcheck.trace_watch"):
+            tracewatch.scan(links, _state["bpf_told"])
     else:
         with section("rootcheck.bpf"):
             out += check_bpf(held=False)
@@ -1273,9 +1275,9 @@ def _pids() -> list[int]:
 
 
 def status() -> dict:
-    from arx.modules import tracehooks
+    from arx.modules import tracehooks, tracewatch
     return {"runs": dict(_state["runs"]), "taint": _state["taint"], "bpf_programs": len(_state["bpf_seen"]),
-            "bpf_hooks": tracehooks.items(),
+            "bpf_hooks": tracehooks.items(), "kernel_watchers": tracewatch.items(),
             "bpf_helpers_visible": not _state.get("bpf_blind"),
             "kernel_text": (_state.get("kcore") or {}).get("status"),
             "raw_dirs": (_state.get("files") or {}).get("dirs")}

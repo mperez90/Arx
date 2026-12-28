@@ -26,7 +26,7 @@ import struct
 from arx import fswalk
 from arx.i18n import tr
 from arx.memo import Memo
-from arx.modules import bpfasks, bpflsm as b, fusefence, rareasks, statsig
+from arx.modules import bpfasks, bpflsm as b, fusefence, proctrace, rareasks, statsig
 
 VERSION = 1
 SET = "unit_powers"
@@ -35,12 +35,13 @@ MAPS = ("powers", "unit_names", "given", "links", "exe_names", "script_runs")   
 MARK = "unit-powers-accepted.json"
 # poder: (bit en el mapa, tipo de registro, ¿se puede negar?)
 POWERS = {"execmem": (1, 16, True), "scriptw": (2, 18, True), "libw": (3, 19, True), "netfam": (4, 20, True),
-          "autoload": (5, 21, True), "bpfload": (6, 22, True)}
+          "autoload": (5, 21, True), "bpfload": (6, 22, True), proctrace.NAME: (7, 23, True)}
 HOOKS_OF = {"execmem": ("mmapx", "mprot", "heapx"), "libw": ("mmapx",), "scriptw": ("memopen", "mmapx"), **rareasks.HOOKS_OF,
-            "bpfload": ("bpfask", "memdev", "bpfprog")}
+            "bpfload": ("bpfask", "memdev", "bpfprog"), proctrace.NAME: (proctrace.HOOK,)}
 ASKS = (*rareasks.VALUED, bpfasks.NAME)      # los que se aprenden por lo que se pide y no por el programa que lo pide
+SLOW = (*ASKS, proctrace.NAME)               # los que se miran dos semanas (rareasks.DAYS), y no una
 ASK_HOOKS = (*rareasks.HOOKS, "bpfprog")
-HOOKS = ("mmapx", "memopen", "mprot", "heapx", *ASK_HOOKS)      # los programas de kshield donde ocurre alguno
+HOOKS = ("mmapx", "memopen", "mprot", "heapx", proctrace.HOOK, *ASK_HOOKS)      # los programas de kshield donde ocurre alguno
 NAME = 64                    # lo que cabe del nombre de la unidad en la clave (con su cero)
 KEY = NAME + 8 + 24          # nombre | poder u64 | clave del ejecutable (kshield.exe_key)
 MAX = 2048
@@ -88,13 +89,12 @@ def _ks():
     return kshield
 
 
-def unit_name(off: dict, no: str, tag: str) -> list:
-    """[HB, HB+64) = el nombre del cgroup de segundo nivel de quien llama, con ceros detrás. Sin él (init, un cgroup de primer
-    nivel, sin jerarquía unificada), a `no`. Usa r0-r3 y r9."""
+def cgroup2(off: dict, no: str, tag: str, task: list | None = None) -> list:
+    """r9 = el cgroup de segundo nivel de quien llama, o de la tarea que `task` deja en r3. Sin él (init, un cgroup de primer nivel,
+    sin jerarquía unificada), a `no`. Usa r0-r3 y r9, y [SC]."""
     ks = _ks()
     sc = ks.SC
-    out = [*(b.st_dw(10, ks.HB + i, 0) for i in range(0, NAME, 8)),
-           b.call(ks.HELPER_CURRENT_TASK_BTF), ("jeq_imm", 0, 0, no), b.mov_reg(3, 0), b.add_imm(3, off["cgroups"]),
+    out = [*(task or [b.call(ks.HELPER_CURRENT_TASK_BTF), ("jeq_imm", 0, 0, no), b.mov_reg(3, 0)]), b.add_imm(3, off["cgroups"]),
            *ks._probe(sc, 8, 3), ("jne_imm", 0, 0, no), b.ldx_dw(3, 10, sc), ("jeq_imm", 3, 0, no),
            b.add_imm(3, off["dfl_cgrp"]), *ks._probe(sc, 8, 3), ("jne_imm", 0, 0, no),
            b.ldx_dw(9, 10, sc), ("jeq_imm", 9, 0, no),
@@ -110,13 +110,21 @@ def unit_name(off: dict, no: str, tag: str) -> list:
                     b.mov_reg(3, 9), b.add_imm(3, off["cg_level"]), b.st_dw(10, sc, 0), *ks._probe(sc, 4, 3),
                     b.ldx_w(1, 10, sc), ("jeq_imm", 1, 2, f"{tag}_l2")]
         out += [("ja", no)]
-    return out + [f"{tag}_l2",
-                  b.mov_reg(3, 9), b.add_imm(3, off["cg_kn"]), *ks._probe(sc, 8, 3), ("jne_imm", 0, 0, no),
-                  b.ldx_dw(3, 10, sc), ("jeq_imm", 3, 0, no), b.add_imm(3, off["kn_name"]), *ks._probe(sc, 8, 3),
-                  ("jne_imm", 0, 0, no), b.ldx_dw(3, 10, sc), ("jeq_imm", 3, 0, no),
-                  b.mov_reg(1, 10), b.add_imm(1, ks.HB), b.mov_imm(2, NAME), b.call(HELPER_READ_KERNEL_STR),
-                  # el núcleo deja lo que copia y nada detrás: el resto ya estaba a cero
-                  b.ldx_dw(1, 10, ks.HB), ("jeq_imm", 1, 0, no)]
+    return out + [f"{tag}_l2"]
+
+
+def unit_name(off: dict, no: str, tag: str) -> list:
+    """[HB, HB+64) = el nombre del cgroup de segundo nivel de quien llama (cgroup2, que queda en r9), con ceros detrás. Sin él, a
+    `no`. Usa r0-r3 y r9."""
+    ks = _ks()
+    sc = ks.SC
+    return [*(b.st_dw(10, ks.HB + i, 0) for i in range(0, NAME, 8)), *cgroup2(off, no, tag),
+            b.mov_reg(3, 9), b.add_imm(3, off["cg_kn"]), *ks._probe(sc, 8, 3), ("jne_imm", 0, 0, no),
+            b.ldx_dw(3, 10, sc), ("jeq_imm", 3, 0, no), b.add_imm(3, off["kn_name"]), *ks._probe(sc, 8, 3),
+            ("jne_imm", 0, 0, no), b.ldx_dw(3, 10, sc), ("jeq_imm", 3, 0, no),
+            b.mov_reg(1, 10), b.add_imm(1, ks.HB), b.mov_imm(2, NAME), b.call(HELPER_READ_KERNEL_STR),
+            # el núcleo deja lo que copia y nada detrás: el resto ya estaba a cero
+            b.ldx_dw(1, 10, ks.HB), ("jeq_imm", 1, 0, no)]
 
 
 def _find(fds: dict, no: str) -> list:
@@ -139,7 +147,7 @@ def _note_exe(off: dict, fds: dict, tag: str) -> list:
     uno que dura un instante ya no tiene /proc que mirar. Si ya está y el fichero no ha cambiado, no se repite. Usa r0-r5 y r9
     ([SC] lleva el poder: no se toca)."""
     ks = _ks()
-    if "exe_names" not in fds or "script_buf" not in fds or any(off.get(f) is None for f in ("d_parent", "d_name", "qstr_name")):
+    if "exe_names" not in fds or "script_buf" not in fds or any(off.get(f) is None for f in ("f_path", "path_dentry", "d_parent", "d_name", "qstr_name")):
         return []
     no = f"{tag}_xn"
     out = [b.ld_map_fd(1, fds["exe_names"]), b.mov_reg(2, 10), b.add_imm(2, ks.EK), b.call(b.HELPER_MAP_LOOKUP),
@@ -163,11 +171,11 @@ def _note_exe(off: dict, fds: dict, tag: str) -> list:
             no, b.st_dw(10, ks.CK, 0)]
 
 
-def power(off: dict, fds: dict, name: str, tag: str, done: str, keyed: bool = True) -> list:
+def power(off: dict, fds: dict, name: str, tag: str, done: str, keyed: bool = True, placed: tuple = ()) -> list:
     """Lo que hace quien llama es el poder `name`: si su (unidad, ejecutable) lo tiene aprendido, a «allow»; si no, queda en la
     pila lo que hay que apuntar y la política ([P]: se niega a un servicio solo si su unidad está observada, el ejecutable no
     acaba de cambiar y la política lo pide) y salta a `done`. Fin de rama: usa r0-r5 y r9. `keyed`: la clave del ejecutable ya
-    está en [EK]."""
+    está en [EK]. `placed`: lo que se mira con el cgroup de la unidad en r9 (solo r1 y r2)."""
     ks = _ks()
     from arx.modules import kguard as k
     bit, kind, deny = POWERS[name]
@@ -179,7 +187,7 @@ def power(off: dict, fds: dict, name: str, tag: str, done: str, keyed: bool = Tr
            b.ldx_dw(1, 0, off["thread_pid"]), ("jeq_imm", 1, 0, "allow"),
            b.ldx_w(2, 1, off["pid_level"]), ("jne_imm", 2, 0, "allow"),
            b.ldx_dw(2, 10, ks.EK), b.stx_dw(10, 2, k.V + k.O_B),            # b = el inodo del ejecutable
-           *unit_name(off, "allow", tag),
+           *unit_name(off, "allow", tag), *placed,
            b.mov_imm(2, bit), b.stx_dw(10, 2, ks.SC),
            *_find(fds, f"{tag}_new"), ("ja", "allow"),
            f"{tag}_new", *_note_exe(off, fds, tag), *_note_unit(fds), *ks._kind(kind)]
@@ -1104,7 +1112,7 @@ def matured(base: dict, name: str, now=None) -> bool:
     since = baseline._parse(meta.get(since_key(name)))
     if since is None:
         return False
-    days = rareasks.DAYS if name in ASKS else LEARN_DAYS
+    days = rareasks.DAYS if name in SLOW else LEARN_DAYS
     return baseline._maturation_hwm(now or datetime.now(timezone.utc)) - since > timedelta(days=days)
 
 
@@ -1210,7 +1218,10 @@ def state(base: dict, prof: dict | None = None) -> dict:
     prof = prof if prof is not None else profile.load()
     on = [n for n in POWERS if matured(base, n)]
     items = {i for i in ((base.get("sets") or {}).get(SET) or ()) if split_item(i)}
-    items = sorted(items | _profile_items(prof))
+    items |= _profile_items(prof)
+    if proctrace.NAME in on:
+        items |= proctrace.engines(services(prof))
+    items = sorted(items)
     _known.clear()
     _known.update(items)
     _known.update(i for i in ((base.get("sets") or {}).get(SCRIPTS) or ()) if split_script(i))
@@ -1812,10 +1823,14 @@ def findings_for(e: dict, target: dict, who: str, user, verdict: str, cls: str) 
         return _script_finding(e, target, who, user)
     if name != "execmem":
         from arx.modules import profile
+        if name == proctrace.NAME and not e.get("denied") and proctrace.watched(e):
+            return []                                # la memoria de uno de los que se vigilan: eso ya lo dice kguard
         if profile._EXEC_FREE.match(unit):
             return []                                # lo que corre ahí es de cada cuenta: ni se niega ni es noticia
-    what = e.get("comm2") or "?"
+    what = proctrace.whom(e) if name == proctrace.NAME else e.get("comm2") or "?"
     detail = {
+        proctrace.NAME: tr("{who} took hold of another process ({name}), to read its memory or change it, something this service had "
+                           "not done before: {verdict}", who=who, name=what, verdict=verdict),
         "execmem": tr("{who} turned memory into code, something this service had not done before: {verdict}", who=who,
                       verdict=verdict),
         "scriptw": tr("{who} read its program from {name}, a file that someone other than root can write, something this "
@@ -1823,6 +1838,8 @@ def findings_for(e: dict, target: dict, who: str, user, verdict: str, cls: str) 
         "libw": tr("{who} loaded {name}, a library that someone other than root can write, something this service had not "
                    "done before: {verdict}", who=who, name=what, verdict=verdict)}[name]
     why = {
+        proctrace.NAME: tr("a service has no business in the memory of another one: that is where its passwords and keys are, and a "
+                           "way to run code as it"),
         "execmem": tr("this interpreter does not generate code on its own: memory that becomes code is how a program is run "
                       "without ever being a file"),
         "scriptw": tr("a service runs the programs that were installed for it; one that others can write is how an intruder "
@@ -1832,7 +1849,8 @@ def findings_for(e: dict, target: dict, who: str, user, verdict: str, cls: str) 
     exe = exe if isinstance(exe, str) and exe.startswith("/") else unnamed(e.get("comm"))
     out = {"kind": "unit_power", "sev": "high" if e.get("denied") or not _RANDOM_RE.match(unit) else "med", "detail": detail,
            "why": why + ". " + tr("If it is yours, arx accept adds it to this service"),
-           "target": {**target, "unit": unit, "power": name, **({"file": what} if name != "execmem" else {})},
+           "target": {**target, "unit": unit, "power": name, **proctrace.target_of(e, name),
+                      **({"file": what} if name not in ("execmem", proctrace.NAME) else {})},
            "fp_key": f"unit_power|{name}|{stable(unit)}|{exe}"}
     out.update(set=SET, item=item(unit, exe, name))
     if e.get("denied"):

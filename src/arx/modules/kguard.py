@@ -48,7 +48,7 @@ import time
 from arx import memo, runcmd
 from arx.i18n import tr
 from arx.modules import bpflsm as b
-from arx.modules import bpfasks, lastknown, rareasks, sealedcopy, statsig, unitpowers
+from arx.modules import bpfasks, lastknown, proctrace, rareasks, sealedcopy, statsig, unitpowers
 from arx.textio import textlines
 
 HOOKS = {"setuid": "bpf_lsm_task_fix_setuid", "ptrace": "bpf_lsm_ptrace_access_check", "blk": "bpf_lsm_file_open",
@@ -69,7 +69,7 @@ SHIELD_HOOKS = tuple(_ks.HOOKS)
 SUB_HOOK = {"memexec": "memexec", "memmap": "mmapx", "suidmap": "mmapx", "swapread": "memopen", "selfmem": "memopen",
             "credforge": "memopen", "memdev": "memdev", "execmem": "mmapx", "libw": "mmapx", "scriptw": "memopen",
             "anonscript": "memopen", "netfam": "sockfam", "autoload": "autoload",
-            "bpfload": "bpfprog"}   # el tipo de registro → el programa que lo apunta
+            "bpfload": "bpfprog", proctrace.NAME: proctrace.HOOK}   # el tipo de registro → el programa que lo apunta
 # Qué se niega en cada gancho (con la política en «enforce» y sabiendo quién administra): sesiones de quien no
 # administra siempre; servicios (sin loginuid) solo en setuid (un servicio no tiene por qué pasar a root con setuid)
 # Tercera ronda (punto 13): setgid/setgroups solo a sesiones COMPROBADAS que no administran (y solo hacia un grupo
@@ -1496,7 +1496,7 @@ class KernelCover:
                 yield from ((s, flags, loop, b"loop") for s, flags in ways)
             # lo de unitpowers es, con mucho, lo más largo: si este núcleo no lo admite, lo demás de este gancho sí
             bare = {k: v for k, v in loop.items() if k not in unitpowers.MAPS}
-            if hook not in ("mprot", "heapx", "bpfask", *unitpowers.ASK_HOOKS) and program(hook, self.off, bare) != program(hook, self.off, loop):
+            if hook not in ("mprot", "heapx", "bpfask", proctrace.HOOK, *unitpowers.ASK_HOOKS) and program(hook, self.off, bare) != program(hook, self.off, loop):
                 yield from ((s, flags, bare, b"bare") for s, flags in ways)
 
         how = (b.BPF_PROG_TYPE_TRACING, b.BPF_MODIFY_RETURN) if hook in _ks.BY_RETURN else ()
@@ -2400,6 +2400,8 @@ def _findings(events: list[dict]) -> list[dict]:
             continue   # H14 (campo rc3): lo del propio gate (su canario de credforge) no es un hallazgo
         if e.get("hook") == "ptrace" and _this_process(e):
             continue   # lo que mira de los demás quien cuenta esto, apuntado antes de que el gate lo diera de alta
+        if e.get("hook") == "ptrace" and proctrace.denied_too(e, events):
+            continue   # el mismo intento, que ya cuenta lo que ese servicio no había hecho nunca
         hook, who = e.get("hook"), _who(e)
         lu = e.get("loginuid")
         cls = e.get("class") or ("admin" if e.get("admin") else "unknown")

@@ -148,12 +148,17 @@ class BTF:
         tid = self.find(self.KIND_STRUCT, struct_name)
         return None if tid is None else self._member_in(tid, field, 0, 0)
 
+    def bit(self, struct_name: str, field: str) -> int | None:
+        """El bit en que está un campo de UN bit de un struct, contado desde su principio (little-endian: byte * 8 + bit)."""
+        tid = self.find(self.KIND_STRUCT, struct_name)
+        return None if tid is None else self._member_in(tid, field, 0, 0, bit=True)
+
     def size(self, name: str) -> int | None:
         """Lo que ocupa, en bytes, un struct o un union."""
         tid = self.find(self.KIND_STRUCT, name) or self.find(self.KIND_UNION, name)
         return self.types[tid][3] if tid else None
 
-    def _member_in(self, tid: int, field: str, base_bits: int, depth: int) -> int | None:
+    def _member_in(self, tid: int, field: str, base_bits: int, depth: int, bit: bool = False) -> int | None:
         if depth > 6:
             return None
         _n, kind, vlen, _s, at, kflag = self.types[tid]
@@ -163,10 +168,12 @@ class BTF:
             m_name, m_type, m_off = struct.unpack_from("<III", self.data, at + 12 * i)
             bits = base_bits + ((m_off & 0xFFFFFF) if kflag else m_off)
             if m_name and self.name(m_name) == field:
+                if bit:
+                    return bits if kflag and m_off >> 24 == 1 else None
                 return bits // 8 if bits % 8 == 0 else None
             if not m_name:
                 inner = self._resolve(m_type)
-                got = self._member_in(inner, field, bits, depth + 1) if inner else None
+                got = self._member_in(inner, field, bits, depth + 1, bit) if inner else None
                 if got is not None:
                     return got
         return None

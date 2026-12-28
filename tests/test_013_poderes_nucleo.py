@@ -898,6 +898,7 @@ class Loads(unittest.TestCase):
         link(PROG + OFF["prog_attach"], attach, 4)
         link(PROG + OFF["prog_len"], length, 4)
         link(PROG + OFF["prog_aux"], PROG + 0x100)
+        link(PROG + OFF["prog_override"] // 8, bool(how & bpfasks.CHANGES) << OFF["prog_override"] % 8, 1)
         link(PROG + 0x100 + OFF["aux_func"], FUNC if raw[16] else 0)
         vm.put(FUNC, raw[16:])
 

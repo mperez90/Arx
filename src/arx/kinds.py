@@ -258,6 +258,8 @@ _PLANS: dict[str, tuple[int, str, bool, str]] = {
     "bpf_hook_new": (0, N_("log and alert"), True,
                      N_("a sensor of yours may do it: if it is yours, arx accept; unloading it by hand could stop what it "
                         "protects")),
+    "trace_watch_new": (0, N_("log and alert"), True,
+                        N_("perf, bpftrace and monitoring agents watch the kernel this way: if it is yours, arx accept")),
     "io_uring_use": (0, N_("log and alert"), True,
                      N_("a database or a program of yours may use io_uring: if it is yours, arx accept")),
     # C1: una vulnerabilidad conocida. Con el arreglo ya en tu repositorio, actualizar (con tu palabra: cambia un

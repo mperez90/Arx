@@ -28,14 +28,17 @@ BOX = "image:"                       # cómo empieza la unidad de un elemento cu
 NEW = "new"                          # «image:x|prog:new|bpfload»: aceptada; lo que cargue se aprende
 IMAGES = "images"                    # en el mapa `powers`, el nombre bajo el que va todo lo de los contenedores
 PROG_LOAD, OBJ_GET, GET_BY_ID = 5, 7, 13                     # órdenes de bpf(): las tres que dan un descriptor de un programa
-LOADING, READS, WRITES = 1 << 63, 1, 2                       # la nota de un hilo
+LOADING, READS, WRITES, CHANGES = 1 << 63, 1, 2, 4                       # la nota de un hilo
 SOCKET_FILTER, CGROUP_SKB, CGROUP_DEVICE, CGROUP_ADDR, TRACING, STRUCT_OPS, EXT, LSM = 1, 8, 15, 18, 26, 27, 28, 29
 HELPER_STORAGE_GET = 156             # bpf_task_storage_get
 FUNC_LEN = 40                        # lo que se guarda del nombre de la función a la que se engancha (con su cero)
 LEVELS = 8                           # hasta qué nivel de cgroup se busca el contenedor
 OFFSETS = ("prog_type", "prog_attach", "prog_len", "prog_aux", "aux_func")
-_TEXT_RE = re.compile(r"(\d{1,3}):(\d{1,3}):(-|r|w|rw):([A-Za-z0-9_.$]{0,39})")
-_HOW = {0: "-", READS: "r", WRITES: "w", READS | WRITES: "rw"}
+_TEXT_RE = re.compile(r"(\d{1,3}):(\d{1,3}):(-|(?=[rwo])r?w?o?):([A-Za-z0-9_.$]{0,39})")
+_HOW = {n: "".join(c for bit, c in ((READS, "r"), (WRITES, "w"), (CHANGES, "o")) if n & bit) or "-" for n in range(8)}
+MODIFY_RETURN = 26
+# las funciones cuyo resultado decide algo: las de seguridad del núcleo y la entrada de una llamada al sistema
+DECIDES = ("security_", "bpf_lsm_", "__x64_sys_", "__ia32_", "__arm64_sys_", "__se_sys_", "__do_sys_", "__sys_bpf")
 # lo que systemd carga por las opciones de una unidad (IPAddress*, SocketBind*, RestrictNetworkInterfaces, RestrictFileSystems):
 # quien carga uno (un contenedor con systemd dentro) carga cualquiera de ellos cuando se instala otro servicio
 SYSTEMD = ("8:0:-:", "8:1:-:", "18:8:-:", "18:9:-:", "29:27:-:bpf_lsm_file_open", "29:27:r:bpf_lsm_file_open")
@@ -97,7 +100,14 @@ def said(text: str) -> str:
         return text
     kind = _KIND_TEXT.get(int(m[1]), m[1])
     return kind + (f" ({m[4]})" if m[4] else "") + (tr(", reads kernel memory") if "r" in m[3] else "") + \
-        (tr(", writes to the memory of processes") if "w" in m[3] else "")
+        (tr(", writes to the memory of processes") if "w" in m[3] else "") + \
+        (tr(", can change what a function returns") if "o" in m[3] or (int(m[1]), int(m[2])) == (TRACING, MODIFY_RETURN) else "")
+
+
+def changes(text: str) -> bool:
+    """¿Puede cambiar el resultado de una función que decide algo? Con una kprobe, la función se elige al engancharla: cuenta."""
+    m = _TEXT_RE.fullmatch(text)
+    return m is not None and ("o" in m[3] or (int(m[1]), int(m[2])) == (TRACING, MODIFY_RETURN) and m[4].startswith(DECIDES))
 
 
 # ── los programas ────────────────────────────────────────────────────────────
@@ -142,6 +152,13 @@ def _identity(off: dict) -> list:
             "bl_noaux"]
 
 
+def _overrides(off: dict) -> list:
+    """r8 |= CHANGES si el programa de r7 llama a bpf_override_return: el verificador lo deja apuntado en él. Usa r1."""
+    at = off.get("prog_override")
+    return [] if at is None else [_up()._ks()._ldx_b(1, 7, at // 8), b.and_imm(1, 1 << at % 8), ("jeq_imm", 1, 0, "bl_noover"),
+                                  b.insn(0x47, 8, 0, 0, CHANGES), "bl_noover"]
+
+
 def filter_bpfprog(off: dict, fds: dict, sleepable: bool = False) -> list:
     """`bpf_prog(prog)`: un programa ya comprobado, a punto de darse a quien lo cargó."""
     if not ready(off, fds):
@@ -155,6 +172,7 @@ def filter_bpfprog(off: dict, fds: dict, sleepable: bool = False) -> list:
     images = [*name, *rareasks._text(ks.HB, IMAGES.encode())]
     out = [b.ldx_dw(7, 6, 8 * off["arg"]["bpfprog"]["prog"]), ("jeq_imm", 7, 0, "allow"),
            *_note_of(fds, "allow"), b.ldx_dw(8, 0, 0), ("jeq_imm", 8, 0, "allow"), b.st_dw(0, 0, 0), b.and_imm(8, READS | WRITES),
+           *_overrides(off),
            *ks._arx_itself(off, fds, ks.PV, "allow"),
            b.ldx_w(1, 7, off["prog_type"]), ("jne_imm", 8, 0, "bl_size"),
            # sin funciones de esas, un filtro de un socket propio o un permiso de dispositivos no dan nada que no se tuviera
@@ -453,7 +471,8 @@ def findings_for(e: dict, target: dict, who: str, user, verdict: str, cls: str) 
     what = said(text) or tr("no longer known which")
     if raw(text) is None or not is_image(unit) and box:                           # sin saber la imagen no hay a quién aprendérselo
         it = ""
-    if is_image(unit) and not denied and not learning(unit) and unit not in observed() and _matured():
+    turns = changes(text)
+    if is_image(unit) and not denied and not turns and not learning(unit) and unit not in observed() and _matured():
         it, text = up.item(unit, HEAD + NEW, NAME), NEW      # una sola vez por imagen, y no por cada programa que traiga
         detail = tr("{who}, in a container of an image new to this server ({image}), loaded a program into the kernel ({what}): "
                     "{verdict}", who=who, image=unit[len(BOX):], what=what, verdict=verdict)
@@ -463,8 +482,9 @@ def findings_for(e: dict, target: dict, who: str, user, verdict: str, cls: str) 
     else:
         detail = tr("{who} loaded into the kernel a program this service had not loaded before ({what}): {verdict}", who=who,
                     what=what, verdict=verdict)
-    return [{"kind": "unit_power", "sev": "high" if denied else "med", "detail": detail,
-             "why": tr("a program inside the kernel can watch every process, change what they see and hide itself") + ". " +
+    return [{"kind": "unit_power", "sev": "high" if denied or turns else "med", "detail": detail,
+             "why": (tr("this one can change the answer of the functions that decide in the kernel, those Arx relies on among them")
+                     if turns else tr("a program inside the kernel can watch every process, change what they see and hide itself")) + ". " +
              (tr("If it is yours, arx accept adds it to this image") if box else tr("If it is yours, arx accept adds it to this service")),
              "target": {**target, "unit": unit, "power": NAME, "asked": text},
              "fp_key": f"unit_power|{NAME}|{up.stable(unit)}|{text}", **({"set": up.SET, "item": it} if it else {})}]

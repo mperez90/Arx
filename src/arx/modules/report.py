@@ -80,7 +80,7 @@ GUARD_KINDS = {
                             "account_new_powerful", "account_new", "account_level_changed", "injected_library",
                             "process_code_changed", "auth_library_unknown"}),
     "rootkits": frozenset({"rootkit_taint", "rootkit_hook", "rootkit_bpf", "rootkit_process", "rootkit_port",
-                           "kernel_module_new", "kernel_module_hidden", "bpf_load", "bpf_hook_new", "system_binary_modified"}),
+                           "kernel_module_new", "kernel_module_hidden", "bpf_load", "bpf_hook_new", "trace_watch_new", "system_binary_modified"}),
     "ports": frozenset({"listen_ports"}),
 }
 GUARD_DAYS = 7

@@ -1954,6 +1954,8 @@ def sweep(base: dict, enforce: bool = False, include_suid: bool = True,
     findings += _quietly(lambda: nethooks.findings(sets, learning), [])   # lo que actúa antes que el cortafuegos
     from arx.modules import tracehooks
     findings += _quietly(lambda: tracehooks.findings(sets, learning), [])   # quién más decide dentro del núcleo
+    from arx.modules import tracewatch
+    findings += _quietly(lambda: tracewatch.findings(sets, learning), [])   # y quién mira
     findings += _quietly(lambda: vaccines.findings(known=sets.get("intel_allow") or ()), [])
     from arx.modules import pkgseal   # 0.1.2 · lim-confianza (L3-1, L3-4): manifiestos y llaves de los repositorios
     sealed = _quietly(lambda: pkgseal.findings(known=sets.get("pkg_trust") or ()), None)   # None: no se pudo mirar

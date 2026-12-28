@@ -28,7 +28,7 @@ SYS_FSOPEN, SYS_FSCONFIG, SYS_FSMOUNT = 430, 431, 432    # los mismos números e
 MACHINES = ("x86_64", "aarch64")
 FSOPEN_CLOEXEC, FSMOUNT_CLOEXEC, FSCONFIG_CMD_CREATE = 1, 1, 6
 MOUNT_ATTR = 0x2 | 0x4 | 0x8                             # nosuid, nodev, noexec
-MOUNTABLE = ("proc",)                                    # cada instancia de procfs lleva sus propias opciones
+MOUNTABLE = ("proc", "tracefs", "debugfs")               # cada instancia de procfs lleva sus propias opciones; de las otras hay una sola
 MAX_VALUE = 4096
 O_CLOEXEC = getattr(os, "O_CLOEXEC", 0)
 

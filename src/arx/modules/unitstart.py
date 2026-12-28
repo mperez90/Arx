@@ -177,13 +177,14 @@ def present(pid: int, plain: bool) -> set[str]:
 
 def running(proc: str = "/proc") -> set[str]:
     """Los elementos de unitpowers.SET de lo que los servicios en marcha ya tienen proyectado."""
-    from arx.modules import kshield, profile, unitpowers
+    from arx.modules import kshield, proctrace, profile, unitpowers
     plain = {p for p, bits in unitpowers.interpreters().items() if bits & kshield.X_INTERP}
     out: set[str] = set()
     try:
         pids = [int(n) for n in os.listdir(proc) if n.isdigit()]
     except OSError:
         return out
+    tracers = proctrace.holding(pids, proc)
     for pid in pids:
         level, service = _service_of(pid)
         if not level or profile._EXEC_FREE.match(service):
@@ -193,5 +194,5 @@ def running(proc: str = "/proc") -> set[str]:
         except OSError:
             continue
         exe = unitpowers.real_exe(pid, exe)
-        out |= {unitpowers.item(level, exe, n) for n in present(pid, exe in plain)}
+        out |= {unitpowers.item(level, exe, n) for n in (*present(pid, exe in plain), *((proctrace.NAME,) if pid in tracers else ()))}
     return {i for i in out if unitpowers.split_item(i)}

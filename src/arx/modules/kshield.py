@@ -68,24 +68,25 @@ import weakref
 from arx import memo, runcmd
 from arx.i18n import tr
 from arx.modules import bpflsm as b
-from arx.modules import bpfasks, fusefence, rareasks, statsig, unitpowers, vitals
+from arx.modules import bpfasks, fusefence, proctrace, rareasks, statsig, unitpowers, vitals
 from arx.textio import textlines
 
 # ── lo que se suma a kguard ───────────────────────────────────────────────────
 HOOKS = {"memexec": "bpf_lsm_bprm_check_security", "mmapx": "bpf_lsm_mmap_file", "memopen": "bpf_lsm_file_open",
          "credexec": "bpf_lsm_cred_prepare", "memdev": "bpf_lsm_locked_down", "mprot": "bpf_lsm_file_mprotect",
          "heapx": "security_vm_enough_memory_mm", "sockfam": "bpf_lsm_socket_create",
-         "autoload": "bpf_lsm_kernel_module_request", "bpfask": "bpf_lsm_bpf", "bpfprog": "bpf_lsm_bpf_prog"}
+         "autoload": "bpf_lsm_kernel_module_request", "bpfask": "bpf_lsm_bpf", "bpfprog": "bpf_lsm_bpf_prog",
+         proctrace.HOOK: proctrace.TRAMPOLINE}
 BY_RETURN = ("heapx",)       # sin gancho LSM que un programa pueda usar: por la propia función (fmod_ret), como resumeguard
 # los tipos de registro (la clave del registro de kguard es tipo << 32 | pid); mmapx y memopen deciden el suyo
 KIND = {"memexec": 9, "memmap": 10, "suidmap": 11, "swapread": 12, "selfmem": 13, "credforge": 14, "memdev": 15,
         "anonscript": 17, **{name: kind for name, (_bit, kind, _deny) in unitpowers.POWERS.items()}}
 HOOK_KIND = {"memexec": 9, "mmapx": 10, "memopen": 12, "credexec": 14, "memdev": 15, "mprot": 16, "heapx": 16,
-             "sockfam": 20, "autoload": 21, "bpfask": 22, "bpfprog": 22}
+             "sockfam": 20, "autoload": 21, "bpfask": 22, "bpfprog": 22, proctrace.HOOK: 23}
 ARGS = {"memexec": ("bprm",), "mmapx": ("file", "prot", "flags"), "memopen": ("file",), "credexec": ("old",),
         "memdev": ("what",), "mprot": ("vma", "prot"), "heapx": (),
         "sockfam": ("family", "type", "protocol", "kern"), "autoload": ("kmod_name",),
-        "bpfask": ("cmd",), "bpfprog": ("prog",)}
+        "bpfask": ("cmd",), "bpfprog": ("prog",), proctrace.HOOK: ("child", "mode")}
 # Bits de la política en el mapa `state` de kguard (los de kguard llegan a 16)
 F_FILELESS, F_SUIDMAP, F_CREDFORGE, F_MEMDEV, F_SWAP = 32, 64, 128, 256, 512
 F_STRICT_SVC = 1024       # con --enforce y la base madura: también a los servicios no aprendidos (BPF, swap)
@@ -93,7 +94,8 @@ F_DEVMEM_SVC = 2048       # núcleo sin CONFIG_STRICT_DEVMEM: /dev/mem da la RAM
 F_POWERS = 4096           # los poderes por unidad (unitpowers), con lo aprendido ya terminado y fuera de una ventana
 F_ENFORCE = {"memexec": F_FILELESS, "mmapx": F_FILELESS | F_SUIDMAP, "memopen": F_FILELESS | F_CREDFORGE | F_SWAP,
              "credexec": F_CREDFORGE, "memdev": F_MEMDEV, "mprot": F_POWERS, "heapx": F_POWERS,
-             "sockfam": F_POWERS, "autoload": F_POWERS, "bpfask": F_POWERS, "bpfprog": F_POWERS}
+             "sockfam": F_POWERS, "autoload": F_POWERS, "bpfask": F_POWERS, "bpfprog": F_POWERS,
+             proctrace.HOOK: F_POWERS}
 # La política por clase de quien llama (bit = 1 << clase de kguard: 0 desconocido, 1 servicio, 2 no administra,
 # 3 administra): la calcula cada filtro y la deja en la pila (P)
 C_UNKNOWN, C_SERVICE, C_NONADMIN, C_ADMIN = 1, 2, 4, 8
@@ -243,6 +245,7 @@ def offsets(btf: b.BTF) -> dict:
            "prog_type": m("bpf_prog", "type"), "prog_attach": m("bpf_prog", "expected_attach_type"),
            "prog_len": m("bpf_prog", "len"), "prog_aux": m("bpf_prog", "aux"),
            "aux_func": m("bpf_prog_aux", "attach_func_name"),
+           "prog_override": btf.bit("bpf_prog", "kprobe_override"),
            "dcache_disconnected": enum_values(btf, "dentry_flags").get("DCACHE_DISCONNECTED", DCACHE_DISCONNECTED),
            "s_magic": m("super_block", "s_magic"),
            "seals": m("shmem_inode_info", "seals"), "shmem_vfs": m("shmem_inode_info", "vfs_inode"),
@@ -263,6 +266,7 @@ def offsets(btf: b.BTF) -> dict:
            m("vfsmount", "mnt_userns")}
     out.update(_ctime(btf))
     out.update(unitpowers.offsets(btf))
+    out.update(proctrace.offsets(btf))
     out.update(_mkdir_proto(btf))
     out.update(btrfs_offsets(btf.data) if getattr(btf, "data", None) else {})
     return out
@@ -332,6 +336,7 @@ def needs(hook: str) -> tuple:
             "memdev": EXE_FIELDS,
             "mprot": common + ("vma_flags", "vma_file", "i_nlink") + unitpowers.OFFSETS,
             "heapx": common + ("personality",) + unitpowers.OFFSETS,
+            proctrace.HOOK: EXE_FIELDS + proctrace.OFFSETS + unitpowers.OFFSETS,
             "bpfask": (), "bpfprog": bpfasks.OFFSETS + unitpowers.OFFSETS,
             **dict.fromkeys(rareasks.HOOKS, rareasks.OFFSETS + unitpowers.OFFSETS)}[hook]
 
@@ -1023,7 +1028,7 @@ EXE_CHANGES_NEW = ("exe_acl", "exe_rmacl")          # antes, una ACL entra por s
 FILTERS = {"memexec": filter_memexec, "mmapx": filter_mmapx, "memopen": filter_memopen,
            "credexec": filter_credexec, "memdev": filter_memdev, "mprot": filter_mprot, "heapx": filter_heapx,
            "sockfam": rareasks.filter_sockfam, "autoload": rareasks.filter_autoload,
-           "bpfprog": bpfasks.filter_bpfprog}
+           "bpfprog": bpfasks.filter_bpfprog, proctrace.HOOK: proctrace.filter_tracex}
 # Estos dos pueden cargarse dormibles (bpf_ima_file_hash solo existe ahí): primero así y, si el núcleo no puede, sin él
 SLEEPABLE = ("memexec", "mmapx")
 
