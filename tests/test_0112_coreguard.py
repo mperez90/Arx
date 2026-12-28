@@ -1470,8 +1470,10 @@ class WhatThePersonSees(unittest.TestCase):
                 mock.patch.object(procid, "package_state", lambda path: self.state):
             f = self.find(target=cg.TRACE, session=False)
             self.assertEqual((f["kind"], f["sev"], f["item"]), ("bpf_load", "high", ("service", kshield.X_BPFREAD)))
-            self.assertIn(why, f["why"])
-            self.assertNotIn("item", self.find(target=cg.TRACE, session=None))
+            self.assertIn("sudo arx accept", f["why"])
+            unknown = self.find(target=cg.TRACE, session=None)
+            self.assertNotIn("item", unknown)
+            self.assertIn(why, unknown["why"])
             box = self.find(target=cg.TRACE, session=False, box="agente")
             self.assertEqual((box["sev"], box["target"]["container"], "item" in box), ("high", "agente", False))
             self.assertIn("en el contenedor agente", box["detail"])

@@ -21,7 +21,7 @@ import time
 from collections import namedtuple
 
 from arx.i18n import tr
-from arx.modules import snapseal, statsig
+from arx.modules import safepath, snapseal, statsig
 
 UNITS = "/etc/systemd/system"
 RULES = "/etc/udev/rules.d"
@@ -221,8 +221,9 @@ def runs(pid: int, script: str | None) -> bool:
     if place(script):
         return trusted(program(script))
     if trusted(of_pid(pid)):                 # su /usr es el de su snap base, que nadie puede escribir
+        got = safepath.stat_as(f"/proc/{pid}/root", script)
         try:
-            return os.stat(f"/proc/{pid}/root{script}").st_dev == os.stat(f"/proc/{pid}/exe").st_dev
+            return bool(got) and got[0].st_dev == os.stat(f"/proc/{pid}/exe").st_dev
         except OSError:
             return False
     return False
