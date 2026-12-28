@@ -3617,19 +3617,24 @@ def cg_mount_points() -> dict[int, int]:
     return out
 
 
-def mount_namespaces(procs: dict[int, int]) -> list[int]:
+def mount_namespaces(procs: dict[int, int]) -> dict[int, int]:
     """Los espacios de montajes desde los que se mira: el de pid 1 y los de los procesos principales de Arx (el
-    guardián, el gate, el vigía del DNS: sus unidades lo tienen propio y les llega lo del de pid 1 por propagación)."""
+    guardián, el gate, el vigía del DNS: sus unidades lo tienen propio y les llega lo del de pid 1 por propagación).
+    Número → descriptor abierto, que cierra quien llama: el núcleo da a un espacio nuevo el número libre más bajo, así
+    que el de uno que se fue pasa enseguida a otro programa; con el descriptor abierto, no."""
     from arx.modules import bpflsm
-    out: list[int] = []
+    out: dict[int, int] = {}
     for pid in [1, *(p for p, role in procs.items() if role in (bpflsm.ROLE_GUARD, bpflsm.ROLE_GATE,
                                                                  bpflsm.ROLE_WATCH))]:
         try:
-            ino = os.stat(f"/proc/{int(pid)}/ns/mnt").st_ino
+            fd = os.open(f"/proc/{int(pid)}/ns/mnt", os.O_RDONLY | os.O_CLOEXEC)
         except (OSError, ValueError):
             continue
-        if ino not in out:
-            out.append(ino)
+        ino = os.fstat(fd).st_ino
+        if ino in out:
+            os.close(fd)
+        else:
+            out[ino] = fd
     return out
 
 
@@ -6723,7 +6728,15 @@ class Keeper:
         self.sg.protect_files(files, keep=keep, core=_cgfiles_view.get("core") or ())
         self._cgview_event(keep)
         if getattr(self.sg, "mounts_guarded", None):
-            self.sg.protect_mounts(cg_mount_points(), mount_namespaces(procs))
+            spaces = mount_namespaces(procs)
+            held = self.__dict__.get("_mntns_held") or {}
+            try:
+                self.sg.protect_mounts(cg_mount_points(), list(spaces))
+                self._mntns_held, spaces = spaces, held       # los de antes, cerrados cuando ya no están en el mapa
+            finally:
+                for fd in spaces.values():
+                    with contextlib.suppress(OSError):
+                        os.close(fd)
 
     def _cgview_event(self, keep: bool, now: float | None = None) -> None:
         """cgvista (M1): una vista del árbol de cgroups que no se puede comprobar, o sin el directorio de una unidad de

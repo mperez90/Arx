@@ -769,6 +769,14 @@ class TheRootIsOpenedAgain(unittest.TestCase):
         self.assertIn("en un espacio de cgroups", got["detail"])
 
 
+def _is_open(fd: int) -> bool:
+    try:
+        os.fstat(fd)
+    except OSError:
+        return False
+    return True
+
+
 class WhatIsWatchedForMounts(_Tree):
     def test_the_root_and_system_slice(self):
         """rev-cgvista v24: sobre qué no se monta: la raíz de cgroup2 y system.slice."""
@@ -778,18 +786,31 @@ class WhatIsWatchedForMounts(_Tree):
 
     def test_from_pid_1_and_arx(self):
         """rev-cgvista v25: desde dónde se mira: el espacio de montajes de pid 1 y los de Arx."""
-        real = os.stat
-        ns = {"/proc/1/ns/mnt": 4026531841, "/proc/500/ns/mnt": 4026532999, "/proc/600/ns/mnt": 4026531841,
-              "/proc/700/ns/mnt": 4026533111}
+        real, files = os.open, {}
+        for name in ("host", "unit", "child"):
+            files[name] = os.path.join(self.sl, "ns-" + name)
+            with open(files[name], "w", encoding="utf-8"):
+                pass
+        ns = {"/proc/1/ns/mnt": "host", "/proc/500/ns/mnt": "unit", "/proc/600/ns/mnt": "host",
+              "/proc/700/ns/mnt": "child"}
+        opened = []
 
-        def stat(path, *a, **k):
+        def opens(path, *a, **k):
             if isinstance(path, str) and path in ns:
-                return os.stat_result((0, ns[path], 0, 0, 0, 0, 0, 0, 0, 0))
+                opened.append(real(files[ns[path]], os.O_RDONLY))
+                return opened[-1]
             return real(path, *a, **k)
-        with mock.patch.object(selfprotect.os, "stat", stat):
+        with mock.patch.object(selfprotect.os, "open", opens):
             got = selfprotect.mount_namespaces({500: bpflsm.ROLE_GUARD, 600: bpflsm.ROLE_GATE,
                                                 700: bpflsm.ROLE_CHILD})
-        self.assertEqual(got, [4026531841, 4026532999])   # pid 1 primero; un hijo de Arx no cuenta
+        # pid 1 primero; un hijo de Arx no cuenta; el repetido, cerrado, y los demás, abiertos
+        self.assertEqual(list(got), [os.stat(files["host"]).st_ino, os.stat(files["unit"]).st_ino])
+        self.assertEqual(list(got.values()), opened[:2])
+        self.assertEqual(len(opened), 3)
+        with self.assertRaises(OSError):
+            os.fstat(opened[2])
+        for fd in got.values():
+            os.close(fd)
 
 
 class AUnitIsSeenByItsOwnDirectory(_Tree):
@@ -877,9 +898,32 @@ class NothingIsRemovedWithAViewThatCannotBeChecked(_Tree):
         with mock.patch.object(selfprotect, "arx_cgfiles", lambda root=None: {}), \
                 mock.patch.object(selfprotect, "cgfiles_complete", lambda: True), \
                 mock.patch.object(selfprotect, "cg_mount_points", lambda: {5: 2}), \
-                mock.patch.object(selfprotect, "mount_namespaces", lambda procs: [41]):
+                mock.patch.object(selfprotect, "mount_namespaces", lambda procs: {41: os.dup(0)}):
             k._sync_cgfiles({})
+        self.addCleanup(os.close, k._mntns_held[41])
         self.assertEqual(said, [({5: 2}, [41])])
+
+    def test_a_mount_namespace_is_held_while_it_is_in_the_map(self):
+        """El número de un espacio de montajes que se fue es del siguiente que se crea: abierto hasta quitarlo."""
+        k = selfprotect.Keeper({})
+        is_open = []
+        k.sg = mock.Mock(mounts_guarded=["mount"], protect_files=lambda files, keep=False, core=(): None,
+                         protect_mounts=lambda inodes, ns: is_open.append([_is_open(f) for f in fds]))
+        fds = [os.dup(0) for _ in range(3)]
+        rounds = [{41: fds[0]}, {42: fds[1]}, {43: fds[2]}]
+        with mock.patch.object(selfprotect, "arx_cgfiles", lambda root=None: {}), \
+                mock.patch.object(selfprotect, "cgfiles_complete", lambda: True), \
+                mock.patch.object(selfprotect, "cg_mount_points", lambda: {5: 2}), \
+                mock.patch.object(selfprotect, "mount_namespaces", lambda procs: rounds.pop(0)):
+            k._sync_cgfiles({})
+            k._sync_cgfiles({})                # al decirle el 42 al mapa, el 41 sigue abierto; después, ya no
+            self.assertEqual(is_open, [[True, True, True], [True, True, True]])
+            self.assertEqual([_is_open(f) for f in fds], [False, True, True])
+            k.sg.protect_mounts = mock.Mock(side_effect=OSError(28, "map"))
+            with self.assertRaises(OSError):
+                k._sync_cgfiles({})            # el mapa se queda como estaba: también lo abierto
+        self.assertEqual([_is_open(f) for f in fds], [False, True, False])
+        os.close(fds[1])
 
     def complete(self, view, active):
         selfprotect._cgfiles_view.update(view)
