@@ -37,7 +37,7 @@ sys.path[:0] = [os.path.join(HERE, "..", "src"), HERE]
 import test_0112_crear_en_el_nucleo as made  # noqa: E402
 from arx import cgroupfs, config  # noqa: E402
 from arx.modules import (bindtrace, bpflsm, bpfring, cryptprobe, dnsasked, kbrake, keepguard, kguard, kshield, landtrace, modguard, origin,  # noqa: E402
-                         ownmark, piprun, procguard, readerlog, resumeguard, smbprobe, sysctlguard, unitchain, webopen)
+                         ownmark, piprun, procguard, readerlog, resumeguard, rushguard, smbprobe, sysctlguard, unitchain, webopen)
 
 PINS = "/sys/fs/bpf/arx-load-test"
 CGROUP2 = next((p for p in ("/sys/fs/cgroup/unified", "/sys/fs/cgroup") if os.path.isdir(p)), None)     # híbrido o solo él
@@ -61,6 +61,7 @@ COVERED = {
     ("modules/modguard.py", "ModGuard"): "test_module_guard",
     ("modules/kbrake.py", "Brake"): "test_brake",
     ("modules/resumeguard.py", "Still"): "test_still",
+    ("modules/rushguard.py", "Burst"): "test_burst",
     ("modules/landtrace.py", "Trace"): "test_landlock_trace",
     ("modules/bindtrace.py", "BindTrace"): "test_bind_trace",
     ("modules/dnsasked.py", "Asked"): "test_dns_asked",
@@ -729,6 +730,11 @@ class EveryProgram(unittest.TestCase):
         with self.every("arx_still_kill", "arx_still_sigio", "arx_still_trace", "arx_still_told"):
             still = self.closing(resumeguard.Still(lambda pid, birth: None))
             self.assertEqual((still.missing, still.told, sorted(still.links)), ([], None, ["kill", "sigio", "told", "trace"]))
+
+    def test_burst(self):
+        with self.every(*(f"arx_burst_{h[:5]}" for h in rushguard.HOOKS)):
+            burst = self.closing(rushguard.Burst())
+            self.assertEqual(len(burst.links), len(rushguard.HOOKS))
 
     def test_landlock_trace(self):
         with open(bpflsm.BTF_PATH, "rb") as f:

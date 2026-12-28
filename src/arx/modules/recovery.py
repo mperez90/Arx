@@ -68,13 +68,15 @@ INDEX_BATCH = 1000              # filas del índice por escritura
 RACY_S = 60.0                   # un fichero tocado tan cerca de una versión pudo cambiar después con la misma fecha (lo
 #                                 escrito por mmap la pone al ensuciar la página, no al escribir): no basta su fecha
 RECOUNT_S = 86400               # lo que ocupan las copias, contado otra vez como mucho una vez al día si falta sitio
-THIN_FULL = 80.0
+THIN_FULL = 80.0                # % ocupado: ni una instantánea más en un pool fino, y las de más de un día empiezan a irse
+THIN_TIGHT = 95.0              # y aquí se van también las del último día, menos la última; en ZFS, hasta aquí se hacen
 CMD_TIMEOUT_S = 120
 OWN_FSID = ("btrfs", "zfs", "ext4", "ext3")      # sistemas cuyo f_fsid va escrito en el disco
 AWAY_S = 86400                  # lo que se espera a un volumen que no está montado, si en su carpeta aparecen ficheros
 TICK_LOCK_S = 60.0              # lo que espera una vuelta a que otro proceso suelte las versiones
 DROP_LOCK_S = 5.0               # y lo que espera una petición de quitarlas
 NUDGE_S = 30.0                 # entre dos vueltas adelantadas, como mínimo
+GROWING_S = 10.0               # si la lista de un caso creció hace menos, quien los cambia sigue
 SAFETY_S = 2.0                 # una versión hecha en los 2 s antes del primer fichero cifrado no cuenta
 FICLONE = 0x40049409
 COPY_MODE = 0o1600             # de los ficheros de las copias; el bit de más, para keepguard (keepguard.MARK_MODE)
@@ -268,6 +270,30 @@ def _snap_dir(b: dict) -> str:
     return os.path.join(b["subvol"], SNAP_DIR)
 
 
+def _full(b: dict) -> float | None:
+    """El % ocupado de donde viven las instantáneas de `b`: el pool fino; en ZFS, el pool o la cuota (que también las cuenta)
+    que esté más llena. None si no se sabe, o si no son instantáneas de esas."""
+    try:
+        if b.get("kind") == "lvm-thin":
+            rc, txt = _run(["lvs", "--noheadings", "-o", "data_percent", f"{b['vg']}/{b['pool']}"], timeout=20)
+            return float(txt.strip() or 0) if rc == 0 else None
+        if b.get("kind") == "zfs":
+            parts = b["dataset"].split("/")
+            rc, txt = _run(["zfs", "list", "-H", "-p", "-o", "used,available,quota",
+                            *("/".join(parts[:i + 1]) for i in range(len(parts)))], timeout=20)
+            if rc != 0:
+                return None
+            most = 0.0
+            for i, line in enumerate(txt.strip("\n").split("\n")):
+                used, free, quota = (int(x) if x.isdigit() else 0 for x in line.split("\t"))
+                total = quota or (used + free if i == 0 else 0)
+                most = max(most, 100.0 * used / total if total else 0.0)
+            return round(most, 2)
+    except (ValueError, KeyError):
+        pass
+    return None
+
+
 def take(b: dict, now: float, cfg: dict | None = None) -> tuple[str | None, str | None]:
     """(nombre de la versión, error)."""
     name = PREFIX + _stamp(now)
@@ -279,17 +305,17 @@ def take(b: dict, now: float, cfg: dict | None = None) -> tuple[str | None, str 
             return None, e.strerror or type(e).__name__
         return name, None
     if kind == "zfs":
+        p = _full(b)
+        if p is not None and p >= THIN_TIGHT:
+            return None, tr("the ZFS pool, or its quota, is {p} % full: no snapshot (it would fill it)", p=f"{p:g}")
         rc, txt = _run(["zfs", "snapshot", f"{b['dataset']}@{name}"])
         if rc != 0:
             return None, txt.strip()[:200]
         return name, None if snapkeep.hold(_run, b["dataset"], [name]) else tr("ZFS did not let Arx hold it")
     if kind == "lvm-thin":
-        rc, txt = _run(["lvs", "--noheadings", "-o", "data_percent", f"{b['vg']}/{b['pool']}"], timeout=20)
-        try:
-            if rc == 0 and float(txt.strip() or 0) >= THIN_FULL:
-                return None, tr("the thin pool is {p} % full: no snapshot (it would fill it)", p=txt.strip())
-        except ValueError:
-            pass
+        p = _full(b)
+        if p is not None and p >= THIN_FULL:
+            return None, tr("the thin pool is {p} % full: no snapshot (it would fill it)", p=f"{p:g}")
         used, k = snapkeep.thin(_run, b["vg"]) or {}, 0
         while name in used and k < 60:       # otro volumen del grupo tiene ya una de este segundo
             k += 1
@@ -318,10 +344,12 @@ def drop(b: dict, name: str) -> bool:
             return False
         return True
     if kind == "zfs":
+        snapkeep.held.free(b, name)
         snapkeep.release(_run, f"{b['dataset']}@{name}")
-        return _run(["zfs", "destroy", f"{b['dataset']}@{name}"])[0] == 0
+        return snapkeep.remove(_run, ["zfs", "destroy", f"{b['dataset']}@{name}"], "busy")
     if kind == "lvm-thin":
-        return _run(["lvremove", "-q", "-y", f"{b['vg']}/{name}"])[0] == 0
+        snapkeep.held.free(b, name)
+        return snapkeep.remove(_run, ["lvremove", "-q", "-y", f"{b['vg']}/{name}"], "in use")
     if kind == "copies":
         return _drop_copy(_copies_root() / _rootkey(b["root"]), name)
     return False
@@ -1130,7 +1158,8 @@ def _at(name: str) -> float:
 
 def _bye(d: dict, r: dict, b: dict, gone: list[dict], roots) -> None:
     """Fuera esas versiones de una raíz. Antes de empezar se apunta cuáles (`dropping`): una que falte y no esté ahí no la quitó
-    Arx. La que también es de otra raíz vigilada del mismo volumen se queda para ella."""
+    Arx, y las que tenga abiertas el gate las suelta al leerlo (snapkeep.Held). La que también es de otra raíz vigilada del mismo
+    volumen se queda para ella."""
     if not gone:
         return
     store = _store_of(b)
@@ -1141,6 +1170,102 @@ def _bye(d: dict, r: dict, b: dict, gone: list[dict], roots) -> None:
     for v in gone:
         if v["name"] in shared or drop(b, v["name"]):
             r["versions"].remove(v)
+    _not_dropped(r)
+
+
+def _make_room(d: dict, b: dict, now: float, roots) -> tuple[int, float | None]:
+    """Las instantáneas no dejan irse lo que se borra o se reescribe: si donde viven falta sitio, fuera las más viejas, de una en una
+    y mirando otra vez tras cada una. (cuántas, % ocupado). La última se queda siempre; las del último día, hasta THIN_TIGHT: si a
+    mitad de un cifrado se llena el pool, la última puede llevar ya dentro algo cifrado."""
+    store, gone, p = _store_of(b), 0, _full(b)
+    if store is None or p is None or p < THIN_FULL:
+        return 0, p
+    peers = [o for o in roots if _store_of((d["roots"].get(o) or {}).get("back")) == store]
+    ordered = sorted({v["name"]: v["at"] for o in peers for v in d["roots"][o].get("versions", [])}.items(),
+                     key=lambda x: x[1])
+    for name, at in ordered[:-1]:
+        if p is None or p < THIN_FULL or (p < THIN_TIGHT and now - at < 86400):
+            break
+        for o in peers:                    # la de un volumen compartido se va con la última raíz que la tenga
+            r = d["roots"][o]
+            _bye(d, r, {**b, "root": o}, [v for v in r.get("versions", []) if v["name"] == name], roots)
+        if any(v["name"] == name for o in peers for v in d["roots"][o].get("versions", [])):
+            break                          # no se dejó quitar
+        gone += 1
+        if b["kind"] == "zfs":             # ZFS devuelve el sitio poco a poco
+            _run(["zpool", "wait", "-t", "free", b["dataset"].split("/")[0]], timeout=20)
+        p = _full(b)
+    return gone, p
+
+
+def _not_dropped(r: dict) -> None:
+    """Las que se iban a quitar y siguen ahí vuelven a guardarse como las demás. Quedan en `tried` hasta la vuelta siguiente: una
+    orden que se dio por perdida puede acabar después."""
+    left = {v["name"] for v in r.get("versions") or ()} & set(r.get("dropping") or ())
+    if left:
+        r["dropping"] = [n for n in r["dropping"] if n not in left]
+        r["tried"] = sorted(left)
+
+
+def _specs(b: dict, r: dict, cache: dict) -> dict:
+    """{volumen: snapkeep.dm_specs} del grupo de una raíz de LVM, si alguna de sus versiones no lleva aún lo suyo o cambió el nombre
+    del grupo. Una vez por vuelta y grupo."""
+    if b.get("kind") != "lvm-thin" or all((v.get("dm") or {}).get("name") == snapkeep.dm_name(b["vg"], v["name"])
+                                          for v in r["versions"]):
+        return {}
+    if b["vg"] not in cache:
+        cache[b["vg"]] = snapkeep.dm_specs(_run, b["vg"])
+    return cache[b["vg"]]
+
+
+def _renamed(r: dict, b: dict, there, cache: dict) -> list[str]:
+    """Devuelve su nombre a las instantáneas de Arx que ahora tienen otro: son las mismas, por su número o su uuid, y en ZFS también
+    por cuándo se hicieron (los números se reutilizan)."""
+    gone = [v for v in r.get("versions") or () if v["name"] not in there
+            and v["name"] not in (*(r.get("dropping") or ()), *(r.get("tried") or ()))]
+    done = []
+    if gone and b.get("kind") == "zfs":
+        try:
+            now = snapkeep.listed(os.path.join(b["mount"], ".zfs", "snapshot"))
+        except OSError:
+            return []
+        for v in gone:
+            for n in [n for n, i in now.items() if v.get("id") and i == v["id"]]:
+                rc, txt = _run(["zfs", "get", "-Hp", "-o", "value", "creation", f"{b['dataset']}@{n}"], 20)
+                if rc == 0 and txt.strip().isdigit() and abs(int(txt) - _at(v["name"])) <= 120 \
+                        and _run(["zfs", "rename", f"{b['dataset']}@{n}", f"{b['dataset']}@{v['name']}"])[0] == 0:
+                    done.append(v["name"])
+    elif any(v.get("dm") for v in gone) and b.get("kind") == "lvm-thin":
+        if b["vg"] not in cache:
+            cache[b["vg"]] = snapkeep.dm_specs(_run, b["vg"])
+        name = {s["uuid"]: n for n, s in cache[b["vg"]].items()}
+        for v in gone:
+            n = name.get((v.get("dm") or {}).get("uuid"))
+            if n and _run(["lvrename", "-q", b["vg"], n, v["name"]])[0] == 0:
+                done.append(v["name"])
+        if done:
+            cache.pop(b["vg"])
+    return done
+
+
+def _not_open(d: dict, roots, day: str) -> list[dict]:
+    """Las de ZFS o LVM que el guardián no pudo abrir con su volumen montado: se dice una vez al día por raíz."""
+    names: dict[str, list] = {}
+    for key, spec in list(snapkeep.held.missing.items()):
+        if spec["root"] in roots and not d["roots"].get(spec["root"], {}).get("away") and \
+                os.path.isdir("/sys/module/zfs" if key[0] == "zfs" else "/sys/module/dm_thin_pool"):
+            names.setdefault(spec["root"], []).append((spec["version"], spec["why"]))
+    return [{"sev": "med", "kind": "recovery",
+             "detail": tr("Arx could not open {n} recovery version(s) of {root} to hold them: {names} ({err})", n=len(got),
+                          root=root, names=", ".join(sorted(n for n, _ in got)[-5:]), err=got[-1][1]),
+             "why": tr("while Arx has a version open, the system does not let anyone remove it. Look at the state of that volume "
+                       "(zpool status, lvs); Arx keeps trying, and makes a new version if one is gone"),
+             "target": {"root": root}, "fp_key": f"recovery|open|{root}|{day}"} for root, got in names.items()]
+
+
+def hold() -> None:
+    """Abiertas las versiones de ZFS y LVM que dice el estado, si cambió (el guardián, en cada vuelta)."""
+    snapkeep.held.follow(str(_state_path()))
 
 
 def _of_another(r: dict, b: dict, there) -> tuple[list[dict], bool]:
@@ -1160,7 +1285,7 @@ def _still_there(r: dict, b: dict, there) -> list[str]:
     for v in r.get("versions", []):
         now_id = ids.get(v["name"])
         if v["name"] not in there or (v.get("id") and now_id and now_id != v["id"]):
-            if v["name"] not in (r.get("dropping") or ()):
+            if v["name"] not in (*(r.get("dropping") or ()), *(r.get("tried") or ())):
                 lost.append(v["name"])
             continue
         if now_id and not v.get("id"):
@@ -1237,7 +1362,9 @@ def _tick(roots: list[str], cfg: dict | None, now: float) -> list[dict]:
     made: dict[str, tuple] = {}      # las instantáneas de esta vuelta, por volumen
     seen: dict[str, object] = {}     # lo que hay en cada uno
     told: set[tuple] = set()
+    groups: dict[str, dict] = {}     # lo de device-mapper, por grupo de LVM
     day = time.strftime("%Y-%m-%d", time.gmtime(now))
+    out += _not_open(d, backs, day)
 
     def there_in(b: dict):
         key = _store_of(b)
@@ -1247,6 +1374,12 @@ def _tick(roots: list[str], cfg: dict | None, now: float) -> list[dict]:
             seen[key] = existing(b)
         return seen[key]
 
+    def prune(r: dict, b: dict) -> None:
+        kept = keep([(v["name"], v["at"]) for v in r["versions"]], now,
+                    {v["name"]: v["until"] for v in r["versions"] if v.get("until")})
+        _bye(d, r, b, [v for v in r["versions"] if v["name"] not in kept], roots)
+
+    roomy: set = set()                     # los volúmenes donde ya se miró en esta vuelta si falta sitio
     for root in roots:
         _stay()
         r = d["roots"].setdefault(root, {"versions": []})
@@ -1277,6 +1410,16 @@ def _tick(roots: list[str], cfg: dict | None, now: float) -> list[dict]:
         r["back"] = {k: b[k] for k in _BACK if b.get(k) is not None}
         had = bool(r.get("versions"))
         there = there_in(b) if had else set()
+        back = _renamed(r, b, there, groups) if there is not None else []
+        if back:
+            seen.pop(_store_of(b), None)
+            there = there_in(b)
+            out.append({"sev": "high", "kind": "recovery",
+                        "detail": tr("{n} recovery version(s) of {root} had been given another name, and Arx gave them theirs back: "
+                                     "{names}", n=len(back), root=root, names=", ".join(back[-5:])),
+                        "why": tr("nothing is lost: they are the same snapshots. Nobody needs to rename them, so look at who was "
+                                  "administering the server"),
+                        "target": {"root": root, "backend": b.get("kind")}, "fp_key": f"recovery|renamed|{root}|{back[-1]}"})
         lost = _still_there(r, b, there) if there is not None else []   # sin poder listar, lo anotado se queda
         if lost and (_store_of(b), *lost) not in told:       # las de un volumen compartido, una vez
             told.add((_store_of(b), *lost))
@@ -1287,6 +1430,12 @@ def _tick(roots: list[str], cfg: dict | None, now: float) -> list[dict]:
                                   "first. Arx makes a new one at once; look at who was administering the server and at what "
                                   "is writing in that folder"),
                         "target": {"root": root, "backend": b.get("kind")}, "fp_key": f"recovery|lost|{root}|{lost[-1]}"})
+        if there is not None:
+            r.pop("tried", None)
+            _not_dropped(r)
+        specs = _specs(b, r, groups)
+        for v in r["versions"] if specs else ():
+            v.update({"dm": specs[v["name"]]} if v["name"] in specs else {})
         if b.get("kind") == "zfs" and r["versions"]:
             snapkeep.hold(_run, b["dataset"], [v["name"] for v in r["versions"]])
         vanished = bool(lost) or (had and not r["versions"])   # las borraron o se rehízo el disco: otra en el acto (lab B3)
@@ -1297,6 +1446,21 @@ def _tick(roots: list[str], cfg: dict | None, now: float) -> list[dict]:
         r["last_try"] = now
         r["kind"] = b.get("kind")
         _save(d)   # antes de empezar: si el guardián muere a mitad, no la repite nada más volver
+        # se poda se haga o no una nueva: con el pool lleno no se hace, y son las viejas las que ocupan
+        if b.get("kind"):
+            prune(r, b)
+            if _store_of(b) not in roomy:
+                roomy.add(_store_of(b))
+                early, p = _make_room(d, b, now, roots)
+                if early:
+                    seen.pop(_store_of(b), None)
+                    out.append({"sev": "low", "kind": "recovery",
+                                "detail": tr("{n} old recovery version(s) of {root} removed before their time: the storage they share "
+                                             "with your files was too full ({p} % now)", n=early, root=root,
+                                             p="?" if p is None else f"{p:g}"),
+                                "why": tr("a snapshot keeps the space of what is deleted or rewritten. Arx removes the oldest "
+                                          "ones first and always keeps the latest; free some space, or make the pool bigger"),
+                                "target": {"root": root, "backend": b.get("kind")}, "fp_key": f"recovery|room|{root}|{day}"})
         last = (r.get("versions") or [{}])[-1]
         if b.get("kind") == "copies" and last.get("started") and not vanished \
                 and int(r.get("idle_run") or 0) < MAX_IDLE_SKIPS:
@@ -1335,11 +1499,13 @@ def _tick(roots: list[str], cfg: dict | None, now: float) -> list[dict]:
             ids = there_in(b) if store else None
             num = ids.get(name) if isinstance(ids, dict) else None
             new = {"name": name, "at": at, "started": now, **({"id": num} if num else {}), **({"why": err} if err else {})}
+            if b.get("kind") == "lvm-thin":
+                if name not in groups.get(b["vg"], ()):
+                    groups[b["vg"]] = snapkeep.dm_specs(_run, b["vg"])
+                new.update({"dm": groups[b["vg"]][name]} if name in groups[b["vg"]] else {})
             r["versions"] = [*(v for v in r.get("versions", []) if v["name"] != name), new][-200:]
             r["last"] = now
-            kept = keep([(v["name"], v["at"]) for v in r["versions"]], now,
-                        {v["name"]: v["until"] for v in r["versions"] if v.get("until")})
-            _bye(d, r, b, [v for v in r["versions"] if v["name"] not in kept], roots)
+            prune(r, b)
         if b.get("kind") == "copies":
             _slim(b, r["versions"], len(copied), cfg, now, lambda gone, r=r, b=b: _bye(d, r, b, gone, roots))
         r["error"] = err
@@ -1384,16 +1550,19 @@ def _drop_asked(asks: list[dict]) -> list[str]:
         if not b:
             continue
         store = _store_of(b)
-        for o, other in d["roots"].items():      # la de un volumen compartido, para todas las suyas
-            if o != root and not (store and _store_of(other.get("back")) == store):
-                continue
-            mine = [v for v in other.get("versions", []) if name in ("all", v["name"])]
-            other["dropping"] = sorted({v["name"] for v in mine})
-            _save(d)
-            for v in mine:
+        # la de un volumen compartido, para todas las suyas; y apuntado en todas antes de quitar la primera: el gate suelta la que
+        # ya no es de ninguna
+        every_root = [other for o, other in d["roots"].items()
+                      if o == root or (store and _store_of(other.get("back")) == store)]
+        for other in every_root:
+            other["dropping"] = sorted({v["name"] for v in other.get("versions", []) if name in ("all", v["name"])})
+        _save(d)
+        for other in every_root:
+            for v in [v for v in other.get("versions", []) if v["name"] in other["dropping"]]:
                 if v["name"] in done or drop(b, v["name"]):
                     other["versions"].remove(v)
                     done += [v["name"]] if v["name"] not in done else []
+            _not_dropped(other)
         if name == "all" and store:
             done += [n for n in existing(b) or () if drop(b, n)]      # y las que ya no apuntaba
         every += done
@@ -1414,36 +1583,63 @@ def original_name(path: str, new_ext: str | None) -> str:
 
 
 class _View:
-    """Una versión abierta para leer: la ruta de cada fichero dentro de ella. LVM thin se monta y se desmonta."""
+    """Una versión abierta para leer: la ruta de cada fichero dentro de ella. Las de LVM y ZFS se montan aparte y se desmontan: en
+    `.zfs/snapshot` no se ve por dentro la que Arx tiene abierta."""
 
     def __init__(self, b: dict, name: str):
         self.b, self.name, self.mnt = b, name, None
         self.index = {}   # o _Index (copias)
+        self.dm = None    # la de LVM que se activó aquí
 
     def __enter__(self):
         kind = self.b["kind"]
         if kind == "lvm-thin":
-            dev = f"/dev/{self.b['vg']}/{self.name}"
-            if _run(["lvchange", "-q", "-ay", "-K", f"{self.b['vg']}/{self.name}"])[0] != 0:
-                raise OSError(errno.EIO, "lvchange")
-            # fuera de los directorios de Arx (en /run): lo montado dentro de ellos es «algo encima» para el gate y el
-            # sistema, también si lo monta otro proceso de Arx (la consola, arx recover)
-            self.mnt = str((config.run_dir() or Path("/run/arx")) / "recovery-mnt" / self.name)
+            dev = self._device()
+            self.mnt = os.path.join(snapkeep.mounts_dir(), self.name)
             os.makedirs(self.mnt, mode=0o700, exist_ok=True)
             opts = "ro,nouuid,norecovery" if self.b.get("fstype") == "xfs" else "ro,noload"
             if _run(["mount", "-o", opts, dev, self.mnt])[0] != 0:
-                _run(["lvchange", "-q", "-an", f"{self.b['vg']}/{self.name}"])
+                self._off()
                 raise OSError(errno.EIO, "mount")
+        if kind == "zfs":
+            point = os.path.join(snapkeep.mounts_dir(), self.name)
+            try:
+                os.makedirs(point, mode=0o700, exist_ok=True)
+                snapkeep.zfs_mount(f"{self.b['dataset']}@{self.name}", point)
+                self.mnt = point
+            except OSError:         # sin permiso para montar: por `.zfs/snapshot`
+                pass
         if kind == "copies":
             self.index = _Index(_copies_root() / _rootkey(self.b["root"]) / self.name)
         return self
+
+    def _device(self) -> str:
+        """El dispositivo de la de LVM, activada si no lo estaba. Con sus datos de device-mapper, sin tocar los enlaces de
+        /dev/disk; una de antes de tenerlos, con LVM."""
+        spec = next((v.get("dm") for v in versions(self.b.get("root")) if v["name"] == self.name), None)
+        if spec:
+            dev, made = snapkeep.dm_on(spec)
+            self.dm = spec if made else {}
+            return snapkeep.dm_path(dev)
+        if _run(["lvchange", "-q", "-ay", "-K", f"{self.b['vg']}/{self.name}"])[0] != 0:
+            raise OSError(errno.EIO, "lvchange")
+        return f"/dev/{self.b['vg']}/{self.name}"
+
+    def _off(self) -> None:
+        if self.dm is None:
+            _run(["lvchange", "-q", "-an", f"{self.b['vg']}/{self.name}"])
+        elif self.dm:
+            snapkeep.dm_off(self.dm)
 
     def __exit__(self, *exc):
         if isinstance(self.index, _Index):
             self.index.close()
         if self.mnt:
-            _run(["umount", self.mnt])
-            _run(["lvchange", "-q", "-an", f"{self.b['vg']}/{self.name}"])
+            if self.b["kind"] == "zfs":
+                snapkeep.unmount(self.mnt)
+            else:
+                _run(["umount", self.mnt])
+                self._off()
             try:
                 treeops.rmdir(self.mnt)
             except OSError:
@@ -1461,7 +1657,7 @@ class _View:
         if kind == "btrfs":
             base, top = os.path.join(_snap_dir(self.b), self.name), self.b["subvol"]
         elif kind == "zfs":
-            base, top = os.path.join(self.b["mount"], ".zfs", "snapshot", self.name), self.b["mount"]
+            base, top = self.mnt or os.path.join(self.b["mount"], ".zfs", "snapshot", self.name), self.b["mount"]
         elif kind == "lvm-thin":
             base, top = self.mnt, self.b["mount"]
         else:
@@ -1629,17 +1825,23 @@ def _put_back(got: tuple[str, dict | None], path: str, dest: str, evidence: str,
 
 
 def recover(fp: str, target: dict, cfg: dict | None = None, roots: list[str] | None = None) -> dict:
-    """Devuelve lo que tocó el cifrador de la incidencia `fp`. {ok, restored, missing, evidence, versions, attrs, why}."""
+    """Devuelve lo que tocó el cifrador de la incidencia `fp`. {ok, restored, missing, evidence, versions, attrs, why, hourly
+    (lo que salió de una versión periódica y de cuándo es: lo cambiado después no está; `hourly_n` son todos y `hourly_at` sus
+    horas), no_version y bare (los que se fueron sin copia y no están en la lista)}."""
     from arx.modules import ransomware
     if _alive(target):
         return {"ok": False, "why": tr("the encryptor is still running: contain it first (arx authorize) or stop it")}
     touched = ransomware.touched(target.get("touched") or "")
     paths = touched.get("paths") or ([target["path"]] if target.get("path") else [])
     since = float(touched.get("since") or target.get("since") or time.time())
+    if not target.get("pid") and 0 <= time.time() - float(touched.get("grew") or 0) < GROWING_S:      # no hay pid al que mirar
+        return {"ok": False, "why": tr("files of this case are still being changed: wait until that ends, or stop it, and run "
+                                       "this again")}
     if not paths:
         return {"ok": False, "why": tr("this incident has no list of files to bring back")}
     roots = roots or ransomware.data_roots(cfg)
     restored, missing, evidence_dirs, used, checked, backs, unput = [], [], set(), {}, {}, {}, {}
+    hourly, without = [], []
     table, first, noted = mounts(), firstcopy.rows(), _load()["roots"]
     for path in dict.fromkeys(paths):
         root = next((r for r in sorted(roots, key=len, reverse=True) if path == r or path.startswith(r + "/")), None)
@@ -1653,6 +1855,7 @@ def recover(fp: str, target: dict, cfg: dict | None = None, roots: list[str] | N
         saved = {cand: first[cand] for cand in (orig, path) if cand in first}
         if not b.get("kind") and not saved:
             missing.append(path)
+            without.append(path)
             continue
         if root not in checked:   # solo las que siguen ahí y son de este sistema de ficheros
             ok = _same_fs((noted.get(root) or {}).get("fs"), b)
@@ -1667,6 +1870,7 @@ def recover(fp: str, target: dict, cfg: dict | None = None, roots: list[str] | N
                      if (m := firstcopy.pick(rows, v["at"] if v else 0.0, since))), None)
         if v is None and near is None:
             missing.append(path)
+            without.append(path)
             continue
         mnt = evidence_base(b)
         evidence = evidence_dir(mnt, fp)
@@ -1684,6 +1888,10 @@ def recover(fp: str, target: dict, cfg: dict | None = None, roots: list[str] | N
                     if got:
                         dest, label = got[0], v["name"]
                         back = _put_back(got[1], path, dest, evidence, mnt, evidence_dirs, unput)
+                        if back:
+                            hourly.append({"path": dest, "at": v["at"]})
+                    elif near is None:      # se creó después de esa versión
+                        without.append(path)
         except OSError:
             back = False
         if back:
@@ -1693,11 +1901,13 @@ def recover(fp: str, target: dict, cfg: dict | None = None, roots: list[str] | N
             missing.append(path)
     return {"ok": bool(restored), "restored": len(restored), "missing": len(missing), "missing_paths": missing[:20],
             "evidence": sorted(evidence_dirs), "versions": {r: ", ".join(sorted(v)) for r, v in used.items()},
-            "attrs": unput}
+            "attrs": unput, "hourly": hourly[:20], "no_version": without[:20], "hourly_n": len(hourly),
+            "hourly_at": sorted({h["at"] for h in hourly}), "bare": touched.get("bare") or 0}
 
 
 def find_incident(ref: str, tail_bytes: int = 8 << 20) -> tuple[str, dict] | None:
-    """(fp, objetivo) del último incidente de ransomware cuyo id empieza por `ref`."""
+    """(fp, objetivo) del último incidente con ficheros que devolver cuyo id empieza por `ref`: un cifrado, o una destrucción
+    de la que se apuntó qué ficheros."""
     from arx.modules import response
     if not ref or not re.fullmatch(r"[0-9a-fA-F]{4,64}", ref):
         return None
@@ -1713,7 +1923,9 @@ def find_incident(ref: str, tail_bytes: int = 8 << 20) -> tuple[str, dict] | Non
             e = json.loads(line)
         except ValueError:
             continue
-        if e.get("finding_kind") == "ransomware" and str(e.get("fp") or "").startswith(ref.lower()):
+        if (e.get("finding_kind") == "ransomware" or (e.get("finding_kind") == "data_destruction"
+                                                      and recoverable(e.get("target") or {}))) \
+                and str(e.get("fp") or "").startswith(ref.lower()):
             return str(e["fp"]), e.get("target") or {}
     return None
 
@@ -1723,14 +1935,20 @@ def recoverable(target: dict) -> bool:
 
 
 def summary_text(res: dict) -> str:
+    bare = tr("; {n} more went without a copy and are not in the list", n=res["bare"]) if res.get("bare") else ""
     if not res.get("ok"):
         return res.get("why") or tr("nothing could be brought back ({m} file(s) without a version from before the "
-                                    "attack)", m=res.get("missing", 0))
+                                    "attack)", m=res.get("missing", 0)) + bare
     out = tr("{n} file(s) brought back from the version {v}", n=res["restored"],
              v=", ".join(sorted(set((res.get("versions") or {}).values()))) or "?")
+    if res.get("hourly_n"):
+        at = [time.strftime("%Y-%m-%d %H:%M", time.gmtime(t)) for t in res.get("hourly_at") or []]
+        out += tr("; {n} of them as they were at {at} UTC, without what was written after", n=res["hourly_n"],
+                  at=", ".join(at if len(at) < 5 else [*at[:2], "…", at[-1]]))
     if res.get("missing"):
         out += tr("; {m} without a version from before the attack (written within the last hour, or out of "
                   "budget)", m=res["missing"])
+    out += bare
     if res.get("evidence"):
         out += tr("; what was encrypted is kept, out of sight, in {d}", d=", ".join(res["evidence"]))
     if res.get("attrs"):

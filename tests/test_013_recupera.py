@@ -422,6 +422,100 @@ class TheNameOfAVolume(unittest.TestCase):
             self.assertFalse(recovery._dated(n), n)
 
 
+class WhenThereIsNoRoom(_Volumes):
+    KIND = "lvm-thin"
+
+    def setUp(self):
+        super().setUp()
+        self.full = lambda: 50.0
+        for p in (mock.patch.object(recovery, "_full", lambda b: self.full()),
+                  mock.patch.object(recovery, "_store_of", lambda b: b and "uno")):
+            p.start()
+            self.addCleanup(p.stop)
+
+    def back(self, root):
+        return {**super().back(root), "pool": "p", "dataset": "p/d"}
+
+    def fill(self, hours):
+        for h in range(hours):
+            recovery.tick(["/srv/a"], {}, T0 + h * 3600)
+        return T0 + hours * 3600
+
+    def refuse(self, b, now, cfg=None):
+        return None, "full"
+
+    def test_they_are_pruned_even_if_no_new_one_is_made(self):
+        now = self.fill(24 * 5)
+        self.assertGreater(len(self.disk), recovery.KEEP_HOURLY)
+        with mock.patch.object(recovery, "take", self.refuse):
+            recovery.tick(["/srv/a"], {}, now + 40 * 86400)
+        self.assertEqual(len(self.disk), recovery.KEEP_HOURLY)
+        self.assertEqual(self.names("/srv/a")[-1], max(self.disk))
+
+    def test_the_oldest_ones_go_first_and_those_of_a_day_stay(self):
+        now = self.fill(60)
+        self.dropped.clear()
+        self.full = lambda: 85.0
+        with mock.patch.object(recovery, "take", self.refuse):
+            out = recovery.tick(["/srv/a"], {}, now)
+        self.assertEqual(self.dropped, sorted(self.dropped))
+        left = [recovery._at(n) for n in self.disk]
+        self.assertTrue(left and all(now - at < 86400 for at in left))
+        self.assertEqual([f["fp_key"].split("|")[1] for f in out if f["sev"] == "low"], ["room"])
+
+    def test_almost_full_only_the_last_one_stays(self):
+        for kind in ("lvm-thin", "zfs"):
+            self.KIND = kind
+            now = self.fill(30)
+            newest = max(self.disk)
+            self.full = lambda: 97.0
+            with mock.patch.object(recovery, "take", self.refuse):
+                recovery.tick(["/srv/a"], {}, now)
+            self.assertEqual(list(self.disk), [newest])
+            self.full = lambda: 50.0
+            shutil.rmtree(self.tmp)
+            os.mkdir(self.tmp)
+            self.disk.clear()
+
+    def test_it_stops_when_there_is_room(self):
+        now = self.fill(60)
+        said = iter([90.0, 90.0, 88.0, 70.0] + [70.0] * 9)
+        self.full = lambda: next(said)
+        self.dropped.clear()
+        with mock.patch.object(recovery, "take", self.refuse):
+            recovery.tick(["/srv/a"], {}, now)
+        self.assertLessEqual(len(self.dropped), 4)
+
+    def test_nothing_goes_if_it_is_not_known(self):
+        now = self.fill(30)
+        before = dict(self.disk)
+        self.full = lambda: None
+        with mock.patch.object(recovery, "take", self.refuse):
+            recovery.tick(["/srv/a"], {}, now)
+        self.assertEqual(self.disk, before)
+
+
+class HowFullItIs(unittest.TestCase):
+    def full(self, b, said):
+        with mock.patch.object(recovery, "_run", lambda argv, timeout=0: said):
+            return recovery._full(b)
+
+    def test_what_each_tool_says(self):
+        thin, zfs = {"kind": "lvm-thin", "vg": "vg", "pool": "p"}, {"kind": "zfs", "dataset": "p/d"}
+        self.assertEqual(self.full(thin, (0, "  83.20\n")), 83.2)
+        self.assertEqual(self.full(zfs, (0, "50\t50\t0\n10\t50\t0\n")), 50.0)
+        self.assertEqual(self.full(zfs, (0, "50\t50\t0\n19\t1\t20\n")), 95.0)       # la cuota del dataset
+        for b, said in ((thin, (5, "")), (thin, (0, "nada")), (zfs, (1, "")), ({"kind": "btrfs"}, (0, "99")), ({}, (0, "99"))):
+            self.assertIsNone(self.full(b, said))
+
+    def test_no_new_one_in_a_full_pool_of_zfs(self):
+        with mock.patch.object(recovery, "_full", lambda b: 96.0), mock.patch.object(recovery, "_run") as ran:
+            name, why = recovery.take({"kind": "zfs", "dataset": "p/d", "mount": "/p", "root": "/p"}, T0)
+        self.assertIsNone(name)
+        self.assertIn("96", why)
+        ran.assert_not_called()
+
+
 class ThinVersions(_Volumes):
     KIND = "lvm-thin"
 
@@ -613,7 +707,7 @@ class TheGuardianFirst(unittest.TestCase):
     def setUp(self):
         self.k = selfprotect.Keeper.__new__(selfprotect.Keeper)
         self.k._event = mock.Mock()
-        self.k.__dict__["_keep_roots"] = mock.Mock(look=lambda _i: [], keys=lambda: [(5, 1, 0)])
+        self.k.__dict__["_keep_roots"] = mock.Mock(look=lambda _i, _d=(): [], keys=lambda: [(5, 1, 0)])
         self.sec = mock.Mock(fds={"keep": 9}, who=set())
         self.sec.set_keep.return_value = True
         self.put, self.now = {}, 100.0
@@ -786,14 +880,19 @@ class JustBeforeTheChange(unittest.TestCase):
 
     def test_a_disk_that_does_not_answer_holds_nobody(self):
         import threading
-        go = threading.Event()
+        go, copying = threading.Event(), threading.Event()
         self.addCleanup(go.set)
         self.first.reader(self.ME, 1, str(self.docs))
         f = self.file("a.pdf")
         efd = os.open(f, os.O_RDONLY)
         self.path[f"/proc/self/fd/{efd}"] = str(f)
-        with mock.patch.object(self.first, "_copy", lambda *_a: go.wait(20) and "late"):
+
+        def stuck(*_a):
+            copying.set()
+            return go.wait(20) and "late"
+        with mock.patch.object(self.first, "_copy", stuck):
             self.assertTrue(self.first.take(efd, self.ME))
+            self.assertTrue(copying.wait(10))    # el hilo ya está en el disco: si no llegó, no hay nada parado
             self.first.tick(time.monotonic() + firstcopy.WAIT_S + 0.1)
             self.assertEqual(self.told, [(efd, True)])       # contestado sin esperar al hilo
             self.assertFalse(self.opens(f))                  # y mientras siga así, no se le da más
@@ -864,6 +963,26 @@ class JustBeforeTheChange(unittest.TestCase):
         self.assertEqual(firstcopy.pick(rows, 505.0, 505.0)["at"], 510.0)
         self.assertEqual(firstcopy.pick(rows, 0, 900.0)["at"], 510.0)
         self.assertIsNone(firstcopy.pick(rows, 600.0, 505.0))
+
+
+class HowItEnded(unittest.TestCase):
+    def test_each_file_says_if_it_was_kept(self):
+        first = firstcopy.First(None, 9, None, None)
+        now = time.time_ns()
+        self.assertIsNone(first.kept("/srv/a", now))
+        first._end("/srv/a", None)
+        first._end("/srv/a", "/x")                             # lo de después ya no es lo que era
+        first._end("/srv/b", "/x")
+        self.assertEqual((first.kept("/srv/a", now), first.kept("/srv/b", now)), (False, True))
+        self.assertIsNone(first.kept("/srv/b", now + int(2 * firstcopy.AROUND_S * 10**9)))      # de otra vez
+
+    def test_a_copy_that_fails_or_has_no_thread(self):
+        first = firstcopy.First(None, 9, None, None)
+        with mock.patch.object(first, "_save_now", side_effect=OSError), self.assertRaises(OSError):
+            first._save(3, None, "/srv/a", 1, {}, None, 0.0)
+        with mock.patch.object(first, "_going", return_value=False):
+            self.assertFalse(first.going(3, "/srv/b", 1, {}))
+        self.assertEqual([first.kept(p, time.time_ns()) for p in ("/srv/a", "/srv/b")], [False, False])
 
 
 class AsItWas(unittest.TestCase):

@@ -19,7 +19,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."
 sys.path.insert(0, os.path.dirname(__file__))
 
 from arx import sdbus  # noqa: E402
-from arx.modules import arxprog, bpflsm, coreguard, corevouch, gate, gateown, kbrake, kguard, kshield, pkgseal, procid, resumeguard, rootcheck, rpmdb, selfprotect, statsig, vitals  # noqa: E402
+from arx.modules import arxprog, bpflsm, coreguard, corevouch, gate, gateown, kbrake, kguard, kshield, pkgseal, procid, resumeguard, rootcheck, rpmdb, rushguard, selfprotect, snapkeep, statsig, vitals  # noqa: E402
 from _nohost import next_tick, no_installed_arx  # noqa: E402
 from test_0112_cuentas_sdbus import FakeSystemd, _Fake  # noqa: E402
 
@@ -481,10 +481,13 @@ ROUNDS = {
 }
 # Los que esperan a que alguien llame, los de una sola vez, los que solo están con una ventana de cuenta abierta o un sospechoso (arx-gateown)
 # y los que no son del gate.
-NO_ROUNDS = {"arx-gate-protect", "arx-gate-client", "arx-gate-leave", "arx-close", "arx-close-", "arx-close-links", "arx-kbrake-load", "arx-still", "arx-still-load", "arx-canary",
+NO_ROUNDS = {"arx-gate-protect", "arx-gate-client", "arx-gate-leave", "arx-close", "arx-close-", "arx-close-links", "arx-kbrake-load", "arx-burst-load", "arx-gate-burst",
+             "arx-gate-burst-dir", "arx-gate-burst-pkg", "arx-gate-burst-who", "arx-still", "arx-still-load", "arx-canary",
              "arx-cg2-options", "arx-gateown", "arx-gatewake", "arx-held", "arx-hibernated", "arx-kdump-accept",
              "arx-launched", "arx-secrets-relay", "arx-tpm-seal"}
-ROUNDS_PER_MIN = 870
+# Los de una sola vez que la vuelta del gate lanza de nuevo cada tanto: (dónde, quién dice cuándo, la espera, el periodo).
+RELAUNCHED = {"arx-hold": (snapkeep, "due", "self.EVERY_S", snapkeep.Held.EVERY_S)}      # con versiones de recuperación en LVM
+ROUNDS_PER_MIN = 872
 
 
 class HowOftenTheGateWakes(unittest.TestCase):
@@ -493,14 +496,16 @@ class HowOftenTheGateWakes(unittest.TestCase):
 
     def test_every_thread_is_written_down(self):
         names = set()
-        for mod in (gate, gateown, selfprotect, kbrake, resumeguard, kshield, bpflsm, kguard, coreguard):
+        for mod in (gate, gateown, snapkeep, selfprotect, kbrake, resumeguard, rushguard, kshield, bpflsm, kguard, coreguard):
             with open(mod.__file__, encoding="utf-8") as f:
                 tree = ast.parse(f.read())
             for call in ast.walk(tree):
                 if isinstance(call, ast.Call) and ast.unparse(call.func) == "threading.Thread":
                     name = next((k.value for k in call.keywords if k.arg == "name"), None)
                     names.add(name.value if isinstance(name, ast.Constant) else name.values[0].value if isinstance(name, ast.JoinedStr) else None)
-        self.assertEqual(names, set(ROUNDS) - {"main"} | NO_ROUNDS)
+                elif isinstance(call, ast.Call) and ast.unparse(call.func) == "self.disp.start" and call.args:
+                    names.add(call.args[0].value)
+        self.assertEqual(names, set(ROUNDS) - {"main"} | set(RELAUNCHED) | NO_ROUNDS)
 
     def test_each_one_waits_what_it_says(self):
         for thread, (mod, func, want, _) in ROUNDS.items():
@@ -513,8 +518,14 @@ class HowOftenTheGateWakes(unittest.TestCase):
                                   and ast.unparse(c.func).rsplit(".", 1)[-1] in ("wait", "sleep", "select", "poll", "_woken")})
             self.assertIn(set(want), [w - {"0", "max(0.0, UNIT_SOON_S - (time.monotonic() - last))"} for w in found], thread)     # sin esperar, o tras un aviso
 
+    def test_the_ones_launched_again_wait_too(self):
+        for thread, (mod, func, want, _) in RELAUNCHED.items():
+            with open(mod.__file__, encoding="utf-8") as f:
+                fn = next(n for n in ast.walk(ast.parse(f.read())) if isinstance(n, ast.FunctionDef) and n.name == func)
+            self.assertIn(want, {ast.unparse(n) for n in ast.walk(fn)}, thread)
+
     def test_and_all_of_them_together_are_not_more(self):
-        self.assertLessEqual(sum(60 / every for *_, every in ROUNDS.values()), ROUNDS_PER_MIN)
+        self.assertLessEqual(sum(60 / every for *_, every in (*ROUNDS.values(), *RELAUNCHED.values())), ROUNDS_PER_MIN)
 
 
 class WhatTheGuardianAsksAgain(unittest.TestCase):

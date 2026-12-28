@@ -34,7 +34,7 @@ OF_THE_GATE = {
     ("modules/readerlog.py", "ReaderLog"), ("modules/selfprotect.py", "Keeper"), ("modules/gate.py", "Gate"),
     ("modules/sysctlguard.py", "SysctlGuard"), ("modules/sealedcopy.py", "Answers"),
     ("modules/dnsasked.py", "Asked"), ("modules/procguard.py", "ProcGuard"),
-    ("modules/unitprogs.py", "Programs"), ("modules/resumeguard.py", "Still"),
+    ("modules/unitprogs.py", "Programs"), ("modules/resumeguard.py", "Still"), ("modules/rushguard.py", "Burst"),
 }
 ONLY_INHERITED = {("modules/execscript.py", "Kept")}  # la base de Scripts y de Homes: nadie la construye
 NOT_BUILDING = {"selfprotect.Keeper._mine"}          # se le pregunta a la clase, sin construirla

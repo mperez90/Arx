@@ -109,12 +109,13 @@ def _stop(ctx: dict) -> str | None:
 
 
 def _free_versions() -> None:
-    """Las versiones de ZFS se quedan, sin lo que las retiene: sin Arx, nadie más lo soltaría."""
+    """Las versiones de ZFS y de LVM se quedan, sin lo que las retiene: sin Arx, nadie más lo soltaría."""
     from arx.modules import recovery, snapkeep
     try:
+        snapkeep.all_off(recovery._load()["roots"])
         left = snapkeep.free_all(recovery._run)
     except Exception:
-        config.log.warning("uninstall: hold de ZFS sin soltar", exc_info=True)
+        config.log.warning("uninstall: versiones de ZFS o LVM sin soltar", exc_info=True)
         return
     for name in left[:20]:
         print("  " + tr("ZFS still holds a version of Arx. To let it go:  sudo zfs release {tag} {name}",

@@ -5902,11 +5902,16 @@ class Keeper:
     def _sync_keep(self, put: dict, sec) -> None:
         """`keep`: las raíces de las versiones de recuperación (keepguard.Roots), solo si cambiaron. Si el sistema de ficheros de
         unas se desmontó del todo, se dice: mientras no vuelva, nadie las guarda."""
-        from arx.modules import keepguard
+        from arx.modules import keepguard, snapkeep
         kept = self.__dict__.get("_keep_roots")
         if kept is None:
             kept = self.__dict__["_keep_roots"] = keepguard.Roots()
-        gone = kept.look(() if "keep" in put else keepguard.entries(sec.fds["keep"]))
+        # las de ZFS y LVM, abiertas también aquí: con el guardián parado siguen sin poder quitarse
+        held = snapkeep.held
+        held.follow(str(config.standing_state_dir() / keepguard.STATE),
+                    lambda spec: self._event("self_keep_back", root=spec["root"], name=spec["version"]),
+                    lambda d: self._event("self_keep_odd", **d))
+        gone = kept.look(() if "keep" in put else keepguard.entries(sec.fds["keep"]), held.devices())
         if gone:
             self._event("self_keep_gone", paths=sorted({str(g["path"]) for g in gone if g["path"]})[:8])
         keys = kept.keys()
@@ -10396,7 +10401,7 @@ class Keeper:
         loginuid desconocido que sale en un registro); cada 2 s, cargar o poner al día la cobertura del núcleo (O13); los
         discos montados cada 30 s. Una vuelta que falla se cuenta y no deja sin decir lo que ya había leído (turns: la última que
         acabó bien)."""
-        from arx.modules import kguard, selfprofile, turns
+        from arx.modules import kguard, selfprofile, snapkeep, turns
         watch = None
         while True:
             got, loads, err = [], [], None
@@ -10448,7 +10453,8 @@ class Keeper:
                     if now - at["mounted"] >= 30.0:
                         at["mounted"] = now
                         with selfprofile.section("kcover.half_minute"):
-                            kc.set_mounted(kguard.mounted_devs(zfs_devices=self._zfs_now()))
+                            kc.set_mounted(kguard.mounted_devs(zfs_devices=self._zfs_now(), held=snapkeep.held.devices(),
+                                                               held_zfs=snapkeep.held.zfs()))
                             kc.set_sensitive_gids(kguard.sensitive_gids())   # un grupo docker que aparece (punto 3)
                             self._valuable_sync(kc)
                             self._shield_refresh()
@@ -19434,6 +19440,23 @@ def findings(events: list[dict]) -> list[dict]:
                                       "If you unmounted it, nothing to do: Arx guards them again when it is mounted. If "
                                       "not, look at who was administering the server"),
                             "fp_key": f"recovery|unmounted|{paths[0]}|{int(float(e.get('at') or 0)) // 86400}"})
+        elif a == "self_keep_back":
+            out.append({"sev": "high", "kind": "recovery",
+                        "detail": tr("the LVM device of a recovery version of {root} pointed somewhere else, and Arx put it back: "
+                                     "{name}", root=str(e.get("root") or "?")[:200], name=str(e.get("name") or "?")[:40]),
+                        "why": tr("no version is lost, and no LVM command does this on its own. Look at who was administering the "
+                                  "server and at what ran dmsetup"),
+                        "fp_key": f"recovery|device|{e.get('name')}|{int(float(e.get('at') or 0)) // 86400}"})
+        elif a == "self_keep_odd":
+            root, name = str(e.get("root") or "?")[:200], str(e.get("name") or "?")[:200]
+            out.append({"sev": "high", "kind": "recovery",
+                        "detail": tr("the LVM pool with the recovery versions of {root} is now made of other volumes: {name}",
+                                     root=root, name=name) if e.get("what") == "pool" else
+                                  tr("another device, {other}, is the recovery version {name} of {root}", root=root, name=name,
+                                     other=str(e.get("other") or "?")[:120]),
+                        "why": tr("no LVM command does this while the versions are open, and whoever writes there changes them. Look "
+                                  "at who was administering the server and at what ran dmsetup"),
+                        "fp_key": f"recovery|odd|{e.get('what')}|{root}|{e.get('other')}|{int(float(e.get('at') or 0)) // 86400}"})
         elif a == "self_tree_written":
             out.append({"sev": "info", "kind": "self_authorized",
                         "detail": tr("{who} wrote {path}, one of Arx's units, with the gate's authorization",

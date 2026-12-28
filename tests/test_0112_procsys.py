@@ -214,6 +214,8 @@ class Detached(unittest.TestCase):
         typed = {(os.path.join("modules", "yara.py"), kind) for kind in (b"tmpfs", "fstype")}
         # verify-disk: el disco que se examina, solo lectura, en su propio espacio de montajes; y quien se lo pide a su `mount`
         typed |= {(os.path.join("modules", "coldfs.py"), kind) for kind in ("fs", "extra")}
+        # una versión de recuperación de ZFS: una instantánea que ya existe, siempre de solo lectura
+        typed |= {(os.path.join("modules", "snapkeep.py"), b"zfs")}
         bad = []
         for path in glob.glob(os.path.join(SRC, "**", "*.py"), recursive=True):
             rel = os.path.relpath(path, SRC)

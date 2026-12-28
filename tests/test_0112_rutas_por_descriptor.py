@@ -40,6 +40,8 @@ OF_A_PROCESS = {
     ("modules/kshield.py", "set_suid_pairs"): "la clave se calcula ahora del fichero de esa ruta, y el núcleo compara por ella",
     ("modules/landlock.py", "_package_legit"): "el programa que declara la unidad, no un proceso",
     ("modules/pkgtx.py", "tool"): "lo que apuntó auditd de un proceso que ya acabó",
+    ("modules/rushguard.py", "prepare"): "el git de este servidor, antes de que nadie lo corra; de un proceso, exeid.package y la clave "
+                                         "de su fichero (_packaged)",
     ("modules/procid.py", "shared"): "si el nombre es de un programa que usan muchos: solo sirve para no actuar",
     ("modules/ransomware.py", "_git_ended"): "un git que ya acabó; al arrancar, observe_exec comprobó que era el fichero de "
                                              "esa ruta (exeid.SAME)",

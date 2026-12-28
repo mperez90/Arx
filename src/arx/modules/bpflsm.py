@@ -1945,7 +1945,8 @@ VOUCH_SCHEMA = 11          # los mismos de coreguard, con los paquetes comprobad
 TRY_SCHEMA = 12            # los intentos en `tries`, uno por destino distinto (note_in_slot): el mapa es el mismo
 KEEP_SCHEMA = 13           # las versiones de recuperación: el mapa `keep` y los programas de keepguard
 LOOK_SCHEMA = 14           # al abrir lo del conjunto, lo negado al guardián registrado no va a `tries`
-SET_SCHEMA = LOOK_SCHEMA
+DM_SCHEMA = 15             # las instantáneas de LVM (keepguard._tables), y `keep` más grande
+SET_SCHEMA = DM_SCHEMA
 ROOT_MARK = 246            # 246 = crear en bpffs algo con el nombre de un conjunto de los secretos (247 es EXEW_MARK)
 LEAD_GATE, LEAD_RELAY = 0, 1
 MAX_GONE = 64
@@ -4249,7 +4250,7 @@ SEC_MAP_SPECS = {"who": (16, 4, MAX_WHO, b"arx_sec_who"), "files": (16, 4, MAX_S
                  "tx": (16, 4, TREE_MAX_TX, b"arx_sec_tx"),
                  "allow": (16 + TREE_NAME_KEY, 16, TREE_MAX_ALLOW, b"arx_sec_allow"),
                  "code": (16, 4, TREE_MAX_CODE, b"arx_sec_code"),
-                 "keep": (16, 4, 128, b"arx_sec_keep")}
+                 "keep": (16, 4, 1024, b"arx_sec_keep")}
 # el tipo y los flags de los que no son HASH (las 4-tuplas de arriba se desempaquetan en muchos sitios)
 SEC_MAP_KINDS = {"roots": (BPF_MAP_TYPE_ARRAY, 0), "store": (BPF_MAP_TYPE_LPM_TRIE, BPF_F_NO_PREALLOC)}
 SEC_RDONLY_PROG = ("who", "files", "pins", "ids", "occupied", "episode", "anchors", "knobs", "lead", "progs",
@@ -4280,7 +4281,8 @@ SEC_NEW_MAPS = {SYSCTL_SCHEMA: ("knobs", "judged"),   # los que trae cada esquem
                 TREE_SCHEMA: TREE_MAPS,
                 CORE_SCHEMA: ("killed", "core", "coreok", "swaps"),
                 VOUCH_SCHEMA: ("coreok", "corepid"),
-                KEEP_SCHEMA: ("keep",)}
+                KEEP_SCHEMA: ("keep",),
+                DM_SCHEMA: ("keep",)}
 KNOB_SYSRQ, KNOB_OPEN, KNOB_NEW_VALUE, KNOB_OPEN_TO_ALL = 0, 1, 2, 3
 
 
@@ -5314,9 +5316,10 @@ class SecretGuard:
     def _new_maps(self, only: list[str] | None = None) -> None:
         """Los mapas que traen los esquemas que a este conjunto le faltan (SEC_NEW_MAPS), o los de `only`: creados ahora (lo
         que hubiera con ese nombre se sustituye), en «ids» ANTES de fijarlos (nadie los pide por id sin pasar por
-        sec_map_program), con IDS_ANY_FD los de SEC_ANY_FD; `coreok`, con lo que llevaba. Lo que ya creó este proceso en un intento anterior no se vuelve
-        a crear: un conjunto con poco sitio en «ids» avanza de uno en uno (pinroot). `lead` cuenta en cuanto están él y
-        `gone`. Si uno falla, lo suyo sale de «ids», se suelta y lanza (se reintenta)."""
+        sec_map_program), con IDS_ANY_FD los de SEC_ANY_FD; `coreok` y `keep`, con lo que llevaban. Lo que ya creó este
+        proceso en un intento anterior no se vuelve a crear: un conjunto con poco sitio en «ids» avanza de uno en uno
+        (pinroot). `lead` cuenta en cuanto están él y `gone`. Si uno falla, lo suyo sale de «ids», se suelta y lanza (se
+        reintenta)."""
         made = self.__dict__.setdefault("_made_maps", set())
         names = list(only) if only is not None else \
             [n for v, names in sorted(SEC_NEW_MAPS.items()) if v > getattr(self, "schema", 1) for n in names]
@@ -5328,7 +5331,7 @@ class SecretGuard:
             fd = sec_map_create(name)       # con su tipo y sus flags (SEC_MAP_KINDS)
             mid = None
             try:
-                if name == "coreok" and name in self.fds:       # el de antes, más pequeño: lo suyo sigue valiendo
+                if name in ("coreok", "keep") and name in self.fds:       # el de antes, más pequeño: lo suyo sigue valiendo
                     for k, v in map_items(self.fds[name], *SEC_MAP_SPECS[name][:3]).items():
                         map_update(fd, k, v)
                 mid = map_info(fd)["id"]

@@ -22,7 +22,7 @@ sys.path.insert(0, os.path.dirname(__file__))
 
 from arx.modules import (bindtrace, bpfgrant, bpflsm, bpflsm_hist, coreguard, cryptprobe, dnsasked, doctor, execscript,  # noqa: E402
                          kbrake, keepguard, kguard, kshield, landtrace, modguard, origin, ownmark, piprun, procguard, readerlog, resumeguard,
-                         sealedcopy, selfprotect, smbprobe, sysctlguard, unitchain, unithome, webopen)
+                         rushguard, sealedcopy, selfprotect, smbprobe, sysctlguard, unitchain, unithome, webopen)
 from test_0112_lim_kernel import OFF  # noqa: E402
 
 
@@ -279,7 +279,8 @@ def sweep(check=None, extra: dict | None = None) -> tuple[list, list]:
     for link, build in [(link, build) for hook, link, build, _name in bpflsm.SEC_PROGRAMS
                         if hook not in bpflsm.KEEP_HOOKS] + [        # (los de keepguard, solo con su mapa)
             (link, old) for link in bpflsm_hist.OLD_BUILDS for old in bpflsm.old_builds(link) if not extra]:
-        run(f"{build.__name__} en un conjunto de antes", lambda b_=build: b_(off, before))
+        fds = {**before, "keep": 7} if link.startswith("l_keep_") else before
+        run(f"{build.__name__} en un conjunto de antes", lambda b_=build, m_=fds: b_(off, m_))
     for lost in ((), ("loginuid",), ("mm",), ("loginuid", "mm"), ("sessionid",), ("s_magic",), ("swap_calls",)):
         for size in (4, 8):
             core = AnyOff({**off, **dict.fromkeys(lost), "kexec_regs": {
@@ -291,6 +292,11 @@ def sweep(check=None, extra: dict | None = None) -> tuple[list, list]:
     koff = AnyOff({"hooks": AnyOff(), "arg": AnyOff(), **extra})
     for hook in kbrake.HOOKS:
         run(f"kbrake {hook}", lambda h=hook: kbrake.program(h, koff, 3, 4, 5, 6))
+    for hook in rushguard.HOOKS:
+        for cedes in (True, False):
+            for bt in (None, AnyOff()):
+                run(f"rushguard {hook} cede={cedes} btrfs={bt is not None}",
+                    lambda h=hook, c=cedes, b_=bt: rushguard.program(h, AnyOff({**extra, "btrfs": b_}), AnyFds(), c))
     # los registros de la llamada (kexec_load y kexec_file_load), por arquitectura, o sin poder leerlos; con y sin loginuid
     regs = [None] + [{"nr": 64, "nr_size": size, "load_nr": load, "load_flags": 80, "load_segs": 96, "file_nr": file,
                       "file_flags": 88} for size, load, file in ((8, 246, 320), (4, 104, 294))]

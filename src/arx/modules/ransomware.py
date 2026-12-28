@@ -34,6 +34,7 @@ import stat
 import struct
 import threading
 import time
+import zlib
 
 from arx.i18n import tr
 from arx.modules import collect, fanfd, fusefence, statsig, vitals
@@ -76,6 +77,7 @@ MAGIC = (
     (4, b"ftyp"), (0, b"Rar!"), (0, b"SQLite format 3"), (0, b"OggS"), (0, b"RIFF"), (0, b"\x04\x22\x4d\x18"),
     (0, b"\x7fELF"), (0, b"fLaC"), (0, b"ID3"), (0, b"\x1a\x45\xdf\xa3"), (0, b"wOFF"), (0, b"wOF2"),
     (0, b"\x00\x00\x00\x0cjP"), (0, b"II*\x00"), (0, b"MM\x00*"), (0, b"\xd0\xcf\x11\xe0"),
+    (0, b"PAR1"), (0, b"ARROW1"), (0, b"Obj\x01"), (0, b"ORC"), (0, b"\x89HDF\r\n\x1a\n"),     # tablas: Parquet, Arrow, Avro…
 )
 COMMON_EXT = {"", ".txt", ".log", ".json", ".xml", ".csv", ".html", ".htm", ".php", ".js", ".css", ".md", ".py",
               ".jpg", ".jpeg", ".png", ".gif", ".pdf", ".doc", ".docx", ".xls", ".xlsx", ".ppt", ".pptx", ".odt",
@@ -181,7 +183,8 @@ TOUCHED_MAX = 20000
 TOUCHED_KEEP = 20
 TOUCHED_FOR_S = 3600
 _touched: dict[str, dict] = {}      # ref → {since, paths, at}
-_touched_by: dict[str, str] = {}    # clave del vigía (pid:… o cg:…) → ref
+_touched_by: dict[str, str] = {}    # clave del vigía (pid:… o cg:…) o del gate (rush:…) → ref
+_touched_near: dict[str, str] = {}  # la sesión en la que lo vio el gate → ref
 
 # La última escritura vista en cada raíz (FAN_CLOSE_WRITE) y desde cuándo se vigila: la copia horaria de recuperación
 # se salta una raíz en la que no se escribió nada desde la versión anterior (señuelo, rc9: rehacer miles de enlaces cada
@@ -345,7 +348,20 @@ def entropy(data: bytes) -> float:
 
 
 def known_format(data: bytes) -> bool:
-    return any(data[off:off + len(sig)] == sig for off, sig in MAGIC)
+    return any(data[off:off + len(sig)] == sig for off, sig in MAGIC) or zlib_header(data)
+
+
+def zlib_header(data: bytes) -> bool:
+    """¿Empieza un flujo zlib (RFC 1950)? Los dos primeros bytes: deflate, ventana de hasta 32 KB, sin diccionario, y entre los
+    dos un múltiplo de 31. Uno de cada 2000 ficheros cifrados los lleva por azar: además, lo que sigue se descomprime."""
+    if not (len(data) >= 2 and data[0] & 0x0F == 8 and data[0] >> 4 <= 7 and not data[1] & 0x20
+            and (data[0] << 8 | data[1]) % 31 == 0):
+        return False
+    try:
+        zlib.decompressobj().decompress(data, 1 << 16)
+    except zlib.error:
+        return False
+    return True
 
 
 def looks_encrypted(path: str) -> bool | None:
@@ -1393,15 +1409,25 @@ def _touched_path():
     return config.state_dir() / "ransomware-touched.json"
 
 
-def start_touched(keys, since: float, paths: list[str]) -> str:
-    """Abre la lista de lo tocado por un cifrador recién señalado (sus claves de pid y de sesión la siguen)."""
+def start_touched(keys, since: float, paths: list[str], beside=()) -> str:
+    """Abre la lista de lo tocado por un cifrador recién señalado (sus claves de pid y de sesión la siguen). Si alguna de ellas
+    ya tiene la suya, de hace nada, es el mismo caso visto por otro lado (el gate y el vigía): se completa esa. `beside`: claves que solo sirven
+    para eso (una sesión entera escribe más cosas que las del caso: no la siguen)."""
     import hashlib
-    ref = hashlib.sha256(f"{sorted(keys)}|{since}".encode()).hexdigest()[:12]
+    keys, beside = {k for k in keys if k}, set(beside)
     with _lock:
-        _touched[ref] = {"since": since, "paths": list(dict.fromkeys(paths))[:TOUCHED_MAX], "at": time.time()}
-        for k in keys:
-            if k:
-                _touched_by[k] = ref
+        same = [_touched_by.get(k) for k in sorted(keys | beside)] + [_touched_near.get(k) for k in sorted(keys)]
+        ref = next((r for r in same if r in _touched and since <= _touched[r]["at"] + COOLDOWN_S), None)
+        if ref is None:
+            ref = hashlib.sha256(f"{sorted(keys)}|{since}".encode()).hexdigest()[:12]
+            _touched[ref] = {"since": since, "paths": [], "at": time.time()}
+        e = _touched[ref]
+        e["since"], e["at"], before = min(e["since"], since), time.time(), set(e["paths"])
+        e["paths"] = list(dict.fromkeys([*e["paths"], *paths]))[:TOUCHED_MAX]
+        if not before.issuperset(paths):
+            e["grew"] = e["at"]
+        _touched_by.update(dict.fromkeys(keys, ref))
+        _touched_near.update(dict.fromkeys(beside, ref))
     return ref
 
 
@@ -1413,8 +1439,24 @@ def note_touched(key: str, path: str) -> None:
     if not e or time.time() - e["at"] > TOUCHED_FOR_S:
         _touched_by.pop(key, None)
         return
-    if len(e["paths"]) < TOUCHED_MAX and (not e["paths"] or e["paths"][-1] != path):
-        e["paths"].append(path)
+    if not e["paths"] or e["paths"][-1] != path:
+        e["grew"] = time.time()
+        if len(e["paths"]) < TOUCHED_MAX:
+            e["paths"].append(path)
+
+
+def note_bare(key: str, n: int | None) -> None:
+    """Del trabajo `key`, cuántos ficheros se fueron sin copia y no están en la lista: el total hasta ahora."""
+    with _lock:
+        e = _touched.get(_touched_by.get(key) or "")
+        if e and isinstance(n, int) and n > e.setdefault("bare", {}).get(key, 0):
+            e["bare"][key], e["grew"] = n, time.time()
+
+
+def _more_of(e: dict) -> dict:
+    """Cuándo creció la lista por última vez (`grew`) y cuántos se fueron sin copia y no están en ella (`bare`)."""
+    bare = sum((e.get("bare") or {}).values())
+    return {**({"grew": e["grew"]} if e.get("grew") else {}), **({"bare": bare} if bare else {})}
 
 
 @serialized("ransomware_touched", soft=True)
@@ -1425,22 +1467,26 @@ def flush_touched() -> None:
             return
         saved = config.read_json(_touched_path(), {}) or {}
         for ref, e in _touched.items():
-            saved[ref] = {"since": e["since"], "paths": list(dict.fromkeys(e["paths"]))[:TOUCHED_MAX], "at": e["at"]}
+            saved[ref] = {"since": e["since"], "paths": list(dict.fromkeys(e["paths"]))[:TOUCHED_MAX], "at": e["at"],
+                          **_more_of(e)}
         for ref in sorted(saved, key=lambda r: saved[r].get("at") or 0)[:-TOUCHED_KEEP]:
             saved.pop(ref, None)
         for ref in [r for r, e in _touched.items() if time.time() - e["at"] > TOUCHED_FOR_S]:
             _touched.pop(ref, None)
+        for by in (_touched_by, _touched_near):
+            for k in [k for k, ref in by.items() if ref not in _touched]:
+                by.pop(k, None)
         config.write_json(_touched_path(), saved, soft=True)
 
 
 def touched(ref: str) -> dict:
-    """{since, paths} de lo que tocó el cifrador de esa referencia (de memoria o del estado)."""
+    """{since, paths, grew, bare} de lo que tocó el cifrador de esa referencia (de memoria o del estado)."""
     from arx import config
     if not ref:
         return {}
     e = _touched.get(ref)
     if e:
-        return {"since": e["since"], "paths": list(e["paths"])}
+        return {"since": e["since"], "paths": list(e["paths"]), **_more_of(e)}
     return (config.read_json(_touched_path(), {}) or {}).get(ref) or {}
 
 

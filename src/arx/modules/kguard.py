@@ -1886,17 +1886,18 @@ def kernel_dev(major: int, minor: int) -> int:
 
 
 def mounted_devs(mountinfo: str | None = None, sys_root: str = "/sys", swaps: str | None = None,
-                 dev_root: str = "", zfs_devices: list[str] | None = None) -> set[int]:
+                 dev_root: str = "", zfs_devices: list[str] | None = None, held=(), held_zfs: bool = False) -> set[int]:
     """Los dispositivos en uso, como dev | tipo << 32 (1 bloques, 2 caracteres): lo montado (también btrfs y ZFS, cuyo
     montaje dice 0:N: el disco sale de su fuente o de su pool), su disco entero si es una partición, lo que hay debajo
     (LVM, RAID, cifrado: slaves) y lo que hay ENCIMA (un dm o un loop sobre la partición montada: holders, S14), el swap,
     y el paso directo de esos discos (/dev/sg*, /dev/ng*, el controlador NVMe). Escribir en cualquiera destruye lo
     montado. `zfs_devices`: los discos de los pools de ZFS ya sabidos (en el gate, los que le pasa el guardián: el gate
-    no ejecuta `zpool`); sin ellos, `zpool status` aquí mismo."""
+    no ejecuta `zpool`); sin ellos, `zpool status` aquí mismo. `held` (dispositivos) y `held_zfs`: las versiones de recuperación
+    que Arx tiene abiertas. Lo que hay debajo de ellas está en uso aunque su volumen esté sin montar; el volumen mismo no."""
     if mountinfo is None:
         mountinfo = _read("/proc/1/mountinfo", 1 << 20) or _read("/proc/self/mountinfo", 1 << 20)
     todo: list[tuple[int, int]] = []
-    zfs = False
+    zfs = held_zfs
     for line in textlines(mountinfo):
         pre, sep, post = line.partition(" - ")
         f, tail = pre.split(), post.split()
@@ -1930,7 +1931,11 @@ def mounted_devs(mountinfo: str | None = None, sys_root: str = "/sys", swaps: st
     out: set[int] = set()
     seen: set[tuple[int, int]] = set()
     disks: set[str] = set()
-    while todo and len(out) < MAX_MOUNTED:
+    below = [(os.major(d), os.minor(d)) for d in held]
+    way = ("slaves", "holders")
+    while (todo or below) and len(out) < MAX_MOUNTED:
+        if not todo:                              # lo montado, ya: queda lo de las versiones, solo hacia abajo
+            todo, below, way = below, [], ("slaves",)
         ma, mi = todo.pop()
         if (ma, mi) in seen:
             continue
@@ -1945,7 +1950,7 @@ def mounted_devs(mountinfo: str | None = None, sys_root: str = "/sys", swaps: st
             name = os.path.basename(os.path.realpath(base))
             if name:
                 disks.add(name)
-        for rel in ("slaves", "holders"):
+        for rel in way:
             try:
                 for d in os.listdir(f"{base}/{rel}"):
                     dev = _read(f"{base}/{rel}/{d}/dev").strip()

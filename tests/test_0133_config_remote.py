@@ -79,7 +79,7 @@ class Config(_Base):
 
     def test_the_keys_the_audit_found_only_in_json_are_all_here(self):
         s = config_cli._schema()
-        for key in ("flood.new_per_s", "flood.allow", "ransomware.kernel_brake", "ransomware.canary_max_dirs",
+        for key in ("flood.new_per_s", "flood.allow", "ransomware.kernel_brake", "ransomware.burst", "ransomware.canary_max_dirs",
                     "autonomy.decide_after_s", "autonomy.mode", "recovery.copies_max_gb", "ports.bind_trace",
                     "observe_only", "ai.soft_budget_usd", "llm_daily_budget", "crowdsec.poll_s",
                     "ai.max_actions_per_hour", "llm_min_interval_s", "llm_lock_min_confidence"):

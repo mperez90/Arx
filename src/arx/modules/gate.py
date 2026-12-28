@@ -85,6 +85,8 @@ FAN_MODIFY = 0x00000002
 BAIT_WATCH_S = 600.0       # lo que se vigila la carpeta de un cebo leído (= ransomware.BAIT_MEMORY_S)
 BAIT_READERS_MAX = 256
 FAN_MARK_FILESYSTEM_ADD = 0x1 | 0x100
+BURST_AGAIN_S, BURST_AGAIN_MAX_S = 60.0, 3600.0      # rushguard no se pudo cargar: cada cuánto se intenta otra vez
+SAVED_JOB_S = 120.0        # un trabajo del que se guarda todo se dice una vez mientras siga
 DESTROYED_WINDOW_S, DESTROYED_MIN = 10.0, 2   # = ransomware: dos documentos destruidos por el mismo proceso en 10 s
 # = response._PROTECTED_DAEMONS (el gate no carga el módulo de respuesta): nunca se paran solos. Revisión 0.1.2, 03-H1:
 # por su IDENTIDAD (procid.protected: binario del sistema, de root, el mismo fichero que corre), no por el nombre; aquí
@@ -1342,6 +1344,8 @@ class Gate:
         self.brake = None                         # rc9 (3c): el freno en el núcleo (kbrake.Brake), si se puede
         self.brake_why: str | None = None
         self.brake_denied = 0
+        self.burst = None                         # 0.1.3: lo que se reescribe o borra deprisa espera a que se mire (rushguard)
+        self.burst_why: str | None = None
         self.still = None                         # lo parado sigue parado (resumeguard.Held), si se puede
         self.still_why: str | None = None
         self.still_denied = 0
@@ -1943,6 +1947,73 @@ class Gate:
                 self._brake_busy = False
         threading.Thread(target=work, name="arx-kbrake-load", daemon=True).start()
 
+    def burst_sync(self) -> None:
+        """Carga (o suelta) lo que hace esperar a la primera ráfaga (rushguard), en su propio hilo como el freno. Sin las copias
+        de recuperación no hay dónde guardar nada: no se carga."""
+        from arx.modules import rushguard
+        on = rushguard.settings(self.cfg)["enabled"]
+        want = bool(ransomware_on(self.cfg) and on and not self.root and self.first is not None and self.first.on())
+        if getattr(self, "_burst_sig", None) == (want,) or getattr(self, "_burst_busy", False):
+            return
+        if not want and self.burst is None:
+            self._burst_sig = (want,)
+            self.burst_why = tr("off")
+            return
+        if want and time.monotonic() < getattr(self, "_burst_again", 0.0):
+            return
+        self._burst_busy = True
+
+        def failed(e: Exception) -> None:         # puede ser de un momento (memoria, hilos): se intenta otra vez
+            tries = self._burst_tries = getattr(self, "_burst_tries", 0) + 1
+            self._burst_again = time.monotonic() + min(BURST_AGAIN_S * 2 ** (tries - 1), BURST_AGAIN_MAX_S)
+            self.burst_why = f"{type(e).__name__}: {str(e)[:300]}"
+            if tries == 1:
+                print(tr("⚠ gate: the burst guard could not load ({e}); files are kept from the first damaged one on, "
+                         "as before", e=self.burst_why), flush=True)
+
+        def work():
+            done = True
+            try:
+                if not want:
+                    old, self.burst = self.burst, None
+                    if old is not None:
+                        old.close()
+                    self.burst_why = tr("off")
+                    return
+                ok, self.burst_why = rushguard.available()
+                if self.burst is not None or not ok:
+                    return
+                kept = None
+                try:
+                    with self._creating():
+                        kept = rushguard.Burst()
+                    now = rushguard.BurstGate(kept, self.first, found=self._rush_found)
+                    now.set_roots(self.first.roots)
+                    now.start()
+                    self.burst = now
+                    self.burst_why = None
+                    if self.release_begun.is_set():     # el gate se iba mientras se cargaba
+                        self.burst = None
+                        now.close()
+                        return
+                    self._announce(tr("▸ gate: burst guard ready (bpf-lsm): whoever rewrites or deletes many of your files "
+                                      "in a row waits until Arx has looked at them"))
+                    self._burst_tries = 0
+                except (OSError, ValueError, RuntimeError) as e:    # RuntimeError: no se pudo empezar un hilo
+                    done = False
+                    if kept is not None:
+                        kept.close()
+                    failed(e)
+            finally:
+                if done:
+                    self._burst_sig = (want,)
+                self._burst_busy = False
+        try:
+            threading.Thread(target=work, name="arx-burst-load", daemon=True).start()
+        except RuntimeError as e:
+            self._burst_busy = False
+            failed(e)
+
     def still_sync(self) -> None:
         """Carga (o suelta) lo que mantiene parado lo que Arx paró (resumeguard), en su propio hilo como el freno. En solo
         observación Arx no para nada y no se carga."""
@@ -2231,6 +2302,8 @@ class Gate:
             wanted = ransomware.watch_mounts(roots)
             if self.first is not None:
                 self.first.roots = roots
+            if self.burst is not None:
+                self.burst.set_roots(roots)
         except Exception as _err:  # noqa: BLE001
             vitals.swallowed("gate.Gate.mark_data", _err)
             return 0
@@ -2255,6 +2328,10 @@ class Gate:
             path = _fd_path(efd)
         except OSError:
             return
+        burst = getattr(self, "burst", None)
+        if burst is not None and burst.hot():
+            with contextlib.suppress(OSError):
+                burst.jobs.wrote(efd, path, pid)
         from arx.modules import ransomware
         if ransomware._promised_ext(path) not in ransomware.EXT_MAGIC:
             return
@@ -2290,41 +2367,157 @@ class Gate:
             if self.first is not None:      # con otro se le para: desde ya, lo que abra se guarda antes
                 self.first.destroyer(pid, _start_of(pid), path)
             return
-        q = hit_q
-        start = _start_of(pid)   # antes que su programa: lo que se para después es este proceso (03-H15)
+        self._destroyer_found(pid, path, hit_q, w, owner, ours)
+
+    def _rush_found(self, pid: int, paths: list[tuple[str, int]], text: bool) -> None:
+        """rushguard: lo que ese proceso (o los que lanza su mismo padre: cada ruta va con su pid) destruyó, visto mientras
+        espera. Con `text`, textos que ahora parecen cifrados, comparados con lo que se guardó de ellos justo antes."""
+        if getattr(paths, "rest", False):
+            self._rush_told({"pid": pid, "path": paths[-1][0] if paths else None, "more": True}, paths)
+            return
+        if pid in self.stopped_pids or pid == os.getpid():
+            return
+        by = _launcher(pid, paths)                 # antes que nada: el que borra uno dura muy poco
+        w = who(pid)
+        ours = _arx_proc(pid, w.get("cgroup") or "")
+        if ours == "arx":
+            return
+        path, owner = paths[-1][0], None
+        for p in [*(p for p, _k in reversed(paths)), os.path.dirname(path)]:     # con otro nombre ya: de quien es su carpeta
+            with contextlib.suppress(OSError):
+                owner = os.stat(p, follow_symlinks=False).st_uid
+                break
+        q = [(0.0, p, k) for p, k in paths]
+        typed = text and w.get("kind") == "session"
+        jobs, files = getattr(getattr(self, "burst", None), "jobs", None), getattr(paths, "files", [])
+        jobs = jobs if jobs is not None and jobs.doubt(files, pid) else None
+        if (typed or jobs) and self._rush_asked(pid, path, q, w, owner, ours, text, typed, jobs, paths, by):
+            return
+        self._destroyer_found(pid, path, q, w, owner, ours, text=text, lost=paths, by=by)
+
+    def _rush_told(self, e: dict, paths) -> None:
+        self.queue.append({"at": time.time(), "action": "bait", "intent": "destroy", "stopped": False, "who": {},
+                           "paths": [p for p, _k in paths], **_job(paths), **e})
+        self.written.set()
+
+    def _rush_asked(self, pid: int, path: str, q: list, w: dict, owner: int | None, ours, text: bool = True, typed: bool = True,
+                    jobs=None, paths=(), by: dict | None = None) -> bool:
+        """Puede ser alguien cifrando lo suyo con un programa del sistema: una orden escrita en una sesión (`typed`), o un trabajo
+        del que está guardado todo (`jobs`, rushjob). ¿Lo es? Se pregunta aparte, que el gestor de paquetes tarda, y mientras lo
+        que toque se sigue guardando. Si lo es, no se para y se dice (de un trabajo, una vez); si no, o si no se sabe, como a
+        cualquiera, aunque quien borró este ya haya acabado y quede quien lo lanza. False: no se pudo ni preguntar."""
+        start = _start_of(pid)
+        if start is None and jobs is None:
+            return False
+
+        def ask():
+            own, how, exe = False, "", None
+            try:
+                own = typed and start is not None and by_hand(pid)
+            except Exception as _err:  # noqa: BLE001 - sin respuesta: como a cualquiera
+                vitals.swallowed("gate.Gate._rush_asked.ask", _err)
+            try:
+                if jobs is not None and not own:
+                    how, exe = jobs.settled(paths.files, [pid, *([by["pid"]] if by else [])])
+            except Exception as _err:  # noqa: BLE001 - lo mismo
+                vitals.swallowed("gate.Gate._rush_asked.ask", _err)
+            if how == "saved":
+                self._rush_saved(pid, path, w, owner, exe, paths)
+            elif how == "unknown":                          # no se perdió nada, y nadie sigue
+                if self._told_already(paths):
+                    self._rush_told({"pid": pid, "path": path, "more": True}, paths)
+                else:
+                    self._destroyer_gone(pid, path, q, w, owner, text, lost=paths, unsure="writer")
+            else:
+                self._destroyer_found(pid, path, q, w, owner, ours, text=text, own=own, lost=paths, by=by, start=start or -1)
+        try:
+            threading.Thread(target=ask, name="arx-gate-burst-who", daemon=True).start()
+        except RuntimeError:
+            return False
+        return True
+
+    def _rush_saved(self, pid: int, path: str, w: dict, owner: int | None, exe: str | None, paths) -> None:
+        more = {"more": True} if self._told_already(paths) else {}
+        self._rush_told({"pid": pid, "path": path, "saved": True, "exe": exe, "who": w, "owner": owner, **more}, paths)
+
+    def _told_already(self, paths) -> bool:
+        """¿Se dijo ya algo de este trabajo, sin parar a nadie? Y queda apuntado."""
+        now = time.monotonic()
+        jobs = self.saved_jobs = {k: t for k, t in getattr(self, "saved_jobs", {}).items() if now - t < SAVED_JOB_S}
+        before, jobs[paths.job] = paths.job in jobs, now
+        return before
+
+    def _destroyer_gone(self, pid: int, path: str, q: list, w: dict, owner: int | None, text: bool = False,
+                        own: bool = False, lost=(), parent: dict | None = None, unsure: str | None = None) -> None:
+        """Acabó antes de poder mirarlo: no hay a quién parar, salvo a quien lo lanzó (`parent`, ya parado). Se dice. `unsure`: no
+        es que acabara, es que no se supo de quién eran los ficheros («owner») o quién los escribe («writer»)."""
+        self.destroyed.pop(pid, None)
+        self.destroyed.pop(f"cg:{w.get('cgroup') or ''}", None)
+        self.queue.append({"at": time.time(), "action": "bait", "intent": "destroy", "pid": pid, "path": path, "who": w, "owner": owner,
+                           "paths": [p for _t, p, _k in q], **_job(lost),
+                           **({**parent, "stopped": True} if parent else {"gone": True, "stopped": False}),
+                           **({"unsure": unsure} if unsure and not parent else {}),
+                           **({"text": True} if text else {}), **({"own": True} if own else {})})
+        self.written.set()
+
+    def _destroyer_found(self, pid: int, path: str, q: list, w: dict, owner: int | None, ours, text: bool = False,
+                         own: bool = False, lost=(), by: dict | None = None, start: int | None = None) -> None:
+        """`by`: quién lo lanzó (_launcher), que sigue ahí aunque `pid` ya no. `start`: el arranque que se le vio a `pid`."""
+        cg = w.get("cgroup") or ""
+        many = ours != "maybe" and not own and len({k for _t, _p, k in q}) > 1
+
+        def gone(unsure=None):
+            parent = self._stop_spawner(pid, by["uids"], cg, by=by) if by and many and by["uids"][:1] == [str(owner)] else None
+            self._destroyer_gone(pid, path, q, w, owner, text, own, lost, parent, unsure)
+        now = _start_of(pid)     # antes que su programa: lo que se para después es este proceso (03-H15)
+        if start is not None and now != start:
+            return gone()
+        start = now
         try:
             exe_link = os.readlink(f"/proc/{pid}/exe")
             exe = exe_link.removesuffix(" (deleted)")
             with open(f"/proc/{pid}/status", encoding="ascii", errors="replace", newline="\n") as f:
                 uids = next((line.split()[1:5] for line in f if line.startswith("Uid:")), [])
         except OSError:
+            if start is None or _start_of(pid) is None or _ended(pid):
+                gone()
             return
         # fusión con contención-acciones: la identidad del proceso (procid, con el readlink sin quitar « (deleted)»),
         # no su nombre; y de acciones, el arranque leído antes (start is None: se fue o se reutilizó el pid)
-        if _protected(exe_link, pid) or str(owner) not in uids or start is None:
+        if start is None or owner is None:      # sin dueño que leer (tampoco el de la carpeta), no se sabe si era suyo: se dice
+            return gone(None if start is None else "owner")
+        if _protected(exe_link, pid) or str(owner) not in uids:
             return
-        stopped = self._halt(pid, start) if ours != "maybe" else False      # un servicio de Arx, comprobándose: se avisa
+        stopped = self._halt(pid, start) if ours != "maybe" and not own else False     # un servicio de Arx, comprobándose: se avisa
         if stopped:
             self.stopped_pids.add(pid)
-        parent = self._stop_spawner(pid, uids, cg) if ours != "maybe" and len({k for _t, _p, k in q}) > 1 else None
+        parent = self._stop_spawner(pid, uids, cg, **({"by": by} if by else {})) if many else None
         self.destroyed.pop(pid, None)
         self.destroyed.pop(f"cg:{cg}", None)
-        self.counts["destroyed_stop"] += 1
+        self.counts["destroyed_stop"] += not own
         rec = {"at": time.time(), "action": "bait", "intent": "destroy", "pid": pid,
                "path": path, "paths": [p for _t, p, _k in q], "who": w, "stopped": stopped,
-               "start": _start_of(pid), "exe": exe}
+               "start": _start_of(pid), "exe": exe, **_job(lost)}
+        if text:
+            rec["text"] = True
+        if own:
+            rec["own"] = True
         if parent:
             rec["parent"] = parent
         self.queue.append(rec)
         self.written.set()
 
-    def _stop_spawner(self, pid: int, uids: list[str], cg: str, skip_shells: bool = False) -> dict | None:
+    def _stop_spawner(self, pid: int, uids: list[str], cg: str, skip_shells: bool = False, by: dict | None = None) -> dict | None:
         """Varios procesos de la misma sesión destruyendo un documento cada uno: el que los lanza es el cifrador. Se
         para si es del mismo usuario, está en el mismo grupo de control y no es Arx, init ni un demonio protegido.
-        `skip_shells`: tampoco una shell ni sshd (el lanzador de quien abrió un cebo: la sesión de la persona sigue)."""
+        `skip_shells`: tampoco una shell ni sshd (el lanzador de quien abrió un cebo: la sesión de la persona sigue).
+        `by`: quién lo lanzó, si se miró antes de que `pid` acabara (_launcher)."""
         try:
-            with open(f"/proc/{pid}/stat", encoding="ascii", errors="replace", newline="\n") as f:
-                ppid = int(f.read().rsplit(")", 1)[1].split()[1])
+            if by is None:
+                with open(f"/proc/{pid}/stat", encoding="ascii", errors="replace", newline="\n") as f:
+                    ppid = int(f.read().rsplit(")", 1)[1].split()[1])
+            elif _start_of(ppid := by["pid"]) != by["start"]:
+                return None
             pexe_link = os.readlink(f"/proc/{ppid}/exe")
             pexe = pexe_link.removesuffix(" (deleted)")
             with open(f"/proc/{ppid}/status", encoding="ascii", errors="replace", newline="\n") as f:
@@ -2741,6 +2934,9 @@ class Gate:
         self.release_begun.set()
         if self.privcheck is not None:
             self.privcheck.close()     # lo que espera un resumen, contestado antes de soltar el grupo
+        burst, self.burst = self.burst, None
+        if burst is not None:
+            burst.close()              # quien espere acaba su plazo, y nadie más pregunta
         if self.first is not None:
             self.first.close()
         fd = self.own.close()      # lo apartado, contestado; y el hilo de gateown no lee un número que ya no es el grupo
@@ -3905,6 +4101,7 @@ def _save_status(g: Gate) -> None:
            getattr(g.bpf, "pinned", None), getattr(g, "bpf_pin_why", None), getattr(g, "bpf_beat_why", None),
            getattr(g, "brake_why", None), getattr(g, "brake_denied", 0),
            getattr(g, "still", None) is not None, getattr(g, "still_why", None),
+           getattr(g, "burst", None) is not None, getattr(g, "burst_why", None),
            g.apart.stamp() if getattr(g, "apart", None) is not None else None,
            content.get("load_recent"), content.get("quota"), content.get("denied"), tuple(content.get("stuck") or ()),
            g.breaks.stamp() if getattr(g, "breaks", None) is not None else None,
@@ -3934,6 +4131,8 @@ def _save_status(g: Gate) -> None:
                       "assumed": list((getattr(getattr(g, "brake", None), "off", None) or {}).get("assumed") or []),
                       "incomplete": dict((getattr(getattr(g, "brake", None), "off", None) or {}).get("incomplete") or {}),
                       "denied": getattr(g, "brake_denied", 0)},
+            "burst": {"on": getattr(g, "burst", None) is not None, "why": getattr(g, "burst_why", None),
+                      **(g.burst.status() if getattr(g, "burst", None) is not None else {})},
             "still": _still_now(g),
             # gatefix4: la barrera del núcleo contra procesos nuevos (seccomp) y los intentos que vio la de Python
             "no_processes": {"kernel": bool(_seccomp_state.get("on")), "why": _seccomp_state.get("why"),
@@ -5107,6 +5306,7 @@ def _run_service(cfg: dict | None = None) -> int:
         # revisión Z2: el backend y el freno, con la autoprotección ya puesta: sus mapas nacen guardados (ver _creating)
         g.bpf_sync()
         g.brake_sync()
+        g.burst_sync()
         g.still_sync()
         g._bpf_pin()
 
@@ -5254,6 +5454,7 @@ def _run_service(cfg: dict | None = None) -> int:
                 if g.bpf is not None:
                     with sec("gate.15s.bpf_sync"):
                         g.bpf_sync()       # servicios nuevos o parados: el mapa del núcleo al día
+                g.burst_sync()             # si no se pudo cargar, otra vez cuando le toque
                 sig_now = _cfg_sig()
                 due = time.monotonic() - last_files > REMARK_FILES_S
                 refresh, keeper.cfg_refresh = getattr(keeper, "cfg_refresh", False) or behind, False
@@ -5280,6 +5481,7 @@ def _run_service(cfg: dict | None = None) -> int:
                 g.cfg = cfg_now
                 g.load_policy()
                 g.brake_sync()
+                g.burst_sync()
                 g.still_sync()
                 keeper.sync(g.cfg)
                 if new_mode == "off" and g.mode != "off":
@@ -5958,6 +6160,69 @@ def _start_of(pid: int, proc_root: str = "/proc") -> int | None:
         return None
 
 
+def _ended(pid: int) -> bool:
+    """¿Acabó ya, y solo queda su sitio hasta que lo recoja quien lo lanzó?"""
+    return _read(f"/proc/{pid}/stat").rsplit(")", 1)[-1].split()[:1] in (["Z"], ["X"])
+
+
+def _launcher(pid: int, lost=()) -> dict | None:
+    """Quién lanzó a `pid`, para cuando `pid` ya no esté: {pid, start, uids}, estos los de `pid`. Si ya no está, lo dice lo que el
+    núcleo apuntó de él (`lost`): el mismo número, si ya corría entonces."""
+    try:
+        with open(f"/proc/{pid}/stat", encoding="ascii", errors="replace", newline="\n") as f:
+            ppid = int(f.read().rsplit(")", 1)[1].split()[1])
+        with open(f"/proc/{pid}/status", encoding="ascii", errors="replace", newline="\n") as f:
+            uids = next((line.split()[1:5] for line in f if line.startswith("Uid:")), [])
+    except (OSError, ValueError, IndexError):
+        last = next((f for f in reversed(getattr(lost, "files", ())) if f["pid"] == pid and f.get("kin")), None)
+        start = _start_of(ppid := last["parent"]) if last else None
+        with contextlib.suppress(OSError, AttributeError):
+            if start is not None and start / os.sysconf("SC_CLK_TCK") <= time.clock_gettime(time.CLOCK_BOOTTIME) - time.time() \
+                    + last["at"] / 10**9 + 0.01:
+                return {"pid": ppid, "start": start, "uids": [str(os.stat(f"/proc/{ppid}").st_uid)]}
+        return None
+    return {"pid": ppid, "start": _start_of(ppid), "uids": uids}
+
+
+def _job(lost) -> dict:
+    """De un hallazgo de rushguard: desde cuándo y de qué trabajo es (`arx recover` y lo que se añada después lo necesitan), y de
+    cuántos no hay copia: los de la lista (`uncopied`) y los que se fueron sin llegar a ella (`bare`)."""
+    return {"since": lost.since, "job": lost.job, "uncopied": lost.uncopied, "bare": lost.bare} if hasattr(lost, "job") else {}
+
+
+def by_hand(pid: int, proc_root: str = "/proc", package=None) -> bool:
+    """¿Es una orden de quien tiene la sesión: un programa de un paquete, sin código de fuera, lanzado desde una shell en la que
+    se escribe? Un guion que no es de ningún paquete, o el código que se le da a un intérprete en la orden, no lo es: ni él ni
+    lo que lanza. Lanza NoAnswer si el gestor de paquetes no contesta. Al gestor se le pregunta lo último y solo si lo demás
+    dice que sí: puede tardar más que lo que se mira en acabar."""
+    from arx.modules import admins, exeid, rushguard
+    package = package or exeid.package
+    group, first, ask = _read(f"{proc_root}/{pid}/cgroup"), True, []
+    for _ in range(16):
+        exe = os.readlink(f"{proc_root}/{pid}/exe")
+        with open(f"{proc_root}/{pid}/cmdline", encoding="utf-8", errors="surrogateescape", newline="\n") as f:
+            argv = [a for a in f.read().split("\0")[:-1]]
+        if first and not rushguard.clean(pid):
+            return False
+        ask.append((pid, exe))
+        name = re.sub(r"[\d.]+$", "", os.path.basename(exe))
+        if name in admins.SHELLS - {"su", "sudo", "sudoedit", "env"}:
+            typed = os.readlink(f"{proc_root}/{pid}/fd/0").startswith(("/dev/pts/", "/dev/tty"))
+            return not first and typed and all(a in ("-l", "-i", "--login") for a in argv[1:]) \
+                and all(package(*one) is not None for one in ask)
+        if name in admins.INTERPRETERS:
+            script = next((a for a in argv[1:] if not a.startswith("-")), "")
+            if len(argv) < 2 or argv[1] != script or not script.startswith("/"):
+                return False
+            ask.append((None, os.path.realpath(script)))
+        with open(f"{proc_root}/{pid}/stat", encoding="ascii", errors="replace", newline="\n") as f:
+            pid = int(f.read().rsplit(")", 1)[1].split()[1])
+        if pid <= 1 or _read(f"{proc_root}/{pid}/cgroup") != group:       # la orden que trajo la conexión, sin shell
+            return False
+        first = False
+    return False
+
+
 _PF_KTHREAD = 0x00200000
 
 
@@ -6388,6 +6653,13 @@ def _bait_finding(e: dict) -> dict | None:
         e = {**e, "child": {k: e.get(k) for k in ("pid", "exe", "start")}, **{k: e["parent"].get(k)
                                                                               for k in ("pid", "exe", "start")}}
     pid = e.get("pid")
+    ref = {}
+    if e.get("intent") == "destroy" and (e.get("paths") or e.get("more")):
+        ref = _touched_of(e)
+        if e.get("more"):
+            return None
+    if e.get("intent") == "destroy" and (e.get("gone") or e.get("own") or e.get("saved")):
+        return _unstopped(e, ref)
     if e.get("intent") == "tampered":
         return {"kind": "canary_tampered", "sev": "med", "fp_key": f"canary_tampered|{e.get('path')}",
                 "detail": tr("a bait file was altered ({why}): {path}; whoever opened it was not stopped, and Arx puts "
@@ -6412,6 +6684,10 @@ def _bait_finding(e: dict) -> dict | None:
         why = tr("files that no longer start as their format promises and look encrypted, one after another by the "
                  "same process: the encryption starts at the beginning of each file (intermittent and header-only "
                  "encryption included)")
+        if e.get("text"):
+            why = tr("files that were readable text and now look encrypted, one after another by the same process, "
+                     "compared with the version Arx kept just before each change")
+        why += _went_bare(e)
     elif e.get("intent") == "encrypt":
         detail = tr("ransomware stopped at its first encrypted file: {exe} (pid {pid}) read a bait file and wrote "
                     "{path} encrypted next to it", exe=printable(exe), pid=pid,
@@ -6438,12 +6714,97 @@ def _bait_finding(e: dict) -> dict | None:
             "item": f"{unit or '-'}|{exe}", "fp_key": fp_key,
             "detail": detail, "why": why,
             "target": {"pid": pid, "exe": exe, "start": e.get("start"), "unit": w.get("unit"), "uid": w.get("uid"),
-                       "cgroup": w.get("cgroup"), "path": e.get("path"), "stopped": bool(e.get("stopped"))}}
+                       "cgroup": w.get("cgroup"), "path": e.get("path"), "stopped": bool(e.get("stopped")), **ref}}
+
+
+def _touched_of(e: dict) -> dict:
+    """La lista de lo que quedó ilegible, para `arx recover`: la misma en todo lo que se diga del mismo trabajo, y la del vigía
+    si ya lo había visto él."""
+    from arx.modules import ransomware
+    if not e.get("paths"):                        # de uno ya dicho, solo cuántos más
+        ransomware.note_bare(str(e.get("job") or ""), e.get("bare"))
+        ransomware.flush_touched()
+        return {}
+    w, since = e.get("who") or {}, e.get("since")
+    if not isinstance(since, (int, float)):
+        since = float(e.get("at") or time.time()) - DESTROYED_WINDOW_S
+    pids = {p.get("pid") for p in (e, e.get("child") or {}) if not e.get("saved") and not e.get("more")}
+    cg = str(w.get("cgroup") or "")
+    ref = ransomware.start_touched({e.get("job"), *(f"pid:{p}" for p in pids if isinstance(p, int))}, since,
+                                   [str(p) for p in e["paths"]], beside={f"cg:{cg}"} if cg.endswith(".scope") else ())
+    ransomware.note_bare(str(e.get("job") or ""), e.get("bare"))
+    ransomware.flush_touched()
+    return {"touched": ref, "since": since}
+
+
+def _went_bare(e: dict) -> str:
+    n = e.get("bare")
+    return tr(". And {n} more went without a copy", n=n) if isinstance(n, int) and n > 0 else ""
+
+
+def _unstopped(e: dict, ref: dict) -> dict | None:
+    """Documentos que quedaron ilegibles sin que se parara a nadie: quien lo hizo ya había acabado, o fue una orden de quien
+    tiene la sesión con un programa del sistema."""
+    from arx.modules import ransomware
+    from arx.redact import printable
+    w = e.get("who") or {}
+    if e.get("gone") and w.get("unit") and any(k.startswith(f"{w['unit']}|") for k in ransomware._known):
+        return None                               # un servicio del que ya se sabe que escribe así
+    paths = [str(p) for p in (e.get("paths") or [])]
+    shown, exe = printable(", ".join(paths[:5])), str(e.get("exe") or "")
+    where = os.path.dirname(paths[0]) if paths else "?"
+    bare = e.get("uncopied")
+    if not isinstance(bare, int):                 # no viene de rushguard: no se sabe
+        kept = tr("what Arx has a version of comes back with arx recover")
+    elif not bare:
+        kept = tr("Arx kept the version each one had just before: arx recover")
+    elif bare < len(paths):
+        kept = tr("Arx kept the version {n} of them had just before; for the other {m} there may only be an hourly one: arx "
+                  "recover", n=len(paths) - bare, m=bare)
+    else:
+        kept = tr("there is no copy from just before; there may be an hourly version: arx recover")
+    kept += _went_bare(e)
+    if e.get("own"):
+        detail = tr("{exe} (pid {pid}) encrypted {n} text files where they were, by an order typed in a session; it was not "
+                    "stopped ({paths})", exe=printable(exe or "?"), pid=e.get("pid"), n=len(paths), paths=shown)
+        why = tr("it is a program of this system and it was run from a shell: normal if you were encrypting your own files. If "
+                 "it was not you, someone has that session")
+    elif e.get("saved"):
+        detail = tr("{exe} is encrypting files and the originals are being deleted: {n} so far. Arx had kept a copy of the "
+                    "originals first, and nobody was stopped ({paths})", exe=printable(exe or "?"), n=len(paths), paths=shown)
+        if bare:
+            detail = tr("{exe} is encrypting files and the originals are being deleted: {n} so far. Arx had kept a copy of {k} of "
+                        "them first, and nobody was stopped ({paths})", exe=printable(exe or "?"), n=len(paths),
+                        k=max(len(paths) - bare, 0), paths=shown)
+        why = tr("the program that writes them is one of this system, just as its package installed it: normal if you are "
+                 "encrypting your own files. If it was not you, look at what ran in {where}",
+                 where=str(w.get("unit") or w.get("cgroup") or "?")[:200])
+    elif e.get("unsure"):
+        detail = tr("{n} documents were left unreadable in seconds (pid {pid}) and nobody was stopped: {paths}", n=len(paths),
+                    pid=e.get("pid"), paths=shown)
+        where_ran = str(w.get("unit") or w.get("cgroup") or "?")[:200]
+        if e["unsure"] == "owner":
+            why = tr("files that were fine and now look encrypted, one after another. Arx could not tell whose they were, so it "
+                     "did not stop that process: look at what is running in {where}", where=where_ran)
+        else:
+            why = tr("files that were fine and now look encrypted, one after another. Arx could not find out which program "
+                     "writes them: look at what ran in {where}", where=where_ran)
+    else:
+        detail = tr("{n} documents were destroyed in seconds by a process that had ended before Arx could look at it (pid "
+                    "{pid}): {paths}", n=len(paths), pid=e.get("pid"), paths=shown)
+        why = tr("files that were fine and now look encrypted, one after another. Nobody was stopped, because whoever did it was "
+                 "no longer there: look at what ran in {where}", where=str(w.get("unit") or w.get("cgroup") or "?")[:200])
+    return {"kind": "data_destruction", "sev": "high" if e.get("gone") else "med", "harm": False, "detail": detail,
+            "why": f"{why}. {kept}",
+            "fp_key": f"data_destruction|{'own' if e.get('own') else 'saved' if e.get('saved') else 'gone'}|{exe or w.get('unit') or '-'}|{where}",
+            "target": {"path": e.get("path"), "paths": paths[:16], "uid": e.get("owner"), "unit": w.get("unit"),
+                       "cgroup": w.get("cgroup"), **ref}}
 
 
 def _release_if_known(e: dict) -> bool:
     """El gate paró a quien destruía documentos sin saber lo que ya aprendiste: un escritor masivo que la base conoce
-    o que dijiste que es normal sigue (SIGCONT al mismo proceso, por su nacimiento) y no hay aviso."""
+    o que dijiste que es normal sigue (SIGCONT al mismo proceso, por su nacimiento) y no hay aviso. Si se paró también a
+    quien lo lanza, siguen los dos."""
     from arx.modules import ransomware, response
     w = e.get("who") or {}
     cg = str(w.get("cgroup") or "")
@@ -6453,12 +6814,13 @@ def _release_if_known(e: dict) -> bool:
              "fp_key": f"ransomware|{unit}|{exe}", "target": {"exe": exe, "unit": unit}}
     if f"{unit or '-'}|{exe}" not in ransomware._known and not response._learned_exception(probe):
         return False
-    pid = int(e["pid"])
-    if e.get("start") is not None and _start_of(pid) != e.get("start"):
-        return True   # ya no es el mismo proceso: nada que soltar
-    from arx.modules import kbrake
-    kbrake.request_thaw([pid], {str(pid): e.get("start")})   # primero fuera del freno (lo confirma el gate), después SIGCONT
-    _sigcont(pid, e.get("start") if isinstance(e.get("start"), int) else None)
+    both = {int(p["pid"]): p.get("start") for p in (e.get("child") or {}, e) if isinstance(p.get("pid"), int)}
+    both = {pid: start for pid, start in both.items() if start is None or _start_of(pid) == start}   # el que ya es otro, no
+    if both:
+        from arx.modules import kbrake
+        kbrake.request_thaw(list(both), {str(pid): start for pid, start in both.items()})   # primero fuera del freno (lo
+        for pid, start in both.items():                                                     # confirma el gate), después SIGCONT
+            _sigcont(pid, start if isinstance(start, int) else None)
     return True
 
 

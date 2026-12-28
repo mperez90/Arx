@@ -606,6 +606,15 @@ def cmd_status(args: argparse.Namespace) -> int:
         print(tr("  kernel brake   on (bpf-lsm, {n} hooks) · {d} writes denied", n=len(brake.get("hooks") or []),
                  d=brake.get("denied", 0)) if brake.get("on") else
               tr("  kernel brake   not available: {why}", why=str(brake.get("why") or "—")[:120]))
+    burst = (gst.get("burst") or {}) if isinstance(gst, dict) else {}
+    if burst.get("on") or burst.get("why"):   # 0.1.3: quien reescribe o borra deprisa espera a que se mire
+        print(tr("  burst guard    on (bpf-lsm) · {n} looks · {w} watched · longest wait {ms} ms", n=burst.get("asked", 0),
+                 w=burst.get("watch", 0), ms=burst.get("slowest_ms", 0)) if burst.get("on") else
+              tr("  burst guard    not available: {why}", why=str(burst.get("why") or "—")[:120]))
+        if gone := (burst.get("bare") or 0) + (burst.get("lost") or 0):      # `lost`: lo que ni se llegó a leer, como poco
+            print(tr("                 at least {n} files changed or deleted before Arx could copy them", n=gone)
+                  if burst.get("lost") else
+                  tr("                 {n} files changed or deleted before Arx could copy them", n=gone))
     still = (gst.get("still") or {}) if isinstance(gst, dict) else {}
     if still.get("on") or still.get("why"):   # resumeguard: lo que Arx paró sigue parado hasta que lo suelte
         print(tr("  kept stopped   on · {d} attempts to resume denied", d=still.get("denied", 0)) if still.get("on") else
@@ -962,10 +971,18 @@ def cmd_recover(args: argparse.Namespace) -> int:
     res = recovery.recover(found[0], found[1], cfg)
     response.record({"kind": "ransomware_recovered", "sev": "info", "detail": recovery.summary_text(res),
                      "by": "operator", "ref": found[0],
-                     "result": {k: v for k, v in res.items() if k != "missing_paths"}})
+                     "result": {k: v for k, v in res.items() if k not in ("missing_paths", "hourly", "no_version")}})
     print(("✓ " if res.get("ok") else "⚠ ") + recovery.summary_text(res))
+    for h in res.get("hourly") or []:
+        print(tr("    from the version of {at} UTC (nothing written after it): {p}",
+                 at=time.strftime("%Y-%m-%d %H:%M", time.gmtime(h["at"])), p=printable(h["path"])))
+    if (left := (res.get("hourly_n") or 0) - len(res.get("hourly") or [])) > 0:
+        print(tr("    … and {n} more from an hourly version", n=left))
     for p in res.get("missing_paths") or []:
-        print(tr("    not brought back: {p}", p=printable(p)))
+        print(tr("    not brought back, there is no version from before: {p}", p=printable(p))
+              if p in (res.get("no_version") or []) else tr("    not brought back: {p}", p=printable(p)))
+    if (left := (res.get("missing") or 0) - len(res.get("missing_paths") or [])) > 0:
+        print(tr("    … and {n} more not brought back", n=left))
     return 0 if res.get("ok") else 1
 
 

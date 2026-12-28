@@ -1835,8 +1835,13 @@ _canary_last: dict = {}
 
 
 def _recovery_take() -> list[dict]:
+    from arx.modules import recovery
+    recovery.hold()
     out, _recovery_found[:] = list(_recovery_found), []
     return out
+
+
+LET_VERSIONS_S = 12.0                   # de los selfprotect.EXIT_BUDGET_S que tiene el guardián para salir
 
 
 def _leaving() -> None:
@@ -1844,7 +1849,7 @@ def _leaving() -> None:
     from arx.modules import ransomware, recovery, snapkeep
     recovery.let_go()
     ransomware.let_go()
-    snapkeep.let_go(recovery._run)
+    snapkeep.let_go(recovery._run, LET_VERSIONS_S)
 
 
 def _gate_findings() -> list[dict]:

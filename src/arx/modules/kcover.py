@@ -401,7 +401,7 @@ def _send_state(now: float) -> None:
     y si kshield niega también a los servicios no aprendidos (BPF que lee el núcleo, el swap), las excepciones
     aprendidas o aceptadas y los pares (set-uid, biblioteca) aceptados. Y el contenido comprobado de cada programa
     privilegiado (privcontent): en modo «prevent», el gate lo compara antes de que corra."""
-    from arx.modules import coreguard, kguard, privcontent, privwatch, selfprotect, unitpowers
+    from arx.modules import coreguard, kguard, privcontent, privwatch, selfprotect, snapkeep, unitpowers
     st = {**privwatch.kernel_state(), "hibernated": _quiet(coreguard.hibernated, None),
           "strict_services": bool(_state.get("shield_strict")),
           "privileged": _quiet(privcontent.refs, []),
@@ -413,7 +413,7 @@ def _send_state(now: float) -> None:
         st["nonadmins"] = sorted(_state.get("nonadmins") or ())[:kguard.MAX_ADMINS]
     # gatefix3: los discos de los pools de ZFS (`zpool status`, que el gate no puede lanzar), para que el gate los
     # cuente entre los montados que nadie escribe en crudo
-    st["zfs"] = _quiet(lambda: kguard._zfs_devices() if kguard.zfs_mounted() else [], [])
+    st["zfs"] = _quiet(lambda: kguard._zfs_devices() if snapkeep.held.zfs() or kguard.zfs_mounted() else [], [])
     # gatepin: lo que diría `apt-cache policy` de los dueños de los ejecutables que pasan por el TPM (el gate no lo lanza)
     from arx.modules import tpmusers
     st["tpm_origins"] = _quiet(tpmusers.origins, {})

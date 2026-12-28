@@ -126,6 +126,26 @@ class _CycleBase(unittest.TestCase):
 
 
 class Cycle(_CycleBase):
+    def test_what_comes_from_a_version_says_its_time(self):
+        t0 = time.time() - 600
+        recovery.tick([self.root], {}, now=t0)
+        old, new = sorted(self.files)[0], os.path.join(self.root, "a", "despues.txt")
+        for p in (old, new):
+            with open(p, "wb") as f:
+                f.write(os.urandom(100))
+        ref = ransomware.start_touched({"rush:1"}, time.time() - 5, [old, new])
+        still = recovery.recover("abcd1234ef", {"touched": ref, "since": time.time() - 5})
+        self.assertFalse(still["ok"])                                   # la lista acaba de crecer: quien los cambia sigue
+        self.assertIn("todavía", recovery.summary_text(still))
+        ransomware._touched[ref]["grew"] -= recovery.GROWING_S + 1
+        res = recovery.recover("abcd1234ef", {"touched": ref, "since": time.time() - 5})
+        self.assertEqual((res["hourly"], res["no_version"]), ([{"path": old, "at": recovery.versions(self.root)[0]["at"]}], [new]))
+        self.assertEqual(open(old).read(), self.files[old])
+        at = time.strftime("%Y-%m-%d %H:%M", time.gmtime(res["hourly"][0]["at"]))
+        self.assertEqual((res["hourly_n"], res["bare"]), (1, 0))
+        self.assertIn(f"1 de ellos como estaban a las {at} UTC", recovery.summary_text(res))
+        self.assertIn("4 más se fueron sin copia", recovery.summary_text({**res, "bare": 4}))
+
     def test_a_version_then_an_encryptor_then_everything_back(self):
         t0 = time.time() - 600
         self.assertEqual(recovery.tick([self.root], {}, now=t0), [])
@@ -138,6 +158,7 @@ class Cycle(_CycleBase):
         with open(new, "wb") as f:
             f.write(os.urandom(100))
         ref = ransomware.start_touched({"pid:42"}, time.time() - 5, touched + [new])
+        ransomware._touched[ref]["grew"] -= recovery.GROWING_S + 1
         res = recovery.recover("abcd1234ef", {"touched": ref, "ext": ".locked", "pid": None})
         self.assertTrue(res["ok"])
         self.assertEqual((res["restored"], res["missing"]), (9, 1))
@@ -275,7 +296,7 @@ class Touched(unittest.TestCase):
         ransomware.flush_touched()
         ransomware._touched.clear()
         self.assertEqual(ransomware.touched(ref), {"since": 1000.0, "paths": ["/srv/a", "/srv/b", "/srv/c", "/srv/d"],
-                                                   "at": mock.ANY})
+                                                   "at": mock.ANY, "grew": mock.ANY})
 
     def test_the_finding_carries_it_and_offers_the_button(self):
         f = ransomware.finding_of({"pid": 7, "exe": "/tmp/x"}, ["/srv/a/1"] * 3, {"encrypted": 3, "sampled": 3},
@@ -290,7 +311,11 @@ class Touched(unittest.TestCase):
         with open(response._incidents_path(), "w") as f:
             f.write(json.dumps({"fp": "abcd1234ff", "finding_kind": "ransomware", "target": {"touched": "r9"}}) + "\n")
             f.write(json.dumps({"fp": "abcd9999", "finding_kind": "port_scan"}) + "\n")
+            f.write(json.dumps({"fp": "beef1234", "finding_kind": "data_destruction", "target": {"touched": "r8"}}) + "\n")
+            f.write(json.dumps({"fp": "beef9999", "finding_kind": "data_destruction", "target": {"path": "/srv/x"}}) + "\n")
         self.assertEqual(recovery.find_incident("abcd12"), ("abcd1234ff", {"touched": "r9"}))
+        self.assertEqual(recovery.find_incident("beef1"), ("beef1234", {"touched": "r8"}))
+        self.assertIsNone(recovery.find_incident("beef9"))            # sin lista no hay nada que devolver
         self.assertIsNone(recovery.find_incident("abcd99"))
         self.assertIsNone(recovery.find_incident("../etc"))
 

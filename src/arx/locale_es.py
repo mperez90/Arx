@@ -6124,6 +6124,12 @@ ES = {
         'nada se pudo devolver ({m} fichero(s) sin versión de antes del ataque)',
     'the thin pool is {p} % full: no snapshot (it would fill it)':
         'el pool fino está al {p} %: sin instantánea (lo llenaría)',
+    'the ZFS pool, or its quota, is {p} % full: no snapshot (it would fill it)':
+        'el pool de ZFS, o su cuota, está al {p} %: sin instantánea (lo llenaría)',
+    '{n} old recovery version(s) of {root} removed before their time: the storage they share with your files was too full ({p} % now)':
+        '{n} versión(es) antigua(s) de recuperación de {root}, quitadas antes de tiempo: el almacenamiento que comparten con tus ficheros estaba demasiado lleno (ahora, al {p} %)',
+    'a snapshot keeps the space of what is deleted or rewritten. Arx removes the oldest ones first and always keeps the latest; free some space, or make the pool bigger':
+        'una instantánea conserva el sitio de lo que se borra o se reescribe. Arx quita primero las más antiguas y siempre deja la última; libera espacio o amplía el pool',
     'versions of {root} for ransomware recovery: {err}':
         'versiones de {root} para recuperar tras un ransomware: {err}',
     'without a recent version, what an encryptor reaches before it is frozen is lost':
@@ -6136,6 +6142,14 @@ ES = {
         'Versiones guardadas para recuperar tras un ransomware (24 horarias, una al día durante 7 días):',
     '\nAfter a ransomware alert:  arx recover <id>':
         '\nTras un aviso de ransomware:  arx recover <id>',
+    '    from the version of {at} UTC (nothing written after it): {p}':
+        '    de la versión de {at} UTC (sin lo escrito después): {p}',
+    '    not brought back, there is no version from before: {p}':
+        '    no volvió, no hay versión de antes: {p}',
+    '{exe} is encrypting files and the originals are being deleted: {n} so far. Arx had kept a copy of the originals first, and nobody was stopped ({paths})':
+        '{exe} está cifrando ficheros y se borran los originales: {n} hasta ahora. Arx había guardado antes una copia de los originales, y no se ha parado a nadie ({paths})',
+    'the program that writes them is one of this system, just as its package installed it: normal if you are encrypting your own files. If it was not you, look at what ran in {where}':
+        'el programa que los escribe es de este sistema, tal y como lo instaló su paquete: normal si estás cifrando tus ficheros. Si no fuiste tú, mira qué se ejecutó en {where}',
     '    not brought back: {p}':
         '    no volvió: {p}',
     'bring back what ransomware encrypted, from the last version before it (no id: the versions kept)':
@@ -6886,6 +6900,8 @@ ES = {
         "ransomware parado en el acto: {exe} (pid {pid}) destruyó {n} documentos en segundos ({paths})",
     "files that no longer start as their format promises and look encrypted, one after another by the same process: the encryption starts at the beginning of each file (intermittent and header-only encryption included)":
         "ficheros que ya no empiezan como promete su formato y parecen cifrados, uno tras otro del mismo proceso: el cifrado empieza por el principio de cada fichero (también el intermitente y el de solo la cabecera)",
+    "files that were readable text and now look encrypted, one after another by the same process, compared with the version Arx kept just before each change":
+        "ficheros que eran texto legible y ahora parecen cifrados, uno tras otro del mismo proceso, comparados con la versión que Arx guardó justo antes de cada cambio",
     "rootkits":
         "rootkits",
     "  ⚠ in this server's history: {summary}":
@@ -6962,6 +6978,62 @@ ES = {
         "  freno núcleo   activo (bpf-lsm, {n} ganchos) · {d} escrituras negadas",
     "  kernel brake   not available: {why}":
         "  freno núcleo   no disponible: {why}",
+    "▸ gate: burst guard ready (bpf-lsm): whoever rewrites or deletes many of your files in a row waits until Arx has "
+    "looked at them":
+        "▸ gate: guardia de ráfagas lista (bpf-lsm): quien reescribe o borra muchos ficheros tuyos seguidos espera a que "
+        "Arx los haya mirado",
+    "⚠ gate: the burst guard could not load ({e}); files are kept from the first damaged one on, as before":
+        "⚠ gate: la guardia de ráfagas no se pudo cargar ({e}); los ficheros se guardan desde el primero dañado, como antes",
+    "  burst guard    on (bpf-lsm) · {n} looks · {w} watched · longest wait {ms} ms":
+        "  guardia ráfaga activa (bpf-lsm) · {n} miradas · {w} vigiladas · espera más larga {ms} ms",
+    "whoever rewrites or deletes many files in a row waits until Arx has looked (bpf-lsm)":
+        "quien reescribe o borra muchos ficheros seguidos espera a que Arx los mire (bpf-lsm)",
+    "{exe} (pid {pid}) encrypted {n} text files where they were, by an order typed in a session; it was not stopped ({paths})":
+        "{exe} (pid {pid}) cifró {n} ficheros de texto en su sitio, por una orden escrita en una sesión; no se ha parado ({paths})",
+    "it is a program of this system and it was run from a shell: normal if you were encrypting your own files. If it was not "
+    "you, someone has that session":
+        "es un programa de este sistema y se lanzó desde una shell: normal si estabas cifrando tus propios ficheros. Si no "
+        "fuiste tú, alguien tiene esa sesión",
+    "{n} documents were destroyed in seconds by a process that had ended before Arx could look at it (pid {pid}): {paths}":
+        "{n} documentos destruidos en segundos por un proceso que ya había acabado cuando Arx fue a mirarlo (pid {pid}): {paths}",
+    "files that were fine and now look encrypted, one after another. Nobody was stopped, because whoever did it was no longer "
+    "there: look at what ran in {where}":
+        "ficheros que estaban bien y ahora parecen cifrados, uno tras otro. No se paró a nadie, porque quien lo hizo ya no "
+        "estaba: mira qué se ejecutó en {where}",
+    "{n} documents were left unreadable in seconds (pid {pid}) and nobody was stopped: {paths}":
+        "{n} documentos quedaron ilegibles en segundos (pid {pid}) y no se ha parado a nadie: {paths}",
+    "files that were fine and now look encrypted, one after another. Arx could not tell whose they were, so it did not stop that "
+    "process: look at what is running in {where}":
+        "ficheros que estaban bien y ahora parecen cifrados, uno tras otro. Arx no pudo saber de quién eran y por eso no ha "
+        "parado a ese proceso: mira qué está corriendo en {where}",
+    "files that were fine and now look encrypted, one after another. Arx could not find out which program writes them: look at "
+    "what ran in {where}":
+        "ficheros que estaban bien y ahora parecen cifrados, uno tras otro. Arx no pudo averiguar qué programa los escribe: mira "
+        "qué corrió en {where}",
+    "{exe} is encrypting files and the originals are being deleted: {n} so far. Arx had kept a copy of {k} of them first, and "
+    "nobody was stopped ({paths})":
+        "{exe} está cifrando ficheros y los originales se están borrando: {n} hasta ahora. Arx guardó antes una copia de {k} de "
+        "ellos, y no se ha parado a nadie ({paths})",
+    "what Arx has a version of comes back with arx recover": "lo que Arx tenga guardado se devuelve con arx recover",
+    "Arx kept the version {n} of them had just before; for the other {m} there may only be an hourly one: arx recover":
+        "Arx guardó la versión que tenían {n} de ellos justo antes; de los otros {m} puede haber solo una horaria: arx recover",
+    "there is no copy from just before; there may be an hourly version: arx recover":
+        "no hay copia de justo antes; puede haber una versión horaria: arx recover",
+    ". And {n} more went without a copy": ". Y {n} más se fueron sin copia",
+    "; {n} more went without a copy and are not in the list": "; {n} más se fueron sin copia y no están en la lista",
+    "; {n} of them as they were at {at} UTC, without what was written after":
+        "; {n} de ellos como estaban a las {at} UTC, sin lo escrito después",
+    "files of this case are still being changed: wait until that ends, or stop it, and run this again":
+        "todavía se están cambiando ficheros de este caso: espera a que acabe, o páralo, y repítelo",
+    "    … and {n} more from an hourly version": "    … y {n} más de una versión horaria",
+    "    … and {n} more not brought back": "    … y {n} más sin devolver",
+    "                 at least {n} files changed or deleted before Arx could copy them":
+        "                 al menos {n} ficheros se cambiaron o borraron antes de que Arx pudiera copiarlos",
+    "                 {n} files changed or deleted before Arx could copy them":
+        "                 {n} ficheros se cambiaron o borraron antes de que Arx pudiera copiarlos",
+    "Arx kept the version each one had just before: arx recover":
+        "Arx guardó la versión que tenía cada uno justo antes: arx recover",
+    "  burst guard    not available: {why}": "  guardia ráfaga no disponible: {why}",
     "▸ gate: kernel brake ready (bpf-lsm): what is stopped for ransomware cannot write a byte more":
         "▸ gate: freno del núcleo listo (bpf-lsm): lo parado por ransomware no escribe un byte más",
     "⚠ gate: the kernel brake could not load ({e}); SIGSTOP and the cgroup freezer as before":
@@ -17468,6 +17540,24 @@ ES = {
         '{n} versión(es) de recuperación de {root} ya no están o han cambiado, y no fue Arx: {names}',
     'they are what brings the files back after an encryption, and an encryptor removes them first. Arx makes a new one at once; look at who was administering the server and at what is writing in that folder':
         'son lo que devuelve los ficheros tras un cifrado, y un cifrador las quita antes de empezar. Arx hace una nueva en el acto; mira quién estaba administrando el servidor y qué está escribiendo en esa carpeta',
+    'Arx could not open {n} recovery version(s) of {root} to hold them: {names} ({err})':
+        'Arx no pudo abrir {n} versión(es) de recuperación de {root} para retenerlas: {names} ({err})',
+    'while Arx has a version open, the system does not let anyone remove it. Look at the state of that volume (zpool status, lvs); Arx keeps trying, and makes a new version if one is gone':
+        'mientras Arx tiene abierta una versión, el sistema no deja que nadie la quite. Mira el estado de ese volumen (zpool status, lvs); Arx lo sigue intentando, y hace una versión nueva si falta alguna',
+    '{n} recovery version(s) of {root} had been given another name, and Arx gave them theirs back: {names}':
+        'a {n} versión(es) de recuperación de {root} les habían cambiado el nombre, y Arx les devolvió el suyo: {names}',
+    'nothing is lost: they are the same snapshots. Nobody needs to rename them, so look at who was administering the server':
+        'no se ha perdido nada: son las mismas instantáneas. Nadie necesita cambiarles el nombre, así que mira quién estaba administrando el servidor',
+    'the LVM device of a recovery version of {root} pointed somewhere else, and Arx put it back: {name}':
+        'el dispositivo de LVM de una versión de recuperación de {root} apuntaba a otro sitio, y Arx lo dejó como estaba: {name}',
+    'no version is lost, and no LVM command does this on its own. Look at who was administering the server and at what ran dmsetup':
+        'no se ha perdido ninguna versión, y ninguna orden de LVM hace esto por su cuenta. Mira quién estaba administrando el servidor y qué ejecutó dmsetup',
+    'the LVM pool with the recovery versions of {root} is now made of other volumes: {name}':
+        'el pool de LVM con las versiones de recuperación de {root} se compone ahora de otros volúmenes: {name}',
+    'another device, {other}, is the recovery version {name} of {root}':
+        'otro dispositivo, {other}, es la versión de recuperación {name} de {root}',
+    'no LVM command does this while the versions are open, and whoever writes there changes them. Look at who was administering the server and at what ran dmsetup':
+        'ninguna orden de LVM hace esto con las versiones abiertas, y quien escriba ahí las cambia. Mira quién estaba administrando el servidor y qué ejecutó dmsetup',
     '{root} is on another volume now, and the recovery versions Arx kept of it are not there':
         '{root} está ahora en otro volumen, y las versiones de recuperación que Arx guardaba de ella no están ahí',
     'a disk made again, a restore or a rollback does this. If it was not you, look at who administered the server; Arx starts again with a new version':

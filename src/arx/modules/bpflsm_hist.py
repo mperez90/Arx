@@ -16,6 +16,7 @@ from arx.modules.bpflsm import (  # noqa: F401
     tree_unlink_program)
 from arx.modules.bpflsm import SEC_PROGRAMS, sec_open_program
 from arx.modules.bpflsm import _sec_tail as _sec_tail_now
+from arx.modules.keepguard import ioctl_program as keep_ioctl_program
 
 
 @one_target()
@@ -761,6 +762,12 @@ def _v_kill_bc1302a5(off: dict, m: dict) -> bytes:
         *_sec_tail_4(m["tries"]),
     ])
 
+
+def _v_keep_ioctl_370642dc(off: dict, m: dict) -> bytes:
+    """Las órdenes sobre un fichero de una versión, en los esquemas 13 y 14: sin las de device-mapper."""
+    return keep_ioctl_program(off, m, tables=False)
+
+
 OLD_BUILDS = {
     "l_free": (_v_free_2c8f2019, _v_free_238f02b5,),
     "l_ptrace": (_v_ptrace_a2d824ca, _v_ptrace_7340bf5a,),
@@ -781,13 +788,16 @@ OLD_BUILDS = {
     "l_tree_link": (_v_tree_link_640cf1e5,),
     "l_tree_open": (_v_tree_open_69d08f6f,),
     "l_tree_setattr": (_v_tree_setattr_2ec722bf,),
+    "l_keep_ioctl": (_v_keep_ioctl_370642dc,),
+    "l_keep_ioctl32": (_v_keep_ioctl_370642dc,),
 }
 # resumen (sha1, 8) del código de cada uno con DIGEST_OFF/DIGEST_MAPS: lo comprueban las pruebas
 DIGEST_OFF = {'s_magic': 20, 'group_leader': 1, 'start': 2, 'f_inode': 3, 'i_ino': 4, 'i_sb': 5, 's_dev': 6, 'd_inode': 7, 'mnt_sb': 8, 'map_id': 9, 'i_generation': 10, 'tgid': 11, 'pid': 12,
               'd_name': 21, 'qstr_name': 22, 'p_dentry': 23, 'd_parent': 24, 'real_parent': 26, 'f_path': 27,
-              'f_mode': 28, 'ia_valid': 29, 'setattr_dentry': 1}
+              'f_mode': 28, 'ia_valid': 29, 'setattr_dentry': 1, 'd_sb': 34, 's_root': 35, 'i_mode': 36,
+              'btrfs': {'btrfs_root': 1, 'btrfs_vfs_inode': 2, 'btrfs_anon_dev': 3}}
 DIGEST_MAPS = {'who': 3, 'files': 4, 'pins': 5, 'ids': 6, 'occupied': 7, 'tries': 8, 'episode': 9, 'gone': 10,
-               'lead': 11, 'left': 12, 'roots': 13, 'store': 14, 'tx': 15, 'allow': 16, 'code': 17}
+               'lead': 11, 'left': 12, 'roots': 13, 'store': 14, 'tx': 15, 'allow': 16, 'code': 17, 'keep': 18}
 DIGESTS = {
     "_v_free_2c8f2019": "2c8f2019",
     "_v_free_238f02b5": "238f02b5",
@@ -822,6 +832,7 @@ DIGESTS = {
     "_v_tree_link_640cf1e5": "640cf1e5",
     "_v_tree_open_69d08f6f": "69d08f6f",
     "_v_tree_setattr_2ec722bf": "2ec722bf",
+    "_v_keep_ioctl_370642dc": "370642dc",
 }
 
 

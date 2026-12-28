@@ -233,7 +233,8 @@ class TheGuardianSaysItAsItLeaves(unittest.TestCase):
         with mock.patch.object(recovery, "let_go", said.copies), mock.patch.object(ransomware, "let_go", said.marks), \
                 mock.patch.object(snapkeep, "let_go", said.holds):
             guard._leaving()
-        self.assertEqual(said.mock_calls, [mock.call.copies(), mock.call.marks(), mock.call.holds(recovery._run)])
+        self.assertEqual(said.mock_calls, [mock.call.copies(), mock.call.marks(),
+                                           mock.call.holds(recovery._run, guard.LET_VERSIONS_S)])
         self.assertIn('service.goodbye("memory")', src)
         self.assertIn("_service.report_unsaid", src)
 

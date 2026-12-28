@@ -1650,7 +1650,8 @@ permita su sistema de ficheros:
 
 - **btrfs**: una instantánea de solo lectura del subvolumen, en `<subvolumen>/.arx-snapshots/` (solo root); cuesta
   metadatos.
-- **ZFS**: `zfs snapshot <dataset>@arx-…`.
+- **ZFS**: `zfs snapshot <dataset>@arx-…`. Mientras Arx las tiene abiertas no se ven por dentro en `.zfs/snapshot`; para
+  mirar una: `sudo mount -t zfs -o ro <dataset>@arx-… /mnt`.
 - **LVM thin**: una instantánea fina (`lvcreate -s`), montada en solo lectura solo mientras se recupera; si el pool
   pasa del 80 %, no se hace y se avisa.
 - **Copias protegidas** en todo lo demás (ext4 o XFS en una partición normal, lo habitual en un VPS): un espejo
@@ -1664,9 +1665,10 @@ permita su sistema de ficheros:
 Guarda 24 versiones horarias y una al día durante 7 días, en un hilo con la prioridad de CPU y de disco más baja.
 
 Las versiones solo las quita Arx: las copias y las instantáneas de btrfs las guarda el núcleo mientras el gate está en
-marcha, las de ZFS llevan un `hold` («arx») y las de LVM son de solo lectura. Para quitarlas antes de tiempo, o si
-`zfs destroy -r` o `zfs rollback -r` dicen que el dataset está ocupado: `sudo arx recover --drop <carpeta> all`, con tu
-segundo factor. Si una deja de estar o cambia sin que la quitara Arx, llega un aviso alto y se hace otra en el acto. Las
+marcha; las de ZFS y las de LVM las tienen abiertas el guardián y el gate, y el sistema responde que están en uso a quien
+intente quitarlas (las de ZFS llevan además un `hold`, «arx»). Para quitarlas antes de tiempo, o si `zfs destroy -r`,
+`zfs rollback -r`, `zpool export` o `vgchange -an` dicen que algo está ocupado o en uso: `sudo arx recover --drop
+<carpeta> all`, con tu segundo factor. Lo demás de ese pool o de ese grupo se administra igual que siempre. Si una deja de estar o cambia sin que la quitara Arx, llega un aviso alto y se hace otra en el acto. Las
 instantáneas de otros programas (snapper, timeshift, btrbk, sanoid) no se tocan.
 
 Tras un aviso de ransomware, **«♻ Recuperar los ficheros»** (o `sudo arx recover <id>`) toma la lista de los ficheros
@@ -1674,7 +1676,10 @@ que tocó ESE cifrador (Arx la guarda mientras escribe) y devuelve cada uno desd
 ataque: un fichero que renombró (`informe.docx` → `informe.docx.locked`) vuelve con su nombre, su dueño, su modo, su
 fecha, su ACL, sus etiquetas (SELinux) y sus atributos extendidos, y con los huecos de un fichero disperso. Lo que no se
 pueda poner se dice. Lo cifrado no se borra: se mueve, en el mismo disco, a `<montaje>/.arx-recovery/<id>/` (solo root). Solo
-funciona con el cifrador parado (congelado o muerto) y pide tu cuenta: sobrescribe ficheros.
+funciona con el cifrador parado (congelado o muerto) y pide tu cuenta: sobrescribe ficheros. Vale igual tras un aviso
+`data_destruction` que lleve la lista. Los ficheros que salen de una versión horaria se dicen con su hora, porque lo
+escrito después no está en ella; los que no tienen versión, también se dicen. Si no se sabe qué proceso es, espera a que
+la lista lleve 10 segundos sin crecer.
 
 Guarda también copias fuera del servidor.
 
@@ -1778,6 +1783,7 @@ Las claves:
 | `canaries.trust` | lista de `AS…` / redes | [] | orígenes tuyos cuyos ecos de canarios son medios (`arx canaries trust`) |
 | `canaries.known_readers` | lista de rutas de programas | [] | programas tuyos (un respaldo) cuyas lecturas de la llave de los canarios no avisan (`arx canaries known-reader`) |
 | `ransomware.kernel_brake` | auto / off | auto | el freno del núcleo que le niega toda escritura a un cifrador (bpf-lsm) |
+| `ransomware.burst` | auto / off | auto | quien reescribe o borra muchos ficheros seguidos espera a que Arx los mire (bpf-lsm) |
 | `ransomware.roots` | /ruta, /ruta… | — | carpetas de datos adicionales que vigilar contra ransomware (separadas por comas) |
 | `recovery.copies` | true / false | true | copias protegidas donde el sistema de ficheros no tiene instantáneas |
 | `recovery.copies_max_gb` | 0–100000 | 20 | espacio para esas copias, en GB (nunca más del 10 % del disco) |
@@ -3314,6 +3320,18 @@ cgroup mientras viva. Cuando Arx suelta el proceso (`arx undo`, un escritor que 
 solo después se reanuda. Los programas se verifican y enganchan al arrancar el gate; el de cada `read()` y `write()`,
 solo mientras haya algo frenado, así que si no, no cuesta nada. `arx status` lo dice (`freno núcleo`);
 `"ransomware": {"kernel_brake": "off"}` lo apaga. Si algo frenado escribe, Arx da un aviso alto: algo lo reanudó.
+
+Un cifrador es rápido: antes de que se note el primer fichero dañado pueden haber caído decenas. Por eso quien
+reescribe, acorta, sustituye o borra varios ficheros tuyos que ya existían espera, dentro de esa misma llamada, mientras
+`arx-gate` mira los anteriores: suele ser un milisegundo, una vez cada 16 ficheros, y unos 40 ms como mucho (160 ms al
+acortar un fichero por su ruta). Un trabajo normal, por grande que sea, espera en total alrededor de un segundo de cada
+diez como mucho. Si están enteros, sigue; si no, o si no se sabe, cada fichero se guarda antes de que cambie o se vaya.
+Nadie se queda esperando: si `arx-gate` se reinicia, se retira o no contesta, la llamada sigue sola. Lo que un proceso creó él
+mismo, `node_modules`, `git` y los servidores de bases de datos de un paquete no se guardan. A quien los deja ilegibles
+se le para, salvo que haya copia de todos y quien los escribe sea un programa tal y como lo instaló su paquete (`gpg`,
+`openssl`): entonces se avisa, una vez por trabajo, con el id para `arx recover` y de cuántos hay copia. Si algún fichero
+se fue antes de poder copiarlo, el aviso y `arx status` dicen cuántos. Necesita Linux 5.12 o
+posterior con bpf-lsm; `arx status` lo dice (`guardia ráfaga`), y `"ransomware": {"burst": "off"}` lo apaga.
 
 ### 11.1.1 Canarios con eco externo (0.1.2)
 

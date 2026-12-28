@@ -103,6 +103,7 @@ test_0112_lim_varios_fuse.ThoseOfTheKernel.test_a_process_in_a_chroot_and_anothe
 test_0112_limred_ownmark.OwnSocketsAreMarked.test_the_kernel_keeps_the_mark_on_the_socket  # corre en el trabajo root
 test_0112_nucleo_carga_root.EveryProgram.test_bind_trace  # corre en el trabajo root, en la VM Debian 13 (núcleo de Debian al día)
 test_0112_nucleo_carga_root.EveryProgram.test_brake  # corre en el trabajo root, en la VM Debian 13 (núcleo de Debian al día)
+test_0112_nucleo_carga_root.EveryProgram.test_burst  # corre en el trabajo root, en la VM Debian 13 (núcleo de Debian al día)
 test_0112_nucleo_carga_root.EveryProgram.test_cg2_watch  # corre en el trabajo root, en la VM Debian 13 (núcleo de Debian al día)
 test_0112_nucleo_carga_root.EveryProgram.test_closed_ports  # corre en el trabajo root, en la VM Debian 13 (núcleo de Debian al día)
 test_0112_nucleo_carga_root.EveryProgram.test_crypt_probe  # corre en el trabajo root, en la VM Debian 13 (núcleo de Debian al día)
@@ -225,6 +226,15 @@ test_013_recupera.JustBeforeTheChangeForReal.test_a_truncating_open_waits_for_it
 test_013_recupera.JustBeforeTheChangeForReal.test_the_next_file_with_the_inode_of_a_bait_is_not_the_bait  # corre en el trabajo root
 test_013_recupera.OnARealBtrfs.test_a_link_in_place_of_the_folder_is_not_followed  # corre en el trabajo root
 test_013_recupera.OnARealBtrfs.test_a_version_is_taken_listed_and_removed  # corre en el trabajo root
+test_013_recupera_b.WithTheKernel.test_someone_known_does_not_ask_again  # corre en el trabajo root
+test_013_recupera_b.WithTheKernel.test_the_ones_that_go_away_ask_too  # corre en el trabajo root
+test_013_recupera_b.WithTheKernel.test_the_third_one_asks  # corre en el trabajo root
+test_013_recupera_b.WithTheKernel.test_what_nobody_asks_for  # corre en el trabajo root
+test_013_recupera_b.WithTheKernel.test_the_top_is_not_for_who_already_lost_something  # corre en el trabajo root
+test_013_recupera_b.WithTheKernel.test_what_one_waits_in_a_while_has_a_top  # corre en el trabajo root
+test_013_recupera_b.WithTheKernel.test_what_the_children_of_one_wait_together_has_a_top  # corre en el trabajo root
+test_013_recupera_b.WithTheKernel.test_who_is_ended_does_not_wait_it_out  # corre en el trabajo root
+test_013_recupera_b.WithTheKernel.test_without_an_answer_it_goes_on_by_itself  # corre en el trabajo root
 test_013_resumeguard.WithRealProcesses.test_arx_lets_it_go  # corre en el trabajo root, en la VM Debian 13 (núcleo de Debian al día)
 test_013_resumeguard.WithRealProcesses.test_its_own_timer_does_not_keep_it_running  # corre en el trabajo root, en la VM Debian 13 (núcleo de Debian al día)
 test_013_resumeguard.WithRealProcesses.test_its_service_stops_at_once  # corre en el trabajo root, en la VM Debian 13 (núcleo de Debian al día)

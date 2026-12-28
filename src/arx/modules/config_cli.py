@@ -92,6 +92,8 @@ def _schema() -> dict[str, dict]:
                                    "(comma-separated; the ones many networks reach are found by themselves)")},
         "ransomware.kernel_brake": {"type": "choice", "choices": ["auto", "off"], "default": "auto", "harden": ["auto"],
                                     "doc": tr("the kernel brake that denies an encryptor any write (bpf-lsm)")},
+        "ransomware.burst": {"type": "choice", "choices": ["auto", "off"], "default": "auto", "harden": ["auto"],
+                             "doc": tr("whoever rewrites or deletes many files in a row waits until Arx has looked (bpf-lsm)")},
         "ransomware.canaries": {"type": "bool", "default": True, "harden": [True],
                                 "doc": tr("bait files an encryptor finds first")},
         "ransomware.canary_max_dirs": {"type": "int", "min": 10, "max": 5000,

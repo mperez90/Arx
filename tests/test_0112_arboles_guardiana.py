@@ -71,6 +71,7 @@ OUTSIDE = {
     ("arx/modules/gaterelay.py", "Relay.close", "os.unlink", "selfprotect.RELAY_SOCK"): "/run/arx: el socket del relevo",
     ("arx/modules/review.py", "_auto_updates_off", "os.unlink", "info['apt']"): "/etc/apt/apt.conf.d",
     ("arx/modules/review.py", "_unharden_unit", "os.unlink", "path"): "drop-ins de unidades que no son de Arx",
+    ("arx/modules/snapkeep.py", "Held._zfs", "os.rmdir", "point"): "un punto de montaje vacío, en /run",
     ("arx/modules/review.py", "_unharden_unit", "os.rmdir", "os.path.dirname(path)"): "drop-ins de otras unidades",
     ("arx/modules/smbprobe.py", "seccomp_test", "shutil.rmtree", "d"): "un temporal fuera de Arx",
     ("arx/modules/landlock.py", "_remove", "os.unlink", "path"): "drop-ins de unidades que no son de Arx",

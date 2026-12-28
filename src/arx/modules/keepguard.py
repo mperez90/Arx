@@ -11,7 +11,9 @@ administra con `arx recover --drop`: lo autoriza su segundo factor y lo hace el 
 
 El mapa `keep` lleva las raíces por su inodo, su dispositivo y, en btrfs, su subvolumen; y una entrada con el inodo 0 por cada
 sistema de ficheros que tenga alguna, para que en los demás no se mire nada más. Desde cada fichero se sube por sus
-directorios hasta una raíz. Un fichero abierto por su descriptor (open_by_handle_at) puede no tener directorio por el que
+directorios hasta una raíz. Las instantáneas de LVM fino van por su dispositivo y por su uuid, con el número de
+/dev/mapper/control en el sitio del disco: abiertas por Arx (snapkeep.Held) no se pueden quitar, y aquí se cuida de que tampoco se les
+cambie la tabla ni el nombre. Un fichero abierto por su descriptor (open_by_handle_at) puede no tener directorio por el que
 subir: los de las copias llevan el bit de MARK_MODE, que en un fichero normal no significa nada."""
 from __future__ import annotations
 
@@ -26,11 +28,19 @@ from arx.modules.bpflsm import (HELPER_MAP_LOOKUP, HELPER_PID_TGID, HELPER_PROBE
                                 and_imm, call, insn, ld_map_fd, ldx_dw, ldx_w, mov_imm, mov_reg,
                                 rsh_imm, st_dw, st_w, stx_dw, stx_w)
 
-KEEP_COPIES, KEEP_BTRFS = 1, 2     # el valor de una entrada: qué hay debajo
+KEEP_COPIES, KEEP_BTRFS, KEEP_DM = 1, 2, 4     # el valor de una entrada: qué hay debajo
 LEVELS = 256                       # cuántos directorios se suben; más hondo, vale MARK_MODE
 MARK_MODE = 0o1000                 # el modo de los ficheros de las copias (el original está en el índice)
 MAY_WRITE = 2
 _AT = -56                          # la clave: inodo u64, dispositivo u32, subvolumen u32
+
+HELPER_PROBE_READ_USER, HELPER_PROBE_READ_USER_STR = 112, 114
+DM_DEV = 10 << 20 | 236            # /dev/mapper/control, como lo escribe el núcleo
+DM_TYPE, DM_RENAME, DM_LOAD = 0xFD, 5, 9
+DM_AT_START, DM_AT_DEV, DM_AT_NAME, DM_AT_UUID = 16, 40, 48, 176      # struct dm_ioctl
+DM_LV = DM_AT_UUID + 4 + 32        # tras «LVM-» y el uuid del grupo, el del volumen
+_TEXT = -232                       # un nombre de device-mapper (128)
+_TAIL = b"-arx--00000000T000000"   # cómo acaba el de una versión: el 0, una cifra
 
 NAME_HOOKS = ("keep_unlink", "keep_rmdir", "keep_create", "keep_mkdir", "keep_mknod", "keep_symln")
 # Se llama por cada directorio de cada ruta que se abre: solo se pone con una raíz de btrfs
@@ -49,7 +59,7 @@ IOCTLS = (0x40086602, 0x40046602,        # FS_IOC_SETFLAGS (y la de 32 bits)
 def needs(btf) -> dict:
     """{gancho: lo que necesita de la forma de los datos del núcleo}, y lo común en `keep`."""
     return {"d_sb": btf.member("dentry", "d_sb"), "s_root": btf.member("super_block", "s_root"),
-            "i_mode": btf.member("inode", "i_mode")}
+            "i_mode": btf.member("inode", "i_mode"), "i_rdev": btf.member("inode", "i_rdev")}
 
 
 def ready(hook: str, fds: dict) -> bool:
@@ -72,16 +82,28 @@ def entries(fd: int) -> dict:
 
 
 def wanted(roots) -> dict:
-    """Lo que va en el mapa para esas raíces [(inodo, dispositivo, subvolumen o 0)]."""
+    """Lo que va en el mapa para esas raíces [(inodo, dispositivo, subvolumen o 0)] y para las de LVM (dm_keys)."""
     out: dict[bytes, bytes] = {}
     disks: dict[int, int] = {}
     for ino, dev, subvol in roots:
-        kind = KEEP_BTRFS if subvol else KEEP_COPIES
+        kind = KEEP_DM if dev == DM_DEV else KEEP_BTRFS if subvol else KEEP_COPIES
         out[struct.pack("<QII", int(ino), int(dev) & 0xFFFFFFFF, int(subvol) & 0xFFFFFFFF)] = struct.pack("<I", kind)
         disks[dev] = max(kind, disks.get(dev, 0))
     if len(out) + len(disks) > bpflsm.SEC_MAP_SPECS["keep"][2]:
         raise OSError(errno.ENOSPC, "keep")
     out.update({struct.pack("<QII", 0, int(d) & 0xFFFFFFFF, 0): struct.pack("<I", k) for d, k in disks.items()})
+    return out
+
+
+def dm_keys(roots, devices) -> list[tuple]:
+    """Las entradas de las instantáneas de LVM: el principio del uuid de cada volumen y los dispositivos que tiene abiertos Arx."""
+    out = [(int(dev) & 0xFFFFFFFF, DM_DEV, 0) for dev in devices]
+    for r in roots.values() if isinstance(roots, dict) else ():
+        for v in (r.get("versions") if isinstance(r, dict) else None) or ():
+            uuid = v["dm"].get("uuid") if isinstance(v, dict) and isinstance(v.get("dm"), dict) else None
+            raw = uuid[36:48].encode() if isinstance(uuid, str) else b""
+            if len(raw) == 12:
+                out.append((*struct.unpack("<Q", raw[:8]), DM_DEV, *struct.unpack("<I", raw[8:])))
     return out
 
 
@@ -176,9 +198,53 @@ def attr_program(off: dict, m: dict) -> bytes:
                      *_verdict(off, m)])
 
 
-def ioctl_program(off: dict, m: dict) -> bytes:
-    """(file, cmd, arg): los de IOCTLS, sobre un fichero o un directorio de una versión."""
+def _user(at: int, size: int, where: int, helper: int = HELPER_PROBE_READ_USER) -> list:
+    """`size` bytes de la orden (r7) desde `where`, en la pila."""
+    return [mov_reg(1, 10), add_imm(1, at), mov_imm(2, size), mov_reg(3, 7), add_imm(3, where), call(helper)]
+
+
+def _named(where: int, tag: str, yes: str, no: str) -> list:
+    """¿Acaba como el de una versión el nombre que hay en r7+`where`? No se puede leer: es que sí, a `prot`."""
+    return [*_user(_TEXT, 128, where, HELPER_PROBE_READ_USER_STR), ("jgt_imm", 0, 128, "prot"),
+            ("jgt_imm", 0, len(_TAIL), tag + "long"), ("ja", no),
+            tag + "long",
+            mov_reg(3, 7), add_imm(3, where - len(_TAIL) - 1), bpflsm.add_reg(3, 0),
+            mov_reg(1, 10), add_imm(1, _TEXT), mov_imm(2, len(_TAIL)), call(HELPER_PROBE_READ_USER), ("jne_imm", 0, 0, "prot"),
+            *[x for i, c in enumerate(_TAIL) for x in (
+                insn(0x71, 1, 10, _TEXT + i),
+                *([add_imm(1, -48), ("jgt_imm", 1, 9, no)] if c == 0x30 else [("jne_imm", 1, c, no)]))],
+            ("ja", yes)]
+
+
+def _tables(off: dict, m: dict) -> list:
+    """Una orden a device-mapper (r1 = cmd): cargar una tabla en una instantánea de Arx, dicha por su dispositivo, por su uuid
+    o por su nombre, o ponerle un nombre que no sea de versión. vgrename le deja uno que sí lo es. Lo demás sigue en `files`."""
+    return [mov_reg(2, 1), and_imm(2, 0xFF00), ("jne_imm", 2, DM_TYPE << 8, "files"),
+            mov_reg(9, 1), and_imm(9, 0xFF), ("jeq_imm", 9, DM_LOAD, "dm"), ("jne_imm", 9, DM_RENAME, "files"),
+            "dm",
+            ldx_dw(2, 6, 0), ldx_dw(8, 2, off["f_path"] + off["p_dentry"]),
+            ldx_dw(2, 2, off["f_inode"]), ("jeq_imm", 2, 0, "allow"), ldx_w(2, 2, off["i_rdev"]), ("jne_imm", 2, DM_DEV, "files"),
+            st_dw(10, _AT, 0), st_w(10, _AT + 8, DM_DEV), st_w(10, _AT + 12, 0),
+            *_find(m), ("jeq_imm", 0, 0, "allow"),                 # no hay ninguna de LVM
+            ldx_dw(7, 6, 16), ("jeq_imm", 9, DM_RENAME, "name"),
+            *_user(_AT, 4, DM_AT_DEV), ("jne_imm", 0, 0, "prot"),
+            ldx_dw(1, 10, _AT), ("jeq_imm", 1, 0, "uuid"), *_find(m), ("jne_imm", 0, 0, "prot"),
+            "uuid",
+            *_user(_AT, 8, DM_LV), ("jne_imm", 0, 0, "prot"), *_user(_AT + 12, 4, DM_LV + 8), ("jne_imm", 0, 0, "prot"),
+            ldx_dw(1, 10, _AT), ("jeq_imm", 1, 0, "name"), *_find(m), ("jne_imm", 0, 0, "prot"),
+            "name",
+            *_named(DM_AT_NAME, "n", "ours", "allow"),
+            "ours",
+            ("jne_imm", 9, DM_RENAME, "prot"),
+            *_user(_TEXT, 4, DM_AT_START), ("jne_imm", 0, 0, "prot"), ldx_w(1, 10, _TEXT), bpflsm.add_reg(7, 1),
+            *_named(0, "w", "allow", "prot"),
+            "files"]
+
+
+def ioctl_program(off: dict, m: dict, tables: bool = True) -> bytes:
+    """(file, cmd, arg): los de IOCTLS, sobre un fichero o un directorio de una versión, y las órdenes de device-mapper."""
     return bpflsm.assemble([mov_reg(6, 1), ldx_dw(1, 6, 8), bpflsm.lsh_imm(1, 32), rsh_imm(1, 32),
+                     *(_tables(off, m) if tables else []),
                      *[x for i, cmd in enumerate(IOCTLS)
                        for x in (insn(0xB4, 2, 0, 0, cmd - (1 << 32) if cmd >> 31 else cmd), ("jeq_reg", 1, 2, "mine"))],
                      ("ja", "allow"),
@@ -242,13 +308,14 @@ class Roots:
         self.inner: dict[str, set] = {}       # fsid → dónde está dentro del sistema de ficheros
         self.sign = None                      # con qué se miró la última vez
 
-    def look(self, inherited=()) -> list[dict]:
+    def look(self, inherited=(), devices=()) -> list[dict]:
         """Al día. Devuelve las que dejan de estar (su sistema de ficheros se desmontó del todo). `inherited`: las del conjunto
-        que se adoptó, que cuentan como de aquí."""
+        que se adoptó, que cuentan como de aquí. `devices`: los de las instantáneas de LVM que tiene abiertas el gate."""
         from arx.modules import fusefence
         state = str(config.standing_state_dir())
         table = fusefence.mounts()
-        sign = (self._stat(os.path.join(state, STATE)), self._stat(os.path.join(state, COPIES_DIR), True), id(table))
+        sign = (self._stat(os.path.join(state, STATE)), self._stat(os.path.join(state, COPIES_DIR), True), id(table),
+                tuple(devices))
         if sign == self.sign and self._table is table:
             return []
         found = {}
@@ -258,6 +325,10 @@ class Roots:
         btrfs = [m for m in table if m["fstype"] == "btrfs"]
         if btrfs or self.have:
             found.update(self._btrfs(btrfs, state, inherited))
+        if devices or os.path.isdir("/sys/module/dm_thin_pool"):
+            said = config.read_json(os.path.join(state, STATE), {}) or {}
+            roots = said.get("roots") if isinstance(said, dict) else None
+            found.update({k: {"path": None, "fsid": None} for k in dm_keys(roots, devices)})
         gone = []
         for key, at in self.have.items():
             if key in found or at["fsid"] is None:
@@ -273,10 +344,10 @@ class Roots:
     _table = None
 
     def _fit(self, found: dict[tuple, dict]) -> dict[tuple, dict]:
-        """Las que caben en el mapa del núcleo, donde cada raíz ocupa una entrada y cada disco otra: las copias, las que ya se
-        guardaban y las nuevas, en ese orden."""
+        """Las que caben en el mapa del núcleo, donde cada raíz ocupa una entrada y cada disco otra: las copias, las de LVM, las que
+        ya se guardaban y las nuevas, en ese orden."""
         out, devs, most = {}, set(), bpflsm.SEC_MAP_SPECS["keep"][2]
-        for key in sorted(found, key=lambda k: (found[k]["fsid"] is not None, k not in self.have)):
+        for key in sorted(found, key=lambda k: (found[k]["fsid"] is not None, k[1] == DM_DEV, k not in self.have)):
             if len(out) + len(devs) + 1 + (key[1] not in devs) <= most:
                 out[key] = found[key]
                 devs.add(key[1])

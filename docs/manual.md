@@ -1636,7 +1636,8 @@ backup. Every hour Arx keeps a version of each data root (the ones it watches fo
 `/var/www`, Samba shares, NFS exports, web roots and `ransomware.roots`), the cheapest its filesystem allows:
 
 - **btrfs**: a read-only snapshot of the subvolume, in `<subvolume>/.arx-snapshots/` (root only); it costs metadata.
-- **ZFS**: `zfs snapshot <dataset>@arx-…`.
+- **ZFS**: `zfs snapshot <dataset>@arx-…`. While Arx has them open their contents do not show in `.zfs/snapshot`; to look
+  at one: `sudo mount -t zfs -o ro <dataset>@arx-… /mnt`.
 - **LVM thin**: a thin snapshot (`lvcreate -s`), mounted read-only only while recovering; skipped, with a notice, if
   the pool is over 80 % full.
 - **Protected copies** everywhere else (ext4 or XFS on a plain partition, the usual VPS): an incremental mirror in
@@ -1648,9 +1649,11 @@ backup. Every hour Arx keeps a version of each data root (the ones it watches fo
 
 It keeps 24 hourly versions and one a day for 7 days, in a thread with the lowest CPU and disk priority.
 
-Only Arx removes the versions: the kernel guards the copies and the btrfs snapshots while the gate is running, the ZFS
-ones carry a hold ("arx") and the LVM ones are read-only. To remove them before their time, or if `zfs destroy -r` or
-`zfs rollback -r` say that the dataset is busy: `sudo arx recover --drop <folder> all`, with your second factor. If one
+Only Arx removes the versions: the kernel guards the copies and the btrfs snapshots while the gate is running; the
+guardian and the gate keep the ZFS and LVM ones open, and the system answers that they are in use to whoever tries to
+remove them (the ZFS ones also carry a hold, "arx"). To remove them before their time, or if `zfs destroy -r`,
+`zfs rollback -r`, `zpool export` or `vgchange -an` say that something is busy or in use: `sudo arx recover --drop
+<folder> all`, with your second factor. Everything else in that pool or group is administered as always. If one
 is gone or changed and it was not Arx, a high alert arrives and a new one is made at once. The snapshots of other
 programs (snapper, timeshift, btrbk, sanoid) are not touched.
 
@@ -1659,7 +1662,10 @@ encryptor touched (Arx keeps it while it writes) and brings each one back from t
 file it renamed (`report.docx` → `report.docx.locked`) returns under its own name, with its owner, mode, date, ACL,
 labels (SELinux) and extended attributes, and with the holes of a sparse file. What could not be put back is said. The
 encrypted files are not deleted: they are moved, on the same disk, to `<mount>/.arx-recovery/<id>/` (root only). It
-only runs with the encryptor stopped (frozen or gone) and it needs your account: it overwrites files.
+only runs with the encryptor stopped (frozen or gone) and it needs your account: it overwrites files. It works the same
+after a `data_destruction` alert that carries the list. The files that come from an hourly version are listed with its
+time, because what was written after it is not in it; those without a version are listed too. When it is not known which
+process it is, it waits until the list has not grown for 10 seconds.
 
 Keep backups off the server too.
 
@@ -1763,6 +1769,7 @@ The keys:
 | `canaries.trust` | list of `AS…` / networks | [] | sources of yours whose canary echoes are medium (`arx canaries trust`) |
 | `canaries.known_readers` | list of program paths | [] | programs of yours (a backup) whose reads of the canary key do not alert (`arx canaries known-reader`) |
 | `ransomware.kernel_brake` | auto / off | auto | the kernel brake that denies an encryptor any write (bpf-lsm) |
+| `ransomware.burst` | auto / off | auto | whoever rewrites or deletes many files in a row waits until Arx has looked (bpf-lsm) |
 | `ransomware.roots` | /path, /path… | — | extra data folders to watch against ransomware (comma-separated) |
 | `recovery.copies` | true / false | true | protected copies where the filesystem has no snapshots |
 | `recovery.copies_max_gb` | 0–100000 | 20 | disk budget for those copies, in GB (never more than 10 % of the disk) |
@@ -3278,6 +3285,18 @@ process per file (not a shell, not sshd) keeps its whole cgroup braked while it 
 and attached when the gate starts; the one on every `read()` and `write()` only while something is braked, so it
 costs nothing otherwise. `arx status` shows it (`kernel brake`); `"ransomware": {"kernel_brake": "off"}` turns it
 off. If something writes while braked, Arx raises a high alert: something resumed it.
+
+An encryptor is fast: before the first damaged file is noticed, dozens may be gone. So whoever rewrites, shortens,
+replaces or deletes several of your existing files in a row waits, inside that same call, while `arx-gate` looks at the
+ones before: usually about a millisecond, once every 16 files, and about 40 ms at most (160 ms to shorten a file by
+its path). An ordinary job, however large, waits about one second in every ten at most. If they are intact it goes on;
+if they are not, or it cannot tell, each file is kept before it changes or goes. Nobody is left waiting: if `arx-gate` is
+restarted, removed or does not answer, the call goes on by itself. What a process created itself, `node_modules`, `git`
+and packaged database servers are not kept. Whoever leaves them unreadable is stopped, unless there is a copy of every
+file and what writes them is a program just as its package installed it (`gpg`, `openssl`): then you are told, once per
+job, with the id for `arx recover` and how many have a copy. If any file went before it could be copied, the alert and
+`arx status` say how many. It needs Linux 5.12 or later with bpf-lsm; `arx status` shows it (`burst
+guard`), and `"ransomware": {"burst": "off"}` turns it off.
 
 ### 11.1.1 Canaries with an external echo (0.1.2)
 

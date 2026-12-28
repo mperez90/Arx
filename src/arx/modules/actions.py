@@ -146,7 +146,7 @@ def offers(finding: dict, outcome: dict) -> list[dict]:
         for g in (t.get("groups") or [])[:3]:
             out += block_decision_offers(str(g), str(finding.get("detail") or ""))
         return out
-    if fp and finding.get("kind") == "ransomware" and t.get("touched"):
+    if fp and finding.get("kind") in ("ransomware", "data_destruction") and t.get("touched"):
         out.insert(0, {"action": "recover", "ref": fp, **ctx})   # B3: lo primero que quieres tras un cifrado
     user = str(t.get("user") or "")
     if user and finding.get("kind") in CONTAIN_OFFER and finding.get("sev") in ("med", "high", "crit") and \
@@ -332,7 +332,8 @@ def execute(token: str, by: str, code_ok: bool = False, now: float | None = None
             return False, tr("No ransomware incident with id {target}.", target=ref)
         res = recovery.recover(found[0], found[1])
         response.record({"kind": "ransomware_recovered", "sev": "info", "detail": recovery.summary_text(res),
-                         "by": by, "ref": ref, "result": {k: v for k, v in res.items() if k != "missing_paths"}})
+                         "by": by, "ref": ref, "result": {k: v for k, v in res.items()
+                                                        if k not in ("missing_paths", "hourly", "no_version")}})
         return bool(res.get("ok")), recovery.summary_text(res)
     if action == "hold":
         return response.decide_blocks(ref, "kept", by)
