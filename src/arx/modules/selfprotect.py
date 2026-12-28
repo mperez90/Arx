@@ -6204,14 +6204,16 @@ class Keeper:
         """Lab de pinroot: con un conjunto suyo y sin poder leer los códigos porque otro conjunto los guarda (totp_wait
         «kernel»), el que anotó el gate anterior de este arranque (en el estado sellado: «set», o «set_prev» si este ya
         anotó el suyo) se toma cuando se lo pasan: el suyo no guarda nada que no guarde aquel. Así ninguna cuenta se
-        queda sin código y sin salida."""
+        queda sin código y sin salida. Con el estado sin comprobar (es ese conjunto el que cierra tpm-auth.key), el
+        anotado en el disco: al tomarlo se comprueba el estado y se compara con él (_check_adopted)."""
         if self.sec is None or path == self.sec.path or not getattr(self, "totp_wait", False) or \
                 getattr(self, "totp_wait_why", None) != "kernel":
             return False
-        if getattr(self, "auth_seal", None) in ("forged", "rolled_back", "key_lost", "unavailable"):
+        if getattr(self, "auth_seal", None) in ("forged", "rolled_back", "key_lost"):
             return False
+        noted = self._noted_on_disk if getattr(self, "auth_seal", None) == "unavailable" else self.auth.get
         for key in ("set", "set_prev"):
-            rec = self.auth.get(key)
+            rec = noted(key)
             if isinstance(rec, dict) and rec.get("boot") == _boot_id() and recorded_set_ok(path, rec) is None:
                 return True
         return False
@@ -6224,6 +6226,8 @@ class Keeper:
         own_rec = self.auth.get("set")
         own_rec = own_rec if isinstance(own_rec, dict) and own_rec.get("name") == \
             os.path.basename(str(getattr(own, "path", "") or "")) else None
+        if getattr(self, "auth_seal", None) == "unavailable":
+            self.auth.pop("set", None)       # el que vale lo pone el estado al comprobarse (_recheck_auth), no el disco
         for key in ("set", "set_prev"):
             rec = self.auth.get(key)
             if isinstance(rec, dict) and recorded_set_ok(path, rec) is None:
@@ -6628,7 +6632,7 @@ class Keeper:
         """El anotado antes que el de ahora por un gate de este arranque (set_prev), como _record_for_wait."""
         if getattr(self, "auth_seal", None) in ("forged", "rolled_back"):
             return None
-        rec = (getattr(self, "auth", None) or {}).get("set_prev")
+        rec = self._noted_before("set_prev")
         return rec if isinstance(rec, dict) and rec.get("boot") and rec.get("boot") == _boot_id() else None
 
     def ready_pending(self) -> bool:
@@ -6912,8 +6916,24 @@ class Keeper:
         """El conjunto que el gate anterior de este arranque iba a crear (set_intent), como _record_for_wait."""
         if getattr(self, "auth_seal", None) in ("forged", "rolled_back"):
             return None
-        rec = (getattr(self, "auth", None) or {}).get("set_intent")
+        rec = self._noted_before("set_intent")
         return rec if isinstance(rec, dict) and rec.get("boot") and rec.get("boot") == _boot_id() else None
+
+    def _noted_before(self, key: str):
+        """Lo que el gate anterior anotó de sus conjuntos, solo para esperarlos: con el estado sin comprobar (el conjunto
+        que se espera es el que cierra tpm-auth.key, o el TPM no contestó), lo del disco tal como se leyó y, como
+        gate_record, dentro de un estado con sello. No pasa a self.auth: al tomarlo se compara con lo comprobado
+        (_check_adopted)."""
+        rec = (getattr(self, "auth", None) or {}).get(key)
+        if not isinstance(rec, dict) and getattr(self, "auth_seal", None) == "unavailable":
+            rec = self._noted_on_disk(key)
+        return rec
+
+    def _noted_on_disk(self, key: str):
+        """Lo que decía de `key` el estado que se leyó al arrancar y aún no se pudo comprobar, si llevaba sello."""
+        raw = getattr(self, "_auth_recheck", None) or {}
+        seal_ = raw.get("tpm")
+        return raw.get(key) if isinstance(seal_, dict) and seal_.get("mac") else None
 
     def _record_for_wait(self) -> dict | None:
         """P1: el conjunto anotado por el gate anterior de este arranque, para esperar a que se lo pasen: el de su estado,
@@ -6921,7 +6941,7 @@ class Keeper:
         estado resultó falseado o vuelto atrás."""
         if getattr(self, "auth_seal", None) in ("forged", "rolled_back"):
             return None
-        rec = (getattr(self, "auth", None) or {}).get("set")
+        rec = self._noted_before("set")
         return rec if isinstance(rec, dict) and rec.get("boot") and rec.get("boot") == _boot_id() else None
 
     def _check_adopted(self) -> None:

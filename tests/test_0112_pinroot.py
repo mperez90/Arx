@@ -1319,6 +1319,20 @@ class TheRecordedSetOnly(unittest.TestCase):
             self.assertIsNone(self.keeper(self.REC, seal="forged")._record_for_wait())
             self.assertIsNone(self.keeper(dict(self.REC, boot="b0"))._record_for_wait())
 
+    def test_what_the_waited_set_keeps_from_being_checked_is_read_from_disk(self):
+        """El conjunto que se espera cierra la llave con la que se comprueba el estado: se espera por lo anotado en el
+        disco, con sello, y no entra en el estado del gate."""
+        sealed = {"mac": "x"}
+        with mock.patch.object(selfprotect, "_boot_id", lambda: "b1"):
+            for seal, raw, want in (("unavailable", {"tpm": sealed}, self.REC), ("unavailable", {}, None),
+                                    ("unavailable", {"tpm": {}}, None), ("forged", {"tpm": sealed}, None),
+                                    ("key_lost", {"tpm": sealed}, None)):
+                k = self.keeper(None, seal=seal)
+                k._auth_recheck = {"set": self.REC, "set_prev": self.REC, "set_intent": self.REC, **raw}
+                for got in (k._record_for_wait(), k._prev_for_wait(), k._intent_for_wait()):
+                    self.assertEqual(got, want, (seal, raw))
+                self.assertEqual(k.auth, {})
+
     def guardian(self, recorded_why):
         handed = []
         with mock.patch.object(selfprotect, "_main_pid", lambda unit, now=None: 77), \

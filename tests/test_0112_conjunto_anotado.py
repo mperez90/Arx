@@ -580,6 +580,45 @@ class TheWayOutWhenItMadeItsOwn(_Patched):
         b.totp_wait_why, b.auth_seal = "kernel", "forged"
         self.assertFalse(b._may_take(old), "con un estado falseado no hay anotado que creer")
 
+    def unchecked(self, seal):
+        """Como stuck, con el estado sin comprobar: lo del disco se leyó al arrancar y el suyo no se pudo anotar."""
+        b, old = self.stuck()
+        rec = self.w.disk["set_prev"]
+        b.auth.pop("set_prev")
+        b.auth_seal, b._auth_recheck = "unavailable", {"set": rec, "tpm": seal}
+        return b, old, rec
+
+    def test_with_its_state_unchecked_it_takes_the_one_on_disk(self):
+        """El conjunto anotado es el que cierra la llave con la que se comprueba el estado: se toma por lo del disco, y lo
+        que vale en el estado del gate lo pone la comprobación."""
+        b, old, rec = self.unchecked({"mac": "x"})
+        own = b.sec.path
+        self.assertTrue(b._may_take(old))
+        self.assertFalse(b._may_take(ROOT + "/arx-sec-3"), "uno que no está anotado")
+        b._start_take(old)
+        self.assertIsNone(b.sec)
+        self.assertNotIn("set", b.auth, "lo del disco no entra sin comprobarse")
+        self.assertEqual(b.auth["set_prev"]["name"], os.path.basename(own))
+        b.sec = self.w.sets[old]["obj"]
+        b.auth_seal, b._auth_recheck, b.auth["set"] = "ok", None, rec      # comprobado al tomarlo (_recheck_auth)
+        b._end_take(old)
+        self.assertNotIn(own, self.w.sets)
+        self.assertEqual(b.auth["set"], rec)
+
+    def test_with_its_state_unchecked_and_no_way_to_take_it_it_keeps_its_own(self):
+        b, old, _rec = self.unchecked({"mac": "x"})
+        own_set, own_rec = b.sec, b.auth["set"]
+        b._start_take(old)
+        b._end_take(old)
+        self.assertIs(b.sec, own_set)
+        self.assertEqual(b.auth["set"], own_rec)
+
+    def test_what_is_on_disk_without_a_seal_is_not_taken(self):
+        for seal in ({}, None, {"kind": "tpm2"}):
+            b, old, _rec = self.unchecked(seal)
+            self.assertFalse(b._may_take(old), seal)
+            self.w.sets.clear()
+
     def test_the_probe_of_the_previous_one_is_not_refused(self):
         b, old = self.stuck()
         with mock.patch.object(bpflsm, "pin_root", lambda: ROOT), \
