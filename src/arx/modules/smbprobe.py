@@ -1659,7 +1659,9 @@ def _site_ok(key: tuple[int, int] | None, at: int, path: str | None = None, odd:
         return False
     if (*key, at) in (_live.get("own_sites") or set()):
         return True
-    from arx.modules import uprobes
+    from arx.modules import cryptprobe, uprobes
+    if cryptprobe.own_site(key, at):
+        return True
     if path is None or not uprobes.registered(key[0], key[1], at):
         return False
     if at in uprobes.entry_points(path, key):

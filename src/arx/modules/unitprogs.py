@@ -47,6 +47,7 @@ ANSWER_S = 8.0                     # lo más que espera uno; después es que no
 UNIT_S = 4.0                       # de eso, a que se sepa si su unidad es conocida
 YES_S, NO_S, LATE_S = 600.0, 60.0, 2.0
 FIRST_AGAIN_S, AGAIN_S, TRIES_MAX = 0.02, 30.0, 14
+ASKED_S = 1.0                      # y si alguien espera, como mucho esto entre una vez y otra
 BATCH = 32                         # nudos por vuelta, entre pregunta y pregunta
 ROUND_S = 60.0
 SAME_ASK_S = 1.0                   # soltado hace menos: es la misma llamada, que se repite
@@ -123,7 +124,8 @@ class Programs:
         self.coming: dict[str, str] = {}              # ruta → md5, de los .deb comprobados que se están instalando
         self.heard = False                            # ¿dijo ya el guardián qué hay aceptado?
         self.silent = False                           # ¿dejó systemd sin contestar una pregunta en esta vuelta?
-        self.want: set[str] = set()                   # lo que no se sabe por estar dpkg a medias: se le pide al guardián
+        self.want: dict[str, float] = {}              # lo que no se sabe por estar dpkg a medias, y cuándo se miró: se le pide al guardián
+        self.later: dict[tuple, tuple[float, int, tuple]] = {}   # fichero → (cuándo se miró sin saberse, cuántas veces, con qué)
         self.queue: dict[int, tuple[float, int]] = {} # nudo → (cuándo mirarlo, cuántas veces ya)
         self.asking: dict[int, tuple[int, float]] = {}   # hilo → (su proceso, desde cuándo espera)
         self.passed: dict[int, tuple[int, float, float]] = {}    # hilo al que se soltó → (su proceso, desde cuándo, cuándo)
@@ -311,12 +313,13 @@ class Programs:
         now, self.silent = time.monotonic(), False
         with self.lock:
             news, self.news = self.news, []
+        new = False
         for accepted, images, coming in news:
-            if accepted is not None:
-                self.accepted, self.images, self.heard = accepted, images or {}, True
-            if coming is not None:
-                self.coming = coming
-        if news:
+            if accepted is not None and (accepted, images or {}, True) != (self.accepted, self.images, self.heard):
+                self.accepted, self.images, self.heard, new = accepted, images or {}, True, True
+            if coming is not None and coming != self.coming:
+                self.coming, new = coming, True
+        if new:                                       # el guardián lo repite cada minuto aunque no cambie nada
             self._again()
         if (step := _clock()) != self.clock and abs(step - self.clock) > 50_000_000:       # 50 ms
             self.stepped = time.monotonic_ns()
@@ -430,8 +433,9 @@ class Programs:
                 self.homes.distrust(key)
                 there.pop(key)
         self.known = {k: f for k, f in self.known.items() if k in there}
-        self.want.clear()
         now = time.monotonic()
+        self.want = {p: at for p, at in self.want.items() if now - at < ROUND_S}
+        self.later = {k: v for k, v in self.later.items() if now - v[0] < 2 * AGAIN_S}
         self.passed = {t: p for t, p in self.passed.items() if now - p[2] < SAME_ASK_S}
 
     def _parents(self, n: int) -> set[int]:
@@ -750,6 +754,21 @@ class Programs:
             now = self.homes.prog(key)
             if now is not None and now == (have.flags | unitchain.P_OK, have.ver):
                 return have
+        # lo que aún no se sabe no se vuelve a leer por cada programa que lo use: se espera, o hasta que diga algo el guardián
+        this, facts = (key, fid["ct"], path, rec["box"]), (self.accepted, self.images, self.coming, self.heard)
+        at, tries, had = self.later.get(this, (0.0, 0, ()))
+        wait = min(ASKED_S if self.asking else AGAIN_S, FIRST_AGAIN_S * 2 ** max(0, tries - 1))
+        if tries and had == facts and time.monotonic() - at < wait:
+            return None
+        got = self._look_at(rec, path, fid, key, box)
+        self.later.pop(this, None)
+        if got is None and fid["dev"] >> 20 != snapseal.LOOP_MAJOR:      # lo de un snap depende también de su proceso
+            if len(self.later) >= FINAL_MAX:
+                self.later.pop(next(iter(self.later)))
+            self.later[this] = (time.monotonic(), min(tries + 1, TRIES_MAX) if had == facts else 1, facts)
+        return got
+
+    def _look_at(self, rec: dict, path: str, fid: dict, key: bytes, box: dict | None) -> File | None:
         where, live = self._root(rec, box), not box and self._alive(rec)
         names = [path] if path.startswith("/") else []
         if live and not rec["flags"] & unitchain.F_LIB and fid == rec["file"]:
@@ -820,7 +839,7 @@ class Programs:
         if ok:
             return File(True, "", real)
         if ok is None:
-            self.want.add(real)
+            self.want[real] = time.monotonic()
             return None
         if not self.heard:                                     # puede estar aceptado: falta que lo diga el guardián
             return None

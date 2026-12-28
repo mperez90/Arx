@@ -56,7 +56,7 @@ WHY = {
 }
 
 _live: dict = {"map": None, "lost": None, "prog": None, "hooks": {}, "seeds": None, "why": "starting", "args": {},
-               "untested": False, "next": 0.0, "scan": 0.0, "libs": [], "stored": None, "dropped": 0.0}
+               "untested": False, "sites": frozenset(), "next": 0.0, "scan": 0.0, "libs": [], "stored": None, "dropped": 0.0}
 
 # Llama a la función una vez, con una contraseña y una sal de prueba. Con un número de llamada al sistema, pone antes un
 # filtro que no la deja hacer. Lo que imprime es el resultado de esa prueba, no de ninguna cuenta.
@@ -185,7 +185,8 @@ def close() -> None:
                 os.close(fd)
             except OSError:
                 pass
-    _live.update(map=None, lost=None, prog=None, hooks={}, seeds=None, stored=None, dropped=0.0, untested=False)
+    _live.update(map=None, lost=None, prog=None, hooks={}, seeds=None, stored=None, dropped=0.0, untested=False,
+                 sites=frozenset())
 
 
 def stop(why: str = "notneeded") -> None:
@@ -247,9 +248,10 @@ def _safe(path: str, off: int) -> tuple[str | None, dict]:
 def _hook(path: str, key: tuple[int, int]) -> None:
     """Las sondas de una biblioteca. Lanza OSError si alguna no entra: con una a medias, faltarían respuestas."""
     from arx.modules import smbprobe as s
-    libc, fds = s._sys(), []
+    libc, fds, at = s._sys(), [], offsets(path)
+    _live["sites"] = _live["sites"] | {(*key, off) for off in at}     # antes de ponerlas: quien mire la memoria ya las conoce
     try:
-        for off in offsets(path):
+        for off in at:
             fd = s._perf_open(path, off)
             fds.append(fd)
             if libc.ioctl(ctypes.c_int(fd), ctypes.c_ulong(s.PERF_EVENT_IOC_SET_BPF), ctypes.c_int(_live["prog"])) < 0 \
@@ -261,6 +263,11 @@ def _hook(path: str, key: tuple[int, int]) -> None:
             os.close(fd)
         raise
     _live["hooks"][key] = {"path": path, "fds": fds, "since": boot_s()}
+
+
+def own_site(key: tuple[int, int], at: int) -> bool:
+    """¿Es de estas sondas la que hay en ese byte de esa biblioteca? (smbprobe.only_breakpoints)"""
+    return (*key, at) in _live["sites"]
 
 
 def boot_s() -> float:
@@ -319,6 +326,7 @@ def ensure(now: float | None = None) -> bool:
     for k in past[:max(0, len(past) - (MAX_HOOKED - len(current)))]:
         for fd in _live["hooks"].pop(k)["fds"]:
             os.close(fd)
+        _live["sites"] = frozenset(s for s in _live["sites"] if s[:2] != k)
     _live["untested"] = True
     try:
         works = self_test()

@@ -366,6 +366,65 @@ class OneFile(_Case):
         self.p.coming, self.package, self.p.heard = {}, (False, "unpackaged"), False
         self.assertIsNone(self.look())                         # el guardián aún no ha dicho qué hay aceptado
 
+    def test_what_is_not_known_yet_is_read_once_for_all_who_use_it(self):
+        reads, clock = [], [1000.0]
+        self.package, self.p.heard, self.p.accepted = (None, ""), True, {self.path: {SHA}}
+
+        def digests(fd):
+            reads.append(1)
+            return SHA[::-1].replace("a", "b"), "m"
+        with mock.patch.object(up, "_digests", digests), mock.patch.object(up.time, "monotonic", lambda: clock[0]):
+            for _ in range(50):                                # cincuenta programas que usan el mismo
+                self.assertIsNone(self.look())
+            self.assertEqual(len(reads), 1)
+            for _ in range(200):
+                clock[0] += 1.0
+                self.look()
+            self.assertLessEqual(len(reads), 18)               # cada vez más espaciado, hasta cada 30 s
+            n = len(reads)
+            self.p.asking[7] = (7, clock[0])                   # alguien espera: como mucho, un segundo
+            clock[0] += up.ASKED_S
+            self.look()
+            self.assertEqual(len(reads), n + 1)
+            self.p.told({self.path: [SHA]}, None, None)        # lo mismo que ya se sabía: nada que volver a mirar
+            self.p.queue[NODE] = (clock[0] + 25.0, 12)
+            with mock.patch.object(self.p, "_look", lambda *a: None), mock.patch.object(self.p, "_answers", lambda: None), \
+                    mock.patch.object(self.p, "_round", lambda *a: None):
+                self.p.turn()
+            self.assertEqual(self.p.queue.get(NODE), (clock[0] + 25.0, 12))
+            self.assertIsNone(self.look())
+            self.assertEqual(len(reads), n + 1)
+            self.p.accepted = {self.path: {digests(0)[0]}}     # y si dice algo nuevo, al momento
+            self.assertTrue(self.look().ok)
+
+    def test_nothing_is_read_if_nobody_said_anything_of_it(self):
+        self.package = (None, "")
+        with mock.patch.object(up, "_digests", side_effect=AssertionError("read")):
+            self.assertIsNone(self.look())
+            self.p.accepted, self.p.coming = {"/otro": {SHA}}, {"/otro": "m"}
+            self.assertIsNone(self.look())
+
+    def test_it_is_judged_again_if_the_file_changes(self):
+        self.package = (None, "")
+        self.assertIsNone(self.look())
+        self.package = (True, "")
+        self.assertIsNone(self.look())                         # todavía no toca
+        with open(self.path, "w", newline="\n") as f:
+            f.write("dos\n")
+        os.utime(self.path, ns=(1, 1))
+        self.assertTrue(self.look().ok)
+
+    def test_what_was_asked_for_lasts_a_round(self):
+        clock = [1000.0]
+        self.package = (None, "")
+        with mock.patch.object(up.time, "monotonic", lambda: clock[0]):
+            self.look()
+            self.p._round()
+            self.assertEqual(self.p.wanted(), [self.path])
+            clock[0] += up.ROUND_S
+            self.p._round()
+            self.assertEqual((self.p.wanted(), self.p.later), ([], {}))
+
     def test_another_file_or_one_that_changed(self):
         self.package = (True, "")
         self.assertEqual(self.look(ino=1).code, "replaced")

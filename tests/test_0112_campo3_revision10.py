@@ -483,6 +483,14 @@ class BreakpointsWhereRegistered(unittest.TestCase):
         smbprobe._live["own_sites"] = {(*key, 64)}
         self.assertTrue(self.check("x86_64", lo, page))
 
+    def test_5_also_the_one_of_the_password_library(self):
+        from arx.modules import cryptprobe
+        lo, page, key = self.fake(b"\x55", b"\xcc")
+        with mock.patch.dict(cryptprobe._live, {"sites": frozenset({(*key, 65)})}):
+            self.assertFalse(self.check("x86_64", lo, page))
+        with mock.patch.dict(cryptprobe._live, {"sites": frozenset({(*key, 64)})}):
+            self.assertTrue(self.check("x86_64", lo, page))
+
     def test_5_arm64_brk_whole_and_aligned(self):
         brk = struct.pack("<I", 0xD42000A0)
         lo, page, _key = self.fake(b"\x1f\x20\x03\xd5", brk)

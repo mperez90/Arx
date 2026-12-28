@@ -159,6 +159,29 @@ class WhatWasSeen(unittest.TestCase):
             self.assertFalse(c.covered(1000.0))
 
 
+class ItsSites(unittest.TestCase):
+    """Los bytes donde están puestas se conocen mientras lo están."""
+
+    def test_known_from_before_until_they_are_out(self):
+        self.addCleanup(c._live.update, {**c._live})
+        c.close()
+        c._live["prog"] = 0
+        seen = []
+
+        def opened(path, off):
+            seen.append(c.own_site((1, 2), off))
+            return os.open(os.devnull, os.O_RDONLY)
+        with mock.patch.object(c, "offsets", lambda path: [16, 32]), mock.patch("arx.modules.smbprobe._perf_open", opened), \
+                mock.patch("arx.modules.smbprobe._sys", lambda: mock.Mock(ioctl=lambda *a: 0)):
+            c._hook("/usr/lib/libcrypt.so.1", (1, 2))
+        self.assertEqual(seen, [True, True])
+        self.assertEqual([c.own_site((1, 2), n) for n in (16, 32, 17)], [True, True, False])
+        self.assertFalse(c.own_site((1, 3), 16))
+        c._live["prog"] = None
+        c.close()
+        self.assertFalse(c.own_site((1, 2), 16))
+
+
 class RoomInTheMap(unittest.TestCase):
     def setUp(self):
         self.now, self.map, self.calls = 5000.0, {}, []

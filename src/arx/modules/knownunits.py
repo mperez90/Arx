@@ -185,10 +185,12 @@ def origin(pieces: dict[str, Piece], accepted: dict, coming: dict[str, str], fre
     instalando (`coming`: {ruta: md5}), lo que es de un snap firmado por la tienda cuyo editor está verificado o se
     aceptó (snapseal; `images`: {snap:identificador: editores}) y lo que es de un paquete comprobado. Un origen nuevo se añade aquí."""
     def told(one: Piece) -> bool:
+        have, brought = [accepted.get(n) or () for n in one.names], [coming.get(n) for n in one.names]
+        if not any(have) and not any(brought):        # nadie ha dicho nada de esa ruta: no hace falta leerlo
+            return False
         sha, md5 = one.sums()
-        have = [accepted.get(n) or () for n in one.names]
         return bool(sha) and any(sha == h if isinstance(h, str) else sha in h for h in have) or \
-            bool(md5) and md5 in [coming.get(n) for n in one.names]
+            bool(md5) and md5 in brought
 
     out = {} if fresh else {k: (True, "") for k, one in pieces.items() if told(one)}
     for k, one in pieces.items():
