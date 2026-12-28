@@ -184,6 +184,10 @@ class SystemdThawingTheSliceIsNotAnAttack(unittest.TestCase):
             open(os.path.join(d, "cgroup.controllers"), "w").close()
         open(os.path.join(self.sl, "cgroup.freeze"), "w").close()
         self.ino = os.stat(os.path.join(self.sl, "cgroup.freeze")).st_ino
+        # el disco vuelve a dar los números de inodo: lo que otra prueba apuntó con este mismo no cuenta aquí
+        seen = mock.patch.object(selfprotect, "_limits_seen", {})
+        seen.start()
+        self.addCleanup(seen.stop)
 
     def found(self, state, sender=1, target=None):
         from arx import sdbus
