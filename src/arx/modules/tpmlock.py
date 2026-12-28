@@ -105,8 +105,7 @@ def guard_possible() -> bool:
     """¿Admite este núcleo la guarda de una sola apertura (bpf-lsm, o BPF_MODIFY_RETURN sobre security_bpf_map)?"""
     from arx.modules import bpflsm as b
     try:
-        with open(b.BTF_PATH, "rb") as f:
-            btf = b.BTF(f.read())
+        btf = b.kernel_btf()
         return btf.member("bpf_map", "id") is not None and _hook(btf) is not None and _ftrace_on()
     except (OSError, ValueError) as e:
         vitals.swallowed("tpmlock.guard_possible", e)
@@ -119,8 +118,7 @@ def _guard(map_fd: int) -> bool:
     from arx.modules import bpflsm as b
     fds = []
     try:
-        with open(b.BTF_PATH, "rb") as f:
-            btf = b.BTF(f.read())
+        btf = b.kernel_btf()
         hook, off = _hook(btf), btf.member("bpf_map", "id")
         if hook is None or off is None:
             return False

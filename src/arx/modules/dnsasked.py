@@ -351,8 +351,7 @@ class Asked:
 
     def _load_clients(self, m: dict, btf_path: str) -> None:
         try:
-            with open(btf_path, "rb") as f:
-                btf = b.BTF(f.read())
+            btf = b.kernel_btf(btf_path)
         except (OSError, ValueError) as e:
             self.why["clients"] = f"{type(e).__name__}: {str(e)[:200]}"
             return

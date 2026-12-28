@@ -297,8 +297,7 @@ _offsets: list[dict | None] = [None]
 def offsets(btf_path: str | None = None) -> dict:
     """tgid y comm de task_struct (de la BTF del núcleo, una vez por proceso)."""
     if _offsets[0] is None:
-        with open(btf_path or b.BTF_PATH, "rb") as f:
-            btf = b.BTF(f.read())
+        btf = b.kernel_btf(btf_path)
         off = {k: btf.member("task_struct", k) for k in ("tgid", "comm")}
         if None in off.values():
             raise b.BpfError(errno.EOPNOTSUPP, "task_struct")

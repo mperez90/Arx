@@ -428,8 +428,7 @@ class Burst:
     """Los mapas, el anillo y los programas puestos. Cerrarlo los quita."""
 
     def __init__(self, gate: int | None = None):
-        with open(b.BTF_PATH, "rb") as f:
-            off = offsets(b.BTF(f.read()))
+        off = offsets(b.kernel_btf())
         if off is None:
             raise b.BpfError(0, tr("this kernel's BTF lacks the hooks the kernel brake needs"))
         self.off, self.links, self.progs, self.ring = off, [], [], None

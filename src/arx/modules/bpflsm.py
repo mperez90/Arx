@@ -24,6 +24,7 @@ servicio) este backend no se activa: no puede casar rutas en el núcleo.
 """
 from __future__ import annotations
 
+import array
 import contextlib
 import contextvars
 import ctypes
@@ -90,6 +91,32 @@ IDS_ANY_FD = 2             # valor en «ids»: ningún descriptor (ni para leer)
 
 
 # ── BTF ──────────────────────────────────────────────────────────────────────
+class _Types:
+    """Los tipos de un BTF, por su id: (nombre, clase, vlen, tamaño o tipo, dónde empieza lo suyo, kflag). Un núcleo tiene
+    más de cien mil: de cada uno se guarda solo dónde está y se lee al pedirlo."""
+    __slots__ = ("data", "at")
+    _HEAD = struct.Struct("<III").unpack_from
+
+    def __init__(self, data: bytes, at: array.array):
+        self.data, self.at = data, at          # at[0]: el tipo 0 (void), que no está en los datos
+
+    def __len__(self) -> int:
+        return len(self.at)
+
+    def _one(self, pos: int) -> tuple[int, int, int, int, int, int]:
+        if not pos:
+            return (0, 0, 0, 0, 0, 0)
+        name_off, info, size_type = self._HEAD(self.data, pos)
+        return (name_off, (info >> 24) & 0x1F, info & 0xFFFF, size_type, pos + 12, (info >> 31) & 1)
+
+    def __getitem__(self, i):
+        got = self.at[i]
+        return [self._one(pos) for pos in got] if isinstance(i, slice) else self._one(got)
+
+    def __iter__(self):
+        return map(self._one, self.at)
+
+
 class BTF:
     """Lo justo de BTF: tipos por id, nombres, miembros de struct/union (también dentro de los anónimos) y funciones."""
     KIND_STRUCT, KIND_UNION, KIND_FUNC = 4, 5, 12
@@ -112,17 +139,20 @@ class BTF:
         self.data = data
         start = hdr_len + type_off
         self.strs = data[hdr_len + str_off:hdr_len + str_off + str_len]
-        self.types: list[tuple[int, int, int, int, int, int]] = [(0, 0, 0, 0, 0, 0)]
+        head, extra = _Types._HEAD, self._EXTRA
+        at, names = array.array("I", (0,)), array.array("I", (0,))
         pos, end = start, start + type_len
         while pos < end:
-            name_off, info, size_type = struct.unpack_from("<III", data, pos)
-            kind, vlen, kflag = (info >> 24) & 0x1F, info & 0xFFFF, (info >> 31) & 1
-            extra = self._EXTRA.get(kind)
-            if extra is None:
+            name_off, info, _size_type = head(data, pos)
+            kind = (info >> 24) & 0x1F
+            if kind not in extra:
                 raise ValueError(f"unknown BTF kind {kind}")
-            self.types.append((name_off, kind, vlen, size_type, pos + 12, kflag))
-            pos += 12 + extra(vlen)
-        self._by_name: dict[tuple[int, str], int] = {}
+            at.append(pos)
+            names.append(name_off)
+            pos += 12 + extra[kind](info & 0xFFFF)
+        self.types = _Types(data, at)
+        self._names = names.tobytes()          # el nombre de cada tipo, seguidos: se busca en ellos sin recorrerlos
+        self._found: dict[tuple[int, str], int | None] = {}
 
     def name(self, off: int) -> str:
         strs = self.strs
@@ -137,11 +167,34 @@ class BTF:
         return strs[off:end if end >= 0 else None].decode("ascii", "replace")
 
     def find(self, kind: int, name: str) -> int | None:
-        if not self._by_name:
-            for tid, (noff, k, _v, _s, _a, _f) in enumerate(self.types):
-                if noff and k in (self.KIND_STRUCT, self.KIND_UNION, self.KIND_FUNC):
-                    self._by_name.setdefault((k, self.name(noff)), tid)
-        return self._by_name.get((kind, name))
+        if (kind, name) not in self._found:
+            self._found[kind, name] = self._find(kind, name)
+        return self._found[kind, name]
+
+    def _find(self, kind: int, name: str) -> int | None:
+        """El primero de los tipos de esa clase que se llaman así."""
+        if kind not in (self.KIND_STRUCT, self.KIND_UNION, self.KIND_FUNC) or not name or not name.isascii():
+            return None
+        whole, tails = [], set()               # dónde está ese nombre: entero, o al final de otro más largo
+        for strs, base in ((self.base_strs or b"", 0), (self.strs, self.str_base)):
+            text, pos = name.encode("ascii") + b"\0", -1
+            while (pos := strs.find(text, pos + 1)) >= 0:
+                if pos and strs[pos - 1]:
+                    tails.add(base + pos)
+                elif base + pos:
+                    whole.append(base + pos)
+        got = [tid for off in whole if (tid := self._named(kind, off)) is not None]
+        if not got and tails:
+            got = [tid for tid, off in enumerate(memoryview(self._names).cast("I"))
+                   if off in tails and self.types[tid][1] == kind]
+        return min(got, default=None)
+
+    def _named(self, kind: int, off: int) -> int | None:
+        want, pos = struct.pack("=I", off), -1
+        while (pos := self._names.find(want, pos + 1)) >= 0:
+            if pos % 4 == 0 and self.types[pos // 4][1] == kind:
+                return pos // 4
+        return None
 
     def member(self, struct_name: str, field: str) -> int | None:
         """Desplazamiento en BYTES de un campo de un struct (entra en los struct y union anónimos)."""
@@ -194,6 +247,42 @@ class BTF:
         return None
 
 
+_BTF = BTF
+BTF_KEEP_S = 30.0          # cuánto se guarda sin que nadie lo pida
+_kernel_btf: dict = {"key": None, "btf": None, "at": 0.0}
+_kernel_btf_lock = threading.Lock()
+
+
+def kernel_btf(path: str | None = None) -> BTF:
+    """El BTF de ese fichero (el del núcleo, si no se dice otro). Al arrancar lo piden casi a la vez una treintena de
+    programas, en varios hilos: se lee una vez y se comparte. Quien da vueltas lo suelta con `rest_btf`."""
+    path = path or BTF_PATH
+    with open(path, "rb") as f:
+        if BTF is not _BTF:
+            return BTF(f.read())
+        st = os.fstat(f.fileno())
+        key = (path, st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)
+        with _kernel_btf_lock:
+            btf = _kernel_btf["btf"] if _kernel_btf["key"] == key else None
+            if btf is None:
+                _kernel_btf.update(key=None, btf=None)     # el de antes se suelta antes de leer otro
+                btf = BTF(f.read())
+            _kernel_btf.update(key=key, btf=btf, at=time.monotonic())
+        return btf
+
+
+def rest_btf(now: float | None = None) -> bool:
+    """Suelta el BTF del núcleo (unos 10 MB) si hace BTF_KEEP_S que nadie lo pide. True si lo soltó."""
+    now = time.monotonic() if now is None else now
+    if _kernel_btf["btf"] is None or now - _kernel_btf["at"] < BTF_KEEP_S:
+        return False
+    with _kernel_btf_lock:
+        if now - _kernel_btf["at"] < BTF_KEEP_S:
+            return False
+        _kernel_btf.update(key=None, btf=None)
+    return True
+
+
 def offsets(btf: BTF) -> dict | None:
     """Lo que el programa necesita de ESTE núcleo, o None si algo falta. Además, si están, lo de subir por los
     directorios hasta la raíz de una zona que no es un sistema de ficheros propio (`walk`: /tmp y /var/tmp en la raíz) y,
@@ -210,7 +299,7 @@ def offsets(btf: BTF) -> dict | None:
     out["btrfs"] = None
     if out["walk"] is not None and getattr(btf, "data", None):
         from arx.modules import kshield
-        bt = kshield.btrfs_offsets(btf.data)
+        bt = kshield.btrfs_offsets(btf)
         out["btrfs"] = bt if kshield._vt_subvol_ready(bt) else None
     return out
 
@@ -1312,8 +1401,7 @@ class Enforcer:
     """Carga el programa, mantiene el mapa de cgroups protegidos y lee las denegaciones."""
 
     def __init__(self, btf_path: str = BTF_PATH):
-        with open(btf_path, "rb") as f:
-            self.off = offsets(BTF(f.read()))
+        self.off = offsets(kernel_btf(btf_path))
         if self.off is None:
             raise BpfError(0, tr("this kernel's BTF lacks what the program needs"))
         # revisión de gatepin (G1): el programa solo LEE la política y el latido: BPF_F_RDONLY_PROG, como los mapas del
@@ -2086,7 +2174,7 @@ def sec_offsets(btf: BTF) -> dict | None:
         out.update(dict.fromkeys(KEEP_HOOKS))
     if out["setattr_dentry"] is None:
         out["keep_attr"] = None
-    bt = kshield.btrfs_offsets(btf.data) if getattr(btf, "data", None) else {}
+    bt = kshield.btrfs_offsets(btf) if getattr(btf, "data", None) else {}
     more["btrfs"] = bt if kshield._vt_subvol_ready(bt) else None
     if more["btrfs"] is None:
         out[keepguard.LAZY] = None
@@ -2518,8 +2606,7 @@ class Cg2Watch:
 
     def __init__(self, ring: tuple[int, int], btf_path: str = BTF_PATH):
         from arx import cgroupfs
-        with open(btf_path, "rb") as f:
-            self.off = self_offsets(BTF(f.read()))
+        self.off = self_offsets(kernel_btf(btf_path))
         if self.off is None:
             raise BpfError(0, tr("this kernel's BTF lacks what self-protection needs"))
         dev = cgroupfs.cgroup2_dev()
@@ -4025,8 +4112,7 @@ class SelfGuard:
         """`ring`: (fd, fd de los perdidos) del ringbuf urgente del gate (bpfring.urgent), para lo que tiene que saber en
         el acto (cgvista4: las opciones de cgroup2)."""
         from arx.modules import procguard
-        with open(btf_path, "rb") as f:
-            btf = BTF(f.read())
+        btf = kernel_btf(btf_path)
         self.off = self_offsets(btf)
         if self.off is None:
             raise BpfError(0, tr("this kernel's BTF lacks what self-protection needs"))
@@ -5228,8 +5314,7 @@ def set_shape_why(path: str, btf_path: str = BTF_PATH) -> str | None:
     def passing(e) -> bool:      # lab de soft-reboot: lo que no dice nada del conjunto (selfprotect.UNSURE)
         return getattr(e, "errno", None) in SHAPE_TRANSIENT
     try:
-        with open(btf_path, "rb") as f:
-            off = sec_offsets(BTF(f.read()))
+        off = sec_offsets(kernel_btf(btf_path))
     except (OSError, ValueError):
         return "unsure: btf"
     if off is None:
@@ -5378,8 +5463,7 @@ class SecretGuard:
         """Un conjunto nuevo, con `me` = (tgid, comienzo en ticks) registrado como gate y ocupado ANTES de fijar nada
         (nadie más llega a tener un descriptor para escribir). Sin bpffs (pin=False), vive con el gate, como antes.
         `name`: el que el gate anotó antes como su intención (new_set_name); sin él, uno nuevo."""
-        with open(btf_path, "rb") as f:
-            off = sec_offsets(BTF(f.read()))
+        off = sec_offsets(kernel_btf(btf_path))
         if off is None:
             raise BpfError(0, tr("this kernel's BTF lacks what self-protection needs"))
         fds: dict[str, int] = {}
@@ -5479,8 +5563,7 @@ class SecretGuard:
             val = None
         g.schema = struct.unpack("<I", val)[0] if val else 1
         try:
-            with open(btf_path, "rb") as f:
-                off = sec_offsets(BTF(f.read()))
+            off = sec_offsets(kernel_btf(btf_path))
         except (OSError, ValueError):
             off = None
         g.dir_fd = set_dir_fd(path)
@@ -5686,8 +5769,7 @@ class SecretGuard:
             if self.path:
                 self.mend((link,), btf_path)
             else:                                  # sin bpffs, vive con el gate
-                with open(btf_path, "rb") as f:
-                    off = sec_offsets(BTF(f.read()))
+                off = sec_offsets(kernel_btf(btf_path))
                 hook, _link, build, kname = next(p for p in SEC_PROGRAMS if p[1] == link)
                 if off is not None and off.get(hook) is not None:
                     pfd, _log = prog_load(build(off, self.fds), off[hook], kname)
@@ -6053,8 +6135,7 @@ class SecretGuard:
         want = [p for p in SEC_PROGRAMS if p[1] in set(links)]
         if not want or not self.path:
             return
-        with open(btf_path, "rb") as f:
-            off = sec_offsets(BTF(f.read()))
+        off = sec_offsets(kernel_btf(btf_path))
         if off is None:
             raise BpfError(0, tr("this kernel's BTF lacks what self-protection needs"))
         new: dict[str, tuple[int, int]] = {}

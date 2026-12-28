@@ -120,8 +120,7 @@ class BindTrace:
     """En arx-gate: el programa, su enlace y el mapa. Construirlo puede lanzar BpfError (sin LSM bpf, sin BTF)."""
 
     def __init__(self, btf_path: str = b.BTF_PATH):
-        with open(btf_path, "rb") as f:
-            self.off = offsets(b.BTF(f.read()))
+        self.off = offsets(b.kernel_btf(btf_path))
         if self.off is None:
             raise b.BpfError(0, tr("this kernel's BTF lacks the socket_bind hook"))
         self.fds: list[int] = []

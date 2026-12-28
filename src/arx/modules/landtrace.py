@@ -263,8 +263,7 @@ class Trace:
         group = None if unit is None else os.fsencode(unit)
         if group is not None and not 0 < len(group) < GROUP:
             raise ValueError(f"unit name: {len(group)}")
-        with open(btf_path, "rb") as f:
-            btf = b.BTF(f.read())
+        btf = b.kernel_btf(btf_path)
         off, hooks = offsets(btf), targets(btf)
         if off is None or "file_open" not in hooks:
             raise ValueError("this kernel lacks what tracing Landlock needs: "

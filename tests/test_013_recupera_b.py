@@ -880,7 +880,7 @@ class WhatThisKernelHas(unittest.TestCase):
             return 50, ""
 
         off = {"cedes": cedes, "hooks": dict.fromkeys(r.HOOKS, 7)}
-        with mock.patch.object(r, "open", mock.mock_open(read_data=b""), create=True), mock.patch.object(r.b, "BTF"), \
+        with mock.patch.object(r.b, "kernel_btf"), \
                 mock.patch.object(r, "offsets", return_value=off), mock.patch.object(r.b, "map_create", return_value=40), \
                 mock.patch.object(r.b, "map_update"), mock.patch.object(r.bpfring, "Ring", return_value=mock.Mock(fd=41, lost_fd=42)), \
                 mock.patch.object(r, "program", lambda h, o, f, c: b"whole" if c else b"less"), \

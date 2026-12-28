@@ -604,8 +604,7 @@ def exe_offsets() -> dict | None:
     i_ino, i_sb->s_dev) y su linaje (real_parent, tgid, ptrace). None sin BTF."""
     from arx.modules import bpflsm
     try:
-        with open(bpflsm.BTF_PATH, "rb") as f:
-            btf = bpflsm.BTF(f.read())
+        btf = bpflsm.kernel_btf()
     except (OSError, ValueError, struct.error):
         return None
     out = {"mm": btf.member("task_struct", "mm"), "exe_file": btf.member("mm_struct", "exe_file"),

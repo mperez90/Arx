@@ -837,14 +837,15 @@ def _glibc():
     return _malloc["libc"] or None
 
 
-def tune_malloc() -> bool:
-    """Al arrancar el guardián, antes de sus hilos: dos arenas y umbrales fijos de mmap y de recorte."""
+def tune_malloc(arenas: int = MALLOC_ARENAS) -> bool:
+    """Al arrancar, antes de los hilos: las arenas y umbrales fijos de mmap y de recorte. El guardián, con dos; el gate
+    y su relevo, con una: su memoria está bloqueada (mlockall) y lo que cada arena retiene libre sigue contando."""
     lib = _glibc()
     if lib is None:
         _malloc["tuned"] = False
         return False
     ok = True
-    for opt, val in ((M_ARENA_MAX, MALLOC_ARENAS), (M_MMAP_THRESHOLD, MALLOC_MMAP_BYTES),
+    for opt, val in ((M_ARENA_MAX, arenas), (M_MMAP_THRESHOLD, MALLOC_MMAP_BYTES),
                      (M_TRIM_THRESHOLD, MALLOC_MMAP_BYTES)):
         try:
             ok = lib.mallopt(opt, val) == 1 and ok

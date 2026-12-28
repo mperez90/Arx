@@ -1001,8 +1001,7 @@ class ModGuard:
         para los programas, congelados (BPF_MAP_FREEZE: ni con un descriptor anterior se cambian por llamada) y releídos:
         si tienen algo que Arx no puso, no vale (BpfError). Después no se cambian: se cierra cuando ya está el de
         verdad."""
-        with open(btf_path, "rb") as f:
-            btf = b.BTF(f.read())
+        btf = b.kernel_btf(btf_path)
         self.off = offsets(btf)
         if self.off is None:
             raise b.BpfError(0, tr("this kernel's BTF lacks the hooks or the fields the module guard needs"))

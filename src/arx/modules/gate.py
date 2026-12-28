@@ -5201,7 +5201,8 @@ def _run_service(cfg: dict | None = None) -> int:
     if not sys.platform.startswith("linux"):
         print(tr("The gate needs Linux (fanotify)."))
         return 1
-    from arx.modules import provenance, selfprofile, selfprotect
+    from arx.modules import provenance, selfprofile, selfprotect, vitals
+    vitals.tune_malloc(arenas=1)                         # antes de ningún hilo
     _vigil.update(thread=None, stop=threading.Event())   # el vigilante de este gate, nuevo
     _say_window_lost()
     other = selfprotect.other_gate()
@@ -5445,6 +5446,7 @@ def _run_service(cfg: dict | None = None) -> int:
                 with sec("gate.2s.keeper_sync"):
                     keeper.sync()
                     behind = keeper.newly_behind() or behind   # `arx protect off|on`: sin esperar al repaso
+                _b.rest_btf()                         # los tipos del núcleo, si ya nadie carga nada
                 if g.pin_due():                       # gatepin: un conjunto recién adoptado (relevo) o lo de antes
                     with sec("gate.2s.bpf_pin"):
                         g._bpf_pin()

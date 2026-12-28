@@ -131,8 +131,7 @@ class ReaderLog:
     """En arx-gate: el programa, sus mapas y su enlace. Construirlo puede lanzar BpfError (este núcleo no lo acepta)."""
 
     def __init__(self, protect_fd: int, btf_path: str = b.BTF_PATH, scripts=None):
-        with open(btf_path, "rb") as f:
-            off = offsets(b.BTF(f.read()))
+        off = offsets(b.kernel_btf(btf_path))
         if off is None:
             raise b.BpfError(0, tr("this kernel's BTF lacks what telling who opens a file needs"))
         self.fds: list[int] = []

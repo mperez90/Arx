@@ -33,8 +33,7 @@ def offsets() -> dict | None:
     """Lo que el programa necesita de ESTE núcleo (BTF); None sin BTF o sin alguno."""
     from arx.modules import bpflsm
     try:
-        with open(bpflsm.BTF_PATH, "rb") as f:
-            btf = bpflsm.BTF(f.read())
+        btf = bpflsm.kernel_btf()
     except (OSError, ValueError, struct.error):
         return None
     m = btf.member

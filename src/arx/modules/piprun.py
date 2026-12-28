@@ -54,8 +54,7 @@ def reset() -> None:
 # ── los argumentos, en el exec ───────────────────────────────────────────────
 def offsets() -> dict | None:
     from arx.modules import bpflsm as b
-    with open(b.BTF_PATH, "rb") as f:
-        m = b.BTF(f.read()).member
+    m = b.kernel_btf().member
     out = {"start": m("task_struct", "start_boottime") or m("task_struct", "real_start_time"), "mm": m("task_struct", "mm"),
            "exe_file": m("mm_struct", "exe_file"), "arg_start": m("mm_struct", "arg_start"),
            "arg_end": m("mm_struct", "arg_end"), "f_inode": m("file", "f_inode"), "i_ino": m("inode", "i_ino"),

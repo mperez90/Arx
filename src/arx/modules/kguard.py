@@ -1270,8 +1270,7 @@ class KernelCover:
     (userns_create antes de 6.1) se queda fuera, y `loaded`/`why`/`modes` lo dicen."""
 
     def __init__(self, btf_path: str = b.BTF_PATH, hooks=None, maps: SessionMaps | None = None, lineage=None):
-        with open(btf_path, "rb") as f:
-            self.off = offsets(b.BTF(f.read()))
+        self.off = offsets(b.kernel_btf(btf_path))
         self.fds: list[int] = []
         self.shield = None                       # 0.1.2 · lim-kernel: los mapas propios de kshield
         self.copies: sealedcopy.Answers | None = None   # quien compara la copia sellada de un runtime si el núcleo no puede

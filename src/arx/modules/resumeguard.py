@@ -105,8 +105,7 @@ class Still:
     """En arx-gate: carga y engancha. Si no se puede, BpfError. Como el freno, fuera del hilo que contesta al núcleo."""
 
     def __init__(self, on_resumed=None, btf_path: str = b.BTF_PATH, lsm: bool | None = None):
-        with open(btf_path, "rb") as f:
-            btf = b.BTF(f.read())
+        btf = b.kernel_btf(btf_path)
         self.off = offsets(btf)
         self.lsm = ("bpf" in b.lsm_list()) if lsm is None else lsm
         ids = {k: btf.find(btf.KIND_FUNC, ("bpf_lsm_" if self.lsm else "security_") + h) for k, h in HOOKS.items()}

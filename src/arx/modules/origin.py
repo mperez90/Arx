@@ -507,8 +507,7 @@ def _close(fds) -> None:
 
 
 def _btf() -> b.BTF:
-    with open(b.BTF_PATH, "rb") as f:
-        return b.BTF(f.read())
+    return b.kernel_btf()
 
 
 @contextlib.contextmanager

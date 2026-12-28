@@ -275,7 +275,7 @@ def offsets(btf: b.BTF) -> dict:
     out.update(unitpowers.offsets(btf))
     out.update(proctrace.offsets(btf))
     out.update(_mkdir_proto(btf))
-    out.update(btrfs_offsets(btf.data) if getattr(btf, "data", None) else {})
+    out.update(btrfs_offsets(btf) if getattr(btf, "data", None) else {})
     return out
 
 
@@ -1732,8 +1732,7 @@ def _generation(path: str, ino: int | None = None):
 def live_supported(btf_path: str = "/sys/kernel/btf/vmlinux") -> bool:
     """¿Sabe este núcleo bpf_for_each_map_elem (5.13+)? Sin él, las proyecciones cuentan solo por ventana."""
     try:
-        with open(btf_path, "rb") as f:
-            return "BPF_FUNC_for_each_map_elem" in enum_values(b.BTF(f.read()), "bpf_func_id")
+        return "BPF_FUNC_for_each_map_elem" in enum_values(b.kernel_btf(btf_path), "bpf_func_id")
     except (OSError, ValueError):
         return False
 
@@ -1750,15 +1749,12 @@ def subvol_dev(path: str, st=None) -> int:
         return 0
 
 
-def btrfs_offsets(vmlinux: bytes | None = None, module_path: str = "/sys/kernel/btf/btrfs") -> dict:
+def btrfs_offsets(vmlinux: "b.BTF | bytes | None" = None, module_path: str = "/sys/kernel/btf/btrfs") -> dict:
     """De btrfs_inode y btrfs_root, lo que hace falta para saber el subvolumen de un inodo: del BTF del núcleo si btrfs
     va dentro, o del BTF de su módulo (dividido: sus nombres y tipos siguen a los del núcleo)."""
     out = {"btrfs_vfs_inode": None, "btrfs_root": None, "btrfs_anon_dev": None}
     try:
-        if vmlinux is None:
-            with open("/sys/kernel/btf/vmlinux", "rb") as f:
-                vmlinux = f.read()
-        base = b.BTF(vmlinux)
+        base = b.kernel_btf() if vmlinux is None else b.BTF(vmlinux) if isinstance(vmlinux, bytes) else vmlinux
         btfs = [base]
         if base.find(b.BTF.KIND_STRUCT, "btrfs_inode") is None:
             with open(module_path, "rb") as f:
@@ -5156,7 +5152,6 @@ class Lineage:
                 self.seeded = seed_containers(self)
             self._load_scripts()
             self._load_homes()
-            self._btf_read = None                 # megas, y ya no hace falta
             # revisión de L1 (#1): ya no se arma aquí. Lo arma KernelCover (arm) cuando el seguimiento del exec y el de
             # setuid están enganchados; hasta entonces el fork no crea identidades ni credforge juzga nada
             self.load_ns = 0
@@ -5167,11 +5162,8 @@ class Lineage:
         self.next_hold = 1
 
     def _btf(self) -> b.BTF:
-        """El BTF de este núcleo, leído una vez mientras se carga todo."""
-        if getattr(self, "_btf_read", None) is None:
-            with open(self.btf_path, "rb") as f:
-                self._btf_read = b.BTF(f.read())
-        return self._btf_read
+        """El BTF de este núcleo."""
+        return b.kernel_btf(self.btf_path)
 
     def _load_scripts(self) -> None:
         """0.1.2: qué guion corre cada proceso, dicho por el núcleo en el exec (execscript). Pide el LSM bpf; sin él, o si
