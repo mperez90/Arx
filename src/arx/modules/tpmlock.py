@@ -2,8 +2,7 @@
 
 `arx-tpm-lock.service` corre antes de sysinit.target (y del gate): lee la mitad del índice NV y la cierra (tpmseal), y
 deja lo que el gate necesita en un mapa BPF fijado: el resultado y el valor de las dos mitades. El gate, ya con su
-guarda cargada, lo toma, lo pone a ceros y quita el mapa. Antes de que el gate cargue su guarda no hay protección que
-perder: quien fuera root en ese hueco podía leer el índice igual. Sin TPM, o con un TPM que no contesta: no hace nada.
+guarda cargada, lo toma, lo pone a ceros y quita el mapa. Sin TPM, o con un TPM que no contesta: no hace nada.
 """
 from __future__ import annotations
 
