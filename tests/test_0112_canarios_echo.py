@@ -626,6 +626,8 @@ class Keys(Base):
         real_auth = tpmseal._auth_value
 
         def gate(req, timeout=None, limit=None, **_k):
+            if req.get("op") == "manifest":                    # sin manifiesto del estado: aquí solo se mira el llavero
+                return {"ok": True, "manifest": True, "state": "off"}
             in_gate.on = True
             try:
                 return selfprotect.ring_answer(req)

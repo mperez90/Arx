@@ -512,6 +512,14 @@ class GuardToGate(unittest.TestCase):
     def setUp(self):
         self.st = dict(kcover._state)
         self.addCleanup(lambda: (kcover._state.clear(), kcover._state.update(self.st)))
+        # lo que también va en el envío y sale de la máquina donde corre la prueba: fijo, para contar solo lo que cambia aquí
+        from arx.modules import coreguard, privcontent, snapkeep, tpmusers
+        for where, what, value in ((coreguard, "hibernated", False), (privcontent, "refs", []),
+                                   (snapkeep.held, "zfs", False), (kguard, "zfs_mounted", False),
+                                   (tpmusers, "origins", {})):
+            p = mock.patch.object(where, what, lambda *_a, _v=value, **_k: _v)
+            p.start()
+            self.addCleanup(p.stop)
 
     def test_the_guard_sends_who_administers(self):
         sent = []
