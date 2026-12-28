@@ -8547,6 +8547,10 @@ ES = {
         'confianza se ponen al día: mira arx status y el diario del gate',
     "{file} changed and it was not Arx's guardian, the only one that writes it: self-protection does not take it":
         '{file} cambió y no fue el guardián de Arx, el único que lo escribe: la autoprotección no lo toma',
+    "{file} differs from the strict values Arx uses until it can check the gate's saved state ({what}): it is compared with what was vouched for as soon as the TPM answers":
+        "{file} difiere de los valores estrictos que Arx usa hasta poder comprobar el estado guardado del gate ({what}): se compara con lo avalado en cuanto el TPM conteste",
+    "nobody needs to have changed it: the TPM has not answered yet. If it does not come back, check the TPM device and which processes have it open":
+        "nadie tiene por qué haberlo cambiado: el TPM aún no ha contestado. Si no vuelve, mira el dispositivo del TPM y qué procesos lo tienen abierto",
     '{file} changed without an Arx account behind the change ({what}): self-protection does not take it':
         '{file} cambió sin una cuenta de Arx detrás del cambio ({what}): la autoprotección no lo toma',
     "{file} was changed by hand ({what}) while the window {account} opened is open: it is not in force until it is adopted":

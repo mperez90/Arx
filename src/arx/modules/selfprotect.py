@@ -14449,6 +14449,7 @@ class Keeper:
         no_reference = sealed.get("verdict") in STRICT_AT_START
         waiting = sealed.get("verdict") == "unavailable"   # el TPM no deja comprobar el estado todavía
         self._strict_files = {}
+        self._strict_disk = {}
         stopped = []
         for key in [k for k in WATCHED if k != "accounts"]:
             try:
@@ -14468,6 +14469,7 @@ class Keeper:
                     # lo que difiera del disco no se avisa aún: se vuelve a mirar al comprobar el estado (con START_GRACE_S
                     # de margen; si el TPM sigue sin contestar, el vigilante lo dice después)
                     self._strict_files[key] = self.files[key]
+                    self._strict_disk[key] = cur
                 continue
             if key in photos and cur != photos[key] and not (not _unreadable(cur)
                                                              and self._hardens_from(key, photos[key], cur)):
@@ -14985,13 +14987,25 @@ class Keeper:
             # config.json escrito a mano con la ventana de una cuenta abierta: queda por adoptar, y se avisa sin ser
             # crítico; si la ventana se cierra y sigue sin adoptarse, el aviso de siempre
             opened = self._window_account() if key == "config" and not mark and not w.get("stopped") else None
-            digest = _cur_digest(cur) + ("|window" if opened else "")
+            unchecked = not mark and not opened and not w.get("stopped") and self._as_at_start(key, cur)
+            digest = _cur_digest(cur) + ("|window" if opened else "|unchecked" if unchecked else "")
             if w["told"] != digest:
                 w["told"] = digest
                 self._event("self_state_tampered", file=key, what=[str(x)[:60] for x in what[:12]], **(mark or {}),
                             **({"while_stopped": True} if w.get("stopped") else {}),
-                            **({"window": opened} if opened else {}))
+                            **({"window": opened} if opened else {}),
+                            **({"unchecked": True} if unchecked else {}))
         self._persist_if_changed()   # V3: lo que el vigilante tomó (lo que endurece, lo que vuelve), sellado ya
+
+    def _as_at_start(self, key: str, cur) -> bool:
+        """Con el estado aún sin comprobar, ¿lo del disco es lo que ya había al arrancar? La referencia es entonces lo
+        estricto, no lo avalado: diferir de ella no es un cambio de nadie. Lo que afloje algo más desde entonces, sí."""
+        if key not in (getattr(self, "_strict_files", None) or {}):
+            return False
+        was = (getattr(self, "_strict_disk", None) or {}).get(key)
+        if key == "config" and isinstance(was, dict) and isinstance(cur, dict):
+            return not config_suspicious(was, cur)
+        return was == cur
 
     def _window_account(self) -> str | None:
         """La cuenta que abrió la ventana (`arx protect unlock`) que sigue abierta, o None."""
@@ -19199,6 +19213,15 @@ def findings(events: list[dict]) -> list[dict]:
                      "maintainers": tr("the pinned maintainer keys (maintainers.pinned)"),
                      "gate-auth.json": tr("the gate state (gate-auth.json)")}
             what = ", ".join(str(x) for x in e.get("what") or []) or "—"
+            if e.get("unchecked"):
+                out.append({"sev": "med", "kind": "self_tamper",
+                            "detail": tr("{file} differs from the strict values Arx uses until it can check the gate's "
+                                         "saved state ({what}): it is compared with what was vouched for as soon as the "
+                                         "TPM answers", file=names.get(e.get("file"), "?"), what=what),
+                            "why": tr("nobody needs to have changed it: the TPM has not answered yet. If it does not come "
+                                      "back, check the TPM device and which processes have it open"),
+                            "fp_key": f"self_tamper|unchecked|{e.get('file')}|{int(float(e.get('at') or 0)) // 86400}"})
+                continue
             if e.get("window"):
                 out.append({"sev": "med", "kind": "self_tamper",
                             "detail": tr("{file} was changed by hand ({what}) while the window {account} opened is open: "

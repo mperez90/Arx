@@ -66,6 +66,11 @@ class Silent:
         return self.fake.raw(cmd)
 
 
+def _more_tokens() -> dict:
+    cfg = config.load_config_disk()
+    return {**cfg, "ai": {**(cfg.get("ai") or {}), "daily_tokens": 10 ** 9}}
+
+
 class _Waiting(_Gate):
     def setUp(self):
         super().setUp()
@@ -219,6 +224,44 @@ class TheGateWaitingForTheTPM(_Waiting):
         for dt in (0, selfprotect.WATCH_GRACE_S + 1, selfprotect.WATCH_GRACE_S * 3):
             self.k.watch_files(now=t0 + dt)
         self.assertEqual(self._said("self_state_tampered"), [])
+
+    def test_what_it_tells_before_the_check_blames_nobody(self):
+        """Con el TPM sin contestar, la referencia es lo estricto: lo que difiere se dice como algo por comprobar."""
+        config.save_config(_more_tokens())
+        self._restart_silent()
+        t0 = time.monotonic()
+        for dt in (0, selfprotect.START_GRACE_S + 1, selfprotect.START_GRACE_S * 2):
+            self.k.watch_files(now=t0 + dt)
+        told = self._said("self_state_tampered")
+        self.assertEqual([(e["file"], e.get("unchecked")) for e in told], [("config", True)])
+        self.assertEqual([f["sev"] for f in selfprotect.findings(told)], ["med"])
+
+    def test_what_loosens_more_since_the_start_is_told_as_always(self):
+        self._restart_silent()
+        config.save_config(_more_tokens())
+        t0 = time.monotonic()
+        for dt in (0, selfprotect.START_GRACE_S + 1):
+            self.k.watch_files(now=t0 + dt)
+        told = self._said("self_state_tampered")
+        self.assertEqual([(e["file"], e.get("unchecked")) for e in told], [("config", None)])
+        self.assertEqual([f["sev"] for f in selfprotect.findings(told)], ["crit"])
+
+    def test_what_was_told_as_unchecked_is_told_again_if_the_seal_does_not_vouch_for_it(self):
+        self.start()
+        self.k.close()
+        T._keys.clear()
+        self.net.down = True
+        config.save_config(_more_tokens())
+        self.start()
+        t0 = time.monotonic()
+        for dt in (0, selfprotect.START_GRACE_S + 1):
+            self.k.watch_files(now=t0 + dt)
+        self.assertEqual([e.get("unchecked") for e in self._said("self_state_tampered")], [True])
+        self._back()
+        self.assertEqual(self.k.auth_seal, "ok")
+        told = self._said("self_state_tampered")
+        self.assertEqual([(e["file"], e.get("unchecked")) for e in told[1:]], [("config", None)])
+        self.assertEqual([f["sev"] for f in selfprotect.findings(told[1:])], ["crit"])
 
     def test_once_checked_what_matches_the_seal_comes_back_from_the_disk(self):
         disk = config.load_config_disk()
