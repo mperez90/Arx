@@ -957,7 +957,7 @@ class KernelConnection(unittest.TestCase):
         ids = {f: 500 + i for i, f in enumerate(self.FUNCS)}
         fds, loads = itertools.count(100), []
 
-        def load(code, tid, name, *rest):
+        def load(code, tid, name, *rest, **_kw):
             kfunc = any(code[i] == 0x85 and code[i + 1] >> 4 == 2 for i in range(0, len(code), 8))
             loads.append((name, kfunc))
             if kfunc:
@@ -979,7 +979,7 @@ class KernelConnection(unittest.TestCase):
         ids = {f: 500 + i for i, f in enumerate(self.FUNCS)}
         fds = itertools.count(100)
 
-        def load(code, tid, name, *rest):
+        def load(code, tid, name, *rest, **_kw):
             if name in (b"arx_vt_mkwrite", b"arx_vt_mkdir"):
                 raise bpflsm.BpfError(22, "Invalid argument")
             return next(fds), ""

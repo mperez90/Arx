@@ -10,6 +10,7 @@ os.environ["ARX_LANG"] = "es"
 import sys  # noqa: E402
 import time  # noqa: E402
 import unittest  # noqa: E402
+from pathlib import Path  # noqa: E402
 from types import SimpleNamespace  # noqa: E402
 from unittest import mock  # noqa: E402
 
@@ -349,6 +350,7 @@ class WhatTheKernelFailedWithIsSealed(unittest.TestCase):
         bpflsm.seal_with(self.sec)
         self.addCleanup(bpflsm.seal_with, None)
         self.addCleanup(bpflsm._sealer["sealed"].clear)
+        self.addCleanup(bpflsm._sealer["loaded"].clear)
         self.sec.a.clear()                      # sin el pid del gate (lo comprueban las de abajo)
         self.sec.p.clear()
         p = mock.patch.dict(bpflsm._sealer, {"may_seal": None})
@@ -382,6 +384,62 @@ class WhatTheKernelFailedWithIsSealed(unittest.TestCase):
             self.load()
         self.assertIn("sealed", str(cm.exception))
         self.assertEqual(list(bpflsm.sealed_now().values()), ["arx_self_cgf"])
+
+    def starts(self, refused, attempts, name=b"arx_kc_agent"):
+        """Un arranque del gate: carga `attempts` (variantes) por orden hasta que una entra. (la que entró, las que
+        llegaron al núcleo)."""
+        asked = []
+
+        def fake(insns, *a, **k):
+            asked.append(insns)
+            if insns in refused:
+                err = bpflsm.BpfError(22, "rechazado")
+                err.verifier_log = "0: R1 type=ctx expected=fp"
+                raise err
+            return 33, ""
+        bpflsm._sealer["sealed"].clear()                 # otro proceso: solo queda lo que dice el conjunto
+        bpflsm._sealer["loaded"].clear()
+        with mock.patch.object(bpflsm, "_prog_load", fake):
+            for v in attempts:
+                try:
+                    bpflsm.prog_load(v, 7, name, variant=v)
+                    return v, asked
+                except bpflsm.BpfError:
+                    continue
+        return None, asked
+
+    def test_each_variant_has_its_own_seal(self):
+        self.assertEqual(self.starts({b""}, [b"", b"nolu"]), (b"nolu", [b"", b"nolu"]))
+        self.assertEqual(bpflsm.sealed_now(), {})                   # cargado, en su otra forma
+        for _ in range(2):                                          # y los arranques siguientes, igual, sin repetir
+            self.assertEqual(self.starts({b""}, [b"", b"nolu"]), (b"nolu", [b"nolu"]))
+            self.assertEqual(bpflsm.sealed_now(), {})
+
+    def test_with_no_variant_loaded_it_is_named_once_also_after_a_restart(self):
+        both = {b"", b"nolu"}
+        self.assertEqual(self.starts(both, [b"", b"nolu"])[0], None)
+        self.assertEqual(list(bpflsm.sealed_now().values()), ["arx_kc_agent"])
+        self.assertEqual(self.starts(both, [b"", b"nolu"]), (None, []))
+        self.assertEqual(list(bpflsm.sealed_now().values()), ["arx_kc_agent"])
+
+    def test_what_is_loaded_only_to_compare_does_not_seal_the_one_in_use(self):
+        self.starts({bpflsm.TO_COMPARE + b"0"}, [bpflsm.TO_COMPARE + b"0"])
+        self.assertEqual((bpflsm.sealed_now(), self.sec.p), ({}, {}))
+        self.assertEqual(self.starts(set(), [b""]), (b"", [b""]))
+        self.starts({b""}, [b"", bpflsm.TO_COMPARE + b"1"], b"arx_sec_open")   # la de comparar no cubre nada
+        self.assertEqual(list(bpflsm.sealed_now().values()), ["arx_sec_open"])
+
+    def test_the_key_of_the_whole_program_is_the_one_of_always(self):
+        self.assertEqual(bpflsm.prog_key(b"x", None, None, 7, 0), bpflsm.prog_key(b"x", None, None, 7, 0, b""))
+        self.assertNotEqual(bpflsm.prog_key(b"x", None, None, 7, 0), bpflsm.prog_key(b"x", None, None, 7, 0, b"nolu"))
+
+    def test_every_second_try_names_its_variant(self):
+        """Quien vuelve a cargar un programa con el mismo nombre tras un rechazo dice qué forma es."""
+        import re
+        src = Path(bpflsm.__file__).parent
+        for name, n in (("kguard", 2), ("kshield", 1), ("modguard", 6), ("bpflsm", 4)):
+            text = (src / f"{name}.py").read_text(encoding="utf-8")
+            self.assertGreaterEqual(len(re.findall(r"variant=(?!variant)", text)), n, name)
 
     def test_with_its_map_full_nothing_more_is_marked_and_the_stop_still_fits(self):
         aux = bpflsm.seal_aux()
@@ -530,6 +588,7 @@ class OnlyTheVerifierSeals(unittest.TestCase):
         bpflsm.seal_with(self.sec)
         self.addCleanup(bpflsm.seal_with, None)
         self.addCleanup(bpflsm._sealer["sealed"].clear)
+        self.addCleanup(bpflsm._sealer["loaded"].clear)
         p = mock.patch.dict(bpflsm._sealer, {"may_seal": None})
         p.start()
         self.addCleanup(p.stop)

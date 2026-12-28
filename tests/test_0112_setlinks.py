@@ -452,7 +452,7 @@ class TheExpectedTagsComeFromTheKernel(unittest.TestCase):
         loaded = {}
         counter = iter(range(300, 550))
 
-        def prog_load(insns, btf_id, name):
+        def prog_load(insns, btf_id, name, **_kw):
             fd = next(counter)
             loaded[fd] = insns
             return fd, ""
@@ -585,7 +585,7 @@ class MendingPutsTheProgramBack(unittest.TestCase):
         with mock.patch("builtins.open", mock.mock_open(read_data=b"")), \
                 mock.patch.object(bpflsm, "BTF", lambda data: None), \
                 mock.patch.object(bpflsm, "sec_offsets", lambda btf: {**{h: 1 for h in bpflsm.SEC_HOOKS}, **FULL_OFF}), \
-                mock.patch.object(bpflsm, "prog_load", lambda insns, btf_id, name: (next(counter), "")), \
+                mock.patch.object(bpflsm, "prog_load", lambda insns, btf_id, name, **_kw: (next(counter), "")), \
                 mock.patch.object(bpflsm, "attach", attach), \
                 mock.patch.object(bpflsm, "obj_pin", lambda fd, path: order.append(("pin", os.path.basename(path)))), \
                 mock.patch.object(bpflsm.os, "unlink", unlink), \

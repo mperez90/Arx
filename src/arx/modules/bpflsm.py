@@ -810,10 +810,10 @@ def seal_aux() -> int:
     return zlib.crc32(f"{__version__}|{platform.release()}".encode()) & 0xFFFFFFFF
 
 
-def prog_key(name: bytes, prog_type, attach_type, attach_btf_id: int, flags: int) -> bytes:
+def prog_key(name: bytes, prog_type, attach_type, attach_btf_id: int, flags: int, variant: bytes = b"") -> bytes:
     import hashlib
-    return hashlib.sha256(b"%s|%r|%r|%d|%d" % (bytes(name), prog_type, attach_type, int(attach_btf_id),
-                                                int(flags))).digest()
+    return hashlib.sha256(b"%s|%r|%r|%d|%d" % (bytes(name), prog_type, attach_type, int(attach_btf_id), int(flags)) +
+                          (b"|" + variant if variant else b"")).digest()
 
 
 def _prog_id(key: bytes) -> int:
@@ -829,8 +829,12 @@ def seal_with(sec) -> None:
             sec.anchor_put(ANCHOR_GATE_PID, 0, os.getpid(), _boot_seconds(), bytes(32), only=True)
 
 
+TO_COMPARE = b"compare"      # variante de lo que se carga solo para leer su tag: no cubre nada
+
+
 def sealed_now() -> dict:
-    """{id: nombre} de lo sellado en el conjunto del gate con esta versión de Arx y del núcleo."""
+    """{id: nombre} de lo sellado en el conjunto del gate con esta versión de Arx y del núcleo, una vez por nombre. Sin
+    lo que este proceso tiene cargado en otra variante ni lo que solo se carga para comparar."""
     sec = _sealer["sec"]
     if sec is None:
         return {}
@@ -839,7 +843,26 @@ def sealed_now() -> dict:
         have = sec.progs()
     except OSError:
         return {}
-    return {aid: _sealer["sealed"].get(aid, "?") for (kind, a, aid) in have if kind == ANCHOR_PROG_SEALED and a == aux}
+    out: dict[int, str] = {}
+    for kind, a, aid in have:
+        if kind != ANCHOR_PROG_SEALED or a != aux:
+            continue
+        name, hook, variant = _sealer["sealed"].get(aid, ("?", 0, b""))
+        if variant.startswith(TO_COMPARE) or _sealer["loaded"].get((name, hook)) or \
+                (name != "?" and name in out.values()):
+            continue
+        out[aid] = name
+    return out
+
+
+def _was_loaded(aid: int, name: bytes, hook: int, ok: bool, variant: bytes) -> None:
+    """Qué variantes de cada programa tiene cargadas este proceso, y el nombre de las que el conjunto tiene selladas."""
+    label = bytes(name).decode("ascii", "replace")
+    if not ok:
+        _sealer["sealed"][aid] = (label, hook, variant)
+        _sealer["loaded"].get((label, hook), set()).discard(aid)
+    elif not variant.startswith(TO_COMPARE):
+        _sealer["loaded"].setdefault((label, hook), set()).add(aid)
 
 
 loaded: set[int] = set()     # los ids de los programas que cargó este proceso (el núcleo no los repite)
@@ -847,21 +870,23 @@ loaded: set[int] = set()     # los ids de los programas que cargó este proceso 
 
 def prog_load(insns: bytes, attach_btf_id: int, name: bytes = b"arx_gate_tmpfs", flags: int = 0,
               prog_type: int | None = None, attach_type: int | None = None,
-              lic: bytes = b"Dual BSD/GPL") -> tuple[int, str]:
+              lic: bytes = b"Dual BSD/GPL", variant: bytes = b"") -> tuple[int, str]:
     """(fd, registro del verificador). `flags`: prog_flags (BPF_F_SLEEPABLE para los ganchos que pueden dormir).
     `prog_type`/`attach_type`: otro tipo que un LSM (BPF_PROG_TYPE_TRACING + BPF_TRACE_FENTRY para un fentry).
     gate-vuelve (2), con el conjunto del gate (seal_with): uno sellado no se carga (BpfError); antes de cargar, se apunta
-    que se está cargando; si el verificador lo rechaza (con su registro), queda sellado."""
+    que se está cargando; si el verificador lo rechaza (con su registro), queda sellado. `variant`: cuál de las formas del
+    mismo programa es (sin algo que este núcleo no admite, con otra profundidad): cada una tiene su sello."""
     from arx.modules import ownprogs
     sec, key = _sealer["sec"], None
     if sec is not None:
-        key = prog_key(name, prog_type, attach_type, attach_btf_id, flags)
+        key = prog_key(name, prog_type, attach_type, attach_btf_id, flags, variant)
         aid, aux = _prog_id(key), seal_aux()
         try:
             have = sec.progs()
         except OSError:
             have = {}
         if (ANCHOR_PROG_SEALED, aux, aid) in have:
+            _was_loaded(aid, name, attach_btf_id, False, variant)
             raise BpfError(125, f"{bytes(name).decode('ascii', 'replace')}: sealed in this boot")   # ECANCELED
         try:
             if not _prog_room(sec):
@@ -874,6 +899,8 @@ def prog_load(insns: bytes, attach_btf_id: int, name: bytes = b"arx_gate_tmpfs",
         with ownprogs.loading() as seen:
             got = _prog_load(insns, attach_btf_id, name, flags, prog_type, attach_type, lic)
             seen(got[0])
+        if sec is not None:
+            _was_loaded(aid, name, attach_btf_id, True, variant)
         if key is not None:
             with _quiet():
                 sec.prog_drop(ANCHOR_PROG_DIED, seal_aux(), _prog_id(key))   # cargó: lo de antes ya no es seguido
@@ -886,11 +913,13 @@ def prog_load(insns: bytes, attach_btf_id: int, name: bytes = b"arx_gate_tmpfs",
         if key is not None:
             with _quiet():                               # su «cargando» deja sitio al sello
                 sec.prog_drop(ANCHOR_PROG_LOADING, seal_aux(), _prog_id(key))
-        if key is not None and e.errno in SEAL_ERRNOS and verifier and _prog_room(sec) and \
+        # uno que solo se compara puede no casar con los mapas de otro conjunto: no dice nada del que se usa
+        if key is not None and not variant.startswith(TO_COMPARE) and e.errno in SEAL_ERRNOS and verifier and \
+                _prog_room(sec) and \
                 (may is None or may(bytes(name))):
             with _quiet():
                 sec.prog_put(ANCHOR_PROG_SEALED, seal_aux(), _prog_id(key), _boot_seconds(), key)
-                _sealer["sealed"][_prog_id(key)] = bytes(name).decode("ascii", "replace")
+                _was_loaded(aid, name, attach_btf_id, False, variant)
         raise
     finally:
         if key is not None:
@@ -1255,13 +1284,14 @@ class Enforcer:
             return prog_load(program(*args, by_fd=self.by_fd), self.off["hook"])
         for depth in zone_depths(self.off):
             try:
-                got = prog_load(program(*args, loop=depth, by_fd=self.by_fd), self.off["hook"])
+                got = prog_load(program(*args, loop=depth, by_fd=self.by_fd), self.off["hook"],
+                                variant=b"loop%d" % depth)
             except BpfError as e:
                 self.loop_why = str(e)[:200]
                 continue
             self.walk_mode, self.walk_depth = "loop", depth
             return got
-        got = prog_load(program(*args, loop=0, by_fd=self.by_fd), self.off["hook"])
+        got = prog_load(program(*args, loop=0, by_fd=self.by_fd), self.off["hook"], variant=b"unrolled")
         self.walk_mode, self.walk_depth = "unrolled", ZONE_DEPTH
         return got
 
@@ -4277,7 +4307,7 @@ ANCHOR_GATE_PID = 13      # el gate que apunta lo que carga (id: su pid): el sig
 ANCHOR_WINDOW = 14        # la última ventana (at: hasta cuándo, reloj de pared): la recupera el gate siguiente
 SEAL_ERRNOS = (22, 13, 7)          # EINVAL, EACCES, E2BIG: el verificador lo rechaza (otra vez igual)…
 PROG_ANCHORS_MAX = 30              # …y como mucho tantas en su mapa (de 32): sitio siempre para la siguiente
-_sealer: dict = {"sec": None, "sealed": {}, "loaded": set(), "may_seal": None}
+_sealer: dict = {"sec": None, "sealed": {}, "loaded": {}, "may_seal": None}
 ANCHOR_SET_MADE = 15      # pinroot (P4): el gate que hizo el conjunto lo anota en él al hacerlo: aux, la cuenta de
                           # soft-reboots
 ANCHOR_GUARD_WAS = 16     # un guardián registrado aquí: (pid, comienzo en ticks) y, en la huella, dónde empiezan sus
@@ -5036,11 +5066,11 @@ def set_shape_why(path: str, btf_path: str = BTF_PATH) -> str | None:
                 pfd, linfo, pinfo = link_program(lfd)
                 tag, used = prog_tag(pinfo), prog_map_ids(pfd)
                 want, doubt = None, False
-                for bld in (build, *old_builds(link)):
+                for n, bld in enumerate((build, *old_builds(link))):
                     if off.get(hook) is None:
                         break
                     try:
-                        qfd, _log = prog_load(bld(off, fds), off[hook], kname)
+                        qfd, _log = prog_load(bld(off, fds), off[hook], kname, variant=TO_COMPARE + b"%d" % n)
                     except (BpfError, KeyError) as e:
                         doubt = doubt or passing(e)   # sin memoria para el verificador: no dice que no sea este
                         continue
@@ -5590,9 +5620,9 @@ class SecretGuard:
         for hook, link, build, kname in SEC_PROGRAMS:
             if off.get(hook) is None:
                 continue
-            for bld, kind in [(build, "ok")] + [(b, "old") for b in old_builds(link)]:
+            for n, (bld, kind) in enumerate([(build, "ok")] + [(b, "old") for b in old_builds(link)]):
                 try:
-                    pfd, _log = prog_load(bld(off, self.fds), off[hook], kname)
+                    pfd, _log = prog_load(bld(off, self.fds), off[hook], kname, variant=TO_COMPARE + b"%d" % n)
                 except (BpfError, KeyError):     # KeyError: un conjunto de antes, sin los mapas de pinroot
                     continue
                 try:

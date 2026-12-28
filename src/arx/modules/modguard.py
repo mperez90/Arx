@@ -285,6 +285,11 @@ def _kexec_kind(off: dict) -> list:
             "ktyped"]
 
 
+def without(off: dict, *parts: str) -> bytes:
+    """La variante de un programa (bpflsm.prog_load) por lo que no lleva de `parts`."""
+    return b"".join(b"-" + part.encode() for part in parts if not off.get(part))
+
+
 def _own_window(off: dict, win_fd: int | None, at: int, state_reg: int, yes: str, no: str) -> list:
     """A `yes` si hay una ventana de tu palabra abierta y quien corre es de la sesión que la abrió (su loginuid y su
     sesión de auditoría, que pone el kernel al entrar: en `win`, hasta cuándo); si no, a `no`. Usa r0-r5 y [r10+at, +8).
@@ -1072,12 +1077,12 @@ class ModGuard:
                         fd, _log = b.prog_load(bpf_program(self.off, self.ids_fd, self.procs_fd, self.denied_fd,
                                                            hold_fd=self.hold_fd, walk_fd=self.walk_fd,
                                                            tools_fd=self.tools_fd),
-                                               self.off["hooks"]["bpf"], b"arx_mod_bpf")
+                                               self.off["hooks"]["bpf"], b"arx_mod_bpf", variant=b"noloads")
                     except b.BpfError:   # y un núcleo sin bpf_get_current_task_btf (< 5.11)
                         fd, _log = b.prog_load(bpf_program(self.off, self.ids_fd, self.procs_fd, self.denied_fd,
                                                            hold_fd=self.hold_fd, walk_fd=self.walk_fd,
                                                            task_btf=False),
-                                               self.off["hooks"]["bpf"], b"arx_mod_bpf")
+                                               self.off["hooks"]["bpf"], b"arx_mod_bpf", variant=b"nolu")
                 self.fds.append(fd)
                 self.links.append(b.attach(fd))
                 self.bpf_loads = self.bpf_loads or self.grant is not None
@@ -1130,7 +1135,8 @@ class ModGuard:
         for i, off in enumerate(tries):
             try:
                 return b.prog_load(request_program(off, self.reqs_fd, self.seq_fd, names, self.doors_fd),
-                                   self.off["hooks"]["request"], b"arx_mod_request")[0]
+                                   self.off["hooks"]["request"], b"arx_mod_request",
+                                   variant=without(off, "ident", "loginuid"))[0]
             except b.BpfError:
                 if i == len(tries) - 1:
                     raise
@@ -1151,7 +1157,8 @@ class ModGuard:
                 for hook in ("read", "load"):
                     fd, _log = b.prog_load(load_program(hook, self.off, self.state_fd, self.log_fd, self.win_fd,
                                                         self.kdump_fd, self.kexe_fd, self.homes),
-                                           self.off["hooks"][hook], f"arx_mod_{hook}".encode())
+                                           self.off["hooks"][hook], f"arx_mod_{hook}".encode(),
+                                           variant=without(self.off, "kexec", "ident", "unit"))
                     fds.append(fd)
                 break
             except b.BpfError as e:
@@ -1206,7 +1213,7 @@ class ModGuard:
                 raise
             self.off = {**self.off, "who": None}
             self.who_why = str(e)[:200]
-            return b.prog_load(build(), btf_id, name)[0]
+            return b.prog_load(build(), btf_id, name, variant=b"nowho")[0]
 
     def _load_asks(self, args: tuple) -> int:
         """El programa de `bpf` cuando decide el otro gancho: apunta qué pide cada hilo. Si este núcleo no deja ver si era una
@@ -1217,7 +1224,8 @@ class ModGuard:
         except b.BpfError as e:
             if not self.grant["asks"] or not self.off.get("who"):
                 raise
-            fd = b.prog_load(bpf_program({**self.off, "who": None}, *args, grant=self.grant), hook, name)[0]
+            fd = b.prog_load(bpf_program({**self.off, "who": None}, *args, grant=self.grant), hook, name,
+                             variant=b"nowho")[0]
             self.who_why = str(e)[:200]
             return fd
 

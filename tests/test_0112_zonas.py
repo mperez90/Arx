@@ -291,7 +291,7 @@ class Roots(unittest.TestCase):
         e.zroots_fd, e.zdeep_fd, e.by_fd = ZROOTS, ZDEEP, BY
         sizes, by = [], []
 
-        def load(code, hook):
+        def load(code, hook, **_kw):
             by.append(bpflsm.ld_map_fd(1, BY) in code)      # lo negado, también por cuenta
             sizes.append(len(code))
             if len(sizes) <= refused:
