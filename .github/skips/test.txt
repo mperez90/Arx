@@ -323,4 +323,32 @@ test_0112_tpm_una_lectura.TheTPMHalf.test_the_clock_says_its_counts  # corre en 
 test_0112_tpm_una_lectura.TheTPMHalf.test_whoever_comes_closes_it_if_it_is_still_open  # corre en el trabajo root
 test_0112_tpm_una_lectura.TheTPMHalf.test_without_an_index_there_is_nothing  # corre en el trabajo root
 test_0112_nucleo_carga_root.EveryProgram.test_tpm_once  # corre en el trabajo root, en la VM Debian 13 (núcleo de Debian al día)
-test_0112_nucleo_carga_root.TheEarlyGuardWithoutTheLsm.test_it_loads_and_denies  # corre en el trabajo root
+test_0112_nucleo_carga_root.TheEarlyGuardWithoutTheLsm.test_it_loads_and_denies  # un núcleo sin bpf en lsm=: corre en kernels.yml (Ubuntu)
+test_0112_tpm_rotacion.EveryPointOfThreeRotations.test_only_the_value_of_before_in_systemd_says_nothing_of_the_index  # corre en el trabajo root
+test_0112_tpm_rotacion.EveryPointOfThreeRotations.test_the_process_cut_and_the_gate_back_in_the_same_boot  # corre en el trabajo root
+test_0112_tpm_rotacion.EveryPointOfThreeRotations.test_the_process_cut_and_the_server_restarted  # corre en el trabajo root
+test_0112_tpm_rotacion.EveryPointOfThreeRotations.test_the_tpm_silent_from_there_on  # corre en el trabajo root
+test_0112_tpm_rotacion.EveryPointOfThreeRotations.test_the_tpm_silent_once  # corre en el trabajo root
+test_0112_tpm_rotacion.EveryPointOfThreeRotations.test_the_value_systemd_did_not_take_is_offered_again  # corre en el trabajo root
+test_0112_tpm_una_lectura.OthersCloseItOnceTheGateIsDone.test_a_gate_that_says_nothing_has_its_time  # corre en el trabajo root
+test_0112_tpm_una_lectura.OthersCloseItOnceTheGateIsDone.test_a_tpm_that_does_not_answer_is_asked_again  # corre en el trabajo root
+test_0112_tpm_una_lectura.OthersCloseItOnceTheGateIsDone.test_it_waits_while_the_gate_has_still_to_read_it  # corre en el trabajo root
+test_0112_tpm_una_lectura.OthersCloseItOnceTheGateIsDone.test_the_doctor_closes_it_when_the_gate_is_done  # corre en el trabajo root
+test_0112_tpm_una_lectura.OthersCloseItOnceTheGateIsDone.test_with_nobody_to_read_it_it_is_closed_at_once  # corre en el trabajo root
+test_0112_tpm_una_lectura.TheEarlyUnitLeavesItToTheGate.test_systemd_that_does_not_answer_leaves_the_map_for_later  # corre en el trabajo root
+test_0112_tpm_una_lectura.TheEarlyUnitLeavesItToTheGate.test_what_the_unit_read_reaches_the_gate_when_the_tpm_stops_answering  # corre en el trabajo root
+test_0112_tpm_una_lectura.TheSetOfTheGateBeforeStillKeepsTheDiskHalf.test_a_set_that_was_left_behind_is_told  # corre en el trabajo root
+test_0112_tpm_una_lectura.TheSetOfTheGateBeforeStillKeepsTheDiskHalf.test_it_takes_over_as_soon_as_it_can  # corre en el trabajo root
+test_0112_tpm_una_lectura.WithTheProtectionOffTheDiskHalfOpensAgain.test_the_running_gate_says_it_advances_at_each_file  # corre en el trabajo root
+test_0112_tpm_una_lectura.WithTheProtectionOffTheDiskHalfOpensAgain.test_with_the_half_in_use_and_not_read_yet_it_is_asked_each_minute  # corre en el trabajo root
+test_013_bootclock.TheRealClock.test_a_half_the_gate_has_still_to_read_stays_open_and_is_changed_later  # corre en el trabajo root
+test_013_tpm_salidas.ATPMThatDoesNotAnswerChangesNothing.test_it_is_silent  # corre en el trabajo root
+test_013_tpm_salidas.ATPMThatDoesNotAnswerChangesNothing.test_the_chip_is_not_there_yet  # corre en el trabajo root
+test_013_tpm_salidas.ATPMThatDoesNotAnswerChangesNothing.test_without_a_chip_nor_a_record_there_is_nothing  # corre en el trabajo root
+test_013_tpm_salidas.AWipedOrChangedTPMHasAWayOut.test_it_rotates_again_with_what_does_not_open_any_more_still_there  # corre en el trabajo root
+test_013_tpm_salidas.AWipedOrChangedTPMHasAWayOut.test_what_else_the_gate_seals_starts_again_too  # corre en el trabajo root
+test_013_tpm_salidas.AWipedOrChangedTPMHasAWayOut.test_wiped  # corre en el trabajo root
+test_013_tpm_salidas.AWipedOrChangedTPMHasAWayOut.test_wiped_and_without_the_disk_half  # corre en el trabajo root
+test_013_tpm_salidas.AWipedOrChangedTPMHasAWayOut.test_without_the_disk_half  # corre en el trabajo root
+test_013_tpm_salidas.TheRelayOfTheSetWithTheTPMSilent.test_it_waits_for_the_next_round  # corre en el trabajo root
+test_013_tpmek.RealTpm.test_who_answers_for_the_chip  # corre en el trabajo root

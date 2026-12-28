@@ -19274,7 +19274,10 @@ def _try_restart(unit: str) -> int | None:
 
 def _restart_for_on(unit: str) -> bool:
     """`arx protect on`: reinicia `unit` con los drop-ins ya escritos y aún sin leer por systemd. Si algo se los hizo
-    leer entretanto, systemd niega el reinicio: se quitan, se reinicia y se vuelven a escribir. False si no acabó."""
+    leer entretanto, systemd niega el reinicio: se quitan, se reinicia y se vuelven a escribir. False si no acabó. La
+    que ya arrancó con la autoprotección puesta (systemd la volvió a arrancar después de encenderla) no se reinicia."""
+    if _started_protected(unit) is True:
+        return True
     rc = _try_restart(unit)
     if rc and stop_refused((unit,))[0] is True:
         remove_dropin()

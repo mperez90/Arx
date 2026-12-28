@@ -277,6 +277,9 @@ class SameBudgetAndSameWindow(Fixture):
         layer.feed([f1], [o1])
         f2, o2 = _pair("2" * 40)
         layer.feed([f2], [o2])
+        end = time.monotonic() + 5
+        while not self.asked and time.monotonic() < end:     # el hilo del primero, cuando le toque
+            time.sleep(0.01)
         time.sleep(0.05)
         self.assertEqual(len(self.asked), 1)         # el segundo no sale mientras la ventana lo diga
         self.assertEqual([o["fp"] for _, o in layer.queue], ["2" * 40])

@@ -214,6 +214,19 @@ class RenewedWhileStillOff(unittest.TestCase):
         self.assertEqual(self.turn_on(), 0)
         self.assertEqual(self.done, ["arx-gate.service", "on", "arx.service", "arx-gate.service", "reload"])
 
+    def test_the_one_that_started_again_by_itself_meanwhile_is_not_restarted_again(self):
+        run_cmd = self.run_cmd
+
+        def and_the_gate(argv, **kw):
+            out = run_cmd(argv, **kw)
+            if argv[-1] == "arx.service" and argv[1] == "try-restart":
+                self.procs["arx-gate.service"] = [self.procs["arx-gate.service"][0] + 10, 799]
+                self.started("arx-gate.service", True)
+            return out
+        with mock.patch.object(selfprotect.runcmd, "run", and_the_gate):
+            self.assertEqual(self.turn_on(), 0)
+        self.assertEqual(self.done, ["on", "arx.service", "reload"])
+
     def test_without_a_note_or_with_one_of_another_process_as_always(self):
         for note in (False, True):
             with self.subTest(note=note):

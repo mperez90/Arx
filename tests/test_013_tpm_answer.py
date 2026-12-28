@@ -1,11 +1,13 @@
 """0.1.3: una orden al TPM que no contesta tiene su plazo, y quien la da sigue con lo suyo (tpmseal._ask)."""
 from __future__ import annotations
 
+import contextlib
 import errno
 import os
 import socket
 import struct
 import sys
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -119,6 +121,27 @@ class Answer(unittest.TestCase):
             gate._giving_up["done"] = True
             selfprotect._advancing()
             self.assertEqual(len(said), 2)
+
+    def test_between_programs_only_the_thread_that_asked_is_called(self):
+        from arx.modules import bpflsm, ownprogs
+        called = []
+        self.addCleanup(bpflsm.between_loads, None)
+
+        def load():
+            with mock.patch.object(bpflsm, "_prog_load", lambda *a, **k: (7, "")), \
+                    mock.patch.dict(bpflsm._sealer, sec=None), \
+                    mock.patch.object(ownprogs, "loading", lambda: contextlib.nullcontext(lambda fd: None)):
+                bpflsm.prog_load(b"", 0, b"arx_x")
+        bpflsm.between_loads(lambda: called.append(threading.get_ident()))
+        load()
+        load()
+        t = threading.Thread(target=load)
+        t.start()
+        t.join(10)
+        self.assertEqual(called, [threading.get_ident()] * 2)
+        bpflsm.between_loads(None)
+        load()
+        self.assertEqual(len(called), 2)
 
 
 if __name__ == "__main__":

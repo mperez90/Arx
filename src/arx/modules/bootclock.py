@@ -172,6 +172,7 @@ def look(k, out: list) -> bool:
         return False
     had = clean(k.auth.get("boot_seen"))
     evs, keep = judge(had, now)
+    keep = clean(keep) or keep          # con la forma con la que se leerá: lo mismo no se guarda dos veces
     changed = keep != k.auth.get("boot_seen")
     k.auth["boot_seen"] = keep
     kinds = {e["action"] for e in evs}

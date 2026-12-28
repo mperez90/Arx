@@ -161,6 +161,19 @@ def _parse_dt(s: str | None):
         return None
 
 
+def _iso_when(at) -> str:
+    """El `at` de una línea del registro, siempre como fecha ISO: la que trae quien la escribe (también si la da en
+    segundos desde la época) o, si no es una fecha, la de ahora."""
+    if isinstance(at, str) and _parse_dt(at) is not None:
+        return at
+    if isinstance(at, (int, float)) and not isinstance(at, bool) and at > 1e9:
+        try:
+            return _iso(datetime.fromtimestamp(at, timezone.utc))
+        except (OverflowError, OSError, ValueError):
+            pass
+    return _iso(_now())
+
+
 def _incidents_path():
     return config.state_dir() / "incidents.jsonl"
 
@@ -215,7 +228,7 @@ def record(entry: dict, sealed_only: bool = False) -> dict:
     sellada ahora o nada (ni espera ni se escribe sin sellar)."""
     from arx.modules import logchain
 
-    entry = {"at": _iso(_now()), **{k: _without_secrets(v) for k, v in entry.items()}}
+    entry = {"at": _iso_when(entry.get("at")), **{k: _without_secrets(v) for k, v in entry.items() if k != "at"}}
     # W8: sellada y encadenada (logchain); si la cadena falla, el incidente se escribe igual y la siguiente lo ata; con
     # el disco lleno, espera en memoria y se escribe al volver el sitio (revisión 0.1.2, 04-A1)
     info = logchain.record(_incidents_path(), entry, **({"sealed_only": True} if sealed_only else {}))

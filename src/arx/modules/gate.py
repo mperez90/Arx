@@ -5385,6 +5385,9 @@ def _run_service(cfg: dict | None = None) -> int:
         # un TPM sin sesiones libres deja su estado por comprobar, no al gate sin latir. N1 de rev-integra: antes del
         # primer ready_tick (su keeper.sync también puede esperar al TPM)
         tpmseal.set_budget(LOOP_TPM_BUDGET_S, everywhere=True)   # N1: también los hilos que atienden peticiones
+        # una vuelta que crea o compara un conjunto carga decenas de programas: late entre uno y otro
+        beaten = [time.monotonic()]
+        _b.between_loads(lambda: beaten.__setitem__(0, selfprotect._advancing(beaten[0])))
         ready_tick()
         last_mark = last_ping = last_files = last_self = time.monotonic()
         cfg_sig, behind = _cfg_sig(), False
@@ -5513,6 +5516,7 @@ def _run_service(cfg: dict | None = None) -> int:
     except KeyboardInterrupt:
         pass
     finally:
+        _b.between_loads(None)
         _vigil["stop"].set()   # al parar, los hilos terminan a propósito: el vigilante ya no los cuenta como muertos
         g.stop.set()
         clock = g.stop_clock = StopClock()

@@ -242,6 +242,29 @@ def _held_by_set(ids: list[int], but: str | None) -> int | None:
     return None
 
 
+def _closed_by_set(but: str | None) -> str | None:
+    """El conjunto fijado y ocupado (que no sea `but`) cuyo gate aún no ha dicho que otros pueden poner programas de sysctl
+    (KNOB_OPEN_TO_ALL), si lo hay: hasta que lo diga o se vaya, ponerlos solo lo deja a los suyos."""
+    from arx.modules import selfprotect
+    for path in b.secret_sets():
+        if path == but:
+            continue
+        try:
+            fd = b.obj_get(os.path.join(path, "knobs"), b.BPF_F_RDONLY)
+        except OSError:
+            continue                                     # de una versión sin ese mapa
+        try:
+            raw = b._elem(b.BPF_MAP_LOOKUP_ELEM, fd, struct.pack("<I", b.KNOB_OPEN_TO_ALL), bytes(16))
+            if not struct.unpack_from("<I", raw or bytes(4))[0] and selfprotect._set_occupied(path):
+                return path
+        except OSError as e:
+            if e.errno != errno.ENOENT:                  # (un mapa de antes, sin esa entrada)
+                vitals.swallowed("sysctlguard._closed_by_set", e)
+        finally:
+            b._close_quiet(fd)
+    return None
+
+
 def sweep() -> None:
     """Al quitar Arx: los programas de sysctl de Arx que no lleva ningún conjunto ocupado dejan el cgroup."""
     from arx.modules import selfprotect
@@ -422,6 +445,11 @@ class SysctlGuard:
             self.held = _held_by_set(ids, getattr(new, "path", None))
             if self.held is not None:
                 self.state, self.why = "held", None
+                self._look(cg, ids)
+                return
+            closed = _closed_by_set(getattr(new, "path", None))
+            if closed is not None:           # ni probarlo: se mira otra vez en la vuelta siguiente
+                self.state, self.why = "error", f"{os.path.basename(closed)}: its gate has not opened it yet"
                 self._look(cg, ids)
                 return
             if new is not None:

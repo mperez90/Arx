@@ -909,6 +909,13 @@ def _was_loaded(aid: int, name: bytes, hook: int, ok: bool, variant: bytes) -> N
 
 
 loaded: set[int] = set()     # los ids de los programas que cargó este proceso (el núcleo no los repite)
+_between: dict = {"thread": None, "call": None}
+
+
+def between_loads(call) -> None:
+    """`call()` antes de cargar cada programa en el hilo que lo pide aquí (None: nada). Cargar uno tarda lo que el
+    verificador, y el bucle del gate puede cargar decenas en una sola vuelta."""
+    _between.update(thread=threading.get_ident() if call is not None else None, call=call)
 
 
 def prog_load(insns: bytes, attach_btf_id: int, name: bytes = b"arx_gate_tmpfs", flags: int = 0,
@@ -920,6 +927,9 @@ def prog_load(insns: bytes, attach_btf_id: int, name: bytes = b"arx_gate_tmpfs",
     que se está cargando; si el verificador lo rechaza (con su registro), queda sellado. `variant`: cuál de las formas del
     mismo programa es (sin algo que este núcleo no admite, con otra profundidad): cada una tiene su sello."""
     from arx.modules import ownprogs
+    call = _between["call"]
+    if call is not None and _between["thread"] == threading.get_ident():
+        call()
     sec, key = _sealer["sec"], None
     if sec is not None:
         key = prog_key(name, prog_type, attach_type, attach_btf_id, flags, variant)

@@ -345,6 +345,7 @@ class Kernel:
         self.flags: dict[int, int] = {}
         self.links: set[int] = set()              # los que van por enlace
         self.pins: dict[str, int] = {}
+        self.map_pins: dict[str, int] = {}          # mapa fijado → su descriptor
         self.closed: list[int] = []
         self.deny: dict[str, int] = {}
         self.keys = {"kernel/sysrq": "176", FTRACE.decode(): "1", JIT.decode(): "1"}
@@ -468,6 +469,8 @@ class Kernel:
         self.pins[path] = self.fds[fd]
 
     def obj_get(self, path, flags=0):
+        if path in self.map_pins:
+            return self.map_pins[path]
         if path not in self.pins:
             raise bpflsm.BpfError(errno.ENOENT, path)
         return self.prog_fd(self.pins[path])
@@ -780,6 +783,28 @@ class InTheRoot(Fake):
         self.sets["/sys/fs/bpf/arx-sec-7"] = False
         self.g.round(True, s)
         self.assertEqual((self.g.state, self.k.at[1]), ("on", [self.g.id]))
+
+    def test_while_the_gate_of_another_set_keeps_it_closed_it_waits(self):
+        path = "/sys/fs/bpf/arx-sec-7"
+        self.sets[path] = True
+        fd = self.k.map_pins[path + "/knobs"] = self.k.fd()
+        self.k.maps[fd] = {knob(bpflsm.KNOB_OPEN_TO_ALL): struct.pack("<IIQ", 0, 0, 0)}
+        for s in (None, self.set_()):
+            self.assertEqual(self.g.round(True, s), [])
+            self.assertEqual((self.g.state, self.k.at[1], self.g.fd), ("error", [], None))
+            self.assertIn("arx-sec-7", self.g.why)
+        self.assertEqual(self.k.log, [])                         # ni se intenta
+        self.k.maps[fd][knob(bpflsm.KNOB_OPEN_TO_ALL)] = struct.pack("<IIQ", 1, 0, 0)
+        self.g.round(True, s)                                    # en la vuelta siguiente, sin esperar
+        self.assertEqual((self.g.state, self.k.at[1]), ("on", [self.g.id]))
+
+    def test_a_closed_set_nobody_holds_does_not_count(self):
+        path = "/sys/fs/bpf/arx-sec-7"
+        self.sets[path] = False
+        fd = self.k.map_pins[path + "/knobs"] = self.k.fd()
+        self.k.maps[fd] = {knob(bpflsm.KNOB_OPEN_TO_ALL): struct.pack("<IIQ", 0, 0, 0)}
+        self.g.round()
+        self.assertEqual(self.g.state, "on")
 
     def test_the_set_it_takes_over_gets_todays_program(self):
         theirs = self.k.prog("arx_sysctl", "a0")

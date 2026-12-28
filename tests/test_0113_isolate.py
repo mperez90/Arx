@@ -6,6 +6,7 @@ import os
 os.environ["ARX_LANG"] = "es"
 
 import sys  # noqa: E402
+import threading  # noqa: E402
 import time  # noqa: E402
 import unittest  # noqa: E402
 from unittest import mock  # noqa: E402
@@ -15,6 +16,13 @@ sys.path.insert(0, os.path.dirname(__file__))
 
 from arx.modules import isolate, response, witness  # noqa: E402
 from test_030_witness import Base  # noqa: E402
+
+
+def _isolated():
+    """Espera a que acabe el hilo que aísla (sigue escribiendo en el directorio de la prueba)."""
+    for t in threading.enumerate():
+        if t.name == "arx-witness-isolate":
+            t.join(5)
 
 
 class FakeAPI:
@@ -136,6 +144,7 @@ class Isolation(Base):
                 if any("AISLADO" in t or "ISOLATED" in t for t in self.alerts):
                     break
                 time.sleep(0.05)
+            _isolated()
         self.assertEqual(done, [self.aid])
         self.assertTrue(any("AISLADO" in t or "ISOLATED" in t for t in self.alerts), self.alerts)
 
@@ -152,6 +161,7 @@ class Isolation(Base):
         text = '{"kind": "incident", "sev": "crit", "finding_kind": "rootkit_process", "detail": "x"}'
         with mock.patch.object(isolate, "isolate", lambda *a, **k: {"firewall": 1}):
             w._maybe_rootkit(Probe({"id": self.aid, "host": "h"}), text)
+            _isolated()
         self.assertEqual(seen, [True])
 
     def test_it_does_not_isolate_over_an_undo_left_halfway(self):

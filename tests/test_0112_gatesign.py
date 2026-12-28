@@ -682,6 +682,15 @@ class TheLogWaitsForTheGate(_Signed):
             rep = logchain.verify(self.path)
         self.assertTrue(rep["ok"], rep["problems"])
 
+    def test_the_date_of_a_line_is_always_iso(self):
+        for at, want in ((1798453272, "2026-12-28T10:21:12+00:00"), (1798453272.5, "2026-12-28T10:21:12"),
+                         ("2026-12-23T11:00:00+00:00", "2026-12-23T11:00:00+00:00")):
+            response.record({"at": at, "kind": "incident", "sev": "low", "n": 9})
+            self.assertTrue(self.incidents()[-1]["at"].startswith(want), self.incidents()[-1]["at"])
+        for at in (None, True, 3, "ayer", 1e300, float("nan")):
+            response.record({"at": at, "kind": "incident", "sev": "low", "n": 9})
+            self.assertIsNotNone(response._parse_dt(self.incidents()[-1]["at"]))
+
     def test_a_guardian_that_stops_while_the_gate_waits_loses_no_line(self):
         self.k.signer.starting = True
         for i in range(3):

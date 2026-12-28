@@ -172,6 +172,10 @@ fi
 
 # el LSM bpf, si no viene puesto, como lo dice arx doctor: la lista de ahora con él al final
 if ! vm 'tr , "\n" </sys/kernel/security/lsm | grep -qx bpf'; then
+  if [ "${ARX_CI_CONTAINERS:-}" = 1 ]; then
+    step "sin bpf en lsm=, lo que va por BPF_MODIFY_RETURN"
+    vm 'cd arx && sudo env ARX_TESTS_AS_ROOT=1 ARX_PRIVATE_TESTS=off ARX_TESTS_SKIPS=.github/skips/root.txt ARX_TESTS_RAN=/var/tmp/arx-ran-nolsm.txt /usr/bin/python3 scripts/run_tests.py -v -k "test_0112_nucleo_carga_root.TheEarlyGuardWithoutTheLsm.*"'
+  fi
   lsm=$(vm 'cd arx/src && python3 -c "from arx.modules import bpflsm as b; print(b.recommended_lsm(b.lsm_list()))"')
   echo "sin bpf en lsm=: se arranca con lsm=$lsm"
   if vm 'command -v update-grub >/dev/null'; then
@@ -247,4 +251,5 @@ args=$(printf '%q ' "$@")
 rc=0
 vm "cd arx || exit 1; sudo env ARX_TESTS_AS_ROOT=1 ARX_PRIVATE_TESTS=off ARX_TESTS_SKIPS=.github/skips/root.txt ARX_TESTS_RAN=/var/tmp/arx-ran.txt /usr/bin/python3 scripts/run_tests.py $args" || rc=$?
 vm 'sudo cat /var/tmp/arx-ran.txt' >"$work/ran.txt" || true     # qué corrió (scripts/ci_never_run.py)
+vm 'sudo cat /var/tmp/arx-ran-nolsm.txt 2>/dev/null' >>"$work/ran.txt" || true
 exit "$rc"

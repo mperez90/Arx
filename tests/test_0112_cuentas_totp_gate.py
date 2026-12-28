@@ -35,6 +35,11 @@ def disk_secrets():
 
 class _Held(_Gate):
     def setUp(self):
+        # sin conjunto en el núcleo, también como root en una máquina con BPF: el gate esperaría al de verdad. Las
+        # clases que prueban el conjunto ponen el suyo
+        p = mock.patch.object(bpflsm, "available", lambda *a, **k: (False, "test"))
+        p.start()
+        self.addCleanup(p.stop)
         super().setUp()
         selfprotect._gate_seen.clear()                 # lo que vio un guardián no lo hereda la prueba siguiente
         selfprotect._gate_seen.update(started=None, accounts=None, tainted=False, down=False)
