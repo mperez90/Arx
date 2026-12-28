@@ -153,6 +153,30 @@ class CutNeverShowsWhatTheWholeTextCovers(unittest.TestCase):
                     self.assertEqual(leaked, [], (n, text[n - 30:n + 30][:60], free))
 
 
+class APieceIsPartOfTheCoveredText(unittest.TestCase):
+    """`pieces`: se tapa el texto entero antes de partirlo, no se pierde nada y salen siempre los mismos trozos."""
+
+    def setUp(self):
+        _isolate(self)
+
+    def test_the_whole_text_is_covered_before_it_is_split(self):
+        from arx import redact
+        key = "AKIA" + "Q7RTY2WLMN4PXZ3K"
+        for before in range(60, 101):
+            got = redact.pieces("a" * before + " " + key + " fin\n" + "b" * 150, 100)
+            self.assertNotIn(key, "".join(got))
+            self.assertNotIn(key[-10:], "".join(got))
+            self.assertTrue(all(0 < len(p) <= 100 for p in got), got)
+
+    def test_nothing_is_lost_and_it_is_always_the_same(self):
+        from arx import redact
+        text = "\n".join(f"línea {i} con su texto" for i in range(80))
+        got = redact.pieces(text, 200)
+        self.assertEqual("\n".join(got), text)
+        self.assertEqual(got, redact.pieces(text, 200))
+        self.assertEqual(redact.pieces("corto", 200), ["corto"])
+
+
 class AKeyCutByOthersIsStillCovered(unittest.TestCase):
     """Lo que ya llegó cortado (auditd, journald, `comm`): un prefijo inconfundible al final con 6 o más detrás."""
 

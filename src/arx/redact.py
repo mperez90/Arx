@@ -1771,6 +1771,18 @@ def cut(text, n: int, free: bool = False, show: bool | str = False) -> str:
     return fsname.text_out(s)[:max(0, int(n))]
 
 
+def pieces(text, room: int) -> list[str]:
+    """Lo que sale entero en varios mensajes: se tapa todo (`scrub_free`) y después se parte en trozos de hasta `room`, por
+    líneas si se puede. El mismo texto da siempre los mismos trozos."""
+    from arx import fsname
+    left, room, out = fsname.text_out(scrub_free(str(text))), max(1, int(room)), []
+    while len(left) > room:
+        at = left.rfind("\n", max(1, room // 2), room + 1)
+        out.append(left[:at if at > 0 else room])
+        left = left[at + 1 if at > 0 else room:]
+    return [*out, left]
+
+
 def scrub_free(text):
     """`scrub` y además lo que parece una llave sin nombre, largo (blobs) o corto (`_loose`): para el
     texto libre que pudo escribir un atacante y va al modelo o al chat (02-H8). Acepta también listas y diccionarios (valores de un expediente). Un base64 de texto se

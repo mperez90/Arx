@@ -339,17 +339,6 @@ def _waiting_sent(texts: set, dropped: int, part: tuple | None = None) -> None:
         config.write_json(_waiting_path(), cur, soft=True)
 
 
-def _pieces(text: str, room: int) -> list[str]:
-    """`text` en trozos de hasta `room`, cortado por líneas si se puede."""
-    out = []
-    while len(text) > room:
-        at = text.rfind("\n", room // 2, room + 1)
-        cut = at if at > 0 else room
-        out.append(text[:cut])
-        text = text[cut + (at > 0):]
-    return [*out, text]
-
-
 PART_HEAD = 80     # lo que se deja en cada parte para su cabecera: el corte no depende de ella, y así no cambia
 
 
@@ -368,7 +357,7 @@ def _waiting_packs(items: list, dropped: int, room: int = 3600) -> list[tuple[st
             out.append((body, mine, None))
             body, mine = "", set()
         if len(one) > room:
-            parts = _pieces(e["text"], room - PART_HEAD)
+            parts = redact.pieces(e["text"], room - PART_HEAD)
             of, gone = len(parts), int(_num(e.get("part"))) if _num(e.get("of")) == len(parts) else 0
             out += [(f"{top} ({i}/{of})\n{p}", {e["text"]} if i == of else set(), None if i == of else (e["text"], i, of))
                     for i, p in enumerate(parts, 1) if i > gone or i == of]
