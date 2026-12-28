@@ -204,15 +204,16 @@ class Homes(execscript.Kept):
                 "uh_held": lambda off, fds: unitchain.held_program(off, fds, "bpf"),
                 "uh_heldr": lambda off, fds: unitchain.held_program(off, fds, "locked_down")}
 
-        def load(name: str, insns: bytes) -> int:
-            return self._keep(b.prog_load(insns, off["hooks"][unitchain.LSM[name]]["id"], b"arx_" + os.fsencode(name))[0])
+        def load(name: str, insns: bytes, variant: bytes = b"") -> int:
+            return self._keep(b.prog_load(insns, off["hooks"][unitchain.LSM[name]]["id"], b"arx_" + os.fsencode(name),
+                                          variant=variant)[0])
         for name, program in make.items():
             try:
                 fd = load(name, program(off, fds))
             except b.BpfError:
                 if name != "uh_map":
                     raise
-                fd = load(name, unitchain.map_program(off, fds, path=False))        # sin bpf_d_path ahí (antes de Linux 5.11)
+                fd = load(name, unitchain.map_program(off, fds, path=False), b"nopath")   # sin bpf_d_path (Linux < 5.11)
             links[name] = self._keep(b.attach(fd))
         self._trace(links, [("uh_moved", "cgroup_attach_task", unitchain.moved_program(off, fds))])
 

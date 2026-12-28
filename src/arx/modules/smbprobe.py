@@ -1025,7 +1025,7 @@ def _attach(pid: int, rc: int) -> bool:
         for user, kern in ((HELPER_PROBE_READ_USER, HELPER_PROBE_READ_KERNEL), (HELPER_PROBE_READ, HELPER_PROBE_READ)):
             try:
                 return bpflsm.prog_load(build(user, kern), 0, name, 0, prog_type=BPF_PROG_TYPE_KPROBE,
-                                        attach_type=0)[0]
+                                        attach_type=0, variant=b"" if user != kern else b"probe_read")[0]
             except bpflsm.BpfError as e:
                 err = e
         raise err
