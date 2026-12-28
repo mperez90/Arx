@@ -3194,6 +3194,7 @@ def sec_mount_program(off: dict, m: dict) -> bytes:
 EXIT_VALUE, EXIT_CLAIMED, EXIT_GUARD = 1, 2, 3
 EXIT_LEN, EXIT_GUARDS = 32, 8               # tantos guardianes como caben en `who`
 EXIT_CMD = 0x41525845
+EXIT_DONE = 115                            # lo que contesta al admitirlo: EINPROGRESS con el número de Linux, no el de esta máquina
 EXIT_ASK = struct.Struct("<II32s32s")      # el id de `who` del conjunto, 0, el valor que hay y el que queda en su lugar
 EXIT_AT = -236                             # la clave que miran los programas, en la pila: [r10-236, r10-200)
 
@@ -3212,7 +3213,7 @@ def sec_claim_program(off: dict, m: dict) -> bytes:
     """bpf(EXIT_CMD): un proceso de la unidad del gate, recién arrancado por systemd, presenta el valor de salida de este
     conjunto (EXIT_ASK lo nombra por el id de su `who`). Si está ocupado y ningún registrado vive, el valor se quita de
     `exit` (borrarlo es compararlo entero, y solo le sale a uno), queda el siguiente en su lugar y su clave en
-    {EXIT_CLAIMED}: sec_map_program ya le da los mapas. Contesta EINPROGRESS (hecho), EBUSY (vive alguien) o EPERM; las
+    {EXIT_CLAIMED}: sec_map_program ya le da los mapas. Contesta EXIT_DONE (hecho), EBUSY (vive alguien) o EPERM; las
     demás órdenes, y las de otro conjunto, siguen."""
     from arx.modules import coreguard
     if m.get("exit") is None or m.get("lead") is None or m.get("gone") is None:
@@ -3264,7 +3265,7 @@ def sec_claim_program(off: dict, m: dict) -> bytes:
         *_exit_key(EXIT_CLAIMED),
         ld_map_fd(1, m["exit"]), mov_reg(2, 10), add_imm(2, EXIT_AT), mov_reg(3, 10), add_imm(3, -16),
         mov_imm(4, BPF_ANY), call(HELPER_MAP_UPDATE),
-        mov_imm(0, -errno.EINPROGRESS), exit_(),
+        mov_imm(0, -EXIT_DONE), exit_(),
         "busy", mov_imm(0, -errno.EBUSY), exit_(),
         "refuse",
         *_sec_tail(m["tries"]),
@@ -3272,7 +3273,7 @@ def sec_claim_program(off: dict, m: dict) -> bytes:
 
 
 def exit_claim(who_id: int, value: bytes, following: bytes) -> int:
-    """Presenta el valor de salida al núcleo. Devuelve el errno: EINPROGRESS si lo admitió (sec_claim_program)."""
+    """Presenta el valor de salida al núcleo. Devuelve el errno: EXIT_DONE si lo admitió (sec_claim_program)."""
     try:
         _sys(EXIT_CMD, EXIT_ASK.pack(int(who_id), 0, bytes(value), bytes(following)))
     except OSError as e:
@@ -5832,7 +5833,7 @@ class SecretGuard:
     def claim(cls, path: str, value: bytes, following: bytes, me: tuple[int, int],
               btf_path: str = BTF_PATH) -> tuple[int, "SecretGuard | None"]:
         """Presenta el valor de salida del conjunto `path` y, si el núcleo lo admite, registra a `me` (tgid, comienzo en
-        ticks) como su gate. (errno, conjunto): EINPROGRESS con el conjunto adoptado; con otro, None. EINPROGRESS y None: lo
+        ticks) como su gate. (errno, conjunto): EXIT_DONE con el conjunto adoptado; con otro, None. EXIT_DONE y None: lo
         admitió, pero algo falló al adoptarlo y `me` ya no consta (unclaim, withdraw). Lo que lanza un OSError es anterior a
         presentarlo."""
         fd = obj_get(os.path.join(path, "who"), BPF_F_RDONLY)
@@ -5840,7 +5841,7 @@ class SecretGuard:
             code = exit_claim(map_info(fd)["id"], value, following)
         finally:
             os.close(fd)
-        if code != errno.EINPROGRESS:
+        if code != EXIT_DONE:
             return code, None
         g = None
         try:

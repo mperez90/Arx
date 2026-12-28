@@ -170,7 +170,7 @@ def recover(keeper, req: dict, pid) -> dict:
 
 
 def _take(keeper, path: str, values: list, doc: dict, boot: str) -> dict:
-    from arx.modules import selfprotect
+    from arx.modules import bpflsm, selfprotect
     name, following = os.path.basename(path), secrets.token_bytes(setexit.VALUE_LEN)
     with keeper.state_lock:
         if keeper.sec is not None:
@@ -198,7 +198,7 @@ def _take(keeper, path: str, values: list, doc: dict, boot: str) -> dict:
             vitals.counted("setrecover.recover", e)
             why = f"{type(e).__name__}: {str(e)[:80]}"
         if guard is None:
-            if why is None and code == errno.EINPROGRESS:      # admitido: el que vale ya es el siguiente, y está en el fichero
+            if why is None and code == bpflsm.EXIT_DONE:   # admitido: el que vale ya es el siguiente, y está en el fichero
                 return {"ok": False, "why": "admitted, not adopted"}
             _back(doc)
             return {"ok": False, "why": why or ("held" if code == errno.EBUSY else "value" if code == errno.EPERM else

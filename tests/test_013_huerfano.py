@@ -95,7 +95,7 @@ class Kernel:
         if value not in self.values:
             return errno.EPERM, None
         self.values, self.held = {following}, True
-        return errno.EINPROGRESS, Sec(self)
+        return bpflsm.EXIT_DONE, Sec(self)
 
 
 class Sec:
@@ -448,7 +448,7 @@ class TheMaps(unittest.TestCase):
         if self.maps["who"]:
             return errno.EBUSY
         self.maps["exit"][bpflsm.exit_key(bpflsm.EXIT_CLAIMED)] = bpflsm.who_key(self.ME[0], bpflsm.ROLE_GATE, self.ME[1])
-        return errno.EINPROGRESS
+        return bpflsm.EXIT_DONE
 
     def adopt(self, path, ids, _btf=None):
         self.hit("adopt")
@@ -464,20 +464,20 @@ class TheMaps(unittest.TestCase):
     def test_admitted_and_registered(self):
         code, g = self.claim()
         self.assertEqual((code, set(self.maps["who"])),
-                         (errno.EINPROGRESS, {bpflsm.who_key(self.ME[0], bpflsm.ROLE_GATE, self.ME[1])}))
+                         (bpflsm.EXIT_DONE, {bpflsm.who_key(self.ME[0], bpflsm.ROLE_GATE, self.ME[1])}))
         self.assertEqual((len(self.maps["lead"]), self.maps["exit"]), (1, {}))
         g.withdraw(self.ME)
         self.assertEqual((self.maps["who"], self.maps["lead"], self.maps["exit"]), ({}, {}, {}))
-        self.assertEqual(self.claim()[0], errno.EINPROGRESS)
+        self.assertEqual(self.claim()[0], bpflsm.EXIT_DONE)
 
     def test_what_fails_after_it_is_admitted_leaves_nobody_registered(self):
         for what in ("adopt", "get lead", "update who", "update lead"):
             with self.subTest(what=what):
                 self.faults[what] = 1
-                self.assertEqual(self.claim(), (errno.EINPROGRESS, None))
+                self.assertEqual(self.claim(), (bpflsm.EXIT_DONE, None))
                 self.assertEqual((self.maps["who"], self.maps["lead"], self.maps["exit"]), ({}, {}, {}))
                 code, g = self.claim()
-                self.assertEqual((code, g is not None), (errno.EINPROGRESS, True))
+                self.assertEqual((code, g is not None), (bpflsm.EXIT_DONE, True))
                 g.withdraw(self.ME)
 
     def test_what_fails_before_it_is_presented_is_an_error(self):
