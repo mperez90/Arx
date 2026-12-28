@@ -20,6 +20,7 @@ from __future__ import annotations
 import functools
 import glob
 import hashlib
+import itertools
 import os
 import re
 import select
@@ -147,6 +148,8 @@ class Programs:
         self.stepped = 0                              # cuándo se cambió la hora por última vez (ns, monotónico)
         self.stop_ev = threading.Event()
         self.thread: threading.Thread | None = None
+        self.stuck = 0                                # el nudo que no se pudo decidir en la última vuelta de `judge`
+        self.behind: dict[int, set[int]] = {}         # nudo sin decidir → los que salieron de él y esperan a que se decida
 
     # ── lo que piden los demás ──
     def told(self, accepted, images, coming) -> None:
@@ -341,14 +344,26 @@ class Programs:
             self._look(n)
 
     def _look(self, n: int) -> None:
-        _at, tries = self.queue.pop(n)
+        _at, tries = self.queue.pop(n, (0.0, 0))
         if self.judge(n) is None:
+            if self.stuck != n:                       # falta uno de más arriba: se decide él, una vez, y no cada uno de los suyos
+                self.behind.setdefault(self.stuck, set()).add(n)
+                self.queue.setdefault(self.stuck, (time.monotonic() + FIRST_AGAIN_S, 1))
+                return
             self.queue[n] = (time.monotonic() + min(AGAIN_S, FIRST_AGAIN_S * 2 ** tries), min(tries + 1, TRIES_MAX))
+
+    def _decided(self, n: int) -> None:
+        """Ya no hay que mirarlo; los que esperaban por él, sí."""
+        self.queue.pop(n, None)
+        now = time.monotonic()
+        for one in self.behind.pop(n, ()):
+            self.queue.setdefault(one, (now, 0))
 
     def _again(self) -> None:
         """Ha llegado algo nuevo del guardián: lo que se negó por no estar aceptado se vuelve a juzgar cuando lo pida."""
         now = time.monotonic()
-        self.queue = {n: (now, 0) for n in self.queue}
+        self.queue = {n: (now, 0) for n in [*self.queue, *itertools.chain.from_iterable(self.behind.values())]}
+        self.behind = {}
         self.homes.unrule()
 
     def _spread(self) -> None:
@@ -414,7 +429,12 @@ class Programs:
         gone = [n for n in self.homes.nodes() if n not in used and n not in parents and n < recent]
         self.homes.forget_nodes(gone)
         for n in gone:
+            self._decided(n)
+        for n in gone:
             self.queue.pop(n, None)
+        there = set(self.homes.nodes())
+        self.behind = {n: left for n, them in self.behind.items() if (left := them & there)}
+        self.queue = {n: v for n, v in self.queue.items() if n >= unitchain.SEEDED_MAX or n in self.behind}
         self.homes.forget_nodes([n for n in self.homes.settled_ids() if n not in used and n not in parents and n < recent], True)
         self.homes.unrule(every=False)
         self._mark()
@@ -549,6 +569,7 @@ class Programs:
                 break
             if at < unitchain.SEEDED_MAX:
                 if (base := self._seeded(at, pid)) is None:
+                    self.stuck = at
                     return None
                 break
             rec = self.homes.node(at)
@@ -561,6 +582,7 @@ class Programs:
             if base is None or base.ok:
                 got = self._own(n, rec, pid)
                 if got is None:
+                    self.stuck = n
                     return None
             else:
                 got = base                            # lo que salió de uno que no vale, tampoco
@@ -568,7 +590,7 @@ class Programs:
             if len(self.final) >= FINAL_MAX:
                 self.final.pop(next(iter(self.final)))
             self.final[n] = base = got
-            self.queue.pop(n, None)
+            self._decided(n)
         return base or Verdict(True)
 
     def _seeded(self, at: int, pid: int | None) -> Verdict | None:
@@ -579,7 +601,7 @@ class Programs:
         got = box if isinstance(box, Verdict) else Verdict(True)
         self.homes.settle(at, got.ok, got.by if got.ok else CODES.index(got.code), got.path)
         self.final[at] = got
-        self.queue.pop(at, None)
+        self._decided(at)
         return got
 
     def _final(self, n: int) -> Verdict | None:

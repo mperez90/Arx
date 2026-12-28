@@ -621,6 +621,103 @@ class TheThread(_Case):
         self.assertEqual((self.resumed, self.h.until), ([7], 0))
 
 
+class Behind(_Case):
+    """Lo que sale de un programa sin decidir espera a que se decida ese, y no lo pregunta cada uno."""
+
+    def setUp(self):
+        super().setUp()
+        self.known, self.looked = set(), []
+
+        def own(n, rec, pid):
+            self.looked.append(n)
+            return up.Verdict(True) if n in self.known else None
+        patch = mock.patch.object(self.p, "_own", own)
+        patch.start()
+        self.addCleanup(patch.stop)
+        self.first = self.node(NODE, "/opt/a")
+        self.kids = [self.node(NODE + i, "/usr/bin/b", parent=NODE) for i in range(1, 6)]
+        self.p._sweep()
+
+    def look(self):
+        """Una vuelta entera, toque ya o no."""
+        self.looked.clear()
+        for n in sorted(self.p.queue):
+            self.p._look(n)
+        return list(self.looked)
+
+    def test_they_ask_once_and_then_only_the_first_one_does(self):
+        self.look()
+        self.assertEqual((set(self.p.queue), self.p.behind), ({NODE}, {NODE: set(self.kids)}))
+        for _ in range(3):
+            self.assertEqual(self.look(), [NODE])
+
+    def test_the_wait_of_the_first_one_still_grows(self):
+        self.look()
+        for _ in range(up.TRIES_MAX + 1):
+            self.look()
+        left = self.p.queue[NODE][0] - time.monotonic()
+        self.assertGreater(left, up.AGAIN_S / 2)
+        late = self.node(NODE + 9, "/usr/bin/c", parent=NODE)
+        self.p.queue[late] = (0.0, 0)
+        self.p._look(late)                        # uno nuevo no la acorta
+        self.assertGreater(self.p.queue[NODE][0] - time.monotonic(), up.AGAIN_S / 2)
+        self.assertIn(late, self.p.behind[NODE])
+
+    def test_when_it_is_decided_the_others_are_at_once(self):
+        self.look()
+        self.known = {NODE, *self.kids}
+        self.look()
+        self.assertEqual((set(self.p.queue), self.p.behind), (set(self.kids), {}))
+        self.assertLessEqual(max(at for at, _n in self.p.queue.values()), time.monotonic())
+        self.assertEqual(self.look(), self.kids)
+        self.assertEqual((self.p.queue, set(self.h.usettled)), ({}, {NODE, *self.kids}))
+
+    def test_a_middle_one_becomes_the_one_waited_for(self):
+        leaf = self.node(NODE + 7, "/usr/bin/c", parent=self.kids[0])
+        self.p.queue[leaf] = (0.0, 0)
+        self.look()
+        self.assertIn(leaf, self.p.behind[NODE])
+        self.known = {NODE}
+        self.look()
+        self.look()
+        self.assertEqual((self.p.behind, set(self.p.queue)), ({self.kids[0]: {leaf}}, set(self.kids)))
+
+    def test_who_asks_does_not_wait_for_the_turn(self):
+        self.look()
+        self.known = {NODE, *self.kids}
+        self.assertTrue(self.p.judge(self.kids[0]).ok)
+        self.assertEqual((self.p.behind, set(self.p.queue)), ({}, set(self.kids[1:])))
+
+    def test_news_from_the_guardian_wake_them_all(self):
+        self.look()
+        self.p._again()
+        self.assertEqual((set(self.p.queue), self.p.behind), ({NODE, *self.kids}, {}))
+
+    def test_those_that_ended_are_forgotten(self):
+        self.look()
+        self.proc(7, self.kids[1])
+        for since, want in ((10 ** 9, set(self.kids)), (10 ** 15, {self.kids[1]})):
+            with mock.patch.object(up.time, "monotonic_ns", lambda: NODE + since):
+                self.p._round()
+            self.assertEqual((self.p.behind, set(self.p.queue)), ({NODE: want}, {NODE}))
+        self.h.procs.clear()
+        with mock.patch.object(up.time, "monotonic_ns", lambda: NODE + 10 ** 15):
+            self.p._round()
+        self.assertEqual((self.p.behind, self.p.queue, self.h.unodes), ({}, {}, {}))
+
+    def test_a_container_that_was_running_is_asked_only_while_someone_waits(self):
+        with mock.patch.object(self.p, "_box", lambda rec, pid=None: None):
+            one = self.node(NODE + 8, "/usr/bin/c", parent=BOX)
+            self.p.queue = {one: (0.0, 0)}
+            self.look()
+            self.assertEqual((set(self.p.queue), self.p.behind), ({BOX}, {BOX: {one}}))
+            self.assertEqual(self.look(), [])
+            self.assertEqual(set(self.p.queue), {BOX})
+            self.h.unodes.pop(one)
+            self.p._round()
+        self.assertEqual((self.p.queue, self.p.behind), ({}, {}))
+
+
 class LetGo(unittest.TestCase):
     """Sin gate: quien esperaba sigue."""
 
