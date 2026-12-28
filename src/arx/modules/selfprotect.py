@@ -3632,19 +3632,24 @@ def cg_mount_points() -> dict[int, int]:
     return out
 
 
-def mount_namespaces(procs: dict[int, int]) -> list[int]:
+def mount_namespaces(procs: dict[int, int]) -> dict[int, int]:
     """Los espacios de montajes desde los que se mira: el de pid 1 y los de los procesos principales de Arx (el
-    guardián, el gate, el vigía del DNS: sus unidades lo tienen propio y les llega lo del de pid 1 por propagación)."""
+    guardián, el gate, el vigía del DNS: sus unidades lo tienen propio y les llega lo del de pid 1 por propagación).
+    Número → descriptor abierto, que cierra quien llama: el núcleo da a un espacio nuevo el número libre más bajo, así
+    que el de uno que se fue pasa enseguida a otro programa; con el descriptor abierto, no."""
     from arx.modules import bpflsm
-    out: list[int] = []
+    out: dict[int, int] = {}
     for pid in [1, *(p for p, role in procs.items() if role in (bpflsm.ROLE_GUARD, bpflsm.ROLE_GATE,
                                                                  bpflsm.ROLE_WATCH))]:
         try:
-            ino = os.stat(f"/proc/{int(pid)}/ns/mnt").st_ino
+            fd = os.open(f"/proc/{int(pid)}/ns/mnt", os.O_RDONLY | os.O_CLOEXEC)
         except (OSError, ValueError):
             continue
-        if ino not in out:
-            out.append(ino)
+        ino = os.fstat(fd).st_ino
+        if ino in out:
+            os.close(fd)
+        else:
+            out[ino] = fd
     return out
 
 
@@ -5100,6 +5105,7 @@ class Keeper:
         if self.sec is None:
             self._establish_secrets()
         if self.sec is None:
+            self._see_orphans()
             return
         if str(getattr(self, "sec_state", "") or "").startswith("unpinned") and not getattr(self.sec, "pinned", True):
             self._repin()
@@ -5140,9 +5146,26 @@ class Keeper:
                 vitals.counted("selfprotect.Keeper._sync_set", _err)
         if self.totp_wait:
             self._load_held()
+        self._see_orphans()
         self._kernel_record()                  # tmpleak5: un episodio de antes de tener conjunto
         if getattr(self, "_kernel_due", False):
             self._kernel_settle()
+
+    def _see_orphans(self) -> None:
+        """Esperando un conjunto: los de Arx que nadie vivo sujeta (secrets_orphaned), para arx doctor y arx protect status.
+        Lo mira el gate, que puede comparar sus programas; desde una sesión, eso pide la ventana. None: no espera."""
+        waits = self.totp_wait and getattr(self, "totp_wait_why", None) not in ("tpm", "sealed") or \
+            self.sec is None and str(getattr(self, "sec_state", "") or "").startswith("waiting")
+        if not waits:
+            self.orphaned = None
+        elif self.__dict__.get("orphaned") is None or time.monotonic() >= self.__dict__.get("_orphans_next", 0.0):
+            self.orphaned = secrets_orphaned()
+            self._orphans_next = time.monotonic() + ORPHANS_EVERY_S
+
+    def _orphans_told(self) -> list[str] | None:
+        """Lo que vio _see_orphans, mientras lo siga mirando: con la autoprotección apagada ya no lo hace."""
+        fresh = time.monotonic() < self.__dict__.get("_orphans_next", 0.0) + 2 * ORPHANS_EVERY_S
+        return self.__dict__.get("orphaned") if fresh else None
 
     @staticmethod
     def _mark_made(sec) -> None:
@@ -6754,7 +6777,15 @@ class Keeper:
         self.sg.protect_files(files, keep=keep, core=_cgfiles_view.get("core") or ())
         self._cgview_event(keep)
         if getattr(self.sg, "mounts_guarded", None):
-            self.sg.protect_mounts(cg_mount_points(), mount_namespaces(procs))
+            spaces = mount_namespaces(procs)
+            held = self.__dict__.get("_mntns_held") or {}
+            try:
+                self.sg.protect_mounts(cg_mount_points(), list(spaces))
+                self._mntns_held, spaces = spaces, held       # los de antes, cerrados cuando ya no están en el mapa
+            finally:
+                for fd in spaces.values():
+                    with contextlib.suppress(OSError):
+                        os.close(fd)
 
     def _cgview_event(self, keep: bool, now: float | None = None) -> None:
         """cgvista (M1): una vista del árbol de cgroups que no se puede comprobar, o sin el directorio de una unidad de
@@ -10687,6 +10718,7 @@ class Keeper:
                      "keys_full": getattr(getattr(self, "signer", None), "full", None),
                      "left_gate_tries": int(getattr(self, "left_gate_tries", 0) or 0),
                      "left_guard_tries": int(getattr(self, "left_guard_tries", 0) or 0),
+                     "orphaned": self._orphans_told(),
                      # el proxy de la configuración que avala este gate (keep_units reconoce así el drop-in de Arx)
                      "proxy": ((self.cfg.get("network") or {}).get("proxy") if isinstance(self.cfg, dict) else None),
                      # M1: los servidores de salida del sistema que Arx nunca corta, y la siembra única
@@ -18525,7 +18557,7 @@ def run(args) -> int:
             print(line)
         if gst.get("totp_held") or gst.get("totp_wait"):
             # verificación de 0c8abc4, puntos 2 y 4: lo que es verdad, también con la autoprotección apagada
-            if gst.get("totp_wait") and gst.get("totp_wait_why") not in ("tpm", "sealed") and secrets_orphaned():
+            if gst.get("totp_wait") and gst.get("totp_wait_why") not in ("tpm", "sealed") and orphaned_seen(gst):
                 print(tr("  code secrets   guarded in the kernel for a gate that is gone and nobody can hand them over: "
                          "no account code can be checked. Way out: restart the server (keeps every code), or each "
                          "account makes its code again:  sudo arx account recover <name>"))
@@ -19320,6 +19352,9 @@ def _set_holder(path: str) -> str:
     return next((v for v in ("arx", "unknown", "other") if v in seen), "none")
 
 
+ORPHANS_EVERY_S = 10.0          # con el gate esperando, cada cuánto mira si alguien vivo sujeta el conjunto
+
+
 def secrets_orphaned() -> list[str]:
     """pinroot (lab), para arx doctor: los conjuntos de Arx ocupados que nadie vivo sujeta, si no hay otro de Arx que
     sujete vivo el guardián o el relevo (o del que systemd no dice ahora quién lo sujeta): con el gate esperando, nadie
@@ -19333,6 +19368,13 @@ def secrets_orphaned() -> list[str]:
     if any(v in ("arx", "unknown") for v in holder.values()):
         return []
     return [p for p, v in holder.items() if v == "none"]
+
+
+def orphaned_seen(gst: dict) -> list[str]:
+    """secrets_orphaned según el gate (su estado), que es quien puede mirarlo; si no lo dice (uno de antes, o con la
+    autoprotección apagada), mirado aquí."""
+    got = gst.get("orphaned")
+    return [str(p) for p in got] if isinstance(got, list) else secrets_orphaned()
 
 
 def _set_held_by_arx(path: str) -> bool:
