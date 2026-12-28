@@ -107,6 +107,7 @@ REVIEWED = {
     "modules.selfprotect:_mains_seen": STATE,
     "modules.selfprotect:_memory": STATE,
     "modules.selfprotect:_probe_pids": STATE,
+    "modules.selfprotect:_relays_seen": STATE,
     "modules.selfprotect:_unit_cache": KEYED,
     "modules.sensors:_audit_seen": STATE,
     "modules.sensors:_cpu_seen": STATE,

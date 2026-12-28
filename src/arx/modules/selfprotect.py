@@ -11427,6 +11427,22 @@ class Keeper:
                 out[pid] = ticks
         return out
 
+    def _relay_tried(self, a: dict) -> bool:
+        """¿Es del relevo comprobado de una actualización, sobre los ficheros o el TPM de Arx? El gate nuevo pone su guarda
+        antes de que le pase el conjunto, y en ella ese relevo no está: se cuenta sin aviso, hasta RELAY_QUIET."""
+        from arx.modules import bpflsm
+        if a["sig"] not in (bpflsm.SECRET_MARK, bpflsm.ARXFILE_MARK, bpflsm_dev_mark()) or a.get("uid") not in (0, None):
+            return False
+        who = _known_relay(a["sender"])
+        if who is None:
+            return False
+        quiet, n = self.__dict__.setdefault("_relay_quiet", {}), int(a.get("n") or 1)
+        if quiet.get(who, 0) + n > RELAY_QUIET:
+            return False
+        quiet[who] = quiet.get(who, 0) + n
+        self.relay_tries = int(getattr(self, "relay_tries", 0) or 0) + n
+        return True
+
     def _core_told(self, a: dict, guard: int | None) -> bool:
         """¿Se dice ese intento de coreguard? Lo del propio Arx mientras se registra, no; y lo que se dejó pasar, solo si
         aún no estaba modguard para apuntarlo (el gate se reiniciaba) o, si es un programa de BPF o una sonda de un contenedor,
@@ -11463,7 +11479,7 @@ class Keeper:
             soft = not getattr(self.sg, "tpm_strict", True)
             for a in got:
                 limit = self._limit_tried(a)
-                if limit == "":
+                if limit == "" or self._relay_tried(a):
                     continue
                 if a["sig"] in secretreads.MARKS:
                     tried.append(a)
@@ -11525,6 +11541,8 @@ class Keeper:
                     # lab de canales: lo negado mientras el relevo sujetaba el conjunto, sobre un fichero de su cgroup
                     # (gaterelay.guard_cgroup los pone en «files»): no es leer los secretos sino tocar su cgroup
                     a = {**a, "sig": bpflsm.CG_MARK, "relay_cg": True}
+                if self._relay_tried(a):
+                    continue
                 if a["sig"] in secretreads.MARKS:
                     tried.append(a)
                     continue
@@ -12308,6 +12326,7 @@ class Keeper:
                      # gatesign: el conjunto de este arranque sin sitio para una llave que firma (hasta reiniciar)
                      "keys_full": getattr(getattr(self, "signer", None), "full", None),
                      "left_gate_tries": int(getattr(self, "left_gate_tries", 0) or 0),
+                     "relay_tries": int(getattr(self, "relay_tries", 0) or 0),
                      "left_guard_tries": int(getattr(self, "left_guard_tries", 0) or 0),
                      # el proxy de la configuración que avala este gate (keep_units reconoce así el drop-in de Arx)
                      "proxy": (proxies := self.vouched_proxies())[0], "proxies": proxies,
@@ -18708,6 +18727,8 @@ MEND_WAIT_MAX_S = 3600.0         # …doblándose hasta una hora
 PENDING_MAX_S = 120.0      # el gate sin el secreto del código de una cuenta: «aún no lo tengo» como mucho esto
 GATE_LEFT_S = 120.0        # lo que el gate anterior intente ya sin registro al irse, suyo durante esto…
 GATE_LEFT_QUIET = 8        # …y hasta tantas veces por gate; por encima, el aviso de siempre
+RELAY_QUIET = 200          # el relevo de una actualización (el programa de antes, que comprueba cada 10 s al gate nuevo y
+#                            aún no es de los suyos): lo que intente, hasta tantas veces; por encima, el aviso de siempre
 AUTH_RECHECK_S = 10.0      # A1: el estado del gate que no se pudo comprobar al arrancar, otra vez cada 10 s (con el TPM
 #                            que no contesta, tpmseal no le vuelve a preguntar en BUSY_TTL_S: lo de en medio no espera)
 AUTH_HANDOVER_S = 60.0     # U2: lo que se espera el conjunto que le deja leer tpm-auth.key antes de decir que no se
@@ -22855,7 +22876,16 @@ def probe_outsider(path: str) -> str | None:
     return _probe_cache.get((path, who_ino), probe, None)
 
 
+_relays_seen: dict = {}     # {(pid, comienzo): cuándo} de los relevos comprobados (_is_relay)
+RELAYS_KEPT = 4
+
+
 def relay_sender(pid, path: str) -> bool:
+    """¿Quien habla con el gate es el relevo de ese conjunto? (_is_relay), y es él quien habla (V1, peerid)."""
+    return _is_relay(pid, path) and _peer_ok(pid)
+
+
+def _is_relay(pid, path: str) -> bool:
     """¿Quien pide al gate que adopte el conjunto es el relevo? (revisión gatepin, H1): el proceso principal de su
     unidad según systemd, con el programa de Arx y «relay» en sus argumentos, y registrado como relevo en el «who» de
     ese conjunto. Estar en su cgroup no basta (cualquiera crea una unidad con ese nombre: lo que se comprueba después es
@@ -22881,12 +22911,28 @@ def relay_sender(pid, path: str) -> bool:
     except OSError:
         return False
     try:
-        return bpflsm._elem(bpflsm.BPF_MAP_LOOKUP_ELEM, fd, bpflsm.who_key(pid, bpflsm.ROLE_RELAY, st[1]),
-                            b"\0" * 4) is not None and _peer_ok(pid)     # V1 (peerid): y es él quien habla
+        if bpflsm._elem(bpflsm.BPF_MAP_LOOKUP_ELEM, fd, bpflsm.who_key(pid, bpflsm.ROLE_RELAY, st[1]), b"\0" * 4) is None:
+            return False
     except OSError:
         return False
     finally:
         os.close(fd)
+    _relays_seen[(pid, st[1])] = _boot_clock()
+    while len(_relays_seen) > RELAYS_KEPT:
+        _relays_seen.pop(next(iter(_relays_seen)), None)
+    return True
+
+
+def _known_relay(pid) -> tuple | None:
+    """El relevo comprobado que es ese proceso, (pid, comienzo): lo es ahora (_is_relay, en un conjunto de Arx) o lo fue
+    hace menos de GATE_LEFT_S y no hay otro proceso con ese pid. None si no."""
+    st, now = _stat(pid), _boot_clock()
+    for key, at in list(_relays_seen.items()):
+        if key[0] == pid and 0 <= now - at < GATE_LEFT_S and (st is None or st[1] == key[1]):
+            return key
+    if st is None or _systemd_main(RELAY_UNIT) != pid:
+        return None
+    return (pid, st[1]) if any(_is_relay(pid, p) for p in _arx_sets(_secret_sets_quiet())) else None
 
 
 def _relay_holding() -> dict | None:

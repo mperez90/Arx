@@ -1162,7 +1162,8 @@ class TheGateTakesItFromTheRelay(unittest.TestCase):
     def test_only_the_main_process_of_the_relay_unit_registered_in_that_set(self):
         reg, other, asked = {bpflsm.who_key(5150, bpflsm.ROLE_RELAY, 3)}, [None], []
         order = [("/usr/bin/env", "python3", "-I", "/usr/lib/arx/arx.pyz", "gate", "relay", "--set", SET)]
-        with mock.patch.object(selfprotect, "_systemd_main", lambda unit: 5150), \
+        with mock.patch.dict(selfprotect._relays_seen, clear=True), \
+                mock.patch.object(selfprotect, "_systemd_main", lambda unit: 5150), \
                 mock.patch.object(selfprotect, "_systemd_show", lambda unit, props: {"ExecStart": ran_as(order[0], 5150)}), \
                 mock.patch.object(selfprotect, "_arx_argv", lambda pid: ["python3", "-I", "/usr/lib/arx/arx.pyz", "gate", "relay", "--set", SET]), \
                 mock.patch.object(arxprog, "why_not", lambda pid, defer=False, strict=False: other[0]), \
@@ -1173,6 +1174,7 @@ class TheGateTakesItFromTheRelay(unittest.TestCase):
                                   b"\1\0\0\0" if key in reg else None), \
                 mock.patch.object(selfprotect.os, "close", lambda fd: None):
             self.assertTrue(selfprotect.relay_sender(5150, SET))
+            self.assertEqual(list(selfprotect._relays_seen), [(5150, 3)])   # y queda anotado cuál es
             self.assertFalse(selfprotect.relay_sender(5151, SET))           # no es el proceso principal
             self.assertFalse(selfprotect.relay_sender(5150, "/tmp/x"))      # no es un conjunto
             self.assertEqual(asked, [])

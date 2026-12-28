@@ -342,6 +342,54 @@ class WhatThePreviousGateTriedAsItLeftIsItsOwn(unittest.TestCase):
         self.assertEqual(len(self.denied(old, alive=(1, self.TICKS))), 1)
         self.assertEqual(self.counted, 0)
 
+    def of_relay(self, now=(), seen=None, stat=None, main=None, n=1, sig=bpflsm.SECRET_MARK, k=None, own=False):
+        """Lo que se dice de un intento del pid OLD. `now`: los conjuntos en los que consta como relevo."""
+        k = k or self.keeper({}, n, sig)
+        if own:         # la guarda del propio gate, sin conjunto
+            k.sg, k.sec = SimpleNamespace(attempts=k.sec.attempts, tpm_strict=True), None
+        self.k = k
+        stat = (1, self.TICKS) if stat is None else stat
+        with mock.patch.dict(selfprotect._relays_seen, seen or {}, clear=True), \
+                mock.patch.object(selfprotect, "_stat", lambda pid: (stat or None) if pid == self.OLD else None), \
+                mock.patch.object(selfprotect, "_main_pid", lambda unit: None), \
+                mock.patch.object(selfprotect, "_systemd_main", lambda unit: self.OLD if main is None else main), \
+                mock.patch.object(selfprotect, "_secret_sets_quiet", lambda: ["a", "b"]), \
+                mock.patch.object(selfprotect, "_set_shape_why", lambda p: None if p == "a" else "programs"), \
+                mock.patch.object(selfprotect, "_is_relay", lambda pid, p: p in now), \
+                mock.patch.object(selfprotect, "_tries_full", lambda guard: []), \
+                mock.patch.object(selfprotect, "_procguard_extra", lambda sg, a: {}), \
+                mock.patch.object(selfprotect, "_exe", lambda pid: None), \
+                mock.patch.object(selfprotect, "_comm", lambda pid: "python3"):
+            return [e for e in k.poll() if e["action"] == "self_denied"]
+
+    def test_the_relay_of_an_upgrade_is_counted_without_a_notice(self):
+        """El relevo es el programa de antes: el gate nuevo pone su guarda antes de recibir el conjunto."""
+        for sig in (bpflsm.SECRET_MARK, bpflsm.ARXFILE_MARK, bpflsm.DEV_MARK):
+            for own in (False, True):
+                with self.subTest(sig=sig, own=own):
+                    self.assertEqual(self.of_relay({"a"}, n=4, sig=sig, own=own), [])
+                    self.assertEqual(self.k.relay_tries, 4)
+
+    def test_who_is_not_that_relay_is_told(self):
+        told = lambda **kw: len(self.of_relay(**kw))  # noqa: E731
+        self.assertEqual(told(now=()), 1)                              # no consta en ningún conjunto
+        self.assertEqual(told(now={"b"}), 1)                           # uno que no es de Arx
+        self.assertEqual(told(now={"a"}, main=99), 1)                  # no es el proceso de su unidad
+        self.assertEqual(told(now={"a"}, sig=bpflsm.PTRACE_MARK), 1)   # otra cosa que los ficheros y el TPM
+        self.assertEqual(getattr(self.k, "relay_tries", 0), 0)
+
+    def test_the_relay_that_already_left(self):
+        t = selfprotect._boot_clock()
+        me = (self.OLD, self.TICKS)
+        self.assertEqual(self.of_relay(seen={me: t - 3}, stat=()), [])                               # ya no vive
+        self.assertEqual(len(self.of_relay(seen={me: t - 3}, stat=(1, self.TICKS + 1), main=1)), 1)  # otro, con su pid
+        self.assertEqual(len(self.of_relay(seen={me: t - selfprotect.GATE_LEFT_S - 1}, stat=())), 1)
+
+    def test_a_relay_has_a_limit(self):
+        k = self.keeper({}, n=selfprotect.RELAY_QUIET - 1)
+        self.assertEqual(self.of_relay({"a"}, k=k), [])
+        self.assertEqual([e["n"] for e in self.of_relay({"a"}, k=k)], [selfprotect.RELAY_QUIET - 1])
+
     def test_only_the_secrets_and_the_tpm_value_are_its_own(self):
         """De las marcas, solo SECRET_MARK y ARXFILE_MARK: lo demás que intente el gate que se fue (ptrace, cgroups, lo
         fijado, los mapas, el TPM) se dice siempre."""
