@@ -6176,9 +6176,8 @@ def _launcher(pid: int, lost=()) -> dict | None:
     except (OSError, ValueError, IndexError):
         last = next((f for f in reversed(getattr(lost, "files", ())) if f["pid"] == pid and f.get("kin")), None)
         start = _start_of(ppid := last["parent"]) if last else None
-        with contextlib.suppress(OSError, AttributeError):
-            if start is not None and start / os.sysconf("SC_CLK_TCK") <= time.clock_gettime(time.CLOCK_BOOTTIME) - time.time() \
-                    + last["at"] / 10**9 + 0.01:
+        with contextlib.suppress(OSError):
+            if start is not None and start / os.sysconf("SC_CLK_TCK") <= last["boot"] + 0.01:
                 return {"pid": ppid, "start": start, "uids": [str(os.stat(f"/proc/{ppid}").st_uid)]}
         return None
     return {"pid": ppid, "start": _start_of(ppid), "uids": uids}

@@ -437,7 +437,7 @@ class WhatTheKernelFailedWithIsSealed(unittest.TestCase):
         """Quien vuelve a cargar un programa con el mismo nombre tras un rechazo dice qué forma es."""
         import re
         src = Path(bpflsm.__file__).parent
-        for name, n in (("kguard", 2), ("kshield", 1), ("modguard", 6), ("bpflsm", 4)):
+        for name, n in (("kguard", 2), ("kshield", 1), ("modguard", 6), ("bpflsm", 4), ("rushguard", 1)):
             text = (src / f"{name}.py").read_text(encoding="utf-8")
             self.assertGreaterEqual(len(re.findall(r"variant=(?!variant)", text)), n, name)
 

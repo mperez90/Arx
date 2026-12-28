@@ -117,7 +117,8 @@ def offsets(btf: b.BTF) -> dict | None:
     brake = {**brake, "hooks": {**brake["hooks"], "setattr": cut}, "setattr_dentry": params.index("dentry")}
     if not all(h in brake["hooks"] for h in HOOKS):
         return None
-    out = {**base, **brake, **base["walk"], "i_size": btf.member("inode", "i_size"), "i_nlink": btf.member("inode", "i_nlink"),
+    out = {**base, **brake, **base["walk"], "cedes": "BPF_FUNC_copy_from_user_task" in kshield.enum_values(btf, "bpf_func_id"),
+           "i_size": btf.member("inode", "i_size"), "i_nlink": btf.member("inode", "i_nlink"),
            "d_name": btf.member("dentry", "d_name"), "q_name": btf.member("qstr", "name"), "q_len": btf.member("qstr", "len"),
            "ia_valid": btf.member("iattr", "ia_valid"), "ia_size": btf.member("iattr", "ia_size"),
            "pending": btf.member("task_struct", "pending"), "sig": btf.member("sigpending", "signal"),
@@ -408,6 +409,10 @@ def program(hook: str, off: dict, fds: dict, cedes: bool = True) -> bytes:
     return b.assemble(out + ["allow", b.mov_imm(0, 0), b.exit_(), "dying", b.mov_imm(0, -EINTR), b.exit_()])
 
 
+def since_boot() -> float:
+    return time.clock_gettime(getattr(time, "CLOCK_BOOTTIME", time.CLOCK_MONOTONIC))
+
+
 def parse(raw: bytes) -> dict | None:
     if len(raw) < RECORD:
         return None
@@ -442,14 +447,14 @@ class Burst:
                     b.map_update(self.fds["docs"], ext_key(ext), struct.pack("<Q", 1))
             self.gate = os.getpid() if gate is None else gate
             fds = {**self.fds, "ring": self.ring.fd, "lost": self.ring.lost_fd}
-            self.cedes = True
+            self.cedes = off["cedes"]
             for hook in HOOKS:
                 try:
                     fd = self._load(hook, fds)
                 except b.BpfError:
                     if not self.cedes or self.progs:
                         raise
-                    self.cedes = False             # antes de 5.18
+                    self.cedes = False
                     fd = self._load(hook, fds)
                 self.progs.append(fd)
             for fd in self.progs:
@@ -460,7 +465,8 @@ class Burst:
 
     def _load(self, hook: str, fds: dict) -> int:
         return b.prog_load(program(hook, self.off, fds, self.cedes), self.off["hooks"][hook],
-                           b"arx_burst_" + hook[:5].encode(), flags=BPF_F_SLEEPABLE)[0]
+                           b"arx_burst_" + hook[:5].encode(), flags=BPF_F_SLEEPABLE,
+                           variant=b"" if self.cedes else b"nocede")[0]
 
     def turn(self, on: bool) -> None:
         b.map_update(self.fds["conf"], struct.pack("<I", 0), struct.pack("<IIQQQ", int(on), self.gate, 0, self.late(), 0))
@@ -776,6 +782,7 @@ class BurstGate:
             if late and rec["what"] != OPEN and self.first.on():
                 rec["kept"] = False                # se leyó tarde: para entonces ya no estaba
             f = {"path": path, "what": rec["what"], "ino": rec["ino"], "at": rec["at"] + self.wall, "ok": None,
+                 "boot": rec["at"] / 10**9 + since_boot() - time.monotonic(),      # cuándo, contado desde el arranque
                  # se quiso guardar, y qué pasó; lo ilegible que quedó en su lugar; si ya se ha dicho
                  "tried": "kept" in rec, "kept": rec.get("kept"), "fail": False, "near": None, "listed": False,
                  "asked": False, "pid": rec["pid"], "start": rec["start"], "parent": rec["parent"], "kin": rec["kin"],

@@ -866,6 +866,38 @@ class WithTheKernel(unittest.TestCase):
         self.assertLess(len(self.asks), n * 3 // 4)
 
 
+class WhatThisKernelHas(unittest.TestCase):
+    """El programa se escribe con lo que el núcleo tiene; si aun así pide otra forma, la segunda dice cuál es."""
+
+    def loaded(self, cedes, refused=()):
+        tried = []
+
+        def load(insns, target, name, **kw):
+            whole = insns == b"whole"
+            tried.append((whole, kw["variant"]))
+            if whole in refused:
+                raise r.b.BpfError(22, "no")
+            return 50, ""
+
+        off = {"cedes": cedes, "hooks": dict.fromkeys(r.HOOKS, 7)}
+        with mock.patch.object(r, "open", mock.mock_open(read_data=b""), create=True), mock.patch.object(r.b, "BTF"), \
+                mock.patch.object(r, "offsets", return_value=off), mock.patch.object(r.b, "map_create", return_value=40), \
+                mock.patch.object(r.b, "map_update"), mock.patch.object(r.bpfring, "Ring", return_value=mock.Mock(fd=41, lost_fd=42)), \
+                mock.patch.object(r, "program", lambda h, o, f, c: b"whole" if c else b"less"), \
+                mock.patch.object(r.b, "prog_load", load), mock.patch.object(r.b, "attach", return_value=60), \
+                mock.patch.object(r.Burst, "close"):
+            r.Burst(gate=1)
+        return tried
+
+    def test_without_the_helper_it_is_not_asked_for(self):
+        self.assertEqual(set(self.loaded(False)), {(False, b"nocede")})
+
+    def test_with_it_and_when_it_is_refused(self):
+        self.assertEqual({v for _, v in self.loaded(True)}, {b""})
+        tried = self.loaded(True, refused=(True,))
+        self.assertEqual((tried[0], set(tried[1:])), ((True, b""), {(False, b"nocede")}))
+
+
 class WhatTheGateDoes(unittest.TestCase):
     """Quien dejó ilegibles varios ficheros, visto por rushguard: qué se dice de él y si se le para."""
 
@@ -981,7 +1013,7 @@ class WhatTheGateDoes(unittest.TestCase):
         """Lo dice lo que apuntó el núcleo, si quien tiene ahora ese número ya corría entonces."""
         lost = self.lost()
         for f in lost.files:
-            f.update(parent=40, kin=1)
+            f.update(parent=40, kin=1, boot=1000.0)
         real_open, real_stat = open, os.stat
 
         def opened(p, *a, **k):
@@ -989,8 +1021,6 @@ class WhatTheGateDoes(unittest.TestCase):
                 raise FileNotFoundError(p)
             return real_open(p, *a, **k)
         with mock.patch.object(gate, "open", create=True, side_effect=opened), \
-                mock.patch.object(gate.time, "clock_gettime", return_value=1000.0), \
-                mock.patch.object(gate.time, "CLOCK_BOOTTIME", 7, create=True), \
                 mock.patch.object(gate.os, "stat", side_effect=lambda p, *a, **k: real_stat("/" if p == "/proc/40" else p, *a, **k)):
             self.start = 900 * os.sysconf("SC_CLK_TCK")
             self.assertEqual(gate._launcher(4000002, lost), {"pid": 40, "start": self.start, "uids": ["0"]})
