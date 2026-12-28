@@ -140,9 +140,19 @@ class WhatIsAskedInRest(_Units):
             self.turns()
             first = self.now
             self.assertEqual(selfprotect.units_unanswered(first), [])
-            self.assertIn("arx-dnsearly.service", selfprotect.units_unanswered(first + selfprotect.UNIT_STALE_S + 0.1))
+            self.assertIn("arx-dnsearly.service", selfprotect.units_unanswered(first + selfprotect.UNIT_SAY_S + 0.1))
             self.turns()                                   # y otra vuelta sin respuesta no vuelve a empezar la cuenta
-            self.assertIn("arx-dnsearly.service", selfprotect.units_unanswered(first + selfprotect.UNIT_STALE_S + 0.1))
+            self.assertIn("arx-dnsearly.service", selfprotect.units_unanswered(first + selfprotect.UNIT_SAY_S + 0.1))
+
+    def test_a_slow_answer_ends_what_is_known_at_once_and_is_said_later(self):
+        """Lo que se sabe caduca a los UNIT_STALE_S; el aviso espera a UNIT_SAY_S, y si systemd contesta antes no lo hay."""
+        self.turns(3)
+        for u in (GUARD, GATE):
+            selfprotect._unit_since[u] = self.now - 1000
+        heard = max(selfprotect._unit_cache["at"].values())
+        late = heard + selfprotect.UNIT_STALE_S + 1
+        self.assertEqual((sorted(selfprotect.unit_cache_stale(late)), selfprotect.units_unanswered(late)), (sorted((GUARD, GATE)), []))
+        self.assertEqual(sorted(selfprotect.units_unanswered(heard + selfprotect.UNIT_SAY_S + 1)), sorted((GUARD, GATE)))
 
     def test_every_change_is_there_on_the_next_turn(self):
         for change in (lambda: self.state[GUARD].update(MainPID=501), lambda: self.state[GATE].update(changed=6, ActiveState="failed")):

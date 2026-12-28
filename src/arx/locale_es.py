@@ -13603,6 +13603,7 @@ ES = {
     "something handles the network before the firewall does: {items}":
         "algo trata la red antes que el cortafuegos: {items}",
     "it was already there: Arx takes it as normal": "ya estaba: Arx lo da por normal",
+    "the kernel": "el núcleo",
     "a BPF program decides or changes what the kernel answers: {items}":
         "un programa BPF decide o cambia lo que contesta el núcleo: {items}",
     "; no process has it open": "; ningún proceso lo tiene abierto",

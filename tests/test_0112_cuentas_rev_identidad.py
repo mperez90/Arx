@@ -972,7 +972,7 @@ class V0c8_TheGateCacheExpires(unittest.TestCase):
         k = selfprotect.Keeper({})
         k._identity_events({})
         self.assertEqual([e for e in k.events if e["action"] == "self_systemd_unreachable"], [])     # se acaba de preguntar
-        asked = time.monotonic() - selfprotect.UNIT_STALE_S - 1
+        asked = time.monotonic() - selfprotect.UNIT_SAY_S - 1
         self.assertEqual(set(selfprotect._unit_since), set(selfprotect._UNITS))
         selfprotect._unit_since.update(dict.fromkeys(selfprotect._UNITS, asked))
         k._identity_events({})

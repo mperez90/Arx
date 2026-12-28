@@ -16,7 +16,7 @@ from arx.modules import baseline, bpflsm, exeid, fusefence, nethooks, ownprogs, 
 from arx.modules import tracehooks as th  # noqa: E402
 
 FUNCS = {11: "bpf_lsm_file_open", 12: "security_file_open", 13: "__x64_sys_openat", 14: "should_failslab", 15: "bpf_lsm_bprm_check_security",
-         16: "hid_bpf_device_event", 900: ""}
+         16: "hid_bpf_device_event", 17: "__hid_bpf_tail_call", 900: ""}
 
 
 def tracing(prog, how, func, link=1):
@@ -165,6 +165,23 @@ class Sensors(Kernel):
         self.hook(4, th.LSM_MAC, 15, "restrict_filesy", [1], kind="lsm")       # el mismo nombre en otro sitio no es ese
         got = self.look()
         self.assertEqual([(f["sev"], f["item"]) for f in got], [("high", "lsm bprm_check_security · restrict_filesy (unit:init.scope)")])
+
+    def test_the_one_the_kernel_loads_when_it_boots(self):
+        """HID-BPF, de Linux 6.3 a 6.10: lo carga el núcleo antes de que haya procesos."""
+        self.hook(2, th.MODIFY_RETURN, 17, "hid_tail_call")
+        self.assertEqual(self.look(), [])
+        self.assertEqual(self.added, ["fmod_ret __hid_bpf_tail_call · hid_tail_call (kernel)"])
+        self.assertEqual(th.items(), ["fmod_ret __hid_bpf_tail_call · hid_tail_call (el núcleo)"])
+
+    def test_one_that_only_looks_like_it_is_said(self):
+        self.owner(8, "unit:other.service", "other")
+        for case in ((th.KERNEL_FIRST + 1, 17, "hid_tail_call", (), None), (3, 12, "hid_tail_call", (), None), (3, 17, "hid_tail", (), None),
+                     (3, 17, "hid_tail_call", (8,), None), (3, 17, "hid_tail_call", (), "/sys/fs/bpf/x")):
+            with self.subTest(case):
+                prog, func, name, pids, pin = case
+                self.infos.clear(), self.progs.clear(), self.held.clear(), self.pins.clear(), th._whose.clear()
+                self.hook(prog, th.MODIFY_RETURN, func, name, pids, pin=pin)
+                self.assertEqual(len(self.look()), 1)
 
     def test_what_systemd_keeps_for_a_service_is_of_the_service(self):
         self.owner(1, "unit:init.scope", "systemd", packaged=True)

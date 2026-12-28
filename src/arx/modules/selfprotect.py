@@ -1994,6 +1994,7 @@ def _quiet_env() -> dict:
 UNIT_CACHE_S = 2.0
 UNIT_FULL_S = 60.0
 UNIT_STALE_S = 5.0
+UNIT_SAY_S = 30.0                            # lo que se espera a systemd antes de avisar: con la máquina muy ocupada tarda
 UNIT_SOON_S = 0.25
 _UNITS = ("arx.service", "arx-gate.service")
 RELAY_UNIT = "arx-gate-relay.service"        # gaterelay.UNIT (aquí sin importarlo: lo lee la caché del gate)
@@ -2120,10 +2121,11 @@ def unit_cache_stale(now: float | None = None) -> list[str]:
 
 
 def units_unanswered(now: float | None = None) -> list[str]:
-    """En el gate, para el aviso: de las que no se sabe nada, aquellas por las que se lleva preguntando más de UNIT_STALE_S.
+    """En el gate, para el aviso: de las que no se sabe nada, aquellas por las que se lleva preguntando más de UNIT_SAY_S.
     Una que se empieza a seguir (el vigía del DNS, al volver a instalarse) aún no se ha preguntado: no es que systemd calle."""
     now = time.monotonic() if now is None else now
-    return [u for u in unit_cache_stale(now) if now - _unit_since.setdefault(u, now) > UNIT_STALE_S]     # aunque el hilo no dé una vuelta
+    waiting = [u for u in unit_cache_stale(now) if now - _unit_since.setdefault(u, now) > UNIT_SAY_S]     # aunque el hilo no dé una vuelta
+    return [u for u in waiting if now - _unit_cache["at"].get(u, -1e18) > UNIT_SAY_S]
 
 
 _memory = {"locked": None, "why": None}
@@ -7842,7 +7844,7 @@ class Keeper:
                     self.events.append({"at": time.time(), "action": "self_identity_refused", "unit": unit, "pid": pid,
                                         "why": why, "main": main, "start": st[1]})
         # verificación de 0c8abc4, punto 1: sin noticias de systemd desde hace más de UNIT_STALE_S, el gate no sabe quién
-        # es Arx (no da identidad nueva ni barre). Un aviso por episodio; se olvida cuando vuelve a contestar
+        # es Arx (no da identidad nueva ni barre); si pasa de UNIT_SAY_S, un aviso por episodio. Se olvida cuando vuelve a contestar
         stale = units_unanswered()
         if stale and "systemd_stale" not in told:
             told.add("systemd_stale")

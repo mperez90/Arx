@@ -32,6 +32,9 @@ SYSCALL = ("__x64_sys_", "__ia32_sys_", "__ia32_compat_sys_", "__x32_compat_sys_
            "__riscv_sys_", "__s390x_sys_", "__se_sys_", "__do_sys_", "sys_")
 # lo que systemd deja puesto y no tiene abierto otro proceso que él: RestrictFileSystems= (los nombres se cortan a 15 letras)
 SYSTEMD = {("restrict_filesystems"[:15], at) for at in ("file_open", "?")}
+# lo que carga el propio núcleo al arrancar, antes de que haya procesos: el reparto de HID-BPF (Linux 6.3 a 6.10). Los números de
+# los programas no se repiten, y los primeros solo los tiene lo de entonces
+KERNEL, KERNEL_FIRST = {("hid_tail_call", FMOD_RET, "__hid_bpf_tail_call")}, 8
 OWNED = ("unit:", "image:", "pod:", "container:")     # lo que no lanzó una persona
 
 _now: dict = {"hooks": None}             # [{"item", "sev", "sure", "who", "learn", "prog"}] de la última vuelta
@@ -118,10 +121,12 @@ def _accepted(of: dict, sets: dict) -> bool:
     return knownunits.origin({"": one}, knownunits._pairs(sets.get("unit_programs"), " sha256:"), {})[""][0] is True
 
 
-def _judge(prog: int, name: str, place: str, pids: list[int], pin: str | None, tag: str) -> dict:
+def _judge(prog: int, name: str, how: str, place: str, pids: list[int], pin: str | None, tag: str) -> dict:
     """De quién es ese programa: `of`, lo que se apunta (no cambia con el idioma ni al recrear un contenedor); `label` y `who`, lo
     que se lee. `sure`: todos los que lo tienen son el programa de su paquete; None si ahora no se sabe."""
     from arx.modules import rawsock
+    if not pids and not pin and prog <= KERNEL_FIRST and (name, how, place) in KERNEL:
+        return {"who": tr("the kernel"), "of": "kernel", "label": tr("the kernel"), "sure": True, "learn": True, "ofs": [], "alone": ""}
     ofs = [of for p in pids[:8] if (of := rawsock._owner(p))]
     alone = f"{printable(pin)}#{tag}" if pin else ""
     if others := [of for of in ofs if of["pid"] != 1]:      # el primero del sistema guarda descriptores de sus servicios
@@ -160,7 +165,7 @@ def scan(infos, told=()) -> None:
         name = printable(info.get("name") or "?")
         if prog in asking:
             asked = _whose[prog]["asked"] if prog in _whose else 0
-            _whose[prog] = {**_judge(prog, name, place, held.get(prog) or [], pins.get(prog), str(info.get("tag") or "?")), "asked": asked + 1}
+            _whose[prog] = {**_judge(prog, name, how, place, held.get(prog) or [], pins.get(prog), str(info.get("tag") or "?")), "asked": asked + 1}
         of = _whose[prog]
         what = f"{how} {place} · {name}"
         now.append({"item": f"{what} ({of['of']})", "shown": f"{what} ({of['label']})", "kept": f"{what} ({of['alone']})" if of["alone"] and of["ofs"] else "", "sev": severity(how, place),
