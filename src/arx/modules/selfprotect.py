@@ -9631,6 +9631,8 @@ class Keeper:
         got = homes.of(int(e["pid"]))
         if got is None or not 0 < got["home"] < 1 << 63:
             return
+        if e.get("kind") == "bpf_load" and any(registered_as(int(e["pid"]), role) for role in (1, 2)):
+            return                                    # igual que el núcleo (modguard._is_arx): a Arx no se le niega
         progs = self.__dict__.get("programs")
         if known.standing(got["home"], got["launch"], ask=False) is False:
             e.update(known.denied(got["home"], "", got["launch"]), would=True)

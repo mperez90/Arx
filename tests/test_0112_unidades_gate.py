@@ -1289,6 +1289,11 @@ class Keeper(_Gate):
         for verdict in (None, unitprogs.Verdict(True)):        # sin juzgar todavía, o vale
             self.assertEqual(told(True, verdict, read), [read])
         self.assertEqual(told(None, None, read), [read])
+        # el guardián: el núcleo tampoco se lo niega
+        with mock.patch.object(selfprotect, "registered_as", side_effect=lambda pid, role: (pid, role) == (7, 1)):
+            self.assertEqual(told(True, no, bpf), [bpf])
+            self.assertEqual(told(False, no, bpf), [bpf])
+            self.assertTrue(told(True, no, read)[0]["would"])  # la memoria del núcleo, como a todos
         self.k.auth["host"] = {"units": {"ran": 0, "on": True}}
         self.assertEqual(told(False, no, read), [read])        # ya se niega: lo dice el núcleo
 
