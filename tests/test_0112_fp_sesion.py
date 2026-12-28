@@ -328,7 +328,7 @@ class WhoLoadsAProgram(unittest.TestCase):
         records = b"arx_mod_grant" if VIAS[via] else b"arx_mod_bpf"
         tried = []
 
-        def prog_load(code, hook, name):
+        def prog_load(code, hook, name, **_kw):
             tried.append(name)
             if name == records and tried.count(name) <= refused:
                 raise bpflsm.BpfError(13, "no")

@@ -2246,7 +2246,8 @@ class ValuableBrake:
         except b.BpfError as e:
             if kind not in ("mprotect", "mkwrite") or not _vt_backing_ready(off, fds):
                 raise
-            fd = b.prog_load(valuable_program({**off, "kf_rdonly_cast": None}, fds, kind, arg), tid, label, *extra)[0]
+            fd = b.prog_load(valuable_program({**off, "kf_rdonly_cast": None}, fds, kind, arg), tid, label, *extra,
+                             variant=b"plain")[0]
             self.__dict__.setdefault("plain", {})[name] = str(e)[:200]
             return fd
 
