@@ -238,13 +238,13 @@ class Mounted(Box):
         super().setUp()
         self.install()
         dev = os.stat(self.tmp).st_dev
-        self.id = f"{os.major(dev)}:{os.minor(dev)}"
+        self.dev_id = f"{os.major(dev)}:{os.minor(dev)}"
         self.set(LOOP_MAJOR=os.major(dev))
         self.disk = f"{snapseal.SYS}/block/loop3"
         self.image = f"{snapseal.SNAPS}/demo_7.snap"
         os.makedirs(f"{snapseal.SYS}/dev/block")
         os.makedirs(self.disk)
-        os.symlink(self.disk, f"{snapseal.SYS}/dev/block/{self.id}")
+        os.symlink(self.disk, f"{snapseal.SYS}/dev/block/{self.dev_id}")
         self.attrs()
         st = os.lstat(self.image)
         self.back = (st.st_dev, st.st_ino)
@@ -255,7 +255,7 @@ class Mounted(Box):
             kit.write(f"{self.disk}/{k if k == 'ro' else 'loop/' + k}", v + "\n")
 
     def row(self, dev=None, root="/", opts="ro,nodev", fs="squashfs"):
-        self.rows["demo", "7"] = f"30 1 {dev or self.id} {root} {self.tmp}/snap/demo/7 {opts} shared:1 - {fs} /dev/loop3 ro\n"
+        self.rows["demo", "7"] = f"30 1 {dev or self.dev_id} {root} {self.tmp}/snap/demo/7 {opts} shared:1 - {fs} /dev/loop3 ro\n"
         self.table()
 
     def said(self):
