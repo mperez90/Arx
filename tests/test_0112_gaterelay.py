@@ -928,6 +928,70 @@ class RelayAtWork(unittest.TestCase):
         self.assertEqual(list(self.k.m[self.WHO]), [self.key])
         self.assertEqual(told, [(777, 88, "no proof: the package file is not known")], "N2: se lo dice al gate")
 
+    def step_at(self, now, stat=(1, 88), verify="mounts: other"):
+        with mock.patch.object(selfprotect, "_main_pid", lambda unit: 777), \
+                mock.patch.object(selfprotect, "_stat", lambda pid: stat), \
+                mock.patch.object(selfprotect, "_proc_cgroup", lambda pid: None), \
+                mock.patch.object(gaterelay, "verify_gate", lambda pid, expect, seen=None: verify), self.hand():
+            return self.r.step(now)
+
+    def test_the_gate_from_before_the_upgrade_is_waited_out(self):
+        """El gate de antes sigue hasta que el paquete lo para: que no pase la comprobación no es un aviso."""
+        out = io.StringIO()
+        self.r.alarm = lambda *a: self.fail("alarm")
+        with mock.patch.object(gaterelay.Relay, "tell_gate", lambda self, *a: self.fail("told")), \
+                contextlib.redirect_stdout(out), mock.patch.object(selfprotect, "_main_pid", lambda unit: 777), \
+                mock.patch.object(selfprotect, "_stat", lambda pid: (1, 88)):
+            self.r.note_gate_before()
+            self.assertEqual(self.r.before, (777, 88))
+            self.assertIsNone(self.step_at(2000.0))
+        self.assertEqual(out.getvalue(), "")
+        self.assertEqual(self.step_at(2020.0, verify=None), "done", "el mismo programa, con su prueba: lo toma")
+
+    def test_another_gate_after_it_is_told_as_always(self):
+        told, alarms = [], []
+        self.r.before = (777, 88)
+        self.r.alarm = lambda why, text: alarms.append(why)
+        with mock.patch.object(gaterelay.Relay, "tell_gate", lambda self, *a: told.append(a)), \
+                contextlib.redirect_stdout(io.StringIO()):
+            self.assertIsNone(self.step_at(2000.0, stat=(1, 99)))
+        self.assertEqual((alarms, told), (["proof"], [(777, 99, "mounts: other")]))
+
+    def test_the_accounts_wait_for_the_gate_from_before(self):
+        served = []
+        self.r.before, self.r.accounts_next = (777, 88), 100.0
+        self.r.serve_accounts = lambda: served.append(1)
+        with mock.patch.object(selfprotect, "_stat", lambda pid: (1, 88)):
+            self.r.accounts_turn(100.0)
+        self.assertEqual((served, self.r.state["accounts"]), ([], "gate"))
+        with mock.patch.object(selfprotect, "_stat", lambda pid: None):
+            self.r.accounts_turn(101.0)              # se fue: sin esperar más
+        self.assertEqual(served, [1])
+
+    def test_accounts_that_cannot_be_served_are_tried_again_a_few_times(self):
+        served = []
+        self.r.accounts_next = 0.0
+        self.r.serve_accounts = lambda: served.append(1)
+        for now in range(0, 200):
+            self.r.accounts_turn(float(now))
+        self.assertEqual(len(served), gaterelay.ACCOUNTS_TRIES)
+
+    def test_what_the_accounts_miss_is_read_again_and_said(self):
+        calls = []
+        k = mock.Mock(totp_wait=True, state_lock=__import__("threading").RLock())
+        k._recheck_auth.side_effect = lambda: calls.append(k._auth_recheck_at)
+
+        def load():
+            k.totp_wait = len(calls) < 2
+        k._load_held.side_effect = load
+        self.r.keeper, self.r.accounts_next = k, 0.0
+        self.r.accounts_turn(0.0)
+        self.assertEqual(self.r.state["accounts"], "waiting")
+        self.r.accounts_turn(1.0)
+        self.assertEqual(calls, [0.0], "cada ACCOUNTS_RETRY_S")
+        self.r.accounts_turn(gaterelay.ACCOUNTS_RETRY_S)
+        self.assertEqual((calls, self.r.state["accounts"]), ([0.0, 0.0], "ready"))
+
     def test_leaving_stops_the_backend_and_vacates(self):
         self.r.leave("shutdown")
         beat = struct.unpack("<Q", self.k.m[self.HB][struct.pack("<I", 0)])[0]

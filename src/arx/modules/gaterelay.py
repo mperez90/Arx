@@ -47,6 +47,8 @@ RELAY_LATE_S = 600.0         # sin gate nuevo en este tiempo: crítico (el relev
 POLL_S = 1.0                 # latido, lo negado y el gate nuevo, cada segundo (como el gate vivo)
 REGISTER_WAIT_S = 20.0       # el guardián registra al relevo en cuanto contesta READY
 HANDOVER_WAIT_S = 15.0       # el gate adopta el conjunto y en su repaso (2 s) quita al relevo de «who»
+ACCOUNTS_RETRY_S = 10.0      # lo de las cuentas que no se pudo leer o atender
+ACCOUNTS_TRIES = 5
 VERIFY_RETRY_S = 10.0        # un gate rechazado se vuelve a mirar pasado este tiempo (o si cambia de proceso)
 CREATE_TIMEOUT_S = 40.0      # lo más que espera el guardián a systemd-run (hasta READY)
 REDECIDE_S = 60.0            # una parada negada se vuelve a decidir (cada 2 s) mientras dure esto
@@ -448,6 +450,9 @@ class Relay:
         #                                            arranque, ¿lo vio cambiar el relevo?)
         self.probes: list[int] = []
         self.told: dict[tuple, str] = {}          # N2: a qué gate se le dijo que el relevo atiende las cuentas
+        self.before: tuple | None = None          # el gate que ya corría al empezar el relevo: (pid, comienzo)
+        self.accounts_next: float | None = None   # cuándo toca (otra vez) lo de las cuentas; None: no las atiende
+        self.accounts_tries = 0
 
     # compatibilidad con un solo conjunto (pruebas y el estado)
     @property
@@ -679,6 +684,47 @@ class Relay:
             with contextlib.suppress(OSError):
                 os.unlink(selfprotect.RELAY_SOCK)
 
+    def note_gate_before(self) -> None:
+        """El gate de antes de la actualización, si aún corre: no es el nuevo que el relevo espera."""
+        from arx.modules import selfprotect
+        with contextlib.suppress(Exception):
+            pid = selfprotect._main_pid("arx-gate.service")
+            st = selfprotect._stat(pid) if pid else None
+            if st:
+                self.before = (pid, st[1])
+
+    def gate_before_runs(self) -> bool:
+        from arx.modules import selfprotect
+        if self.before is None:
+            return False
+        st = selfprotect._stat(self.before[0])
+        if st and st[1] == self.before[1]:
+            return True
+        self.before = None
+        return False
+
+    def accounts_turn(self, now: float) -> None:
+        """Las cuentas, cuando no queda gate que las atienda: mientras corre el de antes, él contesta y sus secretos son
+        suyos. Con lo que falte por leer (el TPM no contestó), otra vez cada ACCOUNTS_RETRY_S, y el estado lo dice."""
+        if self.accounts_next is None or now < self.accounts_next:
+            return
+        if self.gate_before_runs():
+            self.state["accounts"] = "gate"
+            return
+        self.accounts_next = now + ACCOUNTS_RETRY_S
+        k = self.keeper
+        if k is None:
+            if self.accounts_tries < ACCOUNTS_TRIES:
+                self.accounts_tries += 1
+                self.serve_accounts()
+            return
+        if k.totp_wait:
+            with contextlib.suppress(Exception), k.state_lock:
+                k._auth_recheck_at = 0.0
+                k._recheck_auth()
+                k._load_held()
+        self.state["accounts"] = "waiting" if k.totp_wait else "ready"
+
     def serve_accounts(self) -> None:
         """Sin gate que conteste, las órdenes de las cuentas (selfprotect.RELAY_OPS) con el verificador del gate y los
         secretos que el conjunto guarda (el núcleo deja al relevo registrado abrirlos)."""
@@ -711,6 +757,7 @@ class Relay:
                 evs = self.keeper.poll()
                 if evs:
                     gate._append_events(evs)
+        self.accounts_turn(now)
         cg = selfprotect._proc_cgroup(os.getpid())
         if self.cgroup and cg and cg != self.cgroup:
             self.alarm("moved", tr("🔴 {unit}: someone moved Arx's relay out of its unit ({cg}) while it holds the "
@@ -727,9 +774,13 @@ class Relay:
                     if str(self.state.get("why") or "").startswith("handover: no answer"):
                         return None          # aún no contesta (arranca): otra vez en 1 s
                     self.rejected[key] = now  # lo rechazó (otro conjunto, el contrato…): otra vez en VERIFY_RETRY_S
+                    if key == self.before:
+                        return None
                     self.tell_gate(pid, st[1], str(self.state.get("why") or "handover"))
                     return None
                 self.rejected[key] = now
+                if key == self.before:
+                    return None              # el de antes de la actualización: se espera al que arranque después
                 self.tell_gate(pid, st[1], why)
                 if self.state.get("why") != why:
                     print(tr("⚠ {unit}: the gate that started ({pid}) was not handed the set: {why}", unit=UNIT,
@@ -770,6 +821,7 @@ def run(paths, pyz_digest: str | None = None, probes: list | None = None) -> int
     relay.cfg = cfg
     relay.probes = list(probes or [])[:32]
     relay.observe_pyz()
+    relay.note_gate_before()
     # revisión N2: la ventana y los permisos, los de su propio verificador (no se pregunta a sí mismo por el socket ni
     # al gate al que no ha pasado el conjunto)
     policy = selfprotect.StopPolicy(cfg, unit=UNIT, ask=relay.ask_local)
@@ -791,7 +843,8 @@ def run(paths, pyz_digest: str | None = None, probes: list | None = None) -> int
         write_state(state)
         relay.close()
         return 1
-    relay.serve_accounts()
+    relay.accounts_next = time.monotonic()
+    relay.accounts_turn(relay.accounts_next)
     guard_imports()
     state.update(phase="holding", held=time.time())
     write_state(state)

@@ -6660,7 +6660,7 @@ class Keeper:
             # revisión gatepin N5: la prueba del núcleo dice que un programa guarda el conjunto, no de quién es. Del
             # relevo, solo el que anotó el gate anterior de este arranque (nombre e ids); el primero de un arranque,
             # solo del guardián
-            why = recorded_set_ok(path, self._trusted_record())
+            why = self._relay_set_why(path)
             if why:
                 self._event("self_handover_refused", path=path[:120], why=why)
                 return {"ok": False, "why": why, "contract": RELAY_CONTRACT}
@@ -6987,6 +6987,24 @@ class Keeper:
             return None
         rec = self.auth.get("set")
         return rec if isinstance(rec, dict) and rec.get("boot") and rec.get("boot") == _boot_id() else None
+
+    def _relay_set_why(self, path: str) -> str | None:
+        """N5: ¿es `path` un conjunto que el gate anterior de este arranque anotó («set», o «set_prev» si este ya anotó
+        el suyo)? Lo que se pide a lo que pasa el relevo. Con el estado sin comprobar porque ese mismo conjunto cierra
+        tpm-auth.key, lo del disco, como hace el guardián (gate_record): al adoptarlo se comprueba el estado y se compara
+        con él (_check_adopted). None si lo es; si no, por qué."""
+        if getattr(self, "auth_seal", None) != "unavailable":
+            why = recorded_set_ok(path, self._trusted_record())
+            prev = self.auth.get("set_prev") if getattr(self, "auth_seal", None) not in \
+                ("forged", "rolled_back", "key_lost") else None
+        else:
+            boot = _boot_id()
+            rec, prev = self._noted_on_disk("set"), self._noted_on_disk("set_prev")
+            why = recorded_set_ok(path, rec if isinstance(rec, dict) and rec.get("boot") and
+                                  rec.get("boot") == boot else None)
+        if why and not unsure(why) and isinstance(prev, dict) and prev.get("boot") and prev.get("boot") == _boot_id():
+            why = _prev_or(recorded_set_ok(path, prev), why)
+        return why
 
     def _merge_auth(self, other) -> None:
         """Revisión gatepin N6: los contadores de códigos usados y los fallos que llevó el relevo mientras atendía las
@@ -12024,7 +12042,7 @@ class Keeper:
                         return {"ok": False, "why": "has a set", "contract": RELAY_CONTRACT}
                     why = self._handover_proof(req)
                     if not why and relay:
-                        why = recorded_set_ok(self._handover_path(req), self._trusted_record())   # N5, otra vez
+                        why = self._relay_set_why(self._handover_path(req))   # N5, otra vez
                     if why:
                         if taking:
                             self._end_take(self._handover_path(req))   # el suyo sigue como estaba
@@ -12045,6 +12063,8 @@ class Keeper:
                             # rev-gatepin15 (Q1): lo que dijo del origen de los paquetes del TPM, de quien lo sabe (el
                             # guardián, comprobado), no del disco: la lista del TPM sin esperar a su vuelta siguiente
                             self._tell_origins(req["tpm_origins"])
+                    if relay and getattr(self, "_adopt_unverified", False):
+                        self._check_adopted()        # con el estado ya comprobado: el que no casa se suelta aquí
                     if relay and self.sec is not None and self.sec.path == self._handover_path(req):
                         self._relay_gap(req.get("gap"))
                         self._merge_auth(req.get("auth"))    # N6
@@ -12055,7 +12075,7 @@ class Keeper:
                     if taking:
                         self._end_take(self._handover_path(req))   # si no se cerró arriba (si sí, no hace nada)
         elif op == "relay_rejected" and relay_sender(pid, str(req.get("path") or "")) and \
-                recorded_set_ok(self._handover_path(req), self._trusted_record()) is None:
+                self._relay_set_why(self._handover_path(req)) is None:
             # R6: solo del relevo del conjunto anotado (la misma regla que para probar y adoptar, N5)
             # revisión gatepin N2: el relevo de una actualización no le pasa el conjunto a este gate; lo sabe y deja las
             # cuentas al relevo hasta que se lo pase o el relevo se vaya

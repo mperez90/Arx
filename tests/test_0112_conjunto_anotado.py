@@ -629,6 +629,69 @@ class TheWayOutWhenItMadeItsOwn(_Patched):
             got = b._probe_set({"path": old, "contract": selfprotect.RELAY_CONTRACT})
             self.assertEqual(got["why"], "has a set", "leyendo los códigos, como siempre")
 
+    def relayed(self, b, path):
+        with mock.patch.object(bpflsm, "pin_root", lambda: ROOT), \
+                mock.patch.object(selfprotect, "set_not_arx", lambda p, registered=False: None):
+            return b._probe_set({"path": path, "contract": selfprotect.RELAY_CONTRACT}, relay=True)
+
+    def test_the_relay_probes_it_with_the_state_unchecked(self):
+        """El relevo tiene el conjunto que cierra la llave con la que se comprueba el estado: se mira lo anotado en el
+        disco, como con el guardián."""
+        b, old, _rec = self.unchecked({"mac": "x"})
+        got = self.relayed(b, old)
+        self.assertTrue(got["ok"], got)
+        self.assertEqual(b._relay_set_why(ROOT + "/arx-sec-3"), "not the recorded set")
+        b.auth_seal = "forged"
+        self.assertFalse(self.relayed(b, old)["ok"])
+        self.assertEqual(b._relay_set_why(old), "no record of this boot")
+
+    def test_the_relay_brings_nothing_from_a_disk_without_a_seal(self):
+        for seal in ({}, None, {"kind": "tpm2"}):
+            b, old, _rec = self.unchecked(seal)
+            self.assertEqual(b._relay_set_why(old), "no record of this boot", seal)
+            self.w.sets.clear()
+
+    def test_the_relay_brings_the_previous_one_of_a_checked_state(self):
+        b, old = self.stuck()
+        self.assertIsNone(b._relay_set_why(old))
+        self.assertIsNone(b._relay_set_why(b.sec.path), "y el suyo")
+        b.auth["set_prev"] = dict(b.auth["set_prev"], boot="otro arranque")
+        self.assertEqual(b._relay_set_why(old), "not the recorded set")
+
+    def handover(self, b, old, checked):
+        """La entrega del relevo por la orden: `checked` es lo que dice la comprobación con el conjunto ya tomado."""
+        steps = []
+
+        def establish(force=False):
+            b.sec, b._adopt_unverified, b.totp_wait = self.w.sets[old]["obj"], True, False
+
+        def check():
+            steps.append("check")
+            b._adopt_unverified = False
+            if not checked:
+                b.sec = None
+        b._establish_secrets, b._check_adopted = establish, check
+        b._merge_auth = lambda other: steps.append("merge")
+        b._relay_gap = lambda gap: None
+        b.accts = {"accounts": {}}
+        with mock.patch.object(selfprotect, "is_service", lambda pid: False), \
+                mock.patch.object(selfprotect, "relay_sender", lambda pid, path: True), \
+                mock.patch.object(selfprotect.Keeper, "_handover_proof", lambda self, req: None):
+            got = b._dispatch("secrets_handover", {"path": old, "auth": {}}, 9)
+        return got, steps
+
+    def test_what_the_relay_hands_is_checked_before_its_state_counts(self):
+        b, old, _rec = self.unchecked({"mac": "x"})
+        got, steps = self.handover(b, old, True)
+        self.assertTrue(got["ok"], got)
+        self.assertEqual(steps, ["check", "merge"])
+
+    def test_one_that_does_not_match_the_checked_state_is_let_go(self):
+        b, old, _rec = self.unchecked({"mac": "x"})
+        got, steps = self.handover(b, old, False)
+        self.assertFalse(got["ok"], got)
+        self.assertEqual(steps, ["check"])
+
     def test_the_guardian_hands_the_previous_one_too(self):
         b, old = self.stuck()
         handed = []
