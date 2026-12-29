@@ -24,7 +24,7 @@ import threading
 import time
 from typing import Callable
 
-from arx.modules import vitals
+from arx.modules import setid, vitals
 
 URGENT = (b'key="arx_privbit"', b'key="arx_ptrace"', b'key="arx_denied"')
 # borrar una regla de auditoría deja «type=CONFIG_CHANGE … op=remove_rule key="arx_…"»: la comprobación de las reglas de
@@ -182,7 +182,7 @@ class _Watcher:
             _state["wakes"] += 1
             self.on_event("audit")
             return True
-        if end and any(k in data[:end] for k in URGENT):
+        if end and (any(k in data[:end] for k in URGENT) or setid.MAY_BE_RAW.search(data[:end])):
             _state["wakes"] += 1
             self.on_event("audit")
             return True

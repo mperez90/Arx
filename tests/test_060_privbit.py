@@ -207,7 +207,7 @@ class PrivBit(unittest.TestCase):
     def test_dpkg_setting_the_bit_on_its_dpkg_new_without_a_path(self):
         """Soak de 0.1.0rc4 en Debian 13 (libc6 por unattended-upgrades): dpkg pone el SUID con fchmod sobre el
         descriptor de su .dpkg-new; auditd no trae ruta y salía «SUID set on ? by /usr/bin/dpkg», crítico."""
-        ev = [line for line in event(91, "9ed", "0", "", exe="/usr/bin/dpkg") if not line.startswith("type=PATH")]
+        ev = [line for line in event(52, "9ed", "0", "", exe="/usr/bin/dpkg") if not line.startswith("type=PATH")]
         ev = [line.replace('comm="chmod"', 'comm="dpkg"').replace("auid=1000", "auid=4294967295") for line in ev]
         with mock.patch.object(pkgtx.pkgdb, "backend", lambda: "dpkg"), \
                 mock.patch.object(pkgtx, "_any_window", lambda at: True):

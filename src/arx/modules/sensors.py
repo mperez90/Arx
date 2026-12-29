@@ -31,7 +31,7 @@ from pathlib import Path
 
 from arx import config, memo, redact, runcmd
 from arx.i18n import tr
-from arx.modules import authaudit, authlogs, nftnl, recon, statsig, vitals
+from arx.modules import authaudit, authlogs, nftnl, recon, setid, statsig, vitals
 from arx.textio import textlines, textread
 from arx.statelock import serialized
 from arx.modules import treeops
@@ -284,7 +284,6 @@ DENIED_SYSCALLS = ("openat", "open", "openat2")  # no todas existen en cada arqu
 # salta si el modo que se pone lleva esos bits (`a1&0xc00`): un chmod normal ni se registra.
 PRIVBIT_KEY = "arx_privbit"
 _AUDIT_ID = re.compile(r"\bmsg=audit\((\d+\.\d+:\d+)\)")
-PRIVBIT_SYSCALLS = (("chmod", "a1"), ("fchmod", "a1"), ("fchmodat", "a2"), ("fchmodat2", "a2"))
 DENIED_MAX_PATHS = 64
 
 
@@ -348,8 +347,7 @@ def _wanted_rules(canary_paths: list[str] | None = None) -> list[list[str]]:
     for arch in sorted({_audit_arch(), "b32"}):  # una llamada de 32 bits en un host de 64 no pasa por la regla b64
         rules += [["-a", "always,exit", "-F", f"arch={arch}", "-S", "ptrace", "-F", f"a0={req}", "-k", PTRACE_KEY]
                   for req in PTRACE_REQUESTS]
-        rules += [["-a", "always,exit", "-F", f"arch={arch}", "-S", sc, "-F", f"{arg}&0xc00", "-F", "success=1",
-                   "-k", PRIVBIT_KEY] for sc, arg in PRIVBIT_SYSCALLS]
+        rules += setid.rules(arch, PRIVBIT_KEY)
         from arx.modules import kcover   # 0.1.2 · cobertura-kernel: process_vm_readv/writev y CLONE_NEWUSER
         rules += kcover.audit_rules(arch)
         rules += [["-a", "always,exit", "-F", f"arch={arch}", "-S", sc, "-F", f"dir={d}", "-F", "auid!=4294967295",
@@ -1287,6 +1285,7 @@ def _audit_read(path: str, now: float) -> float | None | bool:
     keyed: dict[str, str] = {}
     logins: dict[str, list[str]] = {}
     units: list[list[str]] = []
+    set_ids: set[str] = set()   # 0.1.3: the events that put a set-uid or set-gid bit with a key that is not its own
     if any(text.startswith("type=SOFTWARE_UPDATE") for text in lines):
         from arx.modules import pkgtx  # perezoso: pkgtx importa este módulo
         try:
@@ -1299,6 +1298,11 @@ def _audit_read(path: str, now: float) -> float | None | bool:
             k, e = _AUDIT_KEY.search(text), _AUDIT_EVENT.search(text)
             if k and e and (k.group(1) in AUDIT_KEYS or k.group(1) in (CANARYKEY_KEY, PKG_KEY, EXEC_KEY)):
                 keyed[e.group(0)] = k.group(1)
+                if k.group(1) != PRIVBIT_KEY and setid.MAY_BE.match(text):
+                    set_ids.add(e.group(0))
+        elif text.startswith("type=SYSCALL"):   # 0.1.3: the key of another rule, or none
+            if setid.MAY_BE.match(text) and (e := _AUDIT_EVENT.search(text)):
+                set_ids.add(e.group(0))
         elif text.startswith("type=LOGIN "):   # 0.1.2 · cobertura-kernel (S5): quién cambia un loginuid (sin regla)
             # H9 (campo rc3): con el SYSCALL de su mismo evento (el `exe` lo pone el núcleo en ese instante); solo el
             # LOGIN, de un cron o un sshd que ya habían salido salía «?»
@@ -1324,14 +1328,18 @@ def _audit_read(path: str, now: float) -> float | None | bool:
             rec = _login_record(ev)
             if rec is not None:
                 _queue_action(rec)
-    if keyed:
+    if keyed or set_ids:
         grouped: dict[str, list[str]] = {}
         for text in lines:
             e = _AUDIT_EVENT.search(text)
-            if e and e.group(0) in keyed:
+            if e and (e.group(0) in keyed or e.group(0) in set_ids):
                 grouped.setdefault(e.group(0), []).append(text)
         changed, dirs = False, {}
         for event_id, records in grouped.items():
+            if event_id in set_ids:
+                _audit_queue(PRIVBIT_KEY, [records])
+                if event_id not in keyed:
+                    continue
             if keyed[event_id] in (PKG_KEY, EXEC_KEY):   # 0.1.3 (F2): only for the action log, never a finding
                 rec = _pkglock_record(records) if keyed[event_id] == PKG_KEY else _exec_record(records)
                 if rec is not None:
@@ -2386,13 +2394,7 @@ def read_privbit_events(events: list[list[str]] | None = None, known: dict | Non
         sc = _syscall_of(ev)
         if sc.get("success") != "yes":
             continue
-        # chmod/fchmod llevan el modo en a1; fchmodat(2) en a2 (a1 es el puntero a la ruta). Un modo nunca pasa de
-        # 0o7777 y un puntero sí: así no hace falta la tabla de números de llamada de cada arquitectura
-        try:
-            a1 = int(sc.get("a1") or "0", 16)
-            mode = a1 if a1 <= 0o7777 else int(sc.get("a2") or "0", 16)
-        except ValueError:
-            continue
+        mode = setid.mode_of(sc, ev)
         if not mode & 0o6000:
             continue
         # en un directorio el SUID no hace nada y el SGID solo hereda el grupo (`chmod g+s /srv/compartido`, el
@@ -2422,6 +2424,8 @@ def read_privbit_events(events: list[list[str]] | None = None, known: dict | Non
             later.append(ev)
             continue
         names = names or ["?"]
+        if temporary := setid.unnamed(sc, ev):
+            names = [f"{names[0]}/{temporary}"]
         exe, who = sc.get("exe", "?"), f"pid {sc.get('pid', '?')}, uid {sc.get('uid', '?')}"
         # el acto (su número de evento de auditd): otro chmod sobre la misma ruta es OTRA vez, aunque la huella sea la
         # misma (medido con Atomic Red Team: el mismo /tmp/evilBinary replantado dentro de la hora no avisaba)
