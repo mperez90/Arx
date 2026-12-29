@@ -657,11 +657,7 @@ _at_start: dict = {"sets": False}    # A1-c: si había conjuntos fijados al arra
 
 def _soft_count() -> int:
     from arx import sdbus
-    soft = sdbus.manager_property("SoftRebootsCount")
-    return soft & 0xFFFFFFFF if isinstance(soft, int) and not isinstance(soft, bool) else 0
-
-
-SOFT_REBOOT_SYSTEMD = 254     # la primera versión de systemd con soft-reboot
+    return sdbus.soft_reboots() or 0
 
 
 def _soft_known() -> int | None:
@@ -669,12 +665,11 @@ def _soft_known() -> int | None:
     contestó): entonces no se puede decir de qué soft-reboot es un ancla."""
     from arx import sdbus
     from arx.modules import execcaps
-    soft = sdbus.manager_property("SoftRebootsCount")
-    if isinstance(soft, int) and not isinstance(soft, bool):
-        return soft & 0xFFFFFFFF
-    m = re.match(r"v?(\d+)", str(sdbus.manager_property("Version") or ""))
-    version = int(m.group(1)) if m else execcaps.systemd_version()
-    return 0 if version and version < SOFT_REBOOT_SYSTEMD else None
+    soft = sdbus.soft_reboots()
+    if soft is not None or sdbus.manager_property("Version"):
+        return soft
+    version = execcaps.systemd_version()
+    return 0 if version and version < sdbus.SOFT_REBOOT_SYSTEMD else None
 
 
 TREE_PERMITTED_EXITS = ("off", "remove", "window", "package", "soft-reboot")   # las salidas aceptadas (leave_mark)
@@ -15213,10 +15208,8 @@ class Keeper:
                 line.get("boot") != _boot_id() or last != seq:
             # solo la última parada del registro, por apagado y de este arranque
             return {"ok": False, "why": "line"}
-        from arx import sdbus
         from arx.modules import bpflsm
-        soft = sdbus.manager_property("SoftRebootsCount")
-        soft = soft if isinstance(soft, int) and not isinstance(soft, bool) else 0
+        soft = _soft_count()
         with getattr(self, "state_lock", None) or contextlib.nullcontext():
             sec = self.sec
             if sec is None:

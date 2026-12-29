@@ -621,6 +621,7 @@ class OneGateAfterAnother(_InRun):
                     (selfprotect, "_arx_sets", list), (selfprotect, "valid_mark", lambda: False),
                     (sdbus, "manager_property", lambda name, path=None:
                      {"SoftRebootsCount": soft, "Version": version}.get(name)),
+                    (sdbus, "ask", lambda questions, path=None: None),
                     (config, "place_paths", lambda: ["/var/lib/arx"]), (selfprotect, "active_mounts", lambda p: []),
                     (selfprotect, "_quiet_to_come", lambda p: []), (selfprotect, "fstab_inside", lambda p: []),
                     (config, "_fs_id", lambda p, *a, **k: {"dev": 1, "fsid": 2, "ino": 3}),

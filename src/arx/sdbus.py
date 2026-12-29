@@ -1099,6 +1099,34 @@ def manager_property(name: str, path: str = PRIVATE):
     return _call(MANAGER[0], PROPERTIES, "Get", "ss", [MANAGER[1], name], "v", path=path)
 
 
+SOFT_REBOOT_SYSTEMD = 254     # la primera versión de systemd con soft-reboot
+
+
+def soft_reboots() -> int | None:
+    """Qué vuelta del espacio de usuario es esta, dentro del mismo arranque del núcleo: 0 la primera, y otro número
+    tras cada soft-reboot. Solo sirve para comparar si dos momentos son de la misma. systemd la cuenta desde la 256
+    (SoftRebootsCount); la 254 y la 255 hacen soft-reboot y no lo cuentan, pero PID 1 conserva cuándo se llegó por
+    última vez a soft-reboot.target, también tras recargar o volver a ejecutarse: ese momento, en milisegundos, es el
+    número. Llegar a él sin que sysinit.target se haya parado nunca en este arranque no es un soft-reboot. None si
+    systemd no contesta."""
+    import re
+    soft = manager_property("SoftRebootsCount")
+    if isinstance(soft, int) and not isinstance(soft, bool):
+        return soft & 0xFFFFFFFF
+    m = re.match(r"v?(\d+)", str(manager_property("Version") or ""))
+    if m is None:
+        return None
+    if int(m.group(1)) < SOFT_REBOOT_SYSTEMD:
+        return 0
+    of = "org.freedesktop.systemd1.Unit"
+    got = ask([(unit_path("soft-reboot.target"), of, "ActiveEnterTimestampMonotonic"),
+               (unit_path("sysinit.target"), of, "InactiveEnterTimestampMonotonic")])
+    if not got or not all(isinstance(v, int) for v in got):
+        return None
+    reached, stopped = got
+    return (reached // 1000) % 0xFFFFFFFF + 1 if reached and stopped else 0
+
+
 def stop_unit(unit: str, mode: str = "replace", path: str = PRIVATE) -> bool:
     """Para una unidad (StopUnit), sin lanzar ningún proceso. True si systemd aceptó el trabajo."""
     return isinstance(_call(*MANAGER, "StopUnit", "ss", [unit, mode], "o", path=path), str)

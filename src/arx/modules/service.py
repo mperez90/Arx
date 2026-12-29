@@ -1977,8 +1977,7 @@ def _stop_mark() -> Path | None:
 
 def _soft_reboots():
     from arx import sdbus
-    soft = sdbus.manager_property("SoftRebootsCount")
-    return soft if isinstance(soft, int) and not isinstance(soft, bool) else None
+    return sdbus.soft_reboots()
 
 
 def _mark_shutdown_stop(why: str) -> None:

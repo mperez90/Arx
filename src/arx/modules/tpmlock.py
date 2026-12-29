@@ -462,21 +462,34 @@ def _mono(prop: str, unit: str) -> int | None:
     return None
 
 
+INITRD_TARGETS = ("initrd.target", "initrd-switch-root.target")
+
+
+def _first_sysinit(seen: list[tuple[int, str]]) -> int | None:
+    """Cuándo llegó este arranque a sysinit.target por primera vez, según el diario. El initrd tiene el suyo: cuenta el
+    primero después de él. None si el diario ya no lo guarda, o si hubo initrd con systemd y no dice cuándo acabó."""
+    from arx import sdbus
+    left = max((when for when, unit in seen if unit in INITRD_TARGETS), default=0)
+    if not left and sdbus.manager_property("InitRDTimestampMonotonic"):
+        return None
+    return min((when for when, unit in seen if unit == "sysinit.target" and when > left), default=None)
+
+
 def started_before() -> list[str] | None:
     """Las unidades que empezaron a arrancar en este arranque antes de llegar a sysinit.target (el diario de PID 1,
     initrd incluido), por su nombre; None si arx-tpm-lock no corrió en este arranque o no hay diario. Lo que corre
     antes de que ella cierre el índice pudo leerlo; hasta sysinit.target, y no hasta que ella sale, para que lo que
     arranca a la vez que ella cuente siempre, y no según quién llegue antes. Un dispositivo, un target, una slice o lo que
-    solo activa a otra no ejecutan nada: no cuentan (lo que activan sale con su nombre)."""
+    solo activa a otra no ejecutan nada: no cuentan (lo que activan sale con su nombre). Tras un soft-reboot el índice
+    sigue cerrado y PID 1 da la hora de la última vez: cuenta lo de antes de la primera, que está en el diario."""
     import json
     import subprocess
 
     from arx import runcmd
     from arx.modules import earlyunits, selfprotect
-    if selfprotect._soft_count():
-        return None         # tras un soft-reboot, el índice ya estaba cerrado antes de que arrancara nada de ahora
     if not _mono("ExecMainStartTimestampMonotonic", UNIT):
         return None
+    again = bool(selfprotect._soft_count())
     cut = _mono("ActiveEnterTimestampMonotonic", "sysinit.target")
     tool = runcmd.tool("journalctl")
     if not cut or not tool:
@@ -488,15 +501,19 @@ def started_before() -> list[str] | None:
     except (OSError, ValueError, subprocess.SubprocessError) as e:
         vitals.swallowed("tpmlock.started_before", e)
         return None
-    names = set()
+    seen = []
     for line in out.split("\n"):
         try:
             rec = json.loads(line)
             when, unit = int(rec.get("__MONOTONIC_TIMESTAMP") or 0), str(rec.get("UNIT") or "")
         except (ValueError, TypeError, AttributeError):
             continue
-        if unit and 0 < when < cut and unit != UNIT and not unit.endswith(earlyunits.QUIET):
-            names.add(unit[:UNIT_NAME_MAX])
+        if unit and when > 0:
+            seen.append((when, unit))
+    if again and not (cut := _first_sysinit(seen)):
+        return None
+    names = {unit[:UNIT_NAME_MAX] for when, unit in seen
+             if when < cut and unit != UNIT and not unit.endswith(earlyunits.QUIET)}
     return sorted(names)[:BEFORE_MAX]
 
 

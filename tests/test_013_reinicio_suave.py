@@ -177,12 +177,69 @@ class TheValueOfTheTpmIsCovered(unittest.TestCase):
 
 
 class WhatStartedBeforeTheIndexWasClosed(unittest.TestCase):
-    def test_nothing_is_said_after_a_soft_reboot(self):
-        """El índice se cerró en el arranque de antes: lo que arranca ahora no pudo leerlo."""
-        def asked(*a):
-            raise AssertionError("no hace falta preguntarlo")
-        with mock.patch.object(selfprotect, "_soft_count", lambda: 1), mock.patch.object(tpmlock, "_mono", asked):
-            self.assertIsNone(tpmlock.started_before())
+    """El índice se cierra una vez por arranque del núcleo: cuenta lo que hubo antes del primer sysinit.target, también
+    cuando PID 1 ya solo da la hora del último."""
+    FIRST = [(10, "early.service"), (30, "sysinit.target"), (40, "late.service")]
+    SECOND = [(70, "again.service"), (90, "sysinit.target"), (95, "late.service")]
+
+    def said(self, journal, soft, last, initrd=0):
+        import json
+        import types
+        from arx import runcmd, sdbus
+        out = "\n".join(json.dumps({"__MONOTONIC_TIMESTAMP": str(t), "UNIT": u}) for t, u in journal)
+        marks = {"ExecMainStartTimestampMonotonic": 20, "ActiveEnterTimestampMonotonic": last}
+        with mock.patch.object(selfprotect, "_soft_count", lambda: soft), \
+                mock.patch.object(tpmlock, "_mono", lambda prop, unit: marks[prop]), \
+                mock.patch.object(sdbus, "manager_property", {"InitRDTimestampMonotonic": initrd}.get), \
+                mock.patch.object(runcmd, "tool", lambda name: "/bin/" + name), \
+                mock.patch.object(runcmd, "run", lambda *a, **k: types.SimpleNamespace(stdout=out)):
+            return tpmlock.started_before()
+
+    def test_the_first_time(self):
+        self.assertEqual(self.said(self.FIRST, 0, 30), ["early.service"])
+
+    def test_after_a_soft_reboot_the_same_ones(self):
+        self.assertEqual(self.said(self.FIRST + self.SECOND, 60, 90), ["early.service"])
+
+    def test_the_initrd_has_its_own(self):
+        journal = [(1, "in-initrd.service"), (2, "sysinit.target"), (5, "initrd.target"),
+                   (6, "initrd-switch-root.target"), *self.FIRST, *self.SECOND]
+        self.assertEqual(self.said(journal, 1, 90, initrd=1), ["early.service", "in-initrd.service"])
+        self.assertIsNone(self.said([j for j in journal if not j[1].startswith("initrd")], 1, 90, initrd=1))
+
+    def test_a_journal_that_no_longer_has_the_first_one(self):
+        self.assertIsNone(self.said([(95, "late.service")], 1, 90))
+
+
+class WhichRoundOfUserspaceThisIs(unittest.TestCase):
+    def said(self, count=None, version="255.4-1ubuntu8.18", at=(0, 0)):
+        from arx import sdbus
+        asked = []
+        with mock.patch.object(sdbus, "manager_property", {"SoftRebootsCount": count, "Version": version}.get), \
+                mock.patch.object(sdbus, "ask", lambda q: asked.extend(q) or (None if at is None else list(at))):
+            return sdbus.soft_reboots(), len(asked)
+
+    def test_the_count_of_systemd(self):
+        self.assertEqual(self.said(count=0, version="257.13-1"), (0, 0))
+        self.assertEqual(self.said(count=3, version="257.13-1"), (3, 0))
+
+    def test_a_systemd_without_soft_reboots(self):
+        self.assertEqual(self.said(version="252.39-1~deb12u1"), (0, 0))
+
+    def test_a_systemd_that_does_not_count_them(self):
+        self.assertEqual(self.said()[0], 0)
+        first, second = self.said(at=(262859418, 261385858))[0], self.said(at=(662859418, 661385858))[0]
+        self.assertTrue(first and second and first != second)
+        self.assertEqual(second, self.said(at=(662859418, 661385858))[0])
+        self.assertLess(self.said(at=(2 ** 63, 1))[0], 2 ** 32)
+
+    def test_the_target_without_the_stop_is_not_one(self):
+        self.assertEqual(self.said(at=(662859418, 0))[0], 0)
+
+    def test_without_an_answer_it_is_not_known(self):
+        self.assertEqual(self.said(version=None), (None, 0))
+        self.assertIsNone(self.said(at=None)[0])
+        self.assertIsNone(self.said(at=(None, 5))[0])
 
 
 class TheLastSaveComesFirst(unittest.TestCase):
