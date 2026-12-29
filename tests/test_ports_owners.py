@@ -235,7 +235,70 @@ class TheKernelReaders(unittest.TestCase):
         open(os.path.join(d, "cpuinfo"), "w").close()
         with mock.patch.object(recon, "PROC_ROOT", d):
             self.assertEqual(recon._socket_inodes(4242), {"12345"})
+            self.assertEqual(recon._socket_fds(4242), {"12345": 3})
+            self.assertIsNone(recon._socket_inodes(4243))
             self.assertEqual(recon._proc_pids(), {4242})
+
+
+class OwnersWithoutSs(unittest.TestCase):
+    """Sin `ss`, o si esta vez no contesta: los mismos puertos, con sus dueños y escritos igual."""
+
+    ROW = "   0: {} 00000000:0000 {} 00000000:00000000 00:00000000 00000000     0        0 {} 1 0 100 0\n"
+
+    def proc(self, pid, comm, **fds):
+        os.makedirs(os.path.join(self.d, str(pid), "fd"))
+        with open(os.path.join(self.d, str(pid), "comm"), "w", encoding="utf-8") as f:
+            f.write(comm + "\n")
+        for n, inode in fds.items():
+            os.symlink(f"socket:[{inode}]", os.path.join(self.d, str(pid), "fd", n[1:]))
+
+    def setUp(self):
+        from arx.modules import recon
+        self.d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.d, True)
+        texts = {"/proc/net/tcp": "  sl  local_address\n" + self.ROW.format("0100007F:0016", "0A", 111)
+                 + self.ROW.format("00000000:0050", "0A", 222) + self.ROW.format("0100007F:1F90", "01", 333),
+                 "/proc/net/udp": "  sl  local_address\n" + self.ROW.format("00000000:0035", "07", 444)}
+        self.recon = recon
+
+        def read(path, *_a, **_k):
+            if str(path).startswith("/proc/net/"):
+                if str(path) not in texts:
+                    raise FileNotFoundError(str(path))
+                return texts[str(path)]
+            with open(path, encoding="utf-8", newline="\n") as f:
+                return f.read()
+        for name, new in (("PROC_ROOT", self.d), ("textread", read), ("_run", lambda *_a, **_k: None),
+                          ("_ports_cache", {})):
+            p = mock.patch.object(recon, name, new)
+            p.start()
+            self.addCleanup(p.stop)
+
+    def test_the_owners_come_from_the_descriptors(self):
+        self.proc(812, "sshd", _3=111, _7=333)
+        self.proc(900, "nginx", _6=222)
+        self.proc(901, "nginx", _6=222, _9=555)
+        self.assertEqual({(p["proto"], p["local"]): p["process"] for p in self.recon._collect_ports()},
+                         {("tcp", "127.0.0.1:22"): 'users:(("sshd",pid=812,fd=3))',
+                          ("tcp", "*:80"): 'users:(("nginx",pid=900,fd=6),("nginx",pid=901,fd=6))',
+                          ("udp", "*:53"): ""})
+        self.assertEqual(self.recon._ports_cache, {})
+
+    def test_the_name_is_only_a_name(self):
+        self.proc(50, 'a",pid=1,"\x01', _3=111)
+        got = next(p["process"] for p in self.recon._collect_ports() if p["local"].endswith(":22"))
+        self.assertEqual(got, 'users:(("a??pid?1???",pid=50,fd=3))')
+
+    def test_with_ss_too(self):
+        for users, want in (
+                ('users:(("sshd",pid=812,fd=3),("systemd",pid=1,fd=50))', None),
+                ('users:(("(sd-pam)",pid=812,fd=3))', None),
+                ('users:(("a",pid=1,fd=3)",pid=50,fd=7),("b",pid=51,fd=8))',
+                 'users:(("a??pid?1?fd?3)",pid=50,fd=7),("b",pid=51,fd=8))')):
+            with self.subTest(users), mock.patch.object(
+                    self.recon, "_run", lambda *_a, users=users, **_k: f"tcp LISTEN 0 128 0.0.0.0:22 0.0.0.0:* {users}"):
+                self.recon._ports_cache.clear()
+                self.assertEqual([p["process"] for p in self.recon._collect_ports()], [want or users])
 
 
 @unittest.skipUnless(sys.platform == "linux" and os.path.exists("/usr/bin/ss") or os.path.exists("/usr/sbin/ss")
@@ -263,6 +326,11 @@ class RealInheritedListener(unittest.TestCase):
         self.addCleanup(child.kill)
         after = owners()
         self.assertIn(f"pid={child.pid}", after)
+        with mock.patch.object(recon, "_run", lambda *_a, **_k: None):
+            recon._ports_cache.clear()
+            without = owners()
+        for pid in (os.getpid(), child.pid):
+            self.assertIn(f"pid={pid},", without)
 
 
 if __name__ == "__main__":

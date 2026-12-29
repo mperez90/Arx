@@ -161,8 +161,8 @@ def _procfs_host(addr: str) -> str:
     return addr  # interfaz concreta: el hex crudo basta para clasificar
 
 
-def _parse_procfs_net(text: str, proto: str, listen_state: str) -> list[dict]:
-    """Parsea el contenido de un /proc/net/{tcp,tcp6,udp,udp} ya leído."""
+def _parse_procfs_net(text: str, proto: str, listen_state: str, owners: dict[str, str] | None = None) -> list[dict]:
+    """Parsea el contenido de un /proc/net/{tcp,tcp6,udp,udp6} ya leído; `owners`, los dueños por inodo."""
     ports: list[dict] = []
     for line in textlines(text)[1:]:
         f = line.split()
@@ -176,17 +176,44 @@ def _parse_procfs_net(text: str, proto: str, listen_state: str) -> list[dict]:
         if not port:
             continue
         local = f"{_procfs_host(addr)}:{port}"
-        ports.append({"proto": proto, "local": local,
-                      "exposed": _classify_exposure(local), "process": ""})
+        ports.append({"proto": proto, "local": local, "exposed": _classify_exposure(local),
+                      "process": (owners or {}).get(f[9], "") if len(f) > 9 else ""})
     return ports
+
+
+# Un dueño en la salida de `ss -p`. El nombre tiene 15 caracteres como mucho: no cabe en él el final de un dueño y el
+# principio de otro, así que lo que sigue a cada uno dice dónde acaba.
+_OWNER_RE = re.compile(r'\("(.*?)",pid=(\d+),fd=(\d+)\)(?=,\("|\)$)')
+
+
+def _plain_name(name: str) -> str:
+    """El nombre del proceso sin los caracteres con los que se escribe la lista de dueños."""
+    return "".join("?" if c in '",=' or not c.isprintable() else c for c in name)
+
+
+def _plain_owners(users: str) -> str:
+    return _OWNER_RE.sub(lambda m: f'("{_plain_name(m[1])}",pid={m[2]},fd={m[3]})', users)
+
+
+def _owners_procfs(inodes: set[str]) -> dict[str, str]:
+    """{inodo: dueños} de esos sockets según los descriptores de cada proceso, escritos como los escribe `ss -p`:
+    `users:(("sshd",pid=812,fd=3),("systemd",pid=1,fd=50))`."""
+    found: dict[str, list[str]] = {}
+    for pid in sorted(_proc_pids()) if inodes else ():
+        fds = _socket_fds(pid) or {}
+        for inode in sorted(fds.keys() & inodes):
+            name = _plain_name((_read(f"{PROC_ROOT}/{pid}/comm") or "").strip())
+            found.setdefault(inode, []).append(f'("{name}",pid={pid},fd={fds[inode]})')
+    return {inode: f"users:({','.join(who)})" for inode, who in found.items()}
 
 
 def _collect_ports_procfs() -> list[dict]:
     """Fallback sin iproute2: lee /proc/net/{tcp,tcp6,udp,udp6} directamente.
 
-    Un agente de seguridad no puede perder un sensor entero porque falte `ss`.
+    Un agente de seguridad no puede perder un sensor entero porque falte `ss`, ni quedarse sin saber de quién es cada
+    puerto porque esta vez no contestara: los dueños se buscan en los descriptores de los procesos.
     """
-    ports: list[dict] = []
+    read: list[tuple[str, str, str]] = []
     for path, proto, state in (("/proc/net/tcp", "tcp", "0A"),      # 0A = LISTEN
                                ("/proc/net/tcp6", "tcp", "0A"),
                                ("/proc/net/udp", "udp", "07"),       # 07 = no conectado
@@ -195,8 +222,10 @@ def _collect_ports_procfs() -> list[dict]:
             text = textread(Path(path))
         except OSError:
             continue
-        ports += _parse_procfs_net(text, proto, state)
-    return ports
+        read.append((text, proto, state))
+    rows = (line.split() for text, _, state in read for line in textlines(text)[1:] if f" {state} " in line)
+    owners = _owners_procfs({f[9] for f in rows if len(f) > 9})
+    return [p for text, proto, state in read for p in _parse_procfs_net(text, proto, state, owners)]
 
 
 def collect_ports() -> list[dict]:
@@ -234,9 +263,15 @@ def _proc_pids() -> set[int]:
 
 
 def _socket_inodes(pid: int) -> set[str] | None:
-    """Los inodos de los sockets que tiene abiertos ese proceso (`socket:[1234]` en /proc/<pid>/fd); None si ya no existe o
-    no se puede leer."""
-    inodes: set[str] = set()
+    """Los inodos de los sockets que tiene abiertos ese proceso; None si ya no existe o no se puede leer."""
+    fds = _socket_fds(pid)
+    return None if fds is None else set(fds)
+
+
+def _socket_fds(pid: int) -> dict[str, int] | None:
+    """{inodo: descriptor} de los sockets que tiene abiertos ese proceso (`socket:[1234]` en /proc/<pid>/fd); None si ya no
+    existe o no se puede leer."""
+    inodes: dict[str, int] = {}
     try:
         with os.scandir(f"{PROC_ROOT}/{pid}/fd") as entries:
             for e in entries:
@@ -245,7 +280,7 @@ def _socket_inodes(pid: int) -> set[str] | None:
                 except OSError:
                     continue  # lo cerró mientras tanto
                 if target.startswith("socket:[") and target.endswith("]"):
-                    inodes.add(target[8:-1])
+                    inodes.setdefault(target[8:-1], int(e.name))
     except OSError:
         return None
     return inodes
@@ -340,7 +375,7 @@ def _collect_ports() -> list[dict] | None:
         if len(f) < 5 or f[0] in ("Netid", "State"):
             continue
         local = f[4]
-        proc = " ".join(f[6:]) if len(f) > 6 else ""
+        proc = _plain_owners(" ".join(f[6:])) if len(f) > 6 else ""
         ports.append(
             {
                 "proto": f[0],

@@ -868,24 +868,36 @@ def program_reason(pid: int, exe: str, want_gid: int | None = None, proc: str | 
     return reason if reason and _raised(pid, want_gid, proc) is not False else None
 
 
-def _auxv(pid: int, proc: str) -> dict | None:
-    """El vector auxiliar que el exec dejó a lo que corre; None si no se puede leer o el exec aún no lo ha escrito."""
+def _auxv_raw(pid: int, proc: str) -> bytes | None:
     try:
         fd = os.open(f"{proc}/{pid}/auxv", os.O_RDONLY | getattr(os, "O_CLOEXEC", 0))
     except OSError:
         return None
     try:
-        raw = os.read(fd, AUXV_MAX)
+        return os.read(fd, AUXV_MAX)
     except OSError:
         return None
     finally:
         os.close(fd)
+
+
+def _auxv(pid: int, proc: str) -> dict | None:
+    """El vector auxiliar que el exec dejó a lo que corre; None si no se puede leer o el exec aún no lo ha escrito."""
+    raw = _auxv_raw(pid, proc)
+    if raw is None:
+        return None
     # las parejas (clave, valor) son del ancho del programa: en uno de 32 bits, la primera palabra lleva las dos
     wide = len(raw) >= 16 and struct.unpack_from("=Q", raw)[0] < 1 << 32
     form = "=QQ" if wide else "=II"
     n = struct.calcsize(form)
     got = dict(struct.iter_unpack(form, raw[:len(raw) - len(raw) % n]))
     return got if AT_EUID in got and AT_SECURE in got else None
+
+
+def _loading(pid: int, proc: str) -> bool:
+    """¿Está a medias el exec que carga lo que corre? Su vector está ahí y aún en blanco; el de un proceso que terminó no
+    tiene ni eso."""
+    return bool(_auxv_raw(pid, proc)) and _auxv(pid, proc) is None
 
 
 def _raised(pid: int, want_gid: int | None, proc: str) -> bool | None:
@@ -1418,6 +1430,7 @@ def _judge(tgid: int, prev, ts: int, enforce, what: str, gid: int | None = None,
     want = gid if what == "gid" else None
     _late_fcaps(tgid, ts, proc)
     shape = ids is not None and _exec_shape(ids, tid, tgid, want)
+    looked = _now_ns()
     reason = program_reason(tgid, exe, want)
     before = _gone(tgid, birth, exe, want, proc) if not reason and (shape or ids is None) else None
     if before and not shape:
@@ -1431,7 +1444,7 @@ def _judge(tgid: int, prev, ts: int, enforce, what: str, gid: int | None = None,
     w = {"tgid": tgid, "birth": birth, "ppid": ppid, "exe": exe, "origin": origin, "ts": ts, "what": what, "gid": gid,
          "why": reason, "gid_seen": what == "gid", "lost": ids is None or _lossy(), "due": ts + int(AWAIT_S * 1e9),
          "unsure": unsure, "runs": runs, "before": _ended.get(tgid, 0), "passed": bool(before), "doubt": bool(before),
-         "read": read}
+         "read": read, "looked": looked, "loading": False}
     if unsure and reason == "fcap":
         return None                        # quien lo da es él mismo, no su exec
     if reason and ids is not None and reason != "fcap":
@@ -1443,6 +1456,8 @@ def _judge(tgid: int, prev, ts: int, enforce, what: str, gid: int | None = None,
         else:
             if before:
                 w["due"] = read + SETTLE_NS          # su exec terminó antes de leer esto: su aviso está ya en la cola
+            else:
+                w["loading"] = _loading(tgid, proc)
             w["doubt"] = w["doubt"] or plain is None
             _check_content(tgid, birth, origin, ts, proc)
             st = _file if before else _exe_stat(tgid, proc)
@@ -1516,6 +1531,23 @@ def _ended_its_own(w: dict, end: int) -> bool:
     return r is not None and not (end and r["then"] is not None and r["then"] < end)
 
 
+def _ended_before_it(w: dict, end: int) -> None:
+    """El exec que acaba de terminar (`end`) lo hizo antes de mirar qué corría: pudo ser el de otro programa que también da
+    poderes y puso a ese en su lugar (`doas su -`). La razón es entonces el primero. Si lo que corría aún se estaba
+    cargando, ese final no puede ser el suyo: sin otro que lo explique, se decide como cuando ya corre otra cosa."""
+    from arx.modules import privcontent
+    tgid = w["tgid"]
+    runs, read = privcontent.gave(tgid, w["birth"])
+    got = _given_by([r for r in runs if r["then"] is None or r["then"] >= end], _exe_stat(tgid, _state["proc"]),
+                    w["before"], w["gid"])
+    if got is not None:
+        w["exe"], w["why"], _file = got
+        w["doubt"] = False
+    elif w["loading"]:
+        w["why"] = "unread" if not read else "unseen" if _may_miss(w["ts"]) else None
+        w["doubt"] = False
+
+
 def _note_exec(tgid: int, proc: str) -> None:
     """Un exec que no subió a nadie: si su programa da poderes, se apunta que a este proceso no se los dio; si da
     capacidades, cuáles le dejó."""
@@ -1553,7 +1585,9 @@ def on_exec(tgid: int, ts: int = 0) -> None:
     if w is not None:
         _plain.pop(tgid, None)
         _fcaps.pop(tgid, None)
-        if w["doubt"] and not w["lost"] and not _ended_its_own(w, ts):
+        if not w["lost"] and not w["passed"] and 0 < ts < w["looked"]:
+            _ended_before_it(w, ts)
+        if w["why"] is None or w["doubt"] and not w["lost"] and not _ended_its_own(w, ts):
             _not_its_exec(w)
         else:
             _its_exec(w)

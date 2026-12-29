@@ -577,6 +577,57 @@ class InItsPlace(ReadAfterTheNext):
                     privwatch.on_exec(300, 1002 * MS)
                     self.assertEqual((privwatch._why[(300, 500)]["exe"], privwatch.take()), (doas, []))
 
+    def test_and_the_other_is_still_loading(self):
+        """El segundo, a medias: su vector aún está en blanco. El exec que termina es el del primero."""
+        doas = os.path.join(self.p.root, "doas")
+        open(doas, "w").close()
+        os.chmod(doas, 0o4755)
+        self.gives[doas] = "suid"
+        for aux in (b"\0" * 16, auxv(0, 0, 0, 0, secure=0)[:32], None):
+            with self.subTest(aux=aux):
+                self.fresh()
+                privwatch._ended[300] = 990 * MS
+                self.runs(300, self.su, uids=(0,) * 4, aux=aux)
+                self.opened(doas, 995 * MS)
+                self.opened(self.su, 1004 * MS)
+                self.assertIsNone(self.uid())
+                privwatch.on_exec(300, 1002 * MS)
+                self.assertEqual((privwatch._why[(300, 500)]["exe"], self.why(), privwatch.take()), (doas, "suid-unverified", []))
+                self.assertIsNone(privwatch.on_uid(300, 0, 0, 1003 * MS))
+                privwatch.on_exec(300, 1015 * MS)
+                self.assertEqual(privwatch.take(), [])
+
+    def test_the_one_that_loads_did_not_end_before(self):
+        """A medias al mirarlo, y termina un exec de antes: no es el suyo, y sin otro que lo explique no hay razón."""
+        for end, missed, want in ((1002 * MS, False, [True]), (1002 * MS, True, [False]), (1011 * MS, False, [])):
+            with self.subTest(end=end, missed=missed):
+                self.fresh()
+                self.missed.return_value = missed
+                privwatch._ended[300] = 990 * MS
+                self.runs(300, self.su, uids=(ME, 0, 0, 0), aux=b"\0" * 16)
+                self.opened(self.su, 1004 * MS)
+                self.assertIsNone(self.uid())
+                privwatch.on_exec(300, end)
+                self.assertEqual([f["target"].get("via") != "unseen" for f in privwatch.take() if f["kind"] == "uid_elevation"],
+                                 want)
+                if end > self.now:
+                    self.assertEqual((privwatch._why[(300, 500)]["exe"], self.why()), (self.su, "suid"))
+
+    def test_alone_it_is_the_one_that_runs(self):
+        """El único que da poderes, con su exec ya terminado al mirarlo, o ya terminado él: no hay otro que buscar."""
+        for aux in (auxv(ME, 0), b"", None):
+            for old in (None, 985 * MS):
+                with self.subTest(aux=aux, old=old):
+                    self.fresh()
+                    privwatch._ended[300] = 990 * MS
+                    self.runs(300, self.su, uids=(ME, 0, 0, 0), aux=aux)
+                    if old:
+                        self.opened(self.su, old)
+                    self.opened(self.su, 995 * MS)
+                    self.assertIsNone(self.uid())
+                    privwatch.on_exec(300, 1002 * MS)
+                    self.assertEqual((privwatch._why[(300, 500)]["exe"], self.why(), privwatch.take()), (self.su, "suid", []))
+
     def test_the_second_is_not_the_first(self):
         """El primero se abrió en un exec que ya había terminado, y el que corre no recibió nada: es del que corre."""
         self.runs(300, self.su, uids=(0,) * 4, aux=auxv(0, 0, 0, 0, secure=0))
