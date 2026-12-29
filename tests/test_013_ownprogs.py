@@ -9,13 +9,14 @@ import threading
 import time
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest import mock
 
 os.environ["ARX_LANG"] = "es"
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
 
 from arx import config, obstime
-from arx.modules import bpflsm, ownprogs, pkgdb, rootcheck, selfprotect
+from arx.modules import bpflsm, bpfring, gate, ownprogs, pkgdb, rootcheck, rushguard, selfprotect
 
 GET = ownprogs.BPF_PROG_GET_FD_BY_ID
 
@@ -145,6 +146,13 @@ class Programs(unittest.TestCase):
         self.assertEqual(bpflsm.loaded, {101})
         self.assertFalse((config.state_dir() / ownprogs.FILE).exists())
         self.assertEqual(self.other(), {101})               # ya publicado, sin haber acabado de cargar
+
+    def test_what_it_loaded_stays_in_the_list_it_settles_on(self):
+        """La lista definitiva se hace con lo que cada parte dice tener: lo que cargó este proceso va siempre."""
+        with mock.patch.object(pkgdb, "NO_PROCESSES", True):
+            self.arx(3)
+        selfprotect._publish_ids({101, 900})
+        self.assertEqual(self.other(), {101, 102, 103, 900})
 
     def test_the_gate_writes_now_and_then_while_it_loads(self):
         with mock.patch.object(pkgdb, "NO_PROCESSES", True), mock.patch.object(config, "write_json", wraps=config.write_json) as w:
@@ -280,6 +288,48 @@ class Programs(unittest.TestCase):
         with mock.patch.object(config, "locked", side_effect=config.LockTimeout("x")):
             self.arx()
             self.assertEqual(self.other(), {101})
+
+
+class WhatTheGateHolds(unittest.TestCase):
+    """Los objetos BPF que el gate da por suyos salen de cada parte que los tiene."""
+
+    def burst(self):
+        b = object.__new__(rushguard.Burst)
+        b.fds, b.ring = {"conf": 11, "roots": 12}, mock.Mock(fd=13, lost_fd=14)
+        b.progs, b.links = [15, 16], [17, 18]
+        return b
+
+    def held(self, **parts):
+        g = SimpleNamespace(**{"brake": None, "still": None, "bpf": None, **parts})
+        with mock.patch.dict(bpfring._urgent, {"ring": None}):
+            return gate._gate_bpf_fds(g)
+
+    def test_every_part(self):
+        bpf = SimpleNamespace(protect_fd=1, denied_fd=2, zones_fd=-1, prog_fd=None, link_fd=5, hb_fd=6)
+        brake = SimpleNamespace(fds=[21, 22], links={"kill": 23})
+        still = SimpleNamespace(still=SimpleNamespace(fds=[31], links={"x": 32}))
+        self.assertEqual(sorted(self.held(brake=brake, still=still, bpf=bpf, burst_own=self.burst())),
+                         [1, 2, 5, 6, *range(11, 19), 21, 22, 23, 31, 32])
+
+    def test_nothing_yet(self):
+        self.assertEqual(self.held(), [])
+
+    def test_the_ring_of_the_process(self):
+        with mock.patch.dict(bpfring._urgent, {"ring": mock.Mock(fd=41, lost_fd=42)}):
+            self.assertEqual(gate._gate_bpf_fds(SimpleNamespace(brake=None, still=None, bpf=None)), [41, 42])
+        with mock.patch.dict(bpfring._urgent, {"ring": mock.Mock(fd=-1, lost_fd=-1)}):
+            self.assertEqual(bpfring.own_fds(), [])
+
+    def test_none_of_the_burst_guard_while_it_closes(self):
+        b, seen = self.burst(), []
+        ring = b.ring
+        ring.close = lambda: seen.append(b.own_fds())
+        with mock.patch.object(bpflsm, "close_fds", lambda progs, links: seen.append((progs, links, b.own_fds()))), \
+                mock.patch.object(rushguard.os, "close", lambda fd: seen.append(fd)):
+            b.close()
+        self.assertEqual(seen, [([15, 16], [17, 18], []), [], 11, 12])
+        self.assertEqual(b.own_fds(), [])
+
 
 
 @unittest.skipUnless(sys.platform == "linux" and hasattr(os, "geteuid") and os.geteuid() == 0, "root en Linux")

@@ -467,6 +467,11 @@ class Burst:
                            b"arx_burst_" + hook[:5].encode(), flags=BPF_F_SLEEPABLE,
                            variant=b"" if self.cedes else b"nocede")[0]
 
+    def own_fds(self) -> list[int]:
+        """Los descriptores de sus objetos BPF; cerrado, ninguno."""
+        ring = self.ring
+        return [*self.fds.values(), *((ring.fd, ring.lost_fd) if ring is not None else ()), *self.progs, *self.links]
+
     def turn(self, on: bool) -> None:
         b.map_update(self.fds["conf"], struct.pack("<I", 0), struct.pack("<IIQQQ", int(on), self.gate, 0, self.late(), 0))
 
@@ -485,15 +490,14 @@ class Burst:
             b.map_update(self.fds["roots"], k, struct.pack("<Q", 1))
 
     def close(self) -> None:
-        b.close_fds(self.progs, self.links)
-        self.progs, self.links = [], []
-        if self.ring is not None:
-            self.ring.close()
-            self.ring = None
-        for fd in self.fds.values():
+        progs, links, ring, maps = self.progs, self.links, self.ring, self.fds
+        self.progs, self.links, self.ring, self.fds = [], [], None, {}      # antes: own_fds() no da números ya cerrados
+        b.close_fds(progs, links)
+        if ring is not None:
+            ring.close()
+        for fd in maps.values():
             with contextlib.suppress(OSError):
                 os.close(fd)
-        self.fds = {}
 
 
 # ── la respuesta del gate ────────────────────────────────────────────────────

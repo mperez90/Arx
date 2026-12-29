@@ -274,6 +274,12 @@ def why() -> str | None:
     return _urgent["why"]
 
 
+def own_fds() -> list[int]:
+    """Los descriptores del anillo de este proceso, si lo tiene."""
+    ring = _urgent["ring"]
+    return [fd for fd in (ring.fd, ring.lost_fd) if fd >= 0] if ring is not None else []
+
+
 def close() -> None:
     """Al salir: el hilo y el ringbuf (los programas que escriben en él se cierran antes)."""
     with _urgent["lock"]:

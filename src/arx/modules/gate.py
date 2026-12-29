@@ -1999,7 +1999,7 @@ class Gate:
                 kept = None
                 try:
                     with self._creating():
-                        kept = rushguard.Burst()
+                        kept = self.burst_own = rushguard.Burst()   # aquí dentro: al salir se guardan sus ids
                     now = rushguard.BurstGate(kept, self.first, found=self._rush_found)
                     now.set_roots(self.first.roots)
                     now.start()
@@ -4181,6 +4181,18 @@ def _still_fds(g) -> list[int]:
     return [*s.fds, *s.links.values()] if s is not None else []
 
 
+def _gate_bpf_fds(g) -> list[int]:
+    """Los objetos BPF que tiene el gate fuera de la autoprotección: el freno (sus enlaces van aparte: se enganchan y se
+    sueltan según haga falta), lo que mantiene parado, las ráfagas, el anillo urgente y el backend."""
+    from arx.modules import bpfring
+    brake, burst = g.brake, getattr(g, "burst_own", None)
+    return [*(getattr(brake, "fds", None) or []), *(getattr(brake, "links", None) or {}).values(), *_still_fds(g),
+            *(burst.own_fds() if burst is not None else []), *bpfring.own_fds(),
+            *(fd for fd in (getattr(g.bpf, k, None) for k in ("protect_fd", "denied_fd", "zones_fd", "prog_fd",
+                                                              "link_fd", "hb_fd"))
+              if isinstance(fd, int) and fd >= 0)]
+
+
 def _still_now(g) -> dict:
     """Lo que mantiene parado lo que Arx paró: por qué camino del núcleo, qué no cubre aquí y cuántas veces negó."""
     s = getattr(getattr(g, "still", None), "still", None)
@@ -5290,12 +5302,7 @@ def _run_service(cfg: dict | None = None) -> int:
         # los programas del freno y del backend también son de Arx: nadie fuera de Arx los pide por su id (modguard)
         keeper.opens = g.opens
         keeper.writer_health = writer.health   # Q2: lo que el guardián tiene que saber del escritor, por el socket
-        # (los enlaces del freno van aparte, en brake.links: se enganchan y se sueltan según haga falta)
-        keeper.extra_fds = lambda: list(getattr(g.brake, "fds", None) or []) + \
-            list((getattr(g.brake, "links", None) or {}).values()) + _still_fds(g) + [
-            fd for fd in (getattr(g.bpf, k, None) for k in ("protect_fd", "denied_fd", "zones_fd", "prog_fd",
-                                                              "link_fd", "hb_fd"))
-            if isinstance(fd, int) and fd >= 0]
+        keeper.extra_fds = lambda: _gate_bpf_fds(g)
         # B101: quién escribe los scripts de los servicios con una ventana de cuenta abierta (lo marca la autoprotección
         # al abrirse la ventana, antes de contestar); una lease de lectura que alguien rompa no avisa con SIGIO
         from arx.modules import opwrites

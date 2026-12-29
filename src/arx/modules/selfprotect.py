@@ -17283,8 +17283,9 @@ def _publish_ids(ids, now: float | None = None, more: bool = False) -> None:
     """Los ids de los programas y mapas de Arx, para que las comprobaciones de Arx no los pidan (lo negaría el núcleo
     a la CLI, que no es un proceso del servicio). rc12: los mismos ids no se reescriben cada 2 s (0,3 ms): al cambiar,
     al momento; si no, una vez por minuto (por si alguien borró el fichero). `more`: el gate sigue cargando y la lista lo dice."""
+    from arx.modules import bpflsm
     now = time.monotonic() if now is None else now
-    ids = frozenset(int(i) for i in ids)
+    ids = frozenset(int(i) for i in ids) | bpflsm.loaded     # y los que cargó este proceso, estén o no en la lista
     if ids == _published["ids"] and more == _published.get("more", False) and 0 <= now - _published["at"] < PUBLISH_EVERY_S:
         return
     try:
