@@ -3,6 +3,7 @@
 Cada aviso que se lee trae abierto el fichero del que habla: una lectura de 64 KiB son hasta 2.730 descriptores de golpe. Si
 no quedan, el núcleo no puede crear el del aviso siguiente y niega él mismo ese permiso. `read` pide, cada vez, solo los que
 caben dejando una reserva para lo demás que abre el proceso: el resto sigue en la cola del núcleo hasta la lectura siguiente.
+La cuenta es una para todos los lectores del proceso: lo que uno está leyendo ya no lo puede pedir otro.
 
 Cerrar el fd de un grupo desde otro hilo libera su número, y el siguiente `fanotify_init` de otro módulo lo recibe.
 El hilo lector del grupo viejo, que aún tiene ese número (dentro de `poll`, o entre `poll` y `read`), leería
@@ -18,15 +19,19 @@ libera `release`, y solo lo llama quien lee el grupo, al salir.
 from __future__ import annotations
 
 import os
+import threading
 import time
 
 READ_MAX = 64 * 1024
 EVENT_BYTES = 24              # lo que ocupa un aviso, y cada uno trae un descriptor
+PIDFD_EVENT = {"fds": 2, "size": 32}   # con FAN_REPORT_PIDFD: 8 bytes más, y otro descriptor
+NOTICES = 256                 # avisos por lectura en un grupo que solo informa: nadie espera su respuesta
 RESERVE = 128                 # descriptores que quedan para lo demás del proceso
 COUNT_EVERY_S = 0.25          # cada cuánto se cuentan los abiertos si sobran; si no, en cada lectura
 SLACK = 4096                  # una lectura que deja sitio para otro aviso vació la cola
 FDS = "/proc/self/fd"
-_free: dict = {"at": float("-inf"), "n": 0}
+_free: dict = {"at": float("-inf"), "n": 0, "taking": 0}   # taking: los que pueden traer las lecturas en marcha
+_lock = threading.Lock()
 
 
 def _open_now() -> int:
@@ -34,8 +39,9 @@ def _open_now() -> int:
     return n if n > 0 else len(os.listdir(FDS))
 
 
-def room(now: float | None = None) -> int:
-    """Cuántos bytes de avisos se pueden leer ahora: al menos uno, para que la cola avance, y como mucho READ_MAX."""
+def room(now: float | None = None, fds: int = 1, size: int = EVENT_BYTES, events: int | None = None) -> int:
+    """Cuántos bytes de avisos se pueden leer ahora: al menos uno, para que la cola avance, y como mucho READ_MAX.
+    Cada aviso ocupa `size` bytes y trae `fds` descriptores; nunca más de `events` avisos."""
     import resource
     now = time.monotonic() if now is None else now
     most = READ_MAX // EVENT_BYTES
@@ -46,14 +52,24 @@ def room(now: float | None = None) -> int:
         except OSError:           # sin /proc que lo diga, como si la mitad estuviera en uso
             used = soft // 2
         _free.update(at=now, n=2 * most if soft == resource.RLIM_INFINITY else soft - used - RESERVE)
-    return EVENT_BYTES * max(1, min(most, _free["n"]))
+    fit = min(READ_MAX // size, (_free["n"] - _free["taking"]) // fds)
+    return size * max(1, fit if events is None else min(fit, events))
 
 
-def read(fd: int) -> tuple[bytes, bool]:
+def read(fd: int, fds: int = 1, size: int = EVENT_BYTES, events: int | None = None) -> tuple[bytes, bool]:
     """(los avisos que hay, si con ellos quedó vacía la cola). Lanza el OSError de la lectura."""
-    size = room()
-    data = os.read(fd, size)
-    return data, len(data) <= size - min(SLACK, size // 2)
+    with _lock:
+        want = room(None, fds, size, events)
+        taking = want // size * fds
+        _free["taking"] += taking
+    data = b""
+    try:
+        data = os.read(fd, want)      # sin el cerrojo: un grupo que espera no detiene a los demás lectores
+    finally:
+        with _lock:
+            _free["taking"] -= taking
+            _free["n"] -= -(-len(data) // size) * fds
+    return data, len(data) <= want - min(SLACK, want // 2)
 
 
 def retire(fd: int) -> None:

@@ -579,7 +579,7 @@ class Watch:
                 if not got:
                     continue
                 try:
-                    buf = os.read(fd, 65536)
+                    buf, _emptied = fanfd.read(fd)
                 except BlockingIOError:
                     continue
                 if not buf:
