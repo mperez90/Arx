@@ -8853,6 +8853,10 @@ ES = {
         'El gate de Arx comprueba ahora él mismo las cuentas de Arx; tomó estas de /etc/arx: {names}',
     'anything written by hand before this version came in with them. If one of them is not yours, remove it:  sudo arx account remove <name>':
         'lo que se escribiera a mano antes de esta versión entró con ellas. Si alguna no es tuya, bórrala:  sudo arx account remove <nombre>',
+    "Arx's gate checks the Arx accounts itself from now on; the ones just created: {names}":
+        'Desde ahora el gate de Arx comprueba él mismo las cuentas de Arx; las recién creadas: {names}',
+    'if one of them is not yours, remove it:  sudo arx account remove <name>':
+        'si alguna no es tuya, bórrala:  sudo arx account remove <nombre>',
     'its gate was restarted and came back with different Arx accounts: someone with root may have given themselves an account':
         'su gate se reinició y volvió con otras cuentas de Arx: puede que alguien con root se haya dado una cuenta',
     "the change to {names} is in the accounts file, but Arx's gate did not take it ({why}): there it is still as it was":

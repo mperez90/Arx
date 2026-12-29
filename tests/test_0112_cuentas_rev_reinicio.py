@@ -13,6 +13,7 @@ import tempfile  # noqa: E402
 import threading  # noqa: E402
 import time  # noqa: E402
 import unittest  # noqa: E402
+from datetime import datetime, timezone  # noqa: E402
 from unittest import mock  # noqa: E402
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
@@ -601,6 +602,68 @@ class N1_EveryUnexplainedRestartOfTheGateIsTold(_Restart):
         selfprotect._gate_seen.update(started=None, accounts=None)       # arranque del servidor o actualización
         self.restart_gate()
         self.assertEqual(self.sweep(), [])
+
+
+class TheFirstLookAtItsAccounts(_Restart):
+    """La primera vez que el guardián mira un gate con cuentas: las recién creadas por Arx se dicen de información; las
+    que estaban de antes, o de las que no consta quién las creó, alto."""
+
+    ALL = ("ana", "luis", "mperez")
+
+    def created(self, *names, ago: float = 5.0):
+        at = datetime.fromtimestamp(time.time() - ago, timezone.utc).isoformat()
+        return [{"kind": "account_created", "account": n, "at": at} for n in names]
+
+    def first(self, recs):
+        from arx.modules import logchain
+        self.start()
+        real = logchain.records
+
+        def records(path, kinds, *a, **k):
+            if "account_created" not in kinds:
+                return real(path, kinds, *a, **k)
+            if isinstance(recs, Exception):
+                raise recs
+            return recs
+        with mock.patch.object(selfprotect, "ask_gate", self.ask), mock.patch.object(logchain, "records", records):
+            return [f for f in self.sweep() if f["kind"] == "self_accounts"]
+
+    def test_just_created_is_information(self):
+        out = self.first(self.created(*self.ALL))
+        self.assertEqual([f["sev"] for f in out], ["info"])
+        self.assertIn("ana, luis, mperez", out[0]["detail"])
+        self.assertIn("arx account remove", out[0]["why"])
+
+    def test_told_once(self):
+        self.assertEqual(len(self.first(self.created(*self.ALL))), 1)
+        with mock.patch.object(selfprotect, "ask_gate", self.ask):
+            self.assertEqual(self.sweep(), [])
+
+    def test_what_is_not_known_to_be_new_stays_high(self):
+        for name, recs in (("sin registro", []), ("falta una", self.created("mperez", "luis")),
+                           ("de antes", self.created(*self.ALL, ago=2 * 3600)),
+                           ("del futuro", self.created(*self.ALL, ago=-600)),
+                           ("sin hora", [{"account": n} for n in self.ALL]),
+                           ("ilegible", OSError(5, "registro"))):
+            with self.subTest(name):
+                self.assertFalse(selfprotect._just_created([]))
+                selfprotect._gate_seen.clear()
+                selfprotect._gate_seen.update(started=None, accounts=None, tainted=False, down=False)
+                with mock.patch.object(selfprotect, "_load_seen", lambda: None), \
+                        mock.patch.object(selfprotect, "_last_seen_record", lambda: None):
+                    self.assertEqual([f["sev"] for f in self.first(recs)], ["high"])
+
+    def test_with_a_sealed_record_from_before_it_stays_high(self):
+        with mock.patch.object(selfprotect, "_last_seen_record", lambda: {"seal": "x"}):
+            self.assertEqual([f["sev"] for f in self.first(self.created(*self.ALL))], ["high"])
+
+    def test_the_record_that_arx_writes_is_the_one_it_looks_for(self):
+        from arx.modules import response
+        self.assertFalse(selfprotect._just_created(["nueva"]))
+        response.record({"kind": "account_created", "sev": "info", "detail": "nueva", "account": "nueva"})
+        self.assertTrue(selfprotect._just_created(["nueva"]))
+        self.assertFalse(selfprotect._just_created(["nueva", "otra"]))
+        self.assertFalse(selfprotect._just_created(["nueva"], now=time.time() + 2 * 3600))
 
 
 class TheAccountsItStartedWith(_Restart):
