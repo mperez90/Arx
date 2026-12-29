@@ -96,6 +96,17 @@ class TheSuiteIsolatesItself(unittest.TestCase):
                 "print(m._say_fds(), sorted(m._FDS.items()), 'retired' in sp._cgroot)\n")
         self.assertEqual(self.run_bare("-c", code).stdout.strip(), "False [('dos', 2), ('tres', 19)] False")
 
+    @unittest.skipUnless(sys.platform.startswith("linux"), "PR_SET_DUMPABLE es de Linux")
+    def test_a_module_that_leaves_the_process_without_dumps_is_named_and_undone(self):
+        code = ("import ctypes, importlib.util\n"
+                "s = importlib.util.spec_from_file_location('rt', 'scripts/run_tests.py')\n"
+                "m = importlib.util.module_from_spec(s); s.loader.exec_module(m)\n"
+                "for name in ('uno', 'dos', 'tres'):\n"
+                "    m._count_fds(name)\n"
+                "    name == 'dos' and ctypes.CDLL(None).prctl(4, 0, 0, 0, 0)\n"
+                "print(m._say_fds(), m._DUMP['left'], m._dumpable())\n")
+        self.assertEqual(self.run_bare("-c", code).stdout.strip(), "False ['dos'] 1")
+
 
 if __name__ == "__main__":
     unittest.main()

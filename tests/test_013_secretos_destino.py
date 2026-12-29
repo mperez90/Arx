@@ -41,7 +41,9 @@ class _Box(_Gate):
         unit.close()
         self.addCleanup(os.unlink, unit.name)
         self.in_set = True
+        self.nodump = []             # el proceso de las pruebas es uno para todas: aquí solo se apunta
         for p in (mock.patch.object(gate, "UNIT_PATH", unit.name),
+                  mock.patch.object(gate, "_no_core_dumps", lambda: self.nodump.append(self.pid)),
                   mock.patch.object(bpflsm, "available", lambda *a, **k: (self.in_set, "")),
                   mock.patch.object(selfprotect, "_is_arx_order", lambda k, pid: None)):
             p.start()
@@ -296,8 +298,10 @@ class AnOrderUsesThem(_Guardian):
     def test_a_test_of_the_model_asks_for_an_account_and_uses_the_key(self):
         from arx.ai import cli as ai_cli
         used = []
+        self.assertEqual(self.nodump, [])               # el guardián, que los quitó, no: lo suyo lo pone su unidad
         with mock.patch.object(ai_cli, "test_provider", lambda cfg, p: (used.append(config.get_api_key(p)) or True, "ok")):
             rc, out = self.run_quiet(ai_cli.key_test, config.load_config(), None)
+        self.assertEqual(set(self.nodump), {CLI})       # la orden que ya tiene la llave en memoria, sí
         self.assertEqual((rc, used, self.asked), (0, [OPENAI], [("operate", "ai test")]))
         self.assertNotIn(OPENAI, out)
 

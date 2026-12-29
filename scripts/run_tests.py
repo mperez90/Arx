@@ -175,6 +175,28 @@ def _open_fds() -> dict[int, str]:
     return out
 
 
+# Un módulo que deja el proceso «sin volcado» (PR_SET_DUMPABLE 0) le quita a un usuario normal su propio /proc/self/fd, y
+# falla otra prueba, muy lejos. Se devuelve a como estaba y se dice quién fue.
+_DUMP: dict = {"had": None, "left": []}
+
+
+def _dumpable() -> int | None:
+    if not sys.platform.startswith("linux"):
+        return None
+    import ctypes
+    return ctypes.CDLL(None).prctl(3, 0, 0, 0, 0)      # PR_GET_DUMPABLE
+
+
+def _check_dumpable(module: str | None) -> None:
+    now = _dumpable()
+    if _DUMP["had"] is None:
+        _DUMP["had"] = now
+    elif module is not None and now != _DUMP["had"]:
+        import ctypes
+        _DUMP["left"].append(module)
+        ctypes.CDLL(None).prctl(4, _DUMP["had"], 0, 0, 0)
+
+
 RETIRED_MAX = 1            # raíces de cgroup2 que un proceso retira: la primera, al conseguir la copia propia
 
 
@@ -237,6 +259,7 @@ def _count_fds(module: str | None) -> None:
     abra el setUpModule o el setUpClass del siguiente es del siguiente."""
     if module == _FDS_NOW["module"]:
         return
+    _check_dumpable(_FDS_NOW["module"])
     if _FDS_NOW["module"] is not None:
         over = _close_caches()
         gc.collect()                      # lo que solo sujeta un ciclo no se ha quedado
@@ -262,14 +285,18 @@ unittest.TestSuite._handleModuleTearDown = _module_ends
 
 
 def _say_fds() -> bool:
-    """Dice los módulos que dejaron descriptores abiertos, de más a menos; False si alguno pasa de FDS_MAX."""
+    """Dice los módulos que dejaron descriptores abiertos, de más a menos, y los que dejaron el proceso sin
+    volcado; False si alguno pasa de FDS_MAX o hay de estos últimos."""
     _count_fds(None)
     worst = sorted(_FDS.items(), key=lambda x: -x[1])
     for module, n in [x for x in worst if x[1] > 1][:20]:
         what = "; ".join(_FDS_WHAT.get(module) or [])
         print(f"{'✗' if n > FDS_MAX else '▸'} {module} deja {n} descriptores abiertos" + (f": {what}" if what else ""),
               file=sys.stderr, flush=True)
-    return not worst or worst[0][1] <= FDS_MAX
+    for module in _DUMP["left"]:
+        print(f"✗ {module} deja el proceso sin volcado (PR_SET_DUMPABLE 0): que simule gate._no_core_dumps",
+              file=sys.stderr, flush=True)
+    return (not worst or worst[0][1] <= FDS_MAX) and not _DUMP["left"]
 
 
 HANG_S = 900               # sin que empiece otra prueba (ninguna dura tanto): el proceso dice dónde está y sale con 1
