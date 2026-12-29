@@ -14146,6 +14146,33 @@ def _reseal_prepared(now: float | None = None) -> bool:
     return False
 
 
+JUST_CREATED_S = 3600.0     # de crear la cuenta en `arx setup` a la primera vez que el guardián mira su gate
+
+
+def _just_created(names, now: float | None = None) -> bool:
+    """¿Todas estas cuentas las creó Arx hace menos de una hora, según su registro sellado? Es lo que hay la primera vez
+    que el guardián mira su gate después de `arx setup`. Sin poder leerlo, o con una sola que falte, no."""
+    names = set(names or ())
+    if not names:
+        return False
+    try:
+        from arx.modules import logchain, response
+        recs = logchain.records(response._incidents_path(), ("account_created",), 8 * 1024 * 1024)
+    except Exception as _err:  # noqa: BLE001
+        vitals.swallowed("selfprotect._just_created", _err)
+        return False
+    from datetime import datetime
+    now = time.time() if now is None else now
+    recent = set()
+    for r in recs:
+        try:
+            if 0 <= now - datetime.fromisoformat(str(r.get("at"))).timestamp() + 1 <= JUST_CREATED_S:
+                recent.add(r.get("account"))
+        except (TypeError, ValueError):
+            continue
+    return names <= recent
+
+
 def reseal_cmd() -> int:
     """`arx protect reseal`: avisa ANTES de actualizar el firmware o cambiar Secure Boot de que la llave del estado del
     gate (sellada al arranque medido) dejará de abrir; el próximo arranque la renueva sin aviso crítico. Con cuenta."""
@@ -18929,7 +18956,8 @@ def gate_restart_findings(st: dict | None) -> list[dict]:
     """En cada barrido del guardián: el gate que contesta, ¿es el que seguía? Avisa (una vez) si:
       · vuelve de un reinicio con OTRAS cuentas (crítico; desde entonces no se deja parar por sus ventanas);
       · al arrancar el guardián, las cuentas no son las de la última vez (crítico) o es la primera vez que el gate
-        las comprueba (alto, con la lista: lo que se escribió antes de esta versión entra así);
+        las comprueba (alto, con la lista: lo que se escribió antes de esta versión entra así; de información
+        si Arx acaba de crearlas todas, `arx setup`);
       · el gate deja de contestar después de haber mandado, más tiempo que un reinicio normal (alto; crítico con el
         fichero de los secretos en el disco)."""
     from arx import accounts
@@ -19021,13 +19049,21 @@ def gate_restart_findings(st: dict | None) -> list[dict]:
             return out
         if saved is None:
             if st.get("accounts"):
-                names = ", ".join((ask_gate({"op": "names"}) or {}).get("names") or []) or "?"
-                out.append({"sev": "high", "kind": "self_accounts",
-                            "detail": tr("Arx's gate now checks the Arx accounts itself; it took these from /etc/arx: "
-                                         "{names}", names=names),
-                            "why": tr("anything written by hand before this version came in with them. If one of them "
-                                      "is not yours, remove it:  sudo arx account remove <name>"),
-                            "fp_key": f"self_accounts|migrated|{st.get('accounts')}"})
+                known = (ask_gate({"op": "names"}) or {}).get("names") or []
+                names = ", ".join(known) or "?"
+                if rec is None and _just_created(known):
+                    out.append({"sev": "info", "kind": "self_accounts",
+                                "detail": tr("Arx's gate checks the Arx accounts itself from now on; the ones just "
+                                             "created: {names}", names=names),
+                                "why": tr("if one of them is not yours, remove it:  sudo arx account remove <name>"),
+                                "fp_key": f"self_accounts|created|{st.get('accounts')}"})
+                else:
+                    out.append({"sev": "high", "kind": "self_accounts",
+                                "detail": tr("Arx's gate now checks the Arx accounts itself; it took these from /etc/arx: "
+                                             "{names}", names=names),
+                                "why": tr("anything written by hand before this version came in with them. If one of them "
+                                          "is not yours, remove it:  sudo arx account remove <name>"),
+                                "fp_key": f"self_accounts|migrated|{st.get('accounts')}"})
         elif saved.get("started") != st.get("started") and _other_accounts(saved.get("accounts"), st):
             out.append(_permitted_return_finding(st) if _permitted_return(st) else _restart_finding(st))
     elif prev_started != st.get("started") and _other_accounts(prev_accounts, st):
