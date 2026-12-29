@@ -170,6 +170,11 @@ if [ "$image" = ubuntu-22.04-hybrid ]; then
   vm 'sudo update-grub >/dev/null 2>&1'
 fi
 
+# EL10 trae io_uring cerrado (kernel.io_uring_disabled=2): aquí, abierto, para que sus pruebas corran en ese núcleo.
+if vm 'test -e /proc/sys/kernel/io_uring_disabled'; then
+  echo 'kernel.io_uring_disabled = 0' | vm 'sudo tee /etc/sysctl.d/99-arx-ci.conf >/dev/null'
+fi
+
 # La lista entera dos veces en el mismo núcleo: sin bpf en lsm= (los programas van en la función del núcleo que llama a cada
 # gancho, hookmode) y con él. Lo que es de un solo modo lo dice .github/skips/root.txt.
 lsm_is() {   # la lista que se pide al arrancar ($1; vacía, la de serie), y a arrancar con ella
