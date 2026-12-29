@@ -441,13 +441,15 @@ class TheSchemaMovesWithTheSetPrograms(unittest.TestCase):
     # 12 los intentos, uno por destino distinto; 13 las versiones de recuperación (keepguard);
     # 14 lo que se niega al guardián registrado al abrir lo del conjunto; 15 las versiones en LVM;
     # 16 el guardián registrado mira los programas de sysctl; 17 el mapa de las dos mitades del TPM;
-    # 18 el valor de salida del conjunto (su mapa, el programa que lo admite y el que da los mapas)
+    # 18 el valor de salida del conjunto (su mapa, el programa que lo admite y el que da los mapas); 19 la marca de
+    # quitar un directorio de los árboles
     PRINTS = {8: "784b629e65204f4d", 9: "06ac0e289f1784a6",
               10: "34544dfa341140a7", 11: "94af0d3c0d609cf5", 12: "848e9b6f1d20d3a1",
               13: "4e45782c0c432b50", 14: "202d0f3572c2b777",
-              15: "6280abd72be17a8e", 16: "3be9b9fcd097d299", 17: "64d6888d9c03f483", 18: "91253199199e4a48"}
+              15: "6280abd72be17a8e", 16: "3be9b9fcd097d299", 17: "64d6888d9c03f483", 18: "91253199199e4a48",
+              19: "2115dd034f41dcc8"}
     # los mismos, como van en un núcleo sin bpf en lsm= (hookmode)
-    PRINTS_FMODRET = {18: "9e5c543a4357b1f4"}
+    PRINTS_FMODRET = {18: "9e5c543a4357b1f4", 19: "2185a30a367f50b7"}
     OFF = {"group_leader": 1, "start": 2, "f_inode": 3, "i_ino": 4, "i_sb": 5, "s_dev": 6, "d_inode": 7, "mnt_sb": 8,
            "map_id": 9, "i_generation": 10, "tgid": 11, "pid": 12, "s_magic": 13, "d_name": 14, "qstr_name": 15,
            "p_dentry": 16, "d_parent": 17, "p_type": 18, "p_len": 19, "p_insns": 20, "p_aux": 21, "a_id": 22, "a_dst": 23,

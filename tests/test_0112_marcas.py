@@ -16,6 +16,9 @@ from arx.modules import bpflsm, coreguard, procguard, selfprotect  # noqa: E402
 
 SRCS = [os.path.join(os.path.dirname(__file__), "..", "src", "arx", "modules", f) for f in ("bpflsm.py", "bpflsm_hist.py")]
 
+# la que Keeper.poll cambia por otra antes de contarla (se dice como ella): test_013_dirs_con_algo lo comprueba
+SAID_AS = {"TREE_DIR_MARK": "TREE_MARK"}
+
 
 def _marks() -> dict:
     return {(m.__name__.rsplit(".", 1)[1] + "." if m is not bpflsm else "") + n: v for m in (bpflsm, procguard, coreguard)
@@ -55,6 +58,8 @@ class TheMarksOfWhatTheKernelDenies(unittest.TestCase):
     def test_each_mark_has_its_own_text(self):
         texts = {}
         for name, v in _marks().items():
+            if name in SAID_AS:
+                continue
             got = selfprotect.findings([{"action": "self_denied", "sig": v, "comm": "x", "sender": 7, "uid": 0,
                                          "n": 1, "target": {} if "." not in name else 1}])
             self.assertTrue(got, name)

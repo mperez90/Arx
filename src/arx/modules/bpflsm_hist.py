@@ -12,8 +12,8 @@ from arx.modules.bpflsm import (  # noqa: F401
     IDS_ANY_FD, MAPW_MARK, NSEC_PER_TICK, PIN_MARK, PTRACE_MARK, PTRACE_MODE_ATTACH, RELAY_OK_SIGNALS, ROLE_GATE,
     ROLE_GUARD, ROLE_RELAY, SECRET_MARK, _sec_pinned, _sec_target_relay, _sec_vacant, _sec_who, _tree_gate_down,
     _tree_granted, add_imm, and_imm, assemble, atomic_add_dw, call, div_imm, exit_, ld_map_fd, ldx_dw, ldx_w, mov_imm,
-    mov_reg, one_target, rsh_imm, st_dw, st_w, stx_dw, stx_w, tree_code_program, tree_rename_program, tree_trunc_program,
-    tree_unlink_program)
+    mov_reg, one_target, rsh_imm, st_dw, st_w, stx_dw, stx_w, tree_code_program, tree_rename_program, tree_rmdir_program,
+    tree_trunc_program, tree_unlink_program)
 from arx.modules.bpflsm import SEC_PROGRAMS, sec_map_program, sec_open_program, sec_prog_program
 from arx.modules.bpflsm import _sec_tail as _sec_tail_now
 from arx.modules.keepguard import ioctl_program as keep_ioctl_program
@@ -778,6 +778,11 @@ def _v_map_849d6b0f(off: dict, m: dict) -> bytes:
     return sec_map_program(off, m, claims=False)
 
 
+def _v_tree_rmdir_ec9531cc(off: dict, m: dict) -> bytes:
+    """El que guarda los directorios de los árboles, hasta el esquema 18: con la marca de quitar un fichero."""
+    return tree_unlink_program(off, m)
+
+
 OLD_BUILDS = {
     "l_free": (_v_free_2c8f2019, _v_free_238f02b5,),
     "l_ptrace": (_v_ptrace_a2d824ca, _v_ptrace_7340bf5a,),
@@ -791,7 +796,7 @@ OLD_BUILDS = {
     "l_umount": (_v_umount_af1a6ffb, _v_umount_1d745d7d, _v_umount_a7892f18,),
     "l_unlink": (_v_pin_40243182, _v_pin_c7b24251, _v_pin_1054d671,),
     "l_tree_unlink": (_v_tree_unlink_55369835,),
-    "l_tree_rmdir": (_v_tree_unlink_55369835,),
+    "l_tree_rmdir": (_v_tree_unlink_55369835, _v_tree_rmdir_ec9531cc),
     "l_tree_rename": (_v_tree_rename_895f9ad5,),
     "l_tree_ptrunc": (_v_tree_ptrunc_ea983fe2,),
     "l_tree_ftrunc": (_v_tree_ftrunc_42915276,),
@@ -845,6 +850,7 @@ DIGESTS = {
     "_v_tree_setattr_2ec722bf": "2ec722bf",
     "_v_keep_ioctl_370642dc": "370642dc",
     "_v_map_849d6b0f": "849d6b0f",
+    "_v_tree_rmdir_ec9531cc": "ec9531cc",
 }
 
 
@@ -875,6 +881,6 @@ def schema_11(link: str) -> tuple:
 # el de abrir cambió en el esquema 14: el de entonces sale del de los esquemas 12 y 13
 # el de los programas de sysctl, en el 16
 _THEN = {sec_open_program: _v_open_c21920dc, sec_prog_program: _v_prog_d3b0add4,
-         sec_map_program: _v_map_849d6b0f}
+         sec_map_program: _v_map_849d6b0f, tree_rmdir_program: _v_tree_rmdir_ec9531cc}
 _SCHEMA_11 = {link: one_target()(_THEN.get(build, build))
               for _hook, link, build, _name in SEC_PROGRAMS if link in SCHEMA_11}

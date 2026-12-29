@@ -2132,7 +2132,8 @@ GLANCE_SCHEMA = 16         # el guardián registrado abre cualquier programa de 
 HALF_SCHEMA = 17           # el mapa `half`: el valor de las dos mitades del TPM entre un gate y el siguiente; y adjuntarse a
                            # PID 1 mientras lo guarda (PID1_HOLDS, ptrace_program)
 EXIT_SCHEMA = 18           # el mapa `exit` (el valor de salida) y el programa que lo admite (sec_claim_program)
-SET_SCHEMA = EXIT_SCHEMA
+RMDIR_SCHEMA = 19          # quitar un directorio de los árboles se apunta con su propia marca (tree_rmdir_program)
+SET_SCHEMA = RMDIR_SCHEMA
 ROOT_MARK = 246            # 246 = crear en bpffs algo con el nombre de un conjunto de los secretos (247 es EXEW_MARK)
 LEAD_GATE, LEAD_RELAY = 0, 1
 MAX_GONE = 64
@@ -3650,6 +3651,7 @@ def _tree_allowed_once(off: dict, m: dict, at: int, yes: str, op: int = ALLOW_RE
 
 # ── los árboles de Arx: quitar lo que hay dentro ──────────────────────────────────────────────────────────────────────
 TREE_DEPTH = 16              # niveles de directorio que se suben buscando una raíz (lo de Arx está a menos)
+TREE_DIR_MARK = 232          # 232 = quitar un directorio de los árboles de Arx (el gate mira si tenía algo dentro)
 KEEP_MARK = 233              # 233 = cambiar una versión de recuperación (keepguard)
 TREE_MARK = 234              # 234 = quitar, vaciar o mover lo de los árboles de Arx (235-243: ftguard, tpm y cgroup2)
 # «arx.» y «arx-»: los cuatro primeros bytes de un nombre, leídos como u32 (little-endian)
@@ -3709,7 +3711,7 @@ def _tree_walk(off: dict, start_reg: int, protected: str, out: str, tmp: str | N
                    ("ja", out)]
 
 
-def tree_unlink_program(off: dict, m: dict, rule=_tree_rule) -> bytes:
+def tree_unlink_program(off: dict, m: dict, rule=_tree_rule, dirs: bool = False) -> bytes:
     """inode_unlink / inode_rmdir (dir, dentry): nada de los árboles de Arx ni de sus unidades se quita, salvo quien
     pasa siempre (el gate, el guardián y el relevo registrados, la ventana de una cuenta, la transacción del paquete) o
     con la autorización de una vez que dejó el gate para ESE nombre y ESE proceso. Lo de su .arx-tmp, sí (un temporal).
@@ -3728,9 +3730,15 @@ def tree_unlink_program(off: dict, m: dict, rule=_tree_rule) -> bytes:
         call(HELPER_PID_TGID), rsh_imm(0, 32), stx_w(10, 0, -16),   # quien (también si se negó antes de mirarlo)
         mov_imm(8, 0), ldx_dw(1, 7, off["d_inode"]), ("jeq_imm", 1, 0, "tree_target"), ldx_dw(8, 1, off["i_ino"]),
         "tree_target",
-        mov_imm(7, TREE_MARK),
+        mov_imm(7, TREE_DIR_MARK) if dirs else mov_imm(7, TREE_MARK),
         *_sec_tail(m["tries"]),
     ])
+
+
+def tree_rmdir_program(off: dict, m: dict) -> bytes:
+    """inode_rmdir: lo mismo, con su marca. El núcleo pregunta antes de saber si el directorio está vacío: con algo dentro
+    no se iba a quitar de todos modos, y eso lo distingue el gate al leer el intento."""
+    return tree_unlink_program(off, m, dirs=True)
 
 
 RENAME_EXCHANGE = 2
@@ -4045,7 +4053,7 @@ SEC_PROGRAMS = (("open", "l_open", sec_open_program, b"arx_sec_open"),
                 ("free", "l_free", sec_free_program, b"arx_sec_free"),
                 ("tree_free", "l_tree_free", sec_tree_free_program, b"arx_tree_free"),
                 ("tree_unlink", "l_tree_unlink", tree_unlink_program, b"arx_tree_unlink"),
-                ("tree_rmdir", "l_tree_rmdir", tree_unlink_program, b"arx_tree_rmdir"),
+                ("tree_rmdir", "l_tree_rmdir", tree_rmdir_program, b"arx_tree_rmdir"),
                 ("tree_rename", "l_tree_rename", tree_rename_program, b"arx_tree_rename"),
                 ("tree_ptrunc", "l_tree_ptrunc", tree_trunc_program, b"arx_tree_ptrunc"),
                 ("tree_ftrunc", "l_tree_ftrunc", tree_ftrunc_program, b"arx_tree_ftrunc"),

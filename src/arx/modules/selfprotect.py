@@ -12508,6 +12508,15 @@ class Keeper:
             return ""
         return limit
 
+    def _full_dir_tried(self, a: dict) -> bool:
+        """¿Quiso quitar un directorio de Arx que sigue ahí con algo dentro? rmdir no quita ninguno así (el núcleo pregunta
+        antes de mirarlo): los gestores de paquetes y los guiones de limpieza lo prueban con todos. Se cuenta, sin aviso.
+        El que ya no está, o está vacío, se dice como siempre."""
+        if not _full_own_dir(a.get("target")):
+            return False
+        self.full_dirs_quiet = int(getattr(self, "full_dirs_quiet", 0) or 0) + int(a.get("n") or 1)
+        return True
+
     def _watch_kept(self, a: dict) -> bool:
         """¿Es el vigía del DNS de la versión de antes, que al irse guardaba su estado como lo hacía ella (un temporal
         junto al fichero, no en el .arx-tmp)? Los dos a la vez: un proceso que el gate tuvo por el vigía hace menos de
@@ -12647,6 +12656,10 @@ class Keeper:
                 limit = self._limit_tried(a)
                 if limit == "":
                     continue
+                if a["sig"] == bpflsm.TREE_DIR_MARK:
+                    if self._full_dir_tried(a):
+                        continue
+                    a = {**a, "sig": bpflsm.TREE_MARK}      # se dice como quitar cualquier otra cosa de los árboles
                 if a["sender"] in probes and a["sig"] == bpflsm.MAPW_MARK:
                     probes.discard(a["sender"])
                     a = {**a, "n": a["n"] - 1}
@@ -13505,6 +13518,8 @@ class Keeper:
                      "downgrade_refused": self.refused_downgrade(),
                      # H2: los topes que systemd volvió a poner durante la transacción avalada del paquete (sin aviso)
                      "pkg_limits_quiet": int(getattr(self, "pkg_limits_quiet", 0) or 0),
+                     # los directorios de Arx con algo dentro que alguien quiso quitar con rmdir (sin aviso)
+                     "full_dirs_quiet": int(getattr(self, "full_dirs_quiet", 0) or 0),
                      # el guardián que este gate tiene registrado (otro arx.service que arranque mira si sigue vivo)
                      "guard": ({"pid": self._guard_known[0], "start": self._guard_known[2]}
                                if getattr(self, "_guard_known", None) else None),
@@ -20939,6 +20954,26 @@ def _kdump_event_finding(e: dict) -> dict:
                       "unlock --keep-kexec") if gone else
             tr("systemctl kexec would restart the server with it; to drop it:  kexec -u"),
             "fp_key": f"kernel_code_window|left|{at}"}
+
+
+def _full_own_dir(ino) -> bool:
+    """¿Es ese inodo un directorio de Arx con algo dentro: la raíz de uno de sus árboles, uno de los que cuelgan de ella
+    o el de los drop-ins de una de sus unidades?"""
+    if not isinstance(ino, int) or ino <= 0:
+        return False
+    trees = (str(config.standing_config_dir()), str(config.standing_state_dir()), treeops.PKG_DIR)
+    for top in (*trees, *treeops.UNIT_DIRS):
+        try:
+            if top in trees and os.stat(top).st_ino == ino and not treeops._empty(top):
+                return True
+            with os.scandir(top) as it:
+                for x in it:
+                    if x.inode() == ino and x.is_dir(follow_symlinks=False) \
+                            and (top in trees or x.name.startswith(treeops.UNIT_PREFIXES)) and not treeops._empty(x.path):
+                        return True
+        except OSError:
+            continue
+    return False
 
 
 def _tree_mark() -> int:

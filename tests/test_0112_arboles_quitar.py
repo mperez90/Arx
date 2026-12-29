@@ -263,9 +263,10 @@ class AnAttemptIsSaidAsItself(unittest.TestCase):
 class TheProgramInTheSet(unittest.TestCase):
     def test_its_hooks_links_and_flow(self):
         progs = {p[0]: p for p in bpflsm.SEC_PROGRAMS}
-        for h, fn in (("tree_unlink", "bpf_lsm_inode_unlink"), ("tree_rmdir", "bpf_lsm_inode_rmdir")):
+        for h, fn, build in (("tree_unlink", "bpf_lsm_inode_unlink", bpflsm.tree_unlink_program),
+                             ("tree_rmdir", "bpf_lsm_inode_rmdir", bpflsm.tree_rmdir_program)):
             self.assertEqual(bpflsm.SEC_HOOKS[h], fn)
-            self.assertIs(progs[h][2], bpflsm.tree_unlink_program)
+            self.assertIs(progs[h][2], build)
             self.assertIn(h, bpflsm.SEC_OPTIONAL_HOOKS)
             self.assertIn(progs[h][1], bpflsm.SEC_LINKS)
             self.assertLessEqual(len(progs[h][3]), 15)

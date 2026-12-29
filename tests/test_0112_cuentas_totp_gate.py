@@ -371,6 +371,7 @@ class V0c8_ThePinnedSetAssembles(unittest.TestCase):
                  "rmdir": bpflsm.PIN_MARK, "mount": bpflsm.PIN_MARK, "mvmount": bpflsm.PIN_MARK,
                  **{h: bpflsm.ROOT_MARK for h in bpflsm.ROOT_NAME_HOOKS}, "free": 0,
                  **{h: bpflsm.TREE_MARK for h in bpflsm.SEC_HOOKS if h.startswith("tree_")},
+                 "tree_rmdir": bpflsm.TREE_DIR_MARK,
                  "tree_free": 0,                  # los árboles de Arx: la muerte del gate, apuntada (no niega)
                  "sigio": procguard.SIGIO_MARK, "limit": procguard.LIMIT_MARK, "switch": bpflsm.SWITCH_MARK,
                  **dict.fromkeys(coreguard.HOOKS, coreguard.CORE_MARK),
