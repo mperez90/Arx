@@ -9,6 +9,7 @@ import os
 os.environ["ARX_LANG"] = "es"
 
 import sys
+import subprocess  # noqa: E402
 import threading
 import unittest
 from unittest import mock
@@ -143,6 +144,33 @@ class InventoryTests(_PkgdbCase):
         self.assertIsNone(self.db._inventory)
         self.fake.fail = None
         self.assertEqual(self.db.version_of("nginx"), "1.24.0-1")  # la siguiente pregunta sí llega a dpkg
+
+    def test_an_answer_without_the_format_asked_for_is_not_an_inventory(self):
+        _settled.start(self)
+        real = self.fake.run
+        for text in ("\t\t\t\t\n" * 3, "\n\n\n", "", "nginx\n", "nginx\tamd64\n", "\tamd64\t1\tnginx\t1\n"):
+            def run(argv, _text=text, **kw):
+                return subprocess.CompletedProcess(argv, 0, _text, "")
+            with self.subTest(text=text), mock.patch.object(maintenance, "run", run), \
+                    self.assertRaises(self.db.NoAnswer):
+                self.db.versions()
+            self.assertIsNone(self.db._inventory)
+        with mock.patch.object(maintenance, "run", real):
+            self.assertEqual(self.db.version_of("nginx"), "1.24.0-1")
+
+    def test_no_answer_while_the_base_settles_is_not_a_host_without_packages(self):
+        self.fake.fail = "oserror"   # sin _settled: la base se acaba de escribir y no tiene generación
+        with self.assertRaises(self.db.NoAnswer):
+            self.db.versions()
+        self.assertIsNone(self.db._inventory)
+
+    def test_an_empty_base_is_an_empty_inventory(self):
+        empty = os.path.join(self.fake.dir, "empty-status")
+        with open(empty, "w", encoding="utf-8"):
+            pass
+        with mock.patch.object(self.db, "STATUS", empty), \
+                mock.patch.object(maintenance, "run", lambda argv, **kw: subprocess.CompletedProcess(argv, 0, "", "")):
+            self.assertEqual(len(self.db.versions()), 0)
 
     def test_a_host_without_dpkg_gets_an_empty_inventory_and_nothing_is_kept(self):
         with mock.patch.object(self.db, "STATUS", os.path.join(self.fake.dir, "missing")), \

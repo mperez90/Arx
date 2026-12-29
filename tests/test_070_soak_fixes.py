@@ -4,7 +4,9 @@ import os
 
 os.environ["ARX_LANG"] = "es"
 
+import subprocess  # noqa: E402
 import sys  # noqa: E402
+import tempfile  # noqa: E402
 import unittest  # noqa: E402
 from unittest import mock  # noqa: E402
 
@@ -43,6 +45,68 @@ class LauncherEnv(unittest.TestCase):
         self.assertEqual(launched["argv"][launched["argv"].index("--") + 1:], ["/usr/bin/dpkg-query", "-S", "/usr/bin/apt"])
         self.assertIn(f"--setenv=PATH={runcmd.SYSTEM_PATH}", launched["argv"])
         self.assertNotIn("--setenv=LANG=C.UTF-8", launched["argv"])
+
+
+class TheOrderArrivesAsWritten(unittest.TestCase):
+    """systemd-run sustituye «${…}» según su versión: el formato de dpkg-query tiene que llegar tal cual."""
+    ASK = ["/usr/bin/dpkg-query", "-W", "-f=${Package}\t${Version}\n"]
+
+    def setUp(self):
+        fd, self.runner = tempfile.mkstemp()
+        os.close(fd)
+        self.addCleanup(os.unlink, self.runner)
+        self.asked, self.says = [], "systemd 259 (259.5-0ubuntu3.4)\n+PAM +AUDIT\n"
+        for patcher in (mock.patch.object(maintenance, "_run_version", [None, 0]),
+                        mock.patch.object(runcmd, "tool", lambda name: self.runner),
+                        mock.patch.object(runcmd, "run", self._run)):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def _run(self, argv, **_kw):
+        self.asked.append(argv)
+        if isinstance(self.says, Exception):
+            raise self.says
+        return subprocess.CompletedProcess(argv, 0, self.says, "")
+
+    def _launch(self, argv=None):
+        argv = argv or self.ASK
+        launch = maintenance._scope_launch(argv, "/", {})[0]
+        cut = launch.index("--")
+        self.assertEqual(launch[cut + 1:], argv)
+        return launch[:cut]
+
+    def test_since_254_it_is_told_not_to_expand(self):
+        for text in ("systemd 259 (259.5-0ubuntu3.4)", "systemd 254 (254)", "systemd 258~rc2 (258~rc2-1)"):
+            with self.subTest(text):
+                maintenance._run_version[:] = [None, 0]
+                self.says = text
+                self.assertIn("--expand-environment=no", self._launch())
+
+    def test_an_older_one_does_not_know_the_option(self):
+        self.says = "systemd 252 (252.39-1~deb12u1)"
+        self.assertNotIn("--expand-environment=no", self._launch())
+
+    def test_an_order_without_variables_asks_nothing(self):
+        self.assertNotIn("--expand-environment=no", self._launch(["/usr/bin/dpkg-query", "-S", "/usr/bin/tar"]))
+        self.assertEqual(self.asked, [])
+
+    def test_the_version_is_asked_once_for_each_file(self):
+        self._launch()
+        self._launch()
+        self.assertEqual(len(self.asked), 1)
+        with open(self.runner, "w") as f:  # el paquete de systemd se actualizó
+            f.write("other")
+        self.says = "systemd 252 (252)"
+        self.assertNotIn("--expand-environment=no", self._launch())
+        self.assertEqual(len(self.asked), 2)
+
+    def test_a_version_that_was_not_read_is_asked_again(self):
+        for says in ("", "what", "systemd x", subprocess.TimeoutExpired("systemd-run", 10), OSError("no")):
+            with self.subTest(repr(says)):
+                self.says = says
+                self.assertNotIn("--expand-environment=no", self._launch())
+        self.says = "systemd 259 (259)"
+        self.assertIn("--expand-environment=no", self._launch())
 
 
 class TrustMemo(unittest.TestCase):

@@ -87,6 +87,36 @@ def _slot(argv: list[str]) -> threading.Lock:
     return _heavy_lock
 
 
+EXPAND_SINCE = 254   # systemd-run entiende --expand-environment= desde esta versión
+_run_version: list = [None, 0]   # [firma del fichero, versión] del systemd-run del sistema: cambia con su paquete
+
+
+def _runner_version(runner: str) -> int:
+    """La versión de ese systemd-run, preguntada una vez por fichero; 0 si no se supo (y se vuelve a preguntar)."""
+    from arx import runcmd
+    try:
+        st = os.stat(runner)
+        sig = (runner, st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)
+        if _run_version[0] == sig:
+            return _run_version[1]
+        out = runcmd.run([runner, "--version"], capture_output=True, text=True, timeout=10).stdout or ""
+        words = out.split()   # «systemd 257 (257.13-1~deb13u1)»
+        version = int(words[1].split(".")[0].split("~")[0]) if len(words) > 1 and words[0] == "systemd" else 0
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return 0
+    if version:
+        _run_version[:] = [sig, version]
+    return version
+
+
+def _literal(runner: str, argv: list[str]) -> list[str]:
+    """Lo que hay que pedir a systemd-run para que pase esa orden tal cual. Un formato de dpkg-query («${Package}») se
+    escribe como una variable de entorno, y las versiones recientes de systemd-run las sustituyen también con --scope."""
+    if not any("$" in str(a) for a in argv) or _runner_version(runner) < EXPAND_SINCE:
+        return []
+    return ["--expand-environment=no"]
+
+
 def _scope_launch(argv: list[str], cwd: str | None, env: dict | None) -> tuple[list[str], str]:
     from arx import runcmd
     runner = runcmd.tool("systemd-run")   # el del sistema, no el primero del PATH del servicio
@@ -121,7 +151,7 @@ def _scope_launch(argv: list[str], cwd: str | None, env: dict | None) -> tuple[l
         if (key in _ENV_KEYS or key.startswith("LC_")) and isinstance(value, str) \
                 and "\0" not in value and "=" not in key and key not in _NOTIFY_KEYS:
             launch.append(f"--setenv={key}={value}")
-    return [*launch, "--", *argv], scope
+    return [*launch, *_literal(runner, argv), "--", *argv], scope
 
 
 def _kill_cgroup(scope: str) -> bool:

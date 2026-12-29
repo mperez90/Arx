@@ -200,12 +200,28 @@ def _dpkg_generation() -> str | None:
 
 # ── versiones ────────────────────────────────────────────────────────────────
 def _parse_inventory(out: str) -> list[Package]:
+    """Las filas del inventario. Una que no tiene la forma pedida (otro número de campos, o sin nombre) no es de un
+    paquete raro: la respuesta entera no es la de esa consulta, y es NoAnswer."""
     rows = []
     for line in textlines(out):
+        if not line.strip(" "):
+            continue
         f = line.split("\t")
-        if len(f) == 5 and f[0] and f[2]:  # sin versión no hay nada que comparar (como antes)
+        if len(f) != 5 or not f[0]:
+            raise NoAnswer("dpkg-query: the answer does not have the format asked for")
+        if f[2]:  # sin versión no hay nada que comparar (como antes)
             rows.append(Package(f[0], f[1], f[2], f[3] or f[0], f[4] or f[2]))
     return rows
+
+
+def _nothing_installed() -> bool:
+    """La base de dpkg está vacía de verdad (un host rpm con dpkg instalado, una raíz recién hecha)."""
+    try:
+        return os.stat(STATUS).st_size == 0
+    except FileNotFoundError:
+        return True
+    except OSError:
+        return False
 
 
 def versions() -> Inventory:
@@ -230,9 +246,13 @@ def versions() -> Inventory:
             inv = Inventory(gen, rows)
         else:
             out = _q(["dpkg-query", "-W", _FORMAT], INVENTORY_TIMEOUT_S)
-            if out is None and gen is not None:  # en un host dpkg, no poder ejecutar la consulta no es «sin paquetes»
+            # en un host dpkg, no poder ejecutar la consulta no es «sin paquetes», tampoco mientras su base se asienta
+            if out is None and (gen is not None or not _nothing_installed()):
                 raise NoAnswer("dpkg-query: could not run")
-            inv = Inventory(gen, _parse_inventory(out or ""))
+            rows = _parse_inventory(out or "")
+            if not rows and not _nothing_installed():
+                raise NoAnswer("dpkg-query: an empty inventory, and dpkg has packages")
+            inv = Inventory(gen, rows)
         if gen is not None:  # sin generación (no es un host dpkg) se pregunta cada vez y no se guarda
             with _lock:
                 _inventory = inv
