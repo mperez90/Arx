@@ -90,9 +90,11 @@ class O5_TheGateServesSeveralAtOnce(_Gate):
     def test_a_slow_check_does_not_hold_the_others(self):
         self.start()
         real = accounts.verify_pw
+        entered, release = threading.Event(), threading.Event()
 
         def slow(pw, stored):
-            time.sleep(0.8)
+            entered.set()
+            release.wait(30)
             return real(pw, stored)
         done = {}
 
@@ -100,15 +102,19 @@ class O5_TheGateServesSeveralAtOnce(_Gate):
             done["r"] = self.ask({"op": "authorize", "account": "mperez", "key": KEY, "code": "000000",
                                   "perm": "decide"})
         with mock.patch.object(accounts, "verify_pw", slow):
-            t = threading.Thread(target=login)
+            t = threading.Thread(target=login, daemon=True)
             t.start()
-            time.sleep(0.1)
-            t0 = time.monotonic()
-            st = self.ask({"op": "status"})
-            elapsed = time.monotonic() - t0
-            t.join(5)
+            try:
+                self.assertTrue(entered.wait(30), "la entrada no llegó a la comprobación")
+                st = self.ask({"op": "status"})
+                # el orden y no el reloj: el estado ya contestó y la comprobación sigue a medias
+                self.assertNotIn("r", done, "el estado no espera a scrypt")
+                self.assertFalse(release.is_set())
+            finally:
+                release.set()
+                t.join(30)
         self.assertTrue(st["ok"])
-        self.assertLess(elapsed, 0.4, "el estado no espera a scrypt")
+        self.assertIn("r", done)
 
     def test_the_real_socket_answers_many_clients(self):
         tmp = tempfile.mkdtemp(prefix="arx-g-", dir="/tmp")
