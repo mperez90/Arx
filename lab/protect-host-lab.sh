@@ -33,7 +33,7 @@ acct() { bash lab/gatepin/acct.sh "$@"; }
 TR=/sys/kernel/tracing/instances/arxlab
 cleanup() {
     [ -e /etc/systemd/system/arx.service.d/50-arx-protect.conf ] && acct protect off >/dev/null 2>&1
-    systemctl disable --now arx arx-gate >/dev/null 2>&1
+    systemctl disable --now arx arx-gate arx-dnsearly >/dev/null 2>&1
     DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=300 purge -y -qq arx >/dev/null 2>&1
     # un gate que no se paró retiene lo que el host ejecuta y ya no hay quien lo pare: no se deja ninguno detrás
     if left_running; then echo "quedaban procesos de Arx al quitarlo:"; ps -o pid,ppid,stat,etimes,args -p "$(arx_pids | paste -sd,)" | cut -c1-160
