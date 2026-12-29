@@ -480,7 +480,7 @@ class GateUsesTheSet(unittest.TestCase):
             p = mock.patch.object(obj, name, fn)
             p.start()
             self.addCleanup(p.stop)
-        own = {name: 900 + i for i, name in enumerate(bpflsm.SEC_MAPS)}
+        own = {name: 900 + i for i, name in enumerate(bpflsm.SEC_MAPS + bpflsm.SEC_OPTIONAL + bpflsm.KEPT_IDS)}
         self.k.cap[self.IDS_FD] = bpflsm.MAX_IDS
         for mid in own.values():
             self.k.map_update(self.IDS_FD, struct.pack("<I", mid), struct.pack("<I", 1))
@@ -529,11 +529,22 @@ class GateUsesTheSet(unittest.TestCase):
                 self.assertEqual(self.ids(), own)
         self.assertLessEqual(len(self.k.maps[self.IDS_FD]), bpflsm.MAX_IDS)
 
+    def test_the_set_and_two_gates_fit(self):
+        """Lo del conjunto, lo que dura más que un gate y los backends del que se va y del que llega caben a la vez."""
+        e = self.backend(1)
+        e.zroots_fd, e.zdeep_fd = 108, 109
+        with mock.patch.object(bpflsm, "map_info", lambda fd: {"id": 1000 + fd, "max": bpflsm.MAX_IDS}):
+            backend = len(e.gate_ids())
+        self.assertEqual(backend, 7)
+        own = len(set(bpflsm.SEC_MAPS + bpflsm.SEC_OPTIONAL + bpflsm.KEPT_IDS))
+        self.assertLessEqual(own + 2 * backend, bpflsm.MAX_IDS)
+
     def test_a_failed_guard_is_undone_and_retried(self):
         e = self.backend(1)
         self.k.cap[self.IDS_FD] = len(self.k.maps[self.IDS_FD])     # «ids» lleno: no entra
         self.g._bpf_pin()
         self.assertIn("Argument list too long", self.g.bpf_pin_why)
+        self.assertIs(self.g.keeper.ids_full, True)                  # el Keeper decide si hace falta otro conjunto
         self.assertIsNone(e.pinned)                                  # nada fijado sin guardar
         self.assertNotIn(("pin", e.link_fd, "g_link"), self.k.log)
         self.k.cap[self.IDS_FD] = bpflsm.MAX_IDS

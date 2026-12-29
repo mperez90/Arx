@@ -1613,6 +1613,8 @@ class Gate:
             self.bpf_pin_why = None
         except OSError as e:
             self.bpf_pin_why = f"{type(e).__name__}: {str(e)[:160]}"
+            if e.errno in (errno.E2BIG, errno.ENOSPC):
+                self.keeper.ids_full = True      # en su próxima vuelta: si el conjunto es de los pequeños, otro
             if ids:
                 with contextlib.suppress(OSError):
                     sec.prune_ids()          # lo que entró en «ids» sin quedar fijado, fuera; otro intento después

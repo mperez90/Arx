@@ -2086,8 +2086,10 @@ BPF_FS_MAGIC = 0xCAFE4A11
 FMODE_WRITE_BIT = 0x2
 # 0.1.2 (gatesign): «files» guarda el fichero de los secretos (dos mientras se reescribe), tpm-auth.key y las cinco llaves
 # que firman (una más mientras una sustituye a otra): con 8 no quedaba margen. Un conjunto de antes (de este arranque,
-# adoptado en un relevo) conserva el tamaño con que se creó: el tope de cada conjunto es el de su mapa (files_cap)
-MAX_WHO, MAX_SEC_FILES, MAX_PINS, MAX_IDS = 8, 16, 32, 32
+# adoptado en un relevo) conserva el tamaño con que se creó: el tope de cada conjunto es el de su mapa (files_cap).
+# «ids» lleva los mapas del conjunto, los que duran más que un gate (KEPT_IDS) y los del backend de dos gates a la vez
+# (el que se va y el que llega): con 32 no cabían; uno heredado con menos sitio se rehace (ids_short)
+MAX_WHO, MAX_SEC_FILES, MAX_PINS, MAX_IDS = 8, 16, 32, 64
 # 0.1.2 · pinroot: cualquier directorio con el prefijo de los conjuntos (PIN_PREFIX) contaba como un conjunto de Arx; con
 # Arx parado, root fabricaba uno al lado del de verdad (el gate siguiente lo esperaba, o creía el traspaso que llevara).
 # Ahora cada conjunto guarda dónde vive, con sus programas en el núcleo aunque Arx esté parado: crear en CUALQUIER bpffs
@@ -5731,6 +5733,13 @@ class SecretGuard:
             got = map_items(theirs["roots"], 4, TREE_ROOT_SIZE * TREE_MAX_ROOTS, 1).get(struct.pack("<I", 0))
             if got is not None:
                 map_update(self.fds["roots"], struct.pack("<I", 0), got)
+
+    def ids_short(self) -> bool:
+        """El «ids» de este conjunto se creó con menos sitios que los de esta versión (sin poder leerlo: no)."""
+        try:
+            return int(map_info(self.fds["ids"])["max"]) < MAX_IDS
+        except (OSError, KeyError, TypeError, ValueError):
+            return False
 
     def ids_prunable(self) -> int:
         """Cuántos de «ids» no son de este conjunto ni de lo que este gate puso (guard_ids): lo que prune_ids puede

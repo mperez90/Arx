@@ -6291,6 +6291,8 @@ class Keeper:
         old = getattr(self.sec, "schema", bpflsm.SET_SCHEMA) < bpflsm.SET_SCHEMA
         if (old or unheld) and time.monotonic() >= getattr(self, "_mend_next", 0.0) and self._registered():
             self._mend_set(unheld, upgrade=old)
+        elif getattr(self, "ids_full", False):
+            self._make_room()
         self._write_waiting()
         # los árboles de Arx: después de set_who (con `lead` ya en este gate) y de subir un conjunto de antes (sus mapas ya están)
         self._tree_sync()
@@ -6707,6 +6709,17 @@ class Keeper:
         with contextlib.suppress(OSError):
             self.__dict__.setdefault("_attempts_carry", []).extend(old.attempts())
         return ok
+
+    def _make_room(self) -> None:
+        """Los mapas del backend del gate no cupieron en «ids» (Gate._bpf_pin): si el conjunto se creó con menos sitios
+        que los de esta versión, otro con todo lo suyo (_regenerate), y el backend se fija en él en la misma vuelta. Si
+        aún no se puede (un relevo, los del gate que se va), otra vez con una espera que se dobla."""
+        if time.monotonic() < getattr(self, "_room_next", 0.0) or not self._registered():
+            return
+        self.ids_full = False
+        if self.sec.ids_short() is True and not self._regenerate():
+            self._room_wait = min(MEND_WAIT_MAX_S, 2 * (getattr(self, "_room_wait", None) or MEND_WAIT_S / 2))
+            self._room_next = time.monotonic() + self._room_wait
 
     def _regenerate(self) -> bool:
         """Un conjunto heredado en cuyo «ids» no cabe lo que esta versión le añade, ni va a caber (ids_prunable: no

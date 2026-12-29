@@ -1296,6 +1296,59 @@ class ASetThatWillNeverHaveRoom(unittest.TestCase):
         self.assertIs(self.k.sec, self.new)
         self.assertEqual(self.k.sec_state, "kernel")
 
+    def room(self, now: float = 100.0):
+        with mock.patch.object(bpflsm, "pin_root_ok", lambda root=None: True), \
+                mock.patch.object(bpflsm.SecretGuard, "create", lambda me, name=None: self.new), \
+                mock.patch.object(selfprotect.time, "monotonic", lambda: now), \
+                contextlib.redirect_stdout(io.StringIO()):
+            self.k._make_room()
+
+    def test_the_backend_that_did_not_fit_gets_a_set_with_room(self):
+        self.k.ids_full, self.k._registered = True, lambda: True
+        self.old.ids_short.return_value = True
+        self.room()
+        self.assertIs(self.k.sec, self.new)
+        self.assertFalse(self.k.ids_full)
+
+    def test_a_set_of_this_size_is_not_made_again(self):
+        self.k.ids_full, self.k._registered = True, lambda: True
+        self.old.ids_short.return_value = False
+        self.room()
+        self.assertIs(self.k.sec, self.old)
+        self.assertFalse(self.k.ids_full, "si vuelve a no caber, se vuelve a decir")
+
+    def test_not_from_a_gate_that_is_not_in_the_set(self):
+        self.k.ids_full, self.k._registered = True, lambda: False
+        self.old.ids_short.return_value = True
+        self.room()
+        self.assertIs(self.k.sec, self.old)
+        self.assertTrue(self.k.ids_full)
+
+    def test_it_waits_longer_each_time_it_cannot(self):
+        self.k._registered = lambda: True
+        self.old.ids_short.return_value = True
+        self.old.ids_prunable.return_value = 1
+        with mock.patch.object(self.k, "_regenerate", side_effect=self.k._regenerate) as again:
+            tries = []
+            for now in range(100, 100 + 4 * int(selfprotect.MEND_WAIT_S)):
+                self.k.ids_full, had = True, again.call_count
+                self.room(float(now))
+                if again.call_count > had:
+                    tries.append(now - 100)
+            self.assertEqual(tries, [0, int(selfprotect.MEND_WAIT_S), 3 * int(selfprotect.MEND_WAIT_S)])
+            self.old.ids_prunable.return_value = 0
+            self.k.ids_full = True
+            self.room(1e6)
+        self.assertIs(self.k.sec, self.new)
+
+    def test_the_size_is_the_one_of_its_map(self):
+        g = bpflsm.SecretGuard("/x", {"ids": 4}, {}, True)
+        for size, short in ((32, True), (bpflsm.MAX_IDS, False)):
+            with mock.patch.object(bpflsm, "map_info", lambda fd, size=size: {"id": 1, "max": size}):
+                self.assertIs(g.ids_short(), short)
+        with mock.patch.object(bpflsm, "map_info", side_effect=OSError(errno.EPERM, "EPERM")):
+            self.assertIs(g.ids_short(), False)
+
     def test_the_count_of_what_can_be_let_go(self):
         g = bpflsm.SecretGuard("/x", {"ids": 4}, {"who": 900, "g_denied": 31}, True)
         with mock.patch.object(bpflsm, "map_items", lambda fd, ks, vs, n=0: {
