@@ -1989,6 +1989,51 @@ def _announce_again(req: dict) -> dict | None:
     return None
 
 
+GATE_GONE_S = 3.0          # entre parar y arrancar, systemd da la unidad por parada un instante
+GATE_PENDING_S = 20.0      # lo que tarda un gate recién arrancado en tener los secretos de las cuentas
+CODE_AGAIN_S = 25.0        # un código tecleado hace menos que esto aún vale para el gate que vuelve
+
+
+def wait_gate_coming(grace: float = 0.0) -> bool:
+    """El gate que manda no contesta: si es que systemd lo está arrancando o reiniciando, la orden espera a que vuelva
+    (hasta ANNOUNCE_WAIT_S). False en cuanto se sabe que no viene: parado, roto o en marcha y sin contestar. `grace`:
+    segundos que se le dan aunque no se le vea moverse (acaba de dejar de contestar)."""
+    from arx.modules import selfprotect
+    now = time.monotonic()
+    until, still = now + ANNOUNCE_WAIT_S, now + grace
+    told = False
+    while True:
+        # primero la unidad y después la pregunta: un gate que acaba de arrancar entre las dos sí contesta
+        moving = now < until and _gate_unit_state()[1] in selfprotect.TRANSIENT_STATES
+        if gate_rules():
+            return True
+        now = time.monotonic()
+        if moving:
+            still = now + GATE_GONE_S
+            if not told:
+                print(tr("Arx's gate is starting: waiting for it…"), file=sys.stderr, flush=True)
+                told = True
+        if now >= min(until, still):
+            return False
+        _sleep(0.5)
+        now = time.monotonic()
+
+
+def _state_for_order(channel: str = LOCAL) -> str:
+    """`gate_state` para una orden de la terminal: a un gate que está arrancando se le espera. Los hilos del servicio y
+    las sesiones ya autenticadas, no."""
+    state = gate_state()
+    if state == "silent" and channel == LOCAL and not _PRE and not config.in_service() and wait_gate_coming():
+        return "rules"
+    return state
+
+
+def _gate_run() -> str:
+    """Qué proceso es ahora el gate, según systemd: si cambia, se reinició. «» si no se sabe."""
+    from arx.modules import selfprotect
+    return str(selfprotect._systemd_show("arx-gate.service", ("MainPID",)).get("MainPID") or "")
+
+
 UNTAKEN_ALARM_S = 900.0   # revisión S2: tanto tiempo sin que el gate tome lo que el guardián tiene que escribir, se dice
 _UNTAKEN: dict = {}       # fichero → {"since": la primera negativa, "last": la última} (monotónico)
 
@@ -2397,20 +2442,34 @@ def _gate_auth(name: str, perm: str, action: str, ask, ask_secret, channel: str 
                key: str | None = None) -> tuple[str | None, dict]:
     """La autenticación de la terminal contra el gate: qué factor toca, la clave y el código o la firma. Devuelve (por
     qué no, o None; la respuesta del gate, con su pase)."""
-    b = _ask_gate({"op": "auth_begin", "account": name, "perm": perm, "action": action, "channel": channel})
+    waits = channel == LOCAL and not config.in_service()   # una orden de la terminal espera a un gate que se reinicia
+    begin = {"op": "auth_begin", "account": name, "perm": perm, "action": action, "channel": channel}
+    b = _ask_gate(begin)
+    if b is None and waits and wait_gate_coming(GATE_GONE_S):
+        b = _ask_gate(begin)
     if not b or not b.get("ok"):
         return _gate_why(name, channel, None), {}
+    run = _gate_run() if waits else ""
     pw = key if key is not None else ask_secret(tr("Security key: "))
     req = {"op": "authorize", "account": name, "key": pw, "perm": perm, "action": action, "channel": channel}
-    if b.get("need") == "sig":
-        ch = b.get("challenge") or {}
-        if b.get("code_too"):   # tmpleak4: el primer uso de una llave cuyo contador se perdió
-            req["code"] = ask(tr("Authenticator code: ")).strip()
-        req.update(sig=sign_flow({"keys": [{"blob": x} for x in b.get("keys") or []]}, str(ch.get("text") or ""), ask),
-                   nonce=ch.get("nonce"))
-    else:
-        req["code"] = ask(tr("Authenticator code: ")).strip()
-    r = _ask_gate(req)
+    factor = _ask_factor(b, ask)
+    typed = time.monotonic()
+    r = _ask_gate({**req, **factor})
+    if r is None and run and wait_gate_coming(GATE_GONE_S) and _gate_run() not in ("", run):
+        # se reinició mientras se tecleaba y no llegó a comprobarlo; uno que sigue siendo el mismo no recibe dos veces
+        # el mismo código
+        b = _ask_gate(begin)
+        if not b or not b.get("ok"):
+            return _gate_why(name, channel, None), {}
+        if b.get("need") == "sig" or "sig" in factor or time.monotonic() - typed > CODE_AGAIN_S:
+            print(tr("Arx's gate restarted before checking what you typed: your second factor, once more."),
+                  file=sys.stderr, flush=True)
+            factor = _ask_factor(b, ask)
+        r = _ask_gate({**req, **factor})
+    until = time.monotonic() + min(GATE_PENDING_S, ANNOUNCE_WAIT_S)
+    while waits and r and r.get("why") == "pending" and time.monotonic() < until:   # no cuenta como fallo
+        _sleep(1.0)
+        r = _ask_gate({**req, **factor}) or r
     if not r or not r.get("ok"):
         return _gate_why(name, channel, r), {}
     _GATE.update(grant=r.get("grant"), account=name)
@@ -2418,6 +2477,18 @@ def _gate_auth(name: str, perm: str, action: str, ask, ask_secret, channel: str 
     if isinstance(r.get("rehash"), dict):
         _store_rehash(name, r["rehash"])
     return None, {**r, "key": pw}
+
+
+def _ask_factor(b: dict, ask) -> dict:
+    """Pide el segundo factor que dice el gate (`b`, su respuesta a auth_begin): el código o la firma de su desafío."""
+    out = {}
+    if b.get("need") != "sig" or b.get("code_too"):   # tmpleak4: el primer uso de una llave cuyo contador se perdió
+        out["code"] = ask(tr("Authenticator code: ")).strip()
+    if b.get("need") == "sig":
+        ch = b.get("challenge") or {}
+        out.update(sig=sign_flow({"keys": [{"blob": x} for x in b.get("keys") or []]}, str(ch.get("text") or ""), ask),
+                   nonce=ch.get("nonce"))
+    return out
 
 
 def _store_rehash(name: str, new: dict) -> None:
@@ -2609,7 +2680,7 @@ def authorize(perm: str, action: str, *, ask=None, ask_secret=None, name: str | 
     factor. 0.1.2 (01-H2): donde corre un gate con cuentas, lo comprueba él con su foto; lo que haya en accounts.json
     en ese momento no autoriza nada."""
     import os
-    state = gate_state()
+    state = _state_for_order()
     if state == "silent":
         print("⛔ " + gate_silent_text())
         return None
@@ -2740,7 +2811,7 @@ def second_factor(name: str, a: dict | None, pw: str, perm: str, action: str, as
     código) y lo comprueba con la clave: el gate si manda, este proceso si no. Devuelve (por qué no, o None; lo que se
     le pasa después al gate: su pase, o lo escrito)."""
     ask = ask or _input
-    state = gate_state()
+    state = _state_for_order(channel)
     if state == "silent":
         return gate_silent_text(), {}
     if state == "rules":
@@ -3291,7 +3362,7 @@ def authorize_creds(perm: str, action: str, ask=None, ask_secret=None, on_name=N
     import os
     ask = ask or _input
     ask_secret = ask_secret or config.read_word
-    state = gate_state()
+    state = _state_for_order()
     if state == "silent":
         print("⛔ " + gate_silent_text())
         return None

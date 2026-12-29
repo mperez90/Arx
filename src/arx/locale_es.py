@@ -8594,6 +8594,10 @@ ES = {
     "self-protection compares with what it sealed, as always":
         "se usó el permiso de volver a otra versión o de quitar Arx, pero el Arx instalado es el mismo: la "
         "autoprotección compara con lo que selló, como siempre",
+    "Arx's gate is starting: waiting for it…":
+        "El gate de Arx está arrancando: se le espera…",
+    "Arx's gate restarted before checking what you typed: your second factor, once more.":
+        "El gate de Arx se reinició antes de comprobar lo que tecleaste: tu segundo factor, una vez más.",
     "Arx's gate is restarting: waiting for it to take this change…":
         "el gate de Arx se está reiniciando: esperando a que tome este cambio…",
     "▸ gate: leaving without a handoff for the next gate (permit to remove used: {used}; package of Arx running: "
