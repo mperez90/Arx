@@ -252,13 +252,37 @@ def _gauges() -> dict:
     return g
 
 
+# El nombre que systemd da a cada conexión de un socket con `Accept=yes`: número (y cookie), los dos extremos (IP, vsock) o,
+# en un socket local, el PID y el UID del otro lado.
+_CONNECTION = re.compile(r"\d+(?:-\d+)?-(?:[0-9a-f.:]+:\d+-[0-9a-f.:]+:\d+|\d+-\d+|unknown)")
+# Donde una instancia puede tener su propio fichero, que manda sobre el de la plantilla.
+_INSTANCE_DIRS = ("/etc/systemd/system.control", "/run/systemd/system.control", "/run/systemd/transient",
+                  "/etc/systemd/system", "/run/systemd/system", "/usr/local/lib/systemd/system",
+                  "/usr/lib/systemd/system", "/lib/systemd/system")
+
+
+def _service_name(name: str) -> str:
+    """El servicio al que pertenece esa unidad: `sshd@7-10.0.0.1:22-….service` es `sshd@.service` atendiendo una conexión,
+    no un servicio nuevo. Con fichero propio (o ajustes solo suyos) sigue siendo ella misma."""
+    head, at, tail = name.partition("@")
+    if not (head and at and tail.endswith(".service") and _CONNECTION.fullmatch(tail.removesuffix(".service"))):
+        return name
+    if any(os.path.lexists(f"{d}/{name}{more}") for d in _INSTANCE_DIRS for more in ("", ".d")):
+        return name
+    return f"{head}@.service"
+
+
+def _services() -> list[str]:
+    return list(dict.fromkeys(map(_service_name, recon.collect_services() or [])))
+
+
 def snapshot() -> dict:
     return {
         "at": _now(),
         "sets": {
             "executables": _executables(),
             "listen_ports": _listen_ports(),
-            "services": recon.collect_services() or [],
+            "services": _services(),
             "login_users": _login_users(),
             "container_exec": _container_exec(),
             "container_drift": _container_drift(),
@@ -668,7 +692,7 @@ def _target_for(key: str, item: str) -> dict:
     return {}
 
 
-_TRANSIENT_UNIT = re.compile(r"^run-[ru]?[0-9a-f]{6,}\.service$")
+_TRANSIENT_UNIT = re.compile(r"^run-(?:[ru]?[0-9a-f]{6,}|p\d+(?:-i\d+)?)\.service$")
 
 
 def _own_services() -> set[str]:
@@ -711,11 +735,12 @@ def compare(baseline: dict, snap: dict) -> list[dict]:
         known = set(sets[key])
         if key == "services":
             known |= _own_services()
+            known |= {_service_name(n) for n in known if isinstance(n, str)}   # (base sellada con el nombre de la conexión)
         if key == "executables":   # lo que ya corría y nadie ha aceptado va en su propio aviso (rootpast), una vez
             known |= _past_pending()
         for item in observed:
             if key == "services" and _TRANSIENT_UNIT.match(str(item)):
-                continue  # `systemd-run` sin nombre (run-r<hex>.service): un instante, no un servicio (dnf en Rocky 9)
+                continue  # `systemd-run` sin nombre (run-r<hex>, run-p<pid>-i<id>): un instante, no un servicio (dnf en Rocky 9)
             if item not in known:
                 sev = KIND_SEV.get(key, "med")
                 why = tr("not in the {key} baseline ({n} known)", key=key, n=len(known))
