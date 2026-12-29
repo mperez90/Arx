@@ -248,7 +248,7 @@ def shield_health(now: float) -> list[dict]:
         return []
     from arx.modules import selfprotect
     st = selfprotect.gate_status(2.0) or {}
-    if not st or (st.get("kcover") is None and not st.get("kcover_failed")):
+    if not st or (st.get("kcover") is None and not st.get("kcover_failed") and not st.get("modguard_failed")):
         _state["shield"] = None          # apagado o sin LSM bpf: no aplica (lo dice `arx protect`)
         return []
     rep = shield_report(st)
@@ -280,6 +280,8 @@ def shield_report(st: dict) -> dict:
     missing = dict(st.get("kcover_missing") or {})
     if st.get("kcover") is None and st.get("kcover_failed"):
         missing["kernel_cover"] = str(st.get("kcover_why") or "?")
+    if st.get("modguard_failed"):
+        missing["module_guard"] = str(st.get("modguard_why") or "?")
     if st.get("lineage") is None and st.get("lineage_why"):
         missing["lineage"] = str(st.get("lineage_why"))
     elif st.get("lineage") is not None:

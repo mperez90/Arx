@@ -1700,7 +1700,7 @@ def check_kshield(c: dict) -> dict:
     st = selfprotect.ask_gate({"op": "status"}) or {}
     if not st:
         return _check("kshield", level, tr("not checked: the gate does not answer (see the service check)") + note, fix)
-    if st.get("kcover") is None and not st.get("kcover_failed"):
+    if st.get("kcover") is None and not st.get("kcover_failed") and not st.get("modguard_failed"):
         # apagado en la configuración o sin LSM bpf: no aplica aquí (lo dicen hardening y `arx protect`)
         why = st.get("kcover_why") or tr("the gate did not load it")
         return _check("kshield", level, tr("kernel shield not active: {why}", why=str(why)[:200]) + note, fix)

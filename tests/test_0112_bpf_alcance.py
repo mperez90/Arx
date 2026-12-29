@@ -623,6 +623,17 @@ class NotSilent(unittest.TestCase):
         self.assertEqual(c["status"], doctor.WARN)
         self.assertIn("unreachable insn 66", c["detail"])
 
+    def test_a_module_guard_that_failed_is_a_warning_with_the_rest_loaded_or_not(self):
+        why = "PermissionError: [Errno 1] Operation not permitted"
+        whole = {"kcover": ["setuid"], "kcover_missing": {}, "lineage": ["fork"],
+                 "shield_verified": {"ok": 1, "total": 1, "bad": [], "canary": True}}
+        for st in (whole, {"kcover": None, "kcover_failed": False}):
+            with self.subTest(st=st):
+                c = self.doc({**st, "modguard_failed": True, "modguard_why": why})
+                self.assertEqual(c["status"], doctor.WARN)
+                self.assertIn("module_guard", c["detail"])
+                self.assertIn(why, c["detail"])
+
     def test_a_hook_loaded_in_a_lesser_variant_is_a_warning(self):
         """Revisión S2.2: cargado solo apuntando («nolu») porque el verificador rechazó la variante completa."""
         st = {"kcover": ["setuid", "memexec"], "kcover_missing": {}, "lineage": ["fork"],

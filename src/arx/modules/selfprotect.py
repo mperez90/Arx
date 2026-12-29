@@ -6037,6 +6037,7 @@ class Keeper:
         self._server: socket.socket | None = None
         self.mg = None                          # rc10: el guardián de módulos (modguard), con su propia ventana
         self.mg_why: str | None = None
+        self.mg_failed = False         # el guardián de módulos debía estar y no cargó (kcover.shield_report)
         self.mod_unlocked_until = 0.0
         self.extra_fds = None                   # lo que el gate añade: los descriptores BPF del freno y del backend
         self.fg = None                          # el gate: los interruptores del núcleo, puestos (ftguard.Guard)
@@ -11915,6 +11916,7 @@ class Keeper:
                 self.mg.close()
                 self.mg = None
             self.mg_why = tr("off in the configuration (modules.guard)")
+            self.mg_failed = False
             return
         old = None
         if self.mg is not None and getattr(self.mg, "homes", False) is None and self._homes() is not None and self.retry["modguard"].ready():
@@ -11932,6 +11934,7 @@ class Keeper:
             ok, why = bpflsm.available()
             if not ok:
                 self.mg_why = why
+                self.mg_failed = False
                 return
             if not self.retry["modguard"].ready():
                 return
@@ -11939,10 +11942,12 @@ class Keeper:
                 self._new_modguard(ids)
                 self.retry["modguard"].ok()
                 self.mg_why = None
+                self.mg_failed = False
                 self._mg_told = False      # se dice cuando el núcleo ya lo tiene puesto (abajo)
             except (OSError, ValueError) as e:
                 self.retry["modguard"].failed()
                 self.mg_why = f"{type(e).__name__}: {str(e)[:300]}"
+                self.mg_failed = True
                 print(tr("⚠ gate: the module guard could not load ({e})", e=self.mg_why), flush=True)
                 return
         from arx.modules.selfprofile import section
@@ -12299,13 +12304,11 @@ class Keeper:
         provisional, y muere con él."""
         from arx.modules import modguard
         arx = self._mine(ids)
-        boot = None
+        boot = unguarded = None
         try:   # revisión gatepin (L7): sus «ids» y «procs» nacen llenos y congelados (ver ModGuard, provisional)
             boot = modguard.ModGuard(maps=None, provisional=arx)
         except (OSError, ValueError) as e:
-            boot = None
-            with self.lock:
-                self.events.append({"at": time.time(), "action": "self_modguard_provisional", "why": str(e)[:120]})
+            unguarded = str(e)[:120]              # se dice abajo, si el de verdad sí arranca
         lock = self.__dict__.setdefault("_hold_lock", threading.Lock())
         try:
             self._sync_lineage()                  # de qué unidad viene cada proceso; sin ello, se rehace cuando esté
@@ -12324,6 +12327,10 @@ class Keeper:
                         self.mg = before
                         mg.close()
                     raise
+            if unguarded is not None:
+                # solo aquí: si el de verdad tampoco arranca, lo que hay que decir es que falta (modguard_failed)
+                with self.lock:
+                    self.events.append({"at": time.time(), "action": "self_modguard_provisional", "why": unguarded})
         finally:
             if boot is not None:
                 if self.mg is not None:
@@ -13561,6 +13568,7 @@ class Keeper:
                      "coreguard": self._core().status() if self.sg is not None else None,
                      "heldfds": held.status() if (held := self.__dict__.get("heldfds")) is not None else None,
                      "modguard": self.mg is not None, "modguard_why": self.mg_why,
+                     "modguard_failed": bool(self.mg is None and getattr(self, "mg_failed", False)),
                      "modguard_bpf_hook": bool(self.mg is not None and self.mg.bpf_hook),
                      "modguard_bpf_grant": ((self.mg.grant or {}).get("hook") if self.mg is not None else None),
                      "modguard_enforce": self.mg.enforced_in_kernel() if self.mg is not None else None,
