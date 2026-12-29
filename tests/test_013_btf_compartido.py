@@ -140,7 +140,7 @@ class OneForAll(unittest.TestCase):
         at = bpflsm._kernel_btf["at"]
         self.assertFalse(bpflsm.rest_btf(at + bpflsm.BTF_KEEP_S - 1))
         self.assertIsNotNone(bpflsm._kernel_btf["btf"])
-        self.assertTrue(bpflsm.rest_btf(at + bpflsm.BTF_KEEP_S))
+        self.assertTrue(bpflsm.rest_btf(at + bpflsm.BTF_KEEP_S + 1))      # (at + S) - at puede quedarse corto
         self.assertIsNone(bpflsm._kernel_btf["btf"])
         self.assertFalse(bpflsm.rest_btf(at + 1000))
         self.assertEqual(bpflsm.kernel_btf(self.path).find(STRUCT, "file"), 2)       # y se vuelve a leer
