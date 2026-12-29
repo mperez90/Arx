@@ -762,7 +762,8 @@ SOFT_CALLS = {
     # 0.1.3: los avisos que esperan al token del bot. Sin sitio, el proceso que los tiene los envía desde su memoria
     "notify.py:keep_waiting", "notify.py:_waiting_sent",
     "modules/authsvc.py:scan", "modules/burst.py:_save", "modules/canaries.py:_save", "modules/crowdsec.py:_persist",
-    "modules/exfil.py:sweep", "modules/filewatch.py:_gate_events", "modules/metrics.py:count_verdicts",
+    "modules/exfil.py:sweep", "modules/filewatch.py:_gate_events", "modules/filewatch.py:events_done",
+    "modules/gate.py:read_events", "modules/gate.py:events_done", "modules/metrics.py:count_verdicts",
     "modules/pkgtx.py:save_deferred", "modules/pkgtx.py:note_rpm_ops", "modules/profile.py:_save",
     "modules/ransomware.py:flush_touched", "modules/rootcheck.py:_kcore_mark", "modules/selfprofile.py:_run",
     "modules/tamper.py:journald_storage", "modules/trust.py:assess", "modules/trust.py:note_concerns",

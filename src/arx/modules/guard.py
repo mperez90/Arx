@@ -1860,11 +1860,28 @@ def _leaving() -> None:
 
 def _gate_findings() -> list[dict]:
     from arx.modules import ftguard, gate, gatebreak, recovery
-    events = gate.read_events()
+    events = _quietly(gate.read_events, [])
     if any(e.get("action") == "self_version_drop" for e in events):
-        recovery.asked()
+        _quietly(recovery.asked, None)
     gatebreak.answer(events)      # lo que el gate pregunta de alguna unidad: cuanto antes, corre lo que se rompió
-    return gate.findings(events) + gate.health_findings() + ftguard.local_findings()
+    out = _quietly(lambda: _or_again(lambda: gate.findings(events), gate), [])
+    return out + _quietly(gate.health_findings, []) + _quietly(ftguard.local_findings, [])
+
+
+def _or_again(fn, source):
+    """Lo que da `fn` con las notas que leyó de `source` (gate, filewatch). Si falla, el barrido siguiente las lee otra vez."""
+    try:
+        return fn()
+    except Exception:
+        source.events_again()
+        raise
+
+
+def _notes_of_the_gate(what: str) -> None:
+    """`events_again` al empezar un barrido (el anterior pudo cortarse a medias) y `events_done` al acabarlo."""
+    from arx.modules import gate
+    for source in (gate, filewatch):
+        _quietly(getattr(source, what), None)
 
 
 def sweep(base: dict, enforce: bool = False, include_suid: bool = True,
@@ -1876,6 +1893,7 @@ def sweep(base: dict, enforce: bool = False, include_suid: bool = True,
     if looked is None:
         looked = _quietly(response.decided_mark, None)
     sweepcache.begin_sweep()  # lo que se lee de fuera (nft, ss) se lee una vez por barrido
+    _notes_of_the_gate("events_again")
     reset = _quietly(response.restore_kernel_blocks, None)  # antes de nada: lo que se creía contenido, lo esté
     remind = _quietly(response.remind_decisions, None)      # lo bloqueado sin plazo que espera tu decisión (semanal)
     _quietly(response.retire_stale_pending, [])             # rc10: lo pendiente que ya no tiene objeto
@@ -1974,7 +1992,7 @@ def sweep(base: dict, enforce: bool = False, include_suid: bool = True,
     findings += _quietly(trusttime.findings, [])
     from arx import relsig   # revisión A5: las llaves del mantenedor, fijadas; cambiadas sin rotación firmada
     findings += _quietly(relsig.findings, [])
-    findings += _quietly(lambda: profile.sweep(enforce=enforce, cfg=cfg), [])
+    findings += _quietly(lambda: _or_again(lambda: profile.sweep(enforce=enforce, cfg=cfg), filewatch), [])
     findings += _quietly(lambda: flood.sweep(bool(protect), cfg), [])   # B1: inundaciones (inequívoco: sin --enforce)
     _quietly(lambda: _gate_admins(None), None)   # B2: quién administra (el modo del gate, del disco: cambia en marcha)
     if time.monotonic() - _self_checked[0] >= SELF_CHECK_EVERY_S:  # ¿alguien ha tocado a Arx? (DoD-6)
@@ -2050,6 +2068,8 @@ def sweep(base: dict, enforce: bool = False, include_suid: bool = True,
     from arx.modules import workwin   # 0.1.3 (decision 7): the class of each finding in the work window of its session
     _quietly(lambda: workwin.classify_sweep(findings, outcomes), None)
     _quietly(lambda: pkgstory.told(failed), None)
+    if not failed:   # con todo registrado; si algo falló, el barrido siguiente vuelve a leer lo que el gate apuntó
+        _notes_of_the_gate("events_done")
     if scopes:  # después de registrar lo de ahora: lo que se va hoy y vuelve mañana avisa otra vez
         _quietly(lambda: response.settle_state(
             present | {response.fingerprint({"fp_key": r}) for r in burst.open_roots()}, scopes), 0)

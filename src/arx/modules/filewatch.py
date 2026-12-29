@@ -22,7 +22,7 @@ import struct
 import threading
 import time
 
-from arx.modules import fanfd
+from arx.modules import evcursor, fanfd
 from arx.statelock import serialized
 
 FAN_CLASS_CONTENT, FAN_CLOEXEC, FAN_NONBLOCK = 0x4, 0x1, 0x2
@@ -375,44 +375,50 @@ def _gate_cursor_path():
     return config.state_dir() / "gate_files_cursor.json"
 
 
+_notes = evcursor.Reader()
+_given: list[dict] = []      # lo capturado aquí que ya dio `drain` y nadie ha dado por atendido
+_repeats = [0]
+
+
 @serialized("gate_files_cursor", soft=True)
 def _gate_events(limit_bytes: int = 1 << 20) -> list[dict]:
-    """Lo que arx-gate capturó (identidad tomada con el lector retenido) desde el último cursor."""
-    import json
-
+    """Lo que arx-gate capturó (identidad tomada con el lector retenido) y nadie ha dado aún por atendido."""
     from arx import config
-    path = config.state_dir() / "gate_files.jsonl"
-    cur = config.read_json(_gate_cursor_path(), {}) or {}
-    try:
-        st = os.stat(path)
-    except OSError:
-        return []
-    off = int(cur.get("off") or 0)
-    if cur.get("ino") != st.st_ino or off > st.st_size:
-        off = 0
-    if off == st.st_size:
-        return []
-    with open(path, "rb") as f:
-        f.seek(off)
-        data = f.read(limit_bytes)
-    end = data.rfind(b"\n")
-    if end < 0:
-        return []
-    out = []
-    for raw in data[:end].split(b"\n"):
-        try:
-            e = json.loads(raw)
-        except ValueError:
-            continue
-        if isinstance(e, dict) and e.get("file") and e.get("unit") and e.get("pid") != os.getpid():
-            out.append(e)
-    config.write_json(_gate_cursor_path(), {"ino": st.st_ino, "off": off + end + 1}, soft=True)
-    return out
+    events, mark = _notes.take(config.state_dir() / "gate_files.jsonl", config.read_json(_gate_cursor_path(), {}) or {},
+                               limit_bytes)
+    if mark:
+        config.write_json(_gate_cursor_path(), mark, soft=True)
+    return [e for e in events if e.get("file") and e.get("unit") and e.get("pid") != os.getpid()]
+
+
+@serialized("gate_files_cursor", soft=True)
+def events_done() -> None:
+    """Lo que dio `drain` está atendido."""
+    from arx import config
+    _given.clear()
+    _repeats[0] = 0
+    mark = _notes.done(config.read_json(_gate_cursor_path(), {}) or {})
+    if mark:
+        config.write_json(_gate_cursor_path(), mark, soft=True)
+
+
+def events_again() -> None:
+    """Lo que dio `drain` y nadie dio por atendido se vuelve a dar: lo del gate, de su registro; lo de aquí, a la cola,
+    delante, lo que quepa y como mucho las veces que se repite lo otro."""
+    _notes.again()
+    _repeats[0] = _repeats[0] + 1 if _given else 0
+    if 0 < _repeats[0] < evcursor.TRIES_MAX:
+        room = max(0, MAX_EVENTS - len(_events))
+        _events.extendleft(reversed(_given[len(_given) - min(room, len(_given)):]))
+    else:
+        _repeats[0] = 0
+    _given.clear()
 
 
 def drain() -> list[dict]:
+    out = []
     try:
-        _events.extend(_gate_events())
+        out = _gate_events()      # sin pasar por la cola: lo que no cabe en ella se perdería
     except OSError:
         _state["errors"] += 1
     while _pending:
@@ -421,7 +427,8 @@ def drain() -> list[dict]:
             _record(pid, start, path, root)
         except Exception:
             _state["errors"] += 1
-    out = []
     while _events:
-        out.append(_events.popleft())
+        e = _events.popleft()
+        _given.append(e)
+        out.append(e)
     return out

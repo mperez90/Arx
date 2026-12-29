@@ -18665,4 +18665,6 @@ ES = {
         'Arx guarda ahí lo que ya calculó, para no hacerlo dos veces; no se pierde nada, pero quien puede cambiarlo es root en este servidor. Si no fuiste tú, mira quién estaba en el servidor en ese momento',
     "Arx's gate could not save its own state (is the disk full?): nothing was written to {file}; free some space and try again":
         'el gate de Arx no pudo guardar su propio estado (¿está lleno el disco?): no se escribió nada en {file}; libera espacio y vuelve a probar',
+    "  ⚠ {file}: it was rotated twice before it was read; some of its notes were not read.":
+        "  ⚠ {file}: se rotó dos veces antes de leerlo; algunas de sus notas no se leyeron.",
 }

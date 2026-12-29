@@ -62,8 +62,8 @@ import time
 
 from arx import cgroupfs, config, fswalk, obstime, runcmd, stateseal, tpmseal
 from arx.i18n import tr
-from arx.modules import actorkey, fanfd, fusefence, gatebreak, gateown, lastknown, procid, statsig, turns, unitpath, vitals, \
-    zonewalk
+from arx.modules import actorkey, evcursor, fanfd, fusefence, gatebreak, gateown, lastknown, procid, statsig, turns, unitpath, \
+    vitals, zonewalk
 from arx.modules.fusefence import Served as _Foreign
 from arx.textio import kernel_set, textlines, textread
 from arx.statelock import serialized
@@ -6153,36 +6153,29 @@ def _cursor_path():
     return config.state_dir() / "gate_cursor.json"
 
 
-@serialized("gate_cursor")
+_notes = evcursor.Reader()
+
+
+@serialized("gate_cursor", soft=True)
 def read_events(limit_bytes: int = 1 << 20) -> list[dict]:
-    """Lo nuevo de gate_events.jsonl desde el último cursor (solo líneas completas; una rotación vuelve a empezar)."""
-    path = events_path()
-    cur = config.read_json(_cursor_path(), {}) or {}
-    try:
-        st = os.stat(path)
-    except OSError:
-        return []
-    off = int(cur.get("off") or 0)
-    if cur.get("ino") != st.st_ino or off > st.st_size:
-        off = 0
-    if off == st.st_size:
-        return []
-    with open(path, "rb") as f:
-        f.seek(off)
-        data = f.read(limit_bytes)
-    end = data.rfind(b"\n")
-    if end < 0:
-        return []
-    out = []
-    for raw in data[:end].split(b"\n"):
-        try:
-            e = json.loads(raw)
-        except ValueError:
-            continue
-        if isinstance(e, dict):
-            out.append(e)
-    config.write_json(_cursor_path(), {"ino": st.st_ino, "off": off + end + 1})
-    return out
+    """Lo nuevo de gate_events.jsonl (solo líneas completas). Queda por atendido con `events_done`."""
+    events, mark = _notes.take(events_path(), config.read_json(_cursor_path(), {}) or {}, limit_bytes)
+    if mark:
+        config.write_json(_cursor_path(), mark, soft=True)
+    return events
+
+
+@serialized("gate_cursor", soft=True)
+def events_done() -> None:
+    """Lo que dio `read_events` está atendido."""
+    mark = _notes.done(config.read_json(_cursor_path(), {}) or {})
+    if mark:
+        config.write_json(_cursor_path(), mark, soft=True)
+
+
+def events_again() -> None:
+    """Lo que dio `read_events` y nadie dio por atendido se vuelve a dar."""
+    _notes.again()
 
 
 # ── cebos contra ransomware (rc8) ────────────────────────────────────────────

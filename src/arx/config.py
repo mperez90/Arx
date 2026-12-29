@@ -2041,7 +2041,7 @@ RUN_OVERLAY_NAMES = frozenset({
     "export.json", "export_prom.json", "authsvc-cursors.json",
     "authsvc-pg.json", "authlogs.json", "authwatch.json",
     "crowdsec.json",
-    "gate_files_cursor.json", "verdict_stats.json", "audit-deferred.json", "rpm-ops.json",
+    "gate_cursor.json", "gate_files_cursor.json", "verdict_stats.json", "audit-deferred.json", "rpm-ops.json",
     "ransomware-touched.json", "rootcheck.json", "profile-gate-last.json", "profile-last.json",
     "audit-tail.json", "sensor_cursors.json", "tamper-journald.json",
     "witness_state.json", "waiting-alerts.json", "notify_status.json",
