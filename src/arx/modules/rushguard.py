@@ -111,6 +111,7 @@ HOLD_NS = 10_000_000      # y si a la tarea, o a quien la depura, le llega el SI
 # cada una lee ROOM otras LONGER veces (CUT_LONGER al acortar, que espera más). Medido en 6.8 (41 us por lectura): las primeras,
 # 25 ms; con las largas, 270 más
 TURNS, LONGER, CUT_LONGER = 600, 20, 30
+AFTER = TURNS + 1         # la cuenta de las vueltas (TURNS // 2, largas) si la llamada no se pudo repetir
 REPEAT_MS = 1000          # más vieja que el plazo y esto, no es la misma llamada
 SWAP = 8                  # en la clave de `waits`: el otro sentido de un intercambio
 WAITS = struct.Struct("<QQIIQ")   # número de la pregunta, inodo, disco, qué, ¿ya contestada?
@@ -264,11 +265,23 @@ def _due(p: str, slot: int, what: int) -> list:
             f"{p}no"]
 
 
-def _settle(p: str, slot: int, what: int, spent: int) -> list:
+def _blur(at: int, size: int) -> list:
+    """Ese trozo de la pila, copiado sobre sí mismo: el verificador deja de saber cuánto vale, y recorre lo que sigue una vez y no
+    una por cada combinación. Un puntero guardado ahí ya no sirve como tal."""
+    return [b.mov_reg(1, 10), b.add_imm(1, at), b.mov_reg(3, 1), b.mov_imm(2, size),
+            b.call(b.HELPER_PROBE_READ_KERNEL), ("jne_imm", 0, 0, "allow")]
+
+
+def _settle(fds: dict, p: str, slot: int, what: int, spent: int) -> list:
     """Tras la espera: lo esperado (de reloj: lo que se solapa con otra no se suma dos veces; [TURN] es ahora), cuándo toca
-    volver a preguntar y, con respuesta en r7, a quién se vigila."""
+    volver a preguntar y, con respuesta en r7, a quién se vigila. La cuenta se busca otra vez por su clave: mientras se esperaba, su
+    sitio puede haber pasado a ser de otro."""
     until = [b.ldx_dw(2, 10, NOW), *_plus(2, WATCH_S * 10**9)]
-    out = [b.ldx_dw(1, 10, slot), ("jeq_imm", 1, 0, f"{p}no"),
+    key, start = (TGID, START) if slot == SELF else (PPID, PSTART)
+    out = [*([] if slot == SELF else                                       # hijo de init: no hay cuenta del padre
+             [b.ldx_w(1, 10, PPID), ("jgt_imm", 1, 1, f"{p}kin"), ("ja", f"{p}no"), f"{p}kin"]),
+           *_lookup(fds["seen"], key), ("jeq_imm", 0, 0, f"{p}no"), b.mov_reg(1, 0),
+           b.ldx_dw(2, 1, 0), b.ldx_dw(3, 10, start), ("jne_reg", 2, 3, f"{p}no"),
            # sin respuesta, el siguiente vuelve a preguntar: lo que pasara mientras tanto no lo guardaría nadie
            b.ldx_w(2, 1, 16), b.add_imm(2, 1), ("jeq_imm", 7, 0, f"{p}soon"), b.add_imm(2, EVERY - 1), f"{p}soon", b.stx_w(1, 2, 20),
            b.ldx_dw(3, 10, NOW), b.ldx_dw(4, 1, 80), ("jgt_reg", 3, 4, f"{p}alone"), b.mov_reg(3, 4), f"{p}alone",
@@ -388,10 +401,8 @@ def _spin(off: dict, fds: dict, what: int, key: int) -> list:
         "held", b.add_imm(7, HOLD_NS - PAUSE_NS),
         "soon", b.stx_dw(10, 7, UNTIL), ("ja", "same"),
         "stay", b.ld_imm64(1, (1 << 63) - 1), b.stx_dw(10, 1, UNTIL),
-        # [UNTIL], [RINGED] y [AGAIN], copiados sobre sí mismos: el verificador deja de saber cuánto valen, y recorre las vueltas
-        # una vez y no una por cada combinación
-        "same", b.mov_reg(1, 10), b.add_imm(1, UNTIL), b.mov_reg(3, 1), b.mov_imm(2, AGAIN + 8 - UNTIL),
-        b.call(b.HELPER_PROBE_READ_KERNEL), ("jne_imm", 0, 0, "allow"),
+        # toda la pila, y el plazo con ella (recuerda de qué suma salió): a las vueltas se llega de una sola forma
+        "same", b.stx_dw(10, 8, TURN), *_blur(CALL, -CALL), b.ldx_dw(8, 10, TURN),
         "spin",
         *_lookup(fds["answers"], NOW), ("jeq_imm", 0, 0, "again"),
         b.ldx_dw(7, 0, 0), *([b.ldx_dw(1, 10, RINGED), ("jeq_imm", 1, IS_RING, "answered")] if what == OPEN else []),
@@ -406,13 +417,16 @@ def _spin(off: dict, fds: dict, what: int, key: int) -> list:
         "more",
         b.ldx_dw(1, 10, UNTIL), ("jgt_reg", 0, 1, "repeat"),
         "on",
-        b.add_imm(9, 1), ("jgt_imm", 9, TURNS, "late"), ("ja", "spin"),
+        b.add_imm(9, 1), ("jeq_imm", 9, TURNS + 1, "late"), ("jeq_imm", 9, AFTER + 1 + TURNS // 2, "late"), ("ja", "spin"),
         "repeat",
-        b.ld_imm64(1, (1 << 63) - 1), b.stx_dw(10, 1, UNTIL),
-        *_waits(fds, what, key, 0), ("jne_imm", 0, 0, "on"),
+        *_waits(fds, what, key, 0), ("jne_imm", 0, 0, "kept"),
         b.ldx_dw(1, 10, RINGED), ("jne_imm", 1, 0, "stale"),
-        *kshield.repeat_call(off, 6, SOFT, "on"),
-        "stale", b.mov_imm(0, -ESTALE), b.exit_()]
+        *kshield.repeat_call(off, 6, SOFT, "kept"),
+        "stale", b.mov_imm(0, -ESTALE), b.exit_(),
+        # no se pudo: se mira hasta el final del plazo, y no se vuelve a intentar (ningún reloj pasa de ese [UNTIL], y el verificador
+        # lo sabe). Estas vueltas llevan su propia cuenta y son todas largas: da igual en cuál se dejaron las otras
+        "kept", *_blur(CALL, -CALL),
+        b.ld_imm64(1, (1 << 64) - 1), b.stx_dw(10, 1, UNTIL), b.mov_imm(9, AFTER), ("ja", "spin")]
 
 
 def program(hook: str, off: dict, fds: dict, cedes: bool = True, swap: bool = False) -> bytes:
@@ -591,7 +605,7 @@ def program(hook: str, off: dict, fds: dict, cedes: bool = True, swap: bool = Fa
             "settle",
             b.call(b.HELPER_KTIME), b.stx_dw(10, 0, TURN)]
     for p, slot in (("rs", SELF), ("rk", KIN)):
-        out += _settle(p, slot, what, spent)
+        out += _settle(fds, p, slot, what, spent)
     if repeats:
         out += [# la de un anillo, sin respuesta: no se hace, y se dice
                 b.ldx_dw(1, 10, RINGED), ("jne_imm", 1, IS_RING, "goes"), ("jne_imm", 7, 0, "goes"),

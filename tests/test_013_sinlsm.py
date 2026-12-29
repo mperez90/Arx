@@ -463,6 +463,8 @@ class TheRepeatedCall(unittest.TestCase):
             off = {**self.OFF, **({"regs": (0x78, 0x50, None)} if x86 else {}), **({} if regs else {"regs": None})}
             spin = rushguard._spin(off, {"answers": self.ANSWERS, "room": self.ROOM, "waits": self.WAITS}, what, key)
         code = b.assemble([
+            # la pila entera, que se copia sobre sí misma antes de las vueltas: en el programa la escribe lo de antes
+            *[b.st_dw(10, slot, 0) for slot in range(rushguard.CALL, 0, 8)],
             b.mov_reg(6, 1), b.ld_imm64(1, at), b.stx_dw(10, 1, rushguard.NOW), b.st_dw(10, rushguard.INO, 900), b.st_w(10, rushguard.DEV, 5),
             b.st_dw(10, rushguard.AGAIN, again),
             b.call(b.HELPER_KTIME), b.mov_reg(8, 0), b.add_imm(8, wait_ms * 10**6), b.mov_imm(9, 0),
