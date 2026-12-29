@@ -12,6 +12,7 @@ import socket  # noqa: E402
 import struct  # noqa: E402
 import sys  # noqa: E402
 import threading  # noqa: E402
+import types  # noqa: E402
 import unittest  # noqa: E402
 from unittest import mock  # noqa: E402
 
@@ -196,6 +197,8 @@ class WhoIsArx(Machine):
             self.assertEqual(k._guardian_objects(), {(modguard.OBJ_MAP, 100)})
             self.mains.clear()
             self.assertEqual(k._guardian_objects(), set())
+            k.sec = types.SimpleNamespace(ids={"intents": 21, "store": 149, "gone": 0})    # fijados: nadie los tiene abiertos
+            self.assertEqual(k._guardian_objects(), {(modguard.OBJ_MAP, 21), (modguard.OBJ_MAP, 149)})
 
     def test_between_candidates_the_one_in_the_unit(self):
         self.cgroup = {300: "/user.slice/x", 100: f"/arx.slice/{GUARD}", 310: "/user.slice/x"}

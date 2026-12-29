@@ -6332,6 +6332,8 @@ class Keeper:
             return
         try:
             keep("intents", *got)
+            if (mg := getattr(self, "mg", None)) is not None:
+                mg.forget_extra()                 # su id, entre los que se saltan, en el próximo repaso
             self._intents_kept = (self.sec.path, ino)
         except OSError as e:
             vitals.counted("selfprotect.Keeper._keep_intents", e)
@@ -11912,10 +11914,14 @@ class Keeper:
                 held[0].__exit__(None, None, None)
 
     def _guardian_objects(self) -> set[tuple[int, int]]:
-        """(clase, id) de los objetos BPF que tiene abiertos el guardián comprobado, leídos de su /proc."""
+        """(clase, id) de los objetos BPF que tiene abiertos el guardián comprobado, leídos de su /proc, y de los mapas
+        que guarda el conjunto de los secretos: alguno solo está fijado, sin que ningún proceso de Arx lo tenga abierto.
+        Quien recorre los mapas del núcleo se los salta todos igual."""
         from arx.modules import modguard
         pid = known_main("arx.service")
-        return modguard.objects_of(pid) if pid is not None else set()
+        kept = getattr(getattr(self, "sec", None), "ids", None) or {}
+        return (modguard.objects_of(pid) if pid is not None else set()) | \
+            {(modguard.OBJ_MAP, int(i)) for i in list(kept.values()) if i}
 
     def _sync_modules(self, ids: set[tuple[int, int]] | None = None) -> None:
         """El guardián de módulos: nadie mete código en el kernel desde una sesión sin tu palabra, y nadie fuera de Arx
