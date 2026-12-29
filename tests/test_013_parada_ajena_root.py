@@ -369,6 +369,10 @@ class WhatIsAskedThroughARing(_Waiting):
         self.assertEqual(len(raw), 256, "no acabó")
         return [x for x in struct.unpack("<64i", raw) if x != 1]
 
+    def ring_or_skip(self, got):
+        if got <= -1000:
+            self.skipTest(f"este núcleo no deja usar io_uring ({os.strerror(-got - 1000)})")
+
     def one(self, way, answer):
         """Los que hacen falta para que se pregunte, de esa forma. → (el último resultado, los registros)."""
         type(self).auto = answer
@@ -403,8 +407,7 @@ class WhatIsAskedThroughARing(_Waiting):
                     got = min(getattr(ring, way)(p, os.O_WRONLY), 0)
             return [got]
         got = self.child(work, names)[0]
-        if got <= -1000:
-            self.skipTest(f"este núcleo no deja usar io_uring ({os.strerror(-got - 1000)})")
+        self.ring_or_skip(got)
         time.sleep(0.05)
         recs = []
         while not self.asked.empty():
@@ -436,7 +439,10 @@ class WhatIsAskedThroughARing(_Waiting):
         n = 300
 
         def work(where):
-            ring, bad = _uring.Ring(), []
+            try:
+                ring, bad = _uring.Ring(), []
+            except OSError as e:
+                return [-1000 - e.errno]
             for i in range(n):
                 a, b_, c = (f"{where}/{i}.{x}" for x in ("pdf", "docx", "xlsx"))
                 fd = ring.open(a, os.O_WRONLY | os.O_TRUNC)
@@ -447,6 +453,7 @@ class WhatIsAskedThroughARing(_Waiting):
             return bad
         late = self.burst.late()
         bad = self.child(work, [f"{i}.{x}" for i in range(n) for x in ("pdf", "docx", "xlsx")])
+        self.ring_or_skip(min(bad, default=0))
         time.sleep(0.05)
         recs = [self.asked.get() for _ in range(self.asked.qsize())]
         self.assertEqual((bad, self.burst.late() - late, sum(x["refuses"] for x in recs)), ([], 0, 0))

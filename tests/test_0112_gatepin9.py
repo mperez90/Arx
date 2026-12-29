@@ -1002,6 +1002,7 @@ class TheVerdictSaysWhatIsNotKnownYet(unittest.TestCase):
 
     def run_verdict(self, signed, unknown, intact=True, owner=lambda p: "systemd"):
         with mock.patch.dict(tpmusers._owner_mem, {}, clear=True), \
+                mock.patch.object(pkgdb, "kept_owner", lambda p: None), \
                 mock.patch.dict(provenance._told, {"at": None, "pkgs": {}, "marks": {}}), \
                 mock.patch.object(provenance, "available", lambda: True), \
                 mock.patch.object(provenance, "package_of", owner), \
@@ -1045,6 +1046,7 @@ class TheOwnerWithoutScanningEveryList(unittest.TestCase):
         with open(os.path.join(self.d, "tpm2-abrmd.list"), "w", encoding="utf-8") as f:
             f.write("/usr/sbin/tpm2-abrmd\n")
         for p in (mock.patch.object(pkgdb, "INFO_DIR", self.d), mock.patch.dict(tpmusers._owner_mem, {}, clear=True),
+                  mock.patch.object(pkgdb, "kept_owner", lambda p: None),   # lo que este equipo ya sepa de sus paquetes
                   mock.patch.dict(provenance._told, {"at": None, "pkgs": {}, "marks": {}})):
             p.start()
             self.addCleanup(p.stop)

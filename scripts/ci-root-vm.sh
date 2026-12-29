@@ -173,7 +173,7 @@ fi
 # La lista entera dos veces en el mismo núcleo: sin bpf en lsm= (los programas van en la función del núcleo que llama a cada
 # gancho, hookmode) y con él. Lo que es de un solo modo lo dice .github/skips/root.txt.
 lsm_is() {   # la lista que se pide al arrancar ($1; vacía, la de serie), y a arrancar con ella
-  if vm 'command -v update-grub >/dev/null'; then
+  if vm 'sudo sh -c "command -v update-grub" >/dev/null'; then   # (en Debian, /usr/sbin solo está en el PATH de root)
     # shellcheck disable=SC2016  # la variable es de grub
     printf 'GRUB_CMDLINE_LINUX="$GRUB_CMDLINE_LINUX%s"\n' "${1:+ lsm=$1}" | vm 'sudo tee /etc/default/grub.d/99-arx-ci.cfg >/dev/null'
     vm 'sudo update-grub >/dev/null 2>&1'

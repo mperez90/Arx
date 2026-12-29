@@ -331,14 +331,26 @@ class TheThreadThatTakes(unittest.TestCase):
             p.start()
             self.addCleanup(p.stop)
         gc.collect()                          # lo que dejaron otras pruebas se cierra antes de contar
-        self.open = len(os.listdir("/dev/fd"))
+        self.open = self.opened()
 
     def taker(self):
         return peerid._Taker(self.pidfd, self.WHO)
 
+    @staticmethod
+    def opened():
+        """Los descriptores abiertos y de qué es cada uno."""
+        out = set()
+        for fd in os.listdir("/dev/fd"):
+            try:
+                st = os.fstat(int(fd))
+            except OSError:
+                continue        # el del propio listado
+            out.add((fd, st.st_dev, st.st_ino))
+        return out
+
     def nothing_left(self):
         self.assertEqual((peerid._stuck, peerid._gc_held["n"], gc.isenabled()), ({}, 0, True))
-        self.assertEqual(len(os.listdir("/dev/fd")), self.open)
+        self.assertEqual(self.opened() - self.open, set())   # (lo de una prueba anterior puede cerrarse mientras tanto)
 
     def test_only_sockets_reach_the_rest(self):
         a, b = socket.socketpair()

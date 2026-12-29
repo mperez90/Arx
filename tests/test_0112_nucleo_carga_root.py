@@ -668,6 +668,13 @@ class EveryProgram(unittest.TestCase):
         self.addCleanup(thing.close)
         return thing
 
+    def setUp(self):
+        # sin bpf en lsm=, cada prueba que vuelve a mirar el modo deja su programa de comprobación abierto un rato
+        # (PROBE_KEEP_S); aquí nadie lo lista, y todos a la vez pasan del tope de descriptores de un módulo
+        keep = mock.patch.object(hookmode, "PROBE_KEEP_S", 0.0)
+        keep.start()
+        self.addCleanup(keep.stop)
+
     def test_enforcer(self):
         """La subida por las carpetas, en el bucle más hondo que se pide; y con lo que mira de más en un disco btrfs, lo
         tenga este núcleo dentro o en un módulo (lo lee con probe_read_kernel: al verificador le da igual dónde esté)."""
@@ -789,6 +796,7 @@ class EveryProgram(unittest.TestCase):
                     os.close(bpflsm.attach(fd))
 
     def test_still(self):
+        self.addCleanup(bpfring.close)      # el anillo del proceso, que Still abre si no lo estaba
         with self.every("arx_still_kill", "arx_still_sigio", "arx_still_trace", "arx_still_told"):
             still = self.closing(resumeguard.Still(lambda pid, birth: None))
             self.assertEqual((still.missing, still.told, sorted(still.links)), ([], None, ["kill", "sigio", "told", "trace"]))
