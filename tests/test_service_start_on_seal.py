@@ -82,6 +82,19 @@ class InstallBeforeSeal(_StateDir):
         self.assertTrue(Path(self.units["UNIT_PATH"]).exists())
         self.assertIn(["systemctl", "enable", "--now", "arx-revive.timer"], calls)
 
+    def test_the_pending_mark_is_there_before_the_timers(self):
+        # arx-revive puede correr en cuanto se habilita su temporizador, y mira la marca
+        seen, (calls, run) = [], self._systemd()
+
+        def look(cmd, *a, **kw):
+            if cmd[:3] == ["systemctl", "enable", "--now"]:
+                seen.append((cmd[3], self.service.start_pending()))
+            return run(cmd, *a, **kw)
+        with mock.patch.object(self, "_systemd", return_value=(calls, look)):
+            self._install(sealed=False)
+        self.assertIn(("arx-revive.timer", True), seen)
+        self.assertEqual([u for u, marked in seen if not marked], [])
+
     def test_sealed_install_starts_now_and_clears_a_stale_pending_mark(self):
         self._install(sealed=False)
         self.assertTrue(self.service.start_pending())
@@ -131,6 +144,71 @@ class StartIfPending(_StateDir):
     def test_removed_unit_is_not_started(self):
         got, calls = self._start(unit=False)
         self.assertEqual((got, calls), ("none", []))
+
+
+class ReviveBeforeSetup(_StateDir):
+    """arx-revive con el servicio instalado y sin configurar: el guardián espera al sellado; lo demás se devuelve."""
+
+    def setUp(self):
+        super().setUp()
+        from arx.modules import dnsearly, selfprotect
+        self.dns, self.marks, self.window = dnsearly.UNIT, False, False
+        for obj, name, fn in ((dnsearly, "present", lambda: True),
+                              (self.service, "dead_package_marks", lambda: self.marks),
+                              (selfprotect, "window_stop_due", lambda mark=None: self.window)):
+            p = mock.patch.object(obj, name, fn)
+            p.start()
+            self.addCleanup(p.stop)
+
+    def _due(self, failed=(), dns_up=True, pending=True, configured=False):
+        from arx import config
+        if pending:
+            config.write_json(self.service._pending_path(), {"at": "x", "enforce": False})
+        started = []
+
+        def run(argv):
+            verb, units = argv[1], [a for a in argv[2:] if not a.startswith("-")]
+            if verb == "is-failed":
+                return 0 if set(units) & set(failed) else 1
+            if verb == "is-active":
+                return 0 if dns_up else 3
+            if verb == "start":
+                started.extend(units)
+            return 0
+        with mock.patch.object(self.service, "_prereqs_ok", return_value=configured):
+            return self.service.revive_due(run=run), started
+
+    def test_nothing_down_starts_nothing(self):
+        self.assertEqual(self._due(), (1, []))
+
+    def test_the_dns_watch_comes_back_without_the_guard(self):
+        self.assertEqual(self._due(dns_up=False), (1, [self.dns]))
+
+    def test_the_gate_comes_back_without_the_guard(self):
+        self.assertEqual(self._due(failed=("arx-gate.service",)), (1, ["arx-gate.service"]))
+        self.marks = True
+        self.assertEqual(self._due(), (1, ["arx-gate.service"]))
+        self.marks, self.window = False, True
+        self.assertEqual(self._due(), (1, ["arx-gate.service"]))
+
+    def test_a_guard_that_failed_for_want_of_setup_is_not_started_again(self):
+        self.assertEqual(self._due(failed=("arx.service",)), (1, []))
+
+    def test_configured_or_not_pending_it_is_revived_as_always(self):
+        self.assertEqual(self._due(failed=("arx.service",), configured=True), (0, []))
+        self.service._pending_path().unlink()
+        self.assertEqual(self._due(failed=("arx.service",), pending=False), (0, []))
+        self.assertEqual(self._due(dns_up=False, pending=False), (0, []))
+        self.assertEqual(self._due(pending=False), (1, []))
+
+    def test_a_systemctl_that_does_not_answer_is_tried_again_later(self):
+        from arx import config
+        config.write_json(self.service._pending_path(), {"at": "x", "enforce": False})
+
+        def run(argv):
+            raise subprocess.TimeoutExpired(argv, 10)
+        with mock.patch.object(self.service, "_prereqs_ok", return_value=False):
+            self.assertEqual(self.service.revive_due(run=run), 1)
 
 
 class AutoLearnNotice(_StateDir):
