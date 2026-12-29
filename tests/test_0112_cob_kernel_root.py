@@ -43,8 +43,6 @@ def _ready() -> bool:
     if not sys.platform.startswith("linux") or not hasattr(os, "geteuid") or os.geteuid() != 0:
         return False
     try:
-        with open("/sys/kernel/security/lsm") as f:
-            lsm = f.read()
         with open("/proc/self/loginuid") as f:
             lu = int(f.read())
     except (OSError, ValueError):
@@ -54,7 +52,8 @@ def _ready() -> bool:
         pwd.getpwnam(USER)
     except KeyError:
         return False
-    return "bpf" in lsm.split(",") and os.path.exists("/sys/kernel/btf/vmlinux") and lu != 4294967295 \
+    from arx.modules import hookmode
+    return hookmode.decides() and lu != 4294967295 \
         and bool(shutil.which("setcap"))
 
 

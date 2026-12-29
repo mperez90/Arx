@@ -14,9 +14,12 @@ dejan en un anillo cuáles eran, y la misma llamada espera ahí a la respuesta d
   WATCH_KIN  lo mismo, y también para lo que cambien los demás hijos: hay algo destruido, o cambiado que no se sabe
   WATCH_LOSS  lo mismo, y lo que se espere por una respuesta así no gasta el tope de abajo: algo legible ya se perdió
 
-Es una espera dentro de la llamada, no una señal: a nadie se le para, así que no hay nada que reanudar ni que confundir con
-lo que otro tuviera parado (un depurador, la terminal, systemd). Si el gate no contesta, la llamada sigue sola al acabar el
+Es una espera dentro de la llamada: nadie queda parado por ella, así que no hay nada que reanudar. Donde el programa no puede
+dormir la llamada se repite, y para eso el hilo recibe una parada que se retira en el acto; la que otro mandara (un depurador,
+la terminal, systemd, el propio gate) se queda como estaba (`_spin`). Si el gate no contesta, la llamada sigue sola al acabar el
 plazo, y tras MISSES seguidas sin respuesta nadie más pregunta durante MUTE_MS (hasta que una llegue a tiempo, de una en una).
+Donde no puede dormir y lo pide un anillo de io_uring, que no es una llamada que se pueda repetir, esa operación no se hace: el
+anillo recibe EAGAIN tras RING_WAIT_MS, y se dice.
 Un proceso, o todos los hijos de otro, no esperan más de SPENT_MS por ventana al borrar y otro tanto con lo demás, contado de
 reloj: pasado eso siguen sin esperar, y el gate mira y guarda lo que alcance. Al acortar por la ruta (truncate) solo suma la
 espera que se quedó sin respuesta: no hay otro momento en que guardar ese fichero, y casi nadie acorta documentos seguidos. Lo
@@ -50,7 +53,7 @@ import zlib
 
 from arx.i18n import tr
 from arx.modules import bpflsm as b
-from arx.modules import bpfring, exeid, fusefence, kbrake, kshield, rushjob
+from arx.modules import bpfring, exeid, fusefence, hookmode, kbrake, kshield, rushjob
 
 FIRST = 3                 # el tercero en la ventana pregunta: como mucho dos cambiaron sin mirar
 FIRST_CHILDREN = 4        # contando lo de todos los hijos de un proceso (uno por fichero)
@@ -59,6 +62,7 @@ WINDOW_S = 10             # como la de los documentos destruidos (ransomware.DES
 WATCH_S = 120             # como firstcopy.DESTROYER_S
 WAIT_MS = 40              # el plazo de la espera
 CUT_WAIT_MS = 160         # acortar por la ruta: el fichero entero se copia dentro de la espera
+RING_WAIT_MS = 80         # lo de un anillo de io_uring: sus hilos preguntan muchos a la vez, y sin respuesta no se hace
 MUTE_MS = 1000            # tras MISSES plazos sin respuesta, nadie pregunta en este rato
 MISSES = 3                # plazos seguidos sin respuesta
 SIBLING_S = 60            # lo que creó otro hijo del mismo padre hace menos: tampoco es de antes
@@ -85,10 +89,31 @@ ROOTS_MAX = 256
 LRU_HASH = 9
 BPF_F_SLEEPABLE = 1 << 4
 HELPER_COPY_FROM_USER_TASK = 191
+HELPER_TASK_PT_REGS = 175
 HELPER_COPY_FROM_USER, HELPER_RESERVE, HELPER_SUBMIT = 148, 131, 132
 ASKS = 1 << 8             # en «qué»: la llamada espera respuesta
 KEEPS = 1 << 9            # tocaba preguntar, pero ya esperó bastante: sigue sin esperar
+REFUSES = 1 << 10         # la pregunta de ese número acabó sin respuesta, y la operación no se hizo (la de un anillo de io_uring)
 SIGKILL_BIT, EINTR = 1 << 8, 4
+# donde el gancho no admite un programa que duerme, la llamada se repite hasta la respuesta (`_spin`)
+CONT_BIT = 1 << kshield.SIGCONT - 1
+NO_REPEAT = 0x200000 | 0x4000 | 0x400 | 0x4     # task.flags: del núcleo (dos clases), volcándose o acabando
+IO_WORKER = 0x10          # task.flags: uno de los hilos que el núcleo le pone a un anillo de io_uring
+BY_RING = 1 << 11         # en la clave de `waits`
+IS_RING, UNSURE = 1, 2    # [RINGED]: lo pide un anillo; la tarea tiene uno, y este núcleo no deja saber si es él quien lo pide
+# las llamadas que abren un fichero, en 64 y en 32 bits: open, creat, openat, open_by_handle_at y openat2
+OPENS_X86, OPENS_ARM = (2, 85, 257, 304, 437, 5, 8, 295, 342), (56, 265, 437, 5, 8, 322, 371)
+RINGS = (425, 426, 427)          # io_uring_setup, io_uring_enter e io_uring_register, en todas las arquitecturas
+ENOSYS, ESTALE, EAGAIN = 38, 116, 11     # los de Linux
+PAUSE_NS = 400_000        # lo que se mira la respuesta sin soltar la CPU antes de repetir
+HOLD_NS = 10_000_000      # y si a la tarea, o a quien la depura, le llega el SIGCONT de cada repetición
+# las vueltas de quien no puede dormir: el verificador las recorre una a una, y son las que hay. Manda el plazo: pasada la mitad,
+# cada una lee ROOM otras LONGER veces (CUT_LONGER al acortar, que espera más). Medido en 6.8 (41 us por lectura): las primeras,
+# 25 ms; con las largas, 270 más
+TURNS, LONGER, CUT_LONGER = 600, 20, 30
+REPEAT_MS = 1000          # más vieja que el plazo y esto, no es la misma llamada
+SWAP = 8                  # en la clave de `waits`: el otro sentido de un intercambio
+WAITS = struct.Struct("<QQIIQ")   # número de la pregunta, inodo, disco, qué, ¿ya contestada?
 KIDS = 1 << 31            # el bit de la clave de «los hijos de»
 # borrar muchos de estos es perderlos, cree o no algo quien los borra. Los que un árbol de dependencias o de compilación trae
 # a montones (PLAIN) no cuentan si están en uno (REBUILT)
@@ -108,6 +133,18 @@ def ext_key(ext: str) -> bytes:
 EXT_LENS = tuple(sorted({len(e) for e in DOCS if len(e) <= 8}))
 
 
+def _regs(btf: b.BTF) -> tuple | None:
+    """Dónde está el número de la llamada en curso de una tarea, y qué dice que sigue en curso: en x86 el resultado es todavía
+    -ENOSYS; en arm64 el primer argumento sigue sin cambiar por el resultado. None si este núcleo no lo deja leer."""
+    if "BPF_FUNC_task_pt_regs" not in kshield.enum_values(btf, "bpf_func_id"):
+        return None
+    for number, now, same in (("orig_ax", "ax", None), ("syscallno", "regs", "orig_x0")):
+        at = btf.member("pt_regs", number), btf.member("pt_regs", now), same and btf.member("pt_regs", same)
+        if None not in at[:2] and (same is None) == (at[2] is None):
+            return at
+    return None
+
+
 def offsets(btf: b.BTF) -> dict | None:
     """Lo que hace falta de ESTE núcleo, o None."""
     base, brake = b.offsets(btf), kbrake.offsets(btf)
@@ -124,6 +161,17 @@ def offsets(btf: b.BTF) -> dict | None:
            "pending": btf.member("task_struct", "pending"), "sig": btf.member("sigpending", "signal"),
            "mm": btf.member("task_struct", "mm"), "arg_start": btf.member("mm_struct", "arg_start"),
            "exe_file": btf.member("mm_struct", "exe_file"), **kshield._ctime(btf)}
+    if not hookmode.sleepable():
+        out.update(cedes=False, t_flags=btf.member("task_struct", "flags"), t_ring=btf.member("task_struct", "io_uring"),
+                   **kshield.stop_offsets(btf),
+                   traced=btf.member("task_struct", "ptrace"), blocked=btf.member("task_struct", "blocked"),
+                   sighand=btf.member("task_struct", "sighand"))
+        out["regs"] = _regs(btf)
+        action = (btf.member("sighand_struct", "action"), btf.size("k_sigaction"), btf.member("sigaction", "sa_handler"))
+        out["on_cont"] = None if None in action else action[0] + (kshield.SIGCONT - 1) * action[1] + action[2]
+        if any(out[k] is None for k in ("t_flags", "signal", "shared", "stopping", "s_flags", "traced", "blocked", "sighand",
+                                        "on_cont")):
+            return None
     need = ("i_size", "i_nlink", "d_name", "q_name", "q_len", "mm", "arg_start", "pending", "sig", "ia_valid", "ia_size")
     return None if any(out.get(k) is None for k in need) else out
 
@@ -132,6 +180,7 @@ def offsets(btf: b.BTF) -> dict | None:
 TGID, PPID, ID, NOW, START, PSTART, INO, DEV, WHAT = -4, -8, -16, -24, -32, -40, -48, -52, -56
 ROOT, SCRATCH, TURN, IS_BTRFS, DUE, DENTRY, SEEN_AT, BUF, SELF, KIN = -72, -80, -88, -96, -104, -112, -296, -192, -200, -208
 FOLDER, PROG = -120, -320
+AGAIN, RINGED, UNTIL, SOFT, CALL = -328, -336, -344, -352, -360
 
 
 def _lookup(fd: int, at: int) -> list:
@@ -238,16 +287,146 @@ def _settle(p: str, slot: int, what: int, spent: int) -> list:
                   f"{p}on", *until, b.stx_dw(1, 2, 40), f"{p}no"]
 
 
-def program(hook: str, off: dict, fds: dict, cedes: bool = True) -> bytes:
+def _ringed(off: dict, what: int) -> list:
+    """[RINGED] = IS_RING si esto lo pide un anillo de io_uring; UNSURE si podría pedirlo y no se puede saber.
+
+    Lo que hace un hilo del anillo lleva su marca. Borrar, renombrar y acortar por la ruta solo lo hacen esos: el núcleo no lo
+    intenta en la propia tarea. Abrir sí, dentro de las llamadas del anillo o al salir de cualquier otra, y entonces no hay marca: la
+    apertura es corriente si la llamada en curso es de las que abren y no ha acabado, y es del anillo si es una de las suyas o ya
+    ha acabado. Otra que abre un fichero por su cuenta (acct, swapon, un ioctl) queda en UNSURE. Mirar solo si la
+    llamada sigue en curso no basta: el resultado de una acabada puede valer lo mismo que lo que había antes."""
+    out = [b.st_dw(10, RINGED, 0), b.call(b.HELPER_CURRENT_TASK_BTF), ("jeq_imm", 0, 0, "notring"),
+           b.ldx_w(1, 0, off["t_flags"]), ("jset_imm", 1, IO_WORKER, "isring")]
+    if what == OPEN and off.get("t_ring") is not None:
+        out += [("jset_imm", 1, NO_REPEAT, "notring"),
+                b.ldx_dw(1, 0, off["t_ring"]), ("jeq_imm", 1, 0, "notring"), b.ldx_dw(1, 0, off["mm"]), ("jeq_imm", 1, 0, "notring")]
+        if off.get("regs") is not None:
+            number, now, same = off["regs"]
+            out += [b.mov_reg(1, 0), b.call(HELPER_TASK_PT_REGS), ("jeq_imm", 0, 0, "unsure"),
+                    b.ldx_dw(1, 0, now), *([b.mov_imm(2, -ENOSYS)] if same is None else [b.ldx_dw(2, 0, same)]),
+                    ("jne_reg", 1, 2, "isring"),
+                    b.ldx_w(1, 0, number), b.and_imm(1, 0xFFFFFF),
+                    *[("jeq_imm", 1, n, "notring") for n in (OPENS_X86 if same is None else OPENS_ARM)],
+                    *[("jeq_imm", 1, n, "isring") for n in RINGS]]
+        out += ["unsure", b.st_dw(10, RINGED, UNSURE)]
+    return out + [("ja", "notring"), "isring", b.st_dw(10, RINGED, IS_RING), "notring"]
+
+
+def _waits_key(what: int) -> list:
+    """[SCRATCH] = la clave de este hilo y este programa en `waits`; al abrir, la que dejó `_call`."""
+    if what == OPEN:
+        return [b.ldx_dw(1, 10, CALL), b.stx_dw(10, 1, SCRATCH)]
+    return [b.call(b.HELPER_PID_TGID), b.lsh_imm(0, 32), b.add_imm(0, what), b.stx_dw(10, 0, SCRATCH)]
+
+
+def _call(what: int) -> list:
+    """[CALL] = la clave de esta llamada. Lo que un anillo empieza a abrir en la propia tarea puede acabarlo un hilo suyo: ahí la
+    clave es la del proceso y el inodo (el valor también lleva el inodo: dos distintos no se confunden)."""
+    if what != OPEN:
+        return []
+    return [b.call(b.HELPER_PID_TGID), b.ldx_dw(1, 10, RINGED), ("jeq_imm", 1, IS_RING, "ofring"),
+            b.lsh_imm(0, 32), b.add_imm(0, OPEN), ("ja", "ofcall"),
+            "ofring", b.rsh_imm(0, 32), b.lsh_imm(0, 32), b.add_imm(0, OPEN | BY_RING),
+            b.ldx_dw(1, 10, INO), b.lsh_imm(1, 12), b.add_reg(0, 1),
+            "ofcall", b.stx_dw(10, 0, CALL)]
+
+
+def _again(off: dict, fds: dict, what: int, key: int) -> list:
+    """¿Es la misma llamada, que vuelve a entrar mientras espera? [AGAIN] = 1 y [NOW] = el número de su pregunta: ni se
+    cuenta ni se pregunta otra vez."""
+    return [b.st_dw(10, AGAIN, 0), *_ringed(off, what), *_call(what),
+            *_waits_key(key), *_lookup(fds["waits"], SCRATCH), ("jeq_imm", 0, 0, "newcall"),
+            b.ldx_dw(1, 0, 8), b.ldx_dw(2, 10, INO), ("jne_reg", 1, 2, "newcall"),
+            b.ldx_w(1, 0, 16), b.ldx_w(2, 10, DEV), ("jne_reg", 1, 2, "newcall"),
+            b.ldx_dw(1, 0, 0), b.mov_reg(3, 1), *_plus(3, ((CUT_WAIT_MS if what == CUT else WAIT_MS) + REPEAT_MS) * 10**6),
+            b.ldx_dw(2, 10, NOW), ("jgt_reg", 2, 3, "newcall"),
+            b.ldx_dw(2, 0, 24), ("jne_imm", 2, 0, "allow"),
+            b.stx_dw(10, 1, NOW), b.st_dw(10, AGAIN, 1),
+            "newcall"]
+
+
+def _waits(fds: dict, what: int, key: int, done: int) -> list:
+    return [b.ldx_dw(1, 10, NOW), b.stx_dw(10, 1, SEEN_AT), b.ldx_dw(1, 10, INO), b.stx_dw(10, 1, SEEN_AT + 8),
+            b.ldx_w(1, 10, DEV), b.stx_w(10, 1, SEEN_AT + 16), b.st_w(10, SEEN_AT + 20, what),
+            b.st_dw(10, SEEN_AT + 24, done), *_waits_key(key), *_update(fds["waits"], SCRATCH, SEEN_AT)]
+
+
+def _spin(off: dict, fds: dict, what: int, key: int) -> list:
+    """La espera de un programa que no puede dormir. Mira la respuesta un momento y, si no está, la llamada se repite: devuelve
+    -ERESTARTNOINTR con una parada que se retira en el acto (kshield.repeat_call), y el hilo vuelve a entrar en ella desde el
+    principio, tras pasar por el planificador. Puesta la parada ya no se vuelve a la espera: el verificador recorre lo que
+    sigue una vez, y no una por vuelta. Quien no puede repetirla (un hilo del núcleo, quien se está acabando) mira hasta el final
+    del plazo, y lo mismo quien no se sabe si puede (UNSURE): sin respuesta, sigue. r6 = la tarea, r8 = hasta cuándo, r9 = vueltas.
+
+    Lo que se pide por un anillo de io_uring (`_ringed`) no es una llamada que se pueda repetir. Ahí se mira HOLD_NS y se devuelve
+    una vez -ESTALE, con el que el núcleo vuelve a buscar la ruta desde el principio (retry_estale, do_filp_open) y por el camino
+    cede la CPU; a la vuelta se mira hasta el final del plazo, y sin respuesta la operación no se hace (-EAGAIN).
+    Solo se puede una vez, y solo sirve si el planificador ya ha decidido el relevo, cosa que hace en el tic del reloj: por eso
+    HOLD_NS y no PAUSE_NS. Medido en 6.8 con una CPU, 2400 operaciones: mirando 1 ms no se hacían 25; mirando 10, todas.
+    La respuesta a una apertura suya se queda en `answers` al leerla: puede estar esperándola otra del mismo fichero.
+
+    A quien atiende SIGCONT o la tiene bloqueada, y a quien depura al proceso, le llega la de cada repetición. Con esos se mira
+    la respuesta HOLD_NS antes de la primera, que es bastante más de lo que tarda el gate si tiene otra CPU, y entonces no reciben
+    ninguna. No se mira hasta el final del plazo: con una sola CPU el gate no corre hasta que la llamada se repite."""
+    out = [b.ldx_dw(1, 10, RINGED), ("jeq_imm", 1, IS_RING, "ring"), ("jne_imm", 1, 0, "stay"),
+           b.ldx_dw(1, 6, off["mm"]), ("jeq_imm", 1, 0, "stay"),
+           b.ldx_w(1, 6, off["t_flags"]), ("jset_imm", 1, NO_REPEAT, "stay"), ("ja", "repeats"),
+           "ring", b.ldx_dw(1, 10, AGAIN), ("jne_imm", 1, 0, "stay")]
+    if key != what:                                # el otro sentido de un intercambio: ¿ya se repitió por el primero?
+        out += [*_waits_key(what), *_lookup(fds["waits"], SCRATCH), ("jeq_imm", 0, 0, "yields"),
+                b.ldx_dw(1, 0, 0), *_plus(1, (WAIT_MS + REPEAT_MS) * 10**6), b.ldx_dw(2, 10, NOW), ("jgt_reg", 1, 2, "stay"),
+                "yields"]
+    look = [b.mov_reg(1, 7), b.mov_reg(3, 7), b.mov_imm(2, ROOM), b.call(b.HELPER_PROBE_READ_KERNEL)]
+    return out + [
+        b.call(b.HELPER_KTIME), b.mov_reg(7, 0), b.add_imm(7, PAUSE_NS), ("ja", "held"),
+        "repeats",
+        b.call(b.HELPER_KTIME), b.mov_reg(7, 0), b.add_imm(7, PAUSE_NS),
+        b.ldx_w(1, 6, off["traced"]), ("jne_imm", 1, 0, "held"),
+        b.ldx_dw(1, 6, off["blocked"]), ("jset_imm", 1, CONT_BIT, "held"),
+        b.ldx_dw(2, 6, off["sighand"]), ("jeq_imm", 2, 0, "soon"),
+        b.ldx_dw(1, 2, off["on_cont"]), ("jgt_imm", 1, 1, "held"), ("ja", "soon"),       # ni el de serie ni SIG_IGN
+        "held", b.add_imm(7, HOLD_NS - PAUSE_NS),
+        "soon", b.stx_dw(10, 7, UNTIL), ("ja", "same"),
+        "stay", b.ld_imm64(1, (1 << 63) - 1), b.stx_dw(10, 1, UNTIL),
+        # [UNTIL], [RINGED] y [AGAIN], copiados sobre sí mismos: el verificador deja de saber cuánto valen, y recorre las vueltas
+        # una vez y no una por cada combinación
+        "same", b.mov_reg(1, 10), b.add_imm(1, UNTIL), b.mov_reg(3, 1), b.mov_imm(2, AGAIN + 8 - UNTIL),
+        b.call(b.HELPER_PROBE_READ_KERNEL), ("jne_imm", 0, 0, "allow"),
+        "spin",
+        *_lookup(fds["answers"], NOW), ("jeq_imm", 0, 0, "again"),
+        b.ldx_dw(7, 0, 0), *([b.ldx_dw(1, 10, RINGED), ("jeq_imm", 1, IS_RING, "answered")] if what == OPEN else []),
+        b.ld_map_fd(1, fds["answers"]), b.mov_reg(2, 10), b.add_imm(2, NOW), b.call(b.HELPER_MAP_DELETE), ("ja", "answered"),
+        "again",
+        b.ldx_dw(1, 6, off["pending"] + off["sig"]), ("jset_imm", 1, SIGKILL_BIT, "dying"),
+        b.st_w(10, WHAT, 0), *_lookup(fds["room"], WHAT), ("jeq_imm", 0, 0, "allow"),
+        b.mov_reg(7, 0),
+        *look * (6 if what == CUT else 2),
+        ("jgt_imm", 9, TURNS // 2, "longer"), ("ja", "looked"), "longer", *look * (CUT_LONGER if what == CUT else LONGER), "looked",
+        b.call(b.HELPER_KTIME), ("jgt_reg", 8, 0, "more"), ("ja", "late"),
+        "more",
+        b.ldx_dw(1, 10, UNTIL), ("jgt_reg", 0, 1, "repeat"),
+        "on",
+        b.add_imm(9, 1), ("jgt_imm", 9, TURNS, "late"), ("ja", "spin"),
+        "repeat",
+        b.ld_imm64(1, (1 << 63) - 1), b.stx_dw(10, 1, UNTIL),
+        *_waits(fds, what, key, 0), ("jne_imm", 0, 0, "on"),
+        b.ldx_dw(1, 10, RINGED), ("jne_imm", 1, 0, "stale"),
+        *kshield.repeat_call(off, 6, SOFT, "on"),
+        "stale", b.mov_imm(0, -ESTALE), b.exit_()]
+
+
+def program(hook: str, off: dict, fds: dict, cedes: bool = True, swap: bool = False) -> bytes:
     """r6 = ctx. `fds`: conf (array: ¿encendido?, el gate, callado hasta, plazos agotados en total y seguidos), roots, seen,
-    made, docs, answers, room, ring, lost."""
-    what = HOOKS[hook]
+    made, docs, answers, room, ring, lost; y `waits`, donde el programa no puede dormir. `swap`: el otro sentido de un
+    intercambio de nombres, donde el núcleo no llama una segunda vez."""
+    what, repeats = HOOKS[hook], not hookmode.sleepable()
+    key = what | (SWAP if swap else 0)
     spent = 64 if what == UNLINK else 72
     cede = [b.ldx_dw(3, 6, off["mm"]), ("jeq_imm", 3, 0, "ceded"),
             b.ldx_dw(3, 3, off["arg_start"]), b.mov_reg(4, 6),
             b.mov_reg(1, 10), b.add_imm(1, SEEN_AT), b.mov_imm(2, 1), b.mov_imm(5, 0),
             b.call(HELPER_COPY_FROM_USER_TASK), "ceded"] if cedes else []
-    out = [b.mov_reg(6, 1), b.mov_imm(9, 0)]
+    out = [b.mov_reg(6, 1), b.mov_imm(9, 0), *((hookmode.exchange(6, 2, "allow") or []) if swap else [])]
     if what == OPEN:
         out += [b.ldx_dw(2, 6, 0), ("jeq_imm", 2, 0, "allow"), b.ldx_w(3, 2, off["f_mode"]),
                 b.mov_reg(1, 3), b.and_imm(1, FMODE_WRITE), ("jeq_imm", 1, 0, "allow"),
@@ -258,7 +437,7 @@ def program(hook: str, off: dict, fds: dict, cedes: bool = True) -> bytes:
                 b.and_imm(3, ATTR_FILE | ATTR_OPEN), ("jne_imm", 3, 0, "allow"),      # abierto para escribir: ya se miró
                 b.ldx_dw(9, 2, off["ia_size"]), b.ldx_dw(8, 6, 8 * off["setattr_dentry"])]
     else:
-        out += [b.ldx_dw(8, 6, 8 * (1 if what == UNLINK else off.get("rename_new", kbrake.RENAME_NEW_DEFAULT)))]
+        out += [b.ldx_dw(8, 6, 8 * (1 if what == UNLINK or swap else off.get("rename_new", kbrake.RENAME_NEW_DEFAULT)))]
     out += [("jeq_imm", 8, 0, "allow"), b.ldx_dw(7, 8, off["d_inode"]), ("jeq_imm", 7, 0, "allow"),
             kbrake.ldx_h(1, 7, off["i_mode"]), b.and_imm(1, kbrake.S_IFMT), ("jne_imm", 1, kbrake.S_IFREG, "allow")]
     if what == OPEN:
@@ -280,7 +459,7 @@ def program(hook: str, off: dict, fds: dict, cedes: bool = True) -> bytes:
             b.ldx_w(2, 1, off["s_dev"]), b.stx_w(10, 2, DEV), b.stx_dw(10, 2, ROOT + 8), b.st_dw(10, IS_BTRFS, 0),
             b.ldx_dw(1, 1, off["s_magic"]), b.ld_imm64(2, b.BTRFS_MAGIC), ("jne_reg", 1, 2, "climb"),
             b.st_dw(10, IS_BTRFS, -1),
-            "climb"]
+            "climb", *(_again(off, fds, what, key) if repeats else [])]
     out += [*_climb(off, fds["roots"], "a", "inside", "allow", False),
             "inside",
             b.call(b.HELPER_CURRENT_TASK_BTF), ("jeq_imm", 0, 0, "allow"),
@@ -296,7 +475,10 @@ def program(hook: str, off: dict, fds: dict, cedes: bool = True) -> bytes:
             "kin",
             b.ld_imm64(1, KIDS), b.or_reg(9, 1), b.stx_w(10, 9, PPID),
             *_entry(fds, "k", PPID, PSTART, FIRST_CHILDREN, KIN),
-            "counted"]
+            "counted",
+            *([b.ldx_dw(1, 10, AGAIN), ("jeq_imm", 1, 0, "first"),
+               b.ldx_dw(1, 10, DENTRY), b.ldx_dw(1, 1, off["d_parent"]), b.stx_dw(10, 1, FOLDER), ("ja", "wait"),
+               "first"] if repeats else [])]
     if what == OPEN:                               # uno nuevo: se apunta de quién es
         out += [b.ldx_dw(1, 10, DUE), ("jeq_imm", 1, 0, "before"),
                 b.st_dw(10, DUE, 0),
@@ -380,8 +562,12 @@ def program(hook: str, off: dict, fds: dict, cedes: bool = True) -> bytes:
             b.mov_reg(1, 8), b.call(HELPER_SUBMIT), ("ja", "allow"),
             "wait",
             b.ldx_dw(8, 10, NOW), b.add_imm(8, (CUT_WAIT_MS if what == CUT else WAIT_MS) * 10**6), b.mov_imm(9, 0),
-            b.st_w(10, WHAT, 0), *_lookup(fds["room"], WHAT), ("jeq_imm", 0, 0, "allow"), b.stx_dw(10, 0, SCRATCH),
-            b.call(b.HELPER_CURRENT_TASK_BTF), b.mov_reg(6, 0),
+            *([b.ldx_dw(1, 10, RINGED), ("jne_imm", 1, IS_RING, "term"), b.add_imm(8, (RING_WAIT_MS - WAIT_MS) * 10**6), "term"]
+              if repeats and what != CUT else []),
+            *([] if repeats else
+              [b.st_w(10, WHAT, 0), *_lookup(fds["room"], WHAT), ("jeq_imm", 0, 0, "allow"), b.stx_dw(10, 0, SCRATCH)]),
+            b.call(b.HELPER_CURRENT_TASK_BTF), b.mov_reg(6, 0)]
+    out += _spin(off, fds, what, key) if repeats else [
             "spin",
             *_lookup(fds["answers"], NOW), ("jeq_imm", 0, 0, "again"),
             b.ldx_dw(7, 0, 0), b.ld_map_fd(1, fds["answers"]), b.mov_reg(2, 10), b.add_imm(2, NOW),
@@ -392,8 +578,8 @@ def program(hook: str, off: dict, fds: dict, cedes: bool = True) -> bytes:
             *[b.ldx_dw(1, 10, SCRATCH), b.ld_imm64(2, ROOM), b.mov_imm(3, 8), b.call(HELPER_COPY_FROM_USER)] * (3 if what == CUT else 1),
             b.call(b.HELPER_KTIME), ("jgt_reg", 8, 0, "more"), ("ja", "late"),
             "more",
-            b.add_imm(9, 1), ("jgt_imm", 9, SPINS, "late"), ("ja", "spin"),
-            "late",
+            b.add_imm(9, 1), ("jgt_imm", 9, SPINS, "late"), ("ja", "spin")]
+    out += ["late",
             b.st_w(10, WHAT, 0), *_lookup(fds["conf"], WHAT), ("jeq_imm", 0, 0, "allow"),
             b.mov_imm(1, 1), b.atomic_add_dw(0, 1, 16), b.mov_imm(7, 0),
             b.ldx_dw(1, 0, 24), b.add_imm(1, 1), b.stx_dw(0, 1, 24), ("jgt_imm", 1, MISSES - 1, "mute"), ("ja", "settle"),
@@ -406,6 +592,23 @@ def program(hook: str, off: dict, fds: dict, cedes: bool = True) -> bytes:
             b.call(b.HELPER_KTIME), b.stx_dw(10, 0, TURN)]
     for p, slot in (("rs", SELF), ("rk", KIN)):
         out += _settle(p, slot, what, spent)
+    if repeats:
+        out += [# la de un anillo, sin respuesta: no se hace, y se dice
+                b.ldx_dw(1, 10, RINGED), ("jne_imm", 1, IS_RING, "goes"), ("jne_imm", 7, 0, "goes"),
+                *_waits_key(key), b.ld_map_fd(1, fds["waits"]), b.mov_reg(2, 10), b.add_imm(2, SCRATCH), b.call(b.HELPER_MAP_DELETE),
+                b.ld_map_fd(1, fds["ring"]), b.mov_imm(2, RECORD), b.mov_imm(3, 0), b.call(HELPER_RESERVE), ("jeq_imm", 0, 0, "refused"),
+                b.mov_reg(1, 0), *[b.st_dw(1, at, 0) for at in range(0, HEAD.size, 8)],
+                b.st_w(1, 0, KIND_BURST), b.st_w(1, 4, what | REFUSES), b.ldx_dw(2, 10, NOW), b.stx_dw(1, 2, 8),
+                b.ldx_w(2, 10, TGID), b.stx_w(1, 2, 16), b.ldx_dw(2, 10, START), b.stx_dw(1, 2, 24),
+                b.ldx_dw(2, 10, INO), b.stx_dw(1, 2, 32), b.ldx_w(2, 10, DEV), b.stx_w(1, 2, 40),
+                b.mov_imm(2, bpfring.RB_FORCE_WAKEUP), b.call(HELPER_SUBMIT),
+                "refused", b.mov_imm(0, -EAGAIN), b.exit_(),
+                "goes",
+                # la llamada sigue: la próxima será otra. Un intercambio puede volver a entrar por su otro sentido
+                *(_waits(fds, what, key, 1) if what == RENAME else
+                  [b.ldx_dw(1, 10, AGAIN), ("jeq_imm", 1, 0, "allow"),
+                   *_waits_key(key), b.ld_map_fd(1, fds["waits"]), b.mov_reg(2, 10), b.add_imm(2, SCRATCH),
+                   b.call(b.HELPER_MAP_DELETE)])]
     return b.assemble(out + ["allow", b.mov_imm(0, 0), b.exit_(), "dying", b.mov_imm(0, -EINTR), b.exit_()])
 
 
@@ -418,7 +621,7 @@ def parse(raw: bytes) -> dict | None:
         return None
     _kind, what, at, pid, parent, start, ino, dev, ln, root_ino, root_dev, runs = HEAD.unpack_from(raw)
     names = raw[HEAD.size:HEAD.size + min(ln, NAMES + NAME_MAX)].split(b"\0")[:-1]
-    return {"what": what & (ASKS - 1), "asks": bool(what & ASKS), "keeps": bool(what & KEEPS), "at": at, "pid": pid, "parent": parent & (KIDS - 1),
+    return {"what": what & (ASKS - 1), "asks": bool(what & ASKS), "keeps": bool(what & KEEPS), "refuses": bool(what & REFUSES), "at": at, "pid": pid, "parent": parent & (KIDS - 1),
             "kin": bool(parent & KIDS), "start": start, "ino": ino, "dev": dev, "root": (root_ino, root_dev),
             "runs": runs if any(runs) else None,
             "rel": b"/".join(reversed(names)) if ln and all(names) else b""}
@@ -438,7 +641,8 @@ class Burst:
                     ("conf", 4, 32, 1, b.BPF_MAP_TYPE_ARRAY), ("roots", 16, 8, ROOTS_MAX, b.BPF_MAP_TYPE_HASH),
                     ("seen", 4, SEEN.size, 4096, LRU_HASH), ("made", 16, 16, 8192, LRU_HASH),
                     ("docs", 8, 8, 128, b.BPF_MAP_TYPE_HASH), ("answers", 8, 8, 1024, LRU_HASH),
-                    ("room", 4, ROOM, 1, b.BPF_MAP_TYPE_ARRAY)):
+                    ("room", 4, ROOM, 1, b.BPF_MAP_TYPE_ARRAY),
+                    *(() if hookmode.sleepable() else (("waits", 8, WAITS.size, 1024, LRU_HASH),))):
                 self.fds[name] = b.map_create(key, value, size, os.fsencode(f"arx_burst_{name}"[:15]), kind)
             self.ring = bpfring.Ring(RING, b"arx_burst")
             for ext in DOCS:
@@ -447,7 +651,7 @@ class Burst:
             self.gate = os.getpid() if gate is None else gate
             fds = {**self.fds, "ring": self.ring.fd, "lost": self.ring.lost_fd}
             self.cedes = off["cedes"]
-            for hook in HOOKS:
+            for hook in (*HOOKS, *(() if hookmode.sleepable() else ("swap",))):
                 try:
                     fd = self._load(hook, fds)
                 except b.BpfError:
@@ -463,9 +667,11 @@ class Burst:
             raise
 
     def _load(self, hook: str, fds: dict) -> int:
-        return b.prog_load(program(hook, self.off, fds, self.cedes), self.off["hooks"][hook],
-                           b"arx_burst_" + hook[:5].encode(), flags=BPF_F_SLEEPABLE,
-                           variant=b"" if self.cedes else b"nocede")[0]
+        on = "rename" if hook == "swap" else hook
+        sleeps = hookmode.sleepable()
+        return b.prog_load(program(on, self.off, fds, self.cedes, swap=hook == "swap"), self.off["hooks"][on],
+                           b"arx_burst_" + hook[:5].encode(), flags=BPF_F_SLEEPABLE if sleeps else 0,
+                           variant=b"" if self.cedes or not sleeps else b"nocede")[0]
 
     def own_fds(self) -> list[int]:
         """Los descriptores de sus objetos BPF; cerrado, ninguno."""
@@ -514,6 +720,7 @@ COPIED_S = 1.0            # lo que se espera a que acabe de guardarse un texto, 
 AGAIN_S = 0.05            # y cada cuánto se mira
 SAID_S = 1.0              # lo que se deja entre dos avisos de un mismo proceso
 REST_S = 5.0              # lo que falta por decir de un trabajo que no para, cada tanto
+REFUSAL_S = 60.0          # entre dos avisos de operaciones que no se hicieron
 OWNERS_MAX = 512
 BAD_S = 120.0
 SCAN_MAX = 2000
@@ -690,7 +897,8 @@ class BurstGate:
         self.bare: collections.OrderedDict = collections.OrderedDict()      # de quién → lo que se fue sin copia (_uncopied)
         self.missed: collections.OrderedDict = collections.OrderedDict()    # sus rutas: cada una se cuenta una vez
         self.usual: collections.OrderedDict = collections.OrderedDict()     # procesos a los que se contestó KNOWN
-        self.counts = {"asked": 0, "clear": 0, "watch": 0, "known": 0, "kept": 0, "bare": 0}
+        self.counts = {"asked": 0, "clear": 0, "watch": 0, "known": 0, "kept": 0, "bare": 0, "refused": 0}
+        self.refusal = float("-inf")               # cuándo se dijo la última
         self.slowest = 0.0
         self.scans: queue.Queue = queue.Queue()
         self.wall = time.time_ns() - time.monotonic_ns()
@@ -754,6 +962,9 @@ class BurstGate:
         rec = parse(raw)
         if rec is None:
             return
+        if rec["refuses"]:
+            self._refused(rec)
+            return
         began = self.clock()
         value = CLEAR
         try:
@@ -764,6 +975,17 @@ class BurstGate:
                 self.slowest = max(self.slowest, self.clock() - began)
                 self.counts["asked"] += 1
                 self.counts[{CLEAR: "clear", KNOWN: "known"}.get(value, "watch")] += 1
+
+    def _refused(self, rec: dict) -> None:
+        """Una operación pedida por io_uring que no se hizo porque no llegó a tiempo la respuesta: se dice, una vez por rato."""
+        self.counts["refused"] += 1
+        if self.clock() - self.refusal < REFUSAL_S:
+            return
+        self.refusal = self.clock()
+        path = next((f["path"] for f in reversed(self.files.get((rec["pid"], rec["start"]), ())) if f["ino"] == rec["ino"]), None)
+        print(tr("⚠ gate: an operation of {exe} (pid {pid}) on {path} was not done: it was asked for through io_uring and Arx could "
+                 "not look at the file in time; it can be tried again ({n} so far)", exe=_exe(rec["pid"]) or "?", pid=rec["pid"],
+                 path=path or "?", n=self.counts["refused"]), flush=True)
 
     def hot(self) -> bool:
         """¿Hay ahora mismo alguien yendo deprisa? Entonces importa quién escribe (Jobs.wrote)."""

@@ -28,7 +28,6 @@ from arx.modules import bpflsm as b
 from arx.modules import bpfring, vitals
 
 HOOKS = {"kill": "task_kill", "sigio": "file_send_sigiotask", "trace": "ptrace_access_check"}
-BPF_MODIFY_RETURN = 26             # el attach_type de fmod_ret (5.7+)
 SIGCONT = 18                       # los números de las señales en Linux
 PTRACE_MODE_REALCREDS = 0x10       # ptrace(2) y process_vm_*: con las credenciales de verdad; /proc, con las de ficheros
 MAX_HELD = 4096
@@ -104,24 +103,25 @@ def told_program(off: dict, held_fd: int, ring_fd: int, lost_fd: int) -> bytes:
 class Still:
     """En arx-gate: carga y engancha. Si no se puede, BpfError. Como el freno, fuera del hilo que contesta al núcleo."""
 
-    def __init__(self, on_resumed=None, btf_path: str = b.BTF_PATH, lsm: bool | None = None):
+    def __init__(self, on_resumed=None, btf_path: str = b.BTF_PATH):
+        from arx.modules import hookmode
         btf = b.kernel_btf(btf_path)
         self.off = offsets(btf)
-        self.lsm = ("bpf" in b.lsm_list()) if lsm is None else lsm
-        ids = {k: btf.find(btf.KIND_FUNC, ("bpf_lsm_" if self.lsm else "security_") + h) for k, h in HOOKS.items()}
+        if not hookmode.decides():
+            raise b.BpfError(0, hookmode.why())
+        ids = {k: hookmode.resolve(btf, hookmode.PREFIX + h) for k, h in HOOKS.items()}
         if self.off is None or ids["kill"] is None:
             raise b.BpfError(0, tr("this kernel's BTF lacks what keeping stopped processes stopped needs"))
         self.missing = sorted(k for k, v in ids.items() if v is None)
         self.fds: list[int] = []
         self.links: dict[str, int] = {}
-        how = {} if self.lsm else {"prog_type": b.BPF_PROG_TYPE_TRACING, "attach_type": BPF_MODIFY_RETURN}
         try:
             self.held_fd = b.map_create(4, VALUE.size, MAX_HELD, b"arx_still")
             self.fds.append(self.held_fd)
             for kind, tid in ids.items():
                 if tid is None:
                     continue
-                fd, _log = b.prog_load(deny_program(kind, self.off, self.held_fd), tid, f"arx_still_{kind}".encode("ascii"), **how)
+                fd, _log = b.prog_load(deny_program(kind, self.off, self.held_fd), tid, f"arx_still_{kind}".encode("ascii"))
                 self.fds.append(fd)
                 self.links[kind] = b.attach(fd)
             self.told = self._told(on_resumed) if on_resumed is not None else None

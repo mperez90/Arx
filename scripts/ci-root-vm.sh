@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Pruebas como root en una VM con KVM y el LSM bpf activo, dentro del runner de la CI: el sistema de la imagen que se
-# pide, con el núcleo al día (el último de sus repositorios, tras reiniciar). Lo usan el trabajo «root» (la lista entera,
+# Pruebas como root en una VM con KVM, dentro del runner de la CI, primero sin el LSM bpf activo y después con él: el
+# sistema de la imagen que se pide, con el núcleo al día (el último de sus repositorios, tras reiniciar). Lo usan el trabajo «root» (la lista entera,
 # en Debian 13) y el flujo de núcleos (kernels.yml: cada programa que Arx carga en el núcleo y lo que le pregunta, en
 # cada imagen).
 #
@@ -170,37 +170,47 @@ if [ "$image" = ubuntu-22.04-hybrid ]; then
   vm 'sudo update-grub >/dev/null 2>&1'
 fi
 
-# el LSM bpf, si no viene puesto, como lo dice arx doctor: la lista de ahora con él al final
-if ! vm 'tr , "\n" </sys/kernel/security/lsm | grep -qx bpf'; then
-  if [ "${ARX_CI_CONTAINERS:-}" = 1 ]; then
-    step "sin bpf en lsm=, lo que va por BPF_MODIFY_RETURN"
-    vm 'cd arx && sudo env ARX_TESTS_AS_ROOT=1 ARX_PRIVATE_TESTS=off ARX_TESTS_SKIPS=.github/skips/root.txt ARX_TESTS_RAN=/var/tmp/arx-ran-nolsm.txt /usr/bin/python3 scripts/run_tests.py -v -k "test_0112_nucleo_carga_root.TheEarlyGuardWithoutTheLsm.*"'
-  fi
-  lsm=$(vm 'cd arx/src && python3 -c "from arx.modules import bpflsm as b; print(b.recommended_lsm(b.lsm_list()))"')
-  echo "sin bpf en lsm=: se arranca con lsm=$lsm"
+# La lista entera dos veces en el mismo núcleo: sin bpf en lsm= (los programas van en la función del núcleo que llama a cada
+# gancho, hookmode) y con él. Lo que es de un solo modo lo dice .github/skips/root.txt.
+lsm_is() {   # la lista que se pide al arrancar ($1; vacía, la de serie), y a arrancar con ella
   if vm 'command -v update-grub >/dev/null'; then
     # shellcheck disable=SC2016  # la variable es de grub
-    printf 'GRUB_CMDLINE_LINUX="$GRUB_CMDLINE_LINUX lsm=%s"\n' "$lsm" | vm 'sudo tee /etc/default/grub.d/99-arx-ci.cfg >/dev/null'
+    printf 'GRUB_CMDLINE_LINUX="$GRUB_CMDLINE_LINUX%s"\n' "${1:+ lsm=$1}" | vm 'sudo tee /etc/default/grub.d/99-arx-ci.cfg >/dev/null'
     vm 'sudo update-grub >/dev/null 2>&1'
+  elif [ -n "$1" ]; then
+    vm "sudo grubby --update-kernel=ALL --args=lsm=$1"
   else
-    vm "sudo grubby --update-kernel=ALL --args=lsm=$lsm"
+    vm 'sudo grubby --update-kernel=ALL --remove-args=lsm'
   fi
+  step "reinicio (lsm=${1:-de serie})"
+  local before
+  before=$(boot_id)
+  vm 'sudo systemctl reboot' || true      # (en Ubuntu, la sesión no se cierra al apagarse: la corta ServerAlive)
+  wait_boot "$before"
+}
+# testigo: la VM es la que se pide (el núcleo más nuevo de los que tiene, BTF, una sesión con loginuid, y los programas
+# deciden por donde toca, $1); si no, nada de lo de abajo vale
+witness() {
+  vm '. /etc/os-release; echo "$PRETTY_NAME"; uname -r; cat /sys/kernel/security/lsm; echo; python3 --version'
+  vm 'test "$(ls /boot/vmlinuz-[0-9]* | sort -V | tail -1)" = "/boot/vmlinuz-$(uname -r)"'
+  vm 'test -e /sys/kernel/btf/vmlinux'
+  vm 'test "$(cat /proc/self/loginuid)" != 4294967295'
+  vm 'cd arx/src && sudo env ARX_STATE_DIR=/var/tmp/arx-mode /usr/bin/python3 -c "from arx.modules import hookmode; print(hookmode.mode(), hookmode.why())"' | tee "$work/mode"
+  grep -q "^$1 " "$work/mode"
+  if [ "$image" = ubuntu-22.04-hybrid ]; then
+    vm 'test "$(stat -f -c %T /sys/fs/cgroup /sys/fs/cgroup/unified | tr "\n" " ")" = "tmpfs cgroup2fs "'
+  fi
+}
+own=$(vm 'cat /sys/kernel/security/lsm')
+without=$(printf %s "$own" | tr , '\n' | grep -vx bpf | paste -sd, -)
+if [ "$own" = "$without" ]; then
+  with=$(vm 'cd arx/src && python3 -c "from arx.modules import bpflsm as b; print(b.recommended_lsm(b.lsm_list()))"')
+  lsm_is ""
+else
+  with=""
+  lsm_is "$without"
 fi
-step "reinicio"
-before=$(boot_id)
-vm 'sudo systemctl reboot' || true      # (en Ubuntu, la sesión no se cierra al apagarse: la corta ServerAlive)
-wait_boot "$before"
-
-# testigo: la VM es la que se pide (el núcleo más nuevo de los que tiene, el LSM bpf activo, BTF y una sesión con
-# loginuid); si no, nada de lo de abajo vale
-vm '. /etc/os-release; echo "$PRETTY_NAME"; uname -r; cat /sys/kernel/security/lsm; echo; python3 --version'
-vm 'test "$(ls /boot/vmlinuz-[0-9]* | sort -V | tail -1)" = "/boot/vmlinuz-$(uname -r)"'
-vm 'tr , "\n" </sys/kernel/security/lsm | grep -qx bpf'
-vm 'test -e /sys/kernel/btf/vmlinux'
-vm 'test "$(cat /proc/self/loginuid)" != 4294967295'
-if [ "$image" = ubuntu-22.04-hybrid ]; then
-  vm 'test "$(stat -f -c %T /sys/fs/cgroup /sys/fs/cgroup/unified | tr "\n" " ")" = "tmpfs cgroup2fs "'
-fi
+witness fmodret
 
 # Las imágenes de docker.io, primero de un espejo suyo sin cupo por dirección (la de un runner la comparten muchos) y, si
 # no la tiene, de docker.io. Antes de instalar nada: docker lo lee al arrancar
@@ -246,10 +256,15 @@ if [ "${ARX_CI_CONTAINERS:-}" = 1 ]; then
   vm 'grep -q "^arxlimk:" /etc/subuid || echo "arxlimk:200000:65536" | sudo tee -a /etc/subuid /etc/subgid >/dev/null'
 fi
 
-step "las pruebas"
 args=$(printf '%q ' "$@")
 rc=0
-vm "cd arx || exit 1; sudo env ARX_TESTS_AS_ROOT=1 ARX_PRIVATE_TESTS=off ARX_TESTS_SKIPS=.github/skips/root.txt ARX_TESTS_RAN=/var/tmp/arx-ran.txt /usr/bin/python3 scripts/run_tests.py $args" || rc=$?
-vm 'sudo cat /var/tmp/arx-ran.txt' >"$work/ran.txt" || true     # qué corrió (scripts/ci_never_run.py)
-vm 'sudo cat /var/tmp/arx-ran-nolsm.txt 2>/dev/null' >>"$work/ran.txt" || true
+battery() {   # la lista entera; qué corrió ($1) va a ran.txt (scripts/ci_never_run.py)
+  step "las pruebas ($1)"
+  vm "cd arx || exit 1; sudo env ARX_TESTS_AS_ROOT=1 ARX_PRIVATE_TESTS=off ARX_TESTS_SKIPS=.github/skips/root.txt ARX_TESTS_RAN=/var/tmp/arx-ran-$1.txt /usr/bin/python3 scripts/run_tests.py $args" || rc=$?
+  vm "sudo cat /var/tmp/arx-ran-$1.txt" >>"$work/ran.txt" || true
+}
+battery fmodret
+lsm_is "$with"
+witness lsm
+battery lsm
 exit "$rc"

@@ -49,8 +49,6 @@ def _ready() -> bool:
     if not sys.platform.startswith("linux") or not hasattr(os, "geteuid") or os.geteuid() != 0:
         return False
     try:
-        with open("/sys/kernel/security/lsm") as f:
-            lsm = f.read()
         with open("/proc/self/loginuid") as f:
             lu = int(f.read())
     except (OSError, ValueError):
@@ -60,7 +58,8 @@ def _ready() -> bool:
         pwd.getpwnam(USER)
     except KeyError:
         return False
-    return "bpf" in lsm.split(",") and os.path.exists("/sys/kernel/btf/vmlinux") and lu != 4294967295
+    from arx.modules import hookmode
+    return hookmode.decides() and lu != 4294967295
 
 
 def sh(cmd: str, timeout: int = 60) -> tuple[int, str]:
@@ -73,9 +72,9 @@ def loginuid() -> int:
         return int(f.read())
 
 
-def as_user(py: str) -> str:
+def as_user(py: str, exe: str = sys.executable) -> str:
     """La orden que corre ese Python como la cuenta de pruebas (el loginuid sigue siendo el de la sesión)."""
-    return f"su {USER} -s /bin/sh -c {shlex_quote(sys.executable + ' -c ' + shlex_quote(py))}"
+    return f"su {USER} -s /bin/sh -c {shlex_quote(exe + ' -c ' + shlex_quote(py))}"
 
 
 def shlex_quote(s: str) -> str:
@@ -91,7 +90,7 @@ os.write(fd, open({src!r}, "rb").read())
 pid = os.fork()
 if pid == 0:
     try:
-        os.execv("/proc/self/fd/%d" % fd, ["payload"])
+        os.execv("/proc/self/fd/%d" % fd, ["payload", "-c", "0"])
     except OSError as e:
         os._exit(100 + e.errno)
 _, st = os.waitpid(pid, 0)
@@ -151,6 +150,7 @@ class Shield(unittest.TestCase):
         cls.kc.set_mounted(kguard.mounted_devs())
         cls.kc.shield.refresh()
         cls.kc.set_policy(kguard.CREDENTIAL_HOOKS + kguard.SHIELD_HOOKS)
+        cls.kc.keep_answering()                 # como el gate: el hilo que compara las copias que el núcleo no resume
         cls.tmp = tempfile.mkdtemp(prefix="arx-limk-")
         os.chmod(cls.tmp, 0o755)
 
@@ -247,7 +247,7 @@ sys.exit(os.waitstatus_to_exitcode(st))
         if not free:
             self.skipTest("sin un nombre de runtime libre para la prueba")
         rt, made = free[0], True
-        shutil.copy("/usr/bin/true", rt)        # un «runtime» que sale con 0
+        shutil.copy(sys.executable, rt)         # un «runtime» que ejecuta una copia de sí mismo, como los de verdad
         os.chmod(rt, 0o755)
         from unittest import mock
         try:
@@ -256,15 +256,15 @@ sys.exit(os.waitstatus_to_exitcode(st))
             ok = MEMFD_EXEC.format(flags=0x2, src=rt, seal=seal)            # MFD_ALLOW_SEALING
             # verificación de 5e578fe: por su nombre solo, no (una copia cualquiera llamada crun)
             self.kc.shield.refresh()
-            self.assertEqual(sh(as_user(ok))[0], 101)
+            self.assertEqual(sh(as_user(ok, rt))[0], 101)
             # el de un paquete, verificado: su copia sellada pasa
             with mock.patch.object(self.ks, "verified_files", side_effect=lambda paths: frozenset(paths)):
                 self.kc.shield.refresh()
-            self.assertEqual(sh(as_user(ok))[0], 0, self.events())
+            self.assertEqual(sh(as_user(ok, rt))[0], 0, self.events())
             unsealed = MEMFD_EXEC.format(flags=0x2, src=rt, seal="")
-            self.assertEqual(sh(as_user(unsealed))[0], 101)
+            self.assertEqual(sh(as_user(unsealed, rt))[0], 101)
             other = MEMFD_EXEC.format(flags=0x2, src="/usr/bin/false", seal=seal)
-            self.assertEqual(sh(as_user(other))[0], 101)
+            self.assertEqual(sh(as_user(other, rt))[0], 101)
         finally:
             if made:
                 os.unlink(rt)
@@ -278,7 +278,7 @@ sys.exit(os.waitstatus_to_exitcode(st))
         made = not os.path.exists(d)
         os.makedirs(d, exist_ok=True)
         rt = os.path.join(d, "runc")
-        shutil.copy("/usr/bin/true", rt)
+        shutil.copy(sys.executable, rt)
         os.chmod(rt, 0o755)
         engine = "/usr/local/sbin/rke2"          # rke2 instalado por su script: de root, sin paquete
         made_engine = not os.path.exists(engine)
@@ -286,7 +286,7 @@ sys.exit(os.waitstatus_to_exitcode(st))
             shutil.copy("/usr/bin/sleep", engine)
             os.chmod(engine, 0o755)
         seal = "import fcntl; fcntl.fcntl(fd, 1033, 0x2 | 0x4 | 0x8)"
-        run = as_user(MEMFD_EXEC.format(flags=0x2, src=rt, seal=seal))
+        run = as_user(MEMFD_EXEC.format(flags=0x2, src=rt, seal=seal), rt)
         eng = None
         try:
             self.as_admin(False)
@@ -327,7 +327,8 @@ sys.exit(os.waitstatus_to_exitcode(st))
             self.assertTrue(ev and ev[0].get("self_clone"), ev)
             self.assertFalse(self.kguard.should_stop(ev[0]))
             self.kc.shield.add_hash(bytes.fromhex(ev[0]["self_clone"]))   # lo que hace el gate al verlo
-            self.assertEqual(sh(f"su {USER} -s /bin/sh -c {shlex_quote(rtpy + ' -c ' + shlex_quote(code))}")[0], 0)
+            if self.kguard.hookmode.sleepable():            # con el resumen le basta al núcleo, si lo calcula él
+                self.assertEqual(sh(f"su {USER} -s /bin/sh -c {shlex_quote(rtpy + ' -c ' + shlex_quote(code))}")[0], 0)
             # verificación de dd5b203: y su programa por su clave, que el gate guarda: tras reiniciar el gate (mapas
             # nuevos, sin el resumen añadido) sigue valiendo
             self.assertEqual(ev[0].get("self_clone_exe"), os.path.realpath(rtpy))

@@ -93,7 +93,8 @@ def _hook(btf) -> tuple[int, int | None, int | None, int] | None:
     con bpf en lsm=; sin él, security_bpf_map por BPF_MODIFY_RETURN (el mismo programa: lo que devuelve, 0 o -EPERM, es
     lo que da la función). None si el núcleo no tiene ninguno de los dos con su argumento `map`."""
     from arx.modules import bpflsm as b
-    if "bpf" in b.lsm_list():
+    from arx.modules import hookmode
+    if hookmode.mode() == hookmode.LSM:
         hook, arg = btf.find(b.BTF.KIND_FUNC, LSM_HOOK), map_arg(btf, LSM_HOOK)
         if hook is not None and arg is not None:
             return hook, None, None, arg

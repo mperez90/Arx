@@ -19,6 +19,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
 from arx import runcmd  # noqa: E402
 from arx.modules import maintenance, selfprofile  # noqa: E402
+import _nohost  # noqa: E402
 
 SRC = os.path.join(os.path.dirname(__file__), "..", "src", "arx")
 
@@ -836,6 +837,7 @@ class EveryLaunchHasADeadline(unittest.TestCase):
         d = _isolate(self)
         config.write_json(config.state_dir() / "dns_early.json", {"v": 1})
         out = io.StringIO()
+        _nohost.own_root(self)
         with mock.patch.object(service, "_systemd_available", lambda: True), \
                 mock.patch.object(service, "_is_root", lambda: True), \
                 mock.patch.object(service, "DROPIN_DIRS", ()), \

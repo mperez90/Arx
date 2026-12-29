@@ -7,7 +7,11 @@ por un anillo y repite la llamada hasta que se le contesta (kshield.copy_verdict
 
 Aquí un hilo del gate abre ese fichero (el de ese inodo y ese dispositivo), comprueba que está sellado (nadie lo puede
 cambiar ya), lo compara byte a byte con los runtimes verificados y apunta el resultado en su propio inodo: lo apuntado se va
-con él y no vale para otro. El hilo late dos veces por segundo: sin latido, el núcleo no espera."""
+con él y no vale para otro. El hilo late dos veces por segundo: sin latido, el núcleo no espera.
+
+Los programas que no van por el gancho sino por la función (hookmode) no tienen el almacén de los inodos: ahí el resultado
+se apunta por inodo y dispositivo, con caducidad, y el fichero que se dio por bueno queda abierto aquí hasta que caduca:
+mientras lo está, ese número de inodo no puede ser de otro."""
 from __future__ import annotations
 
 import ctypes
@@ -21,7 +25,7 @@ import threading
 import time
 
 from arx.modules import bpflsm as b
-from arx.modules import fusefence, vitals
+from arx.modules import fusefence, hookmode, vitals
 
 RINGBUF = 27                        # BPF_MAP_TYPE_RINGBUF
 F_GET_SEALS = 1034
@@ -30,6 +34,9 @@ CHUNK = 1 << 20
 FDS_MAX = 1024
 BEAT_S = 0.5
 RECORD = struct.Struct("<QQQ")      # kshield.COPY_ASK: tgid, inodo, dispositivo << 32 | padre
+LRU_HASH = 9                        # BPF_MAP_TYPE_LRU_HASH
+KEEP_S, KEEP_MAX, KEYED = 15.0, 32, 1024    # cuánto vale lo apuntado por número, ficheros abiertos a la vez, y su mapa
+FRESH_S, KEEP_TOP = 2.0, 256                # lo de hace menos aún no se ha usado: no se suelta por ser muchos, hasta KEEP_TOP
 HEAD = struct.Struct("<II")         # cada anotación del anillo: su largo (con dos banderas arriba) y su página
 
 
@@ -128,9 +135,11 @@ class Answers:
         self._stop = threading.Event()
         self._ring = None
         self._wake: tuple[int, ...] = ()
+        self._kept: dict[bytes, tuple[int, int]] = {}      # {clave: (descriptor, hasta cuándo)}, del más antiguo al último
         page = mmap.PAGESIZE
         try:
-            self.copies_fd = self._keep(b.inode_storage_create(b"arx_ks_copies"))
+            self.copies_fd = self._keep(b.inode_storage_create(b"arx_ks_copies") if hookmode.inode_storage() else
+                                        b.map_create(16, 16, KEYED, b"arx_ks_copies", LRU_HASH))
             self.beat_fd = self._keep(b.map_create(4, 8, 1, b"arx_ks_copybt", b.BPF_MAP_TYPE_ARRAY,
                                                    b.BPF_F_RDONLY_PROG))
             self.ring_fd = self._keep(b.map_create(0, 0, page, b"arx_ks_copyrg", RINGBUF))
@@ -173,6 +182,7 @@ class Answers:
                     self.beat()
                     select.select([self.ring_fd, self._wake[0]], [], [], BEAT_S)
                     self.answer()
+                    self._expire(time.monotonic_ns())
                 except Exception as err:  # noqa: BLE001 - se cuenta, y sigue contestando
                     vitals.swallowed("sealedcopy.Answers._run", err)
                     self._stop.wait(0.05)
@@ -218,10 +228,38 @@ class Answers:
             fd = f.fileno()
             paths = [*(f"{proc}/{p}/exe" for p in pids), *(getattr(self.shield, "_runtime_paths", None) or ())]
             ok = is_sealed(fd) and is_a_runtime(fd, paths, self.shield.exempt)
-            b.map_update(self.copies_fd, struct.pack("<i", fd), struct.pack("<Q", kshield.COPY_OK if ok else kshield.COPY_NO))
+            said = kshield.COPY_OK if ok else kshield.COPY_NO
+            if hookmode.inode_storage():
+                b.map_update(self.copies_fd, struct.pack("<i", fd), struct.pack("<Q", said))
+            else:
+                self._note(struct.pack("<QQ", ino, dev), said, fd, time.monotonic_ns())
         return ok
 
+    def _note(self, key: bytes, said: int, fd: int, now: int) -> None:
+        """Lo apunta por número. Lo que vale (y solo eso) se queda abierto hasta después de caducar."""
+        from arx.modules import kshield
+        self._forget(key)
+        self._expire(now, room=1)
+        until = now + int(KEEP_S * 1e9)
+        if said == kshield.COPY_OK:
+            self._kept[key] = (os.dup(fd), until)
+        b.map_update(self.copies_fd, key, struct.pack("<QQ", said, until))
+
+    def _expire(self, now: int, room: int = 0) -> None:
+        fresh = now + int((KEEP_S - FRESH_S) * 1e9)
+        for key, (_fd, until) in list(self._kept.items()):
+            if now > until or len(self._kept) + room > (KEEP_TOP if until > fresh else KEEP_MAX):
+                self._forget(key)
+
+    def _forget(self, key: bytes) -> None:
+        """Primero deja de valer, y después se suelta el fichero."""
+        if key in self._kept:
+            b.map_delete(self.copies_fd, key)
+            os.close(self._kept.pop(key)[0])
+
     def _let_go(self) -> None:
+        for key in list(self._kept):
+            self._forget(key)
         for m in self._ring or ():
             try:
                 m.close()

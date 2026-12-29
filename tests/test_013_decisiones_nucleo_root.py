@@ -17,7 +17,7 @@ from unittest import mock  # noqa: E402
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path[:0] = [os.path.join(HERE, "..", "src"), HERE]
 
-from arx.modules import baseline, bpflsm as b, nethooks, ownprogs, rootcheck, tracehooks as th  # noqa: E402
+from arx.modules import baseline, bpflsm as b, hookmode, nethooks, ownprogs, rootcheck, tracehooks as th  # noqa: E402
 
 YES = b.insn(0xB7) + b.insn(0x95)                  # r0 = 0; exit
 TRACING = 26
@@ -41,6 +41,7 @@ class OnThisKernel(unittest.TestCase):
         p = mock.patch.dict(rootcheck._state, bpf_seen={}, bpf_told=set())
         p.start()
         self.addCleanup(p.stop)
+        hookmode.mode()                     # donde se prueba, su programa queda puesto un rato: que ya esté al mirar
         self.fds = []
         self.addCleanup(lambda: b.close_fds(self.fds))
 
@@ -69,7 +70,9 @@ class OnThisKernel(unittest.TestCase):
         self.put(btf, "security_task_getpgid", b"t_watches", TRACING, 24)
         after = self.look()
         said(f"{len(after)} en {self.took * 1000:.0f} ms, con el BTF y los descriptores: {', '.join(sorted(after.values()))}")
-        want = {"fmod_ret security_task_getpgid · t_answers", "lsm task_getpgid · t_allows"}
+        where = "lsm " if hookmode.mode() == hookmode.LSM else "fmod_ret security_"
+        allows = f"{where}task_getpgid · t_allows"
+        want = {"fmod_ret security_task_getpgid · t_answers", allows}
         self.assertEqual(after.keys() - before.keys(), want)
         self.assertEqual([i for i in after.values() if i.endswith("(?)") and i.partition(" (")[0] in want], [])
         self.look()
@@ -89,9 +92,9 @@ class OnThisKernel(unittest.TestCase):
         th._whose.clear()
         try:
             left = self.look()
-            self.assertEqual(left.keys() - before.keys(), {"lsm task_getpgid · t_allows"} if pin else set())
+            self.assertEqual(left.keys() - before.keys(), {allows} if pin else set())
             if pin:
-                self.assertIn(f"({pin}#", left["lsm task_getpgid · t_allows"])
+                self.assertIn(f"({pin}#", left[allows])
         finally:
             if pin:
                 os.unlink(pin)

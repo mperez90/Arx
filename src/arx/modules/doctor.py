@@ -1453,6 +1453,30 @@ def _places_note() -> str:
     return ""
 
 
+def check_kernel_hooks(c: dict) -> dict:
+    """0.1.3: dónde deciden los programas de Arx en este núcleo."""
+    from arx.modules import bpflsm, hookmode, selfprotect
+    lsms, how = bpflsm.lsm_list(), hookmode.mode()
+    if how == hookmode.NONE:                    # el gate sabe dónde deciden los suyos
+        said = (selfprotect.ask_gate({"op": "status"}) or {}).get("hooks")
+        if said in (hookmode.LSM, hookmode.FMODRET):
+            how = said
+        elif hookmode.unasked():
+            return _check("kernel_hooks", OK, tr("where Arx's programs decide in the kernel: not checked (needs root)"))
+    if how == hookmode.NONE and not lsms:
+        return _check("kernel_hooks", OK, tr("where Arx's programs decide in the kernel: not checked ({why})",
+                                             why=tr("cannot read which security modules are active ({p})", p=bpflsm.LSM_LIST)))
+    want = bpflsm.recommended_lsm(lsms)
+    add = tr("the bpf LSM is not active (now: {l}); add it at boot, keeping the list: lsm={want}", l=",".join(lsms), want=want)
+    said = tr("Arx's programs decide {where}", where=hookmode.text(how))
+    if how == hookmode.NONE:
+        return _check("kernel_hooks", WARN, said, add if "bpf" not in lsms else "")
+    if how == hookmode.FMODRET and lsms and hookmode.preempts():
+        said += tr(". A suggestion, not a need: this kernel is set to preempt fully, and with that setting the LSM hooks "
+                   "are the better place for them: lsm={want}", want=want)
+    return _check("kernel_hooks", OK, said)
+
+
 def check_gate_pin(c: dict) -> dict:
     """0.1.2 (gatepin): con el backend bpf-lsm en el núcleo y la autoprotección, el backend queda fijado en su conjunto
     (el núcleo mantiene la protección mientras el gate vuelve) y el gate escribe su latido. Si no, se dice. Y lo que
@@ -1597,7 +1621,7 @@ def check_gate_secrets(c: dict) -> dict:
     if state in ("", "off") and not (st.get("totp_wait") and st.get("totp_wait_why") not in ("tpm", "sealed")
                                      and selfprotect.orphaned_seen(st)):
         return _check("gate_secrets", OK, tr("the accounts' code secrets are not guarded in the kernel here "
-                                             "(self-protection off or no bpf LSM)"))
+                                             "(self-protection off, or its programs are not in the kernel)"))
     full = st.get("keys_full") if isinstance(st.get("keys_full"), dict) else None
     if full:
         # 0.1.2 (gatesign): un conjunto de antes (de este arranque, adoptado en una actualización) más pequeño
@@ -2049,7 +2073,8 @@ def check_dnf5(c: dict) -> dict:
     return _check("dnf5", OK, tr("dnf5 asks Arx before it installs an Arx package"))
 
 
-CHECKS = (("version", check_version), ("service", check_service), ("gate_pin", check_gate_pin), ("gate_secrets", check_gate_secrets),
+CHECKS = (("version", check_version), ("service", check_service), ("kernel_hooks", check_kernel_hooks), ("gate_pin", check_gate_pin),
+          ("gate_secrets", check_gate_secrets),
           ("dest_keys", check_dest_keys), ("peer_identity", check_peer_identity), ("exec_watch", check_exec_watch),
           ("file_watch", check_file_watch), ("vitals", check_vitals), ("auditd", check_auditd), ("maintenance", check_maintenance),
           ("baseline", check_baseline), ("self", check_self), ("model", check_model), ("alerts", check_alerts),

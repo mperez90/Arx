@@ -46,10 +46,12 @@ test_0112_contencion_acciones_r3.VirtualByType.test_another_proc_instance_is_not
 test_0112_contencion_acciones_r3.ZombieLeader.test_the_freezer_holds_a_zombie_leader_against_kill_cont  # corre en el trabajo root
 test_0112_contencion_acciones_rev.AsRoot.test_a_user_owned_link_is_not_trusted_even_by_root  # corre en el trabajo root
 test_0112_copia_sellada_root.AsThisKernelDoes.test_a_container_starts  # corre en el trabajo root, en la VM Debian 13 (núcleo de Debian al día)
+test_0112_copia_sellada_root.AsThisKernelDoes.test_a_stop_someone_else_sends_holds  # corre en el trabajo root, en la VM Debian 13 (núcleo de Debian al día)
 test_0112_copia_sellada_root.AsThisKernelDoes.test_any_other_does_not  # corre en el trabajo root, en la VM Debian 13 (núcleo de Debian al día)
 test_0112_copia_sellada_root.AsThisKernelDoes.test_its_own_copy_runs  # corre en el trabajo root, en la VM Debian 13 (núcleo de Debian al día)
 test_0112_copia_sellada_root.AsThisKernelDoes.test_nobody_answers  # corre en el trabajo root, en la VM Debian 13 (núcleo de Debian al día)
 test_0112_copia_sellada_root.AskingTheGate.test_a_container_starts  # corre en el trabajo root, en la VM Debian 13 (núcleo de Debian al día)
+test_0112_copia_sellada_root.AskingTheGate.test_a_stop_someone_else_sends_holds  # corre en el trabajo root, en la VM Debian 13 (núcleo de Debian al día)
 test_0112_copia_sellada_root.AskingTheGate.test_any_other_does_not  # corre en el trabajo root, en la VM Debian 13 (núcleo de Debian al día)
 test_0112_copia_sellada_root.AskingTheGate.test_its_own_copy_runs  # corre en el trabajo root, en la VM Debian 13 (núcleo de Debian al día)
 test_0112_copia_sellada_root.AskingTheGate.test_nobody_answers  # corre en el trabajo root, en la VM Debian 13 (núcleo de Debian al día)
@@ -220,6 +222,18 @@ test_013_origen_root.WhoWroteIt.test_what_arx_writes_is_not_told  # corre en el 
 test_013_origen_root.WhoWroteIt.test_who_of_each_way_of_changing_a_file  # corre en el trabajo root, en la VM Debian 13 (núcleo de Debian al día)
 test_013_origen_root.WhoWroteIt.test_who_without_the_clock_of_the_dates  # corre en el trabajo root, en la VM Debian 13 (núcleo de Debian al día)
 test_013_ownprogs.ARealKernel.test_a_program_of_another_process  # corre en el trabajo root, en la VM Debian 13 (núcleo de Debian al día)
+test_013_parada_ajena_root.TheStopOfSomeoneElse.test_how_many_are_kept  # corre en el trabajo root, en la VM Debian 13 (núcleo de Debian al día)
+test_013_parada_ajena_root.TheStopOfSomeoneElse.test_it_stops_and_goes_on_when_told  # corre en el trabajo root, en la VM Debian 13 (núcleo de Debian al día)
+test_013_parada_ajena_root.TheStopOfSomeoneElse.test_nobody_else_stops_it  # corre en el trabajo root, en la VM Debian 13 (núcleo de Debian al día)
+test_013_parada_ajena_root.TheStopOfSomeoneElse.test_one_that_handles_being_resumed  # corre en el trabajo root, en la VM Debian 13 (núcleo de Debian al día)
+test_013_parada_ajena_root.TheStopOfSomeoneElse.test_one_that_has_it_blocked  # corre en el trabajo root, en la VM Debian 13 (núcleo de Debian al día)
+test_013_parada_ajena_root.TheStopOfSomeoneElse.test_one_with_a_debugger  # corre en el trabajo root, en la VM Debian 13 (núcleo de Debian al día)
+test_013_parada_ajena_root.TheStopOfSomeoneElse.test_the_one_it_handles_reaches_it_once  # corre en el trabajo root, en la VM Debian 13 (núcleo de Debian al día)
+test_013_parada_ajena_root.TheStopOfSomeoneElse.test_the_one_it_has_blocked_is_still_pending  # corre en el trabajo root, en la VM Debian 13 (núcleo de Debian al día)
+test_013_parada_ajena_root.TheStopOfSomeoneElse.test_the_terminal_stops_it  # corre en el trabajo root, en la VM Debian 13 (núcleo de Debian al día)
+test_013_parada_ajena_root.WhatIsAskedThroughARing.test_a_usual_job_is_done_whole  # corre en el trabajo root, en la VM Debian 13 (núcleo de Debian al día)
+test_013_parada_ajena_root.WhatIsAskedThroughARing.test_it_is_done_with_its_answer  # corre en el trabajo root, en la VM Debian 13 (núcleo de Debian al día)
+test_013_parada_ajena_root.WhatIsAskedThroughARing.test_without_one_it_is_not_done_where_it_cannot_sleep  # corre en el trabajo root, en la VM Debian 13 (núcleo de Debian al día)
 test_013_poderes.Kernel.test_a_service_only_does_what_was_learned_of_it  # corre en el trabajo root, en la VM Debian 13 (núcleo de Debian al día)
 test_013_poderes.Kernel.test_an_account_that_could_not_be_checked  # corre en el trabajo root, en la VM Debian 13 (núcleo de Debian al día)
 test_013_poderes.Kernel.test_what_a_service_is_given_to_read_is_its_own  # corre en el trabajo root, en la VM Debian 13 (núcleo de Debian al día)
@@ -323,7 +337,7 @@ test_0112_tpm_una_lectura.TheTPMHalf.test_the_clock_says_its_counts  # corre en 
 test_0112_tpm_una_lectura.TheTPMHalf.test_whoever_comes_closes_it_if_it_is_still_open  # corre en el trabajo root
 test_0112_tpm_una_lectura.TheTPMHalf.test_without_an_index_there_is_nothing  # corre en el trabajo root
 test_0112_nucleo_carga_root.EveryProgram.test_tpm_once  # corre en el trabajo root, en la VM Debian 13 (núcleo de Debian al día)
-test_0112_nucleo_carga_root.TheEarlyGuardWithoutTheLsm.test_it_loads_and_denies  # un núcleo sin bpf en lsm=: corre en kernels.yml (Ubuntu)
+test_0112_nucleo_carga_root.TheEarlyGuardWithoutTheLsm.test_it_loads_and_denies  # un núcleo sin bpf en lsm=: corre en kernels.yml, en la vuelta sin él
 test_0112_tpm_rotacion.EveryPointOfThreeRotations.test_only_the_value_of_before_in_systemd_says_nothing_of_the_index  # corre en el trabajo root
 test_0112_tpm_rotacion.EveryPointOfThreeRotations.test_the_process_cut_and_the_gate_back_in_the_same_boot  # corre en el trabajo root
 test_0112_tpm_rotacion.EveryPointOfThreeRotations.test_the_process_cut_and_the_server_restarted  # corre en el trabajo root

@@ -16,7 +16,7 @@ os.environ["ARX_LANG"] = "es"
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
 
 from arx import config, obstime
-from arx.modules import bpflsm, bpfring, gate, ownprogs, pkgdb, rootcheck, rushguard, selfprotect
+from arx.modules import bpflsm, bpfring, gate, hookmode, ownprogs, pkgdb, rootcheck, rushguard, selfprotect
 
 GET = ownprogs.BPF_PROG_GET_FD_BY_ID
 
@@ -34,6 +34,7 @@ class Programs(unittest.TestCase):
                 (config, "state_dir", lambda: Path(d.name)), (bpflsm, "loaded", set()), (ownprogs, "_checked", set()), (ownprogs, "_waited", set()),
                 (selfprotect, "_published", {"ids": None, "at": 0.0, "loading": -1e9, "last": None}),
                 (bpflsm, "_sys", self.sys), (bpflsm, "obj_info", self.info), (bpflsm, "_prog_load", self.load),
+                (hookmode, "mode", lambda: hookmode.LSM),
                 (obstime, "_readings", lambda: (0.0, 0.0, self.boot)), (pkgdb, "NO_PROCESSES", False)):
             p = mock.patch.object(obj, name, new)
             p.start()

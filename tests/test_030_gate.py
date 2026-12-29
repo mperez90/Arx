@@ -19,6 +19,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 from arx import runcmd  # noqa: E402
 from arx import config  # noqa: E402
 from arx.modules import filewatch, gate, guard, response, selfprotect, service  # noqa: E402
+import _nohost  # noqa: E402
 
 SVC = "0::/system.slice/apache2.service\n"
 CTR = "0::/system.slice/docker-" + "a" * 64 + ".scope\n"
@@ -430,6 +431,7 @@ class Unit(unittest.TestCase):
 
     def test_uninstalling_arx_takes_the_gate_with_it(self):
         """Revisión de la fase 3: arx service uninstall dejaba arx-gate corriendo y habilitado."""
+        _nohost.own_root(self)
         _arx_env = mock.patch.dict(os.environ)  # lo que esta prueba cambie del entorno se devuelve al acabar
         _arx_env.start()
         self.addCleanup(_arx_env.stop)

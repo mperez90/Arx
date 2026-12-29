@@ -60,6 +60,7 @@ SYSCALLS = {"_sys", "_bpf", "_elem"}
 # quien conoce el número de bpf(2): por aquí pasa toda petición al núcleo
 NUMBER = {("modules/bpflsm.py", ""), ("modules/bpflsm.py", "_sys"), ("modules/bpflsm.py", "next_id"),
           ("modules/bpflsm.py", "available"),
+          ("modules/hookmode.py", "_look"),       # ¿se conoce su número en esta arquitectura?
           ("modules/rootcheck.py", ""), ("modules/rootcheck.py", "_bpf"),
           ("modules/uprobes.py", "_bpf"), ("modules/selfprotect.py", "probe_outsider")}
 # Lo de la unidad temprana del TPM: corre una vez por arranque, antes que cualquier gate; no hay a quién presentarse.

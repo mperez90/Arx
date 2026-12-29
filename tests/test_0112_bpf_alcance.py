@@ -21,7 +21,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 sys.path.insert(0, os.path.dirname(__file__))
 
 from arx.modules import (bindtrace, bpfgrant, bpflsm, bpflsm_hist, coreguard, cryptprobe, dnsasked, doctor, execscript,  # noqa: E402
-                         kbrake, keepguard, kguard, kshield, landtrace, modguard, origin, ownmark, piprun, procguard, readerlog, resumeguard,
+                         hookmode, kbrake, keepguard, kguard, kshield, landtrace, modguard, origin, ownmark, piprun, procguard, readerlog, resumeguard,
                          rushguard, sealedcopy, selfprotect, smbprobe, sysctlguard, tpmlock, unitchain, unithome, unitpowers,
                          webopen)
 from test_0112_lim_kernel import OFF  # noqa: E402
@@ -158,9 +158,26 @@ LOCKDOWNS = {"completo": OFF["lockdown"],
 
 
 def sweep(check=None, extra: dict | None = None) -> tuple[list, list]:
+    """_sweep con los programas de cada modo (hookmode): los del gancho LSM y los de la función que lo llama. Los que son
+    iguales en los dos se analizan una vez."""
+    check, known = check or cfg_problems, {}
+
+    def once(code):
+        if code not in known:
+            known[code] = check(code)
+        return known[code]
+
+    bad, errs = [], []
+    for how in (hookmode.LSM, hookmode.FMODRET):
+        with mock.patch.object(hookmode, "mode", lambda: how):
+            for all_, some in zip((bad, errs), _sweep(once, extra)):
+                all_ += [(what if how == hookmode.LSM else f"{what} ({how})", said) for what, said in some]
+    return bad, errs
+
+
+def _sweep(check, extra: dict | None = None) -> tuple[list, list]:
     """Todos los programas en todas sus variantes de producción. ([(qué, problemas)], [(qué, excepción)]). `check`: el
     análisis de cada programa (el de flujo, si no se da); `extra`: desplazamientos que se imponen a todos (un centinela)."""
-    check = check or cfg_problems
     extra = extra or {}
     O = {**OFF, **extra}
     FO = AnyOff(O)
@@ -303,11 +320,13 @@ def sweep(check=None, extra: dict | None = None) -> tuple[list, list]:
     koff = AnyOff({"hooks": AnyOff(), "arg": AnyOff(), **extra})
     for hook in kbrake.HOOKS:
         run(f"kbrake {hook}", lambda h=hook: kbrake.program(h, koff, 3, 4, 5, 6))
-    for hook in rushguard.HOOKS:
+    for hook in (*rushguard.HOOKS, *(() if hookmode.sleepable() else ("swap",))):
         for cedes in (True, False):
             for bt in (None, AnyOff()):
-                run(f"rushguard {hook} cede={cedes} btrfs={bt is not None}",
-                    lambda h=hook, c=cedes, b_=bt: rushguard.program(h, AnyOff({**extra, "btrfs": b_}), AnyFds(), c))
+                for call in (None, (112, 0, 104), (120, 80, None)):        # los registros de la llamada: sin ellos, arm64 y x86
+                    run(f"rushguard {hook} cede={cedes} btrfs={bt is not None} registros={call}",
+                        lambda h=hook, c=cedes, b_=bt, r=call: rushguard.program(
+                            "rename" if h == "swap" else h, AnyOff({**extra, "btrfs": b_, "regs": r}), AnyFds(), c, swap=h == "swap"))
     # los registros de la llamada (kexec_load y kexec_file_load), por arquitectura, o sin poder leerlos; con y sin loginuid
     regs = [None] + [{"nr": 64, "nr_size": size, "load_nr": load, "load_flags": 80, "load_segs": 96, "file_nr": file,
                       "file_flags": 88} for size, load, file in ((8, 246, 320), (4, 104, 294))]
@@ -437,6 +456,7 @@ def sweep(check=None, extra: dict | None = None) -> tuple[list, list]:
                     run(f"procguard {what} {machine} {owner_file} sin {lost}", lambda b_=build, o=poff: b_(o))
     run("sysctlguard", lambda: sysctlguard.program(aoff, AnyFds()))
     run("sysctlguard reference", sysctlguard.reference)
+    run("hookmode probe", lambda: hookmode.probe_program(3))
     for kind in resumeguard.HOOKS:
         run(f"resumeguard {kind}", lambda k=kind: resumeguard.deny_program(k, aoff, 3))
     run("resumeguard told", lambda: resumeguard.told_program(aoff, 3, 4, 5))

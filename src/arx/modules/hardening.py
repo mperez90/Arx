@@ -193,6 +193,14 @@ def _mac() -> dict:
 
 
 # ── kernel ───────────────────────────────────────────────────────────────────
+def _decides(lsms: list[str]) -> bool | None:
+    """¿Puede decidir en el núcleo un programa de Arx? None si no se sabe (sin la lista, o sin root en el otro modo)."""
+    from arx.modules import hookmode
+    if not lsms[0]:
+        return None
+    return True if "bpf" in lsms or hookmode.decides() else None if hookmode.unasked() else False
+
+
 def _sysctls() -> list[dict]:
     out = []
     for key, (want, op, weight, title, why) in SYSCTLS.items():
@@ -224,10 +232,10 @@ def _sysctls() -> list[dict]:
                      tr("once everything is loaded: sysctl -w kernel.modules_disabled=1 (one-way until reboot; put it "
                         "in a unit that runs after systemd-modules-load)"), group="kernel"))
     lsms = (_read("/sys/kernel/security/lsm") or "").split(",")
-    out.append(_item("bpf-lsm", 2, None if not lsms[0] else "bpf" in lsms, tr("the bpf LSM is active"),
+    out.append(_item("bpf-lsm", 2, _decides(lsms), tr("Arx's programs can decide in the kernel"),
                      tr("it lets Arx stop in the kernel what it stopped for ransomware (no byte more, even if "
                         "someone resumes it) and refuse to be killed without your word"),
-                     tr("add bpf to the lsm= list on the kernel command line (Debian 13 and Rocky 9 have it on)"),
+                     tr("add bpf to the lsm= list on the kernel command line: this kernel takes them no other way"),
                      group="kernel"))
     from arx.modules import kdoors   # 0.1.2: fallos conocidos del núcleo en marcha que se alcanzan por un módulo
     try:

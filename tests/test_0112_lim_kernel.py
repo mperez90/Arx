@@ -55,7 +55,8 @@ OFF = {"hooks": {h: i for i, h in enumerate(kguard.HOOKS, 1)}, "loginuid": 2000,
        "cgroups": 2400, "dfl_cgrp": 136, "cg_level": 200, "cg_self": 0, "cg_ancestors": 1200, "css_parent": 56, "cg_kn": 240,
        "kn_name": 16, "arg_start": 360, "arg_end": 368, "vma_anon": 104, "vma_flags": 32, "vma_file": 136, "task_files": 2880,
        "files_fdt": 32, "fdt_fd": 8, "fdt_max": 0, "fdt_cloexec": 16, "fdt_open": 24, "personality": 1108, "task_nameidata": 3000, "nd_name": 200, "filename_name": 0,
-       "prog_type": 4, "prog_attach": 8, "prog_len": 12, "prog_aux": 56, "aux_func": 208, "prog_override": 25}
+       "prog_type": 4, "prog_attach": 8, "prog_len": 12, "prog_aux": 56, "aux_func": 208, "prog_override": 25,
+       "pending": 3100, "sig": 16, "signal": 3132, "shared": 64, "stopping": 100, "s_flags": 104}
 NAMES = ("state", "seq", "admins", "victims", "mounted", "log", "marked", "nonadmins", "sessions", "fcaps", "userns",
          "slices", "sgids", "exempt", "hashes", "anon_ok", "swapdevs", "arxid", "agents", "credexp", "shield_state",
          "holds", "ctrs", "escapes", "esc_seq", "lineage_state", "suid_ok", "suid_aux", "copies", "copies_beat",

@@ -167,6 +167,15 @@ class BTF:
         return strs[off:end if end >= 0 else None].decode("ascii", "replace")
 
     def find(self, kind: int, name: str) -> int | None:
+        """El id de un tipo por su nombre. El de un gancho (`bpf_lsm_X`), el de la función donde Arx pone ahí sus programas
+        en este núcleo (hookmode)."""
+        if kind == self.KIND_FUNC and name.startswith("bpf_lsm_"):
+            from arx.modules import hookmode
+            return hookmode.resolve(self, name)
+        return self.lookup(kind, name)
+
+    def lookup(self, kind: int, name: str) -> int | None:
+        """El id del tipo que se llama así, tal cual."""
         if (kind, name) not in self._found:
             self._found[kind, name] = self._find(kind, name)
         return self._found[kind, name]
@@ -1022,8 +1031,11 @@ def prog_load(insns: bytes, attach_btf_id: int, name: bytes = b"arx_gate_tmpfs",
     `prog_type`/`attach_type`: otro tipo que un LSM (BPF_PROG_TYPE_TRACING + BPF_TRACE_FENTRY para un fentry).
     gate-vuelve (2), con el conjunto del gate (seal_with): uno sellado no se carga (BpfError); antes de cargar, se apunta
     que se está cargando; si el verificador lo rechaza (con su registro), queda sellado. `variant`: cuál de las formas del
-    mismo programa es (sin algo que este núcleo no admite, con otra profundidad): cada una tiene su sello."""
-    from arx.modules import ownprogs
+    mismo programa es (sin algo que este núcleo no admite, con otra profundidad): cada una tiene su sello. Sin tipo, uno
+    de los que deciden en un gancho: va como diga hookmode, y el modo entra en su sello."""
+    from arx.modules import hookmode, ownprogs
+    decides = prog_type is None and attach_type is None
+    prog_type, attach_type, variant = hookmode.shape(attach_btf_id, prog_type, attach_type, variant)
     call = _between["call"]
     if call is not None and _between["thread"] == threading.get_ident():
         call()
@@ -1049,6 +1061,8 @@ def prog_load(insns: bytes, attach_btf_id: int, name: bytes = b"arx_gate_tmpfs",
         with ownprogs.loading() as seen:
             got = _prog_load(insns, attach_btf_id, name, flags, prog_type, attach_type, lic)
             seen(got[0])
+        if decides and got[0] in _loaded:    # aunque hookmode lo ponga con otro tipo
+            _loaded[got[0]] = (_loaded[got[0]][0], BPF_PROG_TYPE_LSM)
         if sec is not None:
             _was_loaded(aid, name, attach_btf_id, True, variant)
         if key is not None:
@@ -1147,13 +1161,13 @@ def _prog_try(a: bytearray, name: bytes, ptype: int) -> tuple[int, str]:
     return fd, text
 
 
-_loaded: dict[int, tuple[str, int]] = {}      # fd de un programa cargado → (nombre, tipo)
+_loaded: dict[int, tuple[str, int]] = {}      # fd de un programa cargado → (nombre, tipo; LSM si decide en un gancho)
 _attached: dict[str, int] = {}                # nombre → tipo, de lo enganchado por este proceso
 
 
 def attached_besides_lsm() -> list[str]:
-    """Lo que este proceso tiene enganchado que no es un programa LSM (un tracepoint, un kprobe): lo que sigue en un
-    núcleo que no engancha los LSM. Con lo que cubre cada uno, si se sabe."""
+    """Lo que este proceso tiene enganchado y no decide en un gancho LSM (un tracepoint, un kprobe): lo que sigue en un
+    núcleo que no engancha los que deciden. Con lo que cubre cada uno, si se sabe."""
     return sorted(tr(program_covers(n)) if program_covers(n) else n for n, t in _attached.items()
                   if t != BPF_PROG_TYPE_LSM)
 
@@ -1333,15 +1347,18 @@ def available() -> tuple[bool, str]:
     """(¿se puede?, por qué no / qué hay)."""
     if not os.path.exists(BTF_PATH):
         return False, tr("this kernel has no BTF ({p})", p=BTF_PATH)
-    lsms = lsm_list()
-    if "bpf" not in lsms:
-        return False, tr("the bpf LSM is not active (now: {l}); add it at boot, keeping the list: lsm={want}",
-                         l=",".join(lsms) or "?", want=recommended_lsm(lsms))
+    from arx.modules import hookmode
+    lsms, how = lsm_list(), hookmode.mode()
+    if how == hookmode.NONE:
+        if not lsms or "bpf" in lsms or hookmode.unasked():
+            return False, hookmode.why()
+        return False, hookmode.why() + " \u00b7 " + tr("the bpf LSM is not active (now: {l}); add it at boot, keeping the list: "
+                                                      "lsm={want}", l=",".join(lsms), want=recommended_lsm(lsms))
     if platform.machine() not in SYS_BPF:
         return False, tr("unsupported architecture: {a}", a=platform.machine())
     if hasattr(os, "geteuid") and os.geteuid() != 0:
         return False, tr("needs root")
-    return True, ",".join(lsms)
+    return True, ",".join(lsms) + (" (fmod_ret)" if how == hookmode.FMODRET else "")
 
 
 def kernel_dev(st_dev: int) -> int:
@@ -2832,11 +2849,13 @@ def permwrite_program(off: dict, protect_fd: int, state_fd: int, tries_fd: int, 
 def mmapwrite_program(off: dict, protect_fd: int, state_fd: int, tries_fd: int, exes_fd: int) -> bytes:
     """N2 de raíz: mmap_file compartido y para escribir (PROT_WRITE y MAP_SHARED) de un inodo de la lista del TPM: lo
     que se escribe en esa memoria va al fichero sin pasar por file_permission."""
+    from arx.modules import hookmode
+    prot, flags = hookmode.map_args()
     return assemble([
-        ldx_dw(2, 1, 16),                      # prot
+        ldx_dw(2, 1, 8 * prot),
         and_imm(2, PROT_WRITE),
         ("jeq_imm", 2, 0, "allow"),
-        ldx_dw(3, 1, 24),                      # flags
+        ldx_dw(3, 1, 8 * flags),
         and_imm(3, MAP_SHARED_BIT),
         ("jeq_imm", 3, 0, "allow"),
         ldx_dw(1, 1, 0),                       # file (NULL: memoria anónima)
@@ -3198,23 +3217,34 @@ def sec_name_program(off: dict, m: dict, dir_arg: int, dentry_arg: int) -> bytes
     el mismo montado dos veces) solo lo crea el gate registrado; vacante, o sin gate ni relevo vivos (_sec_lead_live),
     nadie lo impide. `dir_arg`/`dentry_arg`: dónde van el directorio (inode) y el dentry nuevo entre los argumentos.
     r8 = el inodo del directorio (lo que se anota como «destino»), r7 = ROOT_MARK."""
+    return _sec_name(off, m, _sec_named(off, dir_arg, dentry_arg, "allow"))
+
+
+def _sec_named(off: dict, dir_arg: int, dentry_arg: int, no: str) -> list:
+    """Sigue si es un nombre de los fijados en un bpffs (r8, el inodo del directorio); si no, a `no`."""
     lo, hi = struct.unpack("<II", PIN_PREFIX.encode("ascii")[:8])
-    return assemble([
-        mov_reg(6, 1),
+    return [
         ldx_dw(2, 6, 8 * dir_arg),             # el directorio
-        ("jeq_imm", 2, 0, "allow"),
+        ("jeq_imm", 2, 0, no),
         ldx_dw(3, 2, off["i_sb"]),
         ldx_dw(3, 3, off["s_magic"]),
-        ("jne32_imm", 3, BPF_FS_MAGIC, "allow"),   # solo en bpffs (un s_magic con el bit alto: jne32)
+        ("jne32_imm", 3, BPF_FS_MAGIC, no),    # solo en bpffs (un s_magic con el bit alto: jne32)
         ldx_dw(8, 2, off["i_ino"]),
         ldx_dw(2, 6, 8 * dentry_arg),          # el dentry nuevo
-        ("jeq_imm", 2, 0, "allow"),
+        ("jeq_imm", 2, 0, no),
         ldx_dw(3, 2, off["d_name"] + off["qstr_name"]),
         mov_reg(1, 10), add_imm(1, -32), mov_imm(2, 8),
         call(HELPER_PROBE_READ_KERNEL),        # los 8 primeros bytes del nombre (uno más corto lleva su NUL dentro)
-        ("jne_imm", 0, 0, "allow"),
-        ldx_w(3, 10, -32), ("jne_imm", 3, lo, "allow"),
-        ldx_w(3, 10, -28), ("jne_imm", 3, hi, "allow"),
+        ("jne_imm", 0, 0, no),
+        ldx_w(3, 10, -32), ("jne_imm", 3, lo, no),
+        ldx_w(3, 10, -28), ("jne_imm", 3, hi, no),
+    ]
+
+
+def _sec_name(off: dict, m: dict, named: list) -> bytes:
+    return assemble([
+        mov_reg(6, 1),
+        *named,
         *_sec_who(off, m["who"], (ROLE_GATE,), "allow"),
         *_sec_vacant(m["occupied"], "allow"),
         *_sec_lead_live(m, "guarded"),
@@ -3242,7 +3272,13 @@ def sec_link_program(off: dict, m: dict) -> bytes:
 
 
 def sec_renin_program(off: dict, m: dict) -> bytes:
-    return sec_name_program(off, m, 2, 3)      # inode_rename(old_dir, old_dentry, new_dir, new_dentry)
+    """inode_rename(old_dir, old_dentry, new_dir, new_dentry): el nombre nuevo, y en un intercambio también el otro."""
+    from arx.modules import hookmode
+    swap = hookmode.exchange(6, 2, "allow")
+    if swap is None:
+        return sec_name_program(off, m, 2, 3)
+    return _sec_name(off, m, [*_sec_named(off, 2, 3, "other"), ("ja", "named"),
+                              "other", *swap, *_sec_named(off, 0, 1, "allow"), "named"])
 
 
 def sec_mount_program(off: dict, m: dict) -> bytes:
@@ -5124,8 +5160,9 @@ def discard_set(path: str) -> None:
 
 
 def link_program(lfd: int) -> tuple[int, bytes, bytes]:
-    """De un descriptor de un enlace de LSM: un descriptor de su programa, bpf_link_info y bpf_prog_info. OSError si no
-    es un enlace de LSM (otra clase de objeto, otro tipo de enlace o de programa)."""
+    """De un descriptor de un enlace que decide en un gancho: un descriptor de su programa, bpf_link_info y bpf_prog_info.
+    OSError si no es uno (otra clase de objeto, otro tipo de enlace o de programa que el de este modo: hookmode)."""
+    from arx.modules import hookmode
     try:
         with open(f"/proc/self/fdinfo/{lfd}", encoding="ascii", errors="replace", newline="\n") as f:
             text = f.read(4096)
@@ -5140,7 +5177,7 @@ def link_program(lfd: int) -> tuple[int, bytes, bytes]:
     pfd = _sys(BPF_PROG_GET_FD_BY_ID, _attr([(0, "I", prog_id)]))
     try:
         pinfo = obj_info(pfd, PROG_INFO_SIZE)
-        if struct.unpack_from("<I", pinfo, 0)[0] != BPF_PROG_TYPE_LSM:
+        if struct.unpack_from("<I", pinfo, 0)[0] != hookmode.hook_shape(0)[0]:
             raise BpfError(0, "not an LSM program")
     except BaseException:
         os.close(pfd)
@@ -5261,12 +5298,13 @@ def prog_attach_btf_id(pinfo: bytes) -> int:
 
 
 def link_hook_ok(linfo: bytes, pinfo: bytes, btf_id: int, ref_prog_btf: int | None = None) -> bool:
-    """¿Ese enlace de LSM y su programa están en el gancho `btf_id`? El enlace, de tipo BPF_LSM_MAC y con
+    """¿Ese enlace y su programa están en el gancho `btf_id`? El enlace, del tipo de este modo (hookmode) y con
     target_btf_id igual al gancho (bpf_link_info.tracing); el programa, con attach_btf_id igual al gancho
     (bpf_prog_info). `ref_prog_btf`: el attach_btf_id del programa de Arx de referencia para ese gancho: si es 0, este
     núcleo no da ese campo y el del fijado también tiene que ser 0. Sin gancho resuelto, no."""
     attach_type, target = struct.unpack_from("<I", linfo, 16)[0], struct.unpack_from("<I", linfo, 24)[0]
-    if not btf_id or attach_type != BPF_LSM_MAC or target != btf_id:
+    from arx.modules import hookmode
+    if not btf_id or attach_type != hookmode.hook_shape(btf_id)[1] or target != btf_id:
         return False
     pbtf = prog_attach_btf_id(pinfo)
     return pbtf == (0 if ref_prog_btf == 0 else btf_id)

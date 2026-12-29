@@ -1757,7 +1757,7 @@ Las claves:
 | `flood.http_rps` | 2–100000 | 20 | umbral de la protección contra avalanchas: http_rps |
 | `flood.new_per_s` | 10–100000 | 100 | umbral de la protección contra avalanchas: new_per_s |
 | `flood.throttle_per_s` | 1–1000 | 5 | umbral de la protección contra avalanchas: throttle_per_s |
-| `kernel.guard` | enforce / observe / off | enforce | el núcleo niega hacerse root o tomar un grupo con una capacidad abusada a las sesiones de quien no administra y a los servicios (LSM bpf; 10.6) |
+| `kernel.guard` | enforce / observe / off | enforce | el núcleo niega hacerse root o tomar un grupo con una capacidad abusada a las sesiones de quien no administra y a los servicios (10.6) |
 | `kernel.strict` | true / false | false | con `kernel.guard` en enforce, negar también leer la memoria de sshd o sudo, escribir un disco montado y usar el agente de SSH de otra persona a las sesiones de quien no administra |
 | `kernel.autoload` | enforce / observe | enforce | negar, a los servicios y a las sesiones de quien no administra, las familias de socket y los módulos del núcleo cargados a petición que nada usó aquí en los primeros 14 días |
 | `llm_daily_budget` | 0–10000 | 48 | como mucho, cuántas consultas de incidentes al modelo al día |
@@ -1783,8 +1783,8 @@ Las claves:
 | `canaries.own_zone` | nombre de dominio | — | cebos con eco con un nombre de tu dominio, que oye tu testigo (`arx canaries own-zone`, 11.1.1) |
 | `canaries.trust` | lista de `AS…` / redes | [] | orígenes tuyos cuyos ecos de canarios son medios (`arx canaries trust`) |
 | `canaries.known_readers` | lista de rutas de programas | [] | programas tuyos (un respaldo) cuyas lecturas de la llave de los canarios no avisan (`arx canaries known-reader`) |
-| `ransomware.kernel_brake` | auto / off | auto | el freno del núcleo que le niega toda escritura a un cifrador (bpf-lsm) |
-| `ransomware.burst` | auto / off | auto | quien reescribe o borra muchos ficheros seguidos espera a que Arx los mire (bpf-lsm) |
+| `ransomware.kernel_brake` | auto / off | auto | el freno del núcleo que le niega toda escritura a un cifrador |
+| `ransomware.burst` | auto / off | auto | quien reescribe o borra muchos ficheros seguidos espera a que Arx los mire |
 | `ransomware.roots` | /ruta, /ruta… | — | carpetas de datos adicionales que vigilar contra ransomware (separadas por comas) |
 | `recovery.copies` | true / false | true | copias protegidas donde el sistema de ficheros no tiene instantáneas |
 | `recovery.copies_max_gb` | 0–100000 | 20 | espacio para esas copias, en GB (nunca más del 10 % del disco) |
@@ -1900,8 +1900,8 @@ de una pausa ni de un modo «observar» que no puso nadie con cuenta. Si editast
 cuenta con el permiso `accounts`).
 
 **Dónde están los secretos de los códigos.** La clave que usa la app de autenticación de cada cuenta la guarda el gate,
-en `/var/lib/arx/gate-totp.json` (0600), que solo escribe él. Con la autoprotección puesta y el LSM bpf del núcleo, el
-núcleo niega abrir ese fichero a cualquier otro proceso y Arx avisa de quién lo intentó. Esa guarda está fijada en
+en `/var/lib/arx/gate-totp.json` (0600), que solo escribe él. Con la autoprotección puesta y los programas de Arx en
+el núcleo (sección 10.5), este niega abrir ese fichero a cualquier otro proceso y Arx avisa de quién lo intentó. Esa guarda está fijada en
 bpffs (`/sys/fs/bpf/arx-sec-…`) y sigue aunque el gate se pare. Un gate que vuelve recibe los secretos del guardián,
 que antes lo comprueba. Las dos unidades corren con `python3 -I -S` y sin `LD_PRELOAD` ni `PYTHON*` en su entorno.
 La memoria del gate está bloqueada (nunca va al swap), y donde el servidor tiene TPM2 el fichero va cifrado con una
@@ -1930,8 +1930,8 @@ la compruebe: con ella entras en esa versión, y desde ella das de alta de nuevo
 repositorio (etckeeper), excluye `arx/secrets.json`.
 
 El gate guarda también las **claves y los tokens de los destinos** (los de los proveedores de IA, el del bot de Telegram,
-los de las exportaciones y los de las listas de amenazas), en ese mismo fichero. Con la autoprotección puesta, el LSM bpf
-activo y una cuenta de Arx, toma los que puso una cuenta, y Arx los quita de `/etc/arx/secrets.json` cuando el gate ya los
+los de las exportaciones y los de las listas de amenazas), en ese mismo fichero. Con la autoprotección puesta, sus programas
+en el núcleo y una cuenta de Arx, toma los que puso una cuenta, y Arx los quita de `/etc/arx/secrets.json` cuando el gate ya los
 tiene en el disco; tú no haces nada. El gate se los da al guardián de Arx y a una orden que los use (`arx guard --chat`, `arx ai
 test`, `arx notify test`, `arx export test`…) después de pedirte tu cuenta de Arx. Los pones o cambias con las órdenes de
 siempre (`arx ai key set`, `arx setup`, `arx export add`); uno escrito a mano en el fichero no se usa hasta que lo aceptes
@@ -2212,7 +2212,7 @@ resumen:
 | Un contenedor «ejecutó un programa que no venía en su imagen» (alto) | Guardó una copia y suspendió ese proceso; el contenedor sigue | Trata el contenedor como comprometido: reconstrúyelo desde su imagen. Si tu imagen lo hace a propósito: `sudo arx accept <id>` |
 | Lo mismo, crítico (desde `/tmp`, o un minero conocido) | Congeló el contenedor entero, como `docker pause` (en Kubernetes: suspendió el proceso y cortó la red del contenedor) | Reconstrúyelo desde su imagen; `sudo arx undo <id>` lo descongela si antes lo necesitas en marcha |
 | Lo mismo, lanzado desde fuera con `docker exec` o `kubectl exec` (info) | Lo registró: es un administrador | Nada que hacer, si fuiste tú |
-| Un oyente que «escuchó y cerró antes del barrido» | Informó de quién lo abrió (con el LSM bpf, por el registro del bind en el núcleo, aunque viviera un milisegundo); con `--enforce` bloquea el puerto si no era un servicio de un paquete | Así se esconde una bind shell: averigua qué lo abrió |
+| Un oyente que «escuchó y cerró antes del barrido» | Informó de quién lo abrió (por el registro del bind en el núcleo, aunque viviera un milisegundo); con `--enforce` bloquea el puerto si no era un servicio de un paquete | Así se esconde una bind shell: averigua qué lo abrió |
 | Una actualización «no es de fiar» (crítico), o un paquete «se acaba de actualizar» (medio) | Mantuvo el servicio en marcha sin red de salida mientras comprueba la actualización | Legítima: espera a la comprobación, o `sudo arx accept <id>`. Si no, vuelve a la versión anterior |
 | Un servicio «intentó llegar a … fuera de su comportamiento habitual» | Cortó esa conexión | Destino nuevo legítimo: `sudo arx accept <id>` |
 | Un servicio «lanzó …, que nunca lanzó mientras Arx lo observaba» | Aisló ese proceso sin red | Esperado: `sudo arx accept <id>` |
@@ -3034,8 +3034,13 @@ ninguno se deshace sin reiniciar; el lockdown es una propuesta que aplicas tú (
 - **Ningún módulo nuevo (`kernel.modules_disabled=1`):** con todo cargado, nadie puede cargar un módulo hasta el
   próximo arranque: ningún rootkit de núcleo, y tampoco un driver nuevo. Ponlo en una unidad que corra después de
   `systemd-modules-load`.
-- **El LSM bpf (`bpf` en la lista `lsm=` del núcleo):** lo que permite a Arx frenar en el núcleo lo que paró por
-  ransomware y que no se le pueda matar sin tu cuenta. Debian 13 y Rocky 9 lo traen activo; Ubuntu no.
+
+**Dónde van los programas de Arx en el núcleo.** Lo que permite a Arx frenar en el núcleo lo que paró por ransomware, que
+no se le pueda matar sin tu cuenta y lo que cuentan las secciones 10.6 y 10.7 son programas eBPF pequeños que contestan,
+antes de cada operación, si sigue adelante. Donde `bpf` está en la lista `lsm=` del núcleo (Debian 13 y Rocky 9 lo traen
+así) van en sus ganchos LSM; donde no está (Ubuntu 22.04 y 24.04), en la función del núcleo que llama a cada uno de esos
+ganchos, en x86_64 desde Linux 5.7 y en arm64 desde 6.4. Son los mismos programas y protegen igual: no hay nada que añadir
+al arranque. `arx protect status` y `arx doctor` dicen cuál de los dos usa este servidor.
 
 ### 10.6 La cobertura del núcleo: escaladas, memoria, borradores (desde 0.1.2)
 
@@ -3071,7 +3076,8 @@ ella (32 MiB por segundo, 128 MiB de golpe), muy por encima de cualquier uso nor
 turno, un segundo como mucho, y después se niegan. Si el servidor está demasiado ocupado para comparar en ese segundo,
 el programa corre, se compara mientras corre y `arx doctor` dice cuántas y de qué cuentas cuando se repite.
 
-**Qué niega el núcleo y qué solo apunta.** Con el LSM bpf (sección 10.5) y `kernel.guard: enforce` (lo de fábrica):
+**Qué niega el núcleo y qué solo apunta.** Con los programas de Arx en el núcleo (sección 10.5) y
+`kernel.guard: enforce` (lo de fábrica):
 
 | | Sesión de quien no administra | Servicio (sin sesión de inicio) | Sesión de un administrador |
 |---|---|---|---|
@@ -3132,7 +3138,7 @@ por cuenta.
 
 ### 10.7 El escudo del núcleo: ejecutar desde memoria, credenciales falsificadas, memoria con root, linaje (desde 0.1.2)
 
-Con el LSM bpf y `kernel.guard: enforce`, el propio núcleo niega además, en la misma llamada al sistema:
+Con los programas de Arx en el núcleo (sección 10.5) y `kernel.guard: enforce`, el propio núcleo niega además, en la misma llamada al sistema:
 
 | | Sesión de quien no administra | Servicio | Sesión de administración |
 |---|---|---|---|
@@ -3192,7 +3198,7 @@ función de seguridad o a una llamada al sistema es un hallazgo alto aunque se p
 en el servidor da un solo hallazgo, y una vez aceptada se aprende lo que cargue durante catorce días. Durante un día tras
 actualizarse el servicio, la imagen o el núcleo, lo que cargan se vuelve a aprender. Hace falta Linux 5.11 o posterior.
 
-**Linaje.** Dos marcas que el núcleo pasa a cada hijo antes de que corra, sin el LSM bpf (basta con BTF): la de un
+**Linaje.** Dos marcas que el núcleo pasa a cada hijo antes de que corra (basta con BTF): la de un
 proceso que Arx va a retener, para que lo que lance en el microsegundo antes de su celda congelada (también con doble
 fork) entre en la celda; y la de un proceso que ejecutó algo dentro de un contenedor o de un chroot, que la conserva
 aunque salga de su cgroup, haga doble fork o entre en todos los espacios de nombres del host (un espacio de pids propio
@@ -3354,8 +3360,7 @@ alguien enlazó en otra carpeta, al que dio más permisos, o que abre alguien qu
 (podría ser una trampa para otro usuario): Arx avisa y pone uno nuevo. `arx service uninstall` los quita todos. Para
 apagarlos: `sudo arx canaries baits remove` (o `"ransomware": {"canaries": false}` en la configuración).
 
-**El freno en el núcleo** (donde el LSM `bpf` está activo: Debian 13 y Rocky 9 de serie; en Ubuntu, añade
-`lsm=…,bpf` al arranque). En el instante en que `arx-gate` para un proceso por ransomware, el propio núcleo le niega,
+**El freno en el núcleo** (donde Arx tiene sus programas en él: sección 10.5). En el instante en que `arx-gate` para un proceso por ransomware, el propio núcleo le niega,
 a él y a sus hijos directos, escribir en un fichero regular o en un disco, abrirlo para escribir, truncarlo, borrarlo,
 renombrarlo o proyectarlo compartido y con escritura (EPERM). Aunque un cómplice le mande `SIGCONT` o descongele su
 cgroup, no toca un fichero más; los pipes, los sockets y los terminales siguen funcionando, así que la sesión de la que
@@ -3375,7 +3380,7 @@ mismo, `node_modules`, `git` y los servidores de bases de datos de un paquete no
 se le para, salvo que haya copia de todos y quien los escribe sea un programa tal y como lo instaló su paquete (`gpg`,
 `openssl`): entonces se avisa, una vez por trabajo, con el id para `arx recover` y de cuántos hay copia. Si algún fichero
 se fue antes de poder copiarlo, el aviso y `arx status` dicen cuántos. Necesita Linux 5.12 o
-posterior con bpf-lsm; `arx status` lo dice (`guardia ráfaga`), y `"ransomware": {"burst": "off"}` lo apaga.
+posterior y los programas de Arx en el núcleo (sección 10.5); `arx status` lo dice (`guardia ráfaga`), y `"ransomware": {"burst": "off"}` lo apaga.
 
 ### 11.1.1 Canarios con eco externo (0.1.2)
 
@@ -3727,8 +3732,8 @@ alcanza por uno de esos módulos, aún sin arreglar en él, y este servidor no u
 - **Cómo se deshace:** `sudo arx undo modblock:<nombre>`. El arreglo de verdad es la actualización del núcleo de tu
   distribución y reiniciar: cuando el núcleo en marcha ya lo lleva, `arx proposals` dice que el bloqueo no hace falta.
 
-La puntuación de endurecimiento lo cuenta («ningún fallo conocido del núcleo al alcance de cualquier cuenta»). Y con el
-LSM bpf, si una cuenta que no es root hace que el núcleo cargue un módulo que nunca se había cargado en este servidor, el
+La puntuación de endurecimiento lo cuenta («ningún fallo conocido del núcleo al alcance de cualquier cuenta»). Y con los
+programas de Arx en el núcleo (sección 10.5), si una cuenta que no es root hace que el núcleo cargue un módulo que nunca se había cargado en este servidor, el
 aviso dice quién, con qué programa y por qué vía. Si lo pidió un servicio por lo que alguien hizo con él (una VPN de
 NetworkManager, un disco de udisks, una máquina de libvirt), dice «vía» ese servicio y cómo ver quién fue.
 
@@ -3749,9 +3754,9 @@ declaran el paquete del servicio o la configuración de root (una actualización
 amplía el confinamiento con eso exactamente y vuelve a arrancar el servicio; lo demás sigue negado y se te dice qué
 era.
 
-El código cargado en memoria (memfd) es cosa del escudo del núcleo: con el LSM bpf, el núcleo niega ejecutar o mapear
+El código cargado en memoria (memfd) es cosa del escudo del núcleo: con los programas de Arx en él (sección 10.5), el núcleo niega ejecutar o mapear
 como código un fichero sin nombre a todo servicio y a toda sesión que no administra, también cuando lo hace un
-intérprete, con Docker o sin él (sección 10.7). Sin el LSM bpf, en Linux 6.3+ sin runtime de contenedores Arx propone
+intérprete, con Docker o sin él (sección 10.7). Sin ellos, en Linux 6.3+ sin runtime de contenedores Arx propone
 `landlock-memfd` (`vm.memfd_noexec=2`, para todo el host); en los demás propone `memfd-filter:<unidad>`: un
 `SystemCallFilter=~memfd_create` en el drop-in, que se quita una vez si su primer arranque falla.
 
@@ -4202,9 +4207,9 @@ conexiones SSH. `arx-gate` se instala y arranca con el servicio (`arx service in
 previo de exec sigue apagado hasta `arx gate on`.
 
 **En el núcleo (experimental): `arx gate backend bpf-lsm`.** En modo prevenir, la regla principal (un servicio, o una
-cuenta sin administración, que ejecuta un fichero de un tmpfs) la decide el propio núcleo, en su gancho LSM, con un programa eBPF pequeño que Arx
-ensambla para ese núcleo (a partir de su BTF): nada espera al proceso del gate. Necesita el LSM `bpf` activo: Debian 13 y RHEL 9 (Rocky, Alma) lo traen; en
-Ubuntu hay que añadirlo al arranque (`lsm=…,bpf`; `arx gate backend bpf-lsm` imprime la lista exacta). Cubre los tmpfs
+cuenta sin administración, que ejecuta un fichero de un tmpfs) la decide el propio núcleo con un programa eBPF pequeño que Arx
+ensambla para ese núcleo (a partir de su BTF): nada espera al proceso del gate. Va donde los demás programas de Arx en el núcleo
+(sección 10.5), y `arx gate backend bpf-lsm` lo dice si este núcleo no los admite. Cubre los tmpfs
 y también `/tmp` y `/var/tmp` en el disco (y las carpetas que añadiste), por su carpeta: un directorio recién creado
 dentro está cubierto desde su primer instante (los contenedores y los hashes siguen con fanotify), y un servicio con permisos
 propios (`--unit`) se deja a fanotify (una cuenta con los suyos, `--user`, también); con permisos sin servicio ni
@@ -4487,8 +4492,7 @@ Un intruso con root para primero al guardián. Con la autoprotección encendida,
   ventana abierta con una cuenta (`arx protect unlock`), que el gate comprueba con las cuentas que tiene: una cuenta
   añadida o cambiada a sus espaldas no abre nada, nunca (sección 7.12, «Quién comprueba»). Si no, anota el intento, te
   avisa y sigue de guardia.
-- **El núcleo**, donde el LSM `bpf` está activo (Debian 13 y RHEL 9 lo traen; en Ubuntu se añade al arranque,
-  `lsm=…,bpf`): nadie fuera de Arx puede mandarle una señal, adjuntarse a él (`ptrace`, `/proc/<pid>/mem`) ni congelarlo
+- **El núcleo**, donde Arx tiene sus programas en él (sección 10.5): nadie fuera de Arx puede mandarle una señal, adjuntarse a él (`ptrace`, `/proc/<pid>/mem`) ni congelarlo
   o matarlo por su cgroup (`cgroup.kill`, `cgroup.freeze`). systemd conserva lo que necesita para llevar las
   unidades de Arx, y el guardián decide su propio SIGTERM. Los programas los carga y los mantiene `arx-gate`.
 
@@ -4539,7 +4543,7 @@ proceso sigue siendo Arx. Con cualquier otra directiva o variable, el gate no to
 cuál es y en qué fichero está. Un intérprete registrado en el núcleo (binfmt_misc) para un programa que arranca a Arx es un aviso
 alto, con el comando que lo quita.
 
-Sin el LSM `bpf`, `arx protect` lo dice y cómo activarlo; quedan las dos primeras paredes y los avisos.
+Donde este núcleo no admite los programas de Arx, `arx protect` lo dice y por qué; quedan las dos primeras paredes y los avisos.
 
 **El guardián de módulos: ningún código en el núcleo sin que Arx lo sepa, y ninguno desde una sesión sin tu cuenta.**
 Un rootkit de núcleo entra como módulo (Diamorphine, Reptile, Singularity) o cambiando el núcleo entero (kexec).
@@ -4563,7 +4567,7 @@ sudo arx protect modules guard enforce|observe|off   # la regla de la sesión (o
    dice qué y la deja apagada. Los módulos de la distribución están firmados, los de Docker también: siguen cargando.
    Uno compilado en casa, todo rootkit, se rechaza (`Key was rejected by service`), y la línea del núcleo que lo dice
    se convierte en un aviso crítico.
-2. **La regla de la sesión (LSM bpf).** Dos programas del núcleo anotan cada carga de un módulo o de un núcleo para
+2. **La regla de la sesión (en el núcleo; sección 10.5).** Dos programas del núcleo anotan cada carga de un módulo o de un núcleo para
    kexec: quién, con qué cuenta, desde dónde y qué se decidió. Desde una sesión interactiva (una shell, `sudo` dentro de
    ella) se niega salvo que abras una ventana con tu cuenta; un servicio (dockerd), las cargas que pide el propio
    núcleo y el arranque no se tocan. Editar la configuración para aflojarlo no cambia nada sin una cuenta. La ventana
@@ -4658,18 +4662,10 @@ Medido en Debian 13 y Rocky 9: el `modprobe` de una sesión, negado; el de un se
 permitidos; la ventana y el modo de solo observar, como se dice; otro proceso pidiendo los ids de Arx, negado. Con «solo
 firmados» puesto se instaló Docker y corrió contenedores con salida a internet, un puerto publicado y su propia red (12
 módulos cargados al vuelo, todos permitidos); Singularity, incluso lanzado desde un servicio, lo rechazó el núcleo.
-Ubuntu 24.04 tiene solo la primera capa hasta que se añada `bpf` a `lsm=` en el arranque:
+`sudo arx protect modules` dice qué está puesto.
 
-```bash
-cat /sys/kernel/security/lsm        # p. ej. lockdown,capability,landlock,yama,apparmor
-sudo cp /etc/default/grub /etc/default/grub.bak
-# añade lsm=<esa lista>,bpf a GRUB_CMDLINE_LINUX en /etc/default/grub, y luego:
-sudo update-grub && sudo reboot
-sudo arx protect modules            # guardián: enforce · bind a puertos: apuntados
-```
-
-**Quién abrió un puerto, aunque viviera un milisegundo (LSM bpf).** El vigía de puertos pregunta al núcleo cada 2
-segundos qué escucha y busca a cada dueño en `/proc`. Con el LSM bpf, un cuarto
+**Quién abrió un puerto, aunque viviera un milisegundo.** El vigía de puertos pregunta al núcleo cada 2
+segundos qué escucha y busca a cada dueño en `/proc`. En el núcleo (sección 10.5), un cuarto
 programa apunta cada `bind()` a un puerto concreto (TCP o UDP, IPv4 o IPv6): cuándo, el proceso, su cuenta, su servicio
 o sesión y su nombre. No niega nada y cuesta unos 3 µs por bind (medido en Debian 13 y Rocky 9). Un oyente que cerró
 antes del barrido se avisa con ese dueño; un puerto escondido por un rootkit, con quién hizo el bind; la sonda de
@@ -5055,7 +5051,7 @@ BotFather con `/deletebot` si ya no lo necesitas.
 |---|---|
 | `/etc/arx/config.json` | configuración (0600) |
 | `/etc/arx/secrets.json` | claves de modelo, token del bot, claves locales (0600); la clave del autenticador de una cuenta y, con la autoprotección puesta, las claves y los tokens de los destinos, solo hasta que los tiene el gate |
-| `/var/lib/arx/gate-totp.json` | las claves del autenticador de las cuentas, del gate (0600; con el LSM bpf, solo lo abre el gate; cifrado con una llave sellada por el TPM donde lo hay) |
+| `/var/lib/arx/gate-totp.json` | las claves del autenticador de las cuentas, del gate (0600; con los programas de Arx en el núcleo, solo lo abre el gate; cifrado con una llave sellada por el TPM donde lo hay) |
 | `/sys/fs/bpf/arx-sec-*` | la guarda de ese fichero en el núcleo, fijada (se va al reiniciar, al apagar la autoprotección o al quitar Arx) |
 | `/var/lib/arx/baseline.json` | la línea base |
 | `/var/lib/arx/incidents.jsonl` | todos los incidentes, un JSON por línea |

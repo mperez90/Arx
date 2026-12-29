@@ -3725,6 +3725,8 @@ def bpf_env(proc_sys: str = "/proc/sys", security: str = "/sys/kernel/security",
     for k in ("lockdown", "lsm"):
         with contextlib.suppress(OSError):
             out[k] = textread(os.path.join(security, k)).strip()
+    from arx.modules import hookmode
+    out["hooks"] = hookmode.known()
     with contextlib.suppress(OSError, ValueError):
         out["memlock"] = list(resource.getrlimit(resource.RLIMIT_MEMLOCK))
     rel = None
@@ -4195,8 +4197,9 @@ def _gate_bpf_fds(g) -> list[int]:
 
 def _still_now(g) -> dict:
     """Lo que mantiene parado lo que Arx paró: por qué camino del núcleo, qué no cubre aquí y cuántas veces negó."""
+    from arx.modules import hookmode
     s = getattr(getattr(g, "still", None), "still", None)
-    return {"on": s is not None, "why": getattr(g, "still_why", None), "how": ("lsm" if s.lsm else "fmod_ret") if s else None,
+    return {"on": s is not None, "why": getattr(g, "still_why", None), "how": hookmode.mode() if s else None,
             "missing": list(s.missing) if s else [], "told": s.told if s else None, "denied": getattr(g, "still_denied", 0)}
 
 

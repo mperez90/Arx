@@ -9,13 +9,15 @@ from unittest import mock  # noqa: E402
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
-from arx.modules import hardening  # noqa: E402
+from arx.modules import hardening, hookmode  # noqa: E402
 
 
 def _items(files: dict[str, str]) -> dict[str, dict]:
+    """Con lo que dice este arranque, en un núcleo que no admite los programas de otra forma que por la lista."""
     def read(path):
         return files.get(path)
-    with mock.patch.object(hardening, "_read", side_effect=read):
+    with mock.patch.object(hardening, "_read", side_effect=read), \
+            mock.patch.object(hookmode, "decides", lambda: False), mock.patch.object(hookmode, "unasked", lambda: False):
         return {i["id"]: i for i in hardening._sysctls()}
 
 

@@ -2433,7 +2433,7 @@ def mode_text(st: dict | None = None) -> str:
     text = f"{text} ({why})" if text and why else text
     hook = st.get("ptrace_hook") if isinstance(st.get("ptrace_hook"), dict) else {}
     if text and hook and not hook.get("on"):
-        text += " · " + (tr("without the bpf LSM active, a change to smbd between two sweeps is not seen ({why})",
+        text += " · " + (tr("without its program in the kernel, a change to smbd between two sweeps is not seen ({why})",
                             why=str(hook.get("detail") or hook.get("why") or "?")[:160]))
     if isinstance(st.get("trust_ms"), (int, float)) and text:
         text += " · " + tr("checking the main smbd takes {ms} ms per sweep", ms=st["trust_ms"])

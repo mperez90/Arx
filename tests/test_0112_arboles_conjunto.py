@@ -26,7 +26,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 sys.path.insert(0, os.path.dirname(__file__))
 
 from arx import config, obstime  # noqa: E402
-from arx.modules import bpflsm, coreguard, selfprotect, treeops  # noqa: E402
+from arx.modules import bpflsm, coreguard, hookmode, selfprotect, treeops  # noqa: E402
 from arx.modules.bpflsm import assemble, exit_, ldx_dw, mov_imm, mov_reg  # noqa: E402
 from test_0112_pinroot import VM, _step  # noqa: E402
 
@@ -604,6 +604,7 @@ class TheMapsOfTheTreesInTheSet(_Maps, unittest.TestCase):
                 mock.patch.object(bpflsm, "map_info", lambda fd: {"id": fd}), \
                 mock.patch.object(bpflsm, "sec_offsets", lambda btf: off), \
                 mock.patch.object(bpflsm, "BTF", lambda raw: None), \
+                mock.patch.object(hookmode, "mode", lambda: hookmode.LSM), \
                 mock.patch("builtins.open", mock.mock_open(read_data=b"")), \
                 mock.patch.object(bpflsm, "seed_tries", lambda fd: None), \
                 mock.patch.object(bpflsm, "prog_load", load), \
@@ -742,6 +743,7 @@ class RegisteredBeforeItHooks(unittest.TestCase):
                 mock.patch.object(bpflsm, "map_info", lambda fd: {"id": fd}), \
                 mock.patch.object(bpflsm, "sec_offsets", lambda btf: off), \
                 mock.patch.object(bpflsm, "BTF", lambda raw: None), \
+                mock.patch.object(hookmode, "mode", lambda: hookmode.LSM), \
                 mock.patch("builtins.open", mock.mock_open(read_data=b"")), \
                 mock.patch.object(bpflsm, "seed_tries", lambda fd: None), \
                 mock.patch.object(bpflsm, "SEC_PROGRAMS", programs), \

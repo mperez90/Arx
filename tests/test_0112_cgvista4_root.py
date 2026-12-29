@@ -34,16 +34,13 @@ HYBRID = os.path.isfile("/sys/fs/cgroup/unified/cgroup.procs")
 CG = "/sys/fs/cgroup/unified" if HYBRID else "/sys/fs/cgroup"
 
 
-def _lsm_bpf() -> bool:
-    try:
-        with open("/sys/kernel/security/lsm", encoding="ascii") as f:
-            return "bpf" in f.read().split(",")
-    except OSError:
-        return False
+def _decides() -> bool:
+    from arx.modules import hookmode
+    return hookmode.decides()
 
 
 REAL = sys.platform.startswith("linux") and hasattr(os, "geteuid") and os.geteuid() == 0 and \
-    os.path.isdir("/run/systemd/system") and _lsm_bpf() and os.environ.get("ARX_TESTS_AS_ROOT") == "1"
+    os.path.isdir("/run/systemd/system") and _decides() and os.environ.get("ARX_TESTS_AS_ROOT") == "1"
 
 
 def say(*parts) -> None:

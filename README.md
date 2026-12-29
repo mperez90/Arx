@@ -88,7 +88,7 @@ shown above. Both only need Docker.
 | Program running only from memory (`memfd`) or from a deleted file; `ptrace` on another process | Critical; keeps a copy and suspends it | Lab, VM |
 | Webshell: a new script the web server writes into its own document root | Moves it to quarantine; with a webshell signature it is critical | Lab |
 | Cryptominer by name or command line | Suspends it; CPU alone from a packaged program is never treated as one | Lab, VM |
-| Ransomware: one process rewriting many of your data files with encrypted content | Bait files the kernel watches, and where the bpf LSM is active a kernel brake: the encryptor cannot write a byte more (lab, ext4: no document lost, even when an accomplice resumes it; XFS: 1 to 6 before the stop). Elsewhere it is frozen within about 2 seconds of the first burst (lab: 249 of 300 files intact). **♻ Recover** brings back what it encrypted from the hourly version (btrfs, ZFS or LVM-thin snapshots, or protected copies): 240 of 240 files in the lab | VM, cloud servers |
+| Ransomware: one process rewriting many of your data files with encrypted content | Bait files the kernel watches, and a kernel brake: the encryptor cannot write a byte more (lab, ext4: no document lost, even when an accomplice resumes it; XFS: 1 to 6 before the stop). Where the kernel has no room for that brake it is frozen within about 2 seconds of the first burst (lab: 249 of 300 files intact). **♻ Recover** brings back what it encrypted from the hourly version (btrfs, ZFS or LVM-thin snapshots, or protected copies): 240 of 240 files in the lab | VM, cloud servers |
 | A service sending out five times more than it learned, for 10 minutes | Limits that service's outbound rate for an hour (it keeps working, slowly) and tells you | VM |
 | A container running a program that wasn't in its image (drift) | Reported; from a temporary directory or a known miner it is critical and the container is frozen, like `docker pause` | Lab |
 | A signed update whose install script plants an SSH key | Confines the service: it keeps serving, without network. The key raises its own critical alert | VM |
@@ -112,7 +112,7 @@ shown above. Both only need Docker.
 | A package repository added or changed to skip signature checks (`gpgcheck=0`, `trusted=yes`) | Critical alert | VM |
 | A known vulnerability in an installed package that is exploited in the wild (CISA KEV) or likely (EPSS) and serves something on the network | `arx vulns`: compared locally with OSV (Ubuntu: its OVAL) for your release, nothing sent. Critical or high alert, and **Update** (your word) from your distribution's repository when the fix is there, checking the service and going back if it fails | Cloud servers |
 | Someone stops Arx, edits its unit, freezes it or rewrites its incident log | Alert through your channels; a witness on another host notices silence and a broken log chain | VM |
-| Root tries to kill, stop, trace or freeze Arx (`kill -9`, `systemctl stop`/`kill`, `cgroup.kill`, `ptrace`) or remove its package | With `arx protect on`: refused (in the kernel where the `bpf` LSM is active), Arx keeps its pid, and each attempt is a critical alert naming who tried. Only an authorized Arx account opens it | Cloud servers |
+| Root tries to kill, stop, trace or freeze Arx (`kill -9`, `systemctl stop`/`kill`, `cgroup.kill`, `ptrace`) or remove its package | With `arx protect on`: refused (in the kernel), Arx keeps its pid, and each attempt is a critical alert naming who tried. Only an authorized Arx account opens it | Cloud servers |
 | Decoy (canary) file read | High-severity alert | Lab |
 | Rootkits and malware with root: what the kernel announces, what `/proc` says, what the disk blocks say and what the kernel's own memory says, compared against each other; `arx verify-disk` checks the disk from outside the server | Critical alert naming what is hidden and where | Lab, VM |
 
@@ -272,7 +272,7 @@ worst to the free tier.
   AlmaLinux, Fedora, Amazon Linux 2023), and signed APT and dnf repositories. Tested on Ubuntu 22.04 and 24.04,
   Debian 13 and Rocky Linux 9. EL8 is not supported.
 - **systemd, cgroup v2 and nftables** for the full response. Run Arx on the host itself.
-- **The `bpf` LSM** for what the kernel itself refuses (Debian 13 and Rocky 9 ship with it; on Ubuntu, add it at boot).
+- **eBPF with BTF** for what the kernel itself refuses: Debian 12 and 13, Ubuntu 22.04 and 24.04 and Rocky 9 ship with it, and there is nothing to add at boot (on arm64, Linux 6.4 or later).
 
 `sudo arx doctor` checks all of it and gives the one command that fixes what is missing.
 

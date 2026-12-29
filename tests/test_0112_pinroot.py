@@ -25,7 +25,7 @@ from unittest import mock  # noqa: E402
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 sys.path.insert(0, os.path.dirname(__file__))
 
-from arx.modules import bpflsm, selfprotect  # noqa: E402
+from arx.modules import bpflsm, hookmode, selfprotect  # noqa: E402
 from test_0112_setlinks import ByteVM  # noqa: E402
 
 OFF = {"group_leader": 400, "start": 500, "map_id": 9, "i_ino": 64, "i_sb": 40, "s_dev": 16, "d_inode": 48,
@@ -205,10 +205,11 @@ class ANameOfTheSetsInBpffs(_Kernel, unittest.TestCase):
         for args in ((0, 1), (1, 2), (2, 3)):
             self.assertEqual(self.make(self.OUTSIDER, args=args), "deny", args)
             self.assertEqual(self.make(self.GATE, args=args), "allow", args)
-        layout = {b(OFF, MAPS): h for h, _l, b, _n in bpflsm.SEC_PROGRAMS if h in bpflsm.ROOT_NAME_HOOKS}
-        self.assertEqual(len(layout), 3, "mkdir, symlink y create con (dir, dentry); link y el destino de rename")
-        self.assertEqual(bpflsm.sec_link_program(OFF, MAPS), bpflsm.sec_name_program(OFF, MAPS, 1, 2))
-        self.assertEqual(bpflsm.sec_renin_program(OFF, MAPS), bpflsm.sec_name_program(OFF, MAPS, 2, 3))
+        with mock.patch.object(hookmode, "mode", lambda: hookmode.LSM):     # en la función, renin mira los dos lados
+            layout = {b(OFF, MAPS): h for h, _l, b, _n in bpflsm.SEC_PROGRAMS if h in bpflsm.ROOT_NAME_HOOKS}
+            self.assertEqual(len(layout), 3, "mkdir, symlink y create con (dir, dentry); link y el destino de rename")
+            self.assertEqual(bpflsm.sec_link_program(OFF, MAPS), bpflsm.sec_name_program(OFF, MAPS, 1, 2))
+            self.assertEqual(bpflsm.sec_renin_program(OFF, MAPS), bpflsm.sec_name_program(OFF, MAPS, 2, 3))
         for h in ("mkdir", "symlink", "create"):
             b = [p[2] for p in bpflsm.SEC_PROGRAMS if p[0] == h][0]
             self.assertEqual(b(OFF, MAPS), bpflsm.sec_name_program(OFF, MAPS, 0, 1), h)
@@ -445,6 +446,8 @@ class TheSchemaMovesWithTheSetPrograms(unittest.TestCase):
               10: "34544dfa341140a7", 11: "94af0d3c0d609cf5", 12: "848e9b6f1d20d3a1",
               13: "4e45782c0c432b50", 14: "202d0f3572c2b777",
               15: "6280abd72be17a8e", 16: "3be9b9fcd097d299", 17: "64d6888d9c03f483", 18: "91253199199e4a48"}
+    # los mismos, como van en un núcleo sin bpf en lsm= (hookmode)
+    PRINTS_FMODRET = {18: "9e5c543a4357b1f4"}
     OFF = {"group_leader": 1, "start": 2, "f_inode": 3, "i_ino": 4, "i_sb": 5, "s_dev": 6, "d_inode": 7, "mnt_sb": 8,
            "map_id": 9, "i_generation": 10, "tgid": 11, "pid": 12, "s_magic": 13, "d_name": 14, "qstr_name": 15,
            "p_dentry": 16, "d_parent": 17, "p_type": 18, "p_len": 19, "p_insns": 20, "p_aux": 21, "a_id": 22, "a_dst": 23,
@@ -460,7 +463,11 @@ class TheSchemaMovesWithTheSetPrograms(unittest.TestCase):
            "reasons": {"LOCKDOWN_KCORE": 20, "LOCKDOWN_DEV_MEM": 2, "LOCKDOWN_MODULE_SIGNATURE": 1, "LOCKDOWN_KPROBES": 22,
                        "LOCKDOWN_HIBERNATION": 5, "LOCKDOWN_BPF_READ_KERNEL": 23, "LOCKDOWN_BPF_WRITE_USER": 16}}
 
-    def fingerprint(self):
+    def fingerprint(self, mode):
+        with mock.patch.object(hookmode, "mode", lambda: mode):
+            return self._fingerprint()
+
+    def _fingerprint(self):
         import hashlib
         m = {n: 3 + i for i, n in enumerate(bpflsm.SEC_MAP_SPECS)}
         h = hashlib.sha256()
@@ -473,10 +480,12 @@ class TheSchemaMovesWithTheSetPrograms(unittest.TestCase):
         return h.hexdigest()[:16]
 
     def test_the_programs_and_maps_change_only_with_the_schema(self):
-        self.assertIn(bpflsm.SET_SCHEMA, self.PRINTS, "un esquema nuevo: su huella aquí")
-        self.assertEqual(self.fingerprint(), self.PRINTS[bpflsm.SET_SCHEMA],
-                         "los programas o los mapas del conjunto cambiaron: sube SET_SCHEMA (la release + 1), pon los "
-                         "de antes en bpflsm_hist y la huella nueva aquí")
+        for mode, prints in ((hookmode.LSM, self.PRINTS), (hookmode.FMODRET, self.PRINTS_FMODRET)):
+            with self.subTest(mode=mode):
+                self.assertIn(bpflsm.SET_SCHEMA, prints, "un esquema nuevo: su huella aquí")
+                self.assertEqual(self.fingerprint(mode), prints[bpflsm.SET_SCHEMA],
+                                 "los programas o los mapas del conjunto cambiaron: sube SET_SCHEMA (la release + 1), "
+                                 "pon los de antes en bpflsm_hist y la huella nueva aquí")
 
     def test_pinroot_is_this_schema(self):
         self.assertLessEqual(bpflsm.ROOT_SCHEMA, bpflsm.SET_SCHEMA)

@@ -6,9 +6,11 @@ os.environ["ARX_LANG"] = "es"
 
 import base64  # noqa: E402
 import collections  # noqa: E402
+import contextlib  # noqa: E402
 import errno  # noqa: E402
 import fcntl  # noqa: E402
 import gzip  # noqa: E402
+import io  # noqa: E402
 import json  # noqa: E402
 import shutil  # noqa: E402
 import signal  # noqa: E402
@@ -160,6 +162,21 @@ class WhatTheGateSays(_Gate):
         self.assertEqual((answer, self.g.first.marked, self.g.first.known),
                          (r.WATCH_LOSS, [str(self.d / "c.pdf")], [str(self.d / "b.pdf")]))
         self.assertEqual(self.found, [])                       # uno solo no prueba nada
+
+    def test_what_was_not_done_is_told_and_changes_nothing_else(self):
+        for n in "abc":
+            self.write(f"{n}.pdf", PDF)
+            self.step(f"{n}.pdf", asks=n == "c")
+        before = (dict(self.g.counts), len(self.answers), [len(f) for f in self.g.files.values()])
+        ino = (self.d / "c.pdf").stat().st_ino
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            for _ in range(3):
+                self.g.record(r.HEAD.pack(r.KIND_BURST, r.UNLINK | r.REFUSES, 9, 50, 0, 0, ino, 0, 0, 0, 0, b"").ljust(r.RECORD, b"\0"))
+        self.assertEqual((dict(self.g.counts), len(self.answers), [len(f) for f in self.g.files.values()]),
+                         ({**before[0], "refused": 3}, *before[1:]))
+        self.assertEqual(out.getvalue().count("\n"), 1)                                 # una vez por rato
+        self.assertIn(str(self.d / "c.pdf"), out.getvalue())
+        self.assertIn("io_uring", out.getvalue())
 
     def test_two_destroyed_are_told_once(self):
         for n in "abcd":
@@ -883,7 +900,7 @@ class WhatThisKernelHas(unittest.TestCase):
         with mock.patch.object(r.b, "kernel_btf"), \
                 mock.patch.object(r, "offsets", return_value=off), mock.patch.object(r.b, "map_create", return_value=40), \
                 mock.patch.object(r.b, "map_update"), mock.patch.object(r.bpfring, "Ring", return_value=mock.Mock(fd=41, lost_fd=42)), \
-                mock.patch.object(r, "program", lambda h, o, f, c: b"whole" if c else b"less"), \
+                mock.patch.object(r, "program", lambda h, o, f, c, **_: b"whole" if c else b"less"), \
                 mock.patch.object(r.b, "prog_load", load), mock.patch.object(r.b, "attach", return_value=60), \
                 mock.patch.object(r.Burst, "close"):
             r.Burst(gate=1)

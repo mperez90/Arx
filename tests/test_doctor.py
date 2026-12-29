@@ -28,7 +28,7 @@ from arx.modules import doctor as _doctor  # noqa: E402
 DEFAULT_BUDGET_S = _doctor.BUDGET_S
 NOW = datetime(2026, 11, 16, 12, 0, 0, tzinfo=timezone.utc)
 BOOT = NOW.timestamp() - 100000.0
-IDS = ["version", "service", "gate_pin", "gate_secrets",
+IDS = ["version", "service", "kernel_hooks", "gate_pin", "gate_secrets",
        "dest_keys",       # 0.1.3: quién guarda los secretos de destino y si falta alguno
        "peer_identity",   # 0.1.2 · V1 (peerid): si el gate puede saber quién tiene el otro extremo de cada conexión
        "exec_watch", "file_watch", "vitals", "auditd", "maintenance", "baseline", "self", "model",

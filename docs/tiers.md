@@ -14,14 +14,14 @@ intended, not what you can buy now. Every paid ✅ must exist and be tested befo
 | Tier 0/1 response (automatic and reversible), with `arx undo` | ✅ | ✅ | ✅ |
 | Tier 2 response (a person with an account: their key and one-time code) | ✅ | ✅ | ✅ |
 | Personal accounts: superadmin, admins and subadmins with permission groups; mandatory authenticator; 12 recovery words; every action logged by account | ✅ | ✅ | ✅ |
-| Self-protection: stop, kill, trace and freeze refused without an account (in the kernel where the bpf LSM is active) | ✅ | ✅ | ✅ |
+| Self-protection: stop, kill, trace and freeze refused without an account (in the kernel on Debian, Ubuntu and RHEL 9) | ✅ | ✅ | ✅ |
 | `arx remote`, `arx config`, `arx pause` | ✅ | ✅ | ✅ |
 | Debian/Ubuntu and RHEL family (RHEL, Rocky, Alma, Fedora, Amazon Linux), signed APT and dnf repositories | ✅ | ✅ | ✅ |
 | Containers: identified per runtime, judged against their image, drift, frozen without leaving them | ✅ | ✅ | ✅ |
 | Malicious execution: reverse shells in any language, memory-only programs, `ptrace`, webshells, miners | ✅ | ✅ | ✅ |
 | Intruder tools by name and command line: tunnels, scanners, brute forcers, privilege-escalation kits, credential stealers, implants, log wipers | ✅ | ✅ | ✅ |
 | Intrusion confirmed per account by deterministic signals and contained at once, without waiting for anyone | ✅ | ✅ | ✅ |
-| Ransomware: bait files the kernel watches, a kernel brake where the bpf LSM is active, mass encryption of your data stopped in seconds | ✅ | ✅ | ✅ |
+| Ransomware: bait files the kernel watches, a kernel brake, mass encryption of your data stopped in seconds | ✅ | ✅ | ✅ |
 | Rootkits: the kernel, `/proc`, the disk blocks and the kernel's own memory compared against each other; `arx verify-disk` from outside the server | ✅ | ✅ | ✅ |
 | Network in real time: new listeners, new outbound connections per service, exfiltration by volume | ✅ | ✅ | ✅ |
 | Authentication beyond SSH: sudo/su, web, FTP, Samba, PostgreSQL; guessed credentials | ✅ | ✅ | ✅ |

@@ -839,9 +839,10 @@ def memfd_shield(status: dict | None = None, lsms=None) -> str | None:
     está cargado (o el gate no contesta); None, sin LSM bpf. `status`: el del gate (si no, se le pregunta); `lsms`: los
     LSM activos."""
     if lsms is None:
-        from arx.modules import bpflsm
-        lsms = bpflsm.lsm_list()
-    if "bpf" not in lsms:
+        from arx.modules import hookmode
+        if not hookmode.decides() and not hookmode.unasked():
+            return None
+    elif "bpf" not in lsms:
         return None
     if status is None:
         try:

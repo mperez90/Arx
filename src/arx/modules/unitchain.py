@@ -26,7 +26,7 @@ from __future__ import annotations
 import struct
 
 from arx.modules import bpflsm as b
-from arx.modules import bpfring
+from arx.modules import bpfring, hookmode
 from arx.modules.execscript import CHAIN, HELPER_READ_STR, LRU_HASH, MARK, NOEXIST, _drop, _look, _put
 
 # ── lo apuntado de cada proceso (`homes`) ──
@@ -57,6 +57,7 @@ NODE_VALUE = 3072                  # un nudo:
 N_PARENT, N_LAUNCHER, N_TGID, N_FLAGS, N_BIRTH = 0, 8, 16, 20, 24
 N_FILE, N_CT, N_SCRIPT, N_SCT, N_BOX, N_HOME, N_BY = 32, 48, 64, 80, 96, 104, 112      # N_BY: el programa que lo lanzó (16)
 N_NAME, N_INTERP, N_ARGC, N_ENVC, N_ARGS, N_ENV = 128, 368, 488, 492, 496, 1024
+STEPS_UP = 64                      # carpetas y montajes que se suben para componer una ruta
 NAME_MAX, INTERP_MAX, ARGS_MAX, ENV_MAX = N_INTERP - N_NAME, N_ARGC - N_INTERP, N_ENV - N_ARGS, NODE_VALUE - N_ENV
 # lo lanzó systemd; desde un guion comprobado; es un guion (#!); su intérprete es otro guion; una biblioteca; el primero en
 # esa caja; de la cadena del que la abrió (H_INIT)
@@ -111,6 +112,10 @@ def offsets(btf: b.BTF) -> dict | None:
            "f_mode": m("file", "f_mode"), "f_path": m("file", "f_path"), "path_dentry": m("path", "dentry"),
            "d_inode": m("dentry", "d_inode"), "d_name": m("dentry", "d_name"), "qstr_name": m("qstr", "name"),
            **kshield._ctime(btf)}
+    if not hookmode.sleepable():                   # ahí bpf_d_path no se admite en mmap_file: la ruta se compone aquí
+        out |= {"d_parent": m("dentry", "d_parent"), "path_mnt": m("path", "mnt"), "task_fs": m("task_struct", "fs"),
+                "fs_root": m("fs_struct", "root"), "mnt_root": m("vfsmount", "mnt_root"), "mount_mnt": m("mount", "mnt"),
+                "mnt_parent": m("mount", "mnt_parent"), "mnt_mountpoint": m("mount", "mnt_mountpoint")}
     hooks: dict = {}
     for name, want in (("bprm_check_security", ()), ("mmap_file", ("file", "prot")), ("file_open", ("file",)),
                        ("inode_setattr", ("dentry",)), ("ptrace_access_check", ("child", "mode")), ("bpf", ("cmd",)),
@@ -122,7 +127,7 @@ def offsets(btf: b.BTF) -> dict | None:
         hooks[name] = {"id": fid, **{w: 8 * params.index(w) for w in want}}
     lockdown = kshield.enum_values(btf, "lockdown_reason")
     out["reads"] = [lockdown[n] for n in ("LOCKDOWN_KCORE", "LOCKDOWN_DEV_MEM") if n in lockdown]
-    return None if any(v is None for v in out.values()) else {**out, "hooks": hooks}
+    return None if any(v is None for v in out.values()) else {**out, "hooks": hooks, **hookmode.map_offsets(btf)}
 
 
 # ── trozos ──
@@ -373,20 +378,55 @@ def _mine(off: dict, fds: dict, key: int, age: int) -> list:
             b.ldx_dw(1, 9, BIRTH), *kshield._birth_ne(age, "out", "m")]
 
 
+def _climbed(off: dict) -> list:
+    """La ruta del fichero de r7 vista por quien lo carga, en trozos desde el final, donde un programa llevaría su entorno
+    (N_ENV, y en N_ENVC cuánto): del nombre a la raíz del proceso, pasando de un montaje al que lo contiene. Si no cabe o no
+    se llega, 0. Lo que va escrito se lleva en el propio nudo: así el verificador ve iguales todas las vueltas. r8 = el nudo. Gasta r6, r7 y los sitios de la pila que el nudo ya copió."""
+    from arx.modules import kshield
+    pr, rootm, rootd, n, tmp = kshield._pr, KEY, KEY + 8, CT, SCRIPT
+    near = lambda reg, at: [b.st_dw(10, tmp, 0), *pr(tmp, 8, reg, at), b.ldx_dw(1, 10, tmp)]      # noqa: E731
+    return [
+        b.call(b.HELPER_CURRENT_TASK_BTF), ("jeq_imm", 0, 0, "named"), b.mov_reg(6, 0), *near(6, off["task_fs"]),
+        ("jeq_imm", 1, 0, "named"), b.mov_reg(6, 1), *near(6, off["fs_root"] + off["path_mnt"]), b.stx_dw(10, 1, rootm),
+        *near(6, off["fs_root"] + off["path_dentry"]), b.stx_dw(10, 1, rootd),
+        *near(7, off["f_path"] + off["path_dentry"]), b.mov_reg(6, 1),
+        *near(7, off["f_path"] + off["path_mnt"]), b.mov_reg(7, 1), b.st_dw(10, n, 0),
+        "climb", b.ldx_dw(1, 10, n), b.add_imm(1, 1), b.stx_dw(10, 1, n), ("jgt_imm", 1, STEPS_UP, "lost"),
+        b.ldx_dw(1, 10, rootd), ("jne_reg", 1, 6, "under"), b.ldx_dw(1, 10, rootm), ("jeq_reg", 1, 7, "top"),
+        "under", *near(7, off["mnt_root"]), ("jne_reg", 1, 6, "inside"),
+        b.add_imm(7, -off["mount_mnt"]), *near(7, off["mnt_mountpoint"]), b.mov_reg(6, 1), *near(7, off["mnt_parent"]),
+        ("jeq_reg", 1, 7, "top"), b.mov_reg(7, 1), b.add_imm(7, off["mount_mnt"]), ("ja", "climb"),
+        "inside", *near(6, off["d_name"] + off["qstr_name"]), b.mov_reg(3, 1),
+        b.ldx_w(2, 8, N_ENVC), ("jgt_imm", 2, ENV_MAX - 256, "lost"),
+        b.mov_reg(1, 8), b.add_imm(1, N_ENV), b.add_reg(1, 2), b.mov_imm(2, 256), b.call(HELPER_READ_STR),
+        ("jgt_imm", 0, 256, "lost"), b.ldx_w(1, 8, N_ENVC), b.add_reg(1, 0), b.stx_w(8, 1, N_ENVC),
+        *near(6, off["d_parent"]), ("jeq_reg", 1, 6, "lost"), b.mov_reg(6, 1), ("ja", "climb"),
+        "lost", b.st_w(8, N_ENVC, 0),
+        "top", "named"]
+
+
 def map_program(off: dict, fds: dict, path: bool = True) -> bytes:
     """mmap_file(file, …, prot, …): un fichero que se carga para ejecutarlo y que aún no está comprobado deja un nudo, con su
-    ruta (`path`: con bpf_d_path; si este núcleo no la da ahí, el nombre). Siempre 0."""
+    ruta (`path`: con bpf_d_path; si este núcleo no la da ahí, el nombre; en un programa que no es del LSM, _climbed).
+    Siempre 0."""
     hook = off["hooks"]["mmap_file"]
-    if path:
+    if not hookmode.sleepable():
+        name = _climbed(off)
+    elif path:
         name = [b.mov_reg(1, 7), b.add_imm(1, off["f_path"]), b.mov_reg(2, 8), b.add_imm(2, N_NAME), b.mov_imm(3, NAME_MAX),
                 b.call(HELPER_D_PATH)]
     else:
         name = [b.ldx_dw(3, 7, off["f_path"] + off["path_dentry"]), ("jeq_imm", 3, 0, "named"),
                 b.ldx_dw(3, 3, off["d_name"] + off["qstr_name"]), b.mov_reg(1, 8), b.add_imm(1, N_NAME),
                 b.mov_imm(2, NAME_MAX), b.call(HELPER_READ_STR), "named"]
+    if hookmode.mode() == hookmode.FMODRET:
+        asked = [b.mov_reg(6, 1), b.ldx_dw(7, 6, hook["file"]), ("jeq_imm", 7, 0, "out"),
+                 *hookmode.map_exec(off, 6, hook["prot"], hook["file"], "out")]
+    else:
+        asked = [b.ldx_dw(7, 1, hook["file"]), b.ldx_dw(2, 1, hook["prot"]), ("jeq_imm", 7, 0, "out"),
+                 ("jset_imm", 2, PROT_EXEC, "exec"), ("ja", "out")]
     return b.assemble([
-        b.ldx_dw(7, 1, hook["file"]), b.ldx_dw(2, 1, hook["prot"]), ("jeq_imm", 7, 0, "out"),
-        ("jset_imm", 2, PROT_EXEC, "exec"), ("ja", "out"),
+        *asked,
         "exec", b.st_dw(10, FL, F_LIB), *_mine(off, fds, TGID, AGE),
         b.ldx_dw(6, 7, off["f_inode"]), ("jeq_imm", 6, 0, "out"),
         b.call(b.HELPER_CURRENT_TASK_BTF), ("jeq_imm", 0, 0, "out"),              # su propio programa: lo dice el exec
@@ -575,8 +615,10 @@ def node(raw: bytes) -> dict:
     def words(at: int, n: int) -> list[str]:
         text = raw[at:at + n]
         return [os.fsdecode(a) for a in (text[:-1] if text.endswith(b"\0") else text).split(b"\0")] if text else []
+    env, name = words(N_ENV, min(much, ENV_MAX)), os.fsdecode(raw[N_NAME:N_INTERP].split(b"\0", 1)[0])
+    if flags & F_LIB and env:                      # lo que cargó otro no tiene entorno: es su ruta, del final al principio
+        env, much, name = [], 0, "/" + "/".join(reversed(env))
     return {"parent": parent, "launcher": launcher, "tgid": tgid, "flags": flags, "birth": birth, "box": box, "home": home, "by": by,
             **{n: v if v["ino"] else None for n, v in got.items()}, "argv": words(N_ARGS, min(size, ARGS_MAX)), "cut": size > ARGS_MAX,
-            "env": words(N_ENV, min(much, ENV_MAX)), "env_cut": much > ENV_MAX,
-            "name": os.fsdecode(raw[N_NAME:N_INTERP].split(b"\0", 1)[0]),
+            "env": env, "env_cut": much > ENV_MAX, "name": name,
             "interp": os.fsdecode(raw[N_INTERP:N_ARGC].split(b"\0", 1)[0])}

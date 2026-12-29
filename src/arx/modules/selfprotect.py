@@ -10029,6 +10029,10 @@ class Keeper:
                     vitals.swallowed("selfprotect.Keeper._readers_loop", _err)
                 time.sleep(READERS_AGAIN_S)
 
+    def _hooks(self) -> str | None:
+        from arx.modules import hookmode
+        return hookmode.known()
+
     def _sg_status(self) -> dict:
         """Para arx protect status y arx doctor: sin los programas LSM, qué sigue en vigor y qué no; si no cargó, cuándo
         se vuelve a intentar."""
@@ -13457,6 +13461,7 @@ class Keeper:
                     reply = {"ok": False, "why": "unknown" if down is None else "not_shutting_down"}
         else:
             reply = {"ok": True, "loaded": self.sg is not None, "why": self.why, "tpm_half": self._half_said(), "boot": bootclock.said(self),
+                     "hooks": self._hooks(),
                      "program": self.__dict__.get("program"),
                      "why_code": getattr(self, "why_code", None), "shutdown": self.shutdown,
                      **self._sg_status(),
@@ -20682,11 +20687,12 @@ def stop_refused(units=None) -> tuple[bool | None, list[str]]:
 def status(cfg: dict | None) -> dict:
     """Para `arx protect` y `arx doctor`. `stop_refused`: lo que systemd tiene en vigor para arx.service (True, False o
     None si no contestó); `dropin`, que su fichero esté."""
-    from arx.modules import bpflsm
+    from arx.modules import bpflsm, hookmode
     st = gate_status() or {}
     ok, why = bpflsm.available()
     return {"enabled": settings(cfg)["enabled"], "dropin": os.path.exists(DROPIN),
             "stop_refused": stop_refused(["arx.service"])[0], "kernel": bool(st.get("loaded")),
+            "hooks": st.get("hooks") if st.get("hooks") in (hookmode.LSM, hookmode.FMODRET) else None,
             "kernel_why": st.get("why") or (None if ok else why), "gate": bool(st),
             "unlocked_until": st.get("unlocked_until") or 0,
             # gate-vuelve: sin los programas LSM, qué sigue en vigor y qué no
@@ -22964,6 +22970,9 @@ def run(args) -> int:
         print(tr("  systemctl stop {v}", v=_stop_text(st)))
         print(tr("  kernel         {v}", v=tr("bpf-lsm: nobody outside Arx can kill or trace it") if st["kernel"] else
                  tr("not active: {why}", why=st["kernel_why"] or tr("the gate is not running"))))
+        if st["kernel"] and st.get("hooks"):
+            from arx.modules import hookmode
+            print(tr("  its programs   {v}", v=hookmode.text(st["hooks"])))
         if not st["kernel"] and st.get("missing"):      # gate-vuelve: lo que sigue y lo que no
             print(tr("  not covered    {what}", what="; ".join(st["missing"])))
             print(tr("  in force       {what}", what="; ".join(st.get("kept") or [])))
@@ -23015,7 +23024,7 @@ def run(args) -> int:
                 print(tr("  code secrets   only the gate opens them while it runs (mount bpffs at /sys/fs/bpf to keep them "
                          "guarded when it stops)"))
             else:
-                print(tr("  code secrets   in the gate's file (the kernel guard needs the bpf LSM:  arx doctor)"))
+                print(tr("  code secrets   in the gate's file (they are not guarded in the kernel here:  arx doctor)"))
             if st["enabled"]:
                 if gst.get("totp_sealed"):
                     print(tr("  on disk        encrypted with a key sealed by the TPM"))

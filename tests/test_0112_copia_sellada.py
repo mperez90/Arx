@@ -24,10 +24,12 @@ from test_0112_lim_kernel import OFF  # noqa: E402
 
 COPIES, BEAT, RING, STATE, EXEMPT, HASHES, ANON = 40, 41, 42, 43, 44, 45, 46
 FDS = {"copies": COPIES, "copies_beat": BEAT, "copies_ring": RING, "state": STATE, "exempt": EXEMPT, "hashes": HASHES}
-BPRM, FILE, INODE, SB, PARENT, MM, EXEFILE, EXEINODE, EXESB, DENTRY = (0x30000 + 0x4000 * n for n in range(10))
+BPRM, FILE, INODE, SB, PARENT, MM, EXEFILE, EXEINODE, EXESB, DENTRY, SIGNAL = (0x30000 + 0x4000 * n for n in range(11))
 S = 1_000_000_000
 POLICY, RUNTIME = 7, struct.pack("<QIIQ", 900, 5, 11, 22)       # la clave del runtime: inodo, dispositivo, ctime
 RESTART = -kshield.ERESTARTNOINTR
+MINE, ALL = _bpfvm.TASK + OFF["pending"] + OFF["sig"], SIGNAL + OFF["shared"] + OFF["sig"]    # lo pendiente: del hilo y del proceso
+STOPS = sum(1 << n - 1 for n in (kshield.SIGSTOP, *kshield.SOFT_STOPS))
 
 
 class Vm(_bpfvm.VM):
@@ -36,7 +38,7 @@ class Vm(_bpfvm.VM):
     def __init__(self, *a, **kw):
         super().__init__(*a, **kw)
         self.asked, self.signals, self.stored, self.room, self.ring_ok, self.signal_ok = [], [], {}, True, True, True
-        self.hash, self.lost = -95, None
+        self.hash, self.lost, self.comes = -95, None, None
 
     def _call(self, fn, r):
         if fn == 5:
@@ -55,12 +57,31 @@ class Vm(_bpfvm.VM):
                 return -11
             self.asked.append((r[1], self.get(r[2], r[3]), r[4]))
             return 0
-        if fn == kshield.HELPER_SEND_SIGNAL:
+        if fn in (kshield.HELPER_SEND_SIGNAL, kshield.HELPER_SEND_SIGNAL_THREAD):
             self.signals.append(r[1])
-            return 0 if self.signal_ok and r[1] != self.lost else -1
+            if not self.signal_ok or r[1] == self.lost:
+                return -1
+            if r[1] == kshield.SIGCONT:
+                self.resume()
+            else:
+                self.queue(MINE if fn == kshield.HELPER_SEND_SIGNAL_THREAD else ALL, r[1])
+            if self.comes and self.comes[0] == len(self.signals):
+                self.comes[1](self)
+            return 0
         if fn == kshield.HELPER_IMA_FILE_HASH:
             return self.hash
         return super()._call(fn, r)
+
+    def pending(self):
+        return tuple(struct.unpack("<Q", self.get(at, 8))[0] for at in (MINE, ALL))
+
+    def queue(self, at, n):
+        self.put(at, struct.pack("<Q", struct.unpack("<Q", self.get(at, 8))[0] | 1 << n - 1))
+
+    def resume(self):
+        for at, bits in zip((MINE, ALL), self.pending()):
+            self.put(at, struct.pack("<Q", bits & ~STOPS))
+        self.put(SIGNAL + OFF["stopping"], bytes(4))
 
     def noted(self, inode=INODE):
         at = self.stored.get((COPIES, inode))
@@ -100,6 +121,9 @@ def machine(beat_ago=0, exempt=kshield.X_RUNTIME, sealed=sealedcopy.SEALED, nlin
     link(EXEINODE + OFF["ctime_sec"], 22)
     link(EXEINODE + OFF["ctime_nsec"], 11, 4)
     link(EXESB + OFF["s_dev"], 5, 4)
+    link(task + OFF["signal"], SIGNAL)
+    for at, n in ((MINE, 8), (ALL, 8), (SIGNAL + OFF["stopping"], 4), (SIGNAL + OFF["s_flags"], 4)):
+        link(at, 0, n)
     return vm
 
 
@@ -185,7 +209,38 @@ class TheWait(unittest.TestCase):
         vm = machine()
         vm.lost = kshield.SIGCONT                    # la parada no se pudo retirar
         self.assertEqual(vm.run(memexec()), POLICY)
-        self.assertEqual(vm.signals, [kshield.SIGSTOP, kshield.SIGCONT, kshield.SIGKILL])
+        self.assertEqual(vm.signals, [kshield.SIGSTOP, *[kshield.SIGCONT] * 3, kshield.SIGKILL])
+
+    def test_the_stop_someone_else_sent_stays(self):
+        stop, cont, bit = kshield.SIGSTOP, kshield.SIGCONT, kshield.STOP_BIT
+
+        def put(at, value, n=8):
+            return lambda vm: vm.put(at, value.to_bytes(n, "little"))
+        stopping, stopped = SIGNAL + OFF["stopping"], SIGNAL + OFF["s_flags"]
+        for name, before, comes, sent, left in (
+                ("al hilo", put(MINE, bit), None, [], (bit, 0)),
+                ("al proceso", put(ALL, bit), None, [stop], (bit, bit)),
+                ("otro hilo ya lo está parando", put(stopping, 2, 4), None, [stop], (bit, 0)),
+                ("ya parado", put(stopped, kshield.SIGNAL_STOP_STOPPED, 4), None, [stop], (bit, 0)),
+                ("llega en medio", None, (1, lambda vm: vm.queue(ALL, stop)), [stop], (bit, bit)),
+                ("lo reanudan en medio", put(ALL, bit), (1, lambda vm: vm.resume()), [stop, cont], (0, 0))):
+            vm = machine()
+            vm.comes = comes
+            if before:
+                before(vm)
+            self.assertEqual((vm.run(memexec()), vm.signals, vm.pending()), (RESTART, sent, left), name)
+
+    def test_the_stops_that_can_be_blocked_or_handled_are_still_pending(self):
+        for n in kshield.SOFT_STOPS:
+            for at in (MINE, ALL):
+                vm = machine()
+                vm.queue(at, n)
+                self.assertEqual((vm.run(memexec()), vm.signals, vm.pending()),
+                                 (RESTART, [kshield.SIGSTOP, kshield.SIGCONT, n], tuple(1 << n - 1 if at == x else 0 for x in (MINE, ALL))))
+
+    def test_where_that_cannot_be_read_the_policy_is_followed(self):
+        for x in kshield.STOP_FIELDS:
+            self.assertEqual(kshield.copy_verdict({**OFF, x: None}, FDS), [], x)
 
     def test_the_pause_ends_by_itself(self):
         vm = machine()
@@ -254,7 +309,7 @@ class TheMapping(unittest.TestCase):
             vm.heap += 256
             vm.stored[COPIES, INODE] = vm.heap
             vm.note(noted)
-        code = b.assemble([b.ld_map_fd(1, 0), *b_inode(), *kshield._copy_ok(FDS, 8, "allow", "t"), b.mov_imm(0, POLICY),
+        code = b.assemble([b.ld_map_fd(1, 0), *b_inode(), *kshield._copy_ok(OFF, FDS, 8, "allow", "t"), b.mov_imm(0, POLICY),
                            b.exit_(), "allow", b.mov_imm(0, 0), b.exit_()])
         got = vm.run(code)
         self.assertEqual(set(vm.stored), {(COPIES, INODE)} if noted is not None else set())      # mirar no apunta
@@ -294,6 +349,7 @@ def answers(**kw):
     a = sealedcopy.Answers.__new__(sealedcopy.Answers)
     a.shield, a.fds, a.asked, a._thread, a._stop = mock.Mock(exempt={}, _runtime_paths=()), [], 0, None, threading.Event()
     a._ring, a._wake, a.copies_fd, a.beat_fd, a.ring_fd = None, (), 71, 72, 73
+    a._kept = {}
     a.__dict__.update(kw)
     return a
 

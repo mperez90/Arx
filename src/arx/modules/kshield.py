@@ -69,7 +69,7 @@ import weakref
 from arx import memo, runcmd
 from arx.i18n import tr
 from arx.modules import bpflsm as b
-from arx.modules import bpfasks, fusefence, proctrace, rareasks, statsig, unitpowers, vitals
+from arx.modules import bpfasks, fusefence, hookmode, proctrace, rareasks, statsig, unitpowers, vitals
 from arx.textio import textlines
 
 # ── lo que se suma a kguard ───────────────────────────────────────────────────
@@ -135,6 +135,7 @@ HELPER_CURRENT_TASK_BTF = 158
 HELPER_KTIME_BOOT = 125
 HELPER_IMA_FILE_HASH = 193
 HELPER_INODE_STORAGE_GET, HELPER_SEND_SIGNAL, HELPER_RINGBUF_OUTPUT = 145, 109, 130
+HELPER_SEND_SIGNAL_THREAD = 117
 BPF_F_SLEEPABLE = 1 << 4
 BPF_F_NO_PREALLOC = 1
 BPF_PROG_TYPE_RAW_TRACEPOINT = 17
@@ -174,6 +175,10 @@ COPY_ASK = 24                             # lo que se le pregunta: tgid, inodo, 
 COPY_PAUSE_NS, PAUSE_READS, PAUSE_ROUNDS = 250_000, 64, 200
 STEPS = 4096                              # vueltas que da, como mucho, una función llamada por bpf_for_each_map_elem
 ERESTARTNOINTR = 513
+SIGSTOP, SIGKILL, SIGCONT = 19, 9, 18
+STOP_BIT = 1 << SIGSTOP - 1
+SOFT_STOPS = 20, 21, 22                   # SIGTSTP, SIGTTIN y SIGTTOU: se pueden bloquear y atender
+SIGNAL_STOP_STOPPED = 1                   # signal_struct.flags: el proceso entero está parado
 RB_FORCE_WAKEUP = 2
 # 0.1.2: con la autoprotección puesta, la memoria del núcleo pide la ventana a cualquier sesión, administre o no (una
 # cuenta de administración robada no saca de ella nada de Arx). El filtro no sabe la clase: lo deja dicho en [P], y
@@ -272,11 +277,59 @@ def offsets(btf: b.BTF) -> dict:
            "mnt_idmap": m("vfsmount", "mnt_idmap") if m("vfsmount", "mnt_idmap") is not None else
            m("vfsmount", "mnt_userns")}
     out.update(_ctime(btf))
+    out.update(stop_offsets(btf))
     out.update(unitpowers.offsets(btf))
     out.update(proctrace.offsets(btf))
     out.update(_mkdir_proto(btf))
+    out.update(hookmode.map_offsets(btf))
     out.update(btrfs_offsets(btf) if getattr(btf, "data", None) else {})
     return out
+
+
+STOP_FIELDS = ("pending", "sig", "signal", "shared", "stopping", "s_flags")
+
+
+def stop_offsets(btf: b.BTF) -> dict:
+    """Las señales pendientes de un hilo y de su proceso, y si alguien lo está parando (`repeat_call`)."""
+    m = btf.member
+    return dict(zip(STOP_FIELDS, (m("task_struct", "pending"), m("sigpending", "signal"), m("task_struct", "signal"),
+                                  m("signal_struct", "shared_pending"), m("signal_struct", "group_stop_count"),
+                                  m("signal_struct", "flags"))))
+
+
+def repeat_call(off: dict, task: int, slot: int, refused: str, stuck: str | None = None, p: str = "") -> list:
+    """Que la llamada en curso se repita desde el principio: devuelve -ERESTARTNOINTR, y como para eso el núcleo pide que haya algo
+    pendiente al volver, deja una parada en el hilo que se retira en el acto.
+
+    Retirar una parada (SIGCONT) retira todas las del proceso, también las que mandó otro. Por eso, con la propia ya puesta, se
+    mira si hay alguna más: si otro lo está parando, la propia se queda y el proceso para, que es lo que se le pedía; al
+    reanudarlo se van las dos y la llamada se repite. Las que pueden estar bloqueadas o tener quien las atienda (SOFT_STOPS)
+    se vuelven a mandar tras retirar la propia, y siguen pendientes. Entre mirar y retirar queda un instante: lo que otro mande
+    justo ahí se retira con la propia. Medido en 6.8 con paradas en momentos al azar de la espera: 17 de 20000 (0,09 %) con
+    SIGSTOP y 27 de 32924 (0,08 %) con SIGTSTP bloqueada. Un proceso ya parado, que solo se mueve porque lo lleva un depurador, se
+    queda parado: ahí no se manda SIGCONT.
+
+    El registro `task` = la tarea; usa r0-r5, r7 y los 8 bytes de pila de `slot`. A `refused` si no se pudo ni empezar; a `stuck`, si lo
+    hay, si la parada propia no se deja retirar. `p`: delante de sus etiquetas."""
+    soft = sum(1 << n - 1 for n in SOFT_STOPS)
+    out = [b.ldx_dw(2, task, off["signal"]), ("jeq_imm", 2, 0, refused),
+           b.ldx_dw(1, task, off["pending"] + off["sig"]), ("jset_imm", 1, STOP_BIT, f"{p}restart"),      # este hilo ya va a parar
+           b.mov_imm(1, SIGSTOP), b.call(HELPER_SEND_SIGNAL_THREAD), ("jne_imm", 0, 0, refused),
+           b.ldx_dw(7, task, off["pending"] + off["sig"]), b.and_imm(7, soft),
+           b.ldx_dw(2, task, off["signal"]), ("jeq_imm", 2, 0, f"{p}restart"),
+           b.ldx_dw(1, 2, off["shared"] + off["sig"]), b.mov_reg(3, 1), b.and_imm(3, soft), b.stx_dw(10, 3, slot),
+           ("jset_imm", 1, STOP_BIT, f"{p}restart"),
+           b.ldx_w(1, 2, off["stopping"]), ("jne_imm", 1, 0, f"{p}restart"),
+           b.ldx_w(1, 2, off["s_flags"]), ("jset_imm", 1, SIGNAL_STOP_STOPPED, f"{p}restart"),
+           *[b.mov_imm(1, SIGCONT), b.call(HELPER_SEND_SIGNAL), ("jeq_imm", 0, 0, f"{p}back")] * 3,
+           *([("ja", stuck)] if stuck else []),
+           f"{p}back"]
+    for n in SOFT_STOPS:
+        out += [("jset_imm", 7, 1 << n - 1, f"{p}own{n}"), ("ja", f"{p}noown{n}"),
+                f"{p}own{n}", b.mov_imm(1, n), b.call(HELPER_SEND_SIGNAL_THREAD), f"{p}noown{n}",
+                b.ldx_dw(1, 10, slot), ("jset_imm", 1, 1 << n - 1, f"{p}all{n}"), ("ja", f"{p}noall{n}"),
+                f"{p}all{n}", b.mov_imm(1, n), b.call(HELPER_SEND_SIGNAL), f"{p}noall{n}"]
+    return out + [f"{p}restart", b.mov_imm(0, -ERESTARTNOINTR), b.exit_()]
 
 
 def _mkdir_proto(btf: b.BTF) -> dict:
@@ -527,25 +580,55 @@ def _runtime_ok(off: dict, fds: dict, file_reg: int, inode_reg: int, yes: str, t
     return out + [f"{tag}_rt_no"]
 
 
-def _copy_ok(fds: dict, inode_reg: int, yes: str, tag: str) -> list:
-    """¿Dio ya el gate por buena esa copia sellada? Es para el mapeo del cargador. Usa r0-r4."""
+def _copy_key(off: dict, inode_reg: int) -> list:
+    """[HB + 32, HB + 48): ese inodo y su dispositivo, la clave de `copies` sin almacén de los inodos. Usa r1 y r2."""
+    return [b.ldx_dw(2, inode_reg, off["i_ino"]), b.stx_dw(10, 2, HB + 32), b.mov_imm(1, 0),
+            b.ldx_dw(2, inode_reg, off["i_sb"]), ("jeq_imm", 2, 0, "cp_nosb"), b.ldx_w(1, 2, off["s_dev"]), "cp_nosb",
+            b.stx_dw(10, 1, HB + 40)]
+
+
+def _copy_ok(off: dict, fds: dict, inode_reg: int, yes: str, tag: str) -> list:
+    """¿Dio ya el gate por buena esa copia sellada? Es para el mapeo del cargador. Usa r0-r4 (y HB)."""
     if "copies" not in fds:
         return []
+    if not hookmode.inode_storage():
+        return [*_copy_key(off, inode_reg), b.ld_map_fd(1, fds["copies"]), b.mov_reg(2, 10), b.add_imm(2, HB + 32),
+                b.call(b.HELPER_MAP_LOOKUP), ("jeq_imm", 0, 0, f"{tag}_nocopy"),
+                b.ldx_dw(1, 0, 0), ("jne_imm", 1, COPY_OK, f"{tag}_nocopy"), b.ldx_dw(1, 0, 8), b.stx_dw(10, 1, HB + 48),
+                b.call(b.HELPER_KTIME), b.ldx_dw(1, 10, HB + 48), ("jgt_reg", 1, 0, yes), f"{tag}_nocopy"]
     return [b.ld_map_fd(1, fds["copies"]), b.mov_reg(2, inode_reg), b.mov_imm(3, 0), b.mov_imm(4, 0),
             b.call(HELPER_INODE_STORAGE_GET), ("jeq_imm", 0, 0, f"{tag}_nocopy"),
             b.ldx_dw(1, 0, 0), ("jeq_imm", 1, COPY_OK, yes), f"{tag}_nocopy"]
 
 
+def _copy_entry(off: dict, fds: dict) -> list:
+    """r8 = lo apuntado de la copia cuyo inodo está en r7, y r7 = lo que dice (0 si no hay nada que valga)."""
+    if hookmode.inode_storage():
+        return [b.ld_map_fd(1, fds["copies"]), b.mov_reg(2, 7), b.mov_reg(3, 10), b.add_imm(3, CV), b.mov_imm(4, 1),
+                b.call(HELPER_INODE_STORAGE_GET), ("jeq_imm", 0, 0, "cp_done"),      # sin memoria para apuntarlo
+                b.mov_reg(8, 0), b.ldx_dw(7, 8, 0)]
+    look = [b.ld_map_fd(1, fds["copies"]), b.mov_reg(2, 10), b.add_imm(2, HB + 32), b.call(b.HELPER_MAP_LOOKUP)]
+    return [*_copy_key(off, 7), *look, ("jne_imm", 0, 0, "cp_have"),
+            b.st_dw(10, HB + 48, 0), b.st_dw(10, HB + 56, 0), b.ld_map_fd(1, fds["copies"]), b.mov_reg(2, 10),
+            b.add_imm(2, HB + 32), b.mov_reg(3, 10), b.add_imm(3, HB + 48), b.mov_imm(4, 1), b.call(b.HELPER_MAP_UPDATE),
+            *look, ("jeq_imm", 0, 0, "cp_done"),
+            "cp_have", b.mov_reg(8, 0), b.ldx_dw(7, 8, 0),
+            # lo que se contestó vale hasta su hora; después, como si no se hubiera preguntado
+            ("jeq_imm", 7, COPY_OK, "cp_said"), ("jne_imm", 7, COPY_NO, "cp_entry"),
+            "cp_said", b.call(b.HELPER_KTIME), b.ldx_dw(1, 8, 8), ("jgt_reg", 1, 0, "cp_entry"), b.mov_imm(7, 0),
+            "cp_entry"]
+
+
 def copy_verdict(off: dict, fds: dict) -> list:
     """memexec, con la política ya en [P]: la copia sellada que ejecuta un runtime verificado y que el núcleo no reconoció
     (PX_ASK). Si el gate la dio por buena, a «allow»; si no lo era, sigue la política. Si aún no lo ha dicho, se le
-    pregunta una vez y la llamada se repite: devuelve -ERESTARTNOINTR y el proceso vuelve a entrar en ella desde el
-    principio, sin que haya corrido nada de la copia. Para repetirla, el núcleo pide que haya algo pendiente al volver:
-    una parada que se retira en el acto (si no se pudiera retirar, el proceso acaba ahí: parado no se queda). Como mucho
-    COPY_WAIT_NS, y solo si quien contesta late: pasado eso, la política, y la próxima vez se pregunta de nuevo.
+    pregunta una vez y la llamada se repite (`repeat_call`): el proceso vuelve a entrar en ella desde el principio, sin que
+    haya corrido nada de la copia. Si la parada con la que se repite no se pudiera retirar, el proceso acaba ahí: parado no
+    se queda. Como mucho COPY_WAIT_NS, y solo si quien contesta late: pasado eso, la política, y la próxima vez se pregunta
+    de nuevo.
     Usa r0-r5, r7, r8, CV, SCRATCH y HB; r9 (la clase) se conserva."""
     from arx.modules import kguard as k
-    if "copies" not in fds:
+    if "copies" not in fds or any(off.get(x) is None for x in STOP_FIELDS):
         return []
     return [
         b.ldx_dw(1, 10, P), b.and_imm(1, PX_ASK), ("jeq_imm", 1, 0, "cp_done"),
@@ -553,9 +636,7 @@ def copy_verdict(off: dict, fds: dict) -> list:
         b.ldx_dw(7, 7, off["bprm_file"]), ("jeq_imm", 7, 0, "cp_done"),
         b.ldx_dw(7, 7, off["f_inode"]), ("jeq_imm", 7, 0, "cp_done"),
         b.st_dw(10, CV, 0),
-        b.ld_map_fd(1, fds["copies"]), b.mov_reg(2, 7), b.mov_reg(3, 10), b.add_imm(3, CV), b.mov_imm(4, 1),
-        b.call(HELPER_INODE_STORAGE_GET), ("jeq_imm", 0, 0, "cp_done"),      # sin memoria para apuntarlo
-        b.mov_reg(8, 0), b.ldx_dw(7, 8, 0),                                  # r8 = lo apuntado; r7 = lo que dice
+        *_copy_entry(off, fds),                                              # r8 = lo apuntado; r7 = lo que dice
         ("jeq_imm", 7, COPY_OK, "allow"), ("jeq_imm", 7, COPY_NO, "cp_done"),
         b.call(b.HELPER_KTIME), b.stx_dw(10, 0, CV),
         b.st_w(10, k.SCRATCH, 0), b.ld_map_fd(1, fds["copies_beat"]), b.mov_reg(2, 10), b.add_imm(2, k.SCRATCH),
@@ -581,9 +662,7 @@ def copy_verdict(off: dict, fds: dict) -> list:
            *([b.call(b.HELPER_KTIME)] * PAUSE_READS), b.insn(0x1F, 0, 7), ("jgt_imm", 0, COPY_PAUSE_NS, "cp_repeat"),
            b.add_imm(8, -1), ("jne_imm", 8, 0, "cp_pause")]),
         "cp_repeat",
-        b.mov_imm(1, SIGSTOP), b.call(HELPER_SEND_SIGNAL), ("jne_imm", 0, 0, "cp_done"),
-        b.mov_imm(1, SIGCONT), b.call(HELPER_SEND_SIGNAL), ("jne_imm", 0, 0, "cp_stuck"),
-        b.mov_imm(0, -ERESTARTNOINTR), b.exit_(),
+        b.call(HELPER_CURRENT_TASK_BTF), b.mov_reg(8, 0), *repeat_call(off, 8, HB, "cp_done", "cp_stuck", "cp_"),
         "cp_stuck", b.mov_imm(1, SIGKILL), b.call(HELPER_SEND_SIGNAL), ("ja", "cp_done"),
         "cp_late", b.st_dw(8, 0, 0),
         "cp_done",
@@ -717,7 +796,7 @@ def filter_mmapx(off: dict, fds: dict, sleepable: bool = False) -> list:
     no_file, named = ("mm_nofile", "mm_pw") if powers else ("allow", "allow")
     return [
         *_zero_out(), b.st_dw(10, _v("O_DEC"), 0), *_kind(KIND["memmap"]), b.st_dw(10, P, 0),
-        b.ldx_dw(2, 6, 8 * arg["prot"]), b.and_imm(2, PROT_EXEC), ("jeq_imm", 2, 0, "allow"),
+        *hookmode.map_exec(off, 6, 8 * arg["prot"], 8 * arg["file"], "allow"),
         b.ldx_dw(7, 6, 8 * arg["file"]), ("jeq_imm", 7, 0, no_file),
         b.ldx_dw(8, 7, off["f_inode"]), ("jeq_imm", 8, 0, "allow"),
         *unitpowers.stdin_script(off, fds, 8 * arg["file"], "mm_end"),
@@ -751,7 +830,7 @@ def filter_mmapx(off: dict, fds: dict, sleepable: bool = False) -> list:
         "mm_pv",
         b.ldx_dw(2, 6, 8 * arg["flags"]), b.and_imm(2, MAP_TYPE), ("jne_imm", 2, MAP_PRIVATE, named),
         *_anon_check(off, 8, named, "mm"),
-        *_anon_ok(off, fds, 8, "allow", "mm"), *_copy_ok(fds, 8, "allow", "mm"),
+        *_anon_ok(off, fds, 8, "allow", "mm"), *_copy_ok(off, fds, 8, "allow", "mm"),
         b.ldx_dw(4, 8, off["i_sb"]), ("jeq_imm", 4, 0, "allow"),            # (r4 no sobrevive a la consulta)
         b.ldx_dw(2, 8, off["i_ino"]), b.stx_dw(10, 2, _v("O_A")),
         b.ldx_w(2, 4, off["s_dev"]), b.stx_dw(10, 2, _v("O_B")),
@@ -1158,6 +1237,16 @@ VALUABLE_HOOKS = {"vt_unlink": ("bpf_lsm_inode_unlink", "dentry", 1), "vt_rename
                   "vt_ioctl": ("bpf_lsm_file_ioctl", "ioctl", 0),
                   "vt_ioctl32": ("bpf_lsm_file_ioctl_compat", "ioctl", 0),
                   "vt_link": ("bpf_lsm_inode_link", "link", 0)}
+
+
+def valuable_hooks() -> dict:
+    """VALUABLE_HOOKS y, en «fmodret», el otro sentido de un intercambio de nombres: el núcleo llama al gancho dos veces
+    en un RENAME_EXCHANGE, y a la función una sola."""
+    if hookmode.mode() != hookmode.FMODRET:
+        return VALUABLE_HOOKS
+    return {**VALUABLE_HOOKS, "vt_swap": ("bpf_lsm_inode_rename", "rename", 3)}
+
+
 VM_SHARED = 0x8
 # f_mode: un fichero de respaldo (struct backing_file: overlayfs desde 6.6, y EL9). Su bit cambió entre versiones
 # (1 << 25 hasta 6.11, 1 << 24 desde 6.12, y las versiones con lo de una y otra): se miran los dos, y lo leído de
@@ -1256,7 +1345,6 @@ VT_LF_TOP, VT_LF_OVER = 1, 2      # vliveflag: la que más lleva de la reserva; 
 # 1: un fichero ya contado en esta ventana que se proyecta: solo su proyección viva. Comparte sitio con VT_BIRTH, que es
 # solo de la parada (kind mkwrite, sin lo vivo): la pila de quien llama al recorrido y la suya (32) suman 512 como mucho
 VT_LONLY = -448
-SIGSTOP, SIGKILL, SIGCONT = 19, 9, 18
 HELPER_PID_TGID, HELPER_COMM, HELPER_SEND_SIGNAL, HELPER_ANCESTOR_CGROUP = 14, 16, 109, 123
 PTRACE_MODE_ATTACH = 0x02
 NSEC_PER_TICK = 10_000_000         # USER_HZ es 100 en Linux: el comienzo de /proc/<pid>/stat, en ticks
@@ -1272,7 +1360,6 @@ VT_DIR_ALERTS_MAX = 6             # avisos distintos de carpetas negadas por cue
 DIR_REFUSED, DIR_MOVED = 0, 8     # los dos contadores de vdir
 S_IFMT, S_IFDIR, S_IFREG = 0o170000, 0o040000, 0o100000
 PROT_WRITE, MAP_SHARED = 0x2, 0x1
-MMAP_PROT, MMAP_FLAGS = 2, 3      # mmap_file(file, reqprot, prot, flags)
 VALUABLE_DEFAULTS = {"budget": 200, "window_s": 60, "snapshots": False}
 VT_BUDGET_MAX = 1_000_000
 JUMP_FACTOR = 4                   # (vbudget.JUMP)
@@ -2673,20 +2760,24 @@ def valuable_program(off: dict, fds: dict, kind: str, arg: int) -> bytes:
                 *([b.ldx_dw(2, 1, off["f_mapping"]), b.stx_dw(10, 2, VT_LV)] if live else []),
                 *_vt_mapped_dentry(off, fds), *_vt_write_candidate(off, fds, dentry_in_r7=True, live=live)]
     elif kind == "mmap":
-        out += [b.ldx_dw(2, 6, 8 * MMAP_PROT), b.and_imm(2, PROT_WRITE), ("jeq_imm", 2, 0, "allow"),
-                b.ldx_dw(2, 6, 8 * MMAP_FLAGS), b.and_imm(2, MAP_SHARED), ("jeq_imm", 2, 0, "allow"),
+        prot, flags = hookmode.map_args()
+        out += [b.ldx_dw(2, 6, 8 * prot), b.and_imm(2, PROT_WRITE), ("jeq_imm", 2, 0, "allow"),
+                b.ldx_dw(2, 6, 8 * flags), b.and_imm(2, MAP_SHARED), ("jeq_imm", 2, 0, "allow"),
                 b.ldx_dw(1, 6, 0), ("jeq_imm", 1, 0, "allow"),
                 *([b.ldx_dw(2, 1, off["f_mapping"]), b.stx_dw(10, 2, VT_LV)] if live else []),
                 *_vt_write_candidate(off, fds, live=live)]
     elif kind == "rename":
-        moved = _vt_moved_in(off, fds, arg, 3)
-        out += [*([b.st_w(10, VT_SRC_TREE, 0)] if moved else []),
+        # (el otro sentido de un intercambio, con el origen y el destino cambiados: hookmode.exchange)
+        to = 4 - arg
+        moved = _vt_moved_in(off, fds, arg, to)
+        out += [*((hookmode.exchange(6, 2, "allow") or []) if arg == 3 else []),
+                *([b.st_w(10, VT_SRC_TREE, 0)] if moved else []),
                 b.ldx_dw(7, 6, 8 * arg), ("jeq_imm", 7, 0, "src"), b.ldx_dw(1, 7, off["d_inode"]),
                 ("jeq_imm", 1, 0, "src"), _ldx_h(2, 1, off["i_mode"]), b.and_imm(2, S_IFMT),
                 ("jeq_imm", 2, S_IFDIR, "sdir"),
                 "src", *_vt_candidate(off, fds, "dentry", arg, "s", "dst"),
-                "dst", *moved, *_vt_candidate(off, fds, "dentry", 3, "d", "allow"),
-                *_vt_dir_out(off, fds)]
+                "dst", *moved, *_vt_candidate(off, fds, "dentry", to, "d", "allow"),
+                *_vt_dir_out(off, fds, src=arg, dst=to)]
     else:
         out += _vt_candidate(off, fds, kind, arg, "s", "allow")
     truncating = kind in ("path", "file") and off.get("i_generation") is not None and \
@@ -3162,7 +3253,7 @@ class ValuableBrake:
                    "vself": self.vself, "arxid": arxid_fd,
                    **({"exempt": exempt_fd} if exempt_fd is not None else {})}
             ready = self._load_live(off, fds)
-            for name, (func, kind, arg) in VALUABLE_HOOKS.items():
+            for name, (func, kind, arg) in valuable_hooks().items():
                 tid = (off.get("func_ids") or {}).get(func)
                 if tid is None:
                     if name != "vt_ioctl32":   # (sin él, los de 32 bits pasan por file_ioctl)
@@ -3191,7 +3282,7 @@ class ValuableBrake:
         # lo vivo lo cuenta el núcleo al proyectar, y avisa de lo que entra movido en un árbol: la pasada, por sucesos
         self.live_kernel = _vt_live_ready(off, fds) and any(
             self.loaded.get(n) and n not in self.__dict__.get("live_why", {}) for n in ("vt_mmap", "vt_mprotect"))
-        self.live_moves = bool(self.loaded.get("vt_rename") and _vt_moved_in(off, fds, 1, 3) and
+        self.live_moves = bool(all(self.loaded.get(n) for n, h in valuable_hooks().items() if h[1] == "rename") and _vt_moved_in(off, fds, 1, 3) and
                                "moves" not in self.__dict__.get("live_less", {}))
         self.subvol_ready = _vt_subvol_ready(off)   # sin el BTF de btrfs, un subvolumen vale en todo el disco
 
@@ -5174,8 +5265,8 @@ class Lineage:
             self.why["scripts"] = tr("Arx runs inside a container with its own pid namespace")
             return
         try:
-            if "bpf" not in b.lsm_list():
-                raise b.BpfError(0, tr("the kernel's bpf LSM is off"))
+            if not hookmode.decides():
+                raise b.BpfError(0, hookmode.why())
             off = execscript.offsets(self._btf())
             if off is None:
                 raise b.BpfError(0, tr("this kernel's BTF lacks what telling which script runs needs"))
@@ -5198,8 +5289,8 @@ class Lineage:
                 raise b.BpfError(0, tr("this kernel's BTF lacks what telling the unit of each process needs"))
             if off["chain"] is None:
                 self.why["chain"] = tr("this kernel's BTF lacks what telling which programs a service runs needs")
-            elif "bpf" not in b.lsm_list():
-                self.why["chain"] = tr("the kernel's bpf LSM is off")
+            elif not hookmode.decides():
+                self.why["chain"] = hookmode.why()
             else:
                 try:
                     self.homes = unithome.Homes(off, self.store, chain=True)

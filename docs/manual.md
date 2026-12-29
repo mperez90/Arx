@@ -1743,7 +1743,7 @@ The keys:
 | `flood.http_rps` | 2–100000 | 20 | flood protection threshold: http_rps |
 | `flood.new_per_s` | 10–100000 | 100 | flood protection threshold: new_per_s |
 | `flood.throttle_per_s` | 1–1000 | 5 | flood protection threshold: throttle_per_s |
-| `kernel.guard` | enforce / observe / off | enforce | the kernel refuses becoming root or taking a group through an abused capability, to sessions that do not administer and to services (bpf LSM; 10.6) |
+| `kernel.guard` | enforce / observe / off | enforce | the kernel refuses becoming root or taking a group through an abused capability, to sessions that do not administer and to services (10.6) |
 | `kernel.strict` | true / false | false | with `kernel.guard` on enforce, also refuse reading the memory of sshd or sudo, writing a mounted disk and using another person's SSH agent, to sessions that do not administer |
 | `kernel.autoload` | enforce / observe | enforce | refuse, to services and to sessions that do not administer, the socket families and the kernel modules loaded on demand that nothing here used in the first 14 days |
 | `llm_daily_budget` | 0–10000 | 48 | at most this many incident queries to the model a day |
@@ -1769,8 +1769,8 @@ The keys:
 | `canaries.own_zone` | domain name | — | echo baits with a name of your domain, heard by your witness (`arx canaries own-zone`, 11.1.1) |
 | `canaries.trust` | list of `AS…` / networks | [] | sources of yours whose canary echoes are medium (`arx canaries trust`) |
 | `canaries.known_readers` | list of program paths | [] | programs of yours (a backup) whose reads of the canary key do not alert (`arx canaries known-reader`) |
-| `ransomware.kernel_brake` | auto / off | auto | the kernel brake that denies an encryptor any write (bpf-lsm) |
-| `ransomware.burst` | auto / off | auto | whoever rewrites or deletes many files in a row waits until Arx has looked (bpf-lsm) |
+| `ransomware.kernel_brake` | auto / off | auto | the kernel brake that denies an encryptor any write |
+| `ransomware.burst` | auto / off | auto | whoever rewrites or deletes many files in a row waits until Arx has looked |
 | `ransomware.roots` | /path, /path… | — | extra data folders to watch against ransomware (comma-separated) |
 | `recovery.copies` | true / false | true | protected copies where the filesystem has no snapshots |
 | `recovery.copies_max_gb` | 0–100000 | 20 | disk budget for those copies, in GB (never more than 10 % of the disk) |
@@ -1884,8 +1884,8 @@ hand, `sudo arx protect adopt` shows what changed and, with your account, makes 
 asks, in addition, for an account with the `accounts` permission).
 
 **Where the codes' secrets live.** The key each account's authenticator app uses lives with the gate, in
-`/var/lib/arx/gate-totp.json` (0600), which only the gate writes. With self-protection on and the kernel's bpf LSM,
-the kernel refuses to open that file to every other process, and Arx tells you who tried. That guard is
+`/var/lib/arx/gate-totp.json` (0600), which only the gate writes. With self-protection on and Arx's programs in the
+kernel (section 10.5), the kernel refuses to open that file to every other process, and Arx tells you who tried. That guard is
 pinned in bpffs (`/sys/fs/bpf/arx-sec-…`) and stays when the gate stops. A gate that comes back gets the secrets from
 the guardian, which checks it first. Both units run with `python3 -I -S` and without `LD_PRELOAD` or `PYTHON*` in
 their environment. The gate's memory is locked (it never goes to swap), and where the server has a TPM2 the file is
@@ -1914,7 +1914,7 @@ you sign in to that version, and from there you enroll the other accounts again.
 (etckeeper), exclude `arx/secrets.json`.
 
 The gate keeps the **keys and tokens of the destinations** too (the AI providers', the Telegram bot's, the exports', the
-threat lists'), in that same file. With self-protection on, the bpf LSM active and an Arx account, it takes the ones an
+threat lists'), in that same file. With self-protection on, its programs in the kernel and an Arx account, it takes the ones an
 account set and Arx removes them from `/etc/arx/secrets.json` once the gate has them on disk; you do nothing. The gate
 gives them to Arx's guardian and to an order that uses them (`arx guard --chat`, `arx ai test`, `arx notify test`, `arx export
 test`…) after asking for your Arx account. You set or change one with the usual commands (`arx ai key set`, `arx setup`,
@@ -2195,7 +2195,7 @@ Every alert names a finding id. The full guide is [docs/runbook.md](runbook.md).
 | A container "ran a program that was not in its image" (high) | Kept a copy and suspended that process; the container keeps running | Treat the container as compromised: rebuild it from its image. Your image does this on purpose: `sudo arx accept <id>` |
 | The same, critical (from `/tmp`, or a known miner) | Froze the whole container, like `docker pause` (in Kubernetes: suspended the process and cut the container's network) | Rebuild it from its image; `sudo arx undo <id>` thaws it if you need it running first |
 | The same, started from outside with `docker exec` or `kubectl exec` (info) | Logged it: that is an administrator | Nothing to do, if it was you |
-| A listener that "listened and closed before the sweep" | Reported who opened it (with the bpf LSM, from the kernel's record of the bind, even if it lived a millisecond); with `--enforce`, blocks the port if it was not a packaged service | A bind shell hides like this: find out what opened it |
+| A listener that "listened and closed before the sweep" | Reported who opened it (from the kernel's record of the bind, even if it lived a millisecond); with `--enforce`, blocks the port if it was not a packaged service | A bind shell hides like this: find out what opened it |
 | An update "cannot be trusted" (critical), or a package "was just updated" (medium) | Kept the service running without outbound network while it checks the update | Legitimate: wait for the check, or `sudo arx accept <id>`. Otherwise roll the package back |
 | A service "tried to reach … outside its usual behavior" | Cut that connection | New legitimate destination: `sudo arx accept <id>` |
 | A service "started …, which it never ran" | Isolated that process without network | Expected: `sudo arx accept <id>` |
@@ -3004,8 +3004,13 @@ can be undone without a reboot; lockdown is a proposal you apply (section 11.5):
   Where Arx can write the boot line, `sudo arx proposals apply boot:lockdown-integrity` does it for you.
 - **No new modules (`kernel.modules_disabled=1`):** once everything is loaded, nobody can load a module until the
   next boot: no kernel rootkit, and no new driver either. Put it in a unit that runs after `systemd-modules-load`.
-- **The bpf LSM (`bpf` in the kernel's `lsm=` list):** what lets Arx brake in the kernel what it stopped for
-  ransomware and refuse to be killed without your account. Debian 13 and Rocky 9 ship with it on; Ubuntu does not.
+
+**Where Arx's programs in the kernel go.** What lets Arx brake in the kernel what it stopped for ransomware, refuse to
+be killed without your account and do what sections 10.6 and 10.7 say are small eBPF programs that answer, before each
+operation, whether it goes ahead. Where `bpf` is in the kernel's `lsm=` list (Debian 13 and Rocky 9 ship it so) they go
+in its LSM hooks; where it is not (Ubuntu 22.04 and 24.04), in the kernel function that calls each of those hooks, on
+x86_64 since Linux 5.7 and on arm64 since 6.4. They are the same programs and protect the same: there is nothing to add at
+boot. `arx protect status` and `arx doctor` say which of the two this server uses.
 
 ### 10.6 The kernel cover: escalation, memory, wipers (since 0.1.2)
 
@@ -3041,8 +3046,8 @@ quota of what is read again for it (32 MiB per second, 128 MiB at once), far abo
 wait for their turn, at most one second, and then are refused. If the server is too busy to compare in that second, the
 program runs, it is compared while it runs, and `arx doctor` says how many and from which accounts when it repeats.
 
-**What the kernel refuses and what it only records.** With the bpf LSM (section 10.5) and `kernel.guard: enforce` (the
-default):
+**What the kernel refuses and what it only records.** With Arx's programs in the kernel (section 10.5) and
+`kernel.guard: enforce` (the default):
 
 | | Session of someone who does not administer | Service (no login session) | Administrator's session |
 |---|---|---|---|
@@ -3100,7 +3105,7 @@ units (`systemd-run`) are counted with those of whoever asked for them; if that 
 
 ### 10.7 The kernel shield: running from memory, forged credentials, memory with root, lineage (since 0.1.2)
 
-With the bpf LSM and `kernel.guard: enforce`, the kernel itself also refuses, in the same system call:
+With Arx's programs in the kernel (section 10.5) and `kernel.guard: enforce`, the kernel itself also refuses, in the same system call:
 
 | | Session of someone who does not administer | Service | Administrator's session |
 |---|---|---|---|
@@ -3157,7 +3162,7 @@ a system call is a high finding even when it is allowed. A container goes by its
 server gives a single finding, and once accepted what it loads is learned for fourteen days. For a day after the service, the image
 or the kernel is updated, what they load is learned again. It needs Linux 5.11 or later.
 
-**Lineage.** Two marks the kernel passes to every child before it runs, without the bpf LSM (BTF is enough): a process
+**Lineage.** Two marks the kernel passes to every child before it runs (BTF is enough): a process
 Arx is about to hold, so what it launches in the microsecond before its frozen cell (a double fork included) goes into
 the cell too; and a process that ran something inside a container or a chroot, which keeps the mark after leaving its
 cgroup, double forking or entering every host namespace (a namespace of its own over the host's root, like
@@ -3316,8 +3321,7 @@ nobody (it could be a trap set for another user): Arx reports it and plants a ne
 them all. To turn them off: `sudo arx canaries baits remove` (or `"ransomware": {"canaries": false}` in the
 configuration).
 
-**The kernel brake** (where the `bpf` LSM is active: Debian 13 and Rocky 9 out of the box; on Ubuntu, add
-`lsm=…,bpf` at boot). The moment `arx-gate` stops a process for ransomware, the kernel itself denies it, and its
+**The kernel brake** (where Arx has its programs in the kernel: section 10.5). The moment `arx-gate` stops a process for ransomware, the kernel itself denies it, and its
 direct children, writing to a regular file or a disk, opening one to write, truncating, deleting, renaming or mapping
 one shared and writable (EPERM). Even if an accomplice sends it `SIGCONT` or thaws its cgroup, it cannot touch another
 file; pipes, sockets and terminals keep working, so the session it came from is not hung. A launcher that spawns one
@@ -3336,7 +3340,7 @@ restarted, removed or does not answer, the call goes on by itself. What a proces
 and packaged database servers are not kept. Whoever leaves them unreadable is stopped, unless there is a copy of every
 file and what writes them is a program just as its package installed it (`gpg`, `openssl`): then you are told, once per
 job, with the id for `arx recover` and how many have a copy. If any file went before it could be copied, the alert and
-`arx status` say how many. It needs Linux 5.12 or later with bpf-lsm; `arx status` shows it (`burst
+`arx status` say how many. It needs Linux 5.12 or later and Arx's programs in the kernel (section 10.5); `arx status` shows it (`burst
 guard`), and `"ransomware": {"burst": "off"}` turns it off.
 
 ### 11.1.1 Canaries with an external echo (0.1.2)
@@ -3684,7 +3688,7 @@ modules, not fixed yet in it, and this server does not use the module, Arx propo
 - **How to undo it:** `sudo arx undo modblock:<name>`. The real fix is your distribution's kernel update and a reboot:
   once the running kernel has it, `arx proposals` says the block is no longer needed.
 
-The hardening score counts it («no known kernel flaw within any account's reach»). And with the bpf LSM, if an account
+The hardening score counts it («no known kernel flaw within any account's reach»). And with Arx's programs in the kernel (section 10.5), if an account
 other than root makes the kernel load a module never loaded on this server before, the alert says who, with which
 program and through what. If a service asked for it because of what someone did with it (a NetworkManager VPN, a udisks
 disk, a libvirt machine), it says "via" that service and how to see who it was.
@@ -3705,9 +3709,9 @@ trial start under the kernel's audit (auditd) and, if what Landlock denied is de
 root's configuration (an update that added a log directory), it widens the confinement with exactly that and starts the
 service again; anything else stays denied and you are told what it was.
 
-Code loaded into memory (memfd) is the kernel shield's job: with the bpf LSM, the kernel refuses running or mapping as
+Code loaded into memory (memfd) is the kernel shield's job: with Arx's programs in it (section 10.5), the kernel refuses running or mapping as
 code a file with no name to every service and every session that does not administer, also when an interpreter does
-it, with or without Docker (section 10.7). Without the bpf LSM, on Linux 6.3+ with no container runtime Arx proposes
+it, with or without Docker (section 10.7). Without them, on Linux 6.3+ with no container runtime Arx proposes
 `landlock-memfd` (`vm.memfd_noexec=2`, for the whole host); elsewhere it proposes `memfd-filter:<unit>`: a
 `SystemCallFilter=~memfd_create` in the drop-in, removed once if its first start fails.
 
@@ -4144,9 +4148,9 @@ holds an open: before, a frozen guard left `sudo`, logins and SSH connections wa
 started with the service (`arx service install`, and on upgrade); exec prevention stays off until `arx gate on`.
 
 **In the kernel (experimental): `arx gate backend bpf-lsm`.** In prevent mode, the main rule (a service, or an account
-without administration, running a file from a tmpfs) is decided by the kernel itself, in its LSM hook, with a small eBPF program Arx assembles for that
-kernel (from its BTF): nothing waits for the gate process. It needs the `bpf` LSM active: Debian 13 and RHEL 9 (Rocky, Alma) have it; on Ubuntu add
-it at boot (`lsm=…,bpf`; `arx gate backend bpf-lsm` prints the exact list). It covers the tmpfs and also `/tmp` and
+without administration, running a file from a tmpfs) is decided by the kernel itself with a small eBPF program Arx assembles for that
+kernel (from its BTF): nothing waits for the gate process. It goes where Arx's other programs in the kernel do (section 10.5), and `arx gate backend bpf-lsm`
+says so if this kernel cannot take them. It covers the tmpfs and also `/tmp` and
 `/var/tmp` on disk (and the folders you added), by their folder: a directory just created inside them is covered from
 its first instant (containers and hashes stay with fanotify), and a service with its own allows (`--unit`) is left
 to fanotify (an account with its own allows, `--user`, too); with allows that have neither a service nor an account,
@@ -4419,7 +4423,7 @@ An intruder with root stops the guard first. With self-protection on, three wall
   with an account (`arx protect unlock`), checked by the gate against the accounts it holds: an account added or
   changed behind its back opens nothing, ever (section 7.12, "Who checks"). Otherwise it records the attempt, tells
   you and keeps guarding.
-- **The kernel**, where the `bpf` LSM is active (Debian 13 and RHEL 9 have it; on Ubuntu add it at boot, `lsm=…,bpf`):
+- **The kernel**, where Arx has its programs in it (section 10.5):
   nobody outside Arx can send it a signal, attach to it (`ptrace`, `/proc/<pid>/mem`) or freeze or kill it through its
   cgroup (`cgroup.kill`, `cgroup.freeze`). systemd keeps what it needs to run Arx's
   units, and the guard decides its own SIGTERM. `arx-gate` loads and keeps these programs.
@@ -4471,7 +4475,7 @@ the process is still Arx. With any other setting or variable, the gate does not 
 alert names the setting and its file. An interpreter registered with the kernel (binfmt_misc) for a program that starts
 Arx is a high alert, with the command that removes it.
 
-Without the `bpf` LSM, `arx protect` says so and how to turn it on; the first two walls and the alerts remain.
+Where this kernel cannot take Arx's programs, `arx protect` says so and why; the first two walls and the alerts remain.
 
 **The module guard: no kernel code without Arx knowing, and none from a session without your account.** A kernel rootkit
 arrives as a module (Diamorphine, Reptile, Singularity) or by swapping the whole kernel (kexec).
@@ -4495,7 +4499,7 @@ sudo arx protect modules guard enforce|observe|off   # the session rule (observe
    ZFS…); if something does, it tells you which and leaves it off. The distribution's modules are signed, Docker's too:
    they keep loading. A module built at home, every rootkit, is refused (`Key was rejected by service`), and the
    kernel's line about it becomes a critical alert.
-2. **The session rule (bpf LSM).** Two kernel programs record every load of a module or a kexec kernel: who, which
+2. **The session rule (in the kernel; section 10.5).** Two kernel programs record every load of a module or a kexec kernel: who, which
    account, from where, and what was decided. From an interactive session (a shell, `sudo` inside it) it is refused
    unless you opened a window with your account; a service (dockerd), the loads the kernel itself asks for and the boot
    are not touched. Editing the configuration to loosen it changes nothing without an account. The window is good for the
@@ -4587,19 +4591,10 @@ sudo arx protect modules guard enforce|observe|off   # the session rule (observe
 Measured on Debian 13 and Rocky 9: a session's `modprobe` refused, a service's and the kernel's own allowed, the window
 and observe mode as described, another process asking for Arx's ids refused. With «only signed» on, Docker was
 installed and ran containers with egress, a published port and its own network (12 modules loaded on demand, all
-allowed); Singularity, even started from a service, was refused by the kernel. Ubuntu 24.04 has only the first layer
-until `bpf` is added to `lsm=` at boot:
+allowed); Singularity, even started from a service, was refused by the kernel. `sudo arx protect modules` says what is on.
 
-```bash
-cat /sys/kernel/security/lsm        # e.g. lockdown,capability,landlock,yama,apparmor
-sudo cp /etc/default/grub /etc/default/grub.bak
-# add lsm=<that list>,bpf to GRUB_CMDLINE_LINUX in /etc/default/grub, then:
-sudo update-grub && sudo reboot
-sudo arx protect modules            # guard: enforce · port binds: traced
-```
-
-**Who opened a port, even if it lived a millisecond (bpf LSM).** The port watcher asks the kernel every 2 seconds what
-is listening and looks up each owner in `/proc`. With the bpf LSM, a fourth program records every
+**Who opened a port, even if it lived a millisecond.** The port watcher asks the kernel every 2 seconds what
+is listening and looks up each owner in `/proc`. In the kernel (section 10.5), a fourth program records every
 `bind()` to a fixed port (TCP or UDP, IPv4 or IPv6): when, the process, its account, its service or session and its
 name. It never refuses anything, and costs about 3 µs per bind (measured on Debian 13 and Rocky 9). A listener that
 closed before the sweep is reported with that owner; a port hidden by a rootkit is reported with who bound it; Arx's
@@ -4976,7 +4971,7 @@ BotFather with `/deletebot` if you no longer need it.
 |---|---|
 | `/etc/arx/config.json` | configuration (0600) |
 | `/etc/arx/secrets.json` | model keys, bot token, local keys (0600); an account's authenticator key, and with self-protection on the destinations' keys and tokens, only until the gate holds them |
-| `/var/lib/arx/gate-totp.json` | the accounts' authenticator keys, the gate's (0600; with the bpf LSM, only the gate opens it; encrypted with a key sealed by the TPM where there is one) |
+| `/var/lib/arx/gate-totp.json` | the accounts' authenticator keys, the gate's (0600; with Arx's programs in the kernel, only the gate opens it; encrypted with a key sealed by the TPM where there is one) |
 | `/sys/fs/bpf/arx-sec-*` | that file's guard in the kernel, pinned (it goes at reboot, when self-protection is turned off, or when Arx is removed) |
 | `/var/lib/arx/baseline.json` | the baseline |
 | `/var/lib/arx/incidents.jsonl` | every incident, one JSON per line |

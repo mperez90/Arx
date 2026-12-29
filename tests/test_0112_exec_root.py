@@ -16,7 +16,7 @@ import unittest
 os.environ["ARX_LANG"] = "es"
 sys.path[:0] = [os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "src")]
 
-from arx.modules import bpflsm, execscript, piprun, readerlog  # noqa: E402
+from arx.modules import bpflsm, execscript, hookmode, piprun, readerlog  # noqa: E402
 
 PYTHON = "/usr/bin/python3"
 
@@ -24,7 +24,7 @@ PYTHON = "/usr/bin/python3"
 def _ready(lsm: bool = False) -> bool:
     if not sys.platform.startswith("linux") or os.geteuid() != 0 or not os.path.exists(bpflsm.BTF_PATH):
         return False
-    return not lsm or "bpf" in bpflsm.lsm_list()
+    return not lsm or hookmode.decides()
 
 
 @unittest.skipUnless(_ready() and os.path.exists(PYTHON), "necesita root, Linux con BTF y python3 del sistema")

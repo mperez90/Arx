@@ -48,7 +48,7 @@ import time
 from arx import memo, runcmd
 from arx.i18n import tr
 from arx.modules import bpflsm as b
-from arx.modules import bpfasks, lastknown, proctrace, rareasks, sealedcopy, statsig, unitpowers
+from arx.modules import bpfasks, hookmode, lastknown, proctrace, rareasks, sealedcopy, statsig, unitpowers
 from arx.textio import textlines
 
 HOOKS = {"setuid": "bpf_lsm_task_fix_setuid", "ptrace": "bpf_lsm_ptrace_access_check", "blk": "bpf_lsm_file_open",
@@ -1485,7 +1485,7 @@ class KernelCover:
         names = b""
         if hook == "mmapx" and "given" in fds and "memexec" not in getattr(self, "powers_at", {}):
             fds, names = {k: v for k, v in fds.items() if k != "given"}, b"-names"
-        hashes = hook in _ks.SLEEPABLE and self.off.get("file_hash")
+        hashes = hook in _ks.SLEEPABLE and self.off.get("file_hash") and hookmode.sleepable()
         ways = ([(True, _ks.BPF_F_SLEEPABLE)] if hashes else []) + [(False, 0)]
 
         def tries():

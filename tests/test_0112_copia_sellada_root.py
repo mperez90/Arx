@@ -12,6 +12,7 @@ import contextlib  # noqa: E402
 import json  # noqa: E402
 import platform  # noqa: E402
 import shutil  # noqa: E402
+import signal  # noqa: E402
 import statistics  # noqa: E402
 import subprocess  # noqa: E402
 import sys  # noqa: E402
@@ -242,6 +243,42 @@ class AsThisKernelDoes(unittest.TestCase):
         self.say(f"sin latido: negado a los {took * 1000:.0f} ms")
         self.assertEqual((rc, "dentro" in out), (REFUSED, False), out)
         self.assertLess(took, 1)
+
+    def test_a_stop_someone_else_sends_holds(self):
+        """La llamada se repite con una parada que se retira; la que manda otro mientras tanto se queda, hasta que él la retire."""
+        if self.hashed:
+            self.skipTest("aquí no se espera a nadie")
+        copies, held = self.kc.copies, []
+        copies.answer = lambda: held.extend(copies.questions())
+        self.addCleanup(copies.__dict__.pop, "answer", None)
+        run = subprocess.Popen([self.runtime, "-c", RUNTIME.format(change="", seal=SEAL)], stdin=subprocess.DEVNULL,
+                               stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        self.addCleanup(run.communicate)
+        self.addCleanup(run.kill)
+        end = time.monotonic() + 5
+        while not held and time.monotonic() < end:
+            time.sleep(0.005)
+        pid, ino, rest = held[0]
+        self.addCleanup(lambda: os.path.exists(f"/proc/{pid}") and os.kill(pid, signal.SIGKILL))
+        self.assertNotIn(self.state(pid), "Tt")
+        os.kill(pid, signal.SIGSTOP)
+        time.sleep(0.05)
+        seen = set()
+        for _ in range(100):
+            seen.add(self.state(pid))
+            time.sleep(0.005)
+        self.assertEqual(seen, {"T"})
+        self.assertTrue(copies.judge([pid, rest & 0xFFFFFFFF], ino, rest >> 32))
+        time.sleep(0.1)
+        self.assertEqual((self.state(pid), run.poll()), ("T", None))       # contestada, y sigue parado
+        os.kill(pid, signal.SIGCONT)
+        out = run.communicate(timeout=10)[0]
+        self.assertEqual((run.returncode, "dentro" in out), (0, True), out)
+        self.say("parado por otro mientras esperaba: siguió parado, y al retirarlo arrancó")
+
+    @staticmethod
+    def state(pid: int) -> str:
+        return read(f"/proc/{pid}/stat").rpartition(")")[2].split()[0]
 
     def test_a_container_starts(self):
         self.assertTrue(self.box.runtimes, "ni runc ni crun: la CI los instala (scripts/ci-root-vm.sh)")

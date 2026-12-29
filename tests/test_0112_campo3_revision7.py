@@ -531,7 +531,7 @@ class PtraceHook(unittest.TestCase):
         self.assertIsNone(smbprobe._hook_ptrace({**OFF, "ptrace_hook": None}, 7))
         text = smbprobe.mode_text({"mode": "address", "ptrace_hook": {"on": False, "why": "nolsm",
                                                                       "detail": "el LSM bpf no está activo"}})
-        self.assertIn("sin el LSM bpf activo", text)
+        self.assertIn("sin su programa en el núcleo", text)
         self.assertNotIn("LSM", smbprobe.mode_text({"mode": "address", "ptrace_hook": {"on": True}}))
 
 

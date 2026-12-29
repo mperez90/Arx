@@ -5,7 +5,7 @@ name: kernels
 # acepta sale con el motivo del núcleo y el registro de su verificador. Y lo que Arx le pregunta al núcleo mientras trabaja
 # (el conector de procesos, el contenido de un programa y el de su disco, los descriptores de otro proceso, quién escucha
 # en la red) contesta igual en todos; también con el árbol de cgroups híbrido, el de una Ubuntu 22.04 que arranca así. Y con
-# todo puesto y negando, un contenedor de verdad arranca en cada uno.
+# todo puesto y negando, un contenedor de verdad arranca en cada uno. Dos vueltas en cada imagen: sin bpf en lsm= y con él.
 #
 # Corre donde se decide una versión (ci.yml lo llama en las ramas de versión, la principal y las etiquetas, y la release y
 # los repositorios lo esperan), en una rama de trabajo solo si toca algo de esto, y cada semana, porque un
@@ -27,6 +27,7 @@ on:
       - src/arx/modules/corevouch.py
       - src/arx/modules/dnsasked.py
       - src/arx/modules/execscript.py
+      - src/arx/modules/hookmode.py
       - src/arx/modules/kbrake.py
       - src/arx/modules/kguard.py
       - src/arx/modules/kshield.py
@@ -69,6 +70,7 @@ on:
       - tests/test_013_corevouch_root.py
       - tests/test_013_decisiones_nucleo_root.py
       - tests/test_013_escucha_root.py
+      - tests/test_013_parada_ajena_root.py
       - tests/test_013_origen_root.py
       - tests/test_013_ownprogs.py
       - src/arx/modules/bpfring.py
@@ -105,6 +107,7 @@ jobs:
             -k 'test_0112_copia_sellada_root.*' \
             -k 'test_0112_nucleo_uso_root.*' \
             -k 'test_013_escucha_root.*' \
+            -k 'test_013_parada_ajena_root.*' \
             -k 'test_013_origen_root.*' \
             -k 'test_013_destinos_root.*' \
             -k 'test_013_corevouch_root.*' \

@@ -256,12 +256,12 @@ jobs:
   # El runner (ubuntu-26.04) ya trae bpf en lsm= (lockdown,capability,landlock,yama,apparmor,bpf,ima,evm). La VM no está
   # por el lsm=: es para probar con el núcleo de Debian al día (6.12.122, con lockdown,capability,landlock,yama,apparmor,
   # tomoyo,bpf,ipe,ima,evm), donde el verificador y las listas de punteros que puede dar por nulos son los de esa rama
-  # estable. Con /usr/bin/python3 (de root, en un directorio del sistema), no el de setup-python. Si se salta algo que no
-  # está en .github/skips/root.txt, falla.
+  # estable. La lista entera corre dos veces en ella: sin bpf en lsm= y con él. Con /usr/bin/python3 (de root, en un
+  # directorio del sistema), no el de setup-python. Si se salta algo que no está en .github/skips/root.txt, falla.
   root:
     if: github.event_name == 'workflow_dispatch' || !startsWith(github.ref_name, 'dev/')
     runs-on: ubuntu-latest
-    timeout-minutes: 40
+    timeout-minutes: 75
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - name: Packages

@@ -24,10 +24,16 @@ sys.path.insert(0, os.path.dirname(__file__))
 
 from arx import cli, fswalk, textio  # noqa: E402
 from arx.modules import actionlog, gatesign, logchain, ransomware, recovery  # noqa: E402
+import _nohost  # noqa: E402
 import test_0112_copias as copias  # noqa: E402
 import test_030_logchain as chain  # noqa: E402
 
 T0 = 1_000_000.0
+
+
+def setUpModule():
+    """El Arx que haya instalado en este equipo no cuenta para ninguna de estas pruebas."""
+    _nohost.no_installed_arx(mock.Mock(addCleanup=unittest.addModuleCleanup))
 
 
 class MountByStatx(unittest.TestCase):

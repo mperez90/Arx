@@ -1,5 +1,6 @@
 """Lo que la máquina que corre la suite no debe poner en una prueba: el Arx que tenga instalado y el tic de su reloj."""
 import os
+import shutil
 import tempfile
 from unittest import mock
 
@@ -25,15 +26,30 @@ def no_installed_arx(test) -> None:
 def own_units(test, root: str) -> None:
     """Las unidades de systemd, sus añadidos y las reglas de auditd de Arx, bajo `root` y no en el /etc de este equipo:
     una prueba que las instala o las refresca, como root, dejaría las suyas (o tocaría las del Arx instalado)."""
-    from arx.modules import dnsearly, gate, selfprotect, sensors, service
+    from arx.modules import dnsearly, gate, selfprotect, sensors, service, tpmlock
     for where in ("/etc/systemd/system", "/etc/audit/rules.d"):
         os.makedirs(root + where, exist_ok=True)
-    for mod in (dnsearly, gate, selfprotect, sensors, service):
+    real = ("/etc/systemd/system/arx", "/etc/systemd/system/timers.target.wants/arx", "/etc/audit/rules.d",
+            "/sys/fs/bpf/arx")
+    limits = selfprotect.dropin_limits
+    patches = [mock.patch.object(selfprotect, "dropin_limits", lambda unit: root + limits(unit))]
+    for mod in (dnsearly, gate, selfprotect, sensors, service, tpmlock):
         for name, value in list(vars(mod).items()):
-            if isinstance(value, str) and value.startswith(("/etc/systemd/system/arx", "/etc/audit/rules.d")):
-                p = mock.patch.object(mod, name, root + value)
-                p.start()
-                (test.addClassCleanup if isinstance(test, type) else test.addCleanup)(p.stop)
+            if isinstance(value, str) and value.startswith(real):
+                patches.append(mock.patch.object(mod, name, root + value))
+            elif isinstance(value, tuple) and value and all(isinstance(v, str) and v.startswith(real) for v in value):
+                patches.append(mock.patch.object(mod, name, tuple(root + v for v in value)))
+    for p in patches:
+        p.start()
+        (test.addClassCleanup if isinstance(test, type) else test.addCleanup)(p.stop)
+
+
+def own_root(test) -> str:
+    """Lo mismo, con un directorio propio de la prueba."""
+    root = tempfile.mkdtemp()
+    (test.addClassCleanup if isinstance(test, type) else test.addCleanup)(shutil.rmtree, root, True)
+    own_units(test, root)
+    return root
 
 
 def next_tick(where: str) -> None:

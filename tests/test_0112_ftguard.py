@@ -211,7 +211,8 @@ class NobodyLoadsElsewhere(unittest.TestCase):
     """Quién usa bpf(2) en src/arx: solo bpflsm._sys puede cargar un programa."""
     # función → qué hace con el número de bpf(2) (ninguna, salvo _sys, da BPF_PROG_LOAD)
     KNOWN = {("bpflsm.py", "_sys"), ("bpflsm.py", "next_id"), ("bpflsm.py", "available"), ("rootcheck.py", "_bpf"),
-             ("selfprotect.py", "probe_outsider"), ("selfprotect.py", "probe"), ("uprobes.py", "_bpf")}
+             ("selfprotect.py", "probe_outsider"), ("selfprotect.py", "probe"), ("uprobes.py", "_bpf"),
+             ("hookmode.py", "_look")}         # solo si esta máquina tiene bpf(2)
 
     @classmethod
     def setUpClass(cls):
@@ -257,7 +258,7 @@ class NobodyLoadsElsewhere(unittest.TestCase):
                                 (isinstance(f, ast.Attribute) and f.attr == "_prog_load" and
                                  not (isinstance(f.value, ast.Name) and f.value.id == "self")):
                             callers.add((name, fn.name))          # el de bpflsm (kshield tiene un método suyo)
-        self.assertEqual(callers, {("bpflsm.py", "prog_load")})
+        self.assertEqual(callers, {("bpflsm.py", "prog_load"), ("hookmode.py", "_probe")})     # la prueba del modo decide 0
         last = {(name, fn.name) for name, tree in self.trees for fn in ast.walk(tree) if isinstance(fn, ast.FunctionDef)
                 for c in ast.walk(fn) if isinstance(c, ast.Call) and
                 getattr(c.func, "attr", getattr(c.func, "id", "")) == "_prog_try"}

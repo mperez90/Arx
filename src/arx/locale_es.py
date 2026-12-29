@@ -5254,13 +5254,13 @@ ES = {
     'once everything is loaded: sysctl -w kernel.modules_disabled=1 (one-way until reboot; put it in a unit that runs after systemd-modules-load)':
         'con todo cargado: sysctl -w kernel.modules_disabled=1 (sin vuelta atrás hasta reiniciar; ponlo en una unidad que '
         'corra después de systemd-modules-load)',
-    'the bpf LSM is active':
-        'el LSM bpf está activo',
+    "Arx's programs can decide in the kernel":
+        'los programas de Arx pueden decidir en el núcleo',
     'it lets Arx stop in the kernel what it stopped for ransomware (no byte more, even if someone resumes it) and refuse to be killed without your word':
         'permite que Arx frene en el kernel lo que paró por ransomware (ni un byte más, aunque alguien lo reanude) y que '
         'no se le pueda matar sin tu palabra',
-    'add bpf to the lsm= list on the kernel command line (Debian 13 and Rocky 9 have it on)':
-        'añade bpf a la lista lsm= de la línea de arranque del kernel (Debian 13 y Rocky 9 lo traen activo)',
+    'add bpf to the lsm= list on the kernel command line: this kernel takes them no other way':
+        'añade bpf a la lista lsm= de la línea de arranque: este núcleo no los admite de otra forma',
     'Arx contains on its own (--enforce)':
         'Arx contiene por su cuenta (--enforce)',
     'observing only, an attack is recorded but not stopped':
@@ -5787,8 +5787,6 @@ ES = {
         '▸ consola creada: su código de acceso lo muestra  arx console init  (o uno nuevo: arx console code --reset)',
     'this kernel has no BTF ({p})':
         'este núcleo no tiene BTF ({p})',
-    'the bpf LSM is not active (now: {l}); add it at boot: lsm={l},bpf':
-        'el LSM bpf no está activo (ahora: {l}); añádelo al arranque: lsm={l},bpf',
     'unsupported architecture: {a}':
         'arquitectura no soportada: {a}',
     'needs root':
@@ -7079,6 +7077,12 @@ ES = {
     "    … and {n} more not brought back": "    … y {n} más sin devolver",
     "                 at least {n} files changed or deleted before Arx could copy them":
         "                 al menos {n} ficheros se cambiaron o borraron antes de que Arx pudiera copiarlos",
+    "                 {n} operations asked for through io_uring not done: Arx could not look in time":
+        "                 {n} operaciones pedidas por io_uring sin hacer: Arx no pudo mirarlas a tiempo",
+    "⚠ gate: an operation of {exe} (pid {pid}) on {path} was not done: it was asked for through io_uring and Arx could "
+    "not look at the file in time; it can be tried again ({n} so far)":
+        "⚠ gate: no se hizo una operación de {exe} (pid {pid}) sobre {path}: se pidió por io_uring y Arx no pudo mirar el "
+        "fichero a tiempo; se puede repetir ({n} hasta ahora)",
     "                 {n} files changed or deleted before Arx could copy them":
         "                 {n} ficheros se cambiaron o borraron antes de que Arx pudiera copiarlos",
     "Arx kept the version each one had just before: arx recover":
@@ -9066,8 +9070,10 @@ ES = {
         "quitar el que quedó vacante",
     "hand it over to the gate":
         "pasárselo al gate",
-    "  code secrets   in the gate's file (the kernel guard needs the bpf LSM:  arx doctor)":
-        '  secretos TOTP   en el fichero del gate (la guarda del núcleo necesita el LSM bpf:  arx doctor)',
+    "  code secrets   in the gate's file (they are not guarded in the kernel here:  arx doctor)":
+        '  secretos TOTP   en el fichero del gate (aquí no se guardan en el núcleo:  arx doctor)',
+    "  its programs   {v}":
+        '  sus programas  {v}',
     # 0.1.2 · cobertura-kernel
     "the kernel refuses becoming root or taking a group with an abused capability, from sessions that do not administer and from services (bpf-lsm); reading the memory of sshd or sudo, writing a mounted disk and using another person's SSH agent are recorded":
         "el núcleo niega hacerse root o tomar un grupo con una capacidad abusada, a las sesiones de quien no administra y a los servicios (bpf-lsm); leer la memoria de sshd o sudo, escribir un disco montado y usar el agente de SSH de otra persona se apuntan",
@@ -10052,6 +10058,28 @@ ES = {
         'registrar y avisar: ejecuta lo que traía su imagen y no se soltó nada, así que el contenedor no se congela',
     'storage and network drivers enter the host by design; with something dropped, it is frozen':
         'los drivers de almacenamiento y de red entran en el host por diseño; con algo soltado, se congela',
+    'cannot read which security modules are active ({p})':
+        'no se puede leer qué módulos de seguridad están activos ({p})',
+    'the bpf LSM is not active, and this kernel does not take the programs any other way: {e}':
+        'el LSM bpf no está activo, y este núcleo no admite los programas de otra forma: {e}',
+    "this program asked for its hook before Arx knew where its programs decide":
+        "este programa pidió su gancho antes de que Arx supiera dónde deciden los suyos",
+    'the bpf LSM is not active, and a program attached to {f} loads but does not run':
+        'el LSM bpf no está activo, y un programa puesto en {f} carga pero no se ejecuta',
+    "in the kernel's LSM hooks":
+        'en los ganchos LSM del núcleo',
+    "in the kernel's function that calls each LSM hook (bpf is not in lsm=): they protect the same":
+        'en la función del núcleo que llama a cada gancho LSM (bpf no está en lsm=): protegen igual',
+    'nowhere: {why}':
+        'en ningún sitio: {why}',
+    "where Arx's programs decide in the kernel: not checked (needs root)":
+        'dónde deciden en el núcleo los programas de Arx: sin comprobar (hace falta root)',
+    "where Arx's programs decide in the kernel: not checked ({why})":
+        'dónde deciden en el núcleo los programas de Arx: sin comprobar ({why})',
+    "Arx's programs decide {where}":
+        'los programas de Arx deciden {where}',
+    '. A suggestion, not a need: this kernel is set to preempt fully, and with that setting the LSM hooks are the better place for them: lsm={want}':
+        '. Una sugerencia, no una necesidad: este núcleo está puesto para expropiar del todo, y así los ganchos LSM son mejor sitio para ellos: lsm={want}',
     'the bpf LSM is not active (now: {l}); add it at boot, keeping the list: lsm={want}':
         'el LSM bpf no está activo (ahora: {l}); añádelo al arrancar, conservando la lista: lsm={want}',
     'git now also reads another file (it is watched too): {items}':
@@ -12738,8 +12766,8 @@ ES = {
         "los bloqueos automáticos están en su techo con pruebas más fuertes: las conexiones SSH nuevas desde esta dirección se frenan en el núcleo ({d})",
     "served by a signed repository (as Arx's guardian found)":
         "lo sirve un repositorio firmado (según vio el guardián de Arx)",
-    "the accounts' code secrets are not guarded in the kernel here (self-protection off or no bpf LSM)":
-        "aquí los secretos de los códigos de las cuentas no se guardan en el núcleo (autoprotección apagada o sin LSM bpf)",
+    "the accounts' code secrets are not guarded in the kernel here (self-protection off, or its programs are not in the kernel)":
+        "aquí los secretos de los códigos de las cuentas no se guardan en el núcleo (autoprotección apagada, o sus programas no están en el núcleo)",
     "the accounts' code secrets are guarded in the kernel, also with the gate stopped (pinned set)":
         "los secretos de los códigos de las cuentas se guardan en el núcleo, también con el gate parado (conjunto fijado)",
     "the accounts' code secrets are guarded in the kernel while the gate runs":
@@ -13209,8 +13237,8 @@ ES = {
         'los rechazos de Samba no se cuentan dentro de smbd: Arx no puede leer lo que carga smbd ({pid}): {why}',
     'a security profile (such as AppArmor) for smbd that does not let root read its /proc':
         'un perfil de seguridad (como AppArmor) para smbd que no deja a root leer su /proc',
-    'without the bpf LSM active, a change to smbd between two sweeps is not seen ({why})':
-        'sin el LSM bpf activo, un cambio en smbd entre dos barridos no se ve ({why})',
+    'without its program in the kernel, a change to smbd between two sweeps is not seen ({why})':
+        'sin su programa en el núcleo, un cambio en smbd entre dos barridos no se ve ({why})',
     'its code in memory was rewritten ({path}, {kb} kB): restart smbd':
         'su código en memoria fue reescrito ({path}, {kb} kB): reinicia smbd',
     '{who} opened it to read or change its memory (ptrace, process_vm_writev or /proc/<pid>/mem): nothing counts until smbd restarts':

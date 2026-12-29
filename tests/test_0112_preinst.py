@@ -24,6 +24,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
 from arx import cli, sdbus  # noqa: E402
 from arx.modules import selfprotect, service  # noqa: E402
+import _nohost  # noqa: E402
 
 ROOT = os.path.join(os.path.dirname(__file__), "..")
 
@@ -182,6 +183,7 @@ class TheUninstall(unittest.TestCase):
         self.planned = os.path.join(self.d, "planned-stop")
         self.dns_unit = os.path.join(self.d, "arx-dnsearly.service")
         self.alive = set()
+        _nohost.own_root(self)
 
         def sc(*args, **kw):
             self.calls.append(args)

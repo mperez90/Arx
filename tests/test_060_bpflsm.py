@@ -320,9 +320,13 @@ class Wiring(unittest.TestCase):
     def test_available_explains_the_boot_parameter(self):
         p = self.d / "lsm"
         p.write_text("lockdown,capability,yama,apparmor")
-        with mock.patch.object(bpflsm, "LSM_LIST", str(p)), mock.patch.object(bpflsm, "BTF_PATH", str(p)):
+        from arx.modules import hookmode    # sin bpf en la lista y sin poder de la otra forma (el BTF no lo es)
+        with mock.patch.object(bpflsm, "LSM_LIST", str(p)), mock.patch.object(bpflsm, "BTF_PATH", str(p)), \
+                mock.patch.dict(hookmode._decided, clear=True), mock.patch.object(hookmode, "_set_pinned", lambda _b: False), \
+                mock.patch.object(hookmode.platform, "machine", lambda: "x86_64"), mock.patch.object(os, "geteuid", lambda: 0):
             ok, why = bpflsm.available()
         self.assertFalse(ok)
+        self.assertIn("not BTF", why)
         self.assertIn("lsm=lockdown,capability,yama,apparmor,landlock,bpf", why)   # 0.1.2 (O5): conserva landlock
 
     def test_what_the_kernel_did_not_take_starts_with_its_reason(self):

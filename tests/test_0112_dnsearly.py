@@ -22,6 +22,7 @@ from arx import runcmd  # noqa: E402
 from arx import config  # noqa: E402
 from arx.modules import dnsearly, dnstunnel, flowwatch, gate, selfprotect, service  # noqa: E402
 from _stopped import units_stopped  # noqa: E402
+import _nohost  # noqa: E402
 
 SRC = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "src")
 C2 = "45.9.148.99"
@@ -607,6 +608,7 @@ class Unit(unittest.TestCase):
         self.assertEqual(calls, [("rule",), ("daemon-reload",), ("enable", "--now", "arx-dnsearly.service")])
 
     def test_uninstall_stops_it_with_the_guard_while_the_gate_still_answers(self):
+        _nohost.own_root(self)
         d = _isolate(self)
         calls = []
         dirs = (os.path.join(d, "arx.service.d"), os.path.join(d, "arx-dnsearly.service.d"))
@@ -614,6 +616,7 @@ class Unit(unittest.TestCase):
             os.makedirs(x)
         config.write_json(config.state_dir() / dnsearly.STORE, {"v": 1})
         with mock.patch.object(service, "_systemd_available", lambda: True), \
+                mock.patch.object(service, "PLANNED_STOP", os.path.join(d, "planned")), \
                 mock.patch.object(service, "_is_root", lambda: True), \
                 mock.patch.object(service, "DROPIN_DIRS", dirs), \
                 mock.patch.object(selfprotect, "settings", lambda cfg: {"enabled": False}), \

@@ -626,6 +626,9 @@ def cmd_status(args: argparse.Namespace) -> int:
             print(tr("                 at least {n} files changed or deleted before Arx could copy them", n=gone)
                   if burst.get("lost") else
                   tr("                 {n} files changed or deleted before Arx could copy them", n=gone))
+        if burst.get("refused"):
+            print(tr("                 {n} operations asked for through io_uring not done: Arx could not look in time",
+                     n=burst["refused"]))
     still = (gst.get("still") or {}) if isinstance(gst, dict) else {}
     if still.get("on") or still.get("why"):   # resumeguard: lo que Arx paró sigue parado hasta que lo suelte
         print(tr("  kept stopped   on · {d} attempts to resume denied", d=still.get("denied", 0)) if still.get("on") else

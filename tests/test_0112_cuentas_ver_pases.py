@@ -25,6 +25,7 @@ from arx import accounts, config  # noqa: E402
 from arx.modules import selfprotect  # noqa: E402
 from test_0112_cuentas_gate import KEY, _Gate  # noqa: E402
 import _fakeproc  # noqa: E402  (pids inventados: su /proc, simulado)
+import _nohost  # noqa: E402
 
 
 class S5_ConfigPassesNameTheirKey(_Gate):
@@ -145,6 +146,7 @@ class LabSystemd_UninstallingKeepsThePermit(unittest.TestCase):
 
         from arx.modules import maintenance, profile, response, service, upgrade_permit
         calls = []
+        _nohost.own_root(self)
         d = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, d, True)
         with mock.patch.dict(os.environ, {"ARX_STATE_DIR": d, "ARX_CONFIG_DIR": os.path.join(d, "c"), **env}), \

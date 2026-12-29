@@ -37,7 +37,7 @@ sys.path[:0] = [os.path.join(HERE, "..", "src"), HERE]
 import test_0112_crear_en_el_nucleo as made  # noqa: E402
 from arx import cgroupfs, config  # noqa: E402
 from arx.modules import (bindtrace, bpflsm, bpfring, cryptprobe, dnsasked, kbrake, keepguard, kguard, kshield, landtrace, modguard, origin,  # noqa: E402
-                         ownmark, piprun, procguard, readerlog, resumeguard, rushguard, smbprobe, sysctlguard, tpmlock,
+                         hookmode, ownmark, piprun, procguard, readerlog, resumeguard, rushguard, smbprobe, sysctlguard, tpmlock,
                          unitchain, webopen)
 
 PINS = "/sys/fs/bpf/arx-load-test"
@@ -114,7 +114,12 @@ def unexpected(why: dict, *heads: str) -> dict:
 def _ready() -> bool:
     if not sys.platform.startswith("linux") or os.geteuid() != 0 or not os.path.exists(bpflsm.BTF_PATH):
         return False
-    return "bpf" in bpflsm.lsm_list()
+    return hookmode.decides()
+
+
+def swaps(*names: str) -> tuple:
+    """Los programas que solo hacen falta donde el núcleo no llama dos veces por un intercambio de nombres."""
+    return names if hookmode.mode() == hookmode.FMODRET else ()
 
 
 class Asked:
@@ -318,7 +323,7 @@ class TheReport(unittest.TestCase):
                 self.assertEqual(unexpected({"two": "x", "four": "y"}, "arx_"), {"four": "y"})
 
 
-@unittest.skipUnless(_ready(), "pide root y el LSM bpf activo")
+@unittest.skipUnless(_ready(), "pide root y un núcleo que deje decidir a los programas (hookmode)")
 class ThePinnedSet(unittest.TestCase):
     """El conjunto de códigos, fijado de verdad en bpffs."""
 
@@ -409,7 +414,7 @@ sys.stdin.read()
 """
 
 
-@unittest.skipUnless(_ready(), "pide root y el LSM bpf activo")
+@unittest.skipUnless(_ready(), "pide root y un núcleo que deje decidir a los programas (hookmode)")
 class TheHandover(unittest.TestCase):
     """Los árboles de Arx sin gate, entre uno y otro: el guardián registrado escribe lo suyo; los demás, no."""
 
@@ -554,6 +559,13 @@ class TheCi(unittest.TestCase):
         self.assertLess(reboot, witness)
         self.assertLess(witness, self.vm.index("scripts/run_tests.py $args"))
 
+    def test_the_whole_list_runs_in_both_modes(self):
+        """Sin bpf en lsm= y con él: en cada vuelta, el núcleo arrancado así y el modo comprobado antes de las pruebas."""
+        order = [self.vm.index(x) for x in ('\n  lsm_is "$without"\n', "\nwitness fmodret\n", "\nbattery fmodret\n",
+                                            '\nlsm_is "$with"\n', "\nwitness lsm\n", "\nbattery lsm\n", '\nexit "$rc"\n')]
+        self.assertEqual(order, sorted(order))
+        self.assertEqual((self.vm.count("scripts/run_tests.py"), self.vm.count("scripts/run_tests.py $args")), (1, 1))
+
     def test_the_flow(self):
         step = self.kernels.replace(" \\\n", " ")      # la orden, en una sola línea
         for what in ("nucleo_carga", "copia_sellada"):
@@ -630,7 +642,7 @@ class TheEarlyGuardWithoutTheLsm(unittest.TestCase):
         once_denies_the_second(self, lsm=False)
 
 
-@unittest.skipUnless(_ready(), "pide root y el LSM bpf activo")
+@unittest.skipUnless(_ready(), "pide root y un núcleo que deje decidir a los programas (hookmode)")
 class EveryProgram(unittest.TestCase):
     """Cada cargador, entero, en este núcleo."""
 
@@ -724,6 +736,7 @@ class EveryProgram(unittest.TestCase):
             kc.retry_pin_guard()
             self.assertEqual(lin.why, {})
             self.assertEqual(set(kc.why), {h for h in kguard.HOOKS if older(f"arx_kc_{h}")}, kc.why)
+            hashes = hashes and hookmode.sleepable()
             self.assertEqual((kc.sleepable, kc.retried), ({"memexec": hashes, "mmapx": hashes}, {}))
             self.assertTrue(kc.copies.alive())
             self.assertEqual(kc.verify()["bad"], [])
@@ -745,7 +758,7 @@ class EveryProgram(unittest.TestCase):
         self.assertEqual(homes.lost(), 0)
 
     def test_tree_brake(self):
-        want = [*(f"arx_{n}" for n in kshield.VALUABLE_HOOKS), "arx_vt_mkdir", "arx_vt_mkwrite", "arx_vt_kill",
+        want = [*(f"arx_{n}" for n in kshield.valuable_hooks()), "arx_vt_mkdir", "arx_vt_mkwrite", "arx_vt_kill",
                 "arx_vt_ptrace"]
         with open(bpflsm.BTF_PATH, "rb") as f:
             off = kguard.offsets(bpflsm.BTF(f.read()))
@@ -781,9 +794,10 @@ class EveryProgram(unittest.TestCase):
             self.assertEqual((still.missing, still.told, sorted(still.links)), ([], None, ["kill", "sigio", "told", "trace"]))
 
     def test_burst(self):
-        with self.every(*(f"arx_burst_{h[:5]}" for h in rushguard.HOOKS)):
+        want = (*(f"arx_burst_{h[:5]}" for h in rushguard.HOOKS), *swaps("arx_burst_swap"))
+        with self.every(*want):
             burst = self.closing(rushguard.Burst())
-            self.assertEqual(len(burst.links), len(rushguard.HOOKS))
+            self.assertEqual(len(burst.links), len(want))
 
     def test_landlock_trace(self):
         with open(bpflsm.BTF_PATH, "rb") as f:
@@ -908,7 +922,7 @@ class EveryProgram(unittest.TestCase):
             self.assertEqual((g.state, g.why), ("on", None))
             g.round(True, sec)
             # el número lo dice un programa LSM: sin «bpf» entre los LSM del arranque se carga y no corre, y no se sabe
-            judged = "bpf" in bpflsm.lsm_list()
+            judged = hookmode.decides()
             self.assertEqual((g.state, g.why, g.sec is sec, g._known is sec), ("on", None, True, judged))
             for a in w.asked:                # el de referencia solo se carga: se mira cómo queda
                 a.attached |= a.name == "arx_reference"

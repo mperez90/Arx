@@ -30,6 +30,7 @@ from arx import accounts, config, tpmseal  # noqa: E402
 from arx.modules import selfprotect, service, uninstall  # noqa: E402
 from _cuentas_fake import _Gate  # noqa: E402
 from test_0112_cuentas_purga_tpm import Bpffs, _WithTPM  # noqa: E402
+import _nohost  # noqa: E402
 
 ROOT = os.path.join(os.path.dirname(__file__), "..")
 
@@ -67,6 +68,7 @@ class Uninstalling(_WithTPM, _Gate):
 
     def setUp(self):
         super().setUp()
+        _nohost.own_root(self)
         self.fs = Bpffs(self)
         tpmseal._keys.clear()
         self.addCleanup(tpmseal._keys.clear)
@@ -305,6 +307,7 @@ class TheServiceLeavesNothingOfArx(unittest.TestCase):
         from _core_fixture import _isolate
         _isolate(self)
         self.calls, self.rmdirs = [], []
+        self.root = _nohost.own_root(self)
         from arx.modules import auditnl, kshield, maintenance, profile, ransomcanary, response, sensors
         stubs = [mock.patch.object(service, "_systemd_available", lambda: True),
                  mock.patch.object(service, "_is_root", lambda: True),
@@ -313,7 +316,7 @@ class TheServiceLeavesNothingOfArx(unittest.TestCase):
                  mock.patch.object(service, "_gate_holds_removal", lambda: False),
                  mock.patch.object(service, "PLANNED_STOP", os.path.join(os.environ["ARX_STATE_DIR"], "stop")),
                  mock.patch.object(service.os, "rmdir", lambda d, *a, real=os.rmdir, **k: self.rmdirs.append(d)
-                                   if str(d).startswith("/etc/systemd/") else real(d, *a, **k)),
+                                   if str(d).startswith(self.root) else real(d, *a, **k)),
                  mock.patch.object(selfprotect, "settings", lambda cfg=None: {"enabled": False}),
                  mock.patch.object(selfprotect, "remove_dropin", lambda: None),
                  mock.patch.object(selfprotect, "ask_gate", lambda req, **kw: None),

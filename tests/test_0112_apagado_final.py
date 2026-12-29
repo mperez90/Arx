@@ -31,6 +31,7 @@ from arx import config, sdbus  # noqa: E402
 from arx.modules import dnsearly, gate, selfprotect, service, vitals  # noqa: E402
 from _stopped import units_stopped  # noqa: E402
 import _event_files  # noqa: E402
+import _nohost  # noqa: E402
 
 REAL = [("reboot.target", "start"), ("systemd-reboot.service", "start"), ("shutdown.target", "start")]
 LINUX = sys.platform.startswith("linux")
@@ -945,6 +946,7 @@ class UninstallingForgetsTheWatch(_Gate):
     def test_the_uninstall_tells_the_gate_before_stopping_it(self):
         class Enough(Exception):
             """Lo que la desinstalación hace después de parar el gate no se prueba aquí."""
+        _nohost.own_root(self)
         order = []
         with mock.patch.object(service, "_systemd_available", lambda: True), \
                 mock.patch.object(service, "_is_root", lambda: True), \

@@ -28,6 +28,7 @@ from arx.modules import bpflsm, born, procsig, selfprotect  # noqa: E402
 from arx.modules.response import (accounts_lock, actuators, confinement, decide, ending, freezer, identity,  # noqa: E402
                                   blocking, intentmap, intents, policy, tier1)
 import _fakecgroup  # noqa: E402
+import _nohost  # noqa: E402
 from _fulldisk import FullDisk  # noqa: E402
 
 LINUX = sys.platform == "linux"
@@ -660,6 +661,11 @@ class TheMapAmongWhatTheSetKeeps(unittest.TestCase):
 
 class WhoTakesTheMapAway(Own):
     """El mapa se va con el gate: al desinstalar, al bajar de versión y al quitar el paquete; con un gate que sigue, se queda."""
+
+    def setUp(self):
+        super().setUp()
+        _nohost.own_units(self, os.path.join(self.d, "host"))
+        _nohost.no_installed_arx(self)
 
     def uninstall(self, stays):
         from _stopped import units_stopped
