@@ -199,16 +199,65 @@ class ReadTests(unittest.TestCase):
 
     def test_the_queue_is_empty_only_if_another_event_would_have_fit(self):
         for left, emptied in ((0, False), (100, False), (fanfd.SLACK - 1, False), (fanfd.SLACK, True), (fanfd.READ_MAX, True)):
-            with mock.patch.object(fanfd, "room", lambda: fanfd.READ_MAX), \
+            with mock.patch.object(fanfd, "room", lambda *_a: fanfd.READ_MAX), \
                     mock.patch.object(os, "read", lambda fd, size, left=left: b"x" * (size - left)):
                 self.assertEqual(fanfd.read(7)[1], emptied, left)
 
-    def test_every_reader_of_permissions_uses_it(self):
+    def test_each_reader_says_what_an_event_brings(self):
+        self.limit, self.used = 1024, 1024 - 128 - 9
+        self.assertEqual(fanfd.room(10.0, **fanfd.PIDFD_EVENT), 4 * 32)
+        self.limit = 65536
+        fanfd._free.update(at=float("-inf"), n=0)
+        self.assertEqual(fanfd.room(10.0, **fanfd.PIDFD_EVENT), fanfd.READ_MAX)
+        self.assertEqual(fanfd.room(10.0, events=fanfd.NOTICES), fanfd.NOTICES * fanfd.EVENT_BYTES)
+
+    def test_readers_at_once_share_what_is_left(self):
+        self.limit, self.used = 1024, 1024 - 128 - 300
+        asked = []
+
+        def read(fd, size):
+            asked.append(size // fanfd.EVENT_BYTES)
+            if fd < 9:             # mientras uno lee, lee otro
+                fanfd.read(fd + 1, events=200)
+            return b"x" * fanfd.EVENT_BYTES
+        with mock.patch.object(os, "read", read):
+            fanfd.read(7, events=200)
+        self.assertEqual(asked, [200, 100, 1])
+        self.assertEqual(fanfd._free["taking"], 0)
+
+    def test_what_was_read_counts_before_the_next_count(self):
+        self.limit, self.used = 8192, 100
+        with mock.patch.object(os, "read", lambda fd, size: b"x" * size), mock.patch.object(fanfd.time, "monotonic", lambda: 10.0):
+            fanfd.read(7)
+            self.assertEqual((fanfd._free["n"], self.asked), (8192 - 100 - 128 - 2730, 1))
+            self.used += 2730
+            fanfd.read(8)
+            self.assertEqual(self.asked, 2)        # ya no sobran: se cuentan otra vez
+
+    def test_a_read_that_fails_gives_its_share_back(self):
+        with mock.patch.object(os, "read", side_effect=BlockingIOError), self.assertRaises(BlockingIOError):
+            fanfd.read(7)
+        self.assertEqual(fanfd._free["taking"], 0)
+
+    def test_a_reader_of_names_always_asks_for_room_for_one(self):
+        fanfd._free.update(at=float("-inf"), n=0)
+        with mock.patch.object(os, "read", return_value=b"") as read, \
+                mock.patch.object(fanfd, "_open_now", return_value=8000), \
+                mock.patch("resource.getrlimit", return_value=(8192, 8192)):
+            fanfd.read(7, size=64, events=256, least=512)
+            read.assert_called_with(7, 64 * (8192 - 8000 - fanfd.RESERVE) if 8192 - 8000 - fanfd.RESERVE > 8 else 512)
+            fanfd._free.update(at=float("-inf"), n=0)
+            fanfd._open_now.return_value = 8192
+            fanfd.read(7, size=64, events=256, least=512)
+            read.assert_called_with(7, 512)
+
+    def test_every_reader_that_gets_descriptors_uses_it(self):
         import ast
         import inspect
 
-        from arx.modules import gate, gateown
-        for mod, where in ((gate, 2), (gateown, 2), (execfanwatch, 1), (filewatch, 1)):
+        from arx.modules import authorwatch, depinstall, gate, gateown, kdumpid, kubenode, ransomware, weblog, webrce
+        for mod, where in ((gate, 2), (gateown, 2), (execfanwatch, 1), (filewatch, 1), (kdumpid, 1), (ransomware, 1),
+                           (weblog, 1), (webrce, 1), (depinstall, 1), (kubenode, 1), (authorwatch, 1)):
             calls = [ast.unparse(n.func) for n in ast.walk(ast.parse(inspect.getsource(mod))) if isinstance(n, ast.Call)]
             self.assertEqual(calls.count("fanfd.read"), where, mod.__name__)
 

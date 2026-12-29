@@ -29,7 +29,7 @@ import threading
 import time
 
 from arx import runcmd
-from arx.modules import fusefence
+from arx.modules import fanfd, fusefence
 from arx.textio import textlines
 
 WEB_SERVERS = re.compile(r"^(?:nginx|openresty|angie|freenginx|apache2|httpd|httpd-worker|httpd-event|lighttpd|caddy|"
@@ -586,7 +586,7 @@ def drain(now: float | None = None) -> int:
     batch: list[tuple] = []
     while True:
         try:
-            data = os.read(fd, 64 * 1024)
+            data, _emptied = fanfd.read(fd, events=fanfd.NOTICES, **fanfd.PIDFD_EVENT)   # sin pidfd, caben de sobra
         except BlockingIOError:
             break
         except OSError:

@@ -46,6 +46,7 @@ NEW_DIRS = 64
 MARK_EVERY_S = 300.0       # las carpetas se repasan cada tanto; una nueva dentro de las vigiladas, en cuanto se crea
 READ_BYTES = 16 * 1024
 EVENT_MIN = 64             # lo menos que ocupa un aviso con la carpeta, el nombre y su pidfd
+READ_LEAST = 512           # en una lectura cabe un aviso con el nombre más largo
 BATCH = 64                 # avisos por vuelta del hilo de los anillos: lo urgente no espera a esto
 PER_SECOND = 500           # más que esto, y lo que quede se lee en el barrido
 SWEEP_EVENTS = 20000
@@ -323,9 +324,8 @@ def _read(most: int) -> int:
     seen, whos = 0, {}
     while seen < most:
         before = origin.dates_now()                        # lo que cambie después de esto no lleva una fecha anterior
-        size = min(READ_BYTES, max(512, fanfd.room() // fanfd.EVENT_BYTES * EVENT_MIN))
         try:
-            data = os.read(_state["fd"], size)
+            data, _empty = fanfd.read(_state["fd"], size=EVENT_MIN, events=READ_BYTES // EVENT_MIN, least=READ_LEAST)
         except BlockingIOError:
             data = b""
         if not data:

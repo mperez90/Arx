@@ -41,7 +41,7 @@ import time
 import urllib.parse
 
 from arx import fsname, memo
-from arx.modules import vitals, webapps, webbook, webpages, webroots, webworkers
+from arx.modules import fanfd, vitals, webapps, webbook, webpages, webroots, webworkers
 
 FAN_CLASS_NOTIF, FAN_CLOEXEC, FAN_NONBLOCK, FAN_UNLIMITED_MARKS = 0x0, 0x1, 0x2, 0x20
 FAN_CLOSE_WRITE, FAN_EVENT_ON_CHILD, FAN_Q_OVERFLOW = 0x8, 0x08000000, 0x4000
@@ -490,7 +490,7 @@ def _listen(fd: int, libc) -> None:
         if not any(f == fd for f, _ev in ready):
             continue
         try:
-            data = os.read(fd, 64 * 1024)
+            data, _emptied = fanfd.read(fd, events=fanfd.NOTICES)
         except BlockingIOError:
             continue
         except OSError:

@@ -2685,7 +2685,7 @@ class Watch:
             if not any(fd == self.fd for fd, _ev in ready):
                 return
         try:
-            data = os.read(self.fd, 65536)
+            data, _emptied = fanfd.read(self.fd, events=fanfd.NOTICES)
         except BlockingIOError:
             return
         except OSError:
