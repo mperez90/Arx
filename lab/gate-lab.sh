@@ -412,17 +412,18 @@ ne_says() {
 }
 systemctl daemon-reload; systemctl restart arxlab-ne; sleep 2
 check "sin la propuesta, el servicio ejecuta desde /tmp" ne_says '^ran'
-py "
-from arx.modules import noexec, profile
-# lo que Arx habría aprendido observándolo: solo ejecuta /bin/sh (NoExecPaths solo se aplica a lo ya observado)
-profile._save({'subjects': {'system.slice/arxlab-ne.service': {'unit': 'arxlab-ne.service', 'execs': ['/usr/bin/sh'],
-               'status': 'watching', 'exec_until': '2020-01-01T00:00:00+00:00'}}})
-print('    ', noexec.apply('noexec:arxlab-ne.service'))"
+# el perfil se aprende en días y solo lo escribe Arx: aquí se pone el mismo drop-in que pone la propuesta, y se retira con
+# su orden de verdad
+NE_CONF=$(py "from arx.modules import noexec; print(noexec.dropin_path('arxlab-ne.service'))")
+install -d -m 755 "$(dirname "$NE_CONF")"
+py "from arx.modules import noexec; print(noexec.dropin_text('arxlab-ne.service'), end='')" > "$NE_CONF"
+systemctl daemon-reload
 systemctl restart arxlab-ne; sleep 2
 check "con ella (tras reiniciarlo), el kernel lo deniega" ne_says 'permission denied'   # EACCES, del montaje; el gate contesta EPERM
-py "
-from arx.modules import noexec
-print('    ', noexec.revert('noexec:arxlab-ne.service'))"
+NE_HAD=no; [ -s "$NE_CONF" ] && NE_HAD=yes
+acct proposals revert noexec:arxlab-ne.service | tail -1 | sed 's/^/    | /'
+# testigo: el drop-in estaba y tenía contenido justo antes de la orden
+check "la orden de deshacerla quita su drop-in" bash -c "[ '$NE_HAD' = yes ] && [ ! -e '$NE_CONF' ]"
 systemctl restart arxlab-ne; sleep 2
 check "y al deshacerla vuelve a poder" ne_says '^ran'
 systemctl stop arxlab-ne; rm -f /etc/systemd/system/arxlab-ne.service; systemctl daemon-reload
