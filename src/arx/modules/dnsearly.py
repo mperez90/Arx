@@ -1081,6 +1081,7 @@ def run_service(cfg: dict | None = None) -> int:
     cfg = config.load_config() if cfg is None else cfg
     _preload()
     from arx.modules import gate, selfprotect
+    vitals.release_loading()
     gate._no_core_dumps()
     gate._forbid_processes(label=tr("DNS watch"))
     if not gate._seccomp_no_processes():

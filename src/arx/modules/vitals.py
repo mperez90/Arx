@@ -35,6 +35,7 @@ from __future__ import annotations
 
 import ctypes
 import errno
+import gc
 import itertools
 import os
 import sys
@@ -886,6 +887,14 @@ def trim_malloc(now: float | None = None, force: bool = False) -> int | None:
         _malloc["released"] += released
         _malloc["last_released"] = released
     return released
+
+
+def release_loading() -> int | None:
+    """Al acabar de cargar los módulos: compilarlos (el paquete no lleva .pyc) deja libres decenas de MB que glibc
+    retiene. Lo que quede en ciclos se recoge y las páginas libres vuelven al sistema; en el gate, antes de bloquear su
+    memoria: después ya no se pueden devolver."""
+    gc.collect()
+    return trim_malloc(force=True)
 
 
 def malloc_status() -> dict:

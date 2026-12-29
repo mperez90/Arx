@@ -208,6 +208,18 @@ class GlibcAllocator(StateDir):
         self.assertFalse(vitals.tune_malloc())
         self.assertIsNone(vitals.trim_malloc(force=True))
 
+    def test_what_loading_the_modules_left_goes_back_before_the_gate_locks_its_memory(self):
+        from arx.modules import gate, selfprotect
+        did = []
+        with mock.patch.object(vitals.gc, "collect", lambda: did.append("collect")), \
+                mock.patch.object(vitals, "trim_malloc", lambda force=False: did.append(("trim", force))), \
+                mock.patch.object(gate, "secure_memory", lambda who: did.append(who)), \
+                mock.patch.object(selfprotect, "prepare_gate", lambda: None), \
+                mock.patch.object(gate, "_forbid_processes", lambda: None), \
+                mock.patch.dict(gate._seccomp_state, {"on": True}):
+            gate._barriers()
+        self.assertEqual(did, ["collect", ("trim", True), "arx-gate"])
+
     def test_a_trim_that_is_enough_avoids_the_restart(self):
         high = self.cgroup(360 * MB, name="high")
         low = self.cgroup(200 * MB, name="low")

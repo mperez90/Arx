@@ -5681,7 +5681,8 @@ def _barriers() -> None:
     _verifier_only. Antes, lo único que el gate lanza y solo al arrancar: abrir (o crear) con el TPM la llave de datos
     de los secretos de las cuentas (systemd-creds), con la memoria ya fuera del swap (secure_memory). Se puede llamar
     dos veces (_verifier_only tras un fallo de abrir)."""
-    from arx.modules import selfprotect
+    from arx.modules import selfprotect, vitals
+    vitals.release_loading()
     secure_memory("arx-gate")
     selfprotect.prepare_gate()
     _forbid_processes()
