@@ -3493,6 +3493,8 @@ def _memwatch_start(cfg: dict) -> bool:
 
     from arx.modules import bpflsm, selfprotect
 
+    began = time.monotonic()
+
     def loop() -> None:
         while True:
             time.sleep(vitals.MEM_CHECK_S)
@@ -3500,7 +3502,8 @@ def _memwatch_start(cfg: dict) -> bool:
                 _drain_stray_signals()   # también si el barrido está parado
                 selfprotect.poll_stop()   # R7b: el SIGTERM apuntado sin el hilo que decide, a los 10 s como mucho
                 bpflsm.rest_btf()      # los tipos del núcleo, si ya nadie los pide
-                vitals.trim_malloc()   # cada 5 min, lo que glibc retiene libre vuelve al sistema
+                # cada 5 min (más a menudo recién arrancado), lo que glibc retiene libre vuelve al sistema
+                vitals.trim_malloc(up=time.monotonic() - began)
                 act = vitals.check_memory()
             except Exception as _err:  # noqa: BLE001 - un fallo al leer el cgroup no tumba nada
                 vitals.swallowed("guard._memwatch_start.loop", _err)
@@ -3749,6 +3752,7 @@ def run(once: bool = False, interval: int = 30, chat: bool = False, enforce: boo
         sys.stdout.reconfigure(line_buffering=True)   # lo que no se puede codificar, ya escapado (cli.main)
     if not once and hangguard.in_service():   # el asignador, antes de que arranque ningún hilo
         _quietly(vitals.tune_malloc, False)
+        _quietly(vitals.release_loading, None)   # y lo que dejó libre cargar los módulos, al sistema
     cfg = config.load_config()
     if not cfg:
         print(tr("Arx is not configured. Run:  arx setup"))

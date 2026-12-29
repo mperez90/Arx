@@ -203,6 +203,17 @@ class GlibcAllocator(StateDir):
         self.assertEqual(self.libc.trims, 2)
         self.assertEqual(vitals.malloc_status()["released"], 45 * MB)
 
+    def test_just_started_it_trims_more_often(self):
+        rss = iter([300 * MB, 260 * MB, 260 * MB, 250 * MB, 250 * MB, 249 * MB])
+        step = vitals.MALLOC_SETTLING_TRIM_S
+        with mock.patch.object(vitals, "_rss_anon", lambda: next(rss)):
+            self.assertEqual(vitals.trim_malloc(now=0.0, up=10.0), 40 * MB)
+            self.assertIsNone(vitals.trim_malloc(now=step - 1, up=10.0 + step - 1))
+            self.assertEqual(vitals.trim_malloc(now=step, up=10.0 + step), 10 * MB)
+            self.assertIsNone(vitals.trim_malloc(now=3 * step, up=vitals.MALLOC_SETTLING_S))   # ya asentado
+            self.assertEqual(vitals.trim_malloc(now=step + vitals.MALLOC_TRIM_S, up=600.0), 1 * MB)
+        self.assertEqual(self.libc.trims, 3)
+
     def test_without_glibc_nothing(self):
         vitals._malloc["libc"] = False
         self.assertFalse(vitals.tune_malloc())

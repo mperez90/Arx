@@ -817,6 +817,8 @@ M_TRIM_THRESHOLD, M_MMAP_THRESHOLD, M_ARENA_MAX = -1, -3, -8   # malloc.h de gli
 MALLOC_ARENAS = 2                # el principal y uno para los hilos (con el GIL apenas compiten por él)
 MALLOC_MMAP_BYTES = 128 * 1024   # fijo: desactiva el umbral dinámico, que dejaba los búferes grandes en el montón
 MALLOC_TRIM_S = 300.0
+MALLOC_SETTLING_S = 180.0        # recién arrancado aún carga módulos (los que se importan al usarse): se recorta más
+MALLOC_SETTLING_TRIM_S = 30.0    # a menudo, para que lo que deja compilarlos no se quede hasta el recorte siguiente
 _malloc: dict = {"libc": None, "tuned": None, "at": None, "trims": 0, "released": 0, "last_released": 0}
 
 
@@ -867,12 +869,14 @@ def _rss_anon() -> int | None:
     return None
 
 
-def trim_malloc(now: float | None = None, force: bool = False) -> int | None:
-    """malloc_trim(0) cada MALLOC_TRIM_S (o ya, con `force`): las páginas libres de todas las arenas vuelven al
-    sistema. Devuelve los bytes de memoria anónima que bajó (None si no tocaba o no hay glibc)."""
+def trim_malloc(now: float | None = None, force: bool = False, up: float | None = None) -> int | None:
+    """malloc_trim(0) cada MALLOC_TRIM_S (cada MALLOC_SETTLING_TRIM_S si el proceso lleva `up` segundos y aún se está
+    asentando; o ya, con `force`): las páginas libres de todas las arenas vuelven al sistema. Devuelve los bytes de
+    memoria anónima que bajó (None si no tocaba o no hay glibc)."""
     lib = _glibc()
     now = time.monotonic() if now is None else now
-    if lib is None or (not force and _malloc["at"] is not None and now - _malloc["at"] < MALLOC_TRIM_S):
+    every = MALLOC_SETTLING_TRIM_S if up is not None and up < MALLOC_SETTLING_S else MALLOC_TRIM_S
+    if lib is None or (not force and _malloc["at"] is not None and now - _malloc["at"] < every):
         return None
     _malloc["at"] = now
     before = _rss_anon()

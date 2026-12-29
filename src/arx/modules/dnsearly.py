@@ -1217,6 +1217,7 @@ def run_service(cfg: dict | None = None) -> int:
             if time.monotonic() - last_dog >= WATCHDOG_EVERY_S:
                 last_dog = time.monotonic()
                 gate._sd_notify("WATCHDOG=1")
+                vitals.trim_malloc(up=last_dog - since)   # lo que dejan libre los módulos que se cargan ya en marcha
             if w.new_code():
                 w.restart = w.restart or "code"
                 print(tr("DNS watch: new Arx or Python code installed; restarting while the guard watches DNS"), flush=True)
