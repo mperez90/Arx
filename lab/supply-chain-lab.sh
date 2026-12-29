@@ -12,6 +12,7 @@
 # Solo para probar en local; sin el puente, la corrida sigue sin modelo.
 set -uo pipefail
 cd "$(dirname "$0")/.."
+. lab/setup-arx.sh
 VM=${ARX_LIMA_VICTIM:-arx-victim}
 ATT=arx-attacker
 WORD=palabra-del-lab
@@ -114,7 +115,7 @@ v bash -c 'echo "deb [signed-by=/etc/apt/keyrings/acme.gpg] file:/srv/acme ./" >
   apt-get -o DPkg::Lock::Timeout=300 update -qq >/dev/null 2>&1; DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=300 install -y -qq acme-agent >/dev/null 2>&1'
 check "acme-agent 1.0 instalado desde su repositorio firmado" v systemctl is-active -q acme-agent
 check "y atiende" wait_for 10 serves
-printf '%s\n' "en" "" "" "" "$WORD" "$WORD" "" "" "1" "" "core" "" "" "high" "block" | v arx setup >/dev/null 2>&1
+arx_setup "$WORD" v >/dev/null 2>&1 || { echo "  [FAIL] arx setup"; exit 1; }
 v bash -c 'arx recon >/dev/null; arx learn >/dev/null; arx learn >/dev/null; arx learn --seal >/dev/null'
 v python3 -c "import json; p = '/etc/arx/config.json'; c = json.load(open(p)); c.update(profile_observe_days=0.003, profile_jitter_days=0); json.dump(c, open(p, 'w'))"
 

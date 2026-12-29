@@ -4,6 +4,7 @@
 #   bash lab/uninstall-lab.sh
 set -uo pipefail
 cd "$(dirname "$0")/.."
+. lab/setup-arx.sh
 VM=${ARX_LIMA_VICTIM:-arx-victim}
 WORD=palabra-del-lab
 FAILED=0
@@ -133,7 +134,7 @@ PY
 v bash -c "cd $FAKE && setsid -f python3 server.py >/dev/null 2>&1 < /dev/null"
 fake_up() { v python3 -c 'import socket; socket.create_connection(("127.0.0.1", 18181), 1).close()' 2>/dev/null; }
 check "precondición: canales falsos escuchando en 127.0.0.1:18181" wait_for 10 fake_up
-printf '%s\n' "en" "" "" "" "$WORD" "$WORD" "" "" "1" "" "core" "" "" "high" "block" | v arx setup >/dev/null 2>&1
+arx_setup "$WORD" v >/dev/null 2>&1 || { echo "  [FAIL] arx setup"; exit 1; }
 v bash -c 'arx recon >/dev/null; arx learn >/dev/null; arx learn >/dev/null; arx learn --seal >/dev/null'
 v python3 -c "import json; p = '/etc/arx/config.json'; c = json.load(open(p)); c.update(profile_observe_days=0.003, profile_jitter_days=0); json.dump(c, open(p, 'w'))"
 channels "http://127.0.0.1:18181"

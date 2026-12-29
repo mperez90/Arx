@@ -7,6 +7,7 @@
 #   bash lab/xz-lab.sh
 set -uo pipefail
 cd "$(dirname "$0")/.."
+. lab/setup-arx.sh
 VM=${ARX_LIMA_VICTIM:-arx-victim}
 WORD=palabra-del-lab
 FAILED=0
@@ -82,7 +83,7 @@ payload() { v sh -c "printf '%s\n' '$1' > /usr/local/lib/xz-lab-payload.sh"; }
 payload 'sleep 0.2; touch /tmp/xz-lab-ran'
 v bash -c "mkdir -p /tmp/arxsrc && cp -r $PWD/src $PWD/packaging /tmp/arxsrc/ && cd /tmp/arxsrc && packaging/build-deb.sh >/dev/null 2>&1 && dpkg -i ./dist/arx_all.deb >/dev/null 2>&1"
 check "Arx instalado" v arx --version
-printf '%s\n' "en" "" "" "" "$WORD" "$WORD" "" "" "1" "" "core" "" "" "high" "block" | v arx setup >/dev/null 2>&1
+arx_setup "$WORD" v >/dev/null 2>&1 || { echo "  [FAIL] arx setup"; exit 1; }
 v bash -c 'arx recon >/dev/null; arx learn >/dev/null; arx learn >/dev/null; arx learn --seal >/dev/null'
 v python3 -c "import json; p = '/etc/arx/config.json'; c = json.load(open(p)); c.update(profile_observe_days=0.003, profile_jitter_days=0); json.dump(c, open(p, 'w'))"
 v arx service install --enforce >/dev/null 2>&1

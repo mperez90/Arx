@@ -9,6 +9,7 @@
 #   ARX_LIMA_VICTIM=arx-victim bash lab/m4-real-lab.sh
 set -uo pipefail
 cd "$(dirname "$0")/.."
+. lab/setup-arx.sh
 VM=${ARX_LIMA_VICTIM:-arx-victim}
 SETTLE=${M4_SETTLE:-45}
 PW=palabra-del-lab
@@ -68,7 +69,7 @@ vb 'set -e; mkdir -p /root/m4 /root/.ssh; cd /root/m4
   printf "#!/bin/sh\necho arxlab-m4\n" > /tmp/m4askpass.sh; chmod +x /tmp/m4askpass.sh
   systemctl reload ssh 2>/dev/null || systemctl reload sshd 2>/dev/null
   for i in 1 2 3; do ip addr add 10.9.9.$i/32 dev lo; done'
-printf '%s\n' "en" "" "" "" "$PW" "$PW" "" "" "1" "" "core" "" "" "high" "block" | v arx setup >/dev/null 2>&1
+arx_setup "$PW" v >/dev/null 2>&1 || { echo "  [FAIL] arx setup"; exit 1; }
 vb 'arx recon >/dev/null; arx learn >/dev/null; arx learn >/dev/null; arx learn --seal >/dev/null'
 v arx service install --enforce >/dev/null 2>&1
 v systemctl is-active -q arx || { echo "  [FAIL] Arx no quedó en guardia"; exit 1; }

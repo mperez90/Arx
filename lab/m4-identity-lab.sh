@@ -12,6 +12,7 @@
 #   bash lab/m4-identity-lab.sh            ARX_LIMA_VICTIM=arx-deb13-rc9 bash lab/m4-identity-lab.sh
 set -uo pipefail
 cd "$(dirname "$0")/.."
+. lab/setup-arx.sh
 VM=${ARX_LIMA_VICTIM:-arx-deb13-rc9}
 WORD=palabra-del-lab
 NEWIP=10.9.9.9            # origen «nuevo»: una IP secundaria en loopback, no sellada
@@ -44,7 +45,7 @@ v arx --version >/dev/null 2>&1 || { echo "  [FAIL] Arx no instaló"; exit 1; }
 vb 'set -e; mkdir -p /root/m4 /root/.ssh; cd /root/m4
   ssh-keygen -q -t ed25519 -N "" -f sellada
   cat sellada.pub > /root/.ssh/authorized_keys; chmod 600 /root/.ssh/authorized_keys'
-printf '%s\n' "en" "" "" "" "$WORD" "$WORD" "" "" "1" "" "core" "" "" "high" "block" | v arx setup >/dev/null 2>&1
+arx_setup "$WORD" v >/dev/null 2>&1 || { echo "  [FAIL] arx setup"; exit 1; }
 vb 'arx recon >/dev/null; arx learn >/dev/null; arx learn >/dev/null; arx learn --seal >/dev/null'
 v arx service install --enforce >/dev/null 2>&1
 v systemctl is-active -q arx || { echo "  [FAIL] Arx no quedó en guardia"; exit 1; }

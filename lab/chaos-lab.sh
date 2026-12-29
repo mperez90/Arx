@@ -12,6 +12,7 @@
 #   bash lab/chaos-lab.sh            ARX_LIMA_VICTIM=arx-deb13-rc9 bash lab/chaos-lab.sh
 set -uo pipefail
 cd "$(dirname "$0")/.."
+. lab/setup-arx.sh
 VM=${ARX_LIMA_VICTIM:-arx-deb13-rc9}
 WORD=palabra-del-lab
 SETTLE=${ARX_CHAOS_SETTLE:-70}   # ~2 barridos de 30 s
@@ -57,7 +58,7 @@ vb 'systemctl disable --now arx arx-firewall 2>/dev/null; pkill -9 -f "[a]rx.pyz
   systemctl enable --now auditd >/dev/null 2>&1'
 vb "mkdir -p /tmp/arxsrc && cp -r $PWD/src $PWD/packaging /tmp/arxsrc/ && cd /tmp/arxsrc && packaging/build-deb.sh >/dev/null 2>&1 && dpkg -i ./dist/arx_all.deb >/dev/null 2>&1"
 v arx --version >/dev/null 2>&1 || { echo "  [FAIL] Arx no instaló"; exit 1; }
-printf '%s\n' "en" "" "" "" "$WORD" "$WORD" "" "" "1" "" "core" "" "" "high" "block" | v arx setup >/dev/null 2>&1
+arx_setup "$WORD" v >/dev/null 2>&1 || { echo "  [FAIL] arx setup"; exit 1; }
 vb 'arx recon >/dev/null; arx learn >/dev/null; arx learn >/dev/null; arx learn --seal >/dev/null'
 v arx service install --enforce >/dev/null 2>&1
 v systemctl is-active -q arx || { echo "  [FAIL] Arx no quedó en guardia"; exit 1; }

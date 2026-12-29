@@ -11,7 +11,7 @@ OUT=${OUT:-lxc-out}
 GUARD_MIN=${GUARD_MIN:-20}
 IMAGE=${IMAGE:-ubuntu:24.04}
 CT=arx-guest
-WORD=field-lab-word
+KEY="a long key for the field lab"    # the superadmin of this disposable container
 HERE=$(cd "$(dirname "$0")" && pwd)
 
 [ "$(id -u)" = 0 ] || { echo "run as root"; exit 2; }
@@ -23,6 +23,8 @@ LOG="$OUT/actions.log"
 : > "$OUT/marks.env"
 log() { printf '%s %s\n' "$(date -u +%FT%TZ)" "$*" | tee -a "$LOG"; }
 mark() { printf '%s=%s\n' "$1" "$2" >> "$OUT/marks.env"; }
+# shellcheck source=lab/setup-arx.sh
+. "$HERE/setup-arx.sh"
 in_ct() { lxc exec "$CT" -- bash -c "$1"; }
 
 log "== LXD and an unprivileged $IMAGE container"
@@ -42,10 +44,20 @@ lxc file push "$DEB" "$CT/root/arx_all.deb"
 in_ct 'export DEBIAN_FRONTEND=noninteractive; apt-get update -qq >/dev/null 2>&1; apt-get install -y -qq /root/arx_all.deb' \
     > "$OUT/install.txt" 2>&1
 in_ct 'arx --version' | tee -a "$OUT/env.txt" || { log "FAIL: arx did not install"; tail -30 "$OUT/install.txt"; exit 1; }
-in_ct "printf '%s\n' en '' '' '' $WORD $WORD '' '' 1 '' core '' '' high block | arx setup" > "$OUT/setup.txt" 2>&1
-in_ct 'arx recon; arx learn; sleep 60; arx learn; arx learn --seal' > "$OUT/learn.txt" 2>&1; log "learn and seal rc=$?"
+arx_setup "$KEY" lxc exec "$CT" -- > "$OUT/setup.txt" 2>&1 \
+    || { log "FAIL: arx setup"; tail -20 "$OUT/setup.txt"; exit 1; }
+in_ct 'arx recon; arx learn; sleep 60; arx learn; arx learn --seal' > "$OUT/learn.txt" 2>&1; rc=$?; log "learn and seal rc=$rc"
+[ "$rc" = 0 ] || { tail -20 "$OUT/learn.txt"; exit 1; }
 in_ct 'arx service install' > "$OUT/service.txt" 2>&1; log "service install rc=$?"
 sleep 20
+# Active, and still the same process a little later: a service that keeps starting again is active now and then.
+first=$(in_ct 'systemctl show arx -p MainPID --value')
+sleep 20
+if ! in_ct 'systemctl is-active -q arx' || [ "$first" = 0 ] || [ "$first" != "$(in_ct 'systemctl show arx -p MainPID --value')" ]; then
+    log "FAIL: arx.service does not stay active after install"
+    in_ct "journalctl -u arx --no-pager --since @$LXC_T0 | tail -40"
+    exit 1
+fi
 mark soak_start "$(date -u +%FT%TZ)"
 end=$(( $(date +%s) + GUARD_MIN * 60 ))
 n=0

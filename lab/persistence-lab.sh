@@ -13,6 +13,7 @@
 #   bash lab/persistence-lab.sh                 ARX_LIMA_VICTIM=arx-deb13-rc9 bash lab/persistence-lab.sh
 set -uo pipefail
 cd "$(dirname "$0")/.."
+. lab/setup-arx.sh
 VM=${ARX_LIMA_VICTIM:-arx-deb13-rc9}
 WORD=palabra-del-lab
 TIMEOUT=${ARX_PERSIST_TIMEOUT:-75}
@@ -84,7 +85,7 @@ Description=unidad de laboratorio
 [Service]
 ExecStart=/bin/true
 EOF'
-printf '%s\n' "en" "" "" "" "$WORD" "$WORD" "" "" "1" "" "core" "" "" "high" "block" | v arx setup >/dev/null 2>&1
+arx_setup "$WORD" v >/dev/null 2>&1 || { echo "  [FAIL] arx setup"; exit 1; }
 vb 'arx recon >/dev/null; arx learn >/dev/null; arx learn >/dev/null; arx learn --seal >/dev/null'
 v arx service install --enforce >/dev/null 2>&1
 v systemctl is-active -q arx || { echo "  [FAIL] Arx no quedó en guardia"; exit 1; }

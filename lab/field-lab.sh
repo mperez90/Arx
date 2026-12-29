@@ -29,7 +29,7 @@ LEARN_GAP_S=${LEARN_GAP_S:-300}  # between learning passes
 DEB=${DEB:-dist/arx_all.deb}
 OUT=${OUT:-field-out}
 VARIANT=${VARIANT:-default}
-WORD=field-lab-word
+KEY="a long key for the field lab"    # the superadmin of this disposable machine
 HERE=$(cd "$(dirname "$0")" && pwd)
 
 [ "$(id -u)" = 0 ] || { echo "run as root"; exit 2; }
@@ -42,6 +42,8 @@ LOG="$OUT/actions.log"
 log() { printf '%s %s\n' "$(date -u +%FT%TZ)" "$*" | tee -a "$LOG"; }
 mark() { printf '%s=%s\n' "$1" "$2" >> "$OUT/marks.env"; }
 export DEBIAN_FRONTEND=noninteractive
+# shellcheck source=lab/setup-arx.sh
+. "$HERE/setup-arx.sh"
 # shellcheck source=lab/field/workload.sh
 source "$HERE/field/workload.sh"
 # An ordinary action that hangs (a slow pull, a database that never comes up) must not stall the run.
@@ -69,6 +71,7 @@ save() {
 }
 
 prepare() {
+    local rc
     : > "$LOG"
     : > "$OUT/marks.env"
     echo 0 > "$OUT/step"
@@ -92,14 +95,17 @@ prepare() {
     arx --version | tee -a "$OUT/env.txt" || { log "FAIL: arx did not install"; tail -20 "$OUT/install.txt"; return 1; }
 
     log "== 2. setup, recon, learn and seal, with ordinary activity in between"
-    printf '%s\n' "en" "" "" "" "$WORD" "$WORD" "" "" "1" "" "core" "" "" "high" "block" | arx setup >"$OUT/setup.txt" 2>&1
+    arx_setup "$KEY" >"$OUT/setup.txt" 2>&1; rc=$?
+    # What follows measures a configured server: without the setup there is nothing to measure for hours.
+    [ "$rc" = 0 ] || { log "FAIL: arx setup rc=$rc"; tail -20 "$OUT/setup.txt"; return 1; }
     arx recon >"$OUT/recon.txt" 2>&1
     for pass in 1 2; do
         arx learn >>"$OUT/learn.txt" 2>&1; log "learn pass $pass rc=$?"
         end=$(( $(date +%s) + LEARN_GAP_S ))
         while [ "$(date +%s)" -lt "$end" ]; do run_step "$(next_step)"; sleep 20; done
     done
-    arx learn --seal >>"$OUT/learn.txt" 2>&1; log "seal rc=$?"
+    arx learn --seal >>"$OUT/learn.txt" 2>&1; rc=$?; log "seal rc=$rc"
+    [ "$rc" = 0 ] || { log "FAIL: the baseline was not sealed"; tail -20 "$OUT/learn.txt"; return 1; }
 }
 
 guard() {
@@ -109,7 +115,14 @@ guard() {
         arx service install >"$OUT/service.txt" 2>&1; log "service install (observe) rc=$?"
     fi
     sleep 20
-    systemctl is-active -q arx || { log "FAIL: arx.service is not active after install"; journalctl -u arx --no-pager --since "@$FIELD_T0" | tail -40; }
+    # Active, and still the same process a little later: a service that keeps starting again is active now and then.
+    local first; first=$(systemctl show arx -p MainPID --value)
+    sleep 20
+    if ! systemctl is-active -q arx || [ "$first" = 0 ] || [ "$first" != "$(systemctl show arx -p MainPID --value)" ]; then
+        log "FAIL: arx.service does not stay active after install"
+        journalctl -u arx --no-pager --since "@$FIELD_T0" | tail -40
+        return 1
+    fi
     mark soak_start "$(date -u +%FT%TZ)"
     log "== 3. guard in observe mode for $SOAK_MIN min"
 }
@@ -171,10 +184,11 @@ s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1); s.bind(('0.0.0.0', 4799
 
 case $PHASE in
     prepare) prepare; rc=$?; save prepare; exit $rc ;;
-    guard)   guard; save guard ;;
+    guard)   guard; rc=$?; save guard; exit $rc ;;
     soak)    soak; save "soak_$(date +%s)" ;;
     finish)  finish; exit $? ;;
-    all)     prepare || exit 1; guard
+    all)     prepare || { save prepare; exit 1; }
+             guard || { save guard; exit 1; }
              PART_MIN=$((SOAK_MIN / 2)); soak
              PART_MIN=$((SOAK_MIN - SOAK_MIN / 2)); RESTART_DOCKER=1; soak
              finish ;;

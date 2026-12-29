@@ -4,6 +4,7 @@
 #   ARX_LIMA_VICTIM=arx-deb13 bash lab/maintenance-lab.sh
 set -uo pipefail
 cd "$(dirname "$0")/.."
+. lab/setup-arx.sh
 VM=${ARX_LIMA_VICTIM:-arx-victim}
 WORD=palabra-del-lab
 FAILED=0
@@ -83,7 +84,7 @@ clean_victim() {
   nft delete table inet arx 2>/dev/null; systemctl daemon-reload; systemctl reset-failed arx 2>/dev/null; true'
 }
 put_on_guard() {
-  printf '%s\n' "en" "" "" "" "$WORD" "$WORD" "" "" "1" "" "core" "" "" "high" "block" | v arx setup >/dev/null 2>&1
+  arx_setup "$WORD" v >/dev/null 2>&1 || { echo "  [FAIL] arx setup"; exit 1; }
   v bash -c 'arx recon >/dev/null; arx learn >/dev/null; arx learn >/dev/null; arx learn --seal >/dev/null'
   v arx service install --enforce >/dev/null 2>&1
 }

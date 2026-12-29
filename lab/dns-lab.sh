@@ -5,6 +5,7 @@
 #   bash lab/dns-lab.sh            ARX_LIMA_VICTIM=arx-deb13 bash lab/dns-lab.sh
 set -uo pipefail
 cd "$(dirname "$0")/.."
+. lab/setup-arx.sh
 VM=${ARX_LIMA_VICTIM:-arx-victim}
 WORD=palabra-del-lab
 FAILED=0
@@ -35,7 +36,7 @@ check "Arx instalado" v arx --version
 v bash -c 'echo ubuntu.com > /tmp/acme-dns-name
   printf "[Service]\nExecStart=/bin/sh -c '"'"'while :; do dig +short +tries=1 +time=2 \$(cat /tmp/acme-dns-name) >/dev/null; sleep 3; done'"'"'\n[Install]\nWantedBy=multi-user.target\n" > /etc/systemd/system/acme-dns.service
   systemctl daemon-reload; systemctl enable --now acme-dns >/dev/null 2>&1'
-printf '%s\n' "en" "" "" "" "$WORD" "$WORD" "" "" "1" "" "core" "" "" "high" "block" | v arx setup >/dev/null 2>&1
+arx_setup "$WORD" v >/dev/null 2>&1 || { echo "  [FAIL] arx setup"; exit 1; }
 v bash -c 'arx recon >/dev/null; arx learn >/dev/null; arx learn >/dev/null; arx learn --seal >/dev/null'
 v python3 -c "import json; p = '/etc/arx/config.json'; c = json.load(open(p)); c.update(profile_observe_days=0.003, profile_jitter_days=0); json.dump(c, open(p, 'w'))"
 v arx service install --enforce >/dev/null 2>&1
