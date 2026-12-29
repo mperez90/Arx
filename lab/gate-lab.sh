@@ -265,8 +265,10 @@ step "parar o morir con una apertura retenida sin contestar: el gate nunca se cu
 # Revisión 0.1.2: `arx protect on` colgaba la VM. El gate moría con alguien esperando su respuesta a una apertura de
 # /etc/shadow y el núcleo soltaba antes su grupo de notificación con marca de sistema de ficheros (la de los datos):
 # un hilo en D en fsnotify_destroy_group para siempre. Aquí, con el gate congelado (no contesta), un `cat /etc/shadow`
-# queda esperando; después, SIGTERM (systemctl stop, que manda también SIGCONT) o SIGKILL. Sale en segundos y la
-# apertura pasa. Si se colgara, el `timeout 30` del cat (su espera sí se puede matar) lo deshace.
+# queda esperando; después, SIGTERM (systemctl stop, que manda también SIGCONT) o SIGKILL. Son dos medidas: la apertura
+# pasa enseguida (menos de 2 s: nadie espera a que el gate acabe de irse), y el proceso se va en lo que promete su unidad
+# (12 s, STOP_TOTAL_S; lo que tarda es el núcleo soltando sus programas). Si se colgara, el `timeout 30` del cat (su
+# espera sí se puede matar) lo deshace.
 start_gate
 gate_mode observe
 systemctl stop "$GATE_UNIT"
@@ -278,15 +280,15 @@ except OSError:
     sys.exit(0)
 sys.exit(0 if all(open(f'/proc/$1/task/{t}/stat').read().rsplit(')', 1)[1].split()[0] in 'ZX' for t in tids) else 1)
 " 2>/dev/null; }
-BAD=0; ROUNDS=0
+BAD=0; ROUNDS=0; TIMES=""
 for i in $(seq 10); do
     ROUNDS=$((ROUNDS + 1))
     start_gate
     sleep 1
     P=$(gate_pid)
     kill -STOP "$P"
-    rm -f "$W/open.rc"
-    ( timeout 30 cat /etc/shadow >/dev/null; echo $? > "$W/open.rc" ) &
+    rm -f "$W/open.rc" "$W/open.at"
+    ( timeout 30 cat /etc/shadow >/dev/null; RC=$?; date +%s.%N > "$W/open.at"; echo $RC > "$W/open.rc" ) &
     OPENER=$!
     sleep 0.5
     T0=$(date +%s.%N)
@@ -296,13 +298,17 @@ for i in $(seq 10); do
     D=$(python3 -c "import time; print(round(time.time() - $T0, 2))")
     wait "$OPENER"
     RC=$(cat "$W/open.rc" 2>/dev/null)
-    if ! python3 -c "import sys; sys.exit(0 if $D < 5 else 1)" || [ "$RC" != 0 ]; then
-        BAD=$((BAD + 1)); echo "    vuelta $i ($HOW): salió en ${D}s, la apertura terminó con rc=${RC:-?}"
+    O=$(python3 -c "print(round($(cat "$W/open.at" 2>/dev/null || echo 0) - $T0, 2))")
+    TIMES="$TIMES ${O}/${D}"
+    # antes de pedir la parada no puede haber terminado (O > 0): si no, no estaba retenida y no se ha probado nada
+    if ! python3 -c "import sys; sys.exit(0 if 0 < $O < 2 and $D < 12 else 1)" || [ "$RC" != 0 ]; then
+        BAD=$((BAD + 1)); echo "    vuelta $i ($HOW): salió en ${D}s, la apertura terminó a los ${O}s con rc=${RC:-?}"
     fi
     systemctl stop "$GATE_UNIT" 2>/dev/null; systemctl reset-failed "$GATE_UNIT" 2>/dev/null
 done
-# testigo: las 10 vueltas corrieron de verdad
-check "10/10 (SIGTERM y SIGKILL): sale en menos de 5 s y la apertura pendiente pasa ($ROUNDS vueltas)" \
+echo "    apertura/salida (s):$TIMES"
+# testigo: las 10 vueltas corrieron de verdad, cada una con su apertura retenida hasta la parada
+check "10/10 (SIGTERM y SIGKILL): la apertura pendiente pasa en menos de 2 s y el gate se va en menos de 12 ($ROUNDS vueltas)" \
     bash -c "[ '$BAD' -eq 0 ] && [ '$ROUNDS' = 10 ]"
 
 step "ficheros sensibles: el gate captura quién abre /etc/shadow; un guardián congelado no retiene nada"
