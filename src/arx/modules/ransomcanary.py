@@ -37,6 +37,8 @@ WORDS = ("Presupuesto", "Facturas", "Nominas", "Contratos", "Clientes", "Balance
 EXTS = (".xlsx", ".docx", ".pdf")
 
 
+PLACE_SHARE = 0.15        # de un núcleo, como mucho, para el hilo que coloca los cebos
+PLACE_REST_MAX_S = 2.0    # y ningún descanso más largo: colocarlos no se eterniza en una máquina lenta
 BAIT_MODE = 0o644   # solo su dueño puede abrirlo para escribir (y root): lo que cifra sus ficheros
 
 def _path():
@@ -226,12 +228,12 @@ def _name_maker(seed: int):
     return make
 
 
-def choose_name(directory: str, existing: list[str], sb: dict | None, seed: int) -> tuple[str, bool]:
+def choose_name(directory: str, existing: list[str], sb: dict | None, seed: int, rest=None) -> tuple[str, bool]:
     """(nombre, ¿primero por hash?) para el cebo de ese directorio."""
     from arx.modules import ext4hash
     make = _name_maker(seed)
     if sb and sb.get("dir_index") and sb.get("version") != ext4hash.DX_HASH_SIPHASH:
-        name = ext4hash.first_name([n for n in existing if n not in (".", "..")], sb, make)
+        name = ext4hash.first_name([n for n in existing if n not in (".", "..")], sb, make, rest=rest)
         if name:
             return name, True
     return make(0), False
@@ -269,19 +271,37 @@ def roots(cfg: dict | None = None) -> list[str]:
     return [r for r in ransomware.data_roots(cfg) if not _under(r, web)]
 
 
-def place(roots: list[str], cfg: dict | None = None, now: float | None = None) -> dict:
-    """Pone los cebos que falten (y repone los que alguien tocó o borró). Devuelve el recuento."""
+def sparing(share: float = PLACE_SHARE):
+    """Un descanso para el hilo que coloca los cebos: duerme lo justo para no pasar de `share` de un núcleo."""
+    last = [time.thread_time()]
+
+    def rest():
+        spent = time.thread_time() - last[0]
+        if spent >= 0.005:   # menos no merece una llamada a dormir: se junta con lo siguiente
+            time.sleep(min(spent * (1 / share - 1), PLACE_REST_MAX_S))
+            last[0] = time.thread_time()
+    return rest
+
+
+def place(roots: list[str], cfg: dict | None = None, now: float | None = None, rest=None) -> dict:
+    """Pone los cebos que falten (y repone los que alguien tocó o borró). Devuelve el recuento. `rest` (sparing) se
+    llama tras cada directorio y durante la búsqueda del nombre."""
     from arx.modules import ext4hash, response
     s = settings(cfg)
     if not s["enabled"]:
         return {"placed": 0, "kept": 0, "first": 0}
     now = time.time() if now is None else now
     items = {c["path"]: c for c in load()}
+    by_dir: dict[str, dict] = {}
+    for p, c in items.items():
+        by_dir.setdefault(os.path.dirname(p), c)
     sbs: dict[int, dict | None] = {}
     placed = kept = first = 0
     wanted = set()
     for d, _n in candidate_dirs(roots, s["max_dirs"], skip=web_roots()):
-        have = next((c for p, c in items.items() if os.path.dirname(p) == d), None)
+        if rest is not None:
+            rest()
+        have = by_dir.get(d)
         if have and _intact(have):
             wanted.add(have["path"])
             kept += 1
@@ -298,7 +318,7 @@ def place(roots: list[str], cfg: dict | None = None, now: float | None = None) -
             if dst.st_dev not in sbs:
                 sbs[dst.st_dev] = ext4hash.superblock(d)
             seed = int(hashlib.sha256(os.fsencode(f"{d}|{now}")).hexdigest()[:8], 16)
-            name, by_hash = choose_name(d, existing, sbs[dst.st_dev], seed)
+            name, by_hash = choose_name(d, existing, sbs[dst.st_dev], seed, rest)
             path = os.path.join(d, name)
             data = content(os.path.splitext(name)[1], seed)
             response.note_own_write("ransomcanary", self_write=True)
@@ -319,6 +339,7 @@ def place(roots: list[str], cfg: dict | None = None, now: float | None = None) -
         items[path] = {"path": path, "dev": st.st_dev, "ino": st.st_ino, "size": st.st_size,
                        "sha256": hashlib.sha256(data).hexdigest(), "at": now, "first": top,
                        "by_hash": by_hash}
+        by_dir[d] = items[path]
         wanted.add(path)
         placed += 1
         first += top

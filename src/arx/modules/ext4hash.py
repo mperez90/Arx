@@ -25,52 +25,65 @@ MAGIC = 0xEF53
 _M = 0xFFFFFFFF
 _DELTA = 0x9E3779B9
 _K2, _K3 = 0o13240474631, 0o15666365641
-
-
-def _rol(x: int, s: int) -> int:
-    x &= _M
-    return ((x << s) | (x >> (32 - s))) & _M
+REST_EVERY = 256   # nombres entre dos descansos de quien busca en segundo plano
 
 
 def _half_md4(buf: list[int], data: list[int]) -> None:
+    """Las 24 vueltas de half_md4, escritas una a una: se llama una vez por nombre probado, y ahí una llamada por
+    operación costaba más que la cuenta."""
     a, b, c, d = buf
-
-    def F(x, y, z):
-        return (z ^ (x & (y ^ z))) & _M
-
-    def G(x, y, z):
-        return ((x & y) + ((x ^ y) & z)) & _M
-
-    def H(x, y, z):
-        return (x ^ y ^ z) & _M
-
+    d0, d1, d2, d3, d4, d5, d6, d7 = data
     # ronda 1
-    a = _rol(a + F(b, c, d) + data[0], 3)
-    d = _rol(d + F(a, b, c) + data[1], 7)
-    c = _rol(c + F(d, a, b) + data[2], 11)
-    b = _rol(b + F(c, d, a) + data[3], 19)
-    a = _rol(a + F(b, c, d) + data[4], 3)
-    d = _rol(d + F(a, b, c) + data[5], 7)
-    c = _rol(c + F(d, a, b) + data[6], 11)
-    b = _rol(b + F(c, d, a) + data[7], 19)
+    t = (a + (d ^ (b & (c ^ d))) + d0) & _M
+    a = (t << 3 | t >> 29) & _M
+    t = (d + (c ^ (a & (b ^ c))) + d1) & _M
+    d = (t << 7 | t >> 25) & _M
+    t = (c + (b ^ (d & (a ^ b))) + d2) & _M
+    c = (t << 11 | t >> 21) & _M
+    t = (b + (a ^ (c & (d ^ a))) + d3) & _M
+    b = (t << 19 | t >> 13) & _M
+    t = (a + (d ^ (b & (c ^ d))) + d4) & _M
+    a = (t << 3 | t >> 29) & _M
+    t = (d + (c ^ (a & (b ^ c))) + d5) & _M
+    d = (t << 7 | t >> 25) & _M
+    t = (c + (b ^ (d & (a ^ b))) + d6) & _M
+    c = (t << 11 | t >> 21) & _M
+    t = (b + (a ^ (c & (d ^ a))) + d7) & _M
+    b = (t << 19 | t >> 13) & _M
     # ronda 2
-    a = _rol(a + G(b, c, d) + data[1] + _K2, 3)
-    d = _rol(d + G(a, b, c) + data[3] + _K2, 5)
-    c = _rol(c + G(d, a, b) + data[5] + _K2, 9)
-    b = _rol(b + G(c, d, a) + data[7] + _K2, 13)
-    a = _rol(a + G(b, c, d) + data[0] + _K2, 3)
-    d = _rol(d + G(a, b, c) + data[2] + _K2, 5)
-    c = _rol(c + G(d, a, b) + data[4] + _K2, 9)
-    b = _rol(b + G(c, d, a) + data[6] + _K2, 13)
+    t = (a + ((b & c) + ((b ^ c) & d)) + d1 + _K2) & _M
+    a = (t << 3 | t >> 29) & _M
+    t = (d + ((a & b) + ((a ^ b) & c)) + d3 + _K2) & _M
+    d = (t << 5 | t >> 27) & _M
+    t = (c + ((d & a) + ((d ^ a) & b)) + d5 + _K2) & _M
+    c = (t << 9 | t >> 23) & _M
+    t = (b + ((c & d) + ((c ^ d) & a)) + d7 + _K2) & _M
+    b = (t << 13 | t >> 19) & _M
+    t = (a + ((b & c) + ((b ^ c) & d)) + d0 + _K2) & _M
+    a = (t << 3 | t >> 29) & _M
+    t = (d + ((a & b) + ((a ^ b) & c)) + d2 + _K2) & _M
+    d = (t << 5 | t >> 27) & _M
+    t = (c + ((d & a) + ((d ^ a) & b)) + d4 + _K2) & _M
+    c = (t << 9 | t >> 23) & _M
+    t = (b + ((c & d) + ((c ^ d) & a)) + d6 + _K2) & _M
+    b = (t << 13 | t >> 19) & _M
     # ronda 3
-    a = _rol(a + H(b, c, d) + data[3] + _K3, 3)
-    d = _rol(d + H(a, b, c) + data[7] + _K3, 9)
-    c = _rol(c + H(d, a, b) + data[2] + _K3, 11)
-    b = _rol(b + H(c, d, a) + data[6] + _K3, 15)
-    a = _rol(a + H(b, c, d) + data[1] + _K3, 3)
-    d = _rol(d + H(a, b, c) + data[5] + _K3, 9)
-    c = _rol(c + H(d, a, b) + data[0] + _K3, 11)
-    b = _rol(b + H(c, d, a) + data[4] + _K3, 15)
+    t = (a + (b ^ c ^ d) + d3 + _K3) & _M
+    a = (t << 3 | t >> 29) & _M
+    t = (d + (a ^ b ^ c) + d7 + _K3) & _M
+    d = (t << 9 | t >> 23) & _M
+    t = (c + (d ^ a ^ b) + d2 + _K3) & _M
+    c = (t << 11 | t >> 21) & _M
+    t = (b + (c ^ d ^ a) + d6 + _K3) & _M
+    b = (t << 15 | t >> 17) & _M
+    t = (a + (b ^ c ^ d) + d1 + _K3) & _M
+    a = (t << 3 | t >> 29) & _M
+    t = (d + (a ^ b ^ c) + d5 + _K3) & _M
+    d = (t << 9 | t >> 23) & _M
+    t = (c + (d ^ a ^ b) + d0 + _K3) & _M
+    c = (t << 11 | t >> 21) & _M
+    t = (b + (c ^ d ^ a) + d4 + _K3) & _M
+    b = (t << 15 | t >> 17) & _M
     buf[0] = (buf[0] + a) & _M
     buf[1] = (buf[1] + b) & _M
     buf[2] = (buf[2] + c) & _M
@@ -92,6 +105,16 @@ def _tea(buf: list[int], data: list[int]) -> None:
 def _str2hashbuf(msg: bytes, length: int, num: int, signed: bool) -> list[int]:
     pad = (length | (length << 8)) & _M
     pad = (pad | (pad << 16)) & _M
+    if not signed or msg.isascii():   # sin bytes con signo, las palabras son los propios bytes: de una vez
+        full, rest = divmod(min(length, num * 4), 4)
+        out = list(struct.unpack_from(f">{full}I", msg))
+        if full < num:
+            val = pad
+            for ch in msg[full * 4:full * 4 + rest]:
+                val = (ch + (val << 8)) & _M
+            out.append(val)
+            out += [pad] * (num - full - 1)
+        return out
     val = pad
     out: list[int] = []
     if length > num * 4:
@@ -201,12 +224,22 @@ def superblock(path: str) -> dict | None:
     return parse_superblock(raw)
 
 
-def first_name(existing, sb: dict, make, tries: int = 200_000) -> str | None:
+def first_name(existing, sb: dict, make, tries: int = 200_000, rest=None) -> str | None:
     """Un nombre (de `make(i)`) cuyo hash quede por debajo de todos los de `existing`: el primero del directorio para
-    readdir. None si no se encontró en `tries` intentos (un directorio enorme con un nombre de hash casi 0)."""
+    readdir. None si no se encontró en `tries` intentos (un directorio enorme con un nombre de hash casi 0).
+    `rest`, si se da, se llama cada REST_EVERY nombres: quien busca en segundo plano cede ahí la CPU."""
     version, seed = sb["version"], sb["seed"]
-    low = min((dirhash(n, version, seed) for n in existing), default=None)
+    existing = set(existing)
+    low = None
+    for i, n in enumerate(existing, 1):
+        h = dirhash(n, version, seed)
+        if low is None or h < low:
+            low = h
+        if rest is not None and not i % REST_EVERY:
+            rest()
     for i in range(tries):
+        if rest is not None and i and not i % REST_EVERY:
+            rest()
         cand = make(i)
         if cand in existing:
             continue
