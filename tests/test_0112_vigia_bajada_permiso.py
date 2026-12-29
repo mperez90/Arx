@@ -313,7 +313,7 @@ class WithoutAPermitItIsSaidOnce(unittest.TestCase):
                 mock.patch.object(up, "_record", lambda kind, sev, detail, **extra: said.append(kind)), \
                 mock.patch.object(up, "_say", lambda *a, **k: None), \
                 mock.patch.object(up, "refused_here", lambda: False), \
-                mock.patch.object(selfprotect, "systemd_jobs", lambda run=None: [{"unit": "arx-dnsearly.service",
+                mock.patch.object(selfprotect, "systemd_jobs", lambda run=None, fresh=False: [{"unit": "arx-dnsearly.service",
                                                                          "type": "stop"}]), \
                 mock.patch.object(selfprotect, "stop_pending", lambda jobs, unit: True), \
                 mock.patch.object(selfprotect, "shutting_down", lambda *a, **k: False), \

@@ -247,7 +247,9 @@ class TheTranslation(unittest.TestCase):
                 linfo = bytearray(64)
                 struct.pack_into("<I", linfo, 16, attach)
                 struct.pack_into("<I", linfo, 24, target)
-                with where(mode), mock.patch.object(b, "prog_attach_btf_id", lambda _p: 9):
+                with where(mode), mock.patch.object(hookmode, "_early", set()), \
+                        mock.patch.object(hookmode, "_voids", set()), \
+                        mock.patch.object(b, "prog_attach_btf_id", lambda _p: 9):
                     self.assertEqual(b.link_hook_ok(bytes(linfo), b"", 9, 9), (attach, target) == (kind, 9), (mode, attach, target))
 
     def test_what_decides_is_not_a_tracepoint(self):

@@ -452,6 +452,7 @@ class AGoodStateKeepsItsPrints(_Episode):
         """S8: el gate de antes no pudo guardar (disco lleno) y dejó su marca: el estado es bueno y sus huellas valen."""
         self.start()
         self.k.auth["dest_prints"] = self.k._dest_now()               # avaladas (una cuenta, setup)
+        self.k.files["config"] = selfprotect.read_watched("config")
         self.save()
         self.assertTrue(self.check())
         self.failed_saves()

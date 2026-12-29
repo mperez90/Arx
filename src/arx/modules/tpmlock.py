@@ -319,6 +319,20 @@ def present() -> bool:
     return any(os.path.lexists(p) for p in (PIN, PROG_PIN, LINK_PIN, COUNT_PIN))
 
 
+def left_by_gate() -> bool:
+    """¿Lo que hay es lo que dejó el gate anterior al salir (y no otro mapa de la unidad temprana)? Lo lee, lo pone a
+    ceros y lo quita, como `take`: se pregunta cuando el valor ya llegó por systemd y este sobra."""
+    from arx import tpmseal
+    got = None
+    try:
+        got = take()
+    except tpmseal.SealUnavailable:
+        pass                                # sin saber de cuándo es, no se da por suyo
+    finally:
+        _drop()
+    return got is not None and got[0] == "next"
+
+
 def take() -> tuple[str, bytes | None, bytes | None] | None:
     """(resultado, mitad o None, nombre o None) de lo que dejó la unidad; puesto a ceros y quitado, con su guarda.
     None si no hay nada. («read», None, None) si alguien lo abrió antes que el gate (la guarda niega esta apertura) o
@@ -331,6 +345,9 @@ def take() -> tuple[str, bytes | None, bytes | None] | None:
     exit_us = _unit_exit_us()
     if exit_us is None:
         raise tpmseal.SealUnavailable("systemd does not answer yet when the early read of the TPM half ended")
+    gate_us = _mono("InactiveEnterTimestampMonotonic", "arx-gate.service")
+    if gate_us is None:
+        raise tpmseal.SealUnavailable("systemd does not answer yet when the gate before this one ended")
     try:
         fd = bpflsm.obj_get(PIN)            # esta apertura es la que cuenta la guarda: la primera, o se niega
     except OSError as e:
@@ -338,17 +355,22 @@ def take() -> tuple[str, bytes | None, bytes | None] | None:
             return None                     # no hay mapa (sin la unidad, o sin bpf-lsm: el gate lee él mismo)
         _drop()
         return "read", None, None
+    held = True
     try:
-        if _remade(exit_us or None) or not _ftrace_on() or not sysctl_held(exit_us or None):
-            return "read", None, None       # sin la guarda corriendo (rehecha, o el trampolín parado), como ya leído
         raw = bpflsm._elem(bpflsm.BPF_MAP_LOOKUP_ELEM, fd, struct.pack("<I", 0), b"\0" * VALUE)[:VALUE]
         bpflsm.map_update(fd, struct.pack("<I", 0), b"\0" * VALUE)
+        # lo que dejó el gate al salir, con la guarda de su salida; lo de la unidad temprana, con la de la suya
+        by_gate = raw[:1] == bytes([STATES.index("next") + 1])
+        since = (max(exit_us, gate_us) if by_gate else exit_us) or None
+        held = not _remade(since) and _ftrace_on() and sysctl_held(since)
     except OSError as e:
         vitals.swallowed("tpmlock.take", e)
         raw = b""
     finally:
         os.close(fd)
         _drop()
+    if not held:
+        return "read", None, None           # sin la guarda corriendo (rehecha, o el trampolín parado), como ya leído
     if len(raw) != VALUE or not 1 <= raw[0] <= len(STATES):
         return None
     state, h, name = STATES[raw[0] - 1], raw[1:33], raw[33:67]

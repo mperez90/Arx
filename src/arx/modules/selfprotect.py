@@ -5162,6 +5162,7 @@ _PREPARED: dict = {}
 # el valor de las dos mitades del TPM por el conjunto fijado (sin systemd que lo guarde): lo que vale desde que el gate se
 # va, y lo que el gate que llega espera al relevo antes de decir que ya estaba leída
 HALF_RELAY_S = 180.0
+EPOCH_WAIT_S = 1.0        # al salir, lo que se espera al último guardado del estado antes de dejar el conjunto
 HALF_WAIT_S = 90.0
 
 
@@ -5405,9 +5406,8 @@ def half_prepare(held: list | None = None) -> dict:
         kept, nv_said = _half_from_store(vals, move), None
         came = "store" if kept is not None else None
         if kept is not None:
-            if tpmlock.present():
+            if tpmlock.present() and not tpmlock.left_by_gate():
                 came = "store+map"           # otro mapa de la unidad temprana, después de que un gate tomara el suyo
-                tpmlock._drop()
             state = "ok" if tpmseal.half_verified(kept) else "replaced"
             if state == "ok":
                 tpmseal._half.update(auth=kept, done=bool((tpmseal.half_record() or {}).get("done")))
@@ -8199,21 +8199,29 @@ class Keeper:
             self._half_wait = None
             self._event("self_tpm_half", state="locked")
 
-    def _half_to_set(self, sec) -> None:
+    def _half_to_set(self, sec, reason: str | None = None) -> bool | None:
         """Al irse sin quitar el conjunto: si systemd no le guarda el valor de las dos mitades al gate siguiente (sin
-        memfd_secret, o sin FileDescriptorStorePreserve), va en el conjunto, con plazo (HALF_RELAY_S)."""
+        memfd_secret, sin FileDescriptorStorePreserve, o con una orden de parar pendiente: `restart` solo lo conserva
+        entre una parada y el arranque que la sigue en la misma orden), va en el conjunto, con plazo (HALF_RELAY_S);
+        en una salida con permiso, sin plazo: quien para el servicio decide cuándo vuelve.
+        True si systemd se lo guarda, False si no, None si no se sabe (no hay valor, o systemd no dijo sus trabajos)."""
         from arx import tpmseal
         auth = tpmseal._half.get("auth")
         put = getattr(sec, "half_put", None)
         if auth is None or put is None:
-            return
+            return None
+        kept: bool | None = False
         if _PREPARED.get("half_kept") and _systemd_show("arx-gate.service", ("FileDescriptorStorePreserve",)).get(
                 "FileDescriptorStorePreserve") == "restart":
-            return
+            jobs = systemd_jobs(fresh=True)      # la orden que lo para puede ser posterior a la última lectura
+            kept = None if jobs is None else ("arx-gate.service", "stop") not in jobs
+        if kept:
+            return True
         try:
-            put(_boot_clock() + HALF_RELAY_S, auth)
+            put(float("inf") if reason in ("window", "package") else _boot_clock() + HALF_RELAY_S, auth)
         except OSError as e:
             vitals.swallowed("selfprotect.Keeper._half_to_set", e)
+        return kept
 
     def _half_from_set(self, sec, use: bool = True) -> None:
         """El conjunto adoptado (el anotado por el gate anterior de este arranque): lo que dejó en `half`, fuera y a
@@ -8559,8 +8567,8 @@ class Keeper:
                     self._leave_to_guard(sec)
                 except OSError as e:
                     set_trouble(doing, e)
-                self._half_to_set(sec)
-                if reason == "soft-reboot":
+                kept = self._half_to_set(sec, reason)
+                if reason == "soft-reboot" or (reason in ("window", "package") and not kept):
                     self._half_to_next()
             if reason in ("off", "remove"):
                 doing = tr("remove it")
@@ -8590,9 +8598,10 @@ class Keeper:
         self.sec_state = "off"
 
     def _half_to_next(self) -> None:
-        """Al salir en un soft-reboot: systemd suelta lo que guardaba, el conjunto queda vacante (nadie lo lee sin constar
-        en él) y el índice del TPM sigue cerrado. El valor va, cubierto con la mitad del disco, en el mapa de
-        arx-tpm-lock, con sus guardas: el gate siguiente lo toma como toma el de la unidad temprana, una sola vez."""
+        """Al salir en un soft-reboot, o en una parada con permiso que no es un reinicio del servicio: systemd suelta lo
+        que guardaba, el conjunto puede quedar vacante (el gate siguiente hace otro) y el índice del TPM sigue cerrado.
+        El valor va, cubierto con la mitad del disco, en el mapa de arx-tpm-lock, con sus guardas: el gate siguiente lo
+        toma como toma el de la unidad temprana, una sola vez."""
         from arx import tpmseal
         from arx.modules import tpmlock
         auth = tpmseal._half.get("auth")
@@ -13925,6 +13934,10 @@ class Keeper:
         # U1/U4: lo que el gate dejó sellado de la vez anterior. Que gobernaba con cuentas se cree aunque el estado no se
         # pueda comprobar (decirlo solo endurece); lo demás, solo de un estado bueno
         self.sealed = {"governs": bool(d.get("governs") or raw.get("governs")), "verdict": verdict, "missing": missing}
+        if explained:
+            # la marca del gate anterior lleva lo mismo que el estado que no pudo guardar: lo avalado sale de ella, y lo
+            # del disco se compara con eso como en cualquier arranque
+            self._seal_from_mark(mark)
         if not unverifiable:
             for k in SEALED_PARTS:
                 if isinstance(d.get(k), dict):
@@ -14309,12 +14322,17 @@ class Keeper:
             ev = {"at": now, "action": "self_state_tampered", "file": "gate-auth.json", "what": [verdict],
                   "by": None} if verdict != "key_lost" else \
                 {"at": now, "action": "self_state_key_lost", "file": "gate-auth.json", "prepared": _reseal_prepared()}
-            if not (verdict == "rolled_back" and self._unsaved_trusted(mark) is not None):   # tmpleak5: lo esperado
+            ref = self._unsaved_trusted(mark) if verdict == "rolled_back" else None
+            if ref is None:                              # si no, tmpleak5: lo esperado
                 with self.lock:
                     self.events.append(ev)
             if not ev.get("prepared"):
                 self.auth["prudent"] = throttle.pause(self._seen_now(), verdict)
             self._relearn_keys()          # tmpleak5: sin los contadores de las llaves de ese estado
+            if ref is not None or ev.get("prepared"):
+                # como al arrancar con el TPM contestando: lo provisional deja de ser la referencia (sellado, el arranque
+                # siguiente compararía el disco con ello); con la marca, frente a lo que avaló el gate anterior
+                self._after_waiting(verdict, ref or {}, now)
         elif verdict not in NO_REFERENCE:
             v, mine = d.get("sk_counters"), self.auth.setdefault("sk_counters", {})
             for kid, n in v.items() if isinstance(v, dict) else ():
@@ -14408,6 +14426,14 @@ class Keeper:
             self.events.append({"at": now, "action": "self_state_still_unchecked", "file": "gate-auth.json",
                                 "minutes": int((now - since) // 60),
                                 "holders": [{k: h.get(k) for k in ("pid", "comm")} for h in held]})
+
+    def _seal_from_mark(self, mark: dict) -> None:
+        """Lo que avaló el gate anterior, de la marca que explica por qué su estado del disco va por detrás."""
+        for k in SEALED_PARTS:
+            if isinstance(mark.get(k), dict):
+                self.sealed[k] = mark[k]
+        if mark.get("reseal") and _reseal_valid(mark["reseal"]):
+            self.sealed["reseal"] = mark["reseal"]
 
     def _after_waiting(self, verdict: str, d: dict, now: float) -> None:
         """El estado que no se pudo comprobar al arrancar ya se comprobó y es bueno: lo que se tomó del disco sin aflojar
@@ -14523,12 +14549,13 @@ class Keeper:
 
     def _auth_snapshot(self) -> dict:
         """tmpleak4 (a): lo que no cupo en disco (contadores de códigos, fallos, contadores de las llaves sk- y las que
-        tienen que reaprenderlo), sellado como el estado (tpmseal), para la marca de /run. Sin el TPM ahora, sin sello: la
-        marca es de root (0700) y al arrancar solo puede subir contadores, nunca bajarlos."""
+        tienen que reaprenderlo) y lo avalado (_sealed_memory: el gate siguiente compara el disco con ello), sellado como
+        el estado (tpmseal), para la marca de /run. Sin el TPM ahora, sin sello: la marca es de root (0700) y al arrancar
+        solo puede subir contadores, nunca bajarlos."""
         from arx import tpmseal
         with self.state_lock if hasattr(self, "state_lock") else _nolock():
-            d = json.loads(json.dumps({**{k: self.auth.get(k) or {} for k in AUTH_KEPT}, "clock": self._clock().kept()},
-                                      default=str))
+            d = json.loads(json.dumps({**{k: self.auth.get(k) or {} for k in AUTH_KEPT}, "clock": self._clock().kept(),
+                                       **self._sealed_memory()}, default=str))
         try:
             return tpmseal.state_seal(GATE_SEAL, d, nv=getattr(self, "_auth_nv", None))
         except Exception as _err:  # noqa: BLE001 - sin sello, lo de dentro igual, y que lo diga
@@ -17187,10 +17214,13 @@ class Keeper:
             return clock.part(name) if clock is not None else contextlib.nullcontext()
         _dns_known["gate"] = None
         self._follow_stop.set()
-        # lab de relevo: el conjunto, lo primero (son unas escrituras en sus mapas). Lo de después (sellar el estado
+        # lab de relevo: el conjunto, antes que los programas (son unas escrituras en sus mapas) y tras el último
+        # guardado, que espera como mucho EPOCH_WAIT_S. Lo de después (lo que le falte a ese guardado: sellar el estado
         # con otra época del contador, soltar los programas) puede pasar del tope de la parada (gate._watch_stop sale
         # sin ello) y el registro de este gate se quedaba: con la ventana y el guardián ido también, nadie vivo lo
         # sujetaba y el gate siguiente lo esperaba hasta reiniciar el servidor
+        with part("state"):
+            self.end_epoch()                 # aún registrado, y con tope: dejado el conjunto, ya no podría escribir
         with part("secrets"):
             try:
                 self.leave_secrets()         # verificación de 0c8abc4: según por qué se va (ver leave_secrets)
@@ -17206,6 +17236,8 @@ class Keeper:
             with part("sysctl"), contextlib.suppress(Exception):
                 cg.leave()                   # después del conjunto: lo que siga fijado en él, se queda
         with part("state"):
+            if (t := getattr(self, "_epoch_thread", None)) is not None:
+                t.join()                     # lo que pasó de su tope
             self._close_epoch()
         # los programas del núcleo, a la vez: soltar cada enlace espera al núcleo (un periodo de gracia por
         # trampolín) y en serie se sumaban; la autoprotección (sg), la última
@@ -17234,16 +17266,35 @@ class Keeper:
         with (clock.part("self") if clock is not None else contextlib.nullcontext()):
             sg.close()
 
+    def end_epoch(self, wait_s: float = EPOCH_WAIT_S) -> None:
+        """El último guardado del estado (_close_epoch) mientras este gate sigue registrado en el conjunto: ya dejado, si
+        el guardián lo sujeta todavía, el núcleo no le deja escribir en sus directorios. En otro hilo y hasta `wait_s`: un
+        TPM lento no gasta el tiempo de dejar el conjunto (close espera lo que quede)."""
+        if getattr(self, "_epoch_thread", None) is not None or getattr(self, "_epoch_closed", False):
+            return
+        t = threading.Thread(target=self._close_epoch, name="arx-epoch", daemon=True)
+        try:
+            t.start()
+        except RuntimeError:
+            self._close_epoch()
+            return
+        self._epoch_thread = t
+        t.join(wait_s)
+
     def _close_epoch(self) -> None:
         """Parada en orden: otra época del contador, así una copia del estado de esta vida ya no vale al volver. Una
-        vez por parada (el traspaso de una retirada la cierra antes, para llevar el valor con que queda)."""
+        vez por parada. Si el estado no quedó escrito (ni su marca), el contador se queda donde estaba: por delante del
+        estado, el gate siguiente lo tomaría por una copia vieja."""
         if getattr(self, "_epoch_closed", False) or getattr(self, "_auth_nv", None) is None or config.disk_resting():
             return
         self._epoch_closed = True
         try:
             from arx import tpmseal
+            before = self._auth_nv
             self._auth_nv += 1
-            self._persist_auth()
+            if self._persist_auth() is False and getattr(self, "auth_unsaved", None) is None:
+                self._auth_nv = before
+                return
             tpmseal.state_commit({"tpm": {"nv": self._auth_nv}})
         except Exception as _err:  # noqa: BLE001 - pararse nunca falla por esto
             vitals.swallowed("selfprotect.Keeper._close_epoch", _err)
@@ -18463,14 +18514,14 @@ def _parse_jobs(text: str) -> list[tuple[str, str]]:
     return out
 
 
-def systemd_jobs(run=None) -> list[tuple[str, str]] | None:
+def systemd_jobs(run=None, fresh: bool = False) -> list[tuple[str, str]] | None:
     """Los trabajos pendientes de systemd, [(unidad, tipo)], o None si no se pudieron leer. Como root, por su socket
     privado (sin lanzar ningún proceso); si no, o si no contesta, con `systemctl` (salvo en el gate y el vigía, que no
     lanzan procesos, o si quien contestó en el socket no era systemd). Dos preguntas seguidas (en JOBS_FRESH_S) usan
-    la misma lectura."""
+    la misma lectura, salvo con `fresh`."""
     if run is None:
         now = time.monotonic()
-        if _jobs_seen["jobs"] is not None and 0 <= now - _jobs_seen["at"] < JOBS_FRESH_S:
+        if not fresh and _jobs_seen["jobs"] is not None and 0 <= now - _jobs_seen["at"] < JOBS_FRESH_S:
             return list(_jobs_seen["jobs"])
         jobs = None
         if hasattr(os, "geteuid") and os.geteuid() == 0:
@@ -20931,8 +20982,9 @@ def _cgroup_inodes(files) -> set:
 def _slice_thaw(target, root: str = CGROUP) -> str | None:
     """¿Ese inodo es el cgroup.freeze de un slice de encima de Arx (arx.slice; system.slice, donde vivía antes de tener el
     suyo: lo que se le negó a systemd al parar esa versión lo cuenta la que llega con la actualización) y systemd no lo
-    está congelando (FreezerState «running»)? Entonces lo que pid 1 escribía era el descongelado de cada arranque de un
-    servicio: el nombre del slice. None si no (un intento de congelar sigue siendo crítico)."""
+    está congelando (FreezerState «running», o «thawing» si aún lo descongela)? Entonces lo que pid 1 escribía era el
+    descongelado de cada arranque de un servicio: el nombre del slice. None si no (un intento de congelar sigue siendo
+    crítico). Si systemd no contesta por su socket (recargando sus unidades), se le pregunta otra vez con systemctl."""
     if not isinstance(target, int):
         return None
     d, dirs = root.rstrip("/"), []
@@ -20955,7 +21007,10 @@ def _slice_thaw(target, root: str = CGROUP) -> str | None:
                 state = ((sdbus.show_many((unit,), ("FreezerState",)) or {}).get(unit) or {}).get("FreezerState")
             except Exception:  # noqa: BLE001
                 state = None
-            return unit if state == "running" else None
+            if not state:
+                with contextlib.suppress(Exception):
+                    state = _systemd_show(unit, ("FreezerState",)).get("FreezerState")
+            return unit if state in ("running", "thawing") else None
     return None
 
 

@@ -5551,6 +5551,8 @@ def _run_service(cfg: dict | None = None) -> int:
                     _append_events([selfprotect.window_stop_event(keeper)])
         with clock.part("state"), contextlib.suppress(Exception):
             g.keep_loose()
+            if keeper is not None:
+                keeper.end_epoch()       # aún registrado en el conjunto (ver Keeper.end_epoch)
         # lab de relevo-r2: lo fijado del backend (rápido, aún registrado) y el conjunto de los secretos, antes de soltar
         # los programas, el freno y lo demás: eso puede pasar del tope de la parada (_watch_stop sale sin ello) y el
         # registro de este gate se quedaba, ya muerto, como único titular del conjunto

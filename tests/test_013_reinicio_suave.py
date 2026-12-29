@@ -17,7 +17,7 @@ SOFT = [("soft-reboot.target", "start"), ("arx-gate.service", "stop")]
 
 
 def _pid1(test, jobs, state):
-    for where, name, what in ((selfprotect, "systemd_jobs", lambda run=None: jobs),
+    for where, name, what in ((selfprotect, "systemd_jobs", lambda run=None, fresh=False: jobs),
                               (sdbus, "system_state", lambda path=None: state),
                               (selfprotect, "pid1_shutting_down", lambda proc="/proc": False)):
         p = mock.patch.object(where, name, what)
@@ -40,7 +40,7 @@ class WhenItIsOne(unittest.TestCase):
                 self.assertFalse(gaterelay.final_shutdown())
 
     def test_without_an_answer_it_is_not(self):
-        def broken(run=None):
+        def broken(run=None, fresh=False):
             raise OSError("x")
         with mock.patch.object(selfprotect, "systemd_jobs", broken):
             self.assertFalse(selfprotect.soft_reboot_ending())
@@ -52,7 +52,7 @@ def _keeper(**over):
     k.protected_now = lambda: True
     k._me = lambda: (4194304 + 7, 99)
     k._leave_to_guard = lambda sec: None
-    k._half_to_set = lambda sec: None
+    k._half_to_set = lambda sec, reason=None: None
     for name, value in over.items():
         setattr(k, name, value)
     return k
@@ -183,6 +183,63 @@ class WhatStartedBeforeTheIndexWasClosed(unittest.TestCase):
             raise AssertionError("no hace falta preguntarlo")
         with mock.patch.object(selfprotect, "_soft_count", lambda: 1), mock.patch.object(tpmlock, "_mono", asked):
             self.assertIsNone(tpmlock.started_before())
+
+
+class TheLastSaveComesFirst(unittest.TestCase):
+    """El último guardado del estado va antes de dejar el conjunto, con tope y una sola vez."""
+
+    def _k(self, saved=True, unsaved=None):
+        k = selfprotect.Keeper.__new__(selfprotect.Keeper)
+        k._auth_nv, k.auth_unsaved, k.saves = 7, unsaved, []
+        k._persist_auth = lambda *a, **kw: (k.saves.append(k._auth_nv), saved)[1]
+        return k
+
+    def _commits(self):
+        from arx import config, tpmseal
+        got = []
+        for where, name, what in ((tpmseal, "state_commit", got.append), (config, "disk_resting", lambda: False)):
+            p = mock.patch.object(where, name, what)
+            p.start()
+            self.addCleanup(p.stop)
+        return got
+
+    def test_once_and_with_the_next_epoch(self):
+        got, k = self._commits(), self._k()
+        k.end_epoch()
+        k.end_epoch()
+        k._close_epoch()
+        self.assertEqual((k.saves, got, k._auth_nv), ([8], [{"tpm": {"nv": 8}}], 8))
+
+    def test_what_was_not_written_does_not_move_the_counter(self):
+        got, k = self._commits(), self._k(saved=False)
+        k.end_epoch()
+        self.assertEqual((got, k._auth_nv), ([], 7))
+
+    def test_with_its_mark_it_does(self):
+        got, k = self._commits(), self._k(saved=False, unsaved="x")
+        k.end_epoch()
+        self.assertEqual((got, k._auth_nv), ([{"tpm": {"nv": 8}}], 8))
+
+    def test_a_slow_one_does_not_hold_the_exit(self):
+        import threading
+        self._commits()
+        k, go = self._k(), threading.Event()
+        k._persist_auth = lambda *a, **kw: go.wait(20)
+        k.end_epoch(0.01)
+        self.assertTrue(k._epoch_thread.is_alive())
+        go.set()
+        k._epoch_thread.join(20)
+        self.assertFalse(k._epoch_thread.is_alive())
+
+    def test_the_gate_does_it_before_leaving_its_set(self):
+        import inspect
+
+        from arx.modules import gate
+        for src, after in ((inspect.getsource(gate._run_service), "keeper.leave_secrets()"),
+                           (inspect.getsource(gate._run_service), "g.bpf_exit_pins(reason)"),
+                           (inspect.getsource(selfprotect.Keeper.close), "self.leave_secrets()")):
+            self.assertIn("end_epoch()", src)
+            self.assertLess(src.index("end_epoch()"), src.index(after))
 
 
 if __name__ == "__main__":

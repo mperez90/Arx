@@ -538,8 +538,9 @@ class ElGateDeAntesEspera(_Scripts):
         return self.run_script(text, *args)
 
     def test_primero_el_guardian_y_luego_el_gate(self):
-        for kind, old in (("deb", "0.1.3~rc1"), ("rpm", "0.1.3-0.rc1.1")):
-            with self.subTest(kind):
+        for kind, old in (("deb", "0.1.3~rc1"), ("rpm", "0.1.3-0.rc1.1"), ("deb", "0.1.3~rc10"), ("deb", "0.1.3"),
+                          ("rpm", "0.1.3-0.rc10.1"), ("rpm", "0.1.3-1"), ("deb", "0.2.0")):
+            with self.subTest(old):
                 calls = self.before(kind, old)
                 self.assertIn("conflict-stop arx.service", calls)
                 self.assertNotIn("conflict-stop arx-gate.service", calls)
@@ -561,7 +562,7 @@ class ElGateDeAntesEspera(_Scripts):
         self.assertTrue(self.exists(self.FOLLOWS))
 
     def test_las_demas_versiones_como_siempre(self):
-        for kind, old in (("deb", "0.1.2~rc50"), ("deb", "0.1.3~rc10"), ("rpm", "0.1.3-0.rc10.1"), ("rpm", "0.1.3-1")):
+        for kind, old in (("deb", "0.1.2~rc50"), ("deb", "0.1.1.1"), ("deb", "0.1.2"), ("rpm", "0.1.2-1")):
             with self.subTest(old):
                 calls = self.before(kind, old)
                 self.assertIn("conflict-stop arx-gate.service", calls)

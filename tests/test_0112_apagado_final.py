@@ -853,7 +853,7 @@ class TheLateShutdownPhase(unittest.TestCase):
         late = [("reboot.target", "start"), ("systemd-reboot.service", "start"), ("final.target", "start")]
         for state, want in (("stopping", True), ("running", False), (None, False)):
             with mock.patch.object(selfprotect, "pid1_shutting_down", lambda: False), \
-                    mock.patch.object(selfprotect, "systemd_jobs", lambda run=None: late), \
+                    mock.patch.object(selfprotect, "systemd_jobs", lambda run=None, fresh=False: late), \
                     mock.patch.object(sdbus, "system_state", lambda path=None, s=state: s):
                 self.assertIs(selfprotect.shutting_down(), want, state)
         self.assertFalse(selfprotect.shutdown_in([("final.target", "start")], stopping=True))   # sin el servicio, no

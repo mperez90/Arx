@@ -81,14 +81,15 @@ class _Unsaved(_AccountsGate):
     def with_key(self):
         hw = TestKeyHw("fido", hardware=True)
         self.assertTrue(accounts.key_add("mperez", hw.line, "fido")[0])
-        self.start()
+        self.start()                                           # sin estado que comprobar («previous»): lo estricto
+        self.k.files["config"] = selfprotect.read_watched("config")      # y una cuenta avala la configuración que hay
         return accounts.keys_of(self.k.accts["accounts"]["mperez"])[0]["id"]
 
     def tampered(self):
         return [e for e in self.k.events if e["action"] == "self_state_tampered"]
 
 
-class TheTpmCounterRemembersTheEpisode(_Unsaved):
+class _WithTpm(_Unsaved):
     def setUp(self):
         super().setUp()
         from _tpm2fake import patch_tpm
@@ -106,6 +107,8 @@ class TheTpmCounterRemembersTheEpisode(_Unsaved):
     def opened(self, obj):
         return tpmseal.state_open(selfprotect.GATE_SEAL, json.loads(json.dumps(obj)))[0]
 
+
+class TheTpmCounterRemembersTheEpisode(_WithTpm):
     def test_the_counter_goes_up_once_per_episode_and_once_more_when_it_ends(self):
         self.start()
         c0 = self.counter.read()
@@ -274,6 +277,98 @@ class TheTpmCounterRemembersTheEpisode(_Unsaved):
                 self.k._recheck_auth(now=time.time() + selfprotect.AUTH_RECHECK_S + 1)
             self.assertIn(kid, self.k.auth["sk_relearn"])
             self.assertEqual(len(self.tampered()), said)       # con su marca creída, lo esperado
+
+
+class TheReferenceIsWhatAnAccountVouched(_WithTpm):
+    """Con el TPM sin contestar al arrancar, lo que se tiene mientras tanto es provisional: al comprobarse el estado se
+    compara el disco con lo que avaló el gate anterior, y lo provisional nunca se sella como avalado."""
+    LOOSE = {"lang": "es", "protect": {"enabled": False}}
+
+    def setUp(self):
+        super().setUp()
+        self.put(self.LOOSE)
+        self.start()
+        self.k.files["config"] = selfprotect.read_watched("config")      # como tras avalarlo una cuenta
+        self.save()
+        self.vouched = self.photo(self.k)
+        self.assertEqual(self.vouched, self.LOOSE)
+
+    def put(self, conf):
+        config.config_path().write_text(json.dumps(conf), encoding="utf-8")
+
+    def photo(self, k):
+        return json.loads(json.dumps(k._sealed_memory()["photos"]["config"]))
+
+    def start_late(self):
+        """Arranca sin que el TPM conteste; después contesta."""
+        with mock.patch.object(tpmseal, "state_open", lambda name, d: ("unavailable", {})):
+            self.restart()
+        self.assertIn("config", self.k._strict_files)
+        self.assertNotEqual(self.k.files["config"], self.vouched)        # provisional: sin lo que afloja
+
+    def checked(self):
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.k._recheck_auth(now=time.time() + selfprotect.AUTH_RECHECK_S + 1)
+            self.k._persist_auth()
+
+    def said(self):
+        return [(e["file"], bool(e.get("while_stopped"))) for e in self.tampered()]
+
+    def test_explained_by_its_mark_the_vouched_one_is_back(self):
+        self.failed_saves()
+        self.start_late()
+        self.checked()
+        self.assertEqual(self.k.auth_seal, "rolled_back")
+        self.assertEqual(self.k._strict_files, {})
+        self.assertEqual(self.photo(self.k), self.vouched)
+        self.assertEqual(self.said(), [])
+        self.restart()
+        self.assertEqual((self.k.auth_seal, self.said()), ("ok", []))
+        self.assertEqual(self.k.files["config"], self.vouched)
+
+    def test_a_change_made_with_the_gate_stopped_is_told_when_checked(self):
+        self.put({"lang": "es"})
+        self.k.files["config"] = selfprotect.read_watched("config")
+        self.save()
+        self.failed_saves()
+        self.put(self.LOOSE)
+        self.start_late()
+        self.checked()
+        self.assertEqual(self.said(), [("config", True)])
+        self.assertEqual(self.k.files["config"], {"lang": "es"})         # lo avalado sigue en vigor
+
+    def test_and_at_the_start_with_the_tpm_answering(self):
+        self.put({"lang": "es"})
+        self.k.files["config"] = selfprotect.read_watched("config")
+        self.save()
+        self.failed_saves()
+        self.put(self.LOOSE)
+        self.restart()
+        self.assertEqual(self.k.auth_seal, "rolled_back")
+        self.assertEqual(self.said(), [("config", True)])
+        self.assertEqual(self.k.files["config"], {"lang": "es"})
+
+    def test_without_the_mark_it_stays_strict(self):
+        self.failed_saves()
+        for p in self.marks():
+            os.unlink(p)
+        self.start_late()
+        strict = self.k.files["config"]
+        self.checked()
+        self.assertEqual(self.k.files["config"], strict)
+        self.assertEqual([e["what"] for e in self.tampered() if e["file"] == "gate-auth.json"], [["rolled_back"]])
+
+    def test_a_lost_key_takes_the_disk_only_if_an_account_prepared_it(self):
+        for prepared in (True, False):
+            with self.subTest(prepared=prepared):
+                self.k.files["config"] = selfprotect.read_watched("config")
+                self.save()
+                self.start_late()
+                strict = self.k.files["config"]
+                with mock.patch.object(tpmseal, "state_open", lambda name, d: ("key_lost", {})), \
+                        mock.patch.object(selfprotect, "_reseal_prepared", lambda: prepared):
+                    self.checked()
+                self.assertEqual(self.k.files["config"], self.vouched if prepared else strict)
 
 
 class FakeKernel:

@@ -215,6 +215,15 @@ class SystemdThawingTheSliceIsNotAnAttack(unittest.TestCase):
                 self.assertEqual(selfprotect._slice_thaw(self.ino, own), want)
                 self.assertIsNone(selfprotect._slice_thaw(self.ino + 99999, own))
 
+    def test_a_thaw_still_under_way_is_said_quietly_too(self):
+        self.assertEqual(self.found("thawing"), [("info", "self_tamper")])
+
+    def test_when_the_socket_does_not_answer_systemctl_is_asked(self):
+        for state, want in (("running", "info"), ("frozen", "crit"), (None, "crit")):
+            with self.subTest(state=state), \
+                    mock.patch.object(selfprotect, "_systemd_show", lambda unit, props, s=state: {"FreezerState": s}):
+                self.assertEqual(self.found(None), [(want, "self_tamper")])
+
     def test_a_freeze_in_progress_is_still_critical(self):
         self.assertEqual(self.found("freezing"), [("crit", "self_tamper")])
 

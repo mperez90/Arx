@@ -1696,9 +1696,9 @@ class TheStopSaysWhatItTook(_Env):
         self.assertEqual(sorted(closed[:-1]), ["bt", "kc", "lin", "maps", "mg"])   # a la vez
         self.assertEqual(closed[-1], "sg")                                        # la autoprotección, la última
         names = [n for n, _d in clock.parts]
-        self.assertEqual(names[:2], ["secrets", "state"])
-        self.assertEqual(sorted(names[2:7]), ["bind", "cover", "lineage", "maps", "modules"])
-        self.assertEqual(names[7:], ["programs", "self"])
+        self.assertEqual(names[:3], ["state", "secrets", "state"])     # el guardado, con tope; el conjunto; lo que quede de él
+        self.assertEqual(sorted(names[3:8]), ["bind", "cover", "lineage", "maps", "modules"])
+        self.assertEqual(names[8:], ["programs", "self"])
         self.assertIsNone(k.sg)
 
     def test_closing_together_overlaps_the_waits(self):

@@ -1128,7 +1128,7 @@ class TheGateVouchesForTheReason(_Signed):
 
     def test_what_it_sees_itself(self):
         with mock.patch.object(selfprotect, "shutting_down", lambda run=None: False), \
-                mock.patch.object(selfprotect, "systemd_jobs", lambda run=None: []), \
+                mock.patch.object(selfprotect, "systemd_jobs", lambda run=None, fresh=False: []), \
                 mock.patch.object(selfprotect, "package_transaction", lambda proc="/proc": False):
             for why in ("shutdown", "upgrade", "memory", "restart", "pause", "uninstall", "killed"):
                 self.assertIs(self.stop(why)["add"]["vouched"], False, why)
@@ -1138,14 +1138,14 @@ class TheGateVouchesForTheReason(_Signed):
             self.assertIs(self.stop("upgrade")["add"]["vouched"], True)
             self.k.mem_confirmed_at = time.monotonic()
             self.assertIs(self.stop("memory")["add"]["vouched"], True)
-        with mock.patch.object(selfprotect, "systemd_jobs", lambda run=None: [("arx.service", "restart")]):
+        with mock.patch.object(selfprotect, "systemd_jobs", lambda run=None, fresh=False: [("arx.service", "restart")]):
             self.assertIs(self.stop("restart")["add"]["vouched"], False)   # el guardián no se para por él
             self.k.unlocked_until = time.time() + 300
             self.assertIs(self.stop("restart")["add"]["vouched"], True)
             self.k.unlocked_until = 0
             self.k.cfg = {**(self.k.cfg or {}), "protect": {"enabled": False}}
             self.assertIs(self.stop("restart")["add"]["vouched"], True)
-        with mock.patch.object(selfprotect, "systemd_jobs", lambda run=None: []):
+        with mock.patch.object(selfprotect, "systemd_jobs", lambda run=None, fresh=False: []):
             self.assertIs(self.stop("restart")["add"]["vouched"], False)
 
     def test_a_memory_restart_is_one_that_was_confirmed(self):
@@ -1177,7 +1177,7 @@ class TheGateVouchesForTheReason(_Signed):
 
     def test_a_restart_job_of_another_unit_is_not_arxs(self):
         self.k.cfg = {**(self.k.cfg or {}), "protect": {"enabled": False}}
-        with mock.patch.object(selfprotect, "systemd_jobs", lambda run=None: [("nginx.service", "restart")]):
+        with mock.patch.object(selfprotect, "systemd_jobs", lambda run=None, fresh=False: [("nginx.service", "restart")]):
             self.assertIs(self.stop("restart")["add"]["vouched"], False)
 
     def test_a_memory_restart_the_gate_confirmed_is_vouched_for(self):

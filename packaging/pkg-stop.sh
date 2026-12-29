@@ -80,9 +80,9 @@ arx_gate_settled() {
   done
 }
 
-# The gate of 0.1.3rc1 passes the set on only through the guardian that comes after it: from that version the gate stays
-# in its place until the new guardian is registered in the set, and only then does it leave for the new one. So the set
-# is never left without someone registered and alive, and each one is judged by the same checks as always
+# From 0.1.3rc1 on the gate passes the set on through the guardian that comes after it: it stays in its place until the
+# new guardian is registered in the set, and only then does it leave for the new one. So the set is never left without
+# someone registered and alive, and each one is judged by the same checks as always
 ARX_GATE_FOLLOWS=/run/arx/package-gate-follows
 # arx_gate_has_set: 0 if a gate runs and there is a set to pass on
 arx_gate_has_set() {
@@ -92,9 +92,9 @@ arx_gate_has_set() {
   done
   return 1
 }
-# arx_gate_waits VERSION: 0 if the gate that runs is one of those (deb or rpm spelling) and there is a set to pass on
+# arx_gate_waits VERSION: 0 if the gate that runs is one of those (any version after 0.1.2) and there is a set to pass on
 arx_gate_waits() {
-  case "$1" in 0.1.3~rc1|0.1.3~rc1[-+]*|0.1.3-0.rc1|0.1.3-0.rc1.*) ;; *) return 1 ;; esac
+  case "$1" in ""|0.0.*|0.1.0*|0.1.1*|0.1.2*) return 1 ;; esac
   arx_gate_has_set
 }
 # arx_registered guardian|gate|gate-runs: the installed Arx waits, with a limit, until that unit runs with one same main

@@ -1099,10 +1099,12 @@ class TheEarlyUnitLeavesItToTheGate(_Halves):
                   mock.patch.object(tpmlock, "sysctl_guard", lambda: self.sysctl["put"]),
                   mock.patch.object(tpmlock, "sysctl_held", lambda exit_us=None: self.sysctl["held"]),
                   mock.patch.object(tpmlock, "release_sysctl", lambda gate_id: self.sysctl["released"].append(gate_id)),
-                  mock.patch.object(tpmlock, "_remade", lambda exit_us: self.remade),
+                  mock.patch.object(tpmlock, "_remade", lambda exit_us: self.since.append(exit_us) or self.remade),
+                  mock.patch.object(tpmlock, "_mono", lambda prop, unit: self.gate_us),
                   mock.patch.object(tpmlock, "_unit_exit_us", lambda: 1)):
             p.start()
             self.addCleanup(p.stop)
+        self.since, self.gate_us = [], 0
 
     def first(self):
         """El primer arranque con la mitad del TPM: la crea el gate; después, otro arranque."""
@@ -1140,6 +1142,39 @@ class TheEarlyUnitLeavesItToTheGate(_Halves):
         self.assertEqual(self.sp.half_prepare(), {"state": "ok", "from": "next"})
         self.assertEqual(tpmseal._half["auth"], first)
         self.assertNotIn(self.tl.PIN, self.pin.pins)                         # una sola vez
+
+    def test_what_the_gate_left_is_judged_since_that_gate_ended(self):
+        first = self.first()
+        self.gate_us = 900
+        self.tl.run_unit()
+        self.sp.half_prepare()
+        self.assertEqual(self.since[-1], 1)                                  # lo de la unidad temprana, desde su salida
+        self.soft_reboot(first)
+        self.assertEqual(self.sp.half_prepare(), {"state": "ok", "from": "next"})
+        self.assertEqual(self.since[-1], 900)
+
+    def test_without_knowing_when_that_gate_ended_it_waits(self):
+        first = self.first()
+        self.tl.run_unit()
+        self.sp.half_prepare()
+        self.soft_reboot(first)
+        self.gate_us = None
+        self.assertEqual(self.sp.half_prepare()["state"], "error")
+        self.assertIn(self.tl.PIN, self.pin.pins)                            # sigue ahí para la vuelta siguiente
+        self.gate_us = 0
+        self.assertEqual(self.sp.half_prepare(), {"state": "ok", "from": "next"})
+
+    def test_kept_by_systemd_what_the_gate_left_is_only_removed(self):
+        from unittest import mock
+        from arx.modules import halfstore
+        first = self.first()
+        self.tl.run_unit()
+        self.sp.half_prepare()
+        self.soft_reboot(first)
+        with mock.patch.object(halfstore, "take", lambda: [(halfstore.FDNAME, first)]):
+            self.assertEqual(self.sp.half_prepare(), {"state": "ok", "from": "store"})
+        self.assertEqual(tpmseal._half["auth"], first)
+        self.assertNotIn(self.tl.PIN, self.pin.pins)
 
     def test_after_a_soft_reboot_another_value_is_not_taken(self):
         self.first()
@@ -1665,13 +1700,19 @@ class TheSetCarriesItWhenSystemdCannot(_Gate):
         self.assertEqual(self.bl.half_take_fd(41, expired_at=101.0), (100.0, self.AUTH))
         self.assertEqual(self.m.value(41), bytes(self.bl.HALF_VALUE))
 
-    def leave(self, reason, kept=False, preserve=None):
+    def leave(self, reason, kept=False, preserve=None, jobs=()):
         from unittest import mock
+        from arx.modules import tpmlock
+        self.left = []
         sec = self.set_()
         tpmseal._half["auth"] = self.AUTH
         show = {"FileDescriptorStorePreserve": preserve} if preserve else {}
         with mock.patch.dict(self.sp._PREPARED, {"half_kept": kept}), \
                 mock.patch.object(self.sp, "_systemd_show", lambda unit, props: show), \
+                mock.patch.object(self.sp, "systemd_jobs", lambda fresh=False: None if jobs is None else list(jobs)), \
+                mock.patch.object(tpmlock, "leave", lambda *a: self.left.append(a) or True), \
+                mock.patch.object(tpmlock, "sysctl_guard", lambda: True), \
+                mock.patch.object(tpmseal, "_auth_value", lambda create=False: self.disk), \
                 mock.patch.object(self.sp, "_boot_clock", lambda: 50.0), \
                 mock.patch.object(self.sp.Keeper, "_leave_to_guard", lambda k, sec: None), \
                 mock.patch.object(sec, "unpin", lambda: None), mock.patch.object(sec, "vacate", lambda who: None), \
@@ -1681,10 +1722,10 @@ class TheSetCarriesItWhenSystemdCannot(_Gate):
 
     def test_the_gate_that_leaves_puts_it_in_the_set_with_its_time(self):
         import struct
-        for reason in (None, "window", "package"):
+        for reason, until in ((None, 50.0 + self.sp.HALF_RELAY_S), ("window", float("inf")), ("package", float("inf"))):
             with self.subTest(reason=reason):
                 got = self.leave(reason)
-                self.assertEqual(struct.unpack_from("<d", got)[0], 50.0 + self.sp.HALF_RELAY_S)
+                self.assertEqual(struct.unpack_from("<d", got)[0], until)
                 self.assertEqual(got[8:], self.AUTH)
 
     def test_not_after_protect_off_or_a_removal_nor_when_systemd_keeps_it(self):
@@ -1695,26 +1736,36 @@ class TheSetCarriesItWhenSystemdCannot(_Gate):
         self.assertNotEqual(self.leave(None, kept=True, preserve="no"), b"", "systemd lo suelta al pararse")
         self.assertNotEqual(self.leave(None, kept=True), b"", "systemd 252: sin FileDescriptorStorePreserve")
 
+    def test_a_pending_stop_makes_systemd_drop_it(self):
+        gate = "arx-gate.service"
+        for reason in (None, "window", "package"):
+            for jobs, kept in (((), True), (((gate, "restart"),), True), (((gate, "start"),), True),
+                               ((("arx.service", "stop"),), True), (((gate, "stop"),), False), (None, False)):
+                with self.subTest(reason=reason, jobs=jobs):
+                    got = self.leave(reason, kept=True, preserve="restart", jobs=jobs)
+                    self.assertEqual(got[8:], b"" if kept else self.AUTH)
+                    self.assertEqual(len(self.left), 0 if kept or reason is None else 1)
+                    self.m.maps.clear()
+
     def next_left(self, reason, auth=AUTH, disk=b"d" * 32):
         """Lo que queda en el mapa de arx-tpm-lock cuando el gate sale por `reason`."""
         from unittest import mock
-        from arx.modules import tpmlock
-        left = []
-        with mock.patch.object(tpmlock, "leave", lambda *a: left.append(a) or True), \
-                mock.patch.object(tpmlock, "sysctl_guard", lambda: True), \
-                mock.patch.object(tpmseal, "_auth_value", lambda create=False: disk), \
-                mock.patch.object(self, "AUTH", auth):
+        with mock.patch.object(self, "AUTH", auth), mock.patch.object(self, "disk", disk):
             self.leave(reason)
-        return left
+        return self.left
 
-    def test_in_a_soft_reboot_it_goes_covered_in_the_map_of_the_early_unit(self):
-        (state, covered, nonce), = self.next_left("soft-reboot")
-        self.assertEqual(state, "next")
-        self.assertNotIn(self.AUTH, covered + nonce)
-        self.assertEqual(tpmseal.half_unwrap(b"d" * 32, covered, nonce), self.AUTH)
+    disk = b"d" * 32
+
+    def test_leaving_for_a_next_gate_it_goes_covered_in_the_map_of_the_early_unit(self):
+        for reason in ("soft-reboot", "window", "package"):
+            with self.subTest(reason=reason):
+                (state, covered, nonce), = self.next_left(reason)
+                self.assertEqual(state, "next")
+                self.assertNotIn(self.AUTH, covered + nonce)
+                self.assertEqual(tpmseal.half_unwrap(b"d" * 32, covered, nonce), self.AUTH)
 
     def test_only_then_and_only_with_both_values(self):
-        for reason in (None, "window", "package", "off", "remove"):
+        for reason in (None, "off", "remove"):
             with self.subTest(reason=reason):
                 self.assertEqual(self.next_left(reason), [])
         self.assertEqual(self.next_left("soft-reboot", auth=None), [])

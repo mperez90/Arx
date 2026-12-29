@@ -12,6 +12,7 @@ import os
 os.environ["ARX_LANG"] = "es"
 
 import sys  # noqa: E402
+import threading  # noqa: E402
 import time  # noqa: E402
 import unittest  # noqa: E402
 from unittest import mock  # noqa: E402
@@ -167,20 +168,41 @@ class TheGateLeavesItsSetToTheLiveGuard(_Held):
 
 class TheSetIsLetGoFirstWhenTheGateCloses(_Held):
     """Lab de relevo: «its last writes took too long; leaving without them». Sellar el estado con otra época del
-    contador y soltar los programas pueden pasar del tope de la parada; el conjunto va antes."""
+    contador y soltar los programas pueden pasar del tope de la parada: el conjunto va antes que los programas, y el
+    guardado (que necesita a este gate aún registrado en él) lo retrasa como mucho EPOCH_WAIT_S."""
 
-    def test_the_set_before_the_sealed_state_and_the_programs(self):
+    def _close(self, persist):
         self.start()
         order = []
         self.k._auth_nv = 7
         with mock.patch.object(self.k, "leave_secrets", lambda reason=None: order.append("set")), \
-                mock.patch.object(self.k, "_persist_auth", lambda now=False: order.append("state") or True), \
+                mock.patch.object(self.k, "_persist_auth", lambda now=False: persist(order)), \
                 mock.patch.object(tpmseal, "state_commit", lambda obj: None):
             self.k.sg = mock.Mock(close=lambda: order.append("programs"))
             self.k.close()
-        self.assertEqual(order[0], "set")
+        return order
+
+    def test_the_state_the_set_and_the_programs(self):
+        order = self._close(lambda order: order.append("state") or True)
+        self.assertEqual(order, ["state", "set", "programs"])
+
+    def test_a_slow_save_does_not_hold_the_set(self):
+        go = threading.Event()
+        self.addCleanup(go.set)
+
+        def slow(order):
+            order.append("state")
+            go.wait(1)
+            order.append("saved")
+            return True
+        real = selfprotect.Keeper.end_epoch
+        with mock.patch.object(selfprotect.Keeper, "end_epoch", lambda k, wait_s=0.05: real(k, 0.05)):
+            order = self._close(slow)
+        go.set()
+        self.assertEqual(order[:2], ["state", "set"])
         self.assertEqual(order.count("set"), 1)
-        self.assertLess(order.index("set"), order.index("state"))
+        self.assertLess(order.index("set"), order.index("programs"))
+        self.assertLessEqual(selfprotect.EPOCH_WAIT_S, 1.0)
 
 
 class TheSetIsLetGoAlsoWhenTheStopRunsOutOfTime(unittest.TestCase):
