@@ -36,6 +36,7 @@ OUTSIDE = {
     ("arx/config.py", "_run_reject", "os.unlink", "f"): "/run/arx: las capas del estado durante el reposo del disco",
     ("arx/config.py", "_run_forget", "os.unlink", "f"): "/run/arx: las capas del estado durante el reposo del disco",
     ("arx/config.py", "adopt_run_overlays", "os.unlink", "f"): "/run/arx: las capas que se toman al acabar el reposo",
+    ("arx/config.py", "drop_places", "os.unlink", "d / PLACES_FILE"): "/run/arx: al quitar Arx",
     ("arx/modules/ransomcanary.py", "_remove_one", "os.unlink", "name"): "los señuelos, en los datos del servidor",
     ("arx/modules/service.py", "_take_memory_mark", "os.unlink", "MEMORY_RESTART"): "/run/arx",
     ("arx/modules/service.py", "clear_upgrade_mark", "os.unlink", "UPGRADE_MARK"): "/run/arx",

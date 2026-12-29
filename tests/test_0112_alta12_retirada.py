@@ -408,6 +408,40 @@ class TheServiceLeavesNothingOfArx(unittest.TestCase):
         # la que tiene procesos, no; antes, la unidad que avisa de una parada (se repite hasta entregar el aviso)
         self.assertEqual(stopped, ["arx-down.service", "arx-maintenance.slice", "arx.slice"])
 
+    def _places(self):
+        run = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, run, True)
+        p = mock.patch.dict(os.environ, {"ARX_RUN_DIR": run})
+        p.start()
+        self.addCleanup(p.stop)
+        path = os.path.join(run, config.PLACES_FILE)
+        with open(path, "w") as f:
+            f.write("{}")
+        return path
+
+    def test_what_the_gate_left_of_its_directories_goes_with_it(self):
+        from arx.modules import bpflsm
+        path = self._places()
+        with mock.patch.object(bpflsm, "anchor_entries", lambda root=None: []):
+            self.run_it()
+        self.assertFalse(os.path.exists(path))
+
+    def test_it_stays_while_the_kernel_answers_for_it_or_does_not_say(self):
+        from arx.modules import bpflsm
+        path = self._places()
+        for anchors in (None, [{"kind": bpflsm.ANCHOR_PLACES}]):
+            with mock.patch.object(bpflsm, "anchor_entries", lambda root=None, a=anchors: a):
+                self.run_it()
+            self.assertTrue(os.path.exists(path), anchors)
+
+    def test_it_stays_with_a_gate_that_did_not_stop(self):
+        from arx.modules import bpflsm
+        path = self._places()
+        with mock.patch.object(bpflsm, "anchor_entries", lambda root=None: []), \
+                mock.patch.object(selfprotect, "unit_gone", lambda unit, *a, **k: False):
+            self.run_it()
+        self.assertTrue(os.path.exists(path))
+
     def test_while_the_gate_holds_the_removal_its_unit_and_slices_stay(self):
         from arx.modules import gate
         with mock.patch.object(service, "_gate_holds_removal", lambda: True), \

@@ -2719,6 +2719,10 @@ def _uninstall() -> int:
                 kshield.PinStore(create=False).clear()
             except Exception:  # noqa: BLE001
                 pass
+            try:   # y lo que dejó en /run de sus directorios: otra instalación en este arranque toma los suyos
+                selfprotect.leave_places()
+            except Exception:  # noqa: BLE001
+                pass
     maintenance.stop_all()
     try:  # la marca vale solo para esta parada: si Arx ya estaba parado, no puede tragarse la siguiente
         os.unlink(PLANNED_STOP)

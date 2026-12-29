@@ -1575,6 +1575,15 @@ def _places_raw() -> bytes | None:
     return places_file_state()[0]
 
 
+def drop_places() -> None:
+    """Al quitar Arx, ya sin gate ni conjunto que lo ancle: lo que dejó en /run es de la instalación que se va. La que
+    venga en este mismo arranque toma los directorios que ella cree."""
+    d = run_dir()
+    if d is not None:
+        with contextlib.suppress(OSError):
+            os.unlink(d / PLACES_FILE)
+
+
 def places_file_digest() -> bytes | None:
     """La huella de lo que hay ahora en /run (None si no hay nada que valga)."""
     raw = _places_raw()

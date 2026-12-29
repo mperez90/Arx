@@ -18706,6 +18706,17 @@ def places_anchors(soft) -> list[bytes] | None:
     return None if got is None else [bytes(a["digest"]) for a in got[0][:2]]
 
 
+def leave_places() -> bool:
+    """Al quitar Arx, ya parado su gate: retira lo que dejó en /run de sus directorios, si ningún conjunto que siga en
+    el núcleo lo ancla (con uno, se queda: quien lo mire después lo daría por borrado). True si se retiró."""
+    from arx.modules import bpflsm
+    anchors = bpflsm.anchor_entries()
+    if anchors is None or any(a["kind"] == bpflsm.ANCHOR_PLACES for a in anchors):
+        return False
+    config.drop_places()
+    return True
+
+
 def _gate_without_places(soft, registered: bool = False) -> bool:
     """¿El último gate de este arranque es uno que no ancla sus directorios (la versión anterior de Arx, a la que se
     volvió)? Lo dice el núcleo: su ancla de READY es posterior y de otro proceso. Con `registered`, basta la de apuntarse
