@@ -81,7 +81,7 @@ check "doctor: package (rpm)" vb 'arx doctor 2>&1 | grep -q "package (rpm)"'
 
 step "2. en guardia"
 T0=$(now)
-vb "printf '{\"lang\": \"en\"}' > /tmp/arxlab/answers.json; echo $WORD | arx setup --answers /tmp/arxlab/answers.json --word-stdin >/dev/null 2>&1"
+vb "umask 077; printf '{\"lang\": \"en\", \"admin_name\": \"labadmin\", \"require_key\": false}' > /tmp/arxlab/answers.json; echo $WORD | arx setup --answers /tmp/arxlab/answers.json --word-stdin >/dev/null 2>&1"
 vb 'printf "*/30 * * * * root /usr/bin/true\n" > /etc/cron.d/arxlab; chmod 644 /etc/cron.d/arxlab; chcon -t etc_t /etc/cron.d/arxlab'
 vb 'arx recon >/dev/null 2>&1; arx learn >/dev/null 2>&1; arx learn >/dev/null 2>&1; arx learn >/dev/null 2>&1; arx learn --seal >/dev/null 2>&1'
 vb 'arx service install --enforce >/dev/null 2>&1'

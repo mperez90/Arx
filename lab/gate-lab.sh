@@ -73,7 +73,7 @@ cleanup() {
     rm -f /etc/systemd/system/arx.service /etc/systemd/system/arx.slice /etc/systemd/system/arx-maintenance.slice
     systemctl stop arxlab-ne 2>/dev/null; rm -f /etc/systemd/system/arxlab-ne.service
     rm -rf /etc/systemd/system/arxlab-ne.service.d; systemctl daemon-reload 2>/dev/null
-    rm -rf "$W" /usr/lib/arx "$STATE" "$CFG" /tmp/arxlab-dir "$SCRIPT_SHM" /dev/shm/arxlab-*
+    rm -rf "$W" /usr/lib/arx /run/arx "$STATE" "$CFG" /tmp/arxlab-dir "$SCRIPT_SHM" /dev/shm/arxlab-*
 }
 trap cleanup EXIT
 install -d -m 755 /usr/lib/arx

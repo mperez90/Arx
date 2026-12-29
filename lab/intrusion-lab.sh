@@ -67,12 +67,12 @@ PKG=$1; LEARNING=$2; WORD=$(head -1)
 DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=300 install -y -qq "$PKG" >/dev/null
 umask 077
 if [ "$LEARNING" = 1 ]; then   # minuto cero: el asistente termina con el triaje y el servicio, sin sellar ni --enforce
-    printf '{"lang": "en", "start_now": true}\n' > /root/arx-answers.json
+    printf '{"lang": "en", "admin_name": "labadmin", "require_key": false, "start_now": true}\n' > /root/arx-answers.json
     printf '%s\n' "$WORD" | arx setup --answers /root/arx-answers.json --word-stdin > /root/arx-setup.log 2>&1
     rm -f /root/arx-answers.json
     sleep 20
 else
-    printf '{"lang": "en"}\n' > /root/arx-answers.json
+    printf '{"lang": "en", "admin_name": "labadmin", "require_key": false}\n' > /root/arx-answers.json
     printf '%s\n' "$WORD" | arx setup --answers /root/arx-answers.json --word-stdin >/dev/null
     rm -f /root/arx-answers.json
     arx recon >/dev/null; arx learn >/dev/null; sleep 3; arx learn >/dev/null; arx learn --seal >/dev/null
