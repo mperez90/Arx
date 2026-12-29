@@ -505,10 +505,14 @@ ExecStart=-{exec_start or _default_exec()} service revive-dns
 def revive_due(run=None) -> int:
     """ExecCondition de arx-revive: 0 (reanimar) si el guardián o el gate quedaron en fallo, o si el gate se paró con la
     ventana de una cuenta y la ventana ya se cerró (gate-vuelve, 3); 1 (no hace falta) si no. Una parada hecha a mano con
-    una cuenta dura lo que su ventana; la de arx protect off, para siempre."""
+    una cuenta dura lo que su ventana; la de arx protect off, para siempre. Un guardián instalado que espera su
+    configuración no se arranca (lo hace el sellado): se devuelve solo lo que no la necesita."""
     from arx.modules import selfprotect
     systemctl = runcmd.tool("systemctl") or "/usr/bin/systemctl"
     run = run or (lambda argv: runcmd.run(argv, capture_output=True, text=True, timeout=10).returncode)
+    if _guard_waits_for_setup():
+        _revive_the_rest(run, systemctl)
+        return 1
     try:
         if run([systemctl, "is-failed", "-q", "arx.service", "arx-gate.service"]) == 0:
             return 0
@@ -522,6 +526,28 @@ def revive_due(run=None) -> int:
         return 0 if selfprotect.window_stop_due() else 1
     except Exception:  # noqa: BLE001 - sin poder leer la marca, como antes
         return 1
+
+
+def _guard_waits_for_setup() -> bool:
+    """El servicio está instalado y espera su primera configuración. Las dos cosas a la vez: una marca vieja, o una
+    configuración que falta en un servidor ya en marcha, no dejan al guardián sin quien lo reanime."""
+    try:
+        return start_pending() and not _prereqs_ok()
+    except Exception:  # noqa: BLE001 - sin poder saberlo, se reanima como siempre
+        return False
+
+
+def _revive_the_rest(run, systemctl: str) -> None:
+    """El gate y el vigía del DNS funcionan antes de `arx setup`: si alguno está caído, se devuelve."""
+    from arx.modules import dnsearly, selfprotect
+    try:
+        if run([systemctl, "is-failed", "-q", "arx-gate.service"]) == 0 or dead_package_marks() or selfprotect.window_stop_due():
+            run([systemctl, "reset-failed", "arx-gate.service"])
+            run([systemctl, "start", "--no-block", "arx-gate.service"])
+        if dns_watch_left_down(run):
+            run([systemctl, "start", "--no-block", dnsearly.UNIT])
+    except Exception as err:  # noqa: BLE001 - se vuelve a intentar en la próxima vuelta (15 min)
+        vitals.swallowed("service.revive_the_rest", err)
 
 
 def dead_package_marks() -> bool:
@@ -927,6 +953,10 @@ def install(exec_start: str | None = None, enforce: bool = False) -> int:
     if failed:   # nada se rearranca a medias: lo que esté en marcha sigue con lo que tenía
         say_not_written(failed)
         return 1
+    if pending and not was_active:
+        # Antes que los temporizadores: arx-revive puede correr en cuanto se habilita y mira esta marca.
+        config.write_json(_pending_path(), {"at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                                            "enforce": bool(enforce)})
     _install_gate(exe, start=False)
     _persist_audit_rules()
     systemctl("daemon-reload", check=False)
@@ -941,8 +971,6 @@ def install(exec_start: str | None = None, enforce: bool = False) -> int:
     if pending and not was_active:
         # Sin línea base sellada, guard sale con error: arrancarlo sería un bucle de reinicios con un aviso de
         # caída en cada uno durante días de aprendizaje. Queda instalado y sin habilitar; lo arranca el sellado.
-        config.write_json(_pending_path(), {"at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-                                            "enforce": bool(enforce)})
         print(tr("✓ Arx installed as a systemd service. It starts by itself when the baseline is sealed "
                  "(arx learn --seal, or arx learn --auto once it is mature)."))
         return 0
