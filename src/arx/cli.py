@@ -1918,6 +1918,17 @@ def _settle_objects() -> None:
     gc.freeze()
 
 
+def _gate_starts() -> None:
+    """El gate, antes de la primera lectura de la configuración (la migración y los textos de las opciones ya la leen):
+    quien aún no contesta en su socket es este mismo proceso."""
+    try:
+        from arx.modules import selfprotect
+        selfprotect.own_gate_starts()
+    except Exception as err:  # noqa: BLE001 - el gate arranca igual
+        from arx.modules import vitals
+        vitals.swallowed("cli._gate_starts", err)
+
+
 def entry() -> None:
     """Punto de entrada del zipapp: su __main__ ignora lo que devuelve la función llamada, y
     `arx` terminaría siempre en 0 (un informe alterado "pasaría" para cualquier script)."""
@@ -1926,6 +1937,8 @@ def entry() -> None:
     hostns.join()                            # los guiones de un paquete pueden correr apartados del servidor (rpm)
     if sys.argv[1:2] == ["migrate-state"]:   # el postinst, antes de cualquier otra orden (U1)
         raise SystemExit(state_migrate.command())
+    if sys.argv[1:3] == ["gate", "run"]:
+        _gate_starts()
     state_migrate.ensure()                   # y cualquier proceso como root, una vez por versión, antes de leer nada
     raise SystemExit(main())
 

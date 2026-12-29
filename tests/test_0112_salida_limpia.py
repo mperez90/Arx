@@ -68,6 +68,20 @@ class TheExit(unittest.TestCase):
             cli.entry()
         self.assertEqual(seen, [cli._settle_objects, "ensure", "main"])
 
+    def test_the_gate_that_starts_is_known_before_the_first_reading(self):
+        from arx import hostns
+        from arx.modules import selfprotect
+        for args, known in ((["gate", "run"], True), (["gate", "status"], False), (["status"], False)):
+            seen = []
+            with self.subTest(args=args), mock.patch.dict(selfprotect._in_force_cache, {"told": False}), \
+                    mock.patch.object(cli.atexit, "register"), mock.patch.object(hostns, "join"), \
+                    mock.patch("arx.state_migrate.ensure",
+                               side_effect=lambda: seen.append(selfprotect._in_force_cache["told"])), \
+                    mock.patch.object(cli, "main", return_value=0), \
+                    mock.patch.object(sys, "argv", ["arx", *args]), self.assertRaises(SystemExit):
+                cli.entry()
+            self.assertEqual(seen, [known])
+
 
 if __name__ == "__main__":
     unittest.main()
