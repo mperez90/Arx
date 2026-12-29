@@ -161,6 +161,8 @@ class _Gate(unittest.TestCase):
                   mock.patch.object(accounts, "ANNOUNCE_WAIT_S", 0.0),
                   mock.patch.object(selfprotect, "_procs_of",
                                     lambda unit, root=None: [GUARD] if unit == "arx.service" else [GATE]),
+                  # ni los trabajos del systemd de esta máquina: aquí no hay ninguno pendiente
+                  mock.patch.object(selfprotect, "systemd_jobs", lambda run=None: []),
                   mock.patch.dict(os.environ, {"SSH_AUTH_SOCK": ""})):
             p.start()
             self.addCleanup(p.stop)
