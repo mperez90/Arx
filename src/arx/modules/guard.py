@@ -1690,7 +1690,7 @@ def _canaries_start(cfg: dict | None) -> None:
         while True:
             try:
                 c = config.load_config()
-                done = ransomcanary.place(ransomcanary.roots(c), c)
+                done = ransomcanary.place(ransomcanary.roots(c), c, rest=ransomcanary.sparing())
                 _canary_last.update(done)
             except Exception as _err:  # noqa: BLE001 - un fallo aquí nunca tumba la guardia; se reintenta en la siguiente vuelta
                 vitals.swallowed("guard._canaries_start.loop", _err)

@@ -59,6 +59,83 @@ class Ext4Hash(unittest.TestCase):
         for name, want in vectors.items():
             self.assertEqual(ext4hash.dirhash(name, ext4hash.DX_HASH_HALF_MD4, self.SEED), want, name)
 
+    @staticmethod
+    def _reference(name, version, seed):
+        """fs/ext4/hash.c y lib/halfmd4.c paso a paso, sin ninguna prisa: contra esto se compara la cuenta de Arx."""
+        m = 0xFFFFFFFF
+        signed, tea = version < 3, version % 3 == 2
+        raw = name.encode("utf-8", "surrogateescape")
+        buf = list(seed) if any(seed) else [0x67452301, 0xEFCDAB89, 0x98BADCFE, 0x10325476]
+        words = 4 if tea else 8
+
+        def block(msg, left):
+            pad = (left | left << 8) & m
+            pad = (pad | pad << 16) & m
+            out, val = [], pad
+            for i, ch in enumerate(msg[:words * 4]):
+                val = ((ch - 256 if signed and ch > 127 else ch) + (val << 8)) & m
+                if i % 4 == 3:
+                    out.append(val)
+                    val = pad
+            return (out + [val] + [pad] * words)[:words]
+
+        def md4(data):
+            a, b, c, d = buf
+            for rnd, (fun, k, shifts, order) in enumerate((
+                    (lambda x, y, z: z ^ (x & (y ^ z)), 0, (3, 7, 11, 19), range(8)),
+                    (lambda x, y, z: (x & y) + ((x ^ y) & z), 0o13240474631, (3, 5, 9, 13), (1, 3, 5, 7, 0, 2, 4, 6)),
+                    (lambda x, y, z: x ^ y ^ z, 0o15666365641, (3, 9, 11, 15), (3, 7, 2, 6, 1, 5, 0, 4)))):
+                for i, w in enumerate(order):
+                    t = (a + fun(b, c, d) + data[w] + k) & m
+                    t = (t << shifts[i % 4] | t >> (32 - shifts[i % 4])) & m
+                    a, b, c, d = d, t, b, c
+            return [(x + y) & m for x, y in zip(buf, (a, b, c, d))]
+
+        for at in range(0, len(raw), words * 4):
+            data = block(raw[at:], len(raw) - at)
+            if tea:
+                ext4hash._tea(buf, data)
+            else:
+                buf = md4(data)
+        h, minor = (buf[0], buf[1]) if tea else (buf[1], buf[2])
+        h &= m - 1
+        return (0xFFFFFFFC if h == 0xFFFFFFFE else h), minor
+
+    def test_the_same_result_for_any_name_seed_and_sign(self):
+        import random
+        rng = random.Random(7)
+        letters = "abcXYZ019._-! ñÜ漢\udcff"
+        for n in range(1500):
+            name = "".join(rng.choice(letters[:15] if n % 2 else letters) for _ in range(rng.randint(1, 90)))
+            seed = (0, 0, 0, 0) if n % 50 == 0 else tuple(rng.getrandbits(32) for _ in range(4))
+            for version in (ext4hash.DX_HASH_HALF_MD4, ext4hash.DX_HASH_HALF_MD4_UNSIGNED,
+                            ext4hash.DX_HASH_TEA, ext4hash.DX_HASH_TEA_UNSIGNED):
+                self.assertEqual(ext4hash.dirhash(name, version, seed), self._reference(name, version, seed),
+                                 (name, version, seed))
+
+    def test_the_search_rests_along_the_way_and_finds_the_same_name(self):
+        sb = {"dir_index": True, "seed": self.SEED, "version": ext4hash.DX_HASH_HALF_MD4}
+        existing = [f"f{i}.txt" for i in range(1000)]
+        rests = []
+        with_rest = ext4hash.first_name(existing, sb, "c{}".format, rest=lambda: rests.append(1))
+        self.assertEqual(with_rest, ext4hash.first_name(existing, sb, "c{}".format))
+        self.assertGreaterEqual(len(rests), 1000 // ext4hash.REST_EVERY)
+
+    def test_the_placing_thread_keeps_to_its_share(self):
+        spent, slept = [0.0], []
+        with mock.patch.object(ransomcanary.time, "thread_time", lambda: spent[0]), \
+                mock.patch.object(ransomcanary.time, "sleep", slept.append):
+            rest = ransomcanary.sparing(0.25)
+            spent[0] = 0.001
+            rest()
+            self.assertEqual(slept, [])          # demasiado poco: se junta con lo siguiente
+            spent[0] = 0.1
+            rest()
+            self.assertAlmostEqual(slept[0], 0.3)
+            spent[0] = 100.0
+            rest()
+        self.assertEqual(slept[1], ransomcanary.PLACE_REST_MAX_S)
+
     def test_the_superblock_says_seed_version_and_sign(self):
         import struct
         raw = bytearray(1024)
