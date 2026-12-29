@@ -664,6 +664,72 @@ class Caso(unittest.TestCase):
         self.initrd(("etc/dhcpcd.conf", 0o100644, text.replace(b"duid ll", b"duid $ID")))
         self.assertEqual([k for _p, k in self.items()], ["tampered"])
 
+    def test_las_lineas_que_un_modulo_de_dracut_quita(self):
+        """iscsid.service en la imagen de Ubuntu 26.04: el módulo iscsi le quita su ExecStartPre."""
+        pre = b"ExecStartPre=/usr/lib/open-iscsi/startup-checks.sh\n"
+        head, tail = b"[Unit]\nBefore=a.target\n\n[Service]\n", b"ExecStart=/usr/sbin/iscsid\n"
+        unit, at = "usr/lib/systemd/system/iscsid.service", "usr/lib/dracut/modules.d/74iscsi/module-setup.sh"
+        setup = (b"install() {\n        sed -i '/ExecStartPre=\\/usr\\/lib\\/open-iscsi\\/startup-checks.sh/d' \\\n"
+                 b'            "${initdir}$systemdsystemunitdir/iscsid.service"\n}\n')
+
+        def sums(pkg, path, body):
+            self.put(f"var/lib/dpkg/info/{pkg}.md5sums",
+                     hashlib.md5(body).hexdigest().encode() + b"  " + path.encode() + b"\n")
+
+        def seen(body):
+            self.initrd((unit, 0o100644, body))
+            return [k for _p, k in self.items()]
+        self.put(unit, head + pre + tail)
+        sums("open-iscsi", unit, head + pre + tail)
+        self.assertEqual(seen(head + tail), ["tampered"])                      # sin módulo que lo haga
+        self.put(at, setup)
+        sums("dracut-network", at, setup)
+        self.assertEqual(seen(head + tail), [])
+        for other in (head, head + tail + b"ExecStart=/x\n", head.replace(b"Before=a.target\n", b"") + tail,
+                      head + tail.replace(b"iscsid", b"otro")):
+            self.assertEqual(seen(other), ["tampered"], other)
+        self.put(at, setup + b"# cambiado\n")                                  # un módulo que no es el del paquete
+        self.assertEqual(seen(head + tail), ["tampered"])
+        wide = setup.replace(b"ExecStartPre=", b"ExecStart.*")                 # una expresión que aquí no se interpreta
+        self.put(at, wide)
+        sums("dracut-network", at, wide)
+        self.assertEqual(seen(head + tail), ["tampered"])
+
+    def test_un_programa_de_muchos_nombres_lleva_el_que_le_pidan(self):
+        for src in ("/usr/bin/coreutils", "/usr/bin/busybox"):
+            self.assertTrue(bootscan._same_name("usr/lib/cargo/bin/coreutils/sort", src), src)
+        self.assertFalse(bootscan._same_name("usr/bin/sort", "/usr/bin/tac"))
+
+    def test_lo_que_un_modulo_de_dracut_escribe_entero(self):
+        """El complemento de iscsid.service y la unidad iscsi-shutdown.service que escribe el módulo iscsi."""
+        at = "usr/lib/dracut/modules.d/74iscsi/module-setup.sh"
+        setup = (b'install() {\n        {\n            echo "[Unit]"\n            echo "DefaultDependencies=no"\n'
+                 b'        } > "${initdir}/$systemdsystemunitdir/iscsid.service.d/dracut.conf"\n\n'
+                 b'        {\n            echo "[Unit]"\n            echo "After=$otra"\n'
+                 b'        } > "${initdir}/$systemdsystemunitdir/b.service.d/dracut.conf"\n'
+                 b'        cat > "${initdir}/$systemdsystemunitdir/iscsi-shutdown.service" << EOF\n'
+                 b'[Service]\nExecStart=-/usr/bin/true\nEOF\n}\n')
+        units = "usr/lib/systemd/system/"
+        drop, unit = units + "iscsid.service.d/dracut.conf", units + "iscsi-shutdown.service"
+        good = {drop: b"[Unit]\nDefaultDependencies=no\n", unit: b"[Service]\nExecStart=-/usr/bin/true\n"}
+
+        def owned(body):
+            self.put(at, body)
+            self.put("var/lib/dpkg/info/dracut-network.md5sums",
+                     hashlib.md5(body).hexdigest().encode() + b"  " + at.encode() + b"\n")
+
+        def seen(files):
+            self.initrd(*((p, 0o100644, body) for p, body in files.items()))
+            return {p for p, k in self.items() if k == "alien"}
+        self.assertEqual(seen(good), {drop, unit})                             # sin módulo que lo escriba
+        owned(setup)
+        self.assertEqual(seen(good), set())
+        self.assertEqual(seen({p: body + b"ExecStartPre=/x\n" for p, body in good.items()}), {drop, unit})
+        other = units + "b.service.d/dracut.conf"                              # lo que depende de una variable no se sabe
+        self.assertEqual(seen({other: b"[Unit]\nAfter=$otra\n"}), {other})
+        self.put(at, setup + b"# cambiado\n")                                  # un módulo que no es el del paquete
+        self.assertEqual(seen(good), {drop, unit})
+
     def test_openssl_cnf_que_se_repite_a_si_mismo(self):
         lines = b"a0 = " + b"x" * 100 + b"\n" + b"".join(b"a%d = $a%d$a%d$a%d$a%d\n" % (n, *(n - 1,) * 4) for n in range(1, 30))
         self.put("etc/pki/tls/openssl.cnf", lines)

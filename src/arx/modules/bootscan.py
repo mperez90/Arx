@@ -281,7 +281,8 @@ class Index:
         self._roots = {m.group(1) for n in self._names if (m := _SONAME.match(n))}
         self.known = False
         self.dictated = _dictated(tree)
-        for hook, _md5, _sha in self.dictated.values():
+        self.cuts = _cuts(tree)
+        for hook in {*(d[0] for d in self.dictated.values()), *(c[0] for cuts in self.cuts.values() for c in cuts)}:
             self._names.add(os.fsencode(hook.rsplit("/", 1)[-1]))
             self._paths = self._paths | {canon(hook)}
         rows = tree.rpmdb()
@@ -530,7 +531,7 @@ _ANY_NAME = ("/usr/lib/dracut/", "/usr/share/initramfs-tools/", "/usr/lib/klibc/
              "/usr/lib/shim/", "/usr/lib/systemd/boot/", "/usr/share/dracut/")
 
 
-_MANY_NAMES = ("/busybox", "/toybox", "/kmod", "/udevadm", "/systemctl", "/lvm", "/dropbearmulti")
+_MANY_NAMES = ("/busybox", "/coreutils", "/toybox", "/kmod", "/udevadm", "/systemctl", "/lvm", "/dropbearmulti")
 
 
 def _same_name(member: str, src: str) -> bool:
@@ -549,22 +550,51 @@ def _early(m) -> bool:
         m.head[:4] == b"\x01\0\0\0" or m.head[:4] == b"DMA\0")
 
 
-# lo que un guion de initramfs-tools escribe entero en la imagen, al pie de la letra: cat >"${DESTDIR}/etc/x.conf" <<EOF … EOF
-_HOOKS = "/usr/share/initramfs-tools/hooks"
-_DICTATED = re.compile(rb"""^[ \t]*cat[ \t]*>[ \t]*"?\$(?:\{DESTDIR\}|DESTDIR)/([\w./+-]+)"?[ \t]*<<[ \t]*(['"]?)(\w+)\2[ \t]*\n(.*?)^\3$""",
-                       re.M | re.S)
+# lo que un guion de initramfs-tools o un módulo de dracut escribe entero en la imagen, al pie de la letra:
+# cat >"${DESTDIR}/etc/x.conf" <<EOF … EOF · { echo "…"; echo "…"; } > "${initdir}/$systemdsystemunitdir/x.d/y.conf"
+_HOOKS, _MODULES = "/usr/share/initramfs-tools/hooks", "/usr/lib/dracut/modules.d"
+_UNITS = b"$systemdsystemunitdir/"
+_INTO = rb'''"?\$(?:\{(?:DESTDIR|initdir)\}|DESTDIR|initdir)"?/((?:\$systemdsystemunitdir/)?[\w./@+-]+)"?'''
+_DICTATED = re.compile(rb"^[ \t]*cat[ \t]*>[ \t]*" + _INTO + rb"""[ \t]*<<[ \t]*(['"]?)(\w+)\2[ \t]*\n(.*?)^\3$""", re.M | re.S)
+_ECHOED = re.compile(rb"""^[ \t]*\{[ \t]*\n((?:[ \t]*echo[ \t]+"(?!-)[^"$`\\\n]*"[ \t]*\n)+)[ \t]*\}[ \t]*>[ \t]*""" + _INTO
+                     + rb"[ \t]*$", re.M)
 
 
-def _dictated(tree: Tree) -> dict[str, tuple[str, str, str]]:
-    """{ruta canónica en la imagen: (guion, md5 del guion, sha256 de lo que escribe)}. Lo que depende de una variable o de
+def _sums(data: bytes) -> tuple[str, str]:
+    return hashlib.md5(data, usedforsecurity=False).hexdigest(), hashlib.sha256(data).hexdigest()
+
+
+def _dictated(tree: Tree) -> dict[str, tuple[str, tuple[str, str], str]]:
+    """{ruta canónica en la imagen: (guion, sus resúmenes, sha256 de lo que escribe)}. Lo que depende de una variable o de
     una orden no se sabe de antemano: no está."""
     out = {}
-    for name in tree.names(_HOOKS):
-        data = tree.read(hook := f"{_HOOKS}/{name}")
-        for m in _DICTATED.finditer(data or b""):
-            if m.group(2) or not re.search(rb"[$`\\]", m.group(4)):
-                out[canon(os.fsdecode(m.group(1)))] = (hook, hashlib.md5(data, usedforsecurity=False).hexdigest(),
-                                                       hashlib.sha256(m.group(4)).hexdigest())
+    for script in (*(f"{_HOOKS}/{n}" for n in tree.names(_HOOKS)),
+                   *(f"{_MODULES}/{n}/module-setup.sh" for n in tree.names(_MODULES))):
+        data = tree.read(script) or b""
+        told = [(m.group(1), m.group(4)) for m in _DICTATED.finditer(data)
+                if m.group(2) or not re.search(rb"[$`\\]", m.group(4))]
+        told += [(m.group(2), b"".join(ln.split(b'"')[1] + b"\n" for ln in m.group(1).split(b"\n") if b'"' in ln))
+                 for m in _ECHOED.finditer(data)]
+        for path, text in told:
+            path = path.replace(_UNITS, b"usr/lib/systemd/system/")
+            out[canon(os.fsdecode(path))] = (script, _sums(data), hashlib.sha256(text).hexdigest())
+    return out
+
+
+# las líneas que un módulo de dracut quita de una copia en la imagen: sed -i '/ExecStartPre=.../d' "${initdir}$dir/x.service"
+_CUT = re.compile(rb"""^[ \t]*sed[ \t]+-i[ \t]+'/((?:\\[/.]|[\w \t.:=@%,+^$-])+)/d'[ \t]*(?:\\\n[ \t]*)?"""
+                  rb""""?\$(?:\{initdir\}|initdir)"?[\w./${}-]*/([\w@.-]+)"?[ \t]*$""", re.M)
+
+
+def _cuts(tree: Tree) -> dict[str, list[tuple[str, tuple[str, str], re.Pattern]]]:
+    """{nombre del fichero: [(guion, sus resúmenes, las líneas que quita)]}. Solo las expresiones que dicen lo mismo aquí
+    que en sed: letras, «.», «^» y «$»."""
+    out: dict[str, list] = {}
+    for name in tree.names(_MODULES):
+        data = tree.read(setup := f"{_MODULES}/{name}/module-setup.sh") or b""
+        for m in _CUT.finditer(data):
+            line = re.compile(m.group(1).replace(b"\\/", b"/").replace(b"+", b"\\+"))
+            out.setdefault(os.fsdecode(m.group(2)), []).append((setup, _sums(data), line))
     return out
 
 
@@ -830,7 +860,7 @@ def _verdict(tree: Tree, img: _Image, idx: Index, m, tools: dict, sources, v: di
         return "gen"
     if _inside(img, m) and (told := idx.dictated.get(canon(m.path))) is not None:
         by = idx.path.get(canon(told[0]))              # el guion, tal cual lo puso su paquete
-        if by is not None and by[1] == told[1]:
+        if by is not None and by[1] in told[1]:
             if m.sha256 == told[2]:
                 return "gen"
             if idx.installed(by[2]) > built:           # la imagen se hizo con el guion de antes
@@ -877,6 +907,16 @@ def _trimmed(whole: bytes | None, digest: str, part: bytes | None) -> bool:
     return all(any(ln == other for other in lines) for ln in part.split(b"\n"))
 
 
+def _cut_down(tree: Tree, idx: Index, owner, m) -> bool:
+    """¿Es el fichero del paquete sin las líneas que le quita un módulo de dracut, y nada más? El módulo, tal cual lo puso
+    su paquete."""
+    cuts = [line for setup, sums, line in idx.cuts.get(m.path.rsplit("/", 1)[-1], ())
+            if (by := idx.path.get(canon(setup))) is not None and by[1] in sums]
+    if not cuts or m.data is None or (whole := tree.read(owner[0])) is None or owner[1] not in _sums(whole):
+        return False
+    return m.data == b"\n".join(ln for ln in whole.split(b"\n") if not any(cut.search(ln) for cut in cuts))
+
+
 def _by_base(idx: Index, m):
     """El fichero de paquete del que se copia un ejecutable de la partición EFI (grubx64.efi.signed → grubx64.efi)."""
     base = m.path.rsplit("/", 1)[-1].lower()
@@ -916,6 +956,8 @@ def _whose(tree: Tree, img: _Image, idx: Index, m, owner, built: float, sources,
         return "old"
     if owner is not None:
         if m.path.endswith(".rules") and _trimmed(tree.read(owner[0]), owner[1], m.data):
+            return "gen"
+        if _inside(img, m) and _cut_down(tree, idx, owner, m):
             return "gen"
         if idx.installed(owner[2]) > built:
             return late(owner[2])
