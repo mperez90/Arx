@@ -2551,36 +2551,54 @@ def _rot_number(name: str, stem: str) -> int | None:
     return int(m.group(1)) if m else None
 
 
-def _first_cont(path: Path) -> dict | None:
+class Unread(OSError):
+    """El registro no se pudo leer ahora (E/S, descriptores, permisos): no dice que algo falte."""
+
+
+def not_there(e: OSError) -> bool:
+    """¿Dice ese error que ahí no está el fichero (no hay nada con ese nombre, o es otra cosa)? Los demás solo dicen que
+    ahora no se pudo leer."""
+    return e.errno in (errno.ENOENT, errno.ENOTDIR, errno.ELOOP, errno.EISDIR)
+
+
+def _first_cont(path: Path, strict: bool = False) -> dict | None:
     try:
         with open(path, "rb") as f:
             first = f.readline(MAX_LINE).rstrip(b"\n")
-    except OSError:
+    except OSError as e:
+        if strict and not not_there(e):
+            raise Unread(e.errno, "first line") from e
         return None
     chain = (parse(first) or {}).get(FIELD)
     cont = chain.get("cont") if isinstance(chain, dict) else None
     return cont if isinstance(cont, dict) else None
 
 
-def _candidates(path: Path) -> list[Path]:
+def _candidates(path: Path, strict: bool = False) -> list[Path]:
     path = Path(path)
     stem, suffix = path.stem, path.suffix
     try:
         cur = os.stat(path)
         cur_id = (cur.st_dev, cur.st_ino)
-    except OSError:
+    except OSError as e:
+        if strict and not not_there(e):
+            raise Unread(e.errno, "stat") from e
         cur_id = None
     try:
         names = [n for n in os.listdir(path.parent)
                  if n.startswith(stem + "-") and n.endswith(suffix) and not n.startswith(".")]
-    except OSError:
+    except OSError as e:
+        if strict and not not_there(e):
+            raise Unread(e.errno, "list") from e
         return []
     out = []
     for n in names:
         p = path.parent / n
         try:
             st = os.lstat(p)
-        except OSError:
+        except OSError as e:
+            if strict and not not_there(e):
+                raise Unread(e.errno, "stat") from e
             continue
         if not (st.st_mode & 0o170000 == 0o100000) or (st.st_dev, st.st_ino) == cur_id:
             continue
@@ -2621,6 +2639,62 @@ def records(path: Path, kinds: tuple, max_bytes: int = 64 * 1024 * 1024, pick=No
         return w.out
     finally:
         w.settle()
+
+
+def removed_by_rule(path: Path, seq: int, strict: bool = False) -> bool:
+    """¿La línea `seq` la quitó la retención o la compactación? Lo dice su registro sellado: el tramo que quitó cada una
+    (`log_rotated`, `log_compacted`), siempre anterior a la línea que lo dice. Solo cuentan las líneas unidas a la cabeza
+    de ahora: hacia atrás desde ella, cada `prev` es la cabeza de la anterior, salvo el hueco que otra ya contada diga.
+    Con `strict`, un «no» solo lo da un registro leído entero: con algo sin leer, o que giró mientras tanto, Unread."""
+    path = Path(path)
+    if strict:
+        try:
+            with open(_state_path(), "rb") as f:
+                f.read(1)
+        except OSError as e:
+            if not not_there(e):
+                raise Unread(e.errno, "head") from e
+    top = head()
+    files = rotated_files(path, strict)
+    got, whole = _removed_in([*files, path], top, seq)
+    if not got and strict and not (whole and rotated_files(path, True) == files):
+        raise Unread(errno.EAGAIN, "log")
+    return got
+
+
+def _removed_in(files: list[Path], top: dict, seq: int) -> tuple[bool, bool]:
+    """(lo de removed_by_rule en esos ficheros, si se pudieron leer todos)."""
+    whole = True
+    after: list[tuple] = []                # (seq, prev, cabeza, tramo que dice haber quitado)
+    for f in files:
+        try:
+            for _n, raw in lines_of(f):
+                obj = parse(raw)
+                chain = obj.get(FIELD) if isinstance(obj, dict) else None
+                n = chain.get("seq") if isinstance(chain, dict) else None
+                if type(n) is not int or n <= seq:
+                    continue
+                rng = obj.get("removed_seq") if obj.get("kind") == "log_rotated" else \
+                    [obj.get("seq_from"), obj.get("seq_to")] if obj.get("kind") == "log_compacted" and \
+                    obj.get("dropped") else None
+                if not (isinstance(rng, list) and len(rng) == 2 and all(type(x) is int for x in rng) and rng[1] < n):
+                    rng = None
+                after.append((n, chain.get("prev"), head_of(obj), rng))
+        except OSError as e:
+            whole = whole and not_there(e)
+            continue
+    want, last, gone = top.get("head"), top.get("seq"), []
+    for n, prev, own, rng in reversed(after):
+        if type(last) is not int or n > last:
+            continue                       # escrita después de leer la cabeza
+        if own != want and not (n < last and any(a <= n + 1 and last <= b for a, b in gone)):
+            return False, whole
+        if rng is not None:
+            if rng[0] <= seq <= rng[1]:
+                return True, whole
+            gone.append(rng)
+        want, last = prev, n - 1
+    return False, whole
 
 
 class _Walk:
@@ -2847,21 +2921,21 @@ def _backwards(path: Path, max_bytes: int):
             break
 
 
-def rotated_files(path: Path) -> list[Path]:
+def rotated_files(path: Path, strict: bool = False) -> list[Path]:
     """Los ficheros apartados de `path`, del más viejo al más nuevo, por la cadena: desde el actual, el `cont` de la
     primera línea de cada uno dice cuál le precede. Lo que no esté en esa cadena (un resto, un fichero ajeno con el
     mismo patrón) va delante, por su contador. Sin el actual, aunque un corte haya dejado un enlace suyo con nombre de
-    apartado."""
+    apartado. Con `strict`, lo que no se pueda leer es Unread, no un fichero menos."""
     path = Path(path)
-    cands = {p.name: p for p in _candidates(path)}
+    cands = {p.name: p for p in _candidates(path, strict)}
     chain: list[Path] = []
     seen: set[str] = set()
-    cont = _first_cont(path)
+    cont = _first_cont(path, strict)
     while cont and cont.get("file") in cands and cont["file"] not in seen:
         name = cont["file"]
         seen.add(name)
         chain.insert(0, cands[name])
-        cont = _first_cont(cands[name])
+        cont = _first_cont(cands[name], strict)
     # R-N5: fuera de la cadena solo cuentan los nombres con contador (de Arx); un fichero ajeno con el mismo patrón
     # (una copia del administrador) no se verifica como parte del registro ni lo borra la retención: se avisa
     rest = sorted((p for n, p in cands.items() if n not in seen and _rot_number(n, path.stem) is not None),

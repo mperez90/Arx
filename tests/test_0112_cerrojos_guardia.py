@@ -20,7 +20,10 @@ from arx import statefile  # noqa: E402
 
 SRC = os.path.join(os.path.dirname(__file__), "..", "src", "arx")
 # «módulo:función»: por qué basta un solo escritor
-SINGLE_WRITER: dict = {}
+SINGLE_WRITER: dict = {
+    # la marca entera de este arranque, con el mismo valor la escriba quien la escriba: de lo leído no se guarda nada
+    "modules.service:_say_log_unread": "la marca se escribe entera y no depende de lo leído",
+}
 
 
 def _is(node, attr) -> bool:

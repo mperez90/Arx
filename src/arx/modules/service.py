@@ -1989,17 +1989,20 @@ def _schedule_shutdown_check(after_s: int = SHUTDOWN_CHECK_S) -> bool:
 LAST_STOP_TAIL = 8 * 1024 * 1024   # del registro de incidentes, lo último que se lee buscando la última parada
 
 
-def _last_stop_record() -> dict | None:
-    """La última parada de Arx anotada (self_stopped) en el registro encadenado de incidentes, leído desde el final.
-    None si no hay ninguna en lo último del registro."""
-    from arx.modules import response
+def _last_stop_record(strict: bool = False, stop: str | None = None) -> dict | None:
+    """La última parada de Arx anotada (self_stopped) en el registro encadenado de incidentes, leído desde el final; con
+    `stop`, la última de esas.
+    None si no hay ninguna en lo último del registro. Con `strict`, un registro que no se pudo leer es logchain.Unread."""
+    from arx.modules import logchain, response
     try:
         with open(response._incidents_path(), "rb") as f:
             size = f.seek(0, os.SEEK_END)
             start = max(0, size - LAST_STOP_TAIL)
             f.seek(start)
             data = f.read()
-    except OSError:
+    except OSError as e:
+        if strict and not logchain.not_there(e):
+            raise logchain.Unread(e.errno, "log") from e
         return None
     lines = data.split(b"\n")
     if start:
@@ -2011,17 +2014,62 @@ def _last_stop_record() -> dict | None:
             got = json.loads(raw)
         except ValueError:
             continue
-        if isinstance(got, dict) and got.get("kind") == "self_stopped":
+        if isinstance(got, dict) and got.get("kind") == "self_stopped" and stop in (None, got.get("stop")):
             return got
     return None
 
 
-def _when(at) -> str:
+def _epoch(at) -> float | None:
     try:
-        t = float(at) if isinstance(at, (int, float)) else datetime.fromisoformat(str(at)).timestamp()
+        return float(at) if isinstance(at, (int, float)) else \
+            datetime.fromisoformat(str(at).replace("Z", "+00:00")).timestamp()
     except (TypeError, ValueError):
-        t = time.time()
-    return datetime.fromtimestamp(t, timezone.utc).isoformat(timespec="minutes")
+        return None
+
+
+def _when(at) -> str:
+    t = _epoch(at)
+    return datetime.fromtimestamp(time.time() if t is None else t, timezone.utc).isoformat(timespec="minutes")
+
+
+def _judged_key(a: dict) -> list:
+    """Cómo queda un ancla de parada en el registro del aviso que la juzgó."""
+    return [a.get("id"), a.get("aux"), bytes(a.get("digest") or b"").hex()[:16]]
+
+
+def _said_already(last, soft, stops: list) -> bool:
+    """¿Dice ya este apagado que no ocurrió el último aviso del registro (`last`): de este arranque y posterior a todas
+    esas paradas (sus horas)? Una parada por apagado posterior al aviso es otra, y se dice."""
+    from arx.modules import selfprotect
+    if not isinstance(last, dict) or last.get("stop") != "shutdown_not_done" or last.get("boot") != selfprotect._boot_id():
+        return False
+    if isinstance(last.get("soft"), int) and soft is not None and last["soft"] != soft:
+        return False
+    at = _epoch(last.get("at"))
+    return at is not None and all(t is not None and t <= at + 1 for t in map(_epoch, stops))
+
+
+STOP_LOG_UNREAD = "stop-log-unread.json"
+
+
+def _say_log_unread(soft) -> None:
+    """El registro de incidentes no se puede leer y no hay marca en /run: no se sabe si Arx se paró por un apagado que no
+    ocurrió. En el diario, una vez por arranque (y soft-reboot): cada vuelta puede ser otro proceso, lo recuerda /run."""
+    from arx.modules import response, selfprotect
+    d = config.run_dir()
+    path = None if d is None else d / STOP_LOG_UNREAD
+    now = {"boot": selfprotect._boot_id(), "soft": soft}
+    if path is not None:
+        if config.read_json(path, {}) == now:
+            return
+        try:
+            path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            config.write_json(path, now)
+        except Exception as _err:  # noqa: BLE001 - sin poder recordarlo, se dice igual
+            from arx.modules import vitals
+            vitals.swallowed("service._say_log_unread", _err)
+    print(tr("⚠ {path} cannot be read: Arx cannot tell whether it stopped for a system shutdown that did not happen; it "
+             "keeps trying", path=response._incidents_path()), flush=True)
 
 
 def shutdown_stop_check(at_start: bool = False, notify_send=None, wait_s: float = 0) -> int:
@@ -2030,20 +2078,40 @@ def shutdown_stop_check(at_start: bool = False, notify_send=None, wait_s: float 
     cuenta de soft-reboots) y el sistema ya no se está parando, ese apagado no ocurrió: crítico, con aviso (que queda
     como la última parada: se dice una vez). Lo mira el guardián al arrancar y cuando acaba el apagado que encontró
     (`at_start`: espera hasta `wait_s` a que el sistema salga de «stopping») y el temporizador de 10 min (Arx aún
-    parado, o vuelto durante el apagado); con el sistema aún parándose, el temporizador se vuelve a poner. 1 si avisó."""
+    parado, o vuelto durante el apagado); con el sistema aún parándose, el temporizador se vuelve a poner. 1 si avisó.
+
+    Si el registro ya lo dice (_said_already), no se repite: solo se juzgan las anclas que aquel aviso no pudo juzgar y
+    se vuelve a pedir al gate que las dé por vistas. Con el registro sin poder leerse, de un ancla no se dice nada: se
+    mira otra vez con el temporizador, y sin marca se dice una vez en el diario (_say_log_unread)."""
     import socket
     from arx import sdbus
-    from arx.modules import response, selfprotect
+    from arx.modules import logchain, response, selfprotect
     path = _stop_mark()
     mark = config.read_json(path, {}) if path is not None else None
+    soft = _soft_reboots()
+    anchor = _stop_anchor_now(soft)
+    unread = False
+    try:
+        last = _last_stop_record(strict=True)
+    except logchain.Unread:
+        last, unread = None, True
     if not isinstance(mark, dict) or not mark:
-        last = _last_stop_record()
+        if unread:                         # sin marca, lo diría el registro: con él delante
+            _say_log_unread(soft)
+            _schedule_shutdown_check()
+            return 0
         mark = last if isinstance(last, dict) and last.get("stop") == "shutdown" and last.get("boot") else None
+        if mark is None and anchor is not None:   # sin marca ni línea: lo que guardó el gate en el núcleo
+            mark = {"boot": selfprotect._boot_id(), "soft": anchor["aux"], "at": anchor["at"]}
         if mark is None:
             return 0
-    soft = _soft_reboots()
-    if mark.get("boot") != selfprotect._boot_id() or \
-            (isinstance(mark.get("soft"), int) and soft is not None and mark["soft"] != soft):
+
+    def other_boot(m) -> bool:
+        return m.get("boot") != selfprotect._boot_id() or \
+            (isinstance(m.get("soft"), int) and soft is not None and m["soft"] != soft)
+    if other_boot(mark) and anchor is not None:   # la marca es de otro; el ancla del gate, de este arranque
+        mark = {"boot": selfprotect._boot_id(), "soft": anchor["aux"], "at": anchor["at"]}
+    if other_boot(mark):
         _drop(path)                        # el apagado (o el soft-reboot) ocurrió
         return 0
     state = sdbus.manager_property("SystemState")
@@ -2055,7 +2123,22 @@ def shutdown_stop_check(at_start: bool = False, notify_send=None, wait_s: float 
         if not at_start and state in ("stopping", "starting", "initializing", "maintenance", None):
             _schedule_shutdown_check()     # aún no se sabe: otra vez dentro de 10 min
         return 0
+    said_last = last
+    if isinstance(last, dict) and last.get("stop") != "shutdown_not_done":
+        try:                               # después del aviso pudo haber otra parada, que no fue por un apagado
+            said_last = _last_stop_record(strict=True, stop="shutdown_not_done")
+        except logchain.Unread:
+            said_last = None
     _drop(path)
+    anchors = list((anchor or {}).get("all") or [])
+    if any(a.get("unread") for a in anchors):
+        _schedule_shutdown_check()         # esas se juzgan cuando se pueda leer el registro
+        anchors = [a for a in anchors if not a.get("unread")]
+    if _said_already(said_last, soft, [mark.get("at"), *(a.get("at") for a in anchors)]):
+        judged = said_last.get("anchors") if isinstance(said_last.get("anchors"), list) else None
+        said = 0 if judged is None else _say_lost_stops([a for a in anchors if _judged_key(a) not in judged])
+        _anchors_seen(anchors)
+        return 1 if said else 0
     when = _when(mark.get("at"))
     active = (sdbus.show("arx.service", ("ActiveState",)) or {}).get("ActiveState")
     if at_start or active in ("active", "activating", "reloading"):
@@ -2065,10 +2148,143 @@ def shutdown_stop_check(at_start: bool = False, notify_send=None, wait_s: float 
         detail = tr("Arx stopped at {when} UTC for a system shutdown that did not happen (the shutdown was cancelled), "
                     "and it is still stopped while the system runs", when=when)
     response.record({"kind": "self_stopped", "sev": "crit", "detail": detail, "stop": "shutdown_not_done",
-                     "boot": mark.get("boot")})
+                     "boot": mark.get("boot"), "soft": soft, "anchors": [_judged_key(a) for a in anchors]})
+    _say_lost_stops(anchors)
     _notify_and_record("self_stopped", tr("⚠ {detail} on {host}. If it wasn't you, someone may have used a shutdown "
                                           "to stop it.", detail=detail, host=socket.gethostname()), notify_send)
+    _anchors_seen(anchors)
     return 1
+
+
+def _say_lost_stops(anchors: list[dict]) -> int:
+    """Las paradas que el gate ancló y cuya línea ya no está en el registro, o no es esa. Cuántas dijo."""
+    from arx.modules import response
+    n = 0
+    for a in anchors:
+        if a["line"] or a.get("removed"):
+            continue                       # sigue en el registro, o la quitó la retención (y lo dejó dicho y sellado)
+        if a.get("found"):
+            said = tr("line {n} of the incident log, Arx's stop at {when} UTC, is not the one Arx's gate noted in the "
+                      "kernel when Arx stopped: it changed while Arx was stopped", n=a["id"], when=_when(a.get("at")))
+        else:
+            said = tr("the incident log is missing line {n}, Arx's stop at {when} UTC, which Arx's gate noted in the "
+                      "kernel when Arx stopped: it was removed while Arx was stopped", n=a["id"],
+                      when=_when(a.get("at")))
+        response.record({"kind": "self_tamper", "sev": "crit", "detail": said, "seq": a["id"],
+                         "why": tr("the log's own retention did not remove it (it would say so), so what the log says "
+                                   "around that time cannot be relied on: check who had root while Arx was stopped, "
+                                   "and compare the log with the copy of your witness if you have one")})
+        n += 1
+    return n
+
+
+def _anchors_seen(anchors: list[dict]) -> None:
+    from arx.modules import selfprotect
+    for a in anchors:
+        try:
+            selfprotect.ask_gate({"op": "stop_anchor_seen", "seq": a["id"], "aux": a["aux"],
+                                  "digest": bytes(a.get("digest") or b"").hex()},
+                                 timeout=3.0)
+        except Exception as _err:  # noqa: BLE001
+            from arx.modules import vitals
+            vitals.swallowed("service._anchors_seen", _err)
+
+
+def _stop_anchor_now(soft) -> dict | None:
+    """La parada por apagado que el gate ancló en el núcleo en este arranque (con esta cuenta de soft-reboots) y que
+    nadie ha dicho aún: {id, aux, at, digest, line, found, removed, unread, all} (`line`: su línea sigue en el registro
+    con esa huella; `found`: hay una con su número; `removed`: no está porque la quitó la retención, que lo dejó dicho;
+    `unread`: el registro no se pudo leer, no se sabe; `all`: todas las de ese tipo, por si discrepan). Solo las anclas
+    de los conjuntos de Arx
+    (selfprotect._arx_sets: sus programas por tag, gancho y mapas); un «ya vista», solo del conjunto que tiene ahora su
+    gate o de uno donde el guardián está registrado (selfprotect.own_sets). None sin ninguna (o sin poder leerlas)."""
+    from arx.modules import bpflsm, logchain, response, selfprotect
+    try:
+        anchors = bpflsm.anchor_entries()
+        arx = {os.path.realpath(p) for p in selfprotect._arx_sets(bpflsm.secret_sets())} if anchors else set()
+        own = selfprotect.own_sets() if anchors else set()
+    except Exception:  # noqa: BLE001 - sin bpffs ni conjunto: sin ancla
+        return None
+    if not anchors or not arx:
+        return None
+    anchors = [a for a in anchors if os.path.realpath(str(a.get("set") or "")) in arx]
+    # «ya vista» es de ESA parada (número, soft-reboots y huella): con la numeración vuelta a
+    # empezar, otra parada con el mismo número no queda callada
+    seen = {_anchor_key(a) for a in anchors if a["kind"] == bpflsm.ANCHOR_STOP_SEEN
+            and os.path.realpath(str(a.get("set") or "")) in own}
+    mine = [a for a in anchors if a["kind"] == bpflsm.ANCHOR_STOP_SHUTDOWN and _anchor_key(a) not in seen
+            and (soft is None or a["aux"] == (int(soft) & 0xFFFFFFFF))]
+    if not mine:
+        return None
+    boot = selfprotect._boot_id()
+    every = []
+    for a in sorted(mine, key=lambda x: x["at"]):
+        try:
+            line = selfprotect.incident_line(a["id"], everywhere=True, strict=True)
+            removed = line is None and logchain.removed_by_rule(response._incidents_path(), a["id"], strict=True)
+        except logchain.Unread:
+            every.append({**a, "line": False, "found": False, "removed": False, "unread": True})
+            continue
+        every.append({**a, "line": bool(line) and selfprotect.stop_digest(line["head"], boot) == a["digest"],
+                      "found": bool(line), "removed": removed, "unread": False})
+    # si varias discrepan (otro número u otra huella), se dicen todas: ninguna gana por ser la más reciente
+    distinct = {(a["id"], a["digest"]) for a in every}
+    return {**every[-1], "all": every if len(distinct) > 1 else [every[-1]]}
+
+
+def _anchor_key(a: dict) -> tuple:
+    """La clave de un ancla de parada: número de su línea, cuenta de soft-reboots y huella."""
+    d = a.get("digest")
+    return a.get("id"), a.get("aux"), bytes(d) if isinstance(d, (bytes, bytearray)) else str(d or "")
+
+
+ANCHOR_STOP_TRIES = 3
+ANCHOR_STOP_S = 2.0           # y en total: va dentro de la salida del guardián
+ANCHOR_STOP_NO = ("peer", "no_set", "bad", "line")     # el gate contestó que no, y contestaría lo mismo otra vez
+
+
+def _anchor_stop(info) -> bool:
+    """La línea de la parada por apagado, anclada por el gate hasta reiniciar: lo pide el guardián que se va (goodbye), o
+    el ExecStopPost si se fue sin decirlo. Solo cuenta un «sí» del gate: sin respuesta (el socket ocupado un instante), o
+    si ahora no pudo leer el registro o escribir el mapa, se reintenta; un «no» de ANCHOR_STOP_NO es definitivo. Todo
+    dentro de ANCHOR_STOP_S, conteste o no el gate, y lo que quede sin anclar se dice en el diario con su motivo. True si
+    quedó."""
+    if not isinstance(info, dict) or "seq" not in info or not info.get("head"):
+        return False
+    from arx.modules import selfprotect
+    got = {"ok": False, "why": "no answer"}
+    end = time.monotonic() + ANCHOR_STOP_S
+
+    def ask() -> None:
+        for n in range(ANCHOR_STOP_TRIES):
+            if n:
+                time.sleep(0.3)
+            left = end - time.monotonic()
+            if left <= 0:
+                return
+            try:
+                r = selfprotect.ask_gate({"op": "stop_anchor", "seq": info["seq"], "head": info["head"]}, timeout=left)
+                if isinstance(r, dict):
+                    got["ok"] = r.get("ok") is True
+                    got["why"] = str(r.get("why") or "no")[:40]
+                    if got["ok"] or got["why"] in ANCHOR_STOP_NO:
+                        return
+            except Exception as _err:  # noqa: BLE001 - la parada sigue
+                from arx.modules import vitals
+                vitals.swallowed("service._anchor_stop", _err)
+
+    try:                                # ask_gate reintenta por dentro: el tope lo pone quien espera
+        t = threading.Thread(target=ask, name="arx-anchor", daemon=True)
+        t.start()
+        t.join(ANCHOR_STOP_S)
+    except RuntimeError as _err:        # sin poder abrir un hilo: se queda sin anclar, y se dice
+        from arx.modules import vitals
+        vitals.swallowed("service._anchor_stop", _err)
+    if got["ok"]:
+        return True
+    print(tr("⚠ the gate did not anchor this stop of Arx in the kernel ({why}): the next start compares it only with "
+             "the incident log", why=got["why"]), flush=True)
+    return False
 
 
 def _drop(path: Path | None) -> None:
@@ -2252,12 +2468,13 @@ def _stopped(env, notify_send, in_guardian: bool, left: str | None) -> int:
         # «stopping» es también un apagado pedido que aún se puede cancelar: si el sistema sigue en marcha después, se
         # dice (shutdown_stop_check: al volver el guardián, o a los 10 min si no ha vuelto)
         from arx.modules import selfprotect
-        response.record({"kind": "self_stopped", "sev": "crit" if bad_mark else "low",
-                         "detail": tr("Arx stopped: {why}", why=why) if bad_mark else
-                         tr("Arx stopped for a system shutdown: {why}", why=why),
-                         "stop": "shutdown", "boot": selfprotect._boot_id(), "soft": _soft_reboots()})
+        info = response.record({"kind": "self_stopped", "sev": "crit" if bad_mark else "low",
+                                "detail": tr("Arx stopped: {why}", why=why) if bad_mark else
+                                tr("Arx stopped for a system shutdown: {why}", why=why),
+                                "stop": "shutdown", "boot": selfprotect._boot_id(), "soft": _soft_reboots()})
         _mark_shutdown_stop(why)
-        _final_beat("shutdown")
+        _anchor_stop(info)            # ANCHOR_STOP_S como mucho
+        _final_beat("shutdown")       # lo último: espera a la red, testigo a testigo
         return 0
     # la parada que una cuenta permitió (su ventana, o la autoprotección que apagó), comprobada con el gate por el propio
     # guardián antes de irse: se anota y se avisa igual, pero no es la crítica de una parada que nadie permitió

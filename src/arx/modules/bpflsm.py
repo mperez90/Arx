@@ -4612,6 +4612,7 @@ ANCHOR_SET_MADE = 15      # pinroot (P4): el gate que hizo el conjunto lo anota 
                           # soft-reboots
 ANCHOR_GUARD_WAS = 16     # un guardián registrado aquí: (pid, comienzo en ticks) y, en la huella, dónde empiezan sus
                           # argumentos (con cada exec cambia). El gate siguiente sabe así quién fue Arx
+ANCHOR_PLACES = 17        # la huella de lo que el gate deja en /run de sus directorios: aux, la cuenta de soft-reboots
 
 
 def pin_root() -> str:

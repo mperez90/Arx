@@ -16,8 +16,10 @@ import os
 import shutil
 import sys
 import tempfile
+import struct
 import time
 import unittest
+from types import SimpleNamespace
 from unittest import mock
 
 os.environ["ARX_LANG"] = "es"
@@ -467,10 +469,11 @@ class TheExpectedMountByWhatItIs(tt._Places):
                     "/dev/vdc1 /srv ext4 defaults 0 2\n")
         with open(info, "w") as f:
             f.write("22 1 254:1 / / rw - ext4 /dev/vda1 rw\n")
-        with mock.patch.object(selfprotect, "FSTAB", fstab), mock.patch.object(selfprotect, "MOUNTINFO", info):
+        with mock.patch.object(selfprotect, "FSTAB", fstab), mock.patch.object(selfprotect, "MOUNTINFO", info), \
+                mock.patch.object(selfprotect, "_chase", os.path.normpath):
             got = selfprotect.fstab_to_come(["/var/lib/arx", "/var/log/arx"])
-        self.assertEqual(got, [{"point": "/var/lib/arx", "spec": "UUID=1234", "type": "ext4"},
-                               {"point": "/var/log", "spec": "nas:/x", "type": "nfs4"}])
+        self.assertEqual(got, [{"point": "/var/lib/arx", "spec": "UUID=1234", "type": "ext4", "opts": "nofail"},
+                               {"point": "/var/log", "spec": "nas:/x", "type": "nfs4", "opts": "_netdev"}])
 
 
 class TheGatesViewWhenItsDirectoryIsGone(tt._Places):
@@ -725,6 +728,459 @@ class TheGateStopsAfterTheGuard(unittest.TestCase):
         from arx.modules import gate
         lines = gate.unit_text("/usr/bin/arx").splitlines()
         self.assertIn("arx.service", [u for line in lines if line.startswith("Before=") for u in line[7:].split()])
+
+
+class TheStopAnchor(t._Clean):
+    """La parada del guardián por un apagado, anclada por el gate en el conjunto fijado (mapa «anchors», opcional como
+    «episode»): el número de su línea sellada y sha256(cabeza ‖ boot_id), con la cuenta de soft-reboots."""
+
+    def setUp(self):
+        super().setUp()
+        p = mock.patch.dict(os.environ, {"ARX_STATE_DIR": os.path.join(self.d, "s"),
+                                         "ARX_RUN_DIR": os.path.join(self.d, "run")})
+        p.start()
+        self.addCleanup(p.stop)
+        os.makedirs(os.path.join(self.d, "s"))
+
+    def line(self, seq, **kw):
+        from arx.modules import logchain, response
+        body = {"at": "2026-12-21T10:00:00+00:00", "kind": "self_stopped", "sev": "low", "stop": "shutdown",
+                **kw, logchain.FIELD: {"seq": seq, "ep": 0, "prev": "x", "mac": "y"}}
+        with open(response._incidents_path(), "a") as f:
+            f.write(json.dumps(body) + "\n")
+        return logchain.head_of(body)
+
+    def test_the_map_is_optional_and_kept_in_ids(self):
+        from arx.modules import bpflsm
+        self.assertIn("anchors", bpflsm.SEC_OPTIONAL)
+        self.assertIn("anchors", bpflsm.SEC_RDONLY_PROG)
+        self.assertEqual(bpflsm.SEC_MAP_SPECS["anchors"][:2], (16, 40))
+        self.assertEqual(bpflsm.anchor_key(1, 2, 3), struct.pack("<IIQ", 1, 2, 3))
+        sec = bpflsm.SecretGuard.__new__(bpflsm.SecretGuard)
+        sec.fds, sec.ids = {"ids": 9}, {"who": 1, "anchors": 2, "g_x": 3}
+        gone = []
+        with mock.patch.object(bpflsm, "map_items", lambda fd, ks, vs, n: {struct.pack("<I", i): b"" for i in (1, 2, 3)}), \
+                mock.patch.object(bpflsm, "map_delete", lambda fd, k: gone.append(struct.unpack("<I", k)[0])):
+            sec.prune_ids()
+        self.assertEqual(gone, [3])                          # el del conjunto se queda
+
+    def test_its_line_is_found_by_number(self):
+        head = self.line(7, boot="b1")
+        self.line(8)
+        got = selfprotect.incident_line(7)
+        self.assertEqual((got["head"], got["stop"]), (head, "shutdown"))
+        self.assertIsNone(selfprotect.incident_line(99))
+        self.assertNotEqual(selfprotect.stop_digest(head, "b1"), selfprotect.stop_digest(head, "b2"))
+
+    def test_the_gate_anchors_only_the_stop_posts_own_line(self):
+        old = self.line(6, boot="b1")
+        head = self.line(7, boot="b1")
+        put = []
+        k = selfprotect.Keeper.__new__(selfprotect.Keeper)
+        k.sec = SimpleNamespace(anchor_put=lambda *a, **kw: put.append((a, kw)) or True)
+        with mock.patch.object(selfprotect, "verified_stop_post", lambda pid, pidfd=None, accepted=None: pid == 42), \
+                mock.patch.object(selfprotect, "_boot_id", lambda: "b1"), \
+                mock.patch.object(sdbus, "manager_property", lambda name, path=None: 3):
+            self.assertEqual(k._stop_anchor({"seq": 7, "head": head}, 99)["why"], "peer")
+            self.assertEqual(k._stop_anchor({"seq": 7, "head": "otra"}, 42)["why"], "line")
+            self.assertEqual(k._stop_anchor({"seq": 6, "head": old}, 42)["why"], "line")     # no es la última
+            self.assertTrue(k._stop_anchor({"seq": 7, "head": head}, 42)["ok"])
+        with mock.patch.object(selfprotect, "verified_stop_post", lambda pid, pidfd=None, accepted=None: True), \
+                mock.patch.object(selfprotect, "_boot_id", lambda: "b2"):
+            self.assertEqual(k._stop_anchor({"seq": 7, "head": head}, 42)["why"], "line")     # de otro arranque
+        (args, kw), = put
+        self.assertEqual(args[:3], (1, 3, 7))
+        self.assertEqual(args[4], selfprotect.stop_digest(head, "b1"))
+        self.assertTrue(kw.get("only"))
+
+    def test_it_asks_what_the_gates_signer_asks(self):
+        """el mismo criterio que el firmante del gate (verified_stop_post), con el pidfd de la conexión
+        y los topes aceptados (su drop-in no cuenta como ajeno)."""
+        import threading
+        head = self.line(7, boot="b1")
+        asked = []
+        k = selfprotect.Keeper.__new__(selfprotect.Keeper)
+        k.sec = SimpleNamespace(anchor_put=lambda *a, **kw: True)
+        k.auth = {"unit_limits": {"arx.service": {"MemoryMax": "768M"}}}
+        k._tl = threading.local()
+        k._tl.peer = (42, 77)
+        with mock.patch.object(selfprotect, "verified_stop_post",
+                               lambda pid, pidfd=None, accepted=None: asked.append((pid, pidfd, accepted)) or True), \
+                mock.patch.object(selfprotect, "_boot_id", lambda: "b1"), \
+                mock.patch.object(sdbus, "manager_property", lambda name, path=None: 0):
+            self.assertTrue(k._stop_anchor({"seq": 7, "head": head}, 42)["ok"])
+            k._stop_anchor({"seq": 7, "head": head}, 43)
+        self.assertEqual(asked, [(42, 77, {"arx.service": {"MemoryMax": "768M"}}),
+                                 (43, None, {"arx.service": {"MemoryMax": "768M"}})])
+
+    def test_only_a_stop_for_a_shutdown(self):
+        head = self.line(7, boot="b1", stop="manual")
+        k = selfprotect.Keeper.__new__(selfprotect.Keeper)
+        k.sec = SimpleNamespace(anchor_put=lambda *a, **kw: self.fail("no se ancla"))
+        with mock.patch.object(selfprotect, "verified_stop_post", lambda pid, pidfd=None, accepted=None: True), \
+                mock.patch.object(selfprotect, "_boot_id", lambda: "b1"):
+            self.assertEqual(k._stop_anchor({"seq": 7, "head": head}, 42)["why"], "line")
+
+    def test_seen_is_its_own_kind_and_only_from_the_guard(self):
+        from arx.modules import bpflsm
+        put = []
+        k = selfprotect.Keeper({"auth_word": config.hash_word("w")})
+        k.sec = SimpleNamespace(anchor_put=lambda *a, **kw: put.append(a) or True)
+        k.sec = None
+        with mock.patch.object(selfprotect, "is_service", lambda pid: pid == 500), \
+                mock.patch.object(k, "_stop_anchor_seen", lambda req: put.append(("seen", req)) or {"ok": True}):
+            k._dispatch("stop_anchor_seen", {"seq": 7, "aux": 0, "digest": "ab"}, 777)
+            self.assertEqual(put, [])                                               # de otro, nada
+            self.assertTrue(k._dispatch("stop_anchor_seen", {"seq": 7, "aux": 0, "digest": "ab"}, 500)["ok"])
+        self.assertEqual(len(put), 1)
+        put.clear()
+        k.sec = SimpleNamespace(anchor_put=lambda *a, **kw: put.append(a) or True)
+        self.assertTrue(k._stop_anchor_seen({"seq": 7, "aux": 0, "digest": "ab"})["ok"])
+        self.assertEqual(put[0][:3], (bpflsm.ANCHOR_STOP_SEEN, 0, 7))
+
+    def test_the_stop_post_asks_to_anchor_its_line(self):
+        from arx.modules import response, witness
+        anchored = []
+        with mock.patch.object(response, "record", lambda ev, **k: {"seq": 9, "head": "h9"}), \
+                mock.patch.object(service, "_anchor_stop", lambda info: anchored.append(info)), \
+                mock.patch.object(service, "_mark_shutdown_stop", lambda why: None), \
+                mock.patch.object(service, "_final_beat", lambda why: None), \
+                mock.patch.object(service, "_restart_job", lambda: False), \
+                mock.patch.object(service, "PLANNED_STOP", os.path.join(self.d, "no")), \
+                mock.patch.object(witness, "pause_info", lambda: None), \
+                mock.patch.object(service.runcmd, "run", lambda argv, **kw: mock.Mock(
+                    stdout="stopping\n" if argv[:2] == ["systemctl", "is-system-running"] else "", returncode=0)):
+            self.assertEqual(service.stopped(env={"SERVICE_RESULT": "success", "EXIT_CODE": "exited",
+                                                  "EXIT_STATUS": "0"}), 0)
+        self.assertEqual(anchored, [{"seq": 9, "head": "h9"}])
+
+    def test_the_stop_post_asks_again_while_the_socket_is_busy(self):
+        answers = iter([None, None, {"ok": True}])
+        asked = []
+        with mock.patch.object(selfprotect, "ask_gate", lambda req, timeout=3.0: asked.append(req) or next(answers)), \
+                mock.patch.object(service.time, "sleep", lambda s: None):
+            service._anchor_stop({"seq": 7, "head": "h"})
+        self.assertEqual(len(asked), 3)
+        self.assertEqual(asked[0], {"op": "stop_anchor", "seq": 7, "head": "h"})
+
+    SET, OTHER = "/sys/fs/bpf/arx/arx-sec-100", "/sys/fs/bpf/arx/arx-sec-999"
+
+    def anchor(self, aid, head, boot="b1", kind=None, aux=0, at=None, where=None):
+        from arx.modules import bpflsm
+        return {"kind": bpflsm.ANCHOR_STOP_SHUTDOWN if kind is None else kind, "aux": aux, "id": aid,
+                "at": time.time() if at is None else at, "digest": selfprotect.stop_digest(head, boot) if head else None,
+                "set": where or self.SET}
+
+    def check(self, anchors, mark=True, registered=(), arx=None, recorded=None):
+        from arx.modules import bpflsm, response
+        self.asked, self.recorded = [], []
+        os.makedirs(os.path.join(self.d, "run"), exist_ok=True)
+        if mark:
+            config.write_json(service._stop_mark(), {"boot": "b1", "soft": 0, "at": time.time()})
+
+        def ask(req, timeout=3.0):
+            self.asked.append(req)
+            return {"set": self.SET} if req.get("op") == "secrets_state" else {"ok": True}
+        with mock.patch.object(bpflsm, "anchor_entries", lambda root=None: list(anchors)), \
+                mock.patch.object(bpflsm, "secret_sets", lambda root=None: [self.SET, self.OTHER]), \
+                mock.patch.object(selfprotect, "_guard_registered", lambda path: path in registered), \
+                mock.patch.object(selfprotect, "gate_record", lambda: {"name": "x"}), \
+                mock.patch.object(selfprotect, "recorded_set_ok",
+                                  lambda path, rec: None if path in (recorded or (self.SET,)) else "not the recorded set"), \
+                mock.patch.object(selfprotect, "_arx_sets",
+                                  lambda sets: [p for p in sets if p in (arx or (self.SET, self.OTHER))]), \
+                mock.patch.object(selfprotect, "_boot_id", lambda: "b1"), \
+                mock.patch.object(selfprotect, "ask_gate", ask), \
+                mock.patch.object(sdbus, "manager_property", lambda name, path=None:
+                                  {"SoftRebootsCount": 0, "SystemState": "running"}.get(name)), \
+                mock.patch.object(sdbus, "show", lambda unit, props, path=None: {"ActiveState": "active"}), \
+                mock.patch.object(service, "_notify_and_record", lambda *a, **k: None), \
+                mock.patch.object(response, "record", lambda ev, **k: self.recorded.append(ev) or {}):
+            return service.shutdown_stop_check(at_start=True)
+
+    def test_said_once_it_is_marked_as_seen(self):
+        head = self.line(7, boot="b1")
+        self.assertEqual(self.check([self.anchor(7, head)]), 1)
+        self.assertEqual([e["kind"] for e in self.recorded], ["self_stopped"])      # la línea está: sin más avisos
+        self.assertEqual(self.asked[-1]["op"], "stop_anchor_seen")
+        self.assertEqual((self.asked[-1]["seq"], self.asked[-1]["aux"]), (7, 0))
+
+    def test_seen_means_nothing_is_said_again(self):
+        from arx.modules import bpflsm
+        head = "cabeza de una línea que ya se dijo"
+        seen = self.anchor(7, head, kind=bpflsm.ANCHOR_STOP_SEEN)
+        self.assertEqual(self.check([self.anchor(7, head), seen], mark=False), 0)
+        self.assertEqual(self.recorded, [])
+
+    def test_another_soft_reboot_is_another_boot(self):
+        self.assertEqual(self.check([self.anchor(7, "x", aux=5)], mark=False), 0)
+        self.assertEqual(self.recorded, [])
+
+    def test_one_of_an_earlier_soft_reboot_does_not_disagree_with_this_one(self):
+        """a10: la de un soft-reboot anterior (su línea ya no está) junto a la de ahora: solo cuenta la de ahora."""
+        head = self.line(7, boot="b1")
+        old = self.anchor(3, "cabeza de antes del soft-reboot", aux=4, at=time.time() - 600)
+        self.assertEqual(self.check([self.anchor(7, head), old], mark=False), 1)
+        self.assertEqual([e["kind"] for e in self.recorded], ["self_stopped"])
+
+    def test_the_newest_is_the_stop_that_is_said(self):
+        head = "la misma parada, anclada dos veces"
+        got = []
+        with mock.patch.object(service, "_when", lambda at: got.append(at) or "t"):
+            self.check([self.anchor(7, head, at=2_000_000_000.0), self.anchor(7, head, at=1_000_000_000.0)],
+                       mark=False)
+        self.assertEqual(got[0], 2_000_000_000.0)
+
+    def test_a_map_that_cannot_be_read_is_not_an_empty_one(self):
+        import errno
+        from arx.modules import bpflsm
+
+        def denied(path, flags=0):
+            raise OSError(errno.EPERM, "no")
+        with mock.patch.object(bpflsm, "secret_sets", lambda root=None: [self.SET]), \
+                mock.patch.object(bpflsm, "obj_get", denied):
+            self.assertIsNone(bpflsm.anchor_entries())
+
+        def missing(path, flags=0):
+            raise OSError(errno.ENOENT, "no")
+        with mock.patch.object(bpflsm, "secret_sets", lambda root=None: [self.SET]), \
+                mock.patch.object(bpflsm, "obj_get", missing):
+            self.assertEqual(bpflsm.anchor_entries(), [])
+
+
+class WhatFstabSaidAtStart(t._Clean):
+    """Lo de dentro de los directorios de Arx que se acepta es lo que /etc/fstab declaraba al arrancar (como la raíz):
+    sus líneas se recuerdan entonces y van con lo que el gate deja en /run."""
+
+    def setUp(self):
+        super().setUp()
+        # las rutas de las pruebas, tal cual (en macOS /var es un enlace); la prueba de los enlaces usa el de verdad
+        p = mock.patch.object(selfprotect, "_chase", os.path.normpath)
+        p.start()
+        self.addCleanup(p.stop)
+        old = dict(config._places)
+        self.addCleanup(config._places.update, old)
+
+    def fstab(self, rows):
+        path = os.path.join(self.d, "fstab")
+        with open(path, "w") as f:
+            f.write("\n".join(rows) + "\n")
+        return mock.patch.object(selfprotect, "FSTAB", path)
+
+    def declared(self, row, m, rows=(), table=None):
+        with self.fstab([*rows, row]):
+            config._places["inner"] = selfprotect.fstab_inside(["/var/lib/arx"])
+        return selfprotect.fstab_declared(m, table)
+
+    def test_the_lines_inside_are_remembered(self):
+        with self.fstab(["/dev/sdb1 /var/lib/arx/vault ext4 defaults 0 2", "UUID=1 /var/lib/arx ext4 defaults 0 2",
+                         "/dev/sdc1 /srv ext4 defaults 0 2", "/dev/sdd1 /var/lib/arx/x swap sw 0 0",
+                         "/dev/sde1 /var/lib/arx/y ext4 noauto 0 0"]):
+            got = selfprotect.fstab_inside(["/var/lib/arx"])
+        self.assertEqual(got, [{"point": "/var/lib/arx/vault", "spec": "/dev/sdb1", "type": "ext4",
+                                "opts": "defaults"}])
+
+    def test_the_root_of_the_mount_is_the_filesystems_own(self):
+        """Otro directorio del mismo disco montado ahí no es lo que declara la línea."""
+        row = "/dev/sdb1 /var/lib/arx/q ext4 defaults,nofail 0 2"
+        m = {"point": "/var/lib/arx/q", "source": "/dev/sdb1", "fstype": "ext4", "root": "/"}
+        with mock.patch.object(selfprotect.os.path, "realpath", lambda p, *a, **k: p):
+            self.assertTrue(self.declared(row, m))
+            self.assertFalse(self.declared(row, dict(m, root="/mio")))
+
+    def test_btrfs_its_subvolume(self):
+        m = {"point": "/var/lib/arx/q", "source": "/dev/sdb1", "fstype": "btrfs", "root": "/@arx",
+             "super": "rw,ssd,subvolid=257,subvol=/@arx"}
+        with mock.patch.object(selfprotect.os.path, "realpath", lambda p, *a, **k: p):
+            self.assertTrue(self.declared("/dev/sdb1 /var/lib/arx/q btrfs subvol=@arx 0 0", m))
+            self.assertTrue(self.declared("/dev/sdb1 /var/lib/arx/q btrfs subvolid=257 0 0", m))
+            self.assertFalse(self.declared("/dev/sdb1 /var/lib/arx/q btrfs subvol=@otro 0 0", m))
+            # un directorio dentro del subvolumen, no su raíz
+            self.assertFalse(self.declared("/dev/sdb1 /var/lib/arx/q btrfs subvol=@arx 0 0",
+                                           dict(m, root="/@arx/dentro")))
+            # sin subvol=: el de por defecto del sistema de ficheros
+            with mock.patch.object(selfprotect, "_btrfs_default_id", lambda mount: 257):
+                self.assertTrue(self.declared("/dev/sdb1 /var/lib/arx/q btrfs defaults 0 0", m))
+            with mock.patch.object(selfprotect, "_btrfs_default_id", lambda mount: 300):
+                self.assertFalse(self.declared("/dev/sdb1 /var/lib/arx/q btrfs defaults 0 0", m))
+            with mock.patch.object(selfprotect, "_btrfs_default_id", lambda mount: None):
+                self.assertFalse(self.declared("/dev/sdb1 /var/lib/arx/q btrfs defaults 0 0", m))
+
+    def test_a_bind_is_the_directory_it_names(self):
+        root_fs = {"id": 20, "point": "/", "source": "/dev/sda1", "fstype": "ext4", "root": "/", "dev": 0x801}
+        srv = {"id": 30, "point": "/srv", "source": "/dev/sdc1", "fstype": "ext4", "root": "/", "dev": 0x821}
+        m = {"id": 40, "point": "/var/lib/arx/q", "source": "/dev/sda1", "fstype": "ext4", "root": "/data/q",
+             "dev": 0x801}
+        row = "/data/q /var/lib/arx/q none bind 0 0"
+        with mock.patch.object(config, "top_mount", lambda path, table=None, host=False:
+                               srv if str(path).startswith("/srv") else root_fs), \
+                mock.patch.object(selfprotect.os.path, "realpath", lambda p, *a, **k: p):
+            self.assertTrue(self.declared(row, m, table=[root_fs, srv, m]))
+            self.assertFalse(self.declared(row, dict(m, root="/data/otro"), table=[root_fs, srv, m]))
+            self.assertFalse(self.declared(row, dict(m, dev=0x999), table=[root_fs, srv, m]))
+            # el origen en un disco que su línea declara: ese disco, con su raíz
+            rows = ["/dev/sdc1 /srv ext4 defaults 0 2"]
+            bind = {"id": 41, "point": "/var/lib/arx/q", "source": "/dev/sdc1", "fstype": "ext4", "root": "/q",
+                    "dev": 0x821}
+            self.assertTrue(self.declared("/srv/q /var/lib/arx/q none bind 0 0", bind, rows, [root_fs, srv, bind]))
+            self.assertFalse(self.declared("/srv/q /var/lib/arx/q none bind 0 0", dict(bind, root="/otro"), rows,
+                                           [root_fs, srv, bind]))
+            # y si lo que hay en /srv no es lo que su línea declaraba, tampoco
+            srv["source"] = "/dev/sdz9"
+            self.assertFalse(self.declared("/srv/q /var/lib/arx/q none bind 0 0", bind, rows, [root_fs, srv, bind]))
+
+    def test_an_automount_and_what_it_mounts(self):
+        row = "/dev/sdb1 /var/lib/arx/q ext4 noauto,x-systemd.automount 0 2"
+        auto = {"id": 50, "point": "/var/lib/arx/q", "source": "systemd-1", "fstype": "autofs", "root": "/",
+                "super": "rw,fd=56,pgrp=1,timeout=0,minproto=5,maxproto=5,direct,pipe_ino=7777"}
+        real = {"id": 51, "point": "/var/lib/arx/q", "source": "/dev/sdb1", "fstype": "ext4", "root": "/"}
+        selfprotect._AUTOFS_SEEN.clear()
+        with mock.patch.object(selfprotect.os, "listdir", lambda p: ["3", "4"] if p == "/proc/1/fd" else []), \
+                mock.patch.object(selfprotect.os, "readlink", lambda p: "pipe:[7777]" if p == "/proc/1/fd/4" else "x"), \
+                mock.patch.object(selfprotect.os.path, "realpath", lambda p, *a, **k: p):
+            self.assertTrue(self.declared(row, auto))                  # el autofs de systemd (su tubería, de PID 1)
+            self.assertTrue(self.declared(row, real))                  # lo que monta al primer acceso
+        selfprotect._AUTOFS_SEEN.clear()
+        with mock.patch.object(selfprotect.os, "listdir", lambda p: ["3"] if p == "/proc/1/fd" else []), \
+                mock.patch.object(selfprotect.os, "readlink", lambda p: "pipe:[1]"):
+            self.assertFalse(self.declared(row, auto))                 # un autofs cuya tubería no es de PID 1
+        self.assertFalse(self.declared("/dev/sdb1 /var/lib/arx/q ext4 defaults 0 2", auto))   # sin automount
+        self.assertFalse(self.declared(row, dict(auto, source="otro")))
+        # noauto sin automount: no lo monta el arranque
+        with self.fstab(["/dev/sdb1 /var/lib/arx/q ext4 noauto 0 2"]):
+            self.assertEqual(selfprotect.fstab_inside(["/var/lib/arx"]), [])
+
+    def test_a_point_written_through_a_link_is_the_one_the_kernel_gives(self):
+        real, link = os.path.join(self.d, "disco", "arx"), os.path.join(self.d, "varlib")
+        os.makedirs(os.path.join(real, "q"))
+        os.symlink(real, link)
+        with self.fstab([f"/dev/sdb1 {link}/q ext4 defaults 0 2"]), \
+                mock.patch.object(selfprotect, "_chase", lambda p: os.path.realpath(os.path.normpath(p))):
+            got = selfprotect.fstab_inside([os.path.realpath(link)])
+        self.assertEqual([e["point"] for e in got], [os.path.join(os.path.realpath(link), "q")])
+
+    def test_quotes_in_a_tag(self):
+        m = {"point": "/var/lib/arx/q", "source": "/dev/sdb1", "fstype": "ext4", "root": "/"}
+        with mock.patch.object(selfprotect.os.path, "realpath",
+                               lambda p, *a, **k: "/dev/sdb1" if p.endswith("by-uuid/ab-1") or p == "/dev/sdb1" else p):
+            self.assertTrue(self.declared("UUID=ab-1 /var/lib/arx/q ext4 defaults 0 2", m))
+            self.assertTrue(self.declared('UUID="ab-1" /var/lib/arx/q ext4 defaults 0 2', m))
+            self.assertTrue(self.declared("UUID='ab-1' /var/lib/arx/q ext4 defaults 0 2", m))
+            self.assertFalse(self.declared('UUID="ab-2" /var/lib/arx/q ext4 defaults 0 2', m))
+
+    def test_only_what_was_remembered_counts(self):
+        m = {"point": "/var/lib/arx/vault", "source": "/dev/sdb1", "fstype": "ext4"}
+        old = config._places.get("inner")
+        self.addCleanup(config._places.__setitem__, "inner", old)
+        config._places["inner"] = []
+        with mock.patch.object(selfprotect, "fstab_matches", lambda entry, mount, *a, **k: True):
+            self.assertFalse(selfprotect.fstab_declared(m))
+            config._places["inner"] = [{"point": "/var/lib/arx/vault", "spec": "/dev/sdb1", "type": "ext4"}]
+            self.assertTrue(selfprotect.fstab_declared(m))
+
+    def test_they_travel_with_the_places_in_run(self):
+        p = mock.patch.dict(os.environ, {"ARX_RUN_DIR": os.path.join(self.d, "run")})
+        p.start()
+        self.addCleanup(p.stop)
+        old = dict(config._places)
+        self.addCleanup(config._places.update, old)
+        config.remember_places({"/var/lib/arx": {"dev": 1, "fsid": 2}}, [], [],
+                               [{"point": "/var/lib/arx/vault", "spec": "/dev/sdb1", "type": "ext4"}])
+        self.assertEqual(config.places_inner(), [{"point": "/var/lib/arx/vault", "spec": "/dev/sdb1",
+                                                  "type": "ext4"}])
+        with mock.patch.object(config, "_root_id", lambda: {"dev": 1}):
+            self.assertTrue(config.publish_places(0))
+            doc = config.published_doc(0)
+        self.assertEqual(doc["inner"], config.places_inner())
+
+
+class TheRecordOfThisBootInRun(t._Clean):
+    """Lo declarado es lo del arranque: lo que el gate deja en /run lo ancla en el núcleo (ANCHOR_PLACES); el gate que
+    vuelve en este arranque y no lo encuentra, o no es eso, no lo rehace con lo de ahora y lo dice."""
+
+    def setUp(self):
+        super().setUp()
+        p = mock.patch.dict(os.environ, {"ARX_RUN_DIR": os.path.join(self.d, "run")})
+        p.start()
+        self.addCleanup(p.stop)
+        old = dict(config._places)
+        self.addCleanup(config._places.update, old)
+        p = mock.patch.object(config, "_root_id", lambda: {"dev": 1})
+        p.start()
+        self.addCleanup(p.stop)
+
+    def publish(self, inner=None):
+        config.remember_places({"/var/lib/arx": {"dev": 1, "fsid": 2}}, [], [],
+                               inner if inner is not None else
+                               [{"point": "/var/lib/arx/vault", "spec": "/dev/sdb1", "type": "ext4"}])
+        self.assertTrue(config.publish_places(0))
+        return config.places_written()
+
+    def verdict(self, anchors):
+        with mock.patch.object(selfprotect, "places_anchors", lambda soft: anchors):
+            return selfprotect.places_verdict(config.published_doc(0), 0)
+
+    def test_the_same_as_anchored_is_taken(self):
+        digest = self.publish()
+        self.assertIsNone(self.verdict([digest]))
+        self.assertIsNone(self.verdict([]))                         # el primer gate de este arranque
+
+    def test_one_of_a_previous_arx_is_informative_and_one_of_this_schema_without_its_lines_is_not(self):
+        path = os.path.join(self.d, "run", config.PLACES_FILE)
+        self.publish()
+        doc = json.load(open(path))
+        doc.pop("inner")
+        doc.pop("schema")
+        with open(path, "w") as f:
+            json.dump(doc, f)
+        os.chmod(path, 0o600)
+        self.assertEqual(self.verdict([]), "old")
+        doc["schema"] = config.PLACES_SCHEMA
+        with open(path, "w") as f:
+            json.dump(doc, f)
+        self.assertEqual(self.verdict([]), "changed")
+        f = selfprotect.findings([{"at": 1.0, "action": "self_places_record", "why": "old"}])
+        self.assertEqual((f[0]["sev"], f[0]["why"]), ("info", "se completa al reiniciar el equipo"))
+        f = selfprotect.findings([{"at": 1.0, "action": "self_places_record", "why": "gone"}])
+        self.assertEqual(f[0]["sev"], "high")
+
+    def test_a_doc_with_its_lines_keeps_them_whatever_fstab_says_now(self):
+        """n09: el documento lleva sus líneas; las de ahora no las sustituyen."""
+        fstab = os.path.join(self.d, "fstab")
+        with open(fstab, "w") as f:
+            f.write("/dev/sdz9 /var/lib/arx/nuevo ext4 defaults 0 2\n")
+        doc = {"places": {"/var/lib/arx": {"dev": 1, "fsid": 2}}, "mounts": [], "expected": [],
+               "inner": [{"point": "/var/lib/arx/vault", "spec": "/dev/sdb1", "type": "ext4"}]}
+        with mock.patch.object(selfprotect, "FSTAB", fstab), \
+                mock.patch.object(config, "place_paths", lambda: ["/var/lib/arx"]):
+            selfprotect._remember_doc(doc)
+        self.assertEqual([e["point"] for e in config.places_inner()], ["/var/lib/arx/vault"])
+
+    def test_the_gate_anchors_before_writing_and_keeps_the_last_two(self):
+        from arx.modules import bpflsm
+        k = selfprotect.Keeper({})
+        put = {}
+
+        class Sec:
+            def anchors(self):
+                return {key: v for key, v in put.items()}
+
+            def anchor_put(self, kind, aux, aid, at, digest, only=False):
+                put[(kind, aux, aid)] = (at, digest)
+                return True
+
+            def anchor_drop(self, kind, aux, aid):
+                put.pop((kind, aux, aid), None)
+        k.sec = Sec()
+        put[(bpflsm.ANCHOR_PLACES, 9, 0)] = (1.0, b"de otro soft-reboot")
+        with mock.patch.object(selfprotect, "_soft_known", lambda: 0):
+            k._anchor_places(b"a" * 32)
+            k._anchor_places(b"b" * 32)
+            k._anchor_places(b"b" * 32)                               # la misma: nada
+            k._anchor_places(b"c" * 32)
+        self.assertEqual(sorted(v[1] for key, v in put.items() if key[0] == bpflsm.ANCHOR_PLACES),
+                         [b"b" * 32, b"c" * 32])
+        self.assertNotIn((bpflsm.ANCHOR_PLACES, 9, 0), put)
 
 
 class TheWitnessScannerThread(unittest.TestCase):

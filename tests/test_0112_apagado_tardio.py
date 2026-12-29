@@ -1739,7 +1739,8 @@ class TheStateDirectoryStillToBeMounted(t._Clean):
                     "/swapfile none swap sw 0 0\n")
         self.mounted(["/", "/data"])
         for p in (mock.patch.object(selfprotect, "FSTAB", self.fstab),
-                  mock.patch.object(selfprotect, "MOUNTINFO", self.info)):
+                  mock.patch.object(selfprotect, "MOUNTINFO", self.info),
+                  mock.patch.object(selfprotect, "_chase", os.path.normpath)):   # en la Mac /var es un enlace
             p.start()
             self.addCleanup(p.stop)
 

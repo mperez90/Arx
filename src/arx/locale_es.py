@@ -357,6 +357,56 @@ ES = {
     "systemd is stopping the system": "systemd está parando el sistema",
     "Arx stopped: {why}":
         "Arx se detuvo: {why}",
+    "line {n} of the incident log, Arx's stop at {when} UTC, is not the one Arx's gate noted in the kernel when Arx "
+    "stopped: it changed while Arx was stopped":
+        "la línea {n} del registro de incidentes, la parada de Arx de las {when} UTC, no es la que el gate de Arx anotó "
+        "en el núcleo cuando Arx se paró: cambió mientras Arx estaba parado",
+    "the incident log is missing line {n}, Arx's stop at {when} UTC, which Arx's gate noted in the kernel when Arx "
+    "stopped: it was removed while Arx was stopped":
+        "al registro de incidentes le falta la línea {n}, la parada de Arx de las {when} UTC, que el gate de Arx anotó "
+        "en el núcleo cuando Arx se paró: se quitó mientras Arx estaba parado",
+    "the log's own retention did not remove it (it would say so), so what the log says around that time cannot be "
+    "relied on: check who had root while Arx was stopped, and compare the log with the copy of your witness if you "
+    "have one":
+        "no la quitó la retención del registro (lo diría), así que no puedes fiarte de lo que el registro cuenta de "
+        "esas horas: mira quién tenía root mientras Arx estaba parado y compara el registro con la copia de tu testigo, "
+        "si tienes uno",
+    "⚠ the gate did not anchor this stop of Arx in the kernel ({why}): the next start compares it only with the "
+    "incident log":
+        "⚠ el gate no ancló esta parada de Arx en el núcleo ({why}): el próximo arranque la compara solo con el "
+        "registro de incidentes",
+    "⚠ {path} cannot be read: Arx cannot tell whether it stopped for a system shutdown that did not happen; it keeps "
+    "trying":
+        "⚠ no se puede leer {path}: Arx no sabe si se paró por un apagado del sistema que no ocurrió; lo sigue "
+        "intentando",
+    "the record of this boot's directories that Arx's gate keeps in /run comes from a previous version of Arx: what "
+    "/etc/fstab declares inside them is taken as it is now":
+        "lo que el gate de Arx guarda en /run de los directorios de este arranque viene de una versión anterior de "
+        "Arx: lo que /etc/fstab declara dentro de ellos se toma como está ahora",
+    "it is completed when the server restarts":
+        "se completa al reiniciar el equipo",
+    "Arx's gate could not confirm the record of this boot's directories that it keeps in /run: Arx does not take it, "
+    "nor what /etc/fstab declares now inside its directories, until the server restarts":
+        "el gate de Arx no pudo confirmar lo que guarda en /run de los directorios de este arranque: Arx no lo toma, ni "
+        "lo que /etc/fstab declara ahora dentro de sus directorios, hasta reiniciar el equipo",
+    "it can come from an update of Arx that was cut short; it is completed when the server restarts":
+        "puede venir de una actualización de Arx que se cortó; se completa al reiniciar el equipo",
+    "the record of this boot's directories that Arx's gate keeps in /run was removed":
+        "lo que el gate de Arx guarda en /run de los directorios de este arranque se borró",
+    "the record of this boot's directories that Arx's gate keeps in /run is not the one the gate anchored in the "
+    "kernel":
+        "lo que el gate de Arx guarda en /run de los directorios de este arranque no es lo que el gate ancló en el "
+        "núcleo",
+    "the gate wrote it again from what it remembers of this boot":
+        "el gate lo volvió a escribir con lo que recuerda de este arranque",
+    "Arx does not take it, nor what /etc/fstab declares now inside its directories, until the server restarts":
+        "Arx no lo toma, ni lo que /etc/fstab declara ahora dentro de sus directorios, hasta reiniciar el equipo",
+    "only Arx's gate writes it; look at who touched /run/arx":
+        "solo lo escribe el gate de Arx; mira quién tocó /run/arx",
+    "the record of this boot's directories comes from a previous version of Arx: it is completed when the server "
+    "restarts":
+        "lo que el gate guarda de los directorios de este arranque viene de una versión anterior de Arx: se completa "
+        "al reiniciar el equipo",
     "someone tried to stop Arx's gate without an Arx account (SIGTERM from systemd: systemctl stop, restart or kill): "
     "it keeps guarding":
         "alguien intentó parar el gate de Arx sin una cuenta de Arx (SIGTERM de systemd: systemctl stop, restart o "
