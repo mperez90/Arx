@@ -677,7 +677,7 @@ def _soft_known() -> int | None:
     return 0 if version and version < SOFT_REBOOT_SYSTEMD else None
 
 
-TREE_PERMITTED_EXITS = ("off", "remove", "window", "package")   # las salidas del gate con permiso (leave_mark)
+TREE_PERMITTED_EXITS = ("off", "remove", "window", "package", "soft-reboot")   # las salidas aceptadas (leave_mark)
 _ROOT_SEEN: dict = {}        # ruta → (st_dev, st_ino, dispositivo del núcleo): mientras sea la misma carpeta, no se abre
 
 
@@ -8461,7 +8461,9 @@ class Keeper:
 
     def _exit_reason(self) -> str | None:
         """Por qué se va el gate, si es una salida aceptada para el conjunto: quitar Arx con permiso o la protección
-        apagada (se quita entero), la ventana de una cuenta o una transacción del paquete de Arx (deja su registro)."""
+        apagada (se quita entero), la ventana de una cuenta, una transacción del paquete de Arx o el reinicio suave que
+        PID 1 ya está terminando (deja su registro). En uno completo el núcleo se lleva el conjunto; en el suave sigue
+        el mismo, y quien lo toma es el gate del arranque siguiente."""
         now = time.time()
         # lo avalado ahora, no lo del último repaso: parado justo después de `arx protect off`, el conjunto se quedaba
         # ocupado por este gate, ya muerto, y el siguiente no podía leer los secretos hasta reiniciar el servidor
@@ -8479,7 +8481,7 @@ class Keeper:
         except Exception as _err:  # noqa: BLE001
             vitals.swallowed("selfprotect.Keeper._exit_reason", _err)
             pass
-        return None
+        return "soft-reboot" if soft_reboot_ending() else None
 
     def last_out(self) -> bool:
         """¿Este gate es el último de Arx vivo registrado en su conjunto fijado? (sin el guardián no hay relevo en una
@@ -8534,7 +8536,7 @@ class Keeper:
             if self.sec is None:
                 return
             sec, self.sec = self.sec, None
-            self._leave_held(sec, reason or self._exit_reason())
+            self._leave_held(sec, why)
 
     def _leave_held(self, sec, reason: str | None) -> None:
         doing = tr("leave it to the guardian")
@@ -8559,7 +8561,7 @@ class Keeper:
                 # bajando a un Arx que los lee de secrets.json: lo devuelto, ya allí, sale del fichero. Después de quitar
                 # la guarda: un inodo que se libera con el núcleo aún listándolo envenena otro fichero
                 self._drop_handed_back()
-            elif reason in ("window", "package"):
+            elif reason in ("window", "package", "soft-reboot"):
                 me = self._me()
                 from arx.modules import bpflsm
                 put = getattr(sec, "anchor_put", None)
@@ -18498,6 +18500,20 @@ def pid1_shutting_down(proc: str = "/proc") -> bool:
     try:
         return os.path.basename(os.readlink(f"{proc}/1/exe")).startswith("systemd-shutdown")
     except OSError:
+        return False
+
+
+def soft_reboot_ending() -> bool:
+    """¿Está PID 1 terminando un soft-reboot? Su trabajo de arranque y el sistema «stopping». Mismo núcleo, mismo bpffs
+    y mismo /run al volver, pero ningún proceso de antes."""
+    try:
+        jobs = systemd_jobs() or []
+        if not any(u == "soft-reboot.target" and k == "start" for u, k in jobs):
+            return False
+        from arx import sdbus
+        return sdbus.system_state() == "stopping"
+    except Exception as err:  # noqa: BLE001 - sin poder preguntarlo no consta
+        vitals.swallowed("selfprotect.soft_reboot_ending", err)
         return False
 
 

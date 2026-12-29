@@ -309,15 +309,7 @@ def final_shutdown() -> bool:
     """¿El final de un apagado? PID 1 ya es systemd-shutdown, o un soft-reboot en su fase final (systemd «stopping»
     con su trabajo). Antes de eso el relevo sigue: si el apagado se cancela, no hay nada que devolver."""
     from arx.modules import selfprotect
-    if selfprotect.pid1_shutting_down():
-        return True
-    try:
-        from arx import sdbus
-        jobs = selfprotect.systemd_jobs() or []
-        return any(u == "soft-reboot.target" and k == "start" for u, k in jobs) and \
-            sdbus.system_state() == "stopping"
-    except Exception:  # noqa: BLE001
-        return False
+    return selfprotect.pid1_shutting_down() or selfprotect.soft_reboot_ending()
 
 
 def decide(policy) -> str | None:

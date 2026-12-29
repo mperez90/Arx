@@ -900,6 +900,8 @@ class Signer:
                 why = "remove"
             else:
                 why = k._exit_reason()
+                if why == "soft-reboot":
+                    why = "reboot"
                 if why == "window":
                     until = float(k.unlocked_until)
                 elif why is None and self._upgrade_stop(k):

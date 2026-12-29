@@ -5544,7 +5544,7 @@ def _run_service(cfg: dict | None = None) -> int:
         if keeper is not None:
             with contextlib.suppress(Exception):
                 reason = keeper._exit_reason()
-                if reason == "package" and keeper.last_out():
+                if reason in ("package", "soft-reboot") and keeper.last_out():
                     reason = "alone"
             if reason == "window":      # gate-vuelve (3): se va con la ventana; vuelve cuando se cierre
                 with contextlib.suppress(Exception):
