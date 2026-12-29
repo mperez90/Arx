@@ -22,6 +22,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from _cuentas_fake import KEY, _Gate  # noqa: E402
+from _nohost import next_tick  # noqa: E402
 from arx import accounts  # noqa: E402
 from arx.modules import coreguard as cg  # noqa: E402
 from arx.modules import fusefence, heldfds, procguard, rawdisk, selfprotect  # noqa: E402
@@ -373,6 +374,7 @@ class WhichUnit(Server):
     def test_which_ones_ask_for_that(self):
         with mock.patch.object(heldfds, "Watched", side_effect=AssertionError):
             self.assertEqual(heldfds.asked_by("kcore"), [])
+        next_tick(self.lib)
         paths = {}
         for name, what, fs in (("m", node(CHR, 1, 1), EXT4), ("n", node(CHR, 1, 4), EXT4), ("k", (REG, 500, 5, 0), PROC)):
             paths[name] = f"{self.dir}/{name}"

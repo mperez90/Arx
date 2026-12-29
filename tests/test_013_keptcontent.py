@@ -21,7 +21,9 @@ import time  # noqa: E402
 import unittest  # noqa: E402
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
+from _nohost import next_tick  # noqa: E402
 from arx.modules import keptcontent as kc, memint, pkgdb, privcontent as pc, privwatch, provenance, statsig  # noqa: E402
 
 
@@ -112,6 +114,8 @@ class Base(unittest.TestCase):
 
     def file(self, name, data):
         path = os.path.join(self.dir, name)
+        if os.path.exists(path):
+            next_tick(self.dir)
         with open(path, "wb") as f:
             f.write(data)
         self.names[os.stat(path).st_ino] = path
