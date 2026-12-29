@@ -93,10 +93,11 @@ def _executables() -> list[str]:
     su ruta es la de su imagen, no la del host (W2: se aprende aparte, por imagen)."""
     proc = Path("/proc")
     if proc.is_dir():
-        from arx.modules import proctable   # 0.1.2 (04-M5): la misma pasada por /proc que el resto del barrido
+        from arx.modules import engineup, kshield, proctable   # 0.1.2 (04-M5): la misma pasada por /proc que el resto del barrido
         root = str(proc)
         live = root == "/proc"   # las pruebas montan otra raíz: esa se lee como siempre
         exes = set()
+        engineup.forget_seen()
         boxed = _container_pids()
         if live:
             pids = proctable.pids()
@@ -120,6 +121,10 @@ def _executables() -> list[str]:
             if path.startswith("/memfd:") or (exe.endswith(" (deleted)")
                                               and safepath.gone_as(f"{root}/{pid}/root", path)):
                 continue  # W3: sin fichero en disco; lo avisa sensors.detect_fileless con su gravedad, una vez
+            if path in kshield.SEALED_NAMES:
+                path = kshield.sealed_runtime(root, pid) or path
+            if live:
+                engineup.saw(path, pid)
             exes.add(path)
         if exes:
             return sorted(exes)
@@ -700,9 +705,11 @@ def _own_services() -> set[str]:
     `learn --seal`, así que `arx.service` nunca está en la base. Si alguien cambia su unit, lo dice `self_check`
     (crit); un servicio con el mismo nombre que Arx no selló no se salta."""
     from arx.modules import service
+    from arx.modules.response import freezer
     sealed = config.read_json(config.state_dir() / "self.json", {}) or {}
-    return {os.path.basename(p) for p in (*service._units(), *sealed)
-            if p in sealed and p.endswith(".service") and os.path.basename(p).startswith("arx")}
+    own = {os.path.basename(p) for p in (*service._units(), *sealed)
+           if p in sealed and p.endswith(".service") and os.path.basename(p).startswith("arx")}
+    return own | {freezer._HOLD_UNIT} if freezer.hold_is_ours() else own   # nace al retener algo: no hay qué sellar
 
 
 # M03 (servidor de pruebas): 24 h de un servidor tranquilo aprenden rangos estrechísimos (load1 [0,0-0,1], memoria
@@ -724,6 +731,11 @@ def _past_pending() -> set[str]:
     return rootpast.pending_paths()
 
 
+def _came_with_engine(paths) -> set[str]:
+    from arx.modules import rootpast
+    return rootpast.came_with_engine(paths)
+
+
 def compare(baseline: dict, snap: dict) -> list[dict]:
     """Desvíos de una instantánea contra la base sellada. Lo usa `guard`."""
     anomalies: list[dict] = []
@@ -738,6 +750,7 @@ def compare(baseline: dict, snap: dict) -> list[dict]:
             known |= {_service_name(n) for n in known if isinstance(n, str)}   # (base sellada con el nombre de la conexión)
         if key == "executables":   # lo que ya corría y nadie ha aceptado va en su propio aviso (rootpast), una vez
             known |= _past_pending()
+            known |= _came_with_engine(i for i in observed if i not in known)
         for item in observed:
             if key == "services" and _TRANSIENT_UNIT.match(str(item)):
                 continue  # `systemd-run` sin nombre (run-r<hex>, run-p<pid>-i<id>): un instante, no un servicio (dnf en Rocky 9)

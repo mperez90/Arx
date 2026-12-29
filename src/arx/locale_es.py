@@ -1519,6 +1519,10 @@ ES = {
         "vive en un directorio del sistema: el fichero no se toca",
     "file quarantined (recover it with: arx restore {q})":
         "fichero en cuarentena (recupéralo con: arx restore {q})",
+    "the process had already ended: its file is inside the container and was not touched":
+        "el proceso ya había terminado: su fichero está dentro del contenedor y no se ha tocado",
+    "SUID or SGID set on {n} more files at the same time: {files}":
+        "SUID o SGID puesto a la vez en {n} ficheros más: {files}",
     "the file could not be quarantined":
         "el fichero no se pudo poner en cuarentena",
     "no process left alive":
@@ -3074,6 +3078,27 @@ ES = {
     'published by the Docker daemon for a container ({flags}): alerted, not blocked':
         'lo publica el daemon de Docker para un contenedor ({flags}): se avisa, no se bloquea',
     'a container port': 'un puerto de contenedor',
+    "it runs inside a container with a system of its own: its packages are not this host's":
+        'corre dentro de un contenedor con su propio sistema: sus paquetes no son los de este servidor',
+    'log and alert (a program inside a container)': 'registrar y avisar (un programa dentro de un contenedor)',
+    'log and alert (the engine of this node was updated)': 'registrar y avisar (se actualizó el motor de este nodo)',
+    'the engine of this node, {unit}, was updated and now runs a new program: {exe}. Programs that came with it: {n}':
+        'el motor de este nodo, {unit}, se actualizó y ahora corre un programa nuevo: {exe}. Programas que vinieron con él: {n}',
+    'the work window {id} of {account}': 'la ventana de trabajo {id} de {account}',
+    'the login session of {account}': 'la sesión de {account}',
+    '{wrapper} was replaced on {at} from {who}, and the engine took its new program out of it. It keeps its network. '
+    'If this update was yours, accept the new program with the arx accept command of this alert; if not, someone is using '
+    'that account':
+        '{wrapper} se cambió el {at} desde {who}, y el motor sacó de él su programa nuevo. Conserva la red. Si la '
+        'actualización es tuya, acepta el programa nuevo con la orden arx accept de este aviso; si no, alguien está usando '
+        'esa cuenta',
+    'it is a file of the container, with the permissions of the container\'s root':
+        'es un fichero del contenedor, con los permisos del root del contenedor',
+    '{label} set on {p} inside the container {container} by {exe} (pid {pid})':
+        '{label} puesto en {p} dentro del contenedor {container} por {exe} (pid {pid})',
+    'no package of that container brings it like this: it gives the permissions of the container\'s root, not those of this '
+    'host\'s':
+        'ningún paquete de ese contenedor lo trae así: da los permisos del root del contenedor, no los de este servidor',
     'log and alert (container port)': 'registrar y avisar (puerto de contenedor)',
     "log and alert: Arx's audit rules are put back by itself":
         'registrar y avisar: Arx repone él mismo sus reglas de auditoría',
@@ -10052,8 +10077,8 @@ ES = {
         'el contenedor {cid} ({image}) puso un release_agent de cgroup que el núcleo del host ejecuta como root: {value} ({path})',
     'the kernel runs that program on the host, as root, when the cgroup empties: a container escape. With --enforce the container is frozen whole':
         'el núcleo ejecuta ese programa en el host, como root, cuando el cgroup se vacía: un escape del contenedor. Con --enforce el contenedor se congela entero',
-    "host's cgroups (it moved itself out of the container)":
-        'los cgroups del host (se sacó a sí mismo del contenedor)',
+    "cgroups (it moved itself out of the container)":
+        'árbol de cgroups (se sacó a sí mismo del contenedor)',
     'kernel helper (release_agent)':
         'ayudante del núcleo (release_agent)',
     "from there it sees and changes the host's files as the host. It runs what came in its image and nothing was dropped in the container: some storage and network drivers do it by design, so it is not frozen. If this image does it on purpose: arx accept":
@@ -12295,6 +12320,7 @@ ES = {
         "servicio {unit}",
     "started by {parent}":
         "lo lanzó {parent}",
+    "; other programs that came in its folder: {n}": "; otros programas que venían en su carpeta: {n}",
     "{name}: {why} (running since {since}, {where}, pid {pid})":
         "{name}: {why} (en marcha desde {since}, {where}, pid {pid})",
     "Arx takes what already runs for normal, except this. If you know them (your provider's agent, a panel, your own program), accept them once and for all: arx accept. If you do not recognise one, look at its file and at what starts it before accepting: until then it is not part of what is normal here":

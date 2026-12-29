@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import glob
 import os
+import re
 
 from arx.i18n import tr
 from arx.modules import selinux
@@ -107,6 +108,43 @@ def _gone_program(name: str) -> bool:
     return name.startswith("/") and not os.path.exists(name)
 
 
+# Incus y LXD cargan un perfil por instancia y por red (y uno de un solo uso para desempaquetar cada imagen) y lo retiran
+# al pararlas: «incus-web1_</var/lib/incus>», «incus_dnsmasq-incusbr0_</var/lib/incus>», «incus_archive-<uuid>»
+_INSTANCE = re.compile(r"(incus|lxd)(?:_([a-z]+))?-([^/<>]+?)(_</[^<>]*>)?")
+CGROUPS, NETS, RUN = "/sys/fs/cgroup", "/sys/class/net", "/run"
+# dónde deja LXD el pid de sus máquinas virtuales (Incus, en RUN); el del snap, en sus propios directorios
+LXD_LOGS = ("/var/log/lxd", "/var/snap/lxd/common/lxd/logs")
+
+
+def _gone_instance(name: str) -> bool:
+    """¿Es el perfil de una instancia, una red o una tarea de Incus o LXD que ya no está en marcha? Si sigue, su perfil
+    no tenía por qué irse."""
+    m = _INSTANCE.fullmatch(name)
+    if m is None:
+        return False
+    engine, task, who, where = m.groups()
+    if who in (".", "..") or (where is None and task is None):
+        return False
+    if task == "dnsmasq":
+        return not os.path.exists(f"{NETS}/{who}")
+    if task is not None:
+        return True
+    return not (_has_cgroup(f"{CGROUPS}/lxc.payload.{who}") or _has_cgroup(f"{CGROUPS}/systemd/lxc.payload.{who}")
+                or any(os.path.exists(f"{d}/{who}/qemu.pid") for d in (f"{RUN}/{engine}", *LXD_LOGS)))
+
+
+def _has_cgroup(path: str) -> bool:
+    """¿Está ese cgroup, visto en la copia del árbol? Si no se puede saber, se da por presente: el aviso no se calla."""
+    from arx.modules import selfprotect
+    try:
+        selfprotect._cg_stat(path)
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return True
+    return True
+
+
 def detect(known, now: list[str] | None = None) -> list[dict]:
     known = set(known or ())
     now_items = set(state() if now is None else now)
@@ -151,7 +189,8 @@ def detect(known, now: list[str] | None = None) -> list[dict]:
                                                     was=was, mode=cur),
                                     tr("in complain mode the profile only logs: the program it confines can do "
                                        "anything its user can")))
-        elif cur is None and have_aa and not _snap(name) and not _gone_program(name):
+        elif cur is None and have_aa and not _snap(name) and not _gone_program(name) \
+                and not _gone_instance(name):
             if f"apparmor-unloaded:{name}" not in known:
                 unloaded.append(name)
     if len(unloaded) > UNLOAD_MANY and "apparmor-teardown" not in known:

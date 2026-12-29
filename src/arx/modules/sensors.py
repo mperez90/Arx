@@ -1136,11 +1136,28 @@ AUDIT_KEYS = ("arx_ident", "arx_canary", DENIED_KEY, CFG_KEY, PTRACE_KEY, PRIVBI
 CANARYKEY_KEY = "arx_canarykey"   # 0.1.2 · canarios (R5): quién lee la llave de los cebos con eco (no la exige doctor)
 _WRITER_KEYS = ("arx_ident", CFG_KEY)  # las que dicen quién escribió un fichero vigilado
 AUDIT_READ_MAX = 8 << 20   # por barrido: un atasco se drena en varios barridos, no se salta
-AUDIT_QUEUE_MAX = 200      # eventos pendientes por clave
+AUDIT_QUEUE_MAX = 200      # los arranques y los cambios de sesión que kcover guarda de un barrido a otro
+AUDIT_PENDING_MAX = 4000   # eventos pendientes por clave: más de lo que trae un barrido; lo que no quepa se cuenta y se dice
 AUDIT_YOUNG_S = 2.0        # el último evento del fichero, si es así de reciente, puede estar a medio escribir
 _AUDIT_EVENT = re.compile(r"msg=audit\(([\d.]+):(\d+)\)")
 _AUDIT_KEY = re.compile(r' key="([^"]*)"')
 _audit_pending: dict[str, list[list[str]]] = {}
+_audit_dropped = 0         # los que no cupieron desde que arrancó: guard lo compara en cada barrido (sensor_loss)
+
+
+def _audit_queue(key: str, events: list[list[str]]) -> None:
+    """Encola eventos de una clave. Si no caben, salen los más viejos y se cuentan."""
+    global _audit_dropped
+    queue = _audit_pending.setdefault(key, [])
+    queue.extend(events)
+    over = len(queue) - AUDIT_PENDING_MAX
+    if over > 0:
+        _audit_dropped += over
+        del queue[:over]
+
+
+def audit_dropped() -> int:
+    return _audit_dropped
 
 
 _audit_conf: dict = {"sig": None, "log": None}   # el fichero que dice auditd.conf, mientras auditd.conf sea el mismo
@@ -1296,15 +1313,13 @@ def _audit_read(path: str, now: float) -> float | None | bool:
             # 0.1.2: qué sesiones de systemd arrancó PID 1 (kcover.unit_starts)
             units.append([text])
     if units:
-        _audit_pending["arx_units"] = [*_audit_pending.get("arx_units", []), *units][-AUDIT_QUEUE_MAX:]
+        _audit_queue("arx_units", units)
     if logins:
         for text in lines:
             e = _AUDIT_EVENT.search(text) if text.startswith("type=SYSCALL") else None
             if e and e.group(0) in logins:
                 logins[e.group(0)].append(text)
-        queue = _audit_pending.setdefault("arx_login", [])
-        queue.extend(logins.values())
-        del queue[:-AUDIT_QUEUE_MAX]
+        _audit_queue("arx_login", list(logins.values()))
         for ev in logins.values():   # 0.1.3 (F2): a loginuid changed by root, and the sessions of cron and atd
             rec = _login_record(ev)
             if rec is not None:
@@ -1315,7 +1330,7 @@ def _audit_read(path: str, now: float) -> float | None | bool:
             e = _AUDIT_EVENT.search(text)
             if e and e.group(0) in keyed:
                 grouped.setdefault(e.group(0), []).append(text)
-        changed = False
+        changed, dirs = False, {}
         for event_id, records in grouped.items():
             if keyed[event_id] in (PKG_KEY, EXEC_KEY):   # 0.1.3 (F2): only for the action log, never a finding
                 rec = _pkglock_record(records) if keyed[event_id] == PKG_KEY else _exec_record(records)
@@ -1323,12 +1338,10 @@ def _audit_read(path: str, now: float) -> float | None | bool:
                     _queue_action(rec)
                 continue
             if keyed[event_id] in _WRITER_KEYS:
-                changed |= _note_writer(records)
+                changed |= _note_writer(records, dirs)
             if keyed[event_id] == CFG_KEY:
                 continue  # solo autoría: no se encola como hallazgo
-            queue = _audit_pending.setdefault(keyed[event_id], [])
-            queue.append(records)
-            del queue[:-AUDIT_QUEUE_MAX]
+            _audit_queue(keyed[event_id], [records])
         if changed:
             _writers_save()
     if state != saved:   # rc12: el mismo cursor no se reescribe (en reposo, cada barrido despertaba al gate)
@@ -1363,11 +1376,74 @@ def _writers_save() -> None:
     config.write_json(config.state_dir() / WRITERS_STATE, data, soft=True)
 
 
-def _note_writer(records: list[str]) -> bool:
+WATCHED_DIRS_MAX = 3000
+
+
+def _watched_dirs() -> dict[str, list[str]]:
+    """{inode: folders} of what auditd watches for its writers: the watched folders with all they hold, and the folder
+    of each watched file."""
+    from arx import fswalk
+    out: dict[str, list[str]] = {}
+    seen: set[str] = set()
+    for top in (*CFG_WATCH, *IDENT_WATCH, *glob.glob("/home/*/.ssh")):
+        for d in (os.path.dirname(top), *(w for w, _dirs, _files in fswalk.tree(top, WATCHED_DIRS_MAX))):
+            if d in seen or len(seen) >= WATCHED_DIRS_MAX:
+                continue
+            seen.add(d)
+            with contextlib.suppress(OSError):
+                out.setdefault(str(os.stat(d).st_ino), []).append(d)
+    return out
+
+
+def _is_inode(path: str, st: os.stat_result, idents: set) -> bool:
+    """Is that file one of the (dev, inode) of a record? The kernel writes the device of the file system, which on
+    btrfs is not the one stat gives."""
+    devs = {dev for dev, ino in idents if ino == str(st.st_ino)}
+    if not devs or f"{os.major(st.st_dev):02x}:{os.minor(st.st_dev):02x}" in devs:
+        return bool(devs)
+    from arx.modules import kguard
+    sb = kguard.sb_dev(path)
+    return sb is not None and f"{sb >> 20:02x}:{sb & 0xfffff:02x}" in devs
+
+
+def _written_path(name: str, cwd: str, paths: list[dict], dirs: dict) -> str | None:
+    """The file a PATH record names. A relative name may hang from an open folder (`tar -C`, any *at call), and the
+    record carries only the working directory: the folder is the one whose inode the PARENT record gives, looked for in
+    the working directory and in what is watched. With no PARENT, or two that differ, the file itself has to be the
+    recorded inode. None if nothing matches: then nobody is noted as its author."""
+    if name.startswith("/"):
+        return os.path.normpath(name)
+    folder, base = os.path.split(name.rstrip("/"))
+    parents = {(p.get("dev"), p.get("inode")) for p in paths if p.get("nametype") == "PARENT"
+               and p.get("name", "").rstrip("/") == (folder or cwd).rstrip("/")}
+    own = {(p.get("dev"), p.get("inode")) for p in paths if p.get("name") == name and p.get("nametype") not in ("PARENT", "DELETE")}
+
+    def matches(path: str) -> bool:
+        try:
+            where = os.path.dirname(path)
+            if parents and not _is_inode(where, os.stat(where), parents):
+                return False
+            return len(parents) == 1 or _is_inode(where, os.lstat(path), own)
+        except (OSError, ValueError):
+            return False
+
+    if cwd.startswith("/") and matches(path := os.path.normpath(os.path.join(cwd, name))):
+        return path
+    if base in ("", ".", ".."):
+        return None
+    if not dirs:
+        dirs.update(_watched_dirs())   # once per reading of the log
+    where = [d for _dev, ino in parents for d in dirs.get(ino, ())] if parents else \
+        [d for ds in dirs.values() for d in ds if not folder or d.endswith("/" + folder)]
+    return next((path for d in where if matches(path := os.path.join(d, base))), None)
+
+
+def _note_writer(records: list[str], dirs: dict | None = None) -> bool:
     """Apunta quién escribió cada ruta de un evento de auditd (SYSCALL + CWD + PATH). True si apuntó algo."""
     sc, cwd, names, at = {}, "", [], None
     kinds: dict[str, set] = {}
     inos: dict[str, str] = {}
+    paths: list[dict] = []
     for line in records:
         e = _AUDIT_EVENT.search(line)
         if e and at is None:
@@ -1377,13 +1453,20 @@ def _note_writer(records: list[str]) -> bool:
             sc = fields
         elif line.startswith("type=CWD"):
             cwd = fields.get("cwd", "")
-        elif line.startswith("type=PATH") and fields.get("name") and fields.get("nametype") != "PARENT":
+        elif line.startswith("type=PATH") and fields.get("name"):
+            paths.append(fields)
+            if fields.get("nametype") == "PARENT":
+                continue
             if fields["name"] not in kinds:
                 names.append(fields["name"])
             kinds.setdefault(fields["name"], set()).add(fields.get("nametype", ""))
             if fields.get("nametype") != "DELETE" and fields.get("inode"):
                 inos[fields["name"]] = fields["inode"]   # 0.1.3 (F2): the exact file that was written
-    if not sc or sc.get("success") != "yes" or not names:
+    if not sc or sc.get("success") != "yes":
+        return False
+    dirs = {} if dirs is None else dirs
+    where = {name: path for name in names if (path := _written_path(name, cwd, paths, dirs))}
+    if not where:
         return False
     serial = None
     for line in records:
@@ -1398,10 +1481,13 @@ def _note_writer(records: list[str]) -> bool:
         cg = _writer_cgroup(who["pid"], who["exe"])
         if cg:
             who["cg"] = cg   # 0.1.3 (F2): with no login session, its unit or container, read now (not at the sweep)
+    else:
+        from arx.modules import containers
+        if box := containers.identify(_writer_cgroup(who["pid"], who["exe"]) or ""):
+            who["box"] = box["id"]   # la sesión es la de quien arrancó el contenedor, no la de quien escribe dentro
     from arx.modules.authorwatch import same_change
     data = _writers_load()
-    for name in names:
-        path = os.path.normpath(name if name.startswith("/") or not cwd else os.path.join(cwd, name))
+    for name, path in where.items():
         # solo DELETE (rm, unlink, el origen de un mv): se borró, no se escribió. Un rename sobre un fichero existente
         # trae DELETE y CREATE del mismo nombre: eso es una escritura
         e = {**who, "op": "delete"} if kinds.get(name) == {"DELETE"} else {**who, "ino": inos[name]} if name in inos else who
@@ -2161,23 +2247,144 @@ def read_auditd_events() -> list[dict]:
     return events
 
 
+PAIR_YOUNG_S = AUDIT_YOUNG_S + 0.5   # hasta cuándo puede faltar por leer el evento que nombra a otro: va justo detrás,
+#                                      y el último del registro no se lee mientras sea reciente
+
+
+def _syscall_of(ev: list[str]) -> dict:
+    """Los campos del registro SYSCALL de un evento."""
+    return next(({k: _audit_value(k, v) for k, v in _AUDIT_FIELD.findall(line)} for line in ev
+                 if line.startswith("type=SYSCALL")), {})
+
+
+def _named_in(events: list[list[str]]) -> dict:
+    """{(dev, inodo): {(ruta, pid, programa)}} de las rutas absolutas que dan los eventos."""
+    names: dict = {}
+    for ev in events:
+        sc = None
+        for line in ev:
+            if not line.startswith("type=PATH"):
+                continue
+            p = {k: _audit_value(k, v) for k, v in _AUDIT_FIELD.findall(line)}
+            name = p.get("name") or ""
+            if p.get("nametype") != "PARENT" and p.get("inode") and name.startswith("/") \
+                    and not name.startswith("/proc/"):
+                sc = sc or _syscall_of(ev)
+                names.setdefault((p.get("dev"), p["inode"]), set()).add(
+                    (os.path.normpath(name), sc.get("pid"), sc.get("exe")))
+    return names
+
+
+def _may_be_named_yet(ev: list[str]) -> bool:
+    """¿Es tan reciente que el evento que nombra su fichero puede no haberse leído aún?"""
+    m = next((m for line in ev if (m := _AUDIT_EVENT.search(line))), None)
+    return m is not None and 0 <= time.time() - float(m.group(1)) < PAIR_YOUNG_S
+
+
+def _all_names_here(path: str, st) -> bool:
+    """¿Están en la carpeta de `path` todos los nombres de ese fichero? (mail-lock, mail-unlock y mail-touchlock de Debian
+    son uno solo). Si no, tiene otro en un sitio que no se sabe."""
+    if st.st_nlink == 1:
+        return True
+    try:
+        with os.scandir(os.path.dirname(path)) as it:
+            return sum(1 for x in it if x.inode() == st.st_ino and x.stat(follow_symlinks=False).st_dev == st.st_dev) \
+                == st.st_nlink
+    except OSError:
+        return False
+
+
+def _name_of_inode(ev: list[str], names: dict) -> str | None:
+    """La ruta del fichero de un evento sin nombre, si otro evento la dijo y sigue siendo ese fichero, sin otro nombre
+    en otra carpeta: containerd pone el modo de cada fichero de una imagen dos veces, por su descriptor y por su ruta.
+    El nombre vale si lo dio el mismo proceso con el mismo programa."""
+    from arx.modules import pkgtx
+    sc = _syscall_of(ev)
+    who = (sc.get("pid"), sc.get("exe"))
+    for p in (pkgtx.facts(ev) or {}).get("paths", ()):
+        if p.get("nametype") == "PARENT":
+            continue
+        ident = (p.get("dev"), p.get("inode"))
+        for path in sorted(path for path, *by in names.get(ident, ()) if tuple(by) == who and all(who)):
+            try:
+                st = os.lstat(path)
+            except OSError:
+                continue
+            if (pkgtx._dev(st.st_dev), str(st.st_ino)) == ident and stat.S_ISREG(st.st_mode) \
+                    and _all_names_here(path, st):
+                return path
+    return None
+
+
+_LAYER_ROOTS = ("fs", "diff", "rootfs")   # la raíz de una capa: containerd, containers/storage y docker, incus y lxc
+_LAYER_ENTRIES = 50_000                   # cuántas entradas se miran por barrido buscando los que faltan
+
+
+def _name_from_layers(events: list[list[str]], names: dict, shut: dict) -> None:
+    """Añade a `names` los ficheros de una imagen a los que ningún evento dio nombre (k3s 1.37 con containerd: a algunos
+    les falta el de la ruta). Se buscan por su inodo donde el mismo proceso, con el mismo programa, estaba dejando los
+    otros: primero en esas carpetas y después en la capa entera. Solo en un almacén al que ninguna cuenta del host llega."""
+    from arx.modules import containers, pkgtx
+    wanted: dict = {}
+    for ev in events:
+        if any(isinstance(p, str) for p in pkgtx.file_names(ev)):
+            continue
+        sc = _syscall_of(ev)
+        who = (sc.get("pid"), sc.get("exe"))
+        for p in (pkgtx.facts(ev) or {}).get("paths", ()):
+            ident = (p.get("dev"), p.get("inode"))
+            if p.get("nametype") != "PARENT" and all(ident) and all(who) \
+                    and not any(tuple(by) == who for _path, *by in names.get(ident, ())):
+                wanted.setdefault(ident[1], set()).add((ident[0], who))
+    writers = {who for hits in wanted.values() for _dev, who in hits}
+    near, layers = {}, {}
+    for path, *by in {hit for hits in names.values() for hit in hits} if wanted else ():
+        if tuple(by) not in writers or not containers.shut_store(path, shut):
+            continue
+        near[os.path.dirname(path)] = None
+        parts = path.split("/")
+        cut = next((n for n, part in enumerate(parts[:-1]) if part in _LAYER_ROOTS
+                    and containers.shut_store("/".join(parts[:n + 1]), shut)), None)
+        if cut:
+            layers["/".join(parts[:cut + 1])] = None
+    left = _LAYER_ENTRIES
+    for whole, start in ((False, near), (True, layers)):
+        todo = list(start)
+        while todo and wanted and left > 0:
+            try:
+                with os.scandir(todo.pop()) as it:
+                    for x in it:
+                        left -= 1
+                        if left <= 0:
+                            break
+                        if x.is_dir(follow_symlinks=False):
+                            todo += [x.path] if whole else ()
+                        elif (ino := str(x.inode())) in wanted:
+                            for dev, who in wanted.pop(ino):      # que sea ese fichero lo comprueba quien usa el nombre
+                                names.setdefault((dev, ino), set()).add((x.path, *who))
+            except OSError:
+                continue
+
+
 def read_privbit_events(events: list[list[str]] | None = None, known: dict | None = None) -> list[dict]:
     """W12: un SUID o un SGID que se acaba de poner (regla `arx_privbit`), aunque el fichero ya no exista cuando se
     lee el evento. Lo del gestor de paquetes dentro de su transacción (instalar sudo, passwd) no cuenta: lo juzga
     pkgtx como las escrituras de identidad. Lo que la base ya conoce, tampoco. Misma huella que el recorrido de cada
-    hora: el mismo binario no avisa dos veces."""
-    from arx.modules import baseline, pkgtx  # perezosos: importan este módulo
-    events = _audit_new(PRIVBIT_KEY) if events is None else events
+    hora: el mismo binario no avisa dos veces. Se miran todos los del barrido; de los que no caben en MAX_EVENTS avisos,
+    uno los resume. El que aún no tiene nombre y acaba de pasar se deja en la cola para el barrido siguiente."""
+    from arx.modules import baseline, boxpkg, containers, pkgtx  # perezosos: importan este módulo
+    live, events = events is None, _audit_new(PRIVBIT_KEY) if events is None else events
     if not events:
         return []
+    inode_names, later = _named_in(events), []
     if known is None:
         sets = (baseline.load() or {}).get("sets") or {}
         known = {"suid": set(sets.get("suid_binaries") or ()), "sgid": set(sets.get("sgid_binaries") or ())}
-    checker, out, seen = pkgtx.Checker(), [], set()
-    for ev in events[-MAX_EVENTS:]:
-        sc = next(({k: _audit_value(k, v) for k, v in _AUDIT_FIELD.findall(line)} for line in ev
-                   if line.startswith("type=SYSCALL")), None)
-        if not sc or sc.get("success") != "yes":
+    checker, out, seen, shut = pkgtx.Checker(), [], set(), {}
+    _name_from_layers(events, inode_names, shut)
+    for ev in events:
+        sc = _syscall_of(ev)
+        if sc.get("success") != "yes":
             continue
         # chmod/fchmod llevan el modo en a1; fchmodat(2) en a2 (a1 es el puntero a la ruta). Un modo nunca pasa de
         # 0o7777 y un puntero sí: así no hace falta la tabla de números de llamada de cada arquitectura
@@ -2197,15 +2404,31 @@ def read_privbit_events(events: list[list[str]] | None = None, known: dict | Non
         state, _verdict = pkgtx.judge(ev, checker)
         if state in ("explained", "pending"):
             continue          # el gestor de paquetes, en su transacción
+        inside = boxpkg.set_id_in_box(ev)
+        if inside and inside.get("wait") and live:
+            later.append(ev)
+            continue
+        if inside and inside.get("package"):
+            continue          # el sudo o el passwd de un contenedor, tal como lo trae su paquete
+        if inside and inside.get("path"):
+            out += _set_id_in_box(sc, mode, inside, seen)
+            continue
         names = [p for p in pkgtx.file_names(ev) if isinstance(p, str)]
         if not names and pkgtx.manager_in_transaction(ev, checker):
             continue          # dpkg con fchmod sobre su .dpkg-new: sin ruta, pero es el gestor dentro de su transacción
+        if not names and (path := _name_of_inode(ev, inode_names)):
+            names = [path]
+        if not names and live and _may_be_named_yet(ev):
+            later.append(ev)
+            continue
         names = names or ["?"]
         exe, who = sc.get("exe", "?"), f"pid {sc.get('pid', '?')}, uid {sc.get('uid', '?')}"
         # el acto (su número de evento de auditd): otro chmod sobre la misma ruta es OTRA vez, aunque la huella sea la
         # misma (medido con Atomic Red Team: el mismo /tmp/evilBinary replantado dentro de la hora no avisaba)
         act = next((m.group(1) for line in ev if (m := _AUDIT_ID.search(line))), None)
         for path in names[:2]:
+            if containers.shut_store(path, shut):
+                continue      # el motor desempaqueta una imagen: su sudo y su passwd no los ejecuta nadie del host
             gone = "" if os.path.lexists(path) else tr(" (already gone)")
             try:   # sin modo en el evento, lo que haya ahora en esa ruta
                 if is_dir is None and stat.S_ISDIR(os.lstat(path).st_mode):
@@ -2227,7 +2450,45 @@ def read_privbit_events(events: list[list[str]] | None = None, known: dict | Non
                                else None, "uid": sc.get("uid"), **({"act": act} if act else {})},
                     "set": f"{setname}_binaries", "item": path,
                     "fp_key": f"suid_new|binario SUID nuevo: {path}" if kind == "suid_new" else f"sgid_new|{path}"})
+    if later:
+        _audit_pending[PRIVBIT_KEY] = later + _audit_pending.get(PRIVBIT_KEY, [])
+    return _summed_up(out)
+
+
+def _set_id_in_box(sc: dict, mode: int, inside: dict, seen: set) -> list[dict]:
+    """El aviso de un SUID o SGID que el root de un contenedor puso en un fichero suyo: con los permisos de ese root, no con
+    los del host. Va sin la ruta como si fuera del host, para que aceptarlo no valga para el fichero de aquí."""
+    from arx.modules import containers
+    box, path, out = containers.labelled(inside["box"]), inside["path"], []
+    for bit, kind, label in ((0o4000, "suid_new", "SUID"), (0o2000, "sgid_new", "SGID")):
+        key = (kind, box["id"], path)
+        if not mode & bit or key in seen:
+            continue
+        seen.add(key)
+        out.append({
+            "sev": "med", "kind": kind, "container": box,
+            "detail": tr("{label} set on {p} inside the container {container} by {exe} (pid {pid})", label=label, p=path,
+                         container=containers.describe(box), exe=sc.get("exe", "?"), pid=sc.get("pid", "?")),
+            "why": tr("no package of that container brings it like this: it gives the permissions of the container's root, "
+                      "not those of this host's"),
+            "target": {"container": box.get("name") or box["id"], "inner": path, "exe": sc.get("exe", "?"),
+                       "pid": int(sc["pid"]) if str(sc.get("pid", "")).isdigit() else None, "uid": sc.get("uid")},
+            "fp_key": f"{kind}|container {box['id']}|{path}"})
     return out
+
+
+def _summed_up(found: list[dict]) -> list[dict]:
+    """Los MAX_EVENTS más graves, y uno con los demás: ninguno se calla."""
+    if len(found) <= MAX_EVENTS:
+        return found
+    found = sorted(found, key=lambda f: f["kind"] != "suid_new")
+    out, rest = found[:MAX_EVENTS], found[MAX_EVENTS:]
+    paths = sorted({f["target"].get("path") or f"{f['target']['container']}:{f['target']['inner']}" for f in rest})
+    shown = ", ".join(paths[:10]) + (tr(" and {n} more", n=len(paths) - 10) if len(paths) > 10 else "")
+    return [*out, {"sev": rest[0]["sev"], "kind": rest[0]["kind"], "why": rest[0]["why"],
+                   "detail": tr("SUID or SGID set on {n} more files at the same time: {files}", n=len(paths), files=shown),
+                   "target": {"paths": paths},
+                   "fp_key": f"{rest[0]['kind']}|" + hashlib.sha256("\0".join(paths).encode("utf-8", "replace")).hexdigest()}]
 
 
 def collect_events() -> list[dict]:
@@ -2243,6 +2504,7 @@ def collect_events() -> list[dict]:
 # o con `arx accept`, y no vuelve a avisar. Cada proceso se evalúa una vez en su vida.
 _DRIFT_TMP = ("/tmp/", "/dev/shm/", "/var/tmp/", "/run/")
 _drift_seen: dict[tuple, tuple | None] = {}   # (pid, arranque, exe) → (box, imagen, deriva, capa, volumen, cómo) o None
+_in_system: set[tuple] = set()                 # de esos, los de un contenedor de sistema (Incus, LXC, nspawn)
 _image_flags: dict[str, set] = {"rootless": set(), "undecided": set()}  # del último recorrido
 
 
@@ -2296,8 +2558,16 @@ def container_processes(proc_root: str = "/proc") -> list[dict]:
     return sweepcache.memo(("containers", proc_root), lambda: _container_scan_now(proc_root)) or []
 
 
+def only_in_systems(exe: str) -> bool:
+    """¿La última pasada vio ese programa en un contenedor de sistema y en ningún proceso del host? Si también corría en el
+    host, o no se vio, lo que se diga de él es del host."""
+    seen = [key in _in_system for key, hit in list(_drift_seen.items()) if key[2] == exe and hit is None]
+    return bool(seen) and all(seen)
+
+
 def _container_scan_now(proc_root: str) -> list[dict]:
-    from arx.modules import boxident, containers, proctable
+    from arx.modules import boxident, containers, kshield, proctable
+    _in_system.intersection_update(_drift_seen)
     boxident.begin({hit[1] for hit in _drift_seen.values() if hit})
     waiting: set[tuple] = set()   # lo que este barrido no llegó a decidir: en el siguiente
     live = proc_root == "/proc"   # 0.1.2 (04-M5): pids, ejecutables y stat de la pasada única del barrido
@@ -2319,6 +2589,8 @@ def _container_scan_now(proc_root: str) -> list[dict]:
         if link is None:
             continue
         exe = link.removesuffix(" (deleted)")
+        if exe in kshield.SEALED_NAMES and kshield.sealed_runtime(proc_root, int(name)):
+            continue   # el runtime del host, que prepara el contenedor: ni es de su imagen ni ha salido de él
         parent, start = _stat_of(proc_root, name)
         key = (int(name), start, exe)
         alive.add(key)
@@ -2327,6 +2599,8 @@ def _container_scan_now(proc_root: str) -> list[dict]:
                                     proc_root)
             if box is None or box.get("runtime") in containers.SYSTEM_CONTAINERS:
                 _drift_seen[key] = None
+                if box is not None:
+                    _in_system.add(key)
             else:
                 upper, image = containers.layers(int(name), box)
                 drift, volume, how = containers.drifted(exe, upper), None, None
@@ -2357,6 +2631,7 @@ def _container_scan_now(proc_root: str) -> list[dict]:
     boxident.flush()
     for key in (set(_drift_seen) - alive) | waiting:
         _drift_seen.pop(key, None)
+        _in_system.discard(key)
     _image_flags.update(flags)
     # S10: tras `setns` al host, escribir el propio pid en el cgroup.procs de una unidad del host antes del exec dejaba
     # el proceso fuera de todo contenedor. Su padre sigue dentro: un proceso fuera de los contenedores cuyo padre está
@@ -4747,6 +5022,33 @@ def take_ssh_learn() -> list[str]:
     return out
 
 
+def _box_label(pid: int) -> dict | None:
+    from arx.modules import containers, sweepcache
+
+    def now():
+        box = containers.identify(_proc_cgroup(pid))
+        box = containers.verify(pid, box) if box else None
+        return containers.labelled(box) if box else None
+    label = sweepcache.memo(("box_label", pid), now)
+    return dict(label) if label else None
+
+
+def _boxed(pid: int, exe: str) -> tuple[str, str]:
+    """(el contenedor en el que corre o "", su programa): el mismo programa en dos contenedores son dos hallazgos."""
+    label = _box_label(pid)
+    return (str(label["name"]) if label else ""), exe
+
+
+def _said_box(inside: str, pids: list[int]):
+    """(cómo se dice en el detalle, lo que se añade al hallazgo) del contenedor en el que corren esos procesos."""
+    if not inside:
+        return (lambda text: text), {}
+    from arx.modules import containers
+    label = next((b for p in pids if (b := _box_label(p)) and b["name"] == inside), {"name": inside})
+    return (lambda text: tr("{detail} · container {container}", detail=text, container=containers.describe(label))), \
+        {"container": label}
+
+
 def detect_miners(now: float | None = None, proc_root: str = "/proc", known=(), services=(), ssh_known=(),
                   ssh_learning: bool = False) -> list[dict]:
     """`known`: programas que alguien aceptó como CPU alta normal (`cpu_heavy`). Solo la CPU (sin nombre ni línea de
@@ -4829,9 +5131,10 @@ def detect_miners(now: float | None = None, proc_root: str = "/proc", known=(), 
             if _ssh_like(exe, argv) and ssh_identity(exe):   # S13: el puerto real del SSH de esta cuenta
                 _note_ssh_port(pid, argv, proc_root)
             if seen["marked"] and not response._is_own_process(pid):  # lo inequívoco, en el mismo barrido
-                hits.setdefault(exe, {"pids": [], "sev": "crit", "why": seen["marked"], "rate": 0.0})["pids"].append(pid)
+                hits.setdefault(_boxed(pid, exe), {"pids": [], "sev": "crit", "why": seen["marked"],
+                                                  "rate": 0.0})["pids"].append(pid)
             if seen.get("tool"):
-                tools.setdefault(exe, {**seen["tool"], "pids": []})["pids"].append(pid)
+                tools.setdefault(_boxed(pid, exe), {**seen["tool"], "pids": []})["pids"].append(pid)
             continue
         dt = now - seen["at"]
         if full and live:
@@ -4853,34 +5156,36 @@ def detect_miners(now: float | None = None, proc_root: str = "/proc", known=(), 
             except OSError:
                 pass
         if seen.get("tool"):   # mientras viva, cada barrido (como un minero reconocido)
-            tools.setdefault(exe, {**seen["tool"], "pids": []})["pids"].append(pid)
+            tools.setdefault(_boxed(pid, exe), {**seen["tool"], "pids": []})["pids"].append(pid)
         if seen["marked"]:
-            hits.setdefault(exe, {"pids": [], "sev": "crit", "why": seen["marked"], "rate": rate})["pids"].append(pid)
+            hits.setdefault(_boxed(pid, exe), {"pids": [], "sev": "crit", "why": seen["marked"],
+                                              "rate": rate})["pids"].append(pid)
         elif seen["streak"] >= MINER_SWEEPS and exe not in known and not _in_a_container(_proc_cgroup(pid), pid) \
                 and _verified_exe(exe, now, pid, proc_root) is False:
-            hits.setdefault(exe, {"pids": [], "sev": "med", "why": tr("sustained CPU from a program that is not "
-                                                                      "from any package"),
-                                  "rate": rate, "heuristic": True})["pids"].append(pid)
+            hits.setdefault(_boxed(pid, exe), {
+                "pids": [], "sev": "med", "why": tr("sustained CPU from a program that is not from any package"),
+                "rate": rate, "heuristic": True})["pids"].append(pid)
     for key in set(_cpu_seen) - alive:
         _cpu_seen.pop(key, None)
     for pid in [p for p, k in _pid_key.items() if k not in _cpu_seen]:
         _pid_key.pop(pid, None)
     from arx.modules import execwatch
     out = []
-    for exe, h in sorted(hits.items()):
+    for (inside, exe), h in sorted(hits.items()):
         pids = sorted(h["pids"])
+        said, box = _said_box(inside, pids)
         births = {str(p): st[1] for p in pids if (st := execwatch._stat(p))}
         out.append({
             "sev": h["sev"], "kind": "cryptominer",
-            "detail": tr("probable cryptominer: {exe} (pid {v}, {cpu} % of a core): {why}", exe=exe,
-                         v=", ".join(map(str, pids)), cpu=round(100 * h["rate"]), why=h["why"]),
+            "detail": said(tr("probable cryptominer: {exe} (pid {v}, {cpu} % of a core): {why}", exe=exe,
+                              v=", ".join(map(str, pids)), cpu=round(100 * h["rate"]), why=h["why"])), **box,
             "why": tr("mining on a server that is not yours burns its CPU and is the first thing intruders install"),
             "target": {"exe": exe, "pids": pids, **({"births": births} if births else {}),
                        **({"heuristic": True} if h.get("heuristic") else {"rule": "miner"})},   # 02-H3: su prueba
-            "fp_key": f"cryptominer|{exe}",
+            "fp_key": f"cryptominer|{exe}" + (f"|{inside}" if inside else ""),
             **({"set": "cpu_heavy", "item": exe} if h.get("heuristic") else {})})
     ssh_known = set(ssh_known or ())
-    for exe, t in sorted(tools.items()):
+    for (inside, exe), t in sorted(tools.items()):
         if t.get("skip"):
             continue
         ssh_item = None
@@ -4903,10 +5208,11 @@ def detect_miners(now: float | None = None, proc_root: str = "/proc", known=(), 
                     "If it is yours: arx accept")}
         pids = sorted(t["pids"])
         births = {str(p): st[1] for p in pids if (st := execwatch._stat(p))}
+        said, box = _said_box(inside, pids)
         out.append({
             "sev": t["sev"], "kind": "attack_tool",
-            "detail": tr("intruder tool: {exe} (pid {v}, {who}): {why}", exe=exe, v=", ".join(map(str, pids)),
-                         who=t["who"], why=t["why"]),
+            "detail": said(tr("intruder tool: {exe} (pid {v}, {who}): {why}", exe=exe, v=", ".join(map(str, pids)),
+                              who=t["who"], why=t["why"])), **box,
             "why": tr("tunnels, scanners, brute forcers, privilege-escalation kits, credential stealers, implants and "
                       "log wipers are what an intruder runs after getting in; no service and no normal account "
                       "runs them on a server"),
@@ -4915,7 +5221,7 @@ def detect_miners(now: float | None = None, proc_root: str = "/proc", known=(), 
                        **({"births": births} if births else {}),
                        **({"unit": t["unit"]} if t.get("unit") else {}),
                        **({"alert_only": True, "alert_reason": t["alert_reason"]} if t.get("alert_reason") else {})},
-            "fp_key": f"attack_tool|{t['category']}|{exe}",
+            "fp_key": f"attack_tool|{t['category']}|{exe}" + (f"|{inside}" if inside else ""),
             **({"set": "ssh_tunnels", "item": ssh_item} if ssh_item else {})})
     return out
 

@@ -14,7 +14,7 @@ from unittest import mock  # noqa: E402
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
-from arx.modules import attack, pkgtx, sensors  # noqa: E402
+from arx.modules import attack, containers, pkgtx, sensors  # noqa: E402
 import _fakeproc  # noqa: E402  (pids inventados: su /proc, simulado)
 
 
@@ -47,6 +47,131 @@ class PrivBit(unittest.TestCase):
         self.assertIn("ya no está", got[0]["detail"])
         self.assertEqual(got[0]["fp_key"], "suid_new|binario SUID nuevo: /tmp/evilBinary")   # la del recorrido
         self.assertEqual(attack.technique_ids("suid_new"), ["T1548.001"])
+
+    def test_the_images_a_container_engine_unpacks(self):
+        """Incus 6.0.4 con un almacén de carpeta: unsquashfs pone el set-uid de su, passwd y chfn de cada imagen. A esa
+        carpeta (0100) no llega ninguna cuenta del host; si se abre, cuenta como cualquier otro."""
+        inst = os.path.join(self.d, "incus", "storage-pools", "default", "containers", "web1")
+        binary = os.path.join(inst, "rootfs", "usr", "bin", "chfn")
+        os.makedirs(os.path.dirname(binary))
+        open(binary, "w").close()
+        ev = [event(53, "7ffd0000a000", "9ed", binary, exe="/usr/bin/unsquashfs")]
+        real, uid = os.lstat, os.getuid()
+
+        def rooted(p, *a, **k):
+            st = real(p, *a, **k)
+            return os.stat_result([*st[:4], 0 if st.st_uid == uid else st.st_uid, 0, *st[6:10]])
+        self.addCleanup(os.chmod, inst, 0o755)
+        with mock.patch.object(containers, "STORES", (os.path.join(self.d, "incus"),)), \
+                mock.patch.object(containers.os, "lstat", rooted):
+            os.chmod(inst, 0o700)
+            self.assertEqual(self.read(ev), [])
+            os.chmod(inst, 0o711)
+            self.assertEqual([f["kind"] for f in self.read(ev)], ["suid_new"])
+        with mock.patch.object(containers.os, "lstat", rooted):          # cerrada, pero no es de ningún motor
+            os.chmod(inst, 0o700)
+            self.assertEqual([f["kind"] for f in self.read(ev)], ["suid_new"])
+
+    def pair(self, path, inode=None):
+        """k3s 1.37 con containerd (auditd, arm64): por cada fichero, un fchmod por su descriptor y un fchmodat con su ruta."""
+        st = os.lstat(path)
+        ids = f"inode={inode or st.st_ino} dev={pkgtx._dev(st.st_dev)}"
+        exe = "/var/lib/rancher/k3s/data/0a1b/bin/k3s"
+        return [[line.replace("inode=12 dev=00:1f", ids).replace('name="?"', "name=(null)") for line in ev]
+                for ev in (event(52, "9ed", "0", "?", exe=exe, mode="0104755"),
+                           event(53, "41871e3cdb90", "9ed", path, exe=exe))]
+
+    def test_a_descriptor_takes_the_name_the_next_event_gives(self):
+        store = os.path.join(self.d, "k3s", "agent")
+        ping = os.path.join(store, "snapshots", "47", "fs", "bin", "ping")
+        out = os.path.join(self.d, "ping")
+        os.makedirs(os.path.dirname(ping))
+        for p in (ping, out):
+            open(p, "w").close()
+        os.chmod(store, 0o700)
+        real, uid = os.lstat, os.getuid()
+
+        def rooted(p, *a, **k):
+            st = real(p, *a, **k)
+            return os.stat_result([*st[:4], 0 if st.st_uid == uid else st.st_uid, 0, *st[6:10]])
+
+        def shut(path, memo=None):
+            with mock.patch.object(containers, "STORES", (store,)), mock.patch.object(containers.os, "lstat", rooted):
+                return real_shut(path, memo)
+        real_shut = containers.shut_store
+        with mock.patch.object(containers, "shut_store", shut):
+            nameless, named = self.pair(ping)
+            self.assertEqual(self.read([nameless, named]), [])
+            self.assertEqual([f["item"] for f in self.read([nameless])], ["?"])               # nadie lo nombró
+            self.assertEqual([f["item"] for f in self.read(self.pair(out))], [out])           # fuera del almacén
+            other = self.pair(ping, inode=os.lstat(ping).st_ino + 1)                          # ya no es ese fichero
+            self.assertEqual([f["item"] for f in self.read(other)], ["?"])
+            stranger = [x.replace("pid=4242", "pid=4243") for x in named]                     # lo nombró otro proceso
+            self.assertEqual([f["item"] for f in self.read([nameless, stranger])], ["?"])
+            stranger = [x.replace('/bin/k3s"', '/bin/otro"') for x in named]                  # u otro programa
+            self.assertEqual([f["item"] for f in self.read([nameless, stranger])], ["?"])
+            self.assertEqual(self.sweeps([nameless], [named]), [[], []])     # el último del registro se lee más tarde
+            self.assertEqual(self.sweeps([nameless], [], []), [[], ["?"], []])                # no llega: el siguiente avisa
+            self.assertEqual(self.sweeps([nameless], start=60), [["?"]])                      # uno de hace rato no espera
+            os.link(ping, os.path.join(os.path.dirname(ping), "ping6"))      # los dos nombres, en la misma carpeta
+            self.assertEqual(self.read([nameless, named]), [])
+            os.link(ping, os.path.join(self.d, "otro"))                      # tiene otro nombre, y no se sabe dónde
+            self.assertEqual([f["item"] for f in self.read([nameless, named])], ["?"])
+
+    def test_a_file_of_an_image_that_no_event_names(self):
+        """k3s 1.37 desempaquetando redis: 4 de 40 ficheros solo traían el evento de su descriptor."""
+        store = os.path.join(self.d, "k3s", "agent")
+        layer = os.path.join(store, "snapshots", "91", "fs")
+        su, ping, far = (os.path.join(layer, *x) for x in (("bin", "su"), ("bin", "ping"), ("usr", "sbin", "chkpwd")))
+        out = os.path.join(self.d, "out", "fs", "bin", "mio")
+        for p in (su, ping, far, out):
+            os.makedirs(os.path.dirname(p), exist_ok=True)
+            open(p, "w").close()
+        with mock.patch.object(containers, "shut_store", lambda p, memo=None: p.startswith(store + "/")):
+            pair, lone, deep = self.pair(su), self.pair(ping)[0], self.pair(far)[0]
+            self.assertEqual(self.read([lone, deep, *pair]), [])
+            self.assertEqual(self.sweeps([lone], pair), [[], []])                             # en el barrido de detrás
+            self.assertEqual(self.sweeps([*pair, lone]), [[]])
+            stranger = [x.replace("pid=4242", "pid=4243") for x in lone]                      # otro proceso
+            self.assertEqual([f["item"] for f in self.read([stranger, *pair])], ["?"])
+            outside = self.pair(out)[0]                                                       # no está en la imagen
+            self.assertEqual([f["item"] for f in self.read([outside, *pair])], ["?"])
+            self.assertEqual([f["item"] for f in self.read([outside, *self.pair(out)])], [out])
+            os.link(ping, os.path.join(self.d, "otro"))                                       # tiene otro nombre fuera
+            self.assertEqual([f["item"] for f in self.read([lone, *pair])], ["?"])
+            with mock.patch.object(sensors, "_LAYER_ENTRIES", 1):                             # no dio tiempo: se dice
+                self.assertEqual([f["item"] for f in self.read([deep, *pair])], ["?"])
+
+    def sweeps(self, *reads, start=0.1, every=15):
+        """Lo que dice cada barrido con lo que trae el registro en cada uno. Ninguno se para a esperar."""
+        out, queue = [], {}
+        for n, new in enumerate(reads):
+            clock = mock.Mock(time=lambda n=n: 1765000000.1 + start + n * every, sleep=lambda s: self.fail("espera"))
+            with mock.patch.object(sensors, "_audit_pending", queue), mock.patch.object(sensors, "time", clock), \
+                    mock.patch.object(sensors, "_audit_poll", lambda: queue.setdefault("arx_privbit", []).extend(new)):
+                out.append([f.get("item") for f in sensors.read_privbit_events(known={"suid": set(), "sgid": set()})])
+        return out
+
+    def test_what_comes_before_an_image_is_still_told(self):
+        """Un barrido con un SUID del host y, detrás, los ficheros de una imagen: se miran todos, no los últimos."""
+        host = os.path.join(self.d, "hostfile")
+        open(host, "w").close()
+        noname = [x.replace('name="?"', "name=(null)") for x in event(52, "9ed", "0", "?")]
+        store = os.path.join(self.d, "store") + "/"
+        layer = [event(53, "7ffd0000a000", "9ed", f"{store}{n}") for n in range(25)]
+        with mock.patch.object(containers, "shut_store", lambda p, memo=None: p.startswith(store)):
+            self.assertEqual(self.sweeps([event(53, "7ffd0000a000", "9ed", host), noname], layer), [[host], ["?"]])
+            self.assertEqual(self.sweeps([event(53, "7ffd0000a000", "9ed", host), noname, *layer], layer),
+                             [[host], ["?"]])
+
+    def test_an_avalanche_is_told_whole(self):
+        evs = [event(53, "7ffd0000a000", "5ed", "/tmp/g"), *(event(53, "7ffd0000a000", "9ed", f"/tmp/s{n:02}")
+                                                             for n in range(sensors.MAX_EVENTS + 2))]
+        got = self.read(evs)
+        self.assertEqual(len(got), sensors.MAX_EVENTS + 1)
+        self.assertEqual((got[-1]["kind"], got[-1]["sev"]), ("suid_new", "crit"))
+        self.assertEqual(got[-1]["target"], {"paths": ["/tmp/g", "/tmp/s20", "/tmp/s21"]})
+        self.assertIn("3 ficheros más: /tmp/g, /tmp/s20, /tmp/s21", got[-1]["detail"])
 
     def test_sgid_and_both(self):
         f = os.path.join(self.d, "x")

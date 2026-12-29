@@ -900,7 +900,8 @@ def proposal_text(unit: str, policy: dict, ports, abi: int, shield: str | None =
 
 MEMFD = "/proc/sys/vm/memfd_noexec"
 MEMFD_DROPIN = "/etc/sysctl.d/90-arx-memfd.conf"
-RUNTIMES = ("runc", "crun", "containerd", "dockerd", "podman", "crio", "kubelet", "youki")
+RUNTIMES = ("runc", "crun", "containerd", "dockerd", "podman", "crio", "kubelet", "youki",
+            "incus", "incusd", "lxd", "lxc-start")
 
 
 def memfd_proposal() -> dict | None:

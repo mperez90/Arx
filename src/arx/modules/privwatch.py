@@ -431,8 +431,11 @@ def _ask(sock, times: int = 1) -> None:
 
 def _subscribe():
     import socket
+
+    from arx.modules import cnsilence
     sock = socket.socket(socket.AF_NETLINK, socket.SOCK_DGRAM, NETLINK_CONNECTOR)
     sock.bind((0, CN_IDX_PROC))
+    cnsilence.only_processes(sock)
     _ask(sock)
     for opt in (getattr(socket, "SO_RCVBUFFORCE", 33), socket.SO_RCVBUF):
         try:

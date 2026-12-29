@@ -675,6 +675,8 @@ def _unit_files(unit: str) -> tuple[str | None, list[str]]:
 _ARX_CONFINE_DROPIN = re.compile(r"\A# Arx: confined without outbound network until you decide \(arx accept\)\.\n"
                                  r"\[Service\]\nExecStartPre=-/[\w/.-]+/nft add element inet arx confined[2-6] "
                                  r"'\{ \"[A-Za-z0-9@_.:\\/-]+\" \}'\n\Z")
+_ARX_NFTSET_DROPIN = re.compile(r"\A# Arx: confined without outbound network until you decide \(arx accept\)\.\n"
+                                r"\[Service\]\nNFTSet=cgroup:inet:arx:confined[2-6]\n\Z")
 
 
 def _is_arx_dropin(path: str, text: str) -> bool:
@@ -685,6 +687,8 @@ def _is_arx_dropin(path: str, text: str) -> bool:
         want = profile.dropin_text(str(profile._files_dir() / f"{unit}.nft"))
         # el formato sin «+» lo escribió Arx ≤0.0.8rc2 (B55): sigue siendo de Arx hasta el re-pin
         return text == want or text == want.replace("ExecStartPre=-+", "ExecStartPre=-")
+    if name == "90-arx-nftset.conf":   # el mismo confinamiento con systemd ≥ 254 (response.confinement)
+        return bool(_ARX_NFTSET_DROPIN.match(text))
     return name == "90-arx-confine.conf" and bool(_ARX_CONFINE_DROPIN.match(text))
 
 
@@ -882,12 +886,47 @@ def _from_web_server(pid: int) -> bool:
     return webworkers.serves(response._cgroup_of(pid))
 
 
-def harm_signals(exe: str, pids: list[int], finding: dict, births: dict | None = None) -> list[str]:
+def _engine_update(exe: str, pids: list[int]) -> dict | None:
+    from arx.modules import engineup
+    return engineup.update_of(exe, pids)
+
+
+def _engine_part(exe: str, pids: list[int]) -> dict | None:
+    from arx.modules import engineup
+    return engineup.part_of(exe, pids)
+
+
+def _only_unread(f: dict) -> bool:
+    """¿La única señal es que no dio tiempo a leer el fichero entero? El programa de k3s pasa de 200 MB: de uno con su
+    origen probado eso no dice nada."""
+    hits = [h.get("rule") for h in (f.get("sandbox") or {}).get("hits") or []]
+    return hits == ["analysis-budget"] and f["harm"] == [tr("static analysis flagged it")]
+
+
+def _said_of_update(up: dict) -> str:
+    at = time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime(up["at"]))
+    who = tr("the work window {id} of {account}", id=up["window"], account=up["account"]) if up.get("window") \
+        else tr("the login session of {account}", account=up["account"])
+    return tr("{wrapper} was replaced on {at} from {who}, and the engine took its new program out of it. It keeps its network. "
+              "If this update was yours, accept the new program with the arx accept command of this alert; if not, someone "
+              "is using that account", wrapper=up["wrapper"], at=at, who=who)
+
+
+def _runs_its_unit(pid: int, exe: str) -> bool:
+    from arx.modules import boxpkg
+    try:
+        return bool(boxpkg.runs_its_unit(pid, exe))
+    except (OSError, ValueError):
+        return False
+
+
+def harm_signals(exe: str, pids: list[int], finding: dict, births: dict | None = None, boxed: bool = False) -> list[str]:
     """Lo que hace pensar en daño local, más allá de la red: con cualquiera de estas, se suspende.
 
     `births` ({pid: nacimiento}): los pids de un evento ya pasado (el exec que vio el vigilante). Solo cuenta lo que
     sigue siendo ESE proceso: si el número ya es de otro, lo que diga /proc de él (otro programa, su padre, su cuenta)
     no es del que se juzga (en el runner de la CI, un 4242 vivo de verdad daba «su fichero se borró mientras corre»)."""
+    # `boxed`: corren dentro de un contenedor; esa ruta en el host es otro fichero, o ninguno
     from arx.modules import procsig, response  # perezoso: response importa este módulo
 
     signals = []
@@ -899,9 +938,11 @@ def harm_signals(exe: str, pids: list[int], finding: dict, births: dict | None =
         signals.append(tr("static analysis flagged it"))
     live = [p for p in pids if _exe(p) and (births is None or (births.get(p) is not None
                                                                and procsig.birth_of(p) == births.get(p)))]
-    if any((_exe(p) or "").endswith(" (deleted)") for p in live) or (live and not _exists(exe)):
+    if any((_exe(p) or "").endswith(" (deleted)") for p in live) or (live and not boxed and not _exists(exe)):
         signals.append(tr("its file was deleted while it runs"))
     for p in live:
+        if boxed and _runs_its_unit(p, exe):
+            continue      # el nginx de un contenedor, con la cuenta y el padre de cualquier nginx
         parent = _ppid(p)
         pexe = os.path.basename((_exe(parent) or "").removesuffix(" (deleted)")) if parent else ""
         if _user_of(p) in _NET_USERS or _NET_PARENT_RE.match(pexe) or _from_web_server(p):
@@ -924,6 +965,29 @@ def _listener_pids(proto: str, port: int) -> list[int]:
         if p.get("proto") == proto and local.rsplit(":", 1)[-1] == str(port):
             pids += [int(x) for x in re.findall(r"pid=(\d+)", str(p.get("process", "")))]
     return list(dict.fromkeys(pids))
+
+
+def _enrich_boxed(f: dict, exe: str, found: list) -> dict:
+    """Un programa nuevo que solo corre dentro de contenedores de sistema: se dice en cuál y se juzga por lo que hace (el
+    fichero de esa ruta en el host es otro). Lo que se pueda contener, por proceso."""
+    from arx.modules import containers
+    boxes = {b["id"]: b for _p, _b, b in found}
+    label = containers.labelled(next(iter(boxes.values())))
+    f["container"] = label
+    more = f" (+{len(boxes) - 1})" if len(boxes) > 1 else ""
+    f["detail"] = tr("{detail} · container {container}", detail=f.get("detail", ""),
+                     container=containers.describe(label) + more)
+    births = {str(p): born for p, born, _box in found}
+    f["target"] = {**(f.get("target") or {}), "pids": [p for p, _b, _box in found], "births": births}
+    reason = tr("it runs inside a container with a system of its own: its packages are not this host's")
+    f["provenance"] = {"verified": False, "reason": reason}
+    f["harm"] = harm_signals(exe, [p for p, _b, _box in found], f, {p: b for p, b, _box in found}, boxed=True)
+    if f["harm"]:
+        f["sev"] = "high"
+    elif f.get("sev") == "low":
+        f["sev"] = "med"
+    f["why"] = f"{f.get('why', '')} · " + ("; ".join(f["harm"]) or reason)
+    return f
 
 
 def enrich(finding: dict) -> dict:
@@ -974,14 +1038,27 @@ def enrich(finding: dict) -> dict:
             return f
         from arx.modules import response
         pids = [p for p in response._pids_for_exe(exe) if p > 1 and p != os.getpid()]
-        from arx.modules import exeid
+        from arx.modules import containers, exeid, sensors
+        # el que se vio pudo ser del host y haber salido ya: solo es del contenedor si la pasada no lo vio en el host
+        if not pids and sensors.only_in_systems(exe) and (found := containers.in_systems(exe)):
+            return _enrich_boxed(f, exe, found)
         odd = next((p for p in pids if exeid.another(p, exe)), None)   # uno que corre otra cosa con esa ruta
         prov = verify_file(exe) if odd is None else exeid.verify(odd, exe)
         f["provenance"] = prov
         if prov["verified"]:
             return f
         f["harm"] = harm_signals(exe, pids, f)
-        if f["harm"]:
+        plain = not f["harm"] or _only_unread(f)
+        up = _engine_update(exe, pids) if plain else None
+        part = _engine_part(exe, pids) if plain and not up else None
+        if up:
+            f["harm"], f["engine_update"], f["sev"] = [], up, "high"
+            f["detail"] = tr("the engine of this node, {unit}, was updated and now runs a new program: {exe}. Programs that "
+                             "came with it: {n}", unit=up["unit"], exe=exe, n=len(up["parts"]))
+            f["why"] = _said_of_update(up)
+        elif part:
+            f["harm"], f["engine_part"], f["why"] = [], part["exe"], _said_of_update(part)
+        elif f["harm"]:
             f["sev"] = "high"
             f["why"] = f"{f.get('why', '')} · " + "; ".join(f["harm"])
         elif f.get("sev") == "low":

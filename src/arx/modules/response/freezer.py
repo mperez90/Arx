@@ -159,6 +159,52 @@ def _cgroup_frozen(path: str) -> bool:
         return False
 
 
+_TRANSIENT_DIR = "/run/systemd/transient"
+_HOLD_DIRS = ("/etc/systemd/system.control", "/run/systemd/system.control", "/etc/systemd/system", "/run/systemd/system",
+              "/usr/local/lib/systemd/system", "/usr/lib/systemd/system", "/lib/systemd/system")
+_HOLD_KEYS = frozenset({"Description", "Slice", "Delegate", "RemainAfterExit", "SuccessExitStatus", "ExecStart"})
+
+
+def _hold_uid(st: os.stat_result) -> int:
+    return st.st_uid
+
+
+def hold_is_ours() -> bool:
+    """¿El arxhold.service que hay es la zona de retención que crea Arx? Por lo que es, no por su nombre: su cgroup está en
+    el sitio de la zona, su unidad es la transitoria de root, solo lleva lo que Arx le pone y no arranca más que el
+    guardián, y nadie ha puesto encima un fichero o un añadido con ese nombre. No la crea."""
+    import shlex
+    path = confinement._confine_root() + _HOLD_UNIT
+    try:
+        if _hold_uid(os.stat(f"{_cgfs()}/{path}/cgroup.procs")) != 0:
+            return False
+        with open(f"{_TRANSIENT_DIR}/{_HOLD_UNIT}", encoding="utf-8", errors="replace", newline="\n") as f:
+            st = os.fstat(f.fileno())
+            lines = f.read(65536).split("\n")
+    except OSError:
+        return False
+    if _hold_uid(st) != 0 or st.st_mode & 0o022 or os.path.lexists(f"{_TRANSIENT_DIR}/{_HOLD_UNIT}.d") or \
+            any(os.path.lexists(f"{d}/{_HOLD_UNIT}{tail}") for d in _HOLD_DIRS for tail in ("", ".d")):
+        return False
+    starts = []
+    for line in (ln.strip() for ln in lines):
+        if not line or line[0] in "#;[":
+            continue
+        key, _, value = line.partition("=")
+        if key not in _HOLD_KEYS:
+            return False
+        if key == "ExecStart" and value:
+            starts.append(value)
+    if len(starts) != 1:
+        return False
+    try:
+        argv = shlex.split(starts[0])
+    except ValueError:
+        return False
+    sleep = runcmd.tool("sleep")
+    return bool(sleep) and len(argv) in (2, 3) and argv[0].lstrip("@:+-!|") == sleep and argv[-1] == "infinity"
+
+
 def _hold_area() -> str | None:
     """La zona de retención (`<raíz>/arxconfine.slice/arxhold.service`, delegada a root), creándola si no está. None si
     aquí no se puede.

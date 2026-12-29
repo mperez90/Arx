@@ -26,9 +26,10 @@ from arx import config
 from arx.i18n import tr
 from arx.redact import printable
 
-PASS = 1                    # si una versión mira más cosas, sube, y la pasada se repite una vez
+PASS = 2                    # si una versión mira más cosas, sube, y la pasada se repite una vez
 SET = KIND = "past_root"
 SHOWN = 6                   # programas que se nombran en el aviso; la lista entera, en `arx learn --status`
+ALONGSIDE_MAX = 500         # programas junto a los de un motor: k3s trae unas decenas; con más, no se da ninguno por visto
 WRITABLE = ("/tmp/", "/var/tmp/", "/dev/shm/", "/run/user/")
 
 _SHELL_RE = re.compile(r"^(?:bash|sh|dash|zsh|ksh|busybox)$")
@@ -300,16 +301,94 @@ def _risen(found: dict, roots: dict) -> None:
              exe=e["exe"])
 
 
+def _uid(st: os.stat_result) -> int:
+    return st.st_uid
+
+
+def _stamp(st: os.stat_result) -> str:
+    """El fichero, sin su número de dispositivo: en btrfs y zfs cambia al reiniciar sin que nadie lo toque."""
+    return f"{st.st_ino}:{st.st_size}:{st.st_mode}:{st.st_uid}:{st.st_mtime_ns}:{st.st_ctime_ns}"
+
+
+def _alongside(items: list[dict], before: float | None = None) -> dict[str, str]:
+    """{ruta: firma} de los programas que ya estaban junto a los de un motor de contenedores en marcha que trae su propio
+    árbol (k3s, rke2): los llama cuando le hacen falta (pigz, al bajar una imagen), y la pasada solo ve lo que corre en
+    ese instante. La carpeta y todo lo que hay por encima son de root y nadie más las escribe. `before`: cuándo se hizo
+    una pasada anterior; lo que llegó o cambió después de ella ya se avisó por su cuenta y no se da por venido con el motor."""
+    from arx.modules import kshield
+    engine = kshield.engine_owned([e["exe"] for e in items if e["state"] == "unpackaged" and e["name"] == e["exe"]])
+    out: dict[str, str] = {}
+    for d in sorted({os.path.dirname(p) for p in engine}):
+        try:
+            with os.scandir(d) as it:
+                for x in it:
+                    if not x.is_file(follow_symlinks=False):
+                        continue
+                    st = x.stat(follow_symlinks=False)
+                    if st.st_mode & 0o111 and _uid(st) == 0 and not st.st_mode & 0o022 and x.path not in engine \
+                            and (before is None or st.st_ctime <= before):
+                        out[x.path] = _stamp(st)
+        except OSError:
+            continue
+        if len(out) > ALONGSIDE_MAX:
+            return {}
+    return out
+
+
+def came_with_engine(paths) -> set[str]:
+    """De esas rutas, las de los programas que la pasada vio junto a los de un motor y siguen siendo el mismo fichero, sin
+    tocar: lo que se ponga o se cambie después no está. Van en el aviso de su motor, no en uno propio."""
+    paths = list(paths)
+    st, had = load() if paths else {}, {}
+    for key in ("alongside", "updated"):
+        had.update(st[key] if isinstance(st.get(key), dict) else {})
+    out: set[str] = set()
+    for p in paths:
+        if p in had:
+            try:
+                if _stamp(os.lstat(p)) == had[p]:
+                    out.add(p)
+            except OSError:
+                continue
+    return out
+
+
+def accept_with_engine(idents: dict[str, list[int]]) -> None:
+    """Los programas que vinieron con la versión nueva del motor que alguien acaba de aceptar: valen mientras sean ese mismo
+    fichero. Los de versiones que ya no están se olvidan."""
+    from arx.modules import engineup
+    new = {}
+    for p, ident in idents.items():
+        try:
+            stamp = _stamp(os.lstat(p))
+        except OSError:
+            continue
+        if engineup.ident_of(p) == ident:      # después de la firma: lo que cambie entre medias no vale
+            new[p] = stamp
+    with config.locked("rootpast"):
+        st = load()
+        had = st.get("updated") if isinstance(st.get("updated"), dict) else {}
+        st["updated"] = {p: s for p, s in had.items() if os.path.lexists(p)} | new
+        config.write_json(_path(), st)
+
+
 def first_look() -> dict:
-    """La pasada, una vez: guarda lo que encontró (sin lo que una persona ya aceptó) y lo devuelve."""
+    """La pasada, una vez: guarda lo que encontró (sin volver a preguntar por lo que una persona ya aceptó) y lo devuelve."""
     from arx.modules import baseline
     got = look()
     known = ((baseline.load() or {}).get("sets") or {}).get(SET) or {}
+    was = load()
+    before = was.get("at") if was.get("pass") else None
+    beside = _alongside(got["items"], before if isinstance(before, (int, float)) else None)
+    for e in got["items"]:
+        if n := sum(os.path.dirname(p) == os.path.dirname(e["exe"]) for p in beside):
+            e["alongside"] = n
     with config.locked("rootpast"):
-        old = {e["name"] for e in load().get("items") or [] if e.get("accepted")}
-        items = [e for e in got["items"] if e["name"] not in known and e["name"] not in old]
+        kept = [e for e in load().get("items") or [] if e.get("accepted")]
+        old = {e["name"] for e in kept}
+        items = [e for e in got["items"] if e["name"] not in known and e["name"] not in old] + kept
         st = {"pass": PASS, "at": time.time(), "ima": got["ima"], "seen": got["seen"], "unproven": got["unproven"],
-              "items": items, "told": {}}
+              "items": items, "told": {}, "alongside": beside, "updated": load().get("updated") or {}}
         config.write_json(_path(), st)
     return st
 
@@ -370,8 +449,9 @@ def line(e: dict) -> str:
     since = time.strftime("%Y-%m-%d %H:%M", time.localtime(e["since"])) if e.get("since") else "?"
     where = tr("service {unit}", unit=e["unit"]) if e.get("unit") else \
         tr("started by {parent}", parent=(e.get("chain") or ["?"])[0] or "?")
+    more = tr("; other programs that came in its folder: {n}", n=e["alongside"]) if e.get("alongside") else ""
     return printable(tr("{name}: {why} (running since {since}, {where}, pid {pid})", name=e["name"], why=_why(e),
-                        since=since, where=where, pid=(e.get("pids") or ["?"])[0]))
+                        since=since, where=where, pid=(e.get("pids") or ["?"])[0]) + more)
 
 
 def _item(items: list[dict]) -> str:

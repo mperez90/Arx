@@ -1408,6 +1408,7 @@ class WhoTouchesTheTreeByItsPath(unittest.TestCase):
         ("modules/landlock.py", "_unit_pids"): COPY,
         ("modules/lastknown.py", "session_gids"): COPY,
         ("modules/life.py", "memory_kills"): COPY,
+        ("modules/mac.py", "<module>"): CONST,
         ("modules/maintenance.py", "<module>"): CONST,
         ("modules/maintenance.py", "MaintenanceProcess._reap"): COPY,
         ("modules/maintenance.py", "_kill_cgroup"): COPY,

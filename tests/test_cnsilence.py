@@ -614,5 +614,99 @@ class Here(unittest.TestCase):
         self.assertIs(cnsilence.threading, threading)
 
 
+def run_filter(prog, data):
+    """Lo que hace el núcleo con un filtro clásico: cuántos bytes deja pasar de ese aviso (0: lo descarta)."""
+    ins = [struct.unpack_from("=HBBI", prog, i) for i in range(0, len(prog), 8)]
+    a = x = pc = 0
+    while True:
+        code, jt, jf, k = ins[pc]
+        pc += 1
+        if code == 0x20:
+            if k + 4 > len(data):
+                return 0
+            a = struct.unpack_from("!I", data, k)[0]
+        elif code == 0x80:
+            a = len(data)
+        elif code == 0x07:
+            x = a
+        elif code in (0x15, 0x1D):
+            pc += jt if a == (k if code == 0x15 else x) else jf
+        elif code == 0x06:
+            return k
+        else:
+            raise AssertionError(hex(code))
+
+
+def notice(what, *data):
+    body = struct.pack("=IIIIHH", 1, 1, 7, 0, 40, 0) + struct.pack("=IIQ", what, 0, 5) + struct.pack("=6I", *data, *[0] * (6 - len(data)))
+    return struct.pack("=IHHII", 16 + len(body), 3, 0, 0, 0) + body
+
+
+class OnlyProcesses(unittest.TestCase):
+    ME = 700
+
+    def passes(self, data):
+        return run_filter(cnsilence.processes_filter(self.ME), data) != 0
+
+    def test_the_threads_of_others_do_not_arrive(self):
+        self.assertFalse(self.passes(notice(0x1, 50, 50, 61, 60)))
+        self.assertFalse(self.passes(notice(0x80000000, 61, 60, 0, 17)))
+
+    def test_every_process_arrives(self):
+        self.assertTrue(self.passes(notice(0x1, 50, 50, 60, 60)))
+        self.assertTrue(self.passes(notice(0x80000000, 60, 60, 0, 17)))
+
+    def test_the_thread_a_reader_tests_itself_with_arrives(self):
+        self.assertTrue(self.passes(notice(0x1, self.ME, self.ME, 701, self.ME)))
+
+    def test_every_other_kind_arrives_also_from_a_thread(self):
+        for what in (0x0, 0x2, 0x4, 0x40, 0x80, 0x100, 0x200, 0x40000000, 0x3, 0x80000001, 0x1000000):
+            with self.subTest(what=hex(what)):
+                self.assertTrue(self.passes(notice(what, 61, 60, 61, 60)))
+
+    def test_what_is_not_one_plain_notice_arrives(self):
+        thread = notice(0x1, 50, 50, 61, 60)
+        for data in (thread + notice(0x1, 50, 50, 60, 60), thread + b"\0" * 4, thread[:-4], b"", thread[:20],
+                     struct.pack("=I", 72) + thread[4:], thread[:16] + struct.pack("=I", 2) + thread[20:],
+                     thread[:20] + struct.pack("=I", 2) + thread[24:]):
+            self.assertTrue(self.passes(data))
+
+    def test_a_kernel_that_refuses_it_tells_everything(self):
+        asked = []
+
+        class S:
+            def setsockopt(self, *a):
+                asked.append(a)
+                raise OSError(errno.EINVAL, "no")
+        with mock.patch.object(cnsilence, "_told_here", lambda: True):
+            self.assertFalse(cnsilence.only_processes(S()))
+            self.assertFalse(cnsilence.only_processes(object()))
+        self.assertEqual(asked[0][1], 26)
+
+    def test_both_readers_put_it_before_asking(self):
+        for mod in (execwatch, privwatch):
+            order = []
+
+            class S:
+                def bind(self, _a):
+                    order.append("bind")
+
+                def getsockname(self):
+                    return (9, 1)
+
+                def setsockopt(self, _l, opt, _v):
+                    order.append(opt)
+
+                def getsockopt(self, *_a):
+                    return 1
+
+                def send(self, _m):
+                    order.append("ask")
+            with mock.patch("socket.socket", lambda *_a: S()), mock.patch("socket.AF_NETLINK", 16, create=True), \
+                    mock.patch.object(cnsilence, "_told_here", lambda: True):
+                mod._subscribe()
+            self.assertEqual(order[:3], ["bind", 26, "ask"], mod.__name__)
+
+
 if __name__ == "__main__":
     unittest.main()

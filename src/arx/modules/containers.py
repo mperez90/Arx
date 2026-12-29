@@ -20,6 +20,7 @@ import json
 import errno
 import os
 import re
+import stat
 
 from arx import redact
 from arx.memo import UNKNOWN, Memo
@@ -43,12 +44,48 @@ _BOX_RES = (
     ("podman", re.compile(r"(?:^|/)libpod-([0-9a-f]{64})(?:\.scope)?(?=/|$)")),
     ("containerd", re.compile(r"(?:^|/)cri-containerd-([0-9a-f]{64})\.scope(?=/|$)")),
     ("crio", re.compile(r"(?:^|/)crio-([0-9a-f]{64})(?:\.scope)?(?=/|$)")),
+    # un pod sin cgroup propio (creado con crictl, sin kubelet): CRI-O no le dice a su runtime dónde ponerlo, y el runtime
+    # le da un scope con su propio nombre y el id
+    ("crio", re.compile(r"(?:^|/)(?:crun|runc)-([0-9a-f]{64})\.scope(?=/|$)")),
     ("nerdctl", re.compile(r"(?:^|/)nerdctl-([0-9a-f]{64})\.scope(?=/|$)")),
     ("kubepods", re.compile(r"(?:^|/)kubepods[a-z/._-]*?/pod[0-9a-f_-]{8,}(?:\.slice)?/([0-9a-f]{64})(?=/|$)")),
     ("lxc", re.compile(r"(?:^|/)lxc\.payload\.([A-Za-z0-9_.-]{1,64})(?=/|$)")),
     ("nspawn", re.compile(r"(?:^|/)machine-(?!qemu)([A-Za-z0-9_.\\-]{1,64})\.scope(?=/|$)")),
 )
+# dónde guarda cada motor las imágenes y las raíces de sus contenedores
+STORES = ("/var/lib/docker", "/var/lib/containerd", "/var/lib/containers", "/var/lib/incus", "/var/lib/lxd", "/var/lib/lxc",
+          "/var/snap/lxd/common/lxd", "/var/lib/rancher/k3s/agent/containerd", "/var/lib/rancher/rke2/agent/containerd")
+
+
+def shut_store(path: str, memo: dict | None = None) -> bool:
+    """¿Es un fichero del almacén de un motor de contenedores al que ninguna cuenta del host llega? Lo dicen las carpetas
+    que hay por encima, no la ruta: alguna solo la atraviesan root o el usuario de un contenedor. Un set-uid ahí es de
+    la imagen (su, passwd) y en el host no lo puede ejecutar nadie. `memo`: carpetas ya miradas en esta pasada."""
+    store = next((s for s in STORES if path.startswith(s + "/")), None)
+    if store is None or "/../" in path:
+        return False
+    memo = {} if memo is None else memo
+    d = os.path.dirname(path)
+    while len(d) >= len(store):
+        if d not in memo:
+            try:
+                st = os.lstat(d)
+                memo[d] = stat.S_ISDIR(st.st_mode) and not st.st_mode & 0o001 and \
+                    (st.st_gid == 0 or not st.st_mode & 0o010) and (st.st_uid == 0 or st.st_uid >= 1 << 16)
+            except OSError:
+                memo[d] = False
+        if memo[d]:
+            return True
+        d = os.path.dirname(d)
+    return False
+
+
 SYSTEM_CONTAINERS = ("lxc", "nspawn")  # un sistema entero dentro: sin base por imagen; Arx corre dentro mejor
+
+
+def _crio_has(cid: str) -> bool:
+    """¿Está ese contenedor en el almacén de CRI-O? Un scope «runc-<id>» lo crea runc para cualquiera que lo llame."""
+    return stored({"runtime": "crio", "id": cid}) is not None
 
 
 def identify(cgroup: str) -> dict | None:
@@ -67,6 +104,8 @@ def identify(cgroup: str) -> dict | None:
             m = rx.search(path, start)
             if m:
                 cid = next(g for g in m.groups() if g)
+                if runtime == "crio" and m.group(0).lstrip("/").startswith("runc-") and not _crio_has(cid):
+                    continue
                 if runtime == "lxc" and (instance(cid) or {}).get("app"):
                     runtime = "incus"          # una imagen de aplicación (OCI) en Incus: no es un sistema entero
                 return {"runtime": runtime, "id": cid,
@@ -400,6 +439,43 @@ def volume_of(pid: int, box: dict, path: str) -> str | None:
 def of_process(pid: int) -> dict | None:
     """El contenedor de un proceso cualquiera (no solo de uno que escucha), o None si corre en el host."""
     return verify(pid, identify(_cgroup(pid)))
+
+
+def labelled(box: dict) -> dict:
+    """{id, name, image, runtime}: cómo se nombra ese contenedor en un aviso (describe). En Kubernetes, por su carga."""
+    cid = str(box.get("id") or "")
+    name = pod_of(box.get("cgroup") or "")
+    if not name and box.get("runtime") == "docker":
+        name = (_summary(cid) or {}).get("name")
+    elif not name and (rec := stored(box)):
+        name = next((n for n in rec.get("names") or () if isinstance(n, str) and n), None)
+    return {"id": cid, "name": name or (cid if box.get("runtime") in SYSTEM_CONTAINERS else cid[:12]), "image": image_name(box),
+            "runtime": box.get("runtime")}
+
+
+def in_systems(exe: str) -> list[tuple[int, int, dict]]:
+    """[(pid, nacimiento, contenedor)] de lo que corre ese programa dentro de un contenedor de sistema (LXC, nspawn)."""
+    from arx.modules import sweepcache
+    return list((sweepcache.memo(("in_systems",), _in_systems_now) or {}).get(exe, ()))
+
+
+def _in_systems_now() -> dict[str, list[tuple[int, int, dict]]]:
+    """Lo mismo de todos los programas, en un solo recorrido."""
+    from arx.modules import procsig
+    out: dict[str, list[tuple[int, int, dict]]] = {}
+    try:
+        pids = [int(p) for p in os.listdir("/proc") if p.isdigit()]
+    except OSError:
+        return out
+    for pid in pids:
+        born = procsig.birth_of(pid)
+        box = identify(_cgroup(pid)) if born is not None else None
+        if not box or box.get("runtime") not in SYSTEM_CONTAINERS:
+            continue
+        exe, box = procsig.exe_of(pid), verify(pid, box)
+        if exe and box and box.get("runtime") in SYSTEM_CONTAINERS and procsig.birth_of(pid) == born:
+            out.setdefault(exe, []).append((pid, born, box))
+    return out
 
 
 def _read(path: str, limit: int = 65536) -> str | None:
@@ -808,21 +884,29 @@ def pod_uid(cgroup: str) -> str | None:
     return m.group(1).replace("_", "-") if m else None
 
 
+def _pods_now(logs: str) -> dict[str, str] | None:
+    """{uid: «espacio/carga»} de los pods que tienen su carpeta en `logs`."""
+    out: dict[str, str] = {}
+    try:
+        for d in os.listdir(logs)[:4096]:
+            ns, _, rest = d.partition("_")
+            pod, _, uid = rest.rpartition("_")
+            if uid and ns and pod:
+                m = _WORKLOAD_RE.match(pod)
+                out.setdefault(uid, f"{ns}/{m.group('w') if m else pod}")
+    except OSError:
+        return None
+    return out
+
+
 def pod_of(cgroup: str, logs: str = PODS_LOG) -> str | None:
     """«espacio/carga» del pod de una ruta de cgroup de Kubernetes, estable entre reinicios (sin el sufijo aleatorio
     del ReplicaSet, del DaemonSet o el ordinal del StatefulSet), de /var/log/pods/<espacio>_<pod>_<uid>. «qos:…» si solo
     se ve la clase (un cgroup de nivel 2 de un pod Burstable o BestEffort); None si no es de Kubernetes."""
     uid = pod_uid(cgroup)
     if uid:
-        try:
-            for d in os.listdir(logs)[:4096]:
-                ns, _, rest = d.partition("_")
-                pod, _, puid = rest.rpartition("_")
-                if puid == uid and ns and pod:
-                    m = _WORKLOAD_RE.match(pod)
-                    return f"{ns}/{m.group('w') if m else pod}"
-        except OSError:
-            pass
-        return f"pod-{uid[:8]}"
+        from arx.modules import sweepcache
+        names = sweepcache.memo(("pods", logs), lambda: _pods_now(logs)) or {}
+        return names.get(uid) or f"pod-{uid[:8]}"
     m = _QOS_RE.search(str(cgroup or ""))
     return f"qos:{m.group(1)}" if m else None

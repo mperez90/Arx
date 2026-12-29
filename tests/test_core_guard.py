@@ -172,6 +172,18 @@ class SuidDiffTests(unittest.TestCase):
         self.assertEqual(scope, ["/", "/srv"])  # el que no respondió no entra: ni se adopta ni se acusa
         self.assertEqual(binaries, ["/srv/app/helper", "/usr/bin/sudo"])
 
+    def test_the_suid_walk_leaves_out_the_images_nobody_on_the_host_reaches(self):
+        from arx.modules import containers
+        store = "/var/lib/incus/storage-pools/default/containers/web1/rootfs/usr/bin/"
+        self.rc._suid_cache.clear()
+        self.addCleanup(self.rc._suid_cache.clear)
+        with mock.patch.object(self.rc, "suid_scope", lambda: ["/"]), \
+                mock.patch.object(containers, "shut_store", lambda p, memo=None: p.startswith(store)), \
+                mock.patch.object(self.rc, "_run", lambda argv, timeout=10: "".join(
+                    f"{m}\t{p}\0" for m, p in (("4755", "/usr/bin/su"), ("4755", store + "su"), ("2755", store + "chage")))):
+            self.assertEqual(self.rc.suid_scan(), (["/"], ["/usr/bin/su"]))
+        self.assertEqual(self.rc.last_sgid(), [])
+
     def _sealed(self, known, scope=None):
         b = self.b.new_baseline()
         b["meta"]["sealed"] = True

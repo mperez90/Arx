@@ -151,6 +151,16 @@ class RealBlocks(Isolated):
         self.assertFalse(os.path.exists(p), out)
         self.assertIn("cuarentena", out)
 
+    def test_the_path_of_a_program_that_ended_in_its_container_is_not_the_hosts(self):
+        p = self.sparse("opt/app/tool", b"\x7fELF" + b"A" * 400, 4096)
+        for f in ({"container": {"name": "web1"}, "target": {"exe": p, "pids": []}},
+                  {"target": {"exe": p, "pids": [], "container": {"name": "web1"}}}):
+            out = response._kill_and_quarantine({"kind": "executables", **f})
+            self.assertTrue(os.path.exists(p), out)
+            self.assertIn("dentro del contenedor", out)
+            self.assertNotIn("no se pudo", out)
+        self.assertEqual(response.list_quarantine(), [])
+
     def test_what_really_does_not_fit_is_neutralized_reversibly_never_left_alive(self):
         self.cfg(max_file_mb=1)
         p = self.file("tmp/.x/big", b"\x7fELF" + os.urandom(2 << 20), 0o755)

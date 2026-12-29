@@ -403,6 +403,32 @@ class Story(StoryBase):
         self.port = ("no", {})
         self.assertEqual([f["kind"] for f in self.sweep(self.listen())], ["listen_ports"])
 
+    def test_what_arx_adds_to_a_unit_does_not_change_whose_it_is(self):
+        """crio.service confinado y vuelto a arrancar: el añadido es de Arx, y su puerto local sigue siendo el de siempre."""
+        from arx.modules import integrity
+        from arx.modules.response import confinement
+        unit = "redis-server.service"
+        real, written, owner = os.lstat, {}, [0]
+        self.patch(os, "lstat", lambda p, **kw: os.stat_result((*(st := real(p, **kw))[:4], owner[0], *st[5:])))
+        self.patch(confinement, "_SYSTEMD_DIR", self.tmp.name)
+        self.patch(confinement.runcmd, "run", lambda *a, **kw: None)
+        self.patch(integrity, "place_own", lambda path, text: (Path(path).write_text(text), written.update({path: text})))
+        for new in (True, False):
+            with mock.patch.object(confinement, "_systemd_nftset", lambda new=new: new):
+                confinement._pin_confinement(unit, "system.slice/" + unit, "confined2")
+        self.assertEqual(len(written), 2)
+        for path, text in written.items():
+            self.strict[path] = "no"      # no es de ningún paquete
+            os.chmod(path, 0o644)
+            self.patch(guard, "_unit_files", lambda u, path=path: ("/usr/lib/systemd/system/" + u, [path]))
+            self.assertEqual(pkgstory._unit(unit, {"redis-server"}), "ok", path)
+            owner[0] = 1000
+            self.assertEqual(pkgstory._unit(unit, {"redis-server"}), "no", path)
+            owner[0] = 0
+            for other in (text + "ExecStart=/opt/x\n", text.replace("# Arx", "# arx"), "[Service]\nExecStart=/opt/x\n"):
+                Path(path).write_text(other)
+                self.assertEqual(pkgstory._unit(unit, {"redis-server"}), "no", other)
+
     def test_a_known_port_that_changes_hands(self):
         self.sweep(self.listen())
         self.port = ("ok", {"exes": ["/usr/bin/other"], "units": ["redis-server.service"]})

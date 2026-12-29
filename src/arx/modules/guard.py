@@ -2048,6 +2048,8 @@ def sweep(base: dict, enforce: bool = False, include_suid: bool = True,
                                for f in findings])
     finally:
         provenance.set_batch_logins(())
+    from arx.modules import engineup
+    findings = _quietly(lambda: engineup.one_alert(findings), findings)
     findings.sort(key=lambda f: _SEV_RANK.get(f["sev"], 9))
     _last_signals[0] = findings   # la historia de una intrusión los mira todos (también un acceso mientras se aprende)
     if learning:
@@ -2257,7 +2259,7 @@ def _sensor_counters() -> dict[str, int]:
     cap = p.get("capture") or {}
     return {"netlink_lost": int(p.get("lost") or 0), "exec_overflow": int(cap.get("overflow") or 0),
             "exec_dropped": int(cap.get("dropped") or 0), "file_overflow": int(filewatch.status().get("overflow") or 0),
-            "origin_lost": int((origin.status() or {}).get("lost") or 0),
+            "origin_lost": int((origin.status() or {}).get("lost") or 0), "audit_overflow": sensors.audit_dropped(),
             "author_overflow": sum(authorwatch.status()[k] for k in ("overflow", "dropped"))}
 
 

@@ -101,8 +101,13 @@ def parts_of(finding: dict) -> dict:
     exe = t.get("exe") or (finding.get("item") if kind in ("executables", "processes") else None)
     if isinstance(exe, str) and exe:
         parts["exe"] = exe
-        parts["exe_sha256"] = content_hash(exe if exe.startswith("/") and not t.get("container") else None,
-                                           _pids(t))
+        # 0.1.3 (B57): en un contenedor de sistema (Incus, LXC) la ruta es la de dentro, y el contenedor va en el hallazgo:
+        # el mismo programa en dos contenedores son dos decisiones
+        said = finding.get("container") if kind in ("executables", "processes") and not t.get("container") else None
+        if isinstance(said, dict) and said.get("name"):
+            parts["box"] = str(said["name"])
+        inside = t.get("container") or parts.get("box")
+        parts["exe_sha256"] = content_hash(exe if exe.startswith("/") and not inside else None, _pids(t))
     if (unit := _unit(t)):
         parts["unit"] = unit
     box = t.get("container") if isinstance(t.get("container"), dict) else None

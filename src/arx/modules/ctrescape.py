@@ -986,7 +986,7 @@ def sweep(learning: bool, sets: dict, proc: str = PROC, procs=None, peers=None, 
             # verificación final (N3): un escape, aun sin drift, no se aprende en silencio (alto, sin congelar: se acepta
             # con arx accept si es un driver de almacenamiento o de red)
             what = {"mnt": tr("mount namespace"), "root": tr("root directory"),
-                    "cgroup": tr("host's cgroups (it moved itself out of the container)"),
+                    "cgroup": tr("cgroups (it moved itself out of the container)"),
                     "helper": tr("kernel helper (release_agent)"),
                     "lineage": tr("root and namespaces (the kernel tracked it from inside the container)"),
                     "lineage_root": tr("root filesystem (it mounted the host's disk from inside the container)"),

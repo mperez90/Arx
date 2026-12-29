@@ -20,6 +20,11 @@ from arx.modules.response import (_base, accounts_lock, actors, actuators, block
 _decision = threading.local()
 
 
+def _only_unread(finding: dict) -> bool:
+    from arx.modules import provenance  # perezoso: provenance importa este módulo
+    return provenance._only_unread(finding)
+
+
 def _decision_now():
     return getattr(_decision, "now", None)
 
@@ -324,6 +329,10 @@ def _handle(finding: dict, enforce: bool = False, authorized: bool = False,
             entry["recheck_tx"] = now.timestamp()
         if act:
             entry["act"] = act
+        if isinstance(finding.get("engine_update"), dict):
+            entry["engine_update"] = finding["engine_update"]
+        if finding.get("harm") and not _only_unread(finding):   # se queda aunque el barrido siguiente ya no lo vea
+            entry["harm"] = finding["harm"]
         revised = bool(burst) and not outcome["new"]
         if revised:  # el mismo incidente con el estado más reciente (lo nuevo ya lo trae `entry`)
             entry["detail"] = finding.get("detail")
@@ -335,6 +344,8 @@ def _handle(finding: dict, enforce: bool = False, authorized: bool = False,
         reason = policy.protected_reason(finding, cfg) if tier == 1 else None
         if tier == 0:
             status = tr("observed and logged")
+            if finding.get("engine_update") and finding.get("set"):
+                status += tr(" · if legitimate:  arx accept {fp}", fp=fp)
         elif tier == 1 and reason:
             outcome["tier"] = 0
             status = tr("protected ({reason}): observed only", reason=reason)

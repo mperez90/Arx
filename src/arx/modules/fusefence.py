@@ -711,7 +711,7 @@ def safe_open(path: str, flags: int = os.O_RDONLY, follow: bool = True) -> int |
             return fd
     top, pid, rest = inside or ("/", None, path)
     got = resolve(top, rest.rstrip("/"), pid=pid, follow=follow)
-    return None if got is None else _reopen(got[0], flags, pid)
+    return None if got is None else open_resolved(got[0], flags, pid)
 
 
 def resolve(top: str, name: str, start: str | None = None, pid: int | None = None, follow: bool = True):
@@ -730,6 +730,7 @@ def resolve(top: str, name: str, start: str | None = None, pid: int | None = Non
         real: list[str] | None = None if relative else []
         if fd_risky(root, pid) or (relative and fd_risky(here, pid)):
             return _no("risky")       # buscar un nombre dentro de una carpeta ya es preguntar a su demonio
+        base = mnt_id(root)            # `root` sigue abierto hasta el final: ese número no puede pasar a otro montaje
         parts, links = name.split("/"), 0
         while True:
             if not parts:
@@ -739,7 +740,7 @@ def resolve(top: str, name: str, start: str | None = None, pid: int | None = Non
             if part in ("", ".") or (part == ".." and _same_dir(here, root)):
                 continue
             _step(here, pid)
-            fd, st, to = look(part, here, pid)
+            fd, st, to = look(part, here, pid, base)
             if to is not None:
                 links += 1
                 if not to or links > MAX_LINKS or (not parts and not follow):
@@ -781,8 +782,16 @@ def _same_dir(a: int, b: int) -> bool:
     return (x.st_dev, x.st_ino) == (y.st_dev, y.st_ino)
 
 
-def look(name: str, dfd: int, pid: int | None = None):
-    """(descriptor O_PATH o None, stat, a dónde apunta si es un enlace) de lo que hay en esa carpeta, sin seguirlo."""
+def _same_mount(fd: int, dfd: int, base: int) -> bool:
+    """¿Está `fd` en el montaje de la raíz (`base`) o en el de la carpeta de la que sale? Los dos están abiertos y mirados."""
+    got = mnt_id(fd)
+    return got is not None and (got == base or got == mnt_id(dfd))
+
+
+def look(name: str, dfd: int, pid: int | None = None, base: int | None = None):
+    """(descriptor O_PATH o None, stat, a dónde apunta si es un enlace) de lo que hay en esa carpeta, sin seguirlo.
+    `base`: el montaje, ya mirado y con un descriptor abierto en él, de la raíz desde la que se camina; `dfd` también está
+    mirado, y lo que sigue en uno de los dos no se vuelve a buscar en la tabla de montajes."""
     extra = getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
     if not getattr(os, "O_PATH", 0):
         st = os.stat(name, dir_fd=dfd, follow_symlinks=False)
@@ -792,7 +801,7 @@ def look(name: str, dfd: int, pid: int | None = None):
     fd = os.open(name, os.O_PATH | extra, dir_fd=dfd)
     keep = False
     try:
-        if fd_risky(fd, pid):   # cruzó a un montaje que no es de fiar: ni su fstat
+        if (base is None or not _same_mount(fd, dfd, base)) and fd_risky(fd, pid):   # cruzó a un montaje que no es de fiar: ni su fstat
             raise Served
         _step(fd, pid)
         st = os.fstat(fd)
@@ -840,11 +849,23 @@ def _open_checked(pfd: int, st, flags: int) -> int | None:
 
 
 def _reopen(pfd: int, flags: int, pid: int | None) -> int | None:
-    """De un O_PATH (cuyo montaje se mira primero) a un descriptor con `flags`. Cierra `pfd`. Para leer, solo un fichero
-    regular o un directorio (abrir un dispositivo ya tiene efecto: /dev/watchdog)."""
+    """De un O_PATH (cuyo montaje se mira primero) a un descriptor con `flags`. Cierra `pfd`."""
     try:
-        if fd_risky(pfd, pid):
-            return _no("risky")
+        risky_ = fd_risky(pfd, pid)
+    except OSError as e:
+        os.close(pfd)
+        return _no(_errwhy(e))
+    if risky_:
+        os.close(pfd)
+        return _no("risky")
+    return open_resolved(pfd, flags, pid)
+
+
+def open_resolved(pfd: int, flags: int, pid: int | None = None) -> int | None:
+    """Lo que devolvió `resolve` (un O_PATH con el montaje ya mirado), abierto con `flags`. Cierra `pfd`. Para leer, solo un
+    fichero regular o un directorio (abrir un dispositivo ya tiene efecto: /dev/watchdog)."""
+    flags |= os.O_NONBLOCK | os.O_NOCTTY | getattr(os, "O_CLOEXEC", 0)
+    try:
         _step(pfd, pid)
         return _open_checked(pfd, None if flags & getattr(os, "O_PATH", 0) else os.fstat(pfd), flags)
     except OSError as e:

@@ -777,6 +777,22 @@ class LoginRecords(unittest.TestCase):
                 mock.patch.object(kcover, "_cgroup_text", lambda pid: "0::/system.slice/php-fpm.service\n"):
             self.assertEqual(len(kcover.login_records([webmin])), 1)
 
+    def test_the_cron_of_a_container_with_its_own_root(self):
+        """Incus 6.0.4 en Debian 13: el root del contenedor es un uid de /etc/subuid, y su cron ya salió al leerlo."""
+        from arx.modules import yara
+
+        def ev(uid, new, exe="/usr/sbin/cron", old=4294967295):
+            return [f"type=LOGIN msg=audit(1700000000.6:1979): pid=999999369 uid={uid} old-auid={old} auid={new} "
+                    "tty=(none) old-ses=4294967295 ses=35 res=1",
+                    "type=SYSCALL msg=audit(1700000000.6:1979): arch=c00000b7 syscall=64 success=yes exit=1 ppid=48516 "
+                    f'pid=999999369 auid={new} uid={uid} comm="cron" exe="{exe}"']
+        with mock.patch.object(yara, "_ranges", lambda path: [(524288, 589824), (1074266113, 2074266113)]):
+            self.assertEqual(kcover.login_records([ev(1074266113, 1074266113), ev(1074266113, 1074267113)]), [])
+            # una cuenta de este servidor, otro mapa, otro programa o una sesión que ya era de alguien: se dice
+            for other in (ev(1074266113, 1000), ev(524288, 1074266113), ev(1074266113, 1074266113, "/tmp/cron"),
+                          ev(1074266113, 1074266113, old=1000)):
+                self.assertEqual([f["sev"] for f in kcover.login_records([other])], ["med"])
+
     def test_auditd_and_the_connector_agree_on_the_same_act(self):
         """O-N3: el `sudo strace -p sshd` de quien administra, por auditd, es informativo como por el conector."""
         from arx.modules import sensors

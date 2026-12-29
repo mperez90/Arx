@@ -129,6 +129,61 @@ class Roots(Base):
         self.assertEqual(("/pool/c1/app", "/pool/c1"), boxapps.outside("/app", [("0:9", "/c1", "/", "btrfs", {})], [("0:9", "/", "/pool")]))
 
 
+class OnceEach(Base):
+    """El maestro y los trabajadores de un servidor web dan las mismas raíces: se leen una vez por barrido."""
+
+    def servers(self, *pids, ns="mnt:[7]"):
+        self.put(self.box + "/etc/nginx/nginx.conf", "server {\n  root /srv/web;\n}")
+        self.put(self.box + "/srv/web/index.html")
+        for pid in pids:
+            self.process(pid, b"nginx\0")
+            if ns:
+                os.symlink(ns, os.path.join(self.proc, str(pid), "ns", "mnt"))
+
+    def scan(self, *cands):
+        with mock.patch.object(boxapps, "_declared", side_effect=boxapps._declared) as read:
+            return boxapps.scan(list(cands), {}), read.call_count
+
+    def test_the_master_and_its_workers_are_read_once(self):
+        self.servers(60, 61, 62)
+        found, reads = self.scan(*((p, "nginx", BOX) for p in (60, 61, 62)))
+        self.assertEqual([(60, (self.upper + "/srv/web",)), (61, (self.upper + "/srv/web",)), (62, (self.upper + "/srv/web",))],
+                         [(a["pid"], a["roots"]) for a in found])
+        self.assertEqual(1, reads)
+        self.assertEqual(1, self.scan((60, "nginx", BOX))[1])       # y el barrido siguiente vuelve a leer
+
+    def test_another_root_or_other_mounts_are_read_apart(self):
+        self.servers(60, 61)
+        self.servers(62, ns="mnt:[8]")
+        link = os.path.join(self.proc, "61", "root")
+        os.remove(link)
+        os.symlink(self.put(self.tmp + "/otra/srv/web/index.html")[:-len("/srv/web/index.html")], link)
+        self.put(self.tmp + "/otra/etc/nginx/nginx.conf", "server {\n  root /srv/web;\n}")
+        self.assertEqual(3, self.scan(*((p, "nginx", BOX) for p in (60, 61, 62)))[1])
+
+    def test_what_cannot_be_told_apart_is_read_each_time(self):
+        self.servers(60, 61, ns=None)
+        self.assertEqual(2, self.scan((60, "nginx", BOX), (61, "nginx", BOX))[1])
+
+    def test_an_application_depends_on_its_own_process(self):
+        self.put(self.box + "/a/one.js")
+        self.put(self.box + "/b/two.js")
+        for pid, d in ((60, "/a"), (61, "/b")):
+            self.process(pid, b"node\0x.js\0", cwd=d)
+            os.symlink("mnt:[7]", os.path.join(self.proc, str(pid), "ns", "mnt"))
+        found, _n = self.scan((60, "node", BOX), (61, "node", BOX))
+        self.assertEqual([(self.upper + "/a",), (self.upper + "/b",)], [a["roots"] for a in found])
+
+    def test_a_file_is_reached_by_one_walk(self):
+        self.servers(60)
+        with mock.patch.object(boxapps.fusefence, "resolve", side_effect=boxapps.fusefence.resolve) as walk:
+            self.assertIn("root /srv/web", boxapps.Inside(60).read("/etc/nginx/nginx.conf"))
+            self.assertEqual(["index.html"], boxapps.Inside(60).names("/srv/web"))
+        self.assertEqual(2, walk.call_count)
+        self.assertEqual("", boxapps.Inside(60).read("/srv/web"))
+        self.assertEqual([], boxapps.Inside(60).names("/etc/nginx/nginx.conf"))
+
+
 class SamePid(Base):
     def test_a_pid_that_passed_to_another_process_is_left_out(self):
         self.put(os.path.join(self.box, "srv", "app", "app.py"))

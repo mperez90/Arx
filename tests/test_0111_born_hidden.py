@@ -8,6 +8,8 @@ os.environ["ARX_LANG"] = "es"
 
 import struct  # noqa: E402
 import sys  # noqa: E402
+import tempfile  # noqa: E402
+import time  # noqa: E402
 import unittest  # noqa: E402
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
@@ -57,6 +59,30 @@ class Born(unittest.TestCase):
             self.assertTrue(born.still_alive(509))
         finally:
             born.MAX = old
+
+    def _seen(self, d, pid, state="S"):
+        os.makedirs(f"{d}/{pid}", exist_ok=True)
+        with open(f"{d}/{pid}/stat", "w", encoding="ascii") as f:
+            f.write(f"{pid} (sh) {state} 1 " + "0 " * 17 + "900 0 0\n")
+
+    def test_a_process_noted_after_its_exit_is_not_taken_for_alive(self):
+        """Medido con CRI-O (crictl exec): el orden que se lee de /proc llega cuando el aviso de salida ya se leyó."""
+        with tempfile.TemporaryDirectory() as d:
+            nobody = lambda pid: False                                       # noqa: E731
+            late = time.monotonic() + 60
+            born.feed(msg(born.PROC_EVENT_FORK, 1, 1, 610, 610) + msg(born.PROC_EVENT_EXIT, 610, 610))
+            born.mark_box(610, "c" * 64, proc=d)                             # ya no está en /proc
+            for pid, state in ((611, "S"), (612, "Z")):                      # saliendo, y sin recoger
+                born.feed(msg(born.PROC_EVENT_EXIT, pid, pid) if pid == 611 else b"")
+                self._seen(d, pid, state)
+                born.mark_box(pid, "c" * 64, proc=d)
+                self.assertEqual(born.box_of(pid), "c" * 64)                 # su linaje sí vale
+            self.assertEqual(born.candidates(now=late, exists=nobody), {})
+            self._seen(d, 613)
+            born.mark_box(613, "c" * 64, proc=d)                             # corre: si desaparece sin avisar, se dice
+            self.assertEqual(sorted(born.candidates(now=late, exists=nobody)), [613])
+            born.feed(msg(born.PROC_EVENT_FORK, 1, 1, 611, 611))             # otro proceso con el mismo número
+            self.assertEqual(sorted(born.candidates(now=time.monotonic() + 60, exists=nobody)), [611, 613])
 
     def test_garbage_does_not_break_it(self):
         born.feed(b"\x01\x00" * 7 + struct.pack("=I", 9999), now=1)

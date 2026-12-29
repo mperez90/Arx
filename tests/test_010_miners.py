@@ -92,6 +92,20 @@ class Miners(unittest.TestCase):
             ev = self.sweep(i * 30.0)
         self.assertEqual(ev, [])
 
+    def test_the_container_is_named_and_each_one_apart(self):
+        """Incus: el mismo /tmp/xmrig en dos contenedores de sistema y en el host son tres hallazgos."""
+        from arx.modules import containers
+        self.cg.update({111: "lxc.payload.web1", 112: "lxc.payload.web2"})
+        for pid in (110, 111, 112):
+            self.proc(pid, "/tmp/xmrig", "/tmp/xmrig 600", 0)
+        with mock.patch.object(containers, "verify", lambda pid, box, proc_root=None: box), \
+                mock.patch.object(containers, "instance", lambda name: {"image": "debian/trixie"}):
+            ev = self.sweep(0.0)
+        self.assertEqual([(f["fp_key"], f["target"]["pids"], (f.get("container") or {}).get("name")) for f in ev],
+                         [("cryptominer|/tmp/xmrig", [110], None), ("cryptominer|/tmp/xmrig|web1", [111], "web1"),
+                          ("cryptominer|/tmp/xmrig|web2", [112], "web2")])
+        self.assertIn("contenedor web1 (debian/trixie)", ev[1]["detail"])
+
     def test_a_short_burst_is_not_a_miner(self):
         for i, frac in enumerate((0, 0.9, 0.9, 0.1, 0.9)):
             prev = sensors._cpu_seen.get((105, 500), {}).get("ticks", 0)

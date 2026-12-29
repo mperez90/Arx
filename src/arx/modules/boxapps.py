@@ -50,9 +50,23 @@ class Inside:
         got = self.real(path)
         return got is not None and kind(got[1].st_mode)
 
+    def _open(self, path: str, flags: int, kind) -> int | None:
+        """Lo que hay en esa ruta, abierto por el mismo descriptor con el que se resolvió: un solo camino."""
+        got = fusefence.resolve(self.top, path, pid=self.pid) if path.startswith("/") else None
+        if got is None:
+            return None
+        fd, st, parts = got
+        if fd is not None and getattr(os, "O_PATH", 0):
+            if kind(st.st_mode):
+                return fusefence.open_resolved(fd, flags, self.pid)
+            os.close(fd)
+            return None
+        if fd is not None:
+            os.close(fd)
+        return fusefence.safe_open(self.top + "/" + "/".join(parts or ()), flags, follow=False) if kind(st.st_mode) else None
+
     def names(self, path: str) -> list[str]:
-        got = self.real(path)
-        fd = fusefence.safe_open(self.top + got[0], os.O_RDONLY | os.O_DIRECTORY, follow=False) if got else None
+        fd = self._open(path, os.O_RDONLY | os.O_DIRECTORY, stat.S_ISDIR)
         if fd is None:
             return []
         try:
@@ -64,10 +78,7 @@ class Inside:
             os.close(fd)
 
     def read(self, path: str) -> str:
-        got = self.real(path)
-        if got is None or not stat.S_ISREG(got[1].st_mode):
-            return ""
-        fd = fusefence.safe_open(self.top + got[0], os.O_RDONLY, follow=False)
+        fd = self._open(path, os.O_RDONLY, stat.S_ISREG)
         if fd is None:
             return ""
         with os.fdopen(fd, "rb") as fh:
@@ -220,7 +231,30 @@ def ours(base: str) -> bool:
     return webapps.runtime(base) is not None or webworkers.SERVERS.match(base) is not None
 
 
-def app(pid: int, base: str, uid: int | None, box: dict, start, host: list) -> dict | None:
+def _view(pid: int, base: str) -> tuple | None:
+    """Lo que hace iguales las rutas de dos procesos de un mismo servidor web: sus montajes, su raíz y qué programa es. Lo
+    que declara la configuración no depende de más; una aplicación sí (sus argumentos, su carpeta, sus ficheros). None si
+    no se puede saber."""
+    if webapps.runtime(base) is not None:
+        return None
+    ns, st = webapps._link(pid, "ns/mnt"), fusefence.safe_stat(f"{webapps.PROC}/{pid}/root")
+    return (ns, st.st_dev, st.st_ino, base) if ns and st else None
+
+
+def _served(pid: int, base: str, line: bytes, seen: dict) -> tuple[list[str], list]:
+    """(las raíces de dentro, los montajes) de ese proceso. `seen`: lo ya leído en esta vuelta, por vista (_view): el maestro
+    y los trabajadores de un servidor web dan lo mismo."""
+    key = _view(pid, base)
+    if key is None or key not in seen:
+        roots = _roots_in(pid, base, [os.fsdecode(w) for w in line.split(b"\0")])
+        got = roots, mounts(pid) if roots else []
+        if key is None or key != _view(pid, base):
+            return got
+        seen[key] = got
+    return seen[key]
+
+
+def app(pid: int, base: str, uid: int | None, box: dict, start, host: list, seen: dict | None = None) -> dict | None:
     """La ficha, como la de webapps.app, de un proceso que sirve desde un contenedor."""
     from arx.modules import netcover
     line = webworkers._cmdline(pid)
@@ -228,10 +262,10 @@ def app(pid: int, base: str, uid: int | None, box: dict, start, host: list) -> d
         return None
     image = netcover.image_of(box)
     layer, key = containers.layers(pid, box)
-    where_, mine = {}, None
+    where_ = {}
     try:
-        for r in _roots_in(pid, base, [os.fsdecode(w) for w in line.split(b"\0")]):
-            mine = mounts(pid) if mine is None else mine
+        roots, mine = _served(pid, base, line, {} if seen is None else seen)
+        for r in roots:
             got = outside(r, mine, host, layer)
             # un volumen del servidor demasiado amplio, o del sistema, no es una aplicación
             if got and (got[1] or not webapps._WHOLE.match(got[0])) and not webapps._inside(got[0], _SYSTEM):
@@ -255,6 +289,7 @@ def scan(cands: list[tuple], listening: dict) -> list[dict]:
     out: list[dict] = []
     each: dict[str, int] = {}
     nets: dict = {}
+    seen: dict = {}
     host, alive = None, set()
     for pid, base, box in cands:
         if box.get("runtime") in containers.SYSTEM_CONTAINERS or len(out) >= APPS_MAX or each.get(box["id"], 0) >= APPS_EACH:
@@ -268,7 +303,7 @@ def scan(cands: list[tuple], listening: dict) -> list[dict]:
         if ports:
             listening.setdefault(pid, set()).update(ports)
         host = host_mounts() if host is None else host
-        one = app(pid, base, webworkers._uid(pid), box, start, host)
+        one = app(pid, base, webworkers._uid(pid), box, start, host, seen)
         if one and _start(pid) == start:     # si no, lo leído puede ser de otro proceso con ese pid
             each[box["id"]] = each.get(box["id"], 0) + 1
             out.append(one)

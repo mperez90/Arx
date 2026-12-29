@@ -979,6 +979,10 @@ def suid_scan() -> tuple[list[str], list[str]] | None:
             continue
         scope.append(mount)
         found += textlines(out) if out else []
+    from arx.modules import containers
+    memo: dict = {}      # las raíces de los contenedores en una carpeta de «/» (Incus sin btrfs ni zfs) tampoco son del host
+    found, sgid = ([p for p in got if not containers.shut_store(p, memo)] if got is not None else None
+                   for got in (found, sgid))
     result = (scope, sorted(set(found)))
     _sgid_last[0] = sorted(set(sgid)) if sgid is not None else None
     _suid_cache[:] = [time.monotonic(), result]

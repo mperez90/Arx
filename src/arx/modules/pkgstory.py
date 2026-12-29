@@ -332,6 +332,20 @@ def _script(path: str, packages) -> str:
         return "pending"
 
 
+def _arx_wrote(path: str) -> bool:
+    """El añadido que Arx pone a una unidad (su perfil, su confinamiento), por su contenido exacto: no cambia de quién es
+    el servicio. Tras confinarlo, su puerto de siempre salía como uno nuevo en cuanto volvía a arrancar."""
+    from arx.modules import provenance
+    try:
+        st = os.lstat(path)
+        if not stat.S_ISREG(st.st_mode) or st.st_uid != 0 or st.st_mode & 0o022:
+            return False
+        with open(path, encoding="utf-8", errors="replace", newline="\n") as f:
+            return provenance._is_arx_dropin(path, f.read(65536))
+    except OSError:
+        return False
+
+
 def _unit(unit: str, packages) -> str:
     """La unidad, sus añadidos, lo que ejecuta y sus ficheros de entorno son de la instalación (lo que ejecuta puede ser
     de otro paquete firmado: un intérprete)."""
@@ -343,7 +357,8 @@ def _unit(unit: str, packages) -> str:
     script = f"/etc/init.d/{unit.removesuffix('.service')}" if frag.startswith(SYSV_DIR) else ""
     if not frag or not entries or frag.startswith("/run/") and not script:
         return "no"
-    out = [_script(script, packages) if script else _file(frag, packages)] + [guard._pkg_file_strict(p) for p in drops]
+    out = [_script(script, packages) if script else _file(frag, packages)] + [
+        guard._pkg_file_strict(p) for p in drops if not _arx_wrote(p)]
     for path, argv in entries:
         if script:   # systemd escribe esta unidad al leer el guion de arranque: solo puede ejecutar ese guion
             out.append("ok" if path == script else "no")

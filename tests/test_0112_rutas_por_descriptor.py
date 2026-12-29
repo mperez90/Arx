@@ -36,7 +36,6 @@ OF_A_PROCESS = {
                                             "fichero (exeid.another)",
     ("modules/kcover.py", "_executor_file"): "la ruta que apuntó el núcleo de uno que pudo ejecutar ya otra cosa; de quién es el "
                                              "proceso responde systemd (_opened_by_pid1)",
-    ("modules/kshield.py", "engine_runtimes"): "mira ficheros de este servidor y guarda la clave de cada uno, no de un proceso",
     ("modules/kshield.py", "set_suid_pairs"): "la clave se calcula ahora del fichero de esa ruta, y el núcleo compara por ella",
     ("modules/landlock.py", "_package_legit"): "el programa que declara la unidad, no un proceso",
     ("modules/pkgtx.py", "tool"): "lo que apuntó auditd de un proceso que ya acabó",

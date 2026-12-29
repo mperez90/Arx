@@ -5633,7 +5633,10 @@ def key_is(key: bytes, st: os.stat_result) -> bool:
 
 
 RUNTIMES = ("runc", "crun", "youki", "runsc", "containerd-shim-runc-v2", "containerd-shim-runsc-v1",
-            "containerd-shim-kata-v2")
+            "containerd-shim-kata-v2",
+            # liblxc: para entrar en un contenedor privilegiado (`incus exec`, `lxc exec`, lxc-attach) el propio programa se
+            # reejecuta desde una copia sellada de sí mismo, como runc
+            "incusd", "lxd", "lxc-attach", "lxc-start", "lxc-execute")
 # revisión de L1 (#18): sin sshd ni sshd-session: también escuchan los sockets de `ssh -R` (streamlocal), que no son
 # agentes; el del reenvío del agente (/tmp/ssh-XXXX/agent.<pid>) ya lo reconoce kguard por su nombre
 AGENTS = ("ssh-agent", "gpg-agent", "gnome-keyring-daemon", "ssh-agent-switcher")
@@ -5654,7 +5657,9 @@ TOOL_DIRS = ("/usr/bin", "/usr/sbin", "/bin", "/sbin", "/usr/lib/systemd", "/lib
              "/usr/libexec/netdata/plugins.d", "/usr/lib/netdata/plugins.d", "/opt/falco/bin",
              "/usr/lib/gnupg", "/usr/libexec/gpg", "/usr/lib/gnupg2",
              # revisión de L1 (#19): udisks2 y fwupd viven fuera de /usr/bin
-             "/usr/libexec/udisks2", "/usr/lib/udisks2", "/usr/libexec/fwupd", "/usr/lib/fwupd")
+             "/usr/libexec/udisks2", "/usr/lib/udisks2", "/usr/libexec/fwupd", "/usr/lib/fwupd",
+             # Incus: el paquete de Debian y Fedora, y el de Zabbly; LXD: el de openSUSE y Alpine
+             "/usr/libexec/incus", "/usr/lib/incus", "/opt/incus/bin", "/usr/lib/lxd")
 
 
 _names: dict = {}              # directorio → (su firma, lo que tiene)
@@ -5811,6 +5816,9 @@ def exempt_sets(learned: dict | None = None,
     engine = engine_runtimes(comms=comms)   # revisión de L1 (#3): los runtimes que no viven en los directorios de siempre
     for p in engine:
         named[p] = named.get(p, 0) | X_RUNTIME
+    # los que no pasan ese filtro (el directorio del crun de CRI-O es 0775) valen solo si lo prueba su paquete
+    for p in runtime_paths(comms=comms):
+        named[p] = named.get(p, 0) | X_RUNTIME
     ok = verified_files(named) | engine_owned(engine)
     for p, bits in named.items():
         if p in ok:
@@ -5913,6 +5921,7 @@ ENGINES = ("dockerd", "containerd", "crio", "podman", "conmon")
 ENGINE_COMMS = ("dockerd", "containerd", "crio", "podman", "k3s", "k3s-server", "k3s-agent", "rke2", "kubelet",
                 "containerd-shim", "containerd-shim-runc-v2", "conmon", "microk8s.daemon-containerd")
 RUNTIME_NAMES = ("runc", "crun", "youki", "runsc")
+LXD_SNAP = "/snap/lxd/current/bin/lxd"        # es a la vez el motor y lo que se reejecuta (liblxc)
 RUNTIME_GLOBS = ("/var/lib/rancher/k3s/data/*/bin/{n}", "/var/lib/rancher/rke2/bin/{n}",
                  "/var/lib/rancher/rke2/data/*/bin/{n}", "/snap/docker/current/bin/{n}",
                  "/snap/microk8s/current/bin/{n}", "/opt/containerd/bin/{n}", "/opt/bin/{n}")
@@ -5924,7 +5933,8 @@ _CONF_PATH_RE = __import__("re").compile(r'(?:BinaryName|runtime_path|"path")\s*
 # el nombre de su proceso. Un runtime ahí vale de serie si es de root, nadie más puede reescribirlo (ni él ni ningún
 # directorio por encima) y su motor está en marcha desde un programa de root que nadie más puede reescribir
 ENGINE_DATA = {"/var/lib/rancher/k3s/": ("k3s", "k3s-server", "k3s-agent"), "/var/lib/rancher/rke2/": ("rke2",),
-               "/snap/docker/": ("dockerd",), "/snap/microk8s/": ("microk8s.daemon-containerd", "containerd")}
+               "/snap/docker/": ("dockerd",), "/snap/lxd/": ("lxd",),
+               "/snap/microk8s/": ("microk8s.daemon-containerd", "containerd")}
 
 
 def rewritten_at(shield, path: str) -> int | None:
@@ -6006,9 +6016,17 @@ def _comms(proc: str = "/proc") -> dict[str, str]:
 
 
 def engine_runtimes(proc: str = "/proc", comms: dict[str, str] | None = None) -> list[str]:
+    """Los de `runtime_paths` que son ficheros de root que nadie más puede reescribir (procid.trusted_file)."""
+    from arx.modules import procid
+    return [p for p in runtime_paths(proc, comms) if procid.trusted_file(p) is not None]
+
+
+def runtime_paths(proc: str = "/proc", comms: dict[str, str] | None = None) -> list[str]:
     """Los runc/crun/youki/runsc de este host que no están en TOOL_DIRS: los que hay junto al ejecutable de un motor de
     contenedores en marcha, los que nombra la configuración de containerd/dockerd/cri-o y los de los sitios de k3s,
-    rke2, el snap de docker y microk8s. Solo ficheros de root que nadie más puede reescribir (procid.trusted_file)."""
+    rke2, el snap de docker y microk8s. Solo dice dónde están, no que sean de fiar (engine_runtimes). El tope es para
+    los que no son de root: los que una cuenta ponga junto a un programa suyo con el nombre de un motor no dejan fuera a
+    los del sistema."""
     import glob
     from arx.modules import procid
     cand: list[str] = []
@@ -6023,6 +6041,7 @@ def engine_runtimes(proc: str = "/proc", comms: dict[str, str] | None = None) ->
     for pattern in RUNTIME_GLOBS:
         for n in RUNTIME_NAMES:
             cand += glob.glob(pattern.format(n=n))[:16]
+    cand += glob.glob(LXD_SNAP)
     for pattern in RUNTIME_CONFIGS:
         for conf in glob.glob(pattern)[:16]:
             try:
@@ -6030,19 +6049,47 @@ def engine_runtimes(proc: str = "/proc", comms: dict[str, str] | None = None) ->
                     cand += [m for m in _CONF_PATH_RE.findall(f.read(1 << 20))]
             except OSError:
                 continue
-    out: list[str] = []
-    for c in cand:
+    ours: dict[str, None] = {}
+    others: dict[str, None] = {}
+    for c in dict.fromkeys(cand):
         try:
             real = os.path.realpath(c)
+            if real in ours or real in others or os.path.basename(real) not in RUNTIME_NAMES and c != LXD_SNAP:
+                continue
+            st = os.stat(real)
         except OSError:
             continue
-        if real in out or not os.path.isfile(real) or os.path.basename(real) not in RUNTIME_NAMES:
+        if stat.S_ISREG(st.st_mode):
+            (ours if st.st_uid in procid.TRUSTED_UIDS else others)[real] = None
+    return [*ours][:RUNTIMES_MAX] + [*others][:32]
+
+
+SEALED_NAMES = ("/", *("/" + n for n in RUNTIME_NAMES))   # lo que dice /proc/<pid>/exe de un runtime sellado
+
+
+def sealed_runtime(root: str, pid: int) -> str | None:
+    """La ruta del runtime de contenedores que corre `pid` desde un montaje sellado de sí mismo, donde su enlace no dice
+    dónde está: crun ya lo desmontó («/», con el dispositivo y el inodo del disco) y runc 1.2 lo pone en un overlay suyo
+    («/runc»: otro dispositivo, y el inodo, el tamaño y las dos fechas del disco; la de cambio no la elige nadie). Si no
+    es ninguno de los runtimes de este host, None. Aquí solo se le pone nombre: si es de fiar lo dice después quien
+    juzga esa ruta (el paquete de CRI-O deja su directorio 0775)."""
+    from arx.modules import fusefence, sweepcache
+    try:
+        st = fusefence.proc_stat(f"{root}/{pid}/exe")
+    except OSError:
+        return None
+    for path in sweepcache.memo(("runtimes", root), lambda: list(dict.fromkeys(find_tools(RUNTIME_NAMES)
+                                                                               + runtime_paths(root)))) or ():
+        try:
+            here = os.stat(path)
+        except OSError:
             continue
-        if procid.trusted_file(real) is not None:
-            out.append(real)
-        if len(out) >= 32:
-            break
-    return out
+        if here.st_ino == st.st_ino and (here.st_dev == st.st_dev or (here.st_size, here.st_mtime_ns, here.st_ctime_ns)
+                                         == (st.st_size, st.st_mtime_ns, st.st_ctime_ns)):
+            return path
+    return None
+
+
 INNER_RUNTIMES = ("/usr/bin/runc", "/usr/local/bin/runc", "/usr/sbin/runc", "/usr/bin/crun", "/usr/local/bin/crun")
 INNER_MAX = 8
 INNER_MAX_BYTES = 64 << 20

@@ -163,6 +163,14 @@ def classify(finding: dict, tx_wait_over: bool = False) -> dict:
     if prov and prov.get("verified") and kind in ("listen_ports", "executables", "processes"):
         return {"tier": 0, "action": tr("log and alert (verified package)"), "reversible": True,
                 "why": prov.get("reason", "")}
+    # Dentro de un contenedor de sistema no hay corte de red por proceso (solo suspenderlo) y sus paquetes no se pueden
+    # comprobar desde aquí: sin señales de daño se avisa, con el contenedor, y sigue funcionando.
+    if kind in ("executables", "processes") and isinstance(finding.get("container"), dict) and not finding.get("harm"):
+        return {"tier": 0, "action": tr("log and alert (a program inside a container)"), "reversible": True,
+                "why": (prov or {}).get("reason", "")}
+    if kind in ("suid_new", "sgid_new") and isinstance(finding.get("container"), dict):
+        return {"tier": 0, "action": tr("log and alert (a program inside a container)"), "reversible": True,
+                "why": tr("it is a file of the container, with the permissions of the container's root")}
     # B97 (rc10): mientras un gestor de paquetes instala o actualiza, su base está a medio escribir y lo que acaba de
     # poner sale «sin paquete» o «sin verificar» (Rocky 9: instalar podman confinó NetworkManager-dispatcher). Se
     # vuelve a juzgar, como nuevo, en cuanto termina la transacción.
@@ -171,6 +179,10 @@ def classify(finding: dict, tx_wait_over: bool = False) -> dict:
         return {"tier": 0, "recheck_tx": True, "reversible": True,
                 "action": tr("log; judged again when the package transaction ends"),
                 "why": tr("a package manager is installing or updating right now: its database is half written")}
+    if kind == "executables" and not finding.get("harm") \
+            and (isinstance(finding.get("engine_update"), dict) or finding.get("engine_part")):
+        return {"tier": 0, "action": tr("log and alert (the engine of this node was updated)"), "reversible": True,
+                "why": finding.get("why") or ""}
     # Sin esa prueba y sin señales de daño (decisión E): sigue funcionando, pero sin salir a la red.
     # Así una puerta trasera no llama a casa, y tu programa no se para. Lo decide una persona.
     if kind in ("executables", "processes") and prov is not None and not finding.get("harm"):

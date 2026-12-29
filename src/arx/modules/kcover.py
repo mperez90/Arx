@@ -557,6 +557,15 @@ def _login_program(exe: str, comm: str, uid, pid: int) -> bool:
     return not exeid.another(pid, exe) or bool(containers.of_process(pid))
 
 
+def _container_login(exe: str, uid: int | None, new: int | None) -> bool:
+    """El cron o el sshd de un contenedor con su propio root: quien escribe es el root de su mapa y la cuenta es de ese mismo
+    mapa (/etc/subuid), así que no es ninguna de este servidor. Vale aunque el proceso ya haya salido (un cron dura poco)."""
+    from arx.modules import procid, yara
+    if uid is None or new is None or os.path.basename(exe) not in PAM_PROGRAMS or not exe.startswith(procid.SYSTEM_DIRS):
+        return False
+    return any(first <= uid < end and first <= new < end for first, end in yara._ranges("/etc/subuid"))
+
+
 # systemd (≥ 255) abre la sesión PAM de una unidad en un programa aparte, que después ejecuta el de la unidad: el mismo
 # proceso, hijo de PID 1, y su proceso principal
 EXECUTORS = ("/usr/lib/systemd/systemd-executor", "/lib/systemd/systemd-executor")
@@ -736,6 +745,8 @@ def login_records(events=None, starts=None) -> list[dict]:
             except OSError:
                 pass
         comm = str(sc.get("comm") or f.get("comm") or "") if exe else ""
+        if old in (None, UNSET_AUID) and _container_login(exe, _int(f.get("uid")), new):
+            continue
         if _login_program(exe, comm, f.get("uid"), pid):
             continue   # un programa de inicio de sesión del sistema, como root (no uno con su nombre en /tmp)
         by_systemd = str(f.get("uid")) == "0" and _executor_file(exe)

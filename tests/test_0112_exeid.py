@@ -381,8 +381,9 @@ class AsItResolvesIt(_Files):
         there = [lambda fd, pid=None: True]
         if hasattr(os, "O_PATH"):                                  # también si se llega a él a mitad de camino
             there.append(lambda fd, pid=None: os.fstat(fd).st_ino == os.stat(self.c + "/usr").st_ino)
-        for risky in there:
-            with mock.patch.object(fusefence, "fd_risky", risky):
+        for risky in there:                                        # cada carpeta, en un montaje suyo
+            with mock.patch.object(fusefence, "fd_risky", risky), \
+                    mock.patch.object(fusefence, "mnt_id", lambda fd, proc=None: os.fstat(fd).st_ino):
                 self.assertIsNone(self.ino("/usr/bin/runc"))
                 self.assertIs(safepath.gone_as(self.c, "/usr/bin/runc"), False)       # de eso no se sabe
                 self.assertIs(safepath.gone_as(self.c, "/usr/no"), False)

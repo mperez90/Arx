@@ -615,6 +615,59 @@ class BaselineSets(unittest.TestCase):
                 mock.patch.object(baseline, "_container_pids", return_value={60}):
             self.assertEqual(baseline._executables(), ["/usr/lib/systemd/systemd", "/usr/sbin/nginx"])
 
+    def test_a_runtime_that_runs_from_its_own_unmounted_copy_is_the_file_on_disk(self):
+        """crun, medido con CRI-O: /proc/<pid>/exe dice «/» y es el inodo de /usr/libexec/crio/crun."""
+        from arx.modules import fusefence, kshield
+        fake = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, fake, True)
+        crun, other = os.path.join(fake, "crun"), os.path.join(fake, "other")
+        for path in (crun, other):
+            with open(path, "w", encoding="ascii") as f:
+                f.write(path)
+        for pid in (70, 71):
+            os.makedirs(os.path.join(fake, str(pid)))
+            os.symlink("/", os.path.join(fake, str(pid), "exe"))
+        conf_dir = os.path.realpath(fake)
+        os.chmod(conf_dir, 0o775)                                            # así deja /usr/libexec/crio su paquete
+        crun = os.path.join(conf_dir, "crun")
+        real = baseline.Path
+        runs = {f"{fake}/70/exe": crun, f"{fake}/71/exe": crun}
+        with mock.patch.object(baseline, "Path", lambda p: real(fake) if p == "/proc" else real(p)), \
+                mock.patch.object(baseline, "_container_pids", return_value=set()), \
+                mock.patch.object(kshield, "find_tools", return_value=[]), \
+                mock.patch.object(kshield, "ENGINE_COMMS", ()), mock.patch.object(kshield, "RUNTIME_GLOBS", (conf_dir + "/{n}",)), \
+                mock.patch.object(kshield, "RUNTIME_CONFIGS", ()), \
+                mock.patch.object(fusefence, "proc_stat", lambda p: os.stat(runs[p])):
+            self.assertEqual(baseline._executables(), [crun])
+            runs[f"{fake}/71/exe"] = other                                   # no es un runtime de este host
+            self.assertEqual(baseline._executables(), ["/", crun])
+
+    def test_a_runtime_that_runs_from_its_own_sealed_overlay_is_the_file_on_disk(self):
+        """runc 1.4 en k3s 1.37: «/runc», con otro dispositivo y el inodo, el tamaño y las fechas del suyo (medido)."""
+        from arx.modules import fusefence, kshield
+        fake = os.path.realpath(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, fake, True)
+        runc = os.path.join(fake, "runc")
+        with open(runc, "w", encoding="ascii") as f:
+            f.write("runc")
+        os.makedirs(os.path.join(fake, "72"))
+        os.symlink("/runc", os.path.join(fake, "72", "exe"))
+        with open(os.path.join(fake, "72", "cgroup"), "w", encoding="ascii") as f:
+            f.write("0::/kubepods.slice/kubepods-pod1.slice/cri-containerd-" + "ab" * 32 + ".scope\n")
+        st, real = os.stat(runc), baseline.Path
+        seen = mock.Mock(st_dev=st.st_dev + 1, st_ino=st.st_ino, st_size=st.st_size, st_mtime_ns=st.st_mtime_ns,
+                         st_ctime_ns=st.st_ctime_ns)
+        with mock.patch.object(baseline, "Path", lambda p: real(fake) if p == "/proc" else real(p)), \
+                mock.patch.object(baseline, "_container_pids", return_value=set()), \
+                mock.patch.object(kshield, "find_tools", return_value=[runc]), \
+                mock.patch.object(kshield, "runtime_paths", return_value=[]), \
+                mock.patch.object(fusefence, "proc_stat", lambda p: seen):
+            self.assertEqual(baseline._executables(), [runc])
+            self.assertEqual(sensors._container_scan_now(fake), [])          # ni es un programa de la imagen
+            seen.st_ctime_ns += 1                                            # un «/runc» cualquiera
+            self.assertEqual(baseline._executables(), ["/runc"])
+            self.assertEqual([d["exe"] for d in sensors._container_scan_now(fake)], ["/runc"])
+
 
 if __name__ == "__main__":
     unittest.main()

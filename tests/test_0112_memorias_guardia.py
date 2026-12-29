@@ -54,6 +54,7 @@ REVIEWED = {
     "modules.containers:_repo_cache": KEYED,
     "modules.containers:_upper_cache": KEYED,
     "modules.ctrescape:_risky_cache": KEYED,
+    "modules.engineup:_seen": STATE,
     "modules.execcaps:_cache": KEYED,
     "modules.execwatch:_PAM_SEEN": STATE,
     "modules.execwatch:_seen": STATE,
@@ -134,6 +135,7 @@ REVIEWED = {
 }
 # «módulo:almacén:función»: por qué ahí sí guarda un vacío o lo de un except
 RULE_EXCEPTIONS = {
+    "modules.engineup:_seen:saw": "correr fuera de toda unidad es lo que se vio, no un fallo: hace que el programa no cuente",
     "ai.operator:_crit_seen:judge": "empieza la lista de lo avisado de un caso nuevo",
     "modules.admins:_nss_seen:network_sources": "en un fallo, lo prudente (fuentes de red: la caché de administradores "
                                                 "dura menos)",

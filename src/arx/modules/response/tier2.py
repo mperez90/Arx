@@ -535,6 +535,17 @@ def accept(fp: str, scope: str | None = None, by: str = "human") -> str | None:
     if not accepted:
         return tr("Could not update the baseline (does it exist and contain that set?).")
     contained = blocking._active_block(fp)
+    parts = (e.get("engine_update") or {}).get("parts") or {}
+    if parts:   # 0.1.3 (B57): the programs that came with that version of the engine are part of the same alert
+        from arx.modules import engineup, rootpast
+        theirs = {other: oe for other, oe in findings_store.load_findings().items()
+                  if oe.get("set") == e["set"] and oe.get("item") in parts}
+        # one with signs of its own, or that is no longer the file that came with it, keeps its alert and what contains it
+        own = {oe["item"] for oe in theirs.values() if oe.get("harm") or engineup.ident_of(oe["item"]) != parts[oe["item"]]}
+        rootpast.accept_with_engine({p: ident for p, ident in parts.items() if p not in own})
+        for other, oe in theirs.items():
+            if oe["item"] not in own:
+                forget(other)
     if e["set"] == "login_users":
         accounts_lock._mark_cleared(fp)  # una persona lo decidió: si vuelve, nace decidido, y el modelo no lo contradice (como `unlock`)
     gone = forget(fp)

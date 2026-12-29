@@ -27,6 +27,7 @@ _alive: "OrderedDict[int, dict]" = OrderedDict()
 _state = {"since": None, "lost": 0, "events": 0}
 GONE_MAX, GONE_S = 4096, 600.0
 _gone: "OrderedDict[int, tuple[float, object]]" = OrderedDict()   # etiquetas de los que ya salieron
+_left: "OrderedDict[int, None]" = OrderedDict()   # los últimos que avisaron de su salida (el núcleo la da una sola vez)
 
 
 def feed(data: bytes, now: float | None = None) -> None:
@@ -54,6 +55,7 @@ def feed(data: bytes, now: float | None = None) -> None:
                         e["box"] = box
                         e["ns"] = struct.unpack_from("=Q", body, 28)[0]   # su nacimiento (CLOCK_MONOTONIC)
                     _gone.pop(child, None)
+                    _left.pop(child, None)
                     tag = _checked_tag(parent)
                     if tag is not None:   # 0.1.3 (depinstall): de qué instalación viene
                         e["tag"], e["ns"] = tag, struct.unpack_from("=Q", body, 28)[0]
@@ -65,6 +67,10 @@ def feed(data: bytes, now: float | None = None) -> None:
                 pid, tgid = struct.unpack_from("=II", body, 36)
                 if pid == tgid:
                     left = _alive.pop(tgid, None)
+                    _left[tgid] = None
+                    _left.move_to_end(tgid)
+                    while len(_left) > GONE_MAX:
+                        _left.popitem(last=False)
                     if left and left.get("tag") is not None:
                         _gone[tgid] = (now, left["tag"])
                         while len(_gone) > GONE_MAX:
@@ -127,6 +133,22 @@ def _start_ticks(pid: int, proc: str | None = None) -> int | None:
         return None
 
 
+def _add_seen(pid: int, proc: str | None = None) -> dict:
+    """Apunta (con `_lock`) un proceso que se vio en /proc y no está en el libro. Lo que se lee de /proc llega después de
+    los avisos: ese proceso pudo terminar entre medias, y el núcleo no repite el aviso de su salida. Si ya la dio, o ya
+    no corre, la marca vale para el linaje de sus hijos y no para decir que nació y no ha terminado."""
+    proc = PROC if proc is None else proc
+    e = _add(pid, time.monotonic(), None)
+    try:
+        with open(f"{proc}/{pid}/stat", "rb") as f:
+            running = f.read(1024).rsplit(b")", 1)[1].split()[0] not in (b"Z", b"X")
+    except (OSError, IndexError):
+        running = False
+    if not running or pid in _left:
+        e["ended"] = True
+    return e
+
+
 def _matches(e: dict, start: int | None) -> bool | None:
     """¿Es la marca de ese proceso (inicio en ticks)? None: la marca no dice con cuál va."""
     if start is None:
@@ -176,7 +198,7 @@ def tag(pid: int, value) -> None:
                 if value is not None and pid in _gone:
                     _gone[pid] = (_gone[pid][0], value)
                 return
-            e = _add(pid, time.monotonic(), None)
+            e = _add_seen(pid)
         if value is None:
             e.pop("tag", None)
             return
@@ -212,7 +234,7 @@ def mark_box(pid: int, box_id: str, start: int | None = None, proc: str | None =
     with _lock:
         e = _alive.get(pid)
         if e is None:
-            e = _add(pid, time.monotonic(), None)
+            e = _add_seen(pid, proc)
         e["box"] = str(box_id)
         e.pop("stale", None)
         e.pop("ns", None)
@@ -297,7 +319,8 @@ def candidates(now: float | None = None, exists=None) -> dict[int, dict]:
     now = time.monotonic() if now is None else now
     exists = exists or (lambda pid: os.path.exists(f"/proc/{pid}"))
     with _lock:
-        snap = [(pid, dict(e)) for pid, e in _alive.items() if now - e["at"] >= MIN_AGE_S and not e.get("stale")]
+        snap = [(pid, dict(e)) for pid, e in _alive.items() if now - e["at"] >= MIN_AGE_S
+                and not e.get("stale") and not e.get("ended")]
     out = {}
     for pid, e in snap:
         if not exists(pid):

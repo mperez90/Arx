@@ -11,6 +11,7 @@ import signal  # noqa: E402
 import sys  # noqa: E402
 import tempfile  # noqa: E402
 import threading  # noqa: E402
+import time  # noqa: E402
 import unittest  # noqa: E402
 from pathlib import Path  # noqa: E402
 from unittest import mock  # noqa: E402
@@ -19,7 +20,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from arx import config  # noqa: E402
-from arx.modules import baseline, bootlock, imapast, imaplan, proposals, response, rootpast  # noqa: E402
+from arx.modules import baseline, bootlock, imapast, imaplan, kshield, proposals, response, rootpast  # noqa: E402
 import test_0112_cupos as cupos  # noqa: E402
 
 GONE = rootpast._gone
@@ -230,6 +231,79 @@ class ThePass(Home):
         self.assertTrue(rootpast.done())
         self.assertTrue(rootpast.accept("/opt/a"))
         self.assertEqual([e["name"] for e in rootpast.pending(rootpast.first_look())], ["/opt/b"])
+        self.assertEqual([e["name"] for e in rootpast.pending(rootpast.first_look())], ["/opt/b"])   # ni a la tercera
+        self.assertEqual([e["name"] for e in rootpast.load()["items"] if e.get("accepted")], ["/opt/a"])
+
+    def test_a_pass_of_an_earlier_version_is_done_again(self):
+        self.world({5: {"exe": "/opt/a"}})
+        self.assertFalse(rootpast.done({**rootpast.first_look(), "pass": 1}))
+
+
+class WhatCameWithTheEngine(Home):
+    """k3s 1.37 por su script: extrae su árbol entero y corre k3s y el shim; pigz solo corre al bajar una imagen."""
+
+    def setUp(self):
+        super().setUp()
+        self.bin = f"{self.dir}/k3s/data/0a1b/bin"
+        os.makedirs(self.bin)
+        self.k3s, self.pigz = (self.program(n) for n in ("k3s", "pigz"))
+        self.program(".sha256sums", 0o644)
+        mine = os.getuid()   # aquí el dueño es quien pasa la prueba: hace de root
+        self.patch(rootpast, "_uid", lambda st: 0 if st.st_uid == mine else st.st_uid)
+        self.owned = self.patch(kshield, "engine_owned", mock.Mock(side_effect=lambda paths: frozenset(paths)))
+        self.patch(rootpast, "look", lambda: {"ima": None, "seen": 1, "unproven": 0, "items": [item(self.k3s)]})
+
+    def program(self, name, mode=0o755):
+        with open(f"{self.bin}/{name}", "w", encoding="utf-8") as f:
+            f.write(name)
+        os.chmod(f"{self.bin}/{name}", mode)
+        return f"{self.bin}/{name}"
+
+    def new(self, *paths):
+        base = {"sets": {"executables": {}}, "gauges": {}}
+        return [a["item"] for a in baseline.compare(base, {"sets": {"executables": set(paths)}, "gauges": {}})]
+
+    def test_the_rest_of_its_tree_is_not_new(self):
+        st = rootpast.first_look()
+        self.assertEqual(list(st["alongside"]), [self.pigz])
+        self.assertIn("venían en su carpeta: 1", rootpast.finding()["detail"])
+        self.assertEqual(self.new(self.k3s, self.pigz), [])
+        rootpast.accept(self.k3s)
+        self.assertEqual(self.new(self.pigz), [])
+
+    def test_the_device_number_may_change_when_the_server_restarts(self):
+        rootpast.first_look()
+        real = os.lstat
+
+        def other(path, *a, **k):
+            st = real(path, *a, **k)
+            return mock.Mock(**{n: getattr(st, n) for n in dir(st) if n.startswith("st_")} | {"st_dev": st.st_dev + 1})
+        with mock.patch.object(rootpast.os, "lstat", other):
+            self.assertEqual(self.new(self.pigz), [])
+
+    def test_a_second_pass_does_not_vouch_for_what_came_after_the_first(self):
+        st = {k: v for k, v in rootpast.first_look().items() if k != "alongside"} | {"pass": 1}
+        config.write_json(rootpast._path(), {**st, "at": os.stat(self.pigz).st_ctime + 0.001})
+        time.sleep(0.02)
+        later = self.program("later")
+        self.assertEqual(list(rootpast.first_look()["alongside"]), [self.pigz])
+        self.assertEqual(self.new(later, self.pigz), [later])
+
+    def test_what_comes_or_changes_later_is(self):
+        rootpast.first_look()
+        later = self.program("later")
+        self.assertEqual(self.new(later, self.pigz), [later])
+        os.unlink(self.pigz)
+        self.program("pigz")
+        self.assertEqual(self.new(self.pigz), [self.pigz])
+
+    def test_only_what_is_closed_and_of_a_running_engine(self):
+        os.chmod(self.pigz, 0o775)
+        self.assertEqual(rootpast.first_look()["alongside"], {})
+        os.chmod(self.pigz, 0o755)
+        self.owned.side_effect = lambda paths: frozenset()
+        self.assertEqual(rootpast.first_look()["alongside"], {})
+        self.assertEqual(self.new(self.pigz), [self.pigz])
 
 
 class TheNotice(Home):

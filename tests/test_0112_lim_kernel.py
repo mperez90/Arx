@@ -428,6 +428,28 @@ class Helpers(unittest.TestCase):
         self.assertNotIn(b"n" * 24, put)
         self.assertEqual(put.get("hashes"), set())                            # nada de su contenido, en todo el host
 
+    def test_the_engines_built_on_liblxc_are_runtimes(self):
+        """Incus 6.0.4 en Debian 13: /usr/libexec/incus/incusd se reejecuta desde una copia sellada de sí mismo para
+        entrar en un contenedor privilegiado."""
+        d = os.path.realpath(tempfile.mkdtemp(dir=_TMP))
+        for n in ("incusd", "incus-user"):
+            with open(os.path.join(d, n), "w") as f:
+                f.write("x")
+        self.assertIn("/usr/libexec/incus", kshield.TOOL_DIRS)
+        snap = os.path.join(d, "lxd")
+        with open(snap, "w") as f:
+            f.write("x")
+        with mock.patch.object(kshield, "TOOL_DIRS", (d,)), mock.patch.object(procid, "trusted_file", lambda p: p), \
+                mock.patch.object(kshield, "RUNTIME_CONFIGS", ()), mock.patch.object(kshield, "RUNTIME_GLOBS", ()), \
+                mock.patch.object(kshield, "LXD_SNAP", snap), \
+                mock.patch.object(kshield, "verified_files", lambda named: frozenset({os.path.join(d, "incusd")})), \
+                mock.patch.object(kshield, "engine_owned", lambda e: frozenset()):
+            self.assertEqual(kshield.engine_runtimes(comms={}), [snap])
+            out = kshield.exempt_sets(comms={})[0]
+        self.assertEqual(out.get(os.path.join(d, "incusd")), kshield.X_RUNTIME)
+        self.assertNotIn(os.path.join(d, "incus-user"), out)
+        self.assertNotIn(snap, out)          # sin paquete y sin su motor en marcha, ninguna excepción
+
     def test_runtimes_found_next_to_engines_and_in_their_config(self):
         """Revisión de L1 (#3): runc junto al binario de un motor en marcha y el que nombra la config de containerd."""
         root = tempfile.mkdtemp(dir=_TMP)

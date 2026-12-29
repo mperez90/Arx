@@ -378,9 +378,14 @@ class SafeOpenTests(unittest.TestCase):
             real = os.readlink(f"/proc/self/fd/{fd}")
             self.touched.append(real)
             return real == self.fuse or real.startswith(self.fuse + "/")
-        p = mock.patch.object(fusefence, "fd_risky", side_effect=risky)
-        p.start()
-        self.addCleanup(p.stop)
+        number = fusefence.mnt_id
+
+        def mnt(fd, proc=None):       # el montaje de mentira tiene su propio número, como uno de verdad
+            real = os.readlink(f"/proc/self/fd/{fd}")
+            return -9 if real == self.fuse or real.startswith(self.fuse + "/") else number(fd, proc)
+        for p in (mock.patch.object(fusefence, "fd_risky", side_effect=risky), mock.patch.object(fusefence, "mnt_id", mnt)):
+            p.start()
+            self.addCleanup(p.stop)
 
     def tearDown(self):
         shutil.rmtree(self.tmp, ignore_errors=True)
@@ -403,6 +408,29 @@ class SafeOpenTests(unittest.TestCase):
         os.symlink("../fuse/d", os.path.join(self.tmp, "sub-link"))
         os.makedirs(os.path.join(self.tmp, "a"))
         self.assertIsNone(fusefence.safe_open(os.path.join(self.tmp, "a", "..", "sub-link", "payload")))
+
+    def test_a_mount_already_looked_at_is_not_asked_again(self):
+        """Lo que sigue en el montaje de la raíz o en el de su carpeta no se vuelve a mirar; lo que cruza a otro, sí."""
+        os.makedirs(os.path.join(self.tmp, "a", "b", "c"))
+        got = fusefence.resolve(self.tmp, "a/b/c")
+        os.close(got[0])
+        self.assertEqual(self.touched, [self.tmp])
+        del self.touched[:]
+        real, sub = fusefence.mnt_id, os.path.join(self.tmp, "a", "b")
+
+        def mnt(fd, proc=None):
+            at = os.readlink(f"/proc/self/fd/{fd}")
+            return -7 if at == sub or at.startswith(sub + "/") else real(fd)
+        with mock.patch.object(fusefence, "mnt_id", mnt):
+            os.close(fusefence.resolve(self.tmp, "a/b/c")[0])
+            self.assertEqual(self.touched, [self.tmp, sub])
+            del self.touched[:]
+            os.close(fusefence.resolve(self.tmp, "a/b/c/../../../ok")[0])
+            self.assertEqual(self.touched, [self.tmp, sub])       # de vuelta al de la raíz, que sigue abierta
+        with mock.patch.object(fusefence, "mnt_id", lambda fd, proc=None: None):
+            del self.touched[:]
+            os.close(fusefence.resolve(self.tmp, "a/b")[0])
+            self.assertEqual(self.touched, [self.tmp, os.path.join(self.tmp, "a"), sub])     # sin número, cada tramo
 
     def test_magic_link_into_the_mount_is_not_reopened(self):
         pfd = os.open(os.path.join(self.fuse, "d", "payload"), os.O_PATH)

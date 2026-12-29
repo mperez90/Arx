@@ -127,6 +127,37 @@ class Detect(Fs):
         os.unlink(self.aa)  # arrancó sin AppArmor: ni su lista existe
         self.assertEqual([(f["sev"], f["item"]) for f in mac.detect(known)], [("high", "apparmor-off")])
 
+    def test_the_profile_of_a_stopped_instance_goes_with_it(self):
+        """Incus 6.0.4 en Debian 13: parar un contenedor, quitar una red y desempaquetar una imagen retiran su perfil."""
+        names = [f"incus{n}_</var/lib/incus>" for n in
+                 ("-web1", "-web2", "_dnsmasq-incusbr0", "_archive-7a1c33d0-1f0e-4a7b-9d0c-0e6f1f2a3b4c")]
+        names[3] = names[3].split("_<")[0]                # el de desempaquetar va sin la carpeta
+        known = ["apparmor-present"] + [f"apparmor:enforce:{n}" for n in names]
+        os.makedirs(os.path.join(self.d, "systemd"))
+        with mock.patch.object(mac, "CGROUPS", self.d), mock.patch.object(mac, "NETS", self.d), \
+                mock.patch.object(mac, "RUN", self.d):
+            self.assertEqual(mac.detect(known, ["apparmor-present"]), [])
+            os.makedirs(os.path.join(self.d, "lxc.payload.web2"))        # este sigue en marcha
+            os.makedirs(os.path.join(self.d, "incusbr0"))
+            self.assertEqual([(f["sev"], f["item"]) for f in mac.detect(known, ["apparmor-present"])],
+                             [("med", f"apparmor-unloaded:{n}") for n in sorted(names[1:3])])
+            with mock.patch("arx.modules.selfprotect._cg_stat", side_effect=OSError(5, "sin poder leerlo")):
+                self.assertIn(f"apparmor-unloaded:{names[0]}",
+                              [f["item"] for f in mac.detect(known, ["apparmor-present"])])
+
+    def test_a_virtual_machine_of_lxd_is_still_there(self):
+        """LXD deja el qemu.pid de sus máquinas en la carpeta de los registros (la del paquete o la del snap)."""
+        names = [f"lxd-vm{n}_</var/lib/lxd>" for n in (1, 2)]
+        known = ["apparmor-present"] + [f"apparmor:enforce:{n}" for n in names]
+        os.makedirs(os.path.join(self.d, "logs", "vm2"))
+        os.makedirs(os.path.join(self.d, "systemd"))
+        with open(os.path.join(self.d, "logs", "vm2", "qemu.pid"), "w") as f:
+            f.write(f"{os.getpid()}\n")
+        with mock.patch.object(mac, "CGROUPS", self.d), mock.patch.object(mac, "NETS", self.d), \
+                mock.patch.object(mac, "RUN", self.d), mock.patch.object(mac, "LXD_LOGS", (os.path.join(self.d, "logs"),)):
+            self.assertEqual([f["item"] for f in mac.detect(known, ["apparmor-present"])],
+                             [f"apparmor-unloaded:{names[1]}"])
+
     def test_aa_teardown_unloading_everything_is_one_high_alert(self):
         """Revisión de W9: sin perfiles cargados no se avisaba de nada (la presencia salía de que quedara alguno)."""
         self.mode[0] = "disabled"

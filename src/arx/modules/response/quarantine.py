@@ -1249,7 +1249,10 @@ def _kill_and_quarantine(finding: dict) -> str:
         # primero la evidencia: si se borró a sí mismo, al morir se pierde con él
         running = next(((p, st) for p in pids if (st := _running_exe(p, births.get(p))) is not None), None)
         q = None
-        if running is None:
+        boxed = running is None and (finding.get("container") or target.get("container"))
+        if boxed:
+            pass   # la ruta es la de dentro del contenedor: en el host, ese nombre es de otro fichero (o de ninguno)
+        elif running is None:
             q = quarantine_file(exe, kind=finding.get("kind"))   # nada corre ya: la ruta, sin enlaces ni nada que no sea un fichero
         else:
             pid, st = running
@@ -1261,7 +1264,9 @@ def _kill_and_quarantine(finding: dict) -> str:
                     os.close(got[0])
             else:   # ya no está, o es otra cosa: la copia es la del proceso y la ruta no se toca
                 q = quarantine_file(exe, source=f"/proc/{pid}/exe", remove=False, restorable=False)
-        if q is None:
+        if boxed:
+            parts.append(tr("the process had already ended: its file is inside the container and was not touched"))
+        elif q is None:
             parts.append(tr("the file could not be quarantined"))
         elif getattr(q, "how", "moved") in ("moved", "link"):
             parts.append(tr("file quarantined (recover it with: arx restore {q})", q=os.path.basename(q)))

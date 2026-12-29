@@ -14,8 +14,11 @@ cuando ya se leyó todo lo que había en la cola: se juzga en ese momento, y se 
 """
 from __future__ import annotations
 
+import ctypes
 import os
 import select
+import socket
+import struct
 import threading
 import time
 
@@ -31,6 +34,10 @@ EPISODE_S = 600.0             # lo que vuelve a pasar antes de esto es el mismo 
 ASK_MAX = 1 << 16             # veces que se piden los avisos de una vez, como mucho
 NAMES = 5
 INIT_PID_NS = 0xEFFFFFFC      # el espacio de pids del sistema: solo a ese le cuenta el núcleo los nacimientos
+
+SO_ATTACH_FILTER = 26
+NOTICE = 76                   # un aviso: nlmsghdr (16), cn_msg (20) y proc_event (40)
+FORK, EXIT = 0x1, 0x80000000
 
 _lock = threading.Lock()
 _tries = [0]                  # los hilos que crearon los lectores para probarse: también cuentan, y no son de nadie más
@@ -54,6 +61,42 @@ def births() -> int | None:
     """Los que han nacido, sin contar las pruebas de los lectores: si no cambia, no nació nadie. None si no se sabe."""
     n = procid.births()
     return None if n is None else n - _tries[0]
+
+
+def processes_filter(pid: int) -> bytes:
+    """El filtro (BPF clásico) que deja fuera los avisos de hilos que nacen o acaban: a nadie en Arx le hacen falta y son
+    más de la mitad. Pasa todo lo demás: los procesos, las otras clases de aviso, la respuesta del núcleo, lo que no tenga la
+    forma exacta de un aviso suelto, y los hilos de `pid`, que es con lo que un lector comprueba que oye."""
+    def ins(code: int, k: int = 0, jt: int = 0, jf: int = 0) -> bytes:
+        return struct.pack("=HBBI", code, jt, jf, k)
+
+    def raw(v: int) -> int:           # el filtro lee cada palabra en orden de red, y estas van en el de la máquina
+        return struct.unpack("!I", struct.pack("=I", v))[0]
+
+    load, size, same, same_x, tax, ret = 0x20, 0x80, 0x15, 0x1D, 0x07, 0x06
+    drop, keep = 20, 21
+    return b"".join((
+        ins(size), ins(same, NOTICE, 0, keep - 2),
+        ins(load, 0), ins(same, raw(NOTICE), 0, keep - 4),
+        ins(load, 16), ins(same, raw(1), 0, keep - 6),         # CN_IDX_PROC
+        ins(load, 20), ins(same, raw(1), 0, keep - 8),         # CN_VAL_PROC
+        ins(load, 36), ins(same, raw(FORK), 5, 0), ins(same, raw(EXIT), 0, keep - 11),
+        ins(load, 52), ins(tax), ins(load, 56), ins(same_x, 0, keep - 15, drop - 15),
+        ins(load, 64), ins(same, raw(pid), keep - 17, 0), ins(tax), ins(load, 60), ins(same_x, 0, keep - 20, drop - 20),
+        ins(ret, 0), ins(ret, 0xFFFFFFFF)))
+
+
+def only_processes(sock) -> bool:
+    """Pone ese filtro en la conexión, antes de pedir los avisos. Si el núcleo no lo acepta, llegan todos, como sin él."""
+    try:
+        if not _told_here():
+            return False
+        prog = processes_filter(os.getpid())
+        buf = ctypes.create_string_buffer(prog, len(prog))
+        sock.setsockopt(socket.SOL_SOCKET, SO_ATTACH_FILTER, struct.pack("@HP", len(prog) // 8, ctypes.addressof(buf)))
+        return True
+    except (OSError, AttributeError):
+        return False
 
 
 def _told_here() -> bool:

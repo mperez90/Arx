@@ -450,6 +450,11 @@ class IntegrityAttributionTests(unittest.TestCase):
         self.addCleanup(setattr, sensors, "_writers", None)
         i18n.set_lang("en")
         self.addCleanup(i18n.set_lang, "es")
+        self.cron = os.path.join(self.d, "cron.d")
+        os.mkdir(self.cron)
+        st = os.stat(self.cron)
+        self.sed = [r.replace("/etc/cron.d", self.cron).replace(
+            "inode=1 ", f"inode={st.st_ino} dev={os.major(st.st_dev):02x}:{os.minor(st.st_dev):02x} ") for r in self.SED]
 
     def _states(self, before: str, after: str, at: float = 1731500000.0):
         path = os.path.join(self.d, "job")
@@ -461,20 +466,20 @@ class IntegrityAttributionTests(unittest.TestCase):
 
     def test_a_sed_rename_is_attributed_to_the_target_file(self):
         at = time.time() - 60  # reciente: lo de hace más de 30 días se olvida al guardar
-        self.assertTrue(self.s._note_writer([r.replace("1731600000.100", f"{at:.3f}") for r in self.SED]))
-        ws = self.s.writers_of("/etc/cron.d/backup")
+        self.assertTrue(self.s._note_writer([r.replace("1731600000.100", f"{at:.3f}") for r in self.sed]))
+        ws = self.s.writers_of(f"{self.cron}/backup")
         self.assertEqual((ws[-1]["exe"], ws[-1]["pid"], ws[-1]["auid"], ws[-1]["ses"]), ("/usr/bin/sed", "1234", "1000", "4"))
-        self.assertTrue(self.s.writers_of("/etc/cron.d/sedAbC12"))  # el temporal también
-        self.assertEqual(self.s.writers_of("/etc/cron.d/backup", since=at + 1), [])
+        self.assertTrue(self.s.writers_of(f"{self.cron}/sedAbC12"))  # el temporal también
+        self.assertEqual(self.s.writers_of(f"{self.cron}/backup", since=at + 1), [])
         self.s._writers_save()
         self.s._writers = None  # sobrevive a un reinicio de Arx
-        self.assertEqual(len(self.s.writers_of("/etc/cron.d/backup")), 1)
-        self.s._writers_load()["/etc/cron.d/old"] = [{"at": time.time() - 40 * 86400, "exe": "/x"}]
+        self.assertEqual(len(self.s.writers_of(f"{self.cron}/backup")), 1)
+        self.s._writers_load()[f"{self.cron}/old"] = [{"at": time.time() - 40 * 86400, "exe": "/x"}]
         self.s._writers_save()
-        self.assertEqual(self.s.writers_of("/etc/cron.d/old"), [])  # más de 30 días: olvidado
+        self.assertEqual(self.s.writers_of(f"{self.cron}/old"), [])  # más de 30 días: olvidado
 
     def test_a_failed_write_is_not_an_author(self):
-        failed = [self.SED[0].replace("success=yes", "success=no")] + self.SED[1:]
+        failed = [self.sed[0].replace("success=yes", "success=no")] + self.sed[1:]
         self.assertFalse(self.s._note_writer(failed))
 
     def test_the_alert_says_who_wrote_the_file(self):
@@ -487,8 +492,8 @@ class IntegrityAttributionTests(unittest.TestCase):
 
     def test_only_writes_after_the_sealed_state_count(self):
         path, sealed, now = self._states("0 1 * * * root /bin/a\n", "0 2 * * * root /bin/a\n", at=1731700000.0)
-        self.s._note_writer(self.SED)  # escrito antes de sellar ese estado
-        self.s._writers_load()[path] = self.s._writers_load().pop("/etc/cron.d/backup")
+        self.s._note_writer(self.sed)  # escrito antes de sellar ese estado
+        self.s._writers_load()[path] = self.s._writers_load().pop(f"{self.cron}/backup")
         found, _ = self.i.drift(sealed, now, writers=self.s.writers_of)
         self.assertNotIn("by", found[0])
 

@@ -305,6 +305,7 @@ def _ask(sock: socket.socket, times: int = 1) -> None:
 def _subscribe() -> socket.socket:
     sock = socket.socket(socket.AF_NETLINK, socket.SOCK_DGRAM, NETLINK_CONNECTOR)
     sock.bind((0, CN_IDX_PROC))
+    cnsilence.only_processes(sock)
     _ask(sock)
     _state["rcvbuf"] = _grow_buffer(sock)
     return sock
