@@ -17,7 +17,9 @@ from arx.modules import vitals
 # conjunto con su gate vivo, nadie más crea en bpffs un nombre así (bpflsm.sec_name_program)
 PIN = "/sys/fs/bpf/arx-sec-tpm-half"
 MAP_NAME = b"arx_tpm_half"
-STATES = ("ok", "created", "locked", "replaced", "gone")    # lo que dio half_start, por su número (1…)
+# lo que dio half_start, por su número (1…); «next»: lo que deja el gate que sale en un soft-reboot para el siguiente (el
+# valor cubierto con la mitad del disco, tpmseal.half_wrap: el índice sigue cerrado y systemd no guarda nada)
+STATES = ("ok", "created", "locked", "replaced", "gone", "next")
 VALUE = 1 + 32 + 34       # el resultado y, con «ok» o «created», la mitad del TPM y el nombre del índice (no el valor:
                           # sin la mitad del disco no sirve, y el gate lo deriva y lo comprueba)
 UNIT = "arx-tpm-lock.service"
@@ -350,7 +352,7 @@ def take() -> tuple[str, bytes | None, bytes | None] | None:
     if len(raw) != VALUE or not 1 <= raw[0] <= len(STATES):
         return None
     state, h, name = STATES[raw[0] - 1], raw[1:33], raw[33:67]
-    if state in ("ok", "created") and any(h):
+    if state in ("ok", "created", "next") and any(h):
         return state, h, name
     return state, None, None
 
@@ -448,7 +450,9 @@ def started_before() -> list[str] | None:
     import subprocess
 
     from arx import runcmd
-    from arx.modules import earlyunits
+    from arx.modules import earlyunits, selfprotect
+    if selfprotect._soft_count():
+        return None         # tras un soft-reboot, el índice ya estaba cerrado antes de que arrancara nada de ahora
     if not _mono("ExecMainStartTimestampMonotonic", UNIT):
         return None
     cut = _mono("ActiveEnterTimestampMonotonic", "sysinit.target")

@@ -5418,17 +5418,22 @@ def half_prepare(held: list | None = None) -> dict:
             # comprobarlo, lo guarda este proceso)
             left = _PREPARED.pop("half_left", None) or tpmlock.take()
             if left is not None:
-                came = "map"
                 tpmseal._half["other"] = True   # la unidad temprana pudo no poder quitar el índice del otro número
                 state, h, name = left
+                came = "next" if state == "next" else "map"
                 if state == "read":
                     state = "locked"        # alguien lo abrió antes que el gate, o rehízo su guarda: como ya leído
                 if h is not None:
-                    auth = tpmseal.half_auth(tpmseal._auth_value(create=False) or b"", h, name)
+                    # «next»: del gate que salió en el soft-reboot; si no, de arx-tpm-lock
+                    derive = tpmseal.half_unwrap if came == "next" else tpmseal.half_auth
+                    auth = derive(tpmseal._auth_value(create=False) or b"", h, name)
+                    state = "ok" if came == "next" else state
                     if tpmseal.half_verified(auth):
                         tpmseal._half.update(auth=auth, done=bool((tpmseal.half_record() or {}).get("done")))
                     else:
                         state = "replaced"  # el mapa lo pudo poner otro: sin lo apuntado y el testigo, no se toma
+                elif came == "next":
+                    state = "locked"
                 nv_said = state if h is None else None   # lo que leyó del TPM la unidad temprana
             else:
                 state = nv_said = tpmseal.half_start(move, create=_half_create_here())
@@ -8555,6 +8560,8 @@ class Keeper:
                 except OSError as e:
                     set_trouble(doing, e)
                 self._half_to_set(sec)
+                if reason == "soft-reboot":
+                    self._half_to_next()
             if reason in ("off", "remove"):
                 doing = tr("remove it")
                 sec.unpin()             # quitar Arx con permiso o la protección apagada: el conjunto se quita entero
@@ -8581,6 +8588,24 @@ class Keeper:
         finally:
             sec.close()
         self.sec_state = "off"
+
+    def _half_to_next(self) -> None:
+        """Al salir en un soft-reboot: systemd suelta lo que guardaba, el conjunto queda vacante (nadie lo lee sin constar
+        en él) y el índice del TPM sigue cerrado. El valor va, cubierto con la mitad del disco, en el mapa de
+        arx-tpm-lock, con sus guardas: el gate siguiente lo toma como toma el de la unidad temprana, una sola vez."""
+        from arx import tpmseal
+        from arx.modules import tpmlock
+        auth = tpmseal._half.get("auth")
+        if auth is None:
+            return
+        try:
+            disk = tpmseal._auth_value(create=False)
+            if disk is None:
+                return
+            tpmlock.sysctl_guard()          # si ya hay una, se queda la que hay
+            tpmlock.leave("next", *tpmseal.half_wrap(disk, auth))
+        except (OSError, ValueError, tpmseal.TPMError) as e:
+            vitals.swallowed("selfprotect.Keeper._half_to_next", e)
 
     def _drop_handed_back(self) -> list[str]:
         """B2: al irse por una bajada autorizada, del fichero de los secretos sale solo lo que se devolvió a esa versión

@@ -1289,6 +1289,26 @@ def half_auth(disk_half: bytes, tpm_half: bytes, name: bytes) -> bytes:
     return sealbox.hkdf(disk_half + tpm_half, b"arx-tpm-auth-v2", b"arx-tpm-auth-v2|" + name, 32)
 
 
+def _next_pad(disk_half: bytes, nonce: bytes) -> bytes:
+    return hmac.new(disk_half, b"arx-tpm-next|" + nonce, hashlib.sha256).digest()
+
+
+def half_wrap(disk_half: bytes, auth: bytes) -> tuple[bytes, bytes]:
+    """El valor de autorización cubierto con la mitad del disco: (32 bytes, 34 al azar), lo que cabe en el mapa de
+    arx-tpm-lock. Sin la mitad del disco no dice nada, como la mitad del TPM que deja allí la unidad."""
+    if len(disk_half) != 32 or len(auth) != 32:
+        raise ValueError("bad halves")
+    nonce = os.urandom(34)
+    return bytes(a ^ b for a, b in zip(auth, _next_pad(disk_half, nonce), strict=True)), nonce
+
+
+def half_unwrap(disk_half: bytes, covered: bytes, nonce: bytes) -> bytes:
+    """El valor que cubrió half_wrap (quien lo use lo comprueba: half_verified)."""
+    if len(disk_half) != 32 or len(covered) != 32 or len(nonce) != 34:
+        raise ValueError("bad halves")
+    return bytes(a ^ b for a, b in zip(covered, _next_pad(disk_half, nonce), strict=True))
+
+
 def half_proof(auth: bytes) -> str:
     """Lo que se guarda (sellado con el valor anterior) para saber, sin el valor, que un índice da el de siempre."""
     return hmac.new(auth, b"arx-nv-ok", hashlib.sha256).hexdigest()

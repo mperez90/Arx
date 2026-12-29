@@ -1124,6 +1124,47 @@ class TheEarlyUnitLeavesItToTheGate(_Halves):
         self.assertEqual(tpmseal._half["auth"], first)
         self.assertNotIn(self.tl.PIN, self.pin.pins)                         # el mapa, quitado
 
+    def soft_reboot(self, auth):
+        """El gate se va en un soft-reboot: el proceso siguiente no sabe nada y el índice del TPM sigue cerrado."""
+        self.assertTrue(self.tl.leave("next", *tpmseal.half_wrap(tpmseal._auth_value(create=False), auth)))
+        tpmseal._half.update(auth=None, done=None, other=False)
+        tpmseal._read.clear()
+        self.sp._PREPARED.clear()
+
+    def test_after_a_soft_reboot_the_gate_takes_what_the_one_before_left(self):
+        first = self.first()
+        self.tl.run_unit()
+        self.sp.half_prepare()
+        self.soft_reboot(first)
+        self.assertEqual(tpmseal.half_read_once()[0], "locked")             # el TPM ya no la da en este arranque
+        self.assertEqual(self.sp.half_prepare(), {"state": "ok", "from": "next"})
+        self.assertEqual(tpmseal._half["auth"], first)
+        self.assertNotIn(self.tl.PIN, self.pin.pins)                         # una sola vez
+
+    def test_after_a_soft_reboot_another_value_is_not_taken(self):
+        self.first()
+        self.tl.run_unit()
+        self.sp.half_prepare()
+        self.soft_reboot(bytes(32))
+        got = self.sp.half_prepare()
+        self.assertEqual((got["state"], got["from"]), ("replaced", "next"))
+        self.assertNotIn("rotated", got)                                     # el índice del TPM es el de siempre
+        self.assertIsNone(tpmseal._half["auth"])
+
+    def test_after_a_soft_reboot_it_is_not_lost_when_the_tpm_does_not_answer(self):
+        from unittest import mock
+        first = self.first()
+        self.tl.run_unit()
+        self.sp.half_prepare()
+        self.soft_reboot(first)
+
+        def busy(auth):
+            raise tpmseal.TPMError(0x922, "retry")
+        with mock.patch.object(tpmseal, "half_verified", busy):
+            self.assertEqual(self.sp.half_prepare()["state"], "error")
+        self.assertEqual(self.sp.half_prepare(self.sp._PREPARED["half_held"]), {"state": "ok", "from": "next"})
+        self.assertEqual(tpmseal._half["auth"], first)
+
     def test_with_the_protection_off_none_is_made(self):
         self.on = False
         self.assertEqual(self.tl.run_unit(), 0)
@@ -1653,6 +1694,31 @@ class TheSetCarriesItWhenSystemdCannot(_Gate):
         self.assertEqual(self.leave(None, kept=True, preserve="restart"), b"")
         self.assertNotEqual(self.leave(None, kept=True, preserve="no"), b"", "systemd lo suelta al pararse")
         self.assertNotEqual(self.leave(None, kept=True), b"", "systemd 252: sin FileDescriptorStorePreserve")
+
+    def next_left(self, reason, auth=AUTH, disk=b"d" * 32):
+        """Lo que queda en el mapa de arx-tpm-lock cuando el gate sale por `reason`."""
+        from unittest import mock
+        from arx.modules import tpmlock
+        left = []
+        with mock.patch.object(tpmlock, "leave", lambda *a: left.append(a) or True), \
+                mock.patch.object(tpmlock, "sysctl_guard", lambda: True), \
+                mock.patch.object(tpmseal, "_auth_value", lambda create=False: disk), \
+                mock.patch.object(self, "AUTH", auth):
+            self.leave(reason)
+        return left
+
+    def test_in_a_soft_reboot_it_goes_covered_in_the_map_of_the_early_unit(self):
+        (state, covered, nonce), = self.next_left("soft-reboot")
+        self.assertEqual(state, "next")
+        self.assertNotIn(self.AUTH, covered + nonce)
+        self.assertEqual(tpmseal.half_unwrap(b"d" * 32, covered, nonce), self.AUTH)
+
+    def test_only_then_and_only_with_both_values(self):
+        for reason in (None, "window", "package", "off", "remove"):
+            with self.subTest(reason=reason):
+                self.assertEqual(self.next_left(reason), [])
+        self.assertEqual(self.next_left("soft-reboot", auth=None), [])
+        self.assertEqual(self.next_left("soft-reboot", disk=None), [])
 
     def arrive(self, put=(None, None), wait=True, use=True, with_half=True):
         from unittest import mock

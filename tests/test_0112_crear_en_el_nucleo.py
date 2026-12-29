@@ -67,6 +67,8 @@ NUMBER = {("modules/bpflsm.py", ""), ("modules/bpflsm.py", "_sys"), ("modules/bp
 BEFORE_THE_GATE = {("modules/tpmlock.py", "_guard"), ("modules/tpmlock.py", "sysctl_guard"),
                    ("modules/tpmlock.py", "leave"), ("modules/tpmlock.py", "_leave_read")}
 EARLY_UNIT = ("modules/tpmlock.py", "run_unit")
+# lo que el gate deja con las mismas funciones para el que le sigue en un reinicio suave
+LEFT_BY_THE_GATE = ("modules/selfprotect.py", ("Keeper", "_half_to_next"))
 
 
 def sources():
@@ -185,10 +187,15 @@ class WhereItIsCreated(unittest.TestCase):
                 self.assertTrue(inside or top in BY_THE_CALLER | OF_THE_GATE, (target, top))
 
     def test_those_of_the_early_unit_are_built_only_by_it(self):
+        left = []
         for m in self.modules:
             for where, what, _first, _inside in m.calls:
                 if what in BEFORE_THE_GATE:
+                    if (m.rel, tuple(where)) == LEFT_BY_THE_GATE:
+                        left.append(what[1])
+                        continue
                     self.assertIn((m.rel, where[0] if where else ""), BEFORE_THE_GATE | {EARLY_UNIT}, (m.rel, where, what))
+        self.assertEqual(sorted(left), ["leave", "sysctl_guard"])
 
 
 class HowItIsRead(unittest.TestCase):

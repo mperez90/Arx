@@ -10,8 +10,8 @@ os.environ.setdefault("ARX_LANG", "es")
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "src"))
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-from arx import sdbus  # noqa: E402
-from arx.modules import bpflsm, gatesign, gaterelay, life, selfprotect  # noqa: E402
+from arx import sdbus, tpmseal  # noqa: E402
+from arx.modules import bpflsm, gatesign, gaterelay, life, selfprotect, tpmlock  # noqa: E402
 
 SOFT = [("soft-reboot.target", "start"), ("arx-gate.service", "stop")]
 
@@ -151,6 +151,38 @@ class ItsFarewellIsAReboot(unittest.TestCase):
         s._farewell()
         self.assertEqual(said, [("reboot", None)])
         self.assertIn("reboot", life.GRACE)
+
+
+class TheValueOfTheTpmIsCovered(unittest.TestCase):
+    """Lo que un gate deja al siguiente en un reinicio suave no dice nada sin la mitad del disco."""
+    DISK, AUTH = bytes(range(32)), bytes(range(100, 132))
+
+    def test_it_comes_back_with_the_half_of_the_disk_and_only_with_it(self):
+        covered, nonce = tpmseal.half_wrap(self.DISK, self.AUTH)
+        self.assertEqual((len(covered), len(nonce)), (32, 34))
+        self.assertEqual(tpmseal.half_unwrap(self.DISK, covered, nonce), self.AUTH)
+        self.assertNotEqual(tpmseal.half_unwrap(b"x" * 32, covered, nonce), self.AUTH)
+
+    def test_no_two_are_alike(self):
+        one, two = tpmseal.half_wrap(self.DISK, self.AUTH), tpmseal.half_wrap(self.DISK, self.AUTH)
+        self.assertNotEqual(one[0], two[0])
+        self.assertNotEqual(one[1], two[1])
+
+    def test_values_of_another_size_are_refused(self):
+        covered, nonce = tpmseal.half_wrap(self.DISK, self.AUTH)
+        for f, args in ((tpmseal.half_wrap, (b"", self.AUTH)), (tpmseal.half_wrap, (self.DISK, b"a")),
+                        (tpmseal.half_unwrap, (b"", covered, nonce)), (tpmseal.half_unwrap, (self.DISK, covered, b""))):
+            with self.subTest(f=f.__name__, args=args), self.assertRaises(ValueError):
+                f(*args)
+
+
+class WhatStartedBeforeTheIndexWasClosed(unittest.TestCase):
+    def test_nothing_is_said_after_a_soft_reboot(self):
+        """El índice se cerró en el arranque de antes: lo que arranca ahora no pudo leerlo."""
+        def asked(*a):
+            raise AssertionError("no hace falta preguntarlo")
+        with mock.patch.object(selfprotect, "_soft_count", lambda: 1), mock.patch.object(tpmlock, "_mono", asked):
+            self.assertIsNone(tpmlock.started_before())
 
 
 if __name__ == "__main__":
