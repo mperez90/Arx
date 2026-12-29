@@ -248,12 +248,12 @@ class _Proc:
                 mock.patch.object(peerid, "_cloexec", lambda pid, n: self.table[n][2]),
                 mock.patch.object(peerid, "MAX_SCAN_FDS", 64)]
 
-    def holds(self, cloexec=False):
+    def holds(self, cloexec=False, reading=False):
         ps = self.patches()
         for p in ps:
             p.start()
         try:
-            return peerid.holds(_Conn(), 9, cloexec=cloexec)
+            return peerid.holds(_Conn(), 9, cloexec=cloexec, reading=reading)
         finally:
             for p in reversed(ps):
                 p.stop()
@@ -541,6 +541,18 @@ class TheProcessHoldsTheOtherEndNow(unittest.TestCase):
                 self.assertIsNone(_Proc({5: (self.THEIRS, self.THEIR_CK, True)}, self.peers(),
                                         getfd_err=err).holds(cloexec=True), err)
             self.assertEqual(asked, [(500, self.MINE, self.THEIRS, [5], True)])
+
+    def test_only_reading_when_asked(self):
+        """`reading`: se decide sin coger ningún descriptor del otro proceso."""
+        asked = []
+        p = _Proc({5: (self.THEIRS, self.THEIR_CK, True)}, self.peers())
+        with mock.patch.object(peerid, "holds_read_only",
+                               lambda pidfd, pid, mine, theirs, cands, cloexec=False:
+                               asked.append((pid, mine, theirs, cands, cloexec)) or None), \
+                mock.patch.object(peerid, "_Taker", side_effect=AssertionError("no se coge nada")):
+            self.assertIsNone(p.holds(reading=True))
+        self.assertEqual(asked, [(500, self.MINE, self.THEIRS, [5], False)])
+        self.assertFalse(p.got)
 
     def test_without_the_call_it_cannot_be_checked(self):
         with self.assertRaises(peerid.Unverifiable):

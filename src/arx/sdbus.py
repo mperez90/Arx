@@ -458,7 +458,9 @@ def _pid1_holds(ino: int, proc: str = "/proc") -> bool | None:
 
 
 def _pid1_exact(s: socket.socket) -> bool | None:
-    """¿PID 1 tiene AHORA el otro extremo de `s`? (peerid.holds con un pidfd de PID 1). None si no se puede saber."""
+    """¿PID 1 tiene AHORA el otro extremo de `s`? (peerid.holds con un pidfd de PID 1). None si no se puede saber. Solo
+    leyendo: coger un descriptor de PID 1 pide el permiso de adjuntarse a él, que el gate no da a una orden mientras PID 1
+    le guarda un valor (bpflsm.PID1_HOLDS)."""
     try:
         from arx.modules import peerid
     except ImportError:
@@ -468,7 +470,7 @@ def _pid1_exact(s: socket.socket) -> bool | None:
         pidfd = os.pidfd_open(1) if hasattr(os, "pidfd_open") else None
         if pidfd is None:
             return None
-        return peerid.holds(s, pidfd) is None
+        return peerid.holds(s, pidfd, reading=True) is None
     except (OSError, peerid.Unverifiable):
         return None
     finally:
@@ -735,8 +737,8 @@ def _check_peer(s: socket.socket, deadline: float | None = None, proc: str = "/p
     held = _pid1_holds(peer, proc)
     if held and proc == "/proc":
         # V1 (peerid): el número de inodo que da /proc no identifica un socket (32 bits, común a todas las familias):
-        # el descriptor, cogido a PID 1 con pidfd_getfd, y su cookie, exactos por sock_diag en los dos sentidos. Sin
-        # con qué (sin permiso de ptrace sobre PID 1, un núcleo sin pidfd_getfd), lo de antes
+        # que lo que tiene PID 1 sea un socket unix, y en sock_diag uno solo con ese número cuyo par es el nuestro (con
+        # la cookie del nuestro). Sin con qué, lo de antes
         exact = _pid1_exact(s)
         if exact is not None:
             held = exact

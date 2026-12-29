@@ -386,6 +386,19 @@ class StrictReading(unittest.TestCase):
             sdbus._Reader(b"\x10\0\0\0abc").read("s")
 
 
+class PidOneIsOnlyRead(unittest.TestCase):
+    def test_no_descriptor_of_it_is_taken(self):
+        """Comprobar que el otro extremo es de PID 1 no le coge ningún descriptor."""
+        from arx.modules import peerid
+        asked = []
+        r, w = os.pipe()
+        self.addCleanup(os.close, w)
+        with mock.patch.object(os, "pidfd_open", lambda pid, *a: r, create=True), \
+                mock.patch.object(peerid, "holds", lambda s, pidfd, **kw: asked.append((s, pidfd, kw))):
+            self.assertTrue(sdbus._pid1_exact("s"))
+        self.assertEqual(asked, [("s", r, {"reading": True})])
+
+
 class TheGateReadsItsCache(unittest.TestCase):
     def setUp(self):
         self.addCleanup(selfprotect._unit_cache.update, {"on": False, "data": {}, "at": {}})

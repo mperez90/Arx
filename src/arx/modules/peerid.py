@@ -476,9 +476,10 @@ def _candidates(pid: int, want: int) -> list[int] | None:
     return out
 
 
-def holds(conn: socket.socket, pidfd: int, cloexec: bool = False) -> str | None:
+def holds(conn: socket.socket, pidfd: int, cloexec: bool = False, reading: bool = False) -> str | None:
     """¿El proceso de `pidfd` tiene AHORA el otro extremo de `conn`? None si sí; si no, por qué. Unverifiable si falta
-    con qué comprobarlo (quien llama niega el papel igual, y lo dice)."""
+    con qué comprobarlo (quien llama niega el papel igual, y lo dice). `reading`: solo leyendo (holds_read_only), sin
+    coger ningún descriptor de ese proceso."""
     pid = pidfd_pid(pidfd)
     if pid is None or not alive(pidfd):
         return "gone"
@@ -494,7 +495,7 @@ def holds(conn: socket.socket, pidfd: int, cloexec: bool = False) -> str | None:
     if not theirs:
         return "no peer"
     cands = _candidates(pid, theirs)
-    if _hands_off(who):
+    if reading or _hands_off(who):
         return holds_read_only(pidfd, pid, mine, theirs, cands, cloexec)
     try:
         with _Taker(pidfd, who) as take:
