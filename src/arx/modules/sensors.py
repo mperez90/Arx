@@ -2744,6 +2744,19 @@ def _escalate_drift(sev: str, box: dict, volume: str | None = None) -> str:
         return sev
 
 
+def _installed_inside(pids: list[int], exe: str) -> str | None:
+    """El paquete del contenedor que trajo ese programa después de crearlo. Lo dice la base de paquetes de dentro, que
+    puede escribir el root de dentro: sirve para explicarlo, no para bajar la gravedad."""
+    from arx.modules import boxpkg
+    for pid in pids[:4]:
+        try:
+            if name := boxpkg.package_of(pid, exe):
+                return name
+        except (OSError, ValueError):
+            continue
+    return None
+
+
 def detect_container_drift(known=(), proc_root: str = "/proc", extra=None) -> list[dict]:
     """Hallazgos de drift. high; crit si corre desde un directorio temporal o es un minero conocido; info si lo lanzó
     un administrador desde fuera (docker exec, kubectl exec: su padre está fuera del contenedor). `extra`: lo que el
@@ -2771,12 +2784,18 @@ def detect_container_drift(known=(), proc_root: str = "/proc", extra=None) -> li
         box = g["box"]
         sev = _escalate_drift(sev, box, g.get("volume"))   # 0.1.2 · cobertura-red (06-H3, revisión O3)
         who = ", ".join(map(str, sorted(g["pids"]))) or tr("{v}, already ended", v=", ".join(map(str, g["ended"])))
+        package = None if g["admin"] or g.get("volume") else _installed_inside(
+            sorted(g["pids"]) or [d["pid"] for d in container_processes(proc_root) if d["box"]["id"] == g["box"]["id"]], exe)
         out.append({
             "sev": sev, "kind": "container_drift",
             "detail": tr("container {runtime} {cid} ran a program that was not in its image: {exe} (pid {v})",
                          runtime=box["runtime"], cid=box["id"][:12], exe=exe, v=who),
             "why": (tr("an administrator started it from outside the container (docker exec / kubectl exec)")
                     if g["admin"] else
+                    tr("the package manager of the container says that it installed it, from its package {package}, after "
+                       "the container was created. If this image does that when it starts, accept it once and it counts "
+                       "for every container of the image; if not, someone is installing tools inside",
+                       package=package) if package else
                     tr("it ran from a writable volume mounted into the container ({mount}): what is written there did "
                        "not come with the image", mount=g["volume"]) if g.get("volume") else
                     tr("the file changed after the container was created, and an image does not change: it was put there "

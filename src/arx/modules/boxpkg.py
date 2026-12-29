@@ -336,6 +336,50 @@ def _root(pid: int) -> tuple[int, int | None] | None:
         os.close(got[0])
 
 
+def _same_mount(pid: int, name: str, mount: int, follow: bool = True) -> tuple[os.stat_result, str] | None:
+    """(stat, ruta de verdad dentro) de `name` si está en ese montaje."""
+    got = fusefence.resolve(_top(pid), name, pid=pid, follow=follow)
+    if got is None:
+        return None
+    pfd, st, real = got
+    if pfd is None:
+        return None
+    try:
+        return (st, "/" + "/".join(real)) if real is not None and fusefence.mnt_id(pfd) == mount else None
+    finally:
+        os.close(pfd)
+
+
+def writes_in_its_root(pid: int, path: str) -> bool:
+    """¿Está `path` en la raíz propia del contenedor de `pid`, y no en una carpeta o un fichero del host montados dentro? Un
+    fichero que ya no está cuenta por su carpeta."""
+    top = _root(pid)
+    if top is None or top[1] is None or not path.startswith("/"):
+        return False
+    if _same_mount(pid, os.path.dirname(path), top[1]) is None:
+        return False
+    return _same_mount(pid, path, top[1], follow=False) is not None or fusefence.last_why() == "missing"
+
+
+def came_with_its_box(pid: int, exe: str) -> bool:
+    """¿El programa que corre `pid` venía con su contenedor? En uno de aplicación, en la imagen: no está en la capa que se
+    puede escribir desde dentro ni en un montaje, así que nadie de dentro ha podido ponerlo. En uno de sistema, que no
+    tiene imagen, de un paquete suyo. Lo que no se sabe es que no."""
+    box = containers.verify(pid, containers.identify(containers._cgroup(pid)))
+    top = _root(pid) if box else None
+    if top is None or top[1] is None:
+        return False
+    runs = fusefence.stat_proc_exe(pid)
+    if runs is None:
+        return False
+    there = _same_mount(pid, exe, top[1])
+    if there is None or there[1] != exe or (there[0].st_dev, there[0].st_ino) != (runs.st_dev, runs.st_ino):
+        return False
+    if box.get("runtime") in containers.SYSTEM_CONTAINERS:
+        return package_of(pid, exe, (runs.st_dev, runs.st_ino)) is not None
+    return containers.drifted(exe, containers.layers(pid, box)[0]) is False
+
+
 def _is_account(uid: int) -> bool:
     import pwd
     try:

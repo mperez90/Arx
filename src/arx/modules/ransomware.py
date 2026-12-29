@@ -2393,6 +2393,26 @@ class Watch:
         cache[exe] = (now, loose)
         return loose
 
+    def _of_its_box(self, pid: int, path: str) -> bool:
+        """¿Es un programa que venía con su contenedor escribiendo en la raíz de ese contenedor? Es a un contenedor lo que un
+        programa de un paquete al host: su apk o su dpkg cambian el /etc de dentro. En una carpeta del host, no."""
+        from arx.modules import boxpkg, containers
+        try:
+            exe, st = os.readlink(f"{containers.PROC_ROOT}/{pid}/exe"), fusefence.stat_proc_exe(pid)
+            if st is None or exe.startswith(("/tmp/", "/var/tmp/", "/dev/shm/", "/run/", "/memfd:")):
+                return False
+            cache = self.__dict__.setdefault("_box_cache", {})
+            key = (pid, exe, st.st_dev, st.st_ino, st.st_ctime_ns)
+            now = time.monotonic()
+            hit = cache.get(key)
+            if hit is None or now - hit[0] > (600 if hit[1] else 5):
+                if len(cache) > 256:
+                    cache.clear()
+                hit = cache[key] = (now, boxpkg.came_with_its_box(pid, exe))
+            return hit[1] and boxpkg.writes_in_its_root(pid, path)
+        except (OSError, ValueError):
+            return False
+
     def _corroborated(self, pid: int, exe: str, info: dict | None = None, cls: str = "") -> bool:
         """Algo más que el borrado: un cebo tocado, un programa desde un sitio temporal o que cualquiera puede cambiar,
         ficheros del sistema machacados por ese mismo proceso hace poco, o un programa de ningún paquete. Tercera ronda
@@ -2423,7 +2443,7 @@ class Watch:
         if any(x in path for x in SYSTEM_SKIP):
             return None
         bad = destroyed_system(path) is True or self._package_says_changed(path)
-        if not bad and not self._loose_writer(pid):
+        if not bad and (not self._loose_writer(pid) or self._of_its_box(pid, path)):
             return None
         t = self.tracker.now()
         q = self._system_hits.setdefault(pid, collections.deque(maxlen=32))

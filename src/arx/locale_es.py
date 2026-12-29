@@ -3299,6 +3299,8 @@ ES = {
         'lo lanzó un administrador desde fuera del contenedor (docker exec / kubectl exec)',
     "an image does not change: an executable that appears in the container's writable layer was put there afterwards (a dropper, a miner, an attacker's tool)":
         'una imagen no cambia: un ejecutable que aparece en la capa escribible del contenedor lo puso alguien después (un dropper, un minero, la herramienta de un atacante)',
+    'the package manager of the container says that it installed it, from its package {package}, after the container was created. If this image does that when it starts, accept it once and it counts for every container of the image; if not, someone is installing tools inside':
+        'el gestor de paquetes del contenedor dice que lo instaló él, de su paquete {package}, después de crear el contenedor. Si esta imagen hace eso al arrancar, acéptalo una vez y vale para todos los contenedores de la imagen; si no, alguien está instalando herramientas dentro',
     'keep a copy as evidence and stop it: the process, or the whole container if it is critical (auto-expires)':
         'guardar una copia como evidencia y pararlo: el proceso, o el contenedor entero si es crítico (caduca solo)',
     'freezing a container is like docker pause: reversible, nothing is deleted':
