@@ -31,6 +31,7 @@ import time
 
 from arx import runcmd
 from arx.i18n import tr
+from arx.modules import boxrules
 from arx.textio import textlines
 from arx.statelock import serialized
 
@@ -183,6 +184,9 @@ def summarize(listing: dict) -> dict:
             chains[key]["rules"] += 1
             if _verdicts(r.get("expr"))[0]:
                 chains[key]["drops"] += 1
+                box = boxrules.token(r.get("expr"))
+                if box:
+                    chains[key].setdefault("boxes", []).append(box)
     return chains
 
 
@@ -250,6 +254,8 @@ def firewall(now: float | None = None, generation=None, lister=None) -> list[dic
     if prev is None:
         return []
     found = weakenings(prev, snap)
+    if found:      # las reglas de un contenedor se van con él: solo cuenta lo que quitaron además
+        found = weakenings(boxrules.without(prev, snap, listing), snap)
     if not found:
         return []
     who = [(p, n) for g, p, n in _fw["committers"]

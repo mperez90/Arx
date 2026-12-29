@@ -16,7 +16,7 @@ from unittest import mock  # noqa: E402
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
-from arx.modules import auditwake, mac, sensors, tamper  # noqa: E402
+from arx.modules import auditwake, boxrules, mac, sensors, tamper  # noqa: E402
 
 
 def chain(table, name, policy="accept", family="ip", hook="input"):
@@ -55,6 +55,125 @@ def change(mtype, family, table):
     ln = 4 + len(body)
     payload = struct.pack("=BBH", family, 0, 0) + struct.pack("=HH", ln, 1) + body + b"\0" * ((4 - ln % 4) % 4)
     return struct.pack("=IHHII", 16 + len(payload), (10 << 8) | mtype, 0, 0, 0) + payload
+
+
+def box_rule(*match, table="raw", name="PREROUTING", family="ip", verdict=None):
+    return {"rule": {"family": family, "table": table, "chain": name,
+                     "expr": [*({"match": m} for m in match), {"counter": {"packets": 0, "bytes": 0}},
+                              verdict or {"drop": None}]}}
+
+
+def daddr(a, proto="ip"):
+    return {"op": "==", "left": {"payload": {"protocol": proto, "field": "daddr"}}, "right": a}
+
+
+def not_from(iface):
+    return {"op": "!=", "left": {"meta": {"key": "iifname"}}, "right": iface}
+
+
+def dport(n, proto="tcp"):
+    return {"op": "==", "left": {"payload": {"protocol": proto, "field": "dport"}}, "right": n}
+
+
+class ContainerRules(unittest.TestCase):
+    """Docker 28 pone reglas de descarte en «raw PREROUTING» por cada contenedor y las quita al pararlo, con iptables:
+    que se vayan con él no es dejar de defender; que se quiten con el contenedor en marcha, sí."""
+    RAW = chain("raw", "PREROUTING", hook="prerouting")
+    ONE = box_rule(daddr("172.17.0.2"), not_from("docker0"))
+    TWO = box_rule(daddr("172.17.0.3"), not_from("docker0"))
+    PORT = box_rule(daddr("127.0.0.1"), not_from("lo"), dport(8080))
+    TCP = "  sl  local_address rem_address   st\n"
+
+    def setUp(self):
+        self.addCleanup(tamper._fw.update, dict(tamper._fw))
+        tamper._fw.update(gen=None, snap=None, listed_at=-1e9, cost=0.0, sock=None, sock_err="test", committers=[])
+        self.proc = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.proc, True)
+        self.process(1, "net:[1]", "10.0.0.5")
+        p = mock.patch.object(boxrules.without, "__defaults__", (self.proc,))
+        p.start()
+        self.addCleanup(p.stop)
+
+    def process(self, pid, ns, *addresses, tcp="", v6=""):
+        net = os.path.join(self.proc, str(pid), "net")
+        os.makedirs(net)
+        os.makedirs(os.path.join(self.proc, str(pid), "ns"))
+        os.symlink(ns, os.path.join(self.proc, str(pid), "ns", "net"))
+        trie = "".join(f"           |-- {a}\n              /32 host LOCAL\n" for a in ("127.0.0.1", *addresses))
+        for name, text in (("fib_trie", trie), ("if_inet6", v6), ("tcp", self.TCP + tcp), ("udp", self.TCP)):
+            with open(os.path.join(net, name), "w") as f:
+                f.write(text)
+
+    def change(self, before, after):
+        run = lambda objs, gen: tamper.firewall(now=time.monotonic() + 1000 * gen, generation=lambda: gen,   # noqa: E731
+                                                lister=lambda: ruleset(*objs))
+        self.assertEqual(run(before, 1), [])
+        tamper._fw["committers"] = [(2, 99, "iptables")]
+        return [(f["target"]["what"], f["sev"]) for f in run(after, 2)]
+
+    def test_the_rule_of_a_stopped_container_goes_with_it(self):
+        self.process(20, "net:[2]", "172.17.0.3")
+        self.assertEqual(self.change([self.RAW, self.ONE, self.TWO], [self.RAW, self.TWO]), [])
+
+    def test_the_last_ones_leave_the_chain_empty(self):
+        self.assertEqual(self.change([self.RAW, self.ONE, self.TWO, self.PORT], [self.RAW]), [])
+
+    def test_removed_while_the_container_runs_it_is_said(self):
+        self.process(20, "net:[2]", "172.17.0.2")
+        self.assertEqual(self.change([self.RAW, self.ONE, self.TWO], [self.RAW, self.TWO]), [("drops", "med")])
+
+    def test_only_what_ended_is_left_out(self):
+        self.process(20, "net:[2]", "172.17.0.2")
+        self.assertEqual(self.change([self.RAW, self.ONE, self.TWO], [self.RAW]), [("drops", "med")])
+        other = rule("raw", "PREROUTING", {"drop": None})
+        tamper._fw.update(gen=None, snap=None, listed_at=-1e9)
+        self.assertEqual(self.change([self.RAW, self.TWO, other], [self.RAW]), [("drops", "med")])
+
+    def test_a_published_port_still_attended_is_said(self):
+        shutil.rmtree(os.path.join(self.proc, "1"))
+        self.process(1, "net:[1]", "10.0.0.5", tcp="   0: 0100007F:1F90 00000000:0000 0A\n")
+        self.assertEqual(self.change([self.RAW, self.PORT], [self.RAW]), [("drops", "med")])
+
+    def test_a_published_port_still_redirected_is_said(self):
+        nat = {"rule": {"family": "ip", "table": "nat", "chain": "DOCKER",
+                        "expr": [{"match": dport(8080)}, {"dnat": {"addr": "172.17.0.2", "port": 80}}]}}
+        self.assertEqual(self.change([self.RAW, self.PORT, nat], [self.RAW, nat]), [("drops", "med")])
+
+    def test_what_cannot_be_read_counts_as_there(self):
+        self.process(20, "net:[2]", "172.17.0.9")
+        read = boxrules._read
+
+        def refused(path):
+            if "/20/" in path:
+                raise PermissionError(1, "no")
+            return read(path)
+        with mock.patch.object(boxrules, "_read", refused):
+            self.assertEqual(self.change([self.RAW, self.ONE], [self.RAW]), [("drops", "med")])
+
+    def test_a_process_that_ends_meanwhile_does_not_matter(self):
+        self.process(20, "net:[2]", "172.17.0.9")
+        os.unlink(os.path.join(self.proc, "20", "net", "fib_trie"))
+        self.assertEqual(self.change([self.RAW, self.ONE], [self.RAW]), [])
+
+    def test_ipv6_addresses(self):
+        six = box_rule(daddr("fd00::2", "ip6"), not_from("br-1"), family="ip6")
+        raw6 = chain("raw", "PREROUTING", family="ip6", hook="prerouting")
+        self.assertEqual(self.change([raw6, six], [raw6]), [])
+        tamper._fw.update(gen=None, snap=None, listed_at=-1e9)
+        self.process(20, "net:[2]", v6="fd000000000000000000000000000002 02 40 00 80 eth0\n")
+        self.assertEqual(self.change([raw6, six], [raw6]), [("drops", "med")])
+
+    def test_only_the_exact_form_is_recognised(self):
+        t = lambda r: boxrules.token(r["rule"]["expr"])   # noqa: E731
+        self.assertEqual(t(self.ONE), ("addr", "172.17.0.2"))
+        self.assertEqual(t(self.PORT), ("port", "tcp", 8080))
+        for r in (box_rule(daddr("172.17.0.2")), box_rule(not_from("docker0")),
+                  box_rule(daddr({"prefix": {"addr": "172.17.0.0", "len": 16}}), not_from("docker0")),
+                  box_rule(daddr("172.17.0.2"), not_from("docker0"), dport(22)),
+                  box_rule(daddr("10.0.0.5"), not_from("lo"), dport(22)),
+                  box_rule(daddr("172.17.0.2"), not_from("docker0"), verdict={"accept": None}),
+                  box_rule(daddr("172.17.0.2"), not_from("docker0"), verdict={"xt": {"name": "comment"}})):
+            self.assertIsNone(t(r), r)
 
 
 class OwnChanges(unittest.TestCase):
