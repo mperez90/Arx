@@ -24266,7 +24266,10 @@ def set_ids(path: str) -> dict:
     (SEC_OPTIONAL) solo si están (un conjunto de antes no los lleva)."""
     from arx.modules import bpflsm
     ids = {}
+    back = bpflsm.held_back(path)          # los que solo se dan al registrado: sin estarlo, ni se piden
     for name in bpflsm.SEC_MAPS + bpflsm.SEC_OPTIONAL:
+        if name in back:
+            continue
         try:
             fd = bpflsm.obj_get(os.path.join(path, name), bpflsm.BPF_F_RDONLY)
         except OSError as e:

@@ -5351,6 +5351,35 @@ SHAPE_TRANSIENT = frozenset({errno.ENOMEM, errno.EAGAIN, errno.EINTR, errno.EMFI
                              errno.ENOBUFS})
 
 
+def held_back(path: str, ids_fd: int | None = None) -> frozenset:
+    """Los mapas del conjunto `path` que el núcleo solo da al registrado (SEC_ANY_FD) cuando quien pregunta no lo está:
+    pedirlos solo deja apuntada una negativa que ya se sabe, así que nadie los pide. Se sabe por el propio conjunto, con
+    lo que cualquiera puede leer: `ids` lista tantos con IDS_ANY_FD como hay en el directorio, y `who` no lleva a este
+    proceso. Vacío si está registrado, si el conjunto no los marca (uno de antes) o si no se pudo mirar."""
+    from arx.modules import arxprog
+    own = None
+    try:
+        if ids_fd is None:
+            ids_fd = own = obj_get(os.path.join(path, "ids"), BPF_F_RDONLY)
+        closed = sum(1 for v in map_items(ids_fd, 4, 4, MAX_IDS).values() if v == struct.pack("<I", IDS_ANY_FD))
+        there = frozenset(n for n in SEC_ANY_FD if os.path.lexists(os.path.join(path, n)))
+        if not there or closed != len(there):
+            return frozenset()
+        ticks = int(arxprog.stat_fields("/proc/self/stat")[19])
+        who = obj_get(os.path.join(path, "who"), BPF_F_RDONLY)
+        try:
+            listed = map_items(who, 16, 4, MAX_WHO)
+        finally:
+            os.close(who)
+        mine = any(who_key(os.getpid(), role, ticks) in listed for role in (ROLE_GATE, ROLE_GUARD, ROLE_RELAY))
+        return frozenset() if mine else there
+    except (OSError, ValueError, IndexError):
+        return frozenset()
+    finally:
+        if own is not None:
+            os.close(own)
+
+
 def set_shape_why(path: str, btf_path: str = BTF_PATH) -> str | None:
     """pinroot: ¿es `path` un conjunto de Arx, mirado desde un proceso que no está registrado en él? Sus mapas tienen la
     forma de los de Arx y su `ids` los lista; cada enlace fijado es un programa de Arx (de esta versión o de una
@@ -5377,11 +5406,14 @@ def set_shape_why(path: str, btf_path: str = BTF_PATH) -> str | None:
                       for k, v in map_items(fds["ids"], 4, 4, MAX_IDS).items()}
         except OSError as e:
             return "unsure: ids" if passing(e) else "ids"
+        back = held_back(path, fds["ids"])
         for name in SEC_MAPS + SEC_OPTIONAL:
             if name in fds:
                 continue
             ks, vs, n, kname = SEC_MAP_SPECS[name]
             try:
+                if name in back:       # lo negaría: se trata igual, sin pedirlo
+                    raise PermissionError(_errno.EPERM, name)
                 fds[name] = obj_get(os.path.join(path, name), BPF_F_RDONLY)
             except OSError as e:
                 if name in SEC_OPTIONAL and e.errno == _errno.ENOENT:

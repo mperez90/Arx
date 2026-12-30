@@ -783,6 +783,50 @@ class WhatIsLookedAtAndRemembered(unittest.TestCase):
             selfprotect._set_shape_why(self.SET, 8)
         self.assertEqual(len(calls), 2, "otro «who» en ese sitio: otro conjunto")
 
+    def _asked(self, role=None, listed=bpflsm.IDS_ANY_FD, there=bpflsm.SEC_ANY_FD, ticks=77):
+        """Qué mapas pide set_ids en un conjunto cuyo `who` lleva a este proceso (con `role`) o no."""
+        asked, fds = [], {}
+
+        def obj_get(path, flags=0):
+            name = os.path.basename(path)
+            asked.append(name)
+            fds[len(fds) + 500] = name
+            return len(fds) + 499
+
+        def map_items(fd, ks, vs, limit=0):
+            if fds[fd] == "who":
+                return {} if role is None else {bpflsm.who_key(os.getpid(), role, 77): b""}
+            return {struct.pack("<I", i): struct.pack("<I", listed) for i, _n in enumerate(there)}
+        from arx.modules import arxprog
+        with mock.patch.object(bpflsm, "obj_get", obj_get), mock.patch.object(bpflsm, "map_items", map_items), \
+                mock.patch.object(bpflsm, "map_info", lambda fd: {"id": 9}), \
+                mock.patch.object(bpflsm.os.path, "lexists", lambda p: os.path.basename(p) in there), \
+                mock.patch.object(arxprog, "stat_fields", lambda p: [b"0"] * 19 + [b"%d" % ticks]), \
+                mock.patch.object(bpflsm.os, "close", lambda fd: None):
+            selfprotect.set_ids(self.SET)
+        return set(asked) & set(bpflsm.SEC_ANY_FD)
+
+    def test_what_is_only_given_to_who_is_registered_is_not_asked_for_by_the_rest(self):
+        every = set(bpflsm.SEC_ANY_FD)
+        self.assertEqual(self._asked(), set(), "sin registrar: ni se piden")
+        for role in (bpflsm.ROLE_GATE, bpflsm.ROLE_GUARD, bpflsm.ROLE_RELAY):
+            self.assertEqual(self._asked(role), every, "registrado: se los dan")
+        self.assertEqual(self._asked(bpflsm.ROLE_WATCH), set(), "con ese papel tampoco se dan")
+        self.assertEqual(self._asked(bpflsm.ROLE_GATE, ticks=78), set(), "el pid de otro que ya no está")
+        self.assertEqual(self._asked(listed=1), every, "un conjunto de antes, que los da para leer")
+
+    def test_the_shape_is_the_same_without_asking_for_them(self):
+        asked = []
+        for lists in (True, False):
+            k = _ShapeKernel(self)
+            get = k.obj_get
+            k.obj_get = lambda path, flags=0: (asked.append((lists, os.path.basename(path))), get(path, flags))[1]
+            back = frozenset(bpflsm.SEC_ANY_FD) if lists else frozenset()
+            with mock.patch.object(bpflsm, "held_back", lambda path, ids_fd=None: back):
+                self.assertIsNone(k.run())
+        self.assertFalse({n for on, n in asked if on} & set(bpflsm.SEC_ANY_FD))
+        self.assertTrue({n for on, n in asked if not on} >= set(bpflsm.SEC_ANY_FD))
+
     def test_only_the_maps_kept_from_who_is_not_registered_may_be_refused(self):
         def obj_get(path, flags=0):
             if os.path.basename(path) in refused:
