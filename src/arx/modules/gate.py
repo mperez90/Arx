@@ -5839,7 +5839,8 @@ def _cap_start(g, watched, exit_=os._exit) -> bool:
     while getattr(g, "stop_signal", None) is None and not g.stop.is_set():
         if watched.wait(THREADS_EVERY_S) or g.finished.is_set():
             return True
-    while (left := _stop_deadline(g) - LEAVE_RESERVE_S - time.monotonic()) > 0:
+    end = _stop_deadline(g) - LEAVE_RESERVE_S      # una vez: el instante en que se pidió ya no cambia
+    while (left := end - time.monotonic()) > 0:
         if g.finished.wait(min(left, THREADS_EVERY_S)) or watched.is_set():
             return True
     print(tr("⚠ gate: stopping took too long; letting go of the permission group and leaving"), flush=True)
