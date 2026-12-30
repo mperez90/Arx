@@ -1489,6 +1489,8 @@ def check_gate_pin(c: dict) -> dict:
     st = (selfprotect.ask_gate({"op": "status"}) or {}).get("kept")
     if isinstance(st, dict):           # 0.1.3: qué sigue negando el núcleo mientras el gate no está
         got = dict(got, detail=f"{got['detail']}; " + tr("without the gate: {v}", v=kept.describe(st)))
+        if kept.failing(st) and got["status"] == OK:
+            got.update(status=WARN, fix=tr("look at  arx gate status  and  journalctl -u arx-gate"))
     return got
 
 

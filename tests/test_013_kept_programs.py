@@ -418,6 +418,40 @@ class SeveralGates(Bpffs):
             left = kept.open_left(self.path)
         self.assertEqual({j: sorted(got) for j, got in left.items()}, {"k_m_": ["hb"], "k_m_1_": [], "k_m_2_": ["hb"]})
 
+    def test_a_set_with_no_room_asks_for_a_new_one_and_all_of_it_goes_there(self):
+        self.keeper.ids_full = False
+        h = self.gate(1)
+        self.sec.guard_ids.side_effect = b.BpfError(errno.E2BIG, "map_update")
+        self.assertFalse(h.tick())
+        self.assertTrue(self.keeper.ids_full)
+        self.assertEqual([n for n in os.listdir(self.path) if n.startswith("k_")], [])
+        st = h.status()
+        self.assertFalse(st["on"])
+        self.assertTrue(kept.failing(st))
+        path = os.path.join(self.root, "arx-sec-2")          # el Keeper ha hecho el conjunto nuevo
+        os.mkdir(path)
+        self.sec.path = self.path = path
+        self.sec.guard_ids.side_effect = self.sec.ids.update
+        self.assertTrue(h.claim())
+        self.assertTrue(h.tick())
+        self.assertTrue(h.status()["on"])
+        self.assertFalse(kept.failing(h.status()))
+
+    def test_what_the_previous_gate_left_asks_for_room_too(self):
+        self.gate(1).tick()
+        self.keeper.ids_full = False
+        self.sec.guard_ids.side_effect = b.BpfError(errno.ENOSPC, "map_update")
+        self.assertFalse(self.gate(2).claim())
+        self.assertTrue(self.keeper.ids_full)
+
+    def test_not_being_registered_yet_is_not_lack_of_room(self):
+        self.keeper.ids_full = False
+        h = self.gate(1)
+        self.sec.guard_ids.side_effect = b.BpfError(errno.EPERM, "map_update")
+        self.assertFalse(h.tick())
+        self.assertFalse(self.keeper.ids_full)
+        self.assertFalse(kept.failing(h.status()))
+
     def test_a_list_full_of_gates_that_are_gone_has_room_for_this_one(self):
         self.gate(1).tick()
         full, dropped = [True], []

@@ -5006,6 +5006,7 @@ def beat_between(now: float) -> None:
     """Un latido a mitad de una vuelta (selfprotect._advancing), si es del hilo del bucle."""
     if _beat["thread"] is threading.current_thread():
         _beat["at"] = now
+        kept.beat_due()                          # y lo fijado, que también cuenta desde el último
 
 
 def _in_the_kernel(thread) -> bool:
@@ -5036,6 +5037,7 @@ def stand_in(now: float) -> bool:
     _beat["stood"] = now
     _sd_notify("WATCHDOG=1")
     keeper.alive()
+    kept.beat_due()
     return True
 
 

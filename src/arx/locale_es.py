@@ -18777,4 +18777,6 @@ ES = {
         "⚠ sigue fijado en el núcleo: {names}; se quita al reiniciar el servidor",
     "still pinned in the kernel: {names}; a restart of the server clears it":
         "sigue fijado en el núcleo: {names}; se quita al reiniciar el servidor",
+    "{n} of Arx's own kernel objects do not fit in its list":
+        "{n} objetos de Arx en el núcleo no caben en su lista",
 }

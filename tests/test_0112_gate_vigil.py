@@ -175,6 +175,14 @@ class ForTheLoop(unittest.TestCase):
         other.join(5)
         self.assertEqual(gate._beat["at"], 108.0)
 
+    def test_what_is_kept_in_the_kernel_hears_it_too(self):
+        with mock.patch.object(gate.kept, "beat_due") as due:
+            at = self.until(20)
+            self.assertEqual(due.call_count, len(at))
+            gate.beat(self.keeper, now=300.0)
+            gate.beat_between(302.0)
+            self.assertEqual(due.call_count, len(at) + 1)
+
     def test_the_vigil_asks_it_each_round(self):
         stop, asked = threading.Event(), []
 

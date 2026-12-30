@@ -227,6 +227,19 @@ class OnlyOne(unittest.TestCase):
         self.k._sync_modules(set())
         self.assertEqual((self.k.mg, self.left()), (first, [first]))
 
+    def test_a_round_that_failed_is_forgotten_by_a_good_one(self):
+        said = []
+        for self.fails in (False, True, False):      # con algo en mg_why, el gate no entra en calma (gatecalm.pending)
+            self.k._sync_modules(set())
+            said.append(bool(self.k.mg_why))
+        self.assertEqual(said, [False, True, False])
+
+    def test_what_does_not_fit_in_the_list_is_said(self):
+        self.k._sync_modules(set())
+        self.k.mg.ids_left_out = 3
+        self.k._sync_modules(set())
+        self.assertIn("3", self.k.mg_why)
+
 
 class ProtectIdsCost(unittest.TestCase):
     """rc12 (CPU en reposo): cada 2 s el gate leía el fdinfo de sus 31 descriptores BPF para saber sus ids (1,8 ms; el
@@ -282,6 +295,35 @@ class ProtectIdsCost(unittest.TestCase):
         n = len(self.reads)
         self.mg.protect_ids([3], now=1000.0 + modguard.IDS_REFRESH_S + 1)
         self.assertGreater(len(self.reads), n)
+
+    def test_a_list_left_half_done_is_finished_and_cleaned(self):
+        table, room = set(), [2]
+
+        def put(_fd, k, _v):
+            if k not in table and len(table) >= room[0]:
+                raise self.b.BpfError(7, "")
+            table.add(k)
+        names = lambda: {modguard.struct.unpack("<II", k)[1] for k in table}
+        with mock.patch.object(self.b, "map_update", put), \
+                mock.patch.object(self.b, "map_delete", lambda _fd, k: table.discard(k)):
+            with self.assertRaises(self.b.BpfError):
+                self.mg.protect_ids([3, 4, 5], now=1000.0)
+            self.assertEqual({i for _c, i in self.mg.ids}, names())
+            self.mg.protect_ids([6, 7], now=1002.0)      # lo que quedó a medias no ocupa el sitio de lo de ahora
+            self.assertEqual(names(), {106, 107})
+            room[0] = 9
+            self.mg.protect_ids([3, 4, 5], now=1004.0)
+            self.assertEqual((names(), self.mg.prog_ids), ({103, 104, 105}, {103, 104, 105}))
+
+    def test_there_is_room_for_everything_arx_has_and_the_rest_is_counted(self):
+        theirs = {(modguard.OBJ_MAP, 10000 + i) for i in range(1500)}
+        self.mg.protect_ids(list(range(3, 1503)), now=1000.0, extra=lambda: theirs)
+        self.assertEqual((len(self.mg.ids), self.mg.ids_left_out), (3000, 0))
+        with mock.patch.object(modguard, "MAX_IDS", 100):
+            self.mg.protect_ids(list(range(3, 53)), now=1100.0, extra=lambda: theirs)
+        self.assertEqual(len(self.mg.ids), 100 - modguard.IDS_KEPT_FREE)
+        self.assertEqual(self.mg.ids_left_out, 1550 - len(self.mg.ids))
+        self.assertTrue({(modguard.OBJ_PROG, 100 + fd) for fd in range(3, 53)} <= self.mg.ids)     # primero lo suyo
 
     def test_arx_processes_are_listed_once_per_sync(self):
         # como root, sync() carga de verdad: nada se fija en el bpffs del sistema, y lo cargado se suelta al acabar

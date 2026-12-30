@@ -11019,9 +11019,13 @@ class Keeper:
         canary = prev.get("canary")
         if now - prev.get("canary_at", -1e9) >= self.CANARY_EVERY_S and getattr(kc, "armed", False) and \
                 "credexec" in getattr(kc, "enforcing", set()) and self.lin is not None:
-            from arx.modules import kshield
+            from arx.modules import kept, kshield
+            late = kept.lapsed()
             canary = kshield.canary(self.lin)
-            prev["canary_at"] = now
+            if canary is False and (late or kept.lapsed()):
+                canary = None                 # sin latido, el núcleo contesta como si no hubiera gate: no dice nada de esto
+            elif canary is not False:
+                prev["canary_at"] = now       # abierto: se repite en la vuelta siguiente, no dentro de diez minutos
         self.shield_verified = {**v, "canary": canary, "canary_at": prev.get("canary_at", -1e9), "at": time.time()}
 
     def _learn_self_clones(self, kc, events) -> None:
@@ -12252,6 +12256,10 @@ class Keeper:
             with section("modules.publish"):
                 _publish_ids(self.mg.prog_ids)     # solo los de programas: check_bpf enumera programas
             self.mg_ready = self.mg
+            # una vuelta entera y bien: lo que falló antes ya no es verdad (y el gate vuelve a estar en calma)
+            out = getattr(self.mg, "ids_left_out", 0)
+            self.mg_why = tr("{n} of Arx's own kernel objects do not fit in its list", n=out) \
+                if isinstance(out, int) and out > 0 else None
             if not getattr(self, "_mg_told", True):
                 self._mg_told = True
                 self._announce(_modguard_loaded_text(self.mg))

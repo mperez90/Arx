@@ -594,7 +594,7 @@ class ObjectsOfTheGuardian(unittest.TestCase):
             mg.protect_ids([3], now=112.1, extra=extra)
             self.assertEqual(len(calls), 4)
             self.assertEqual(wrote, {struct.pack("<II", *i) for i in mg.ids})
-            with mock.patch.object(modguard, "MAX_IDS", 1):
+            with mock.patch.object(modguard, "MAX_IDS", 1 + modguard.IDS_KEPT_FREE):
                 mg.protect_ids([3], now=500.0, extra=extra)
             self.assertEqual(mg.ids, {(modguard.OBJ_PROG, 3)})
 

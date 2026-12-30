@@ -68,7 +68,8 @@ HELPER_PROBE_READ_KERNEL_STR = 115
 DECIDED = {0: "allowed", 1: "denied", 2: "observed", 3: "window", 4: "verified", 5: "denied"}     # 5: NOT_KNOWN
 NOT_KNOWN = 5           # lo arrancó systemd desde una unidad que Arx no conoce (unithome, knownunits)
 MAX_LOG = 1024
-MAX_IDS = 512
+MAX_IDS = 4096          # 0.1.3: el gate y el guardián tienen unos 650 objetos (programas, mapas y enlaces)
+IDS_KEPT_FREE = 16      # huecos que no se usan: el de hold() y los que cambian mientras se pone al día
 MAX_WINDOWS, MAX_KDUMP, MAX_TOOLS = 16, 8, 32
 WINDOW_SLACK_NS = 500_000_000
 UNIT_NAME = 128
@@ -1449,14 +1450,18 @@ class ModGuard:
         if key == getattr(self, "_ids_key", None) and 0 <= now - getattr(self, "_ids_at", 0.0) < IDS_REFRESH_S:
             return
         own = {i for i in (obj_id(fd) for fd in fds) if i}
-        want = set([*own, *(more - own)][:MAX_IDS])       # si no cupieran todos, primero los del gate
+        every = [*own, *(more - own)]
+        want = set(every[:MAX_IDS - IDS_KEPT_FREE])       # si no cupieran todos, primero los del gate
+        self.ids_left_out = len(every) - len(want)        # se dice en el estado: nunca en silencio
         for cls, i in self.ids - want:
             b.map_delete(self.ids_fd, struct.pack("<II", cls, i))
+            self.ids = self.ids - {(cls, i)}
         if self.tell is not None:
             self.tell({i for cls, i in want if cls == OBJ_PROG})     # antes de guardarlos: quien la lee no los pide
         of_set = _with_progs(shared)
         for cls, i in (want - self.ids) | (want & (of_set ^ getattr(self, "_of_set", frozenset()))):
             b.map_update(self.ids_fd, struct.pack("<II", cls, i), struct.pack("<I", ID_OF_SET if (cls, i) in of_set else 1))
+            self.ids = self.ids | {(cls, i)}     # uno a uno: si falla a medias, lo ya puesto se sabe y se puede quitar
         self._of_set = of_set
         self.ids = want
         self._ids_key, self._ids_at = key, now

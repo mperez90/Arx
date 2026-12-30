@@ -23,7 +23,7 @@ sys.path.insert(0, os.path.dirname(__file__))
 from _bpfvm import CTX, VM, HashMap  # noqa: E402
 
 from arx import accounts  # noqa: E402
-from arx.modules import bpflsm, doctor, ftguard, gate, kcover, kshield, selfprotect, vitals, witness_server  # noqa: E402
+from arx.modules import bpflsm, doctor, ftguard, gate, kcover, kept, kshield, selfprotect, vitals, witness_server  # noqa: E402
 
 OFF = {"tgid": 24}
 PROTECT, STATE, TRIES, ASK, ANSWER = 3, 4, 5, 6, 7
@@ -278,6 +278,53 @@ class Told(unittest.TestCase):
             self.assertEqual(k.shield_verified["ok"], good)
             parts = kcover.shield_parts(kcover.shield_report({"kcover": ["kill"], "shield_verified": k.shield_verified}))
             self.assertEqual(any("no contestan" in p for p in parts), ok is False)
+
+
+class TheShieldIsAskedForReal(unittest.TestCase):
+    """El canario del escudo, y lo que vale su respuesta según el gate lleve o no su latido."""
+
+    def setUp(self):
+        self.k = selfprotect.Keeper.__new__(selfprotect.Keeper)
+        self.k.runs, self.k.lin = ftguard.Runs(), object()
+        self.k.runs.ok = True
+        self.kc = types.SimpleNamespace(verify=lambda: {"ok": 9, "total": 9, "bad": []}, armed=True,
+                                        enforcing={"credexec"})
+        self.asked = []
+
+    def ask(self, now, answer, lapsed=False):
+        with mock.patch.object(kshield, "canary", lambda lin: self.asked.append(now) or answer), \
+                mock.patch.object(kept, "lapsed", lambda *a: lapsed):
+            self.k._shield_verify(self.kc, now)
+        return self.k.shield_verified["canary"]
+
+    def test_a_good_answer_holds_for_ten_minutes(self):
+        self.assertIs(self.ask(1000.0, True), True)
+        self.assertIs(self.ask(1030.0, False), True)
+        self.assertIs(self.ask(1000.0 + self.k.CANARY_EVERY_S, True), True)
+        self.assertEqual(self.asked, [1000.0, 1000.0 + self.k.CANARY_EVERY_S])
+
+    def test_a_bad_one_is_told_and_asked_again_at_the_next_round(self):
+        self.assertIs(self.ask(1000.0, False), False)
+        self.assertIs(self.ask(1030.0, False), False)
+        self.assertIs(self.ask(1060.0, True), True)
+        self.assertEqual(self.asked, [1000.0, 1030.0, 1060.0])
+
+    def test_with_no_beat_a_bad_answer_says_nothing_and_is_asked_again(self):
+        self.assertIsNone(self.ask(1000.0, False, lapsed=True))
+        self.assertIs(self.ask(1030.0, False), False)
+        self.assertEqual(self.asked, [1000.0, 1030.0])
+
+    def test_with_no_beat_a_good_answer_is_good(self):
+        self.assertIs(self.ask(1000.0, True, lapsed=True), True)
+
+    def test_the_beat_lapses_a_second_before_the_kernel_says_so(self):
+        book = types.SimpleNamespace(fds={"hb": 3}, last=100.0)
+        with mock.patch.object(kept, "current", book):
+            self.assertFalse(kept.lapsed(100.0 + kept.ORPHAN_S - 1.5))
+            self.assertTrue(kept.lapsed(100.0 + kept.ORPHAN_S - 1))
+        for none in (None, types.SimpleNamespace(fds={}, last=0.0)):
+            with mock.patch.object(kept, "current", none):
+                self.assertFalse(kept.lapsed(1e6))
 
 
 class InTheKeeper(unittest.TestCase):

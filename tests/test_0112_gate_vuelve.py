@@ -848,6 +848,16 @@ class WhatDoesNotLoadIsTriedAgainLater(unittest.TestCase):
         self.assertIn("systemd vuelve a arrancar los servicios de Arx si mueren", got["detail"])
         self.assertIn("trazar a Arx", got["detail"])
 
+    def test_doctor_says_when_nothing_stays_with_the_gate_out(self):
+        from arx.modules import doctor
+        for kept, warns in (({"on": False, "why": "BpfError: [Errno 7]"}, True),
+                            ({"on": False, "why": "starting"}, False), ({"on": True, "why": ""}, False)):
+            gst = {"ok": True, "loaded": True, "kept": kept}
+            with self.subTest(kept=kept), mock.patch.object(selfprotect, "ask_gate", lambda *a, **kw: gst), \
+                    mock.patch.object(doctor, "_gate_pin", lambda *a, **kw: {"status": doctor.OK, "detail": "x"}):
+                got = doctor.check_gate_pin({})
+            self.assertEqual(got["status"], doctor.WARN if warns else doctor.OK)
+
     def test_a_sealed_program_does_not_keep_the_others_out(self):
         import tempfile
         loaded, n = [], iter(range(10, 1000))

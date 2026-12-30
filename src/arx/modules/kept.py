@@ -263,6 +263,13 @@ def close_book() -> None:
         book.close()
 
 
+def lapsed(now: float | None = None) -> bool:
+    """¿Lleva este gate sin latir lo bastante para que el núcleo lo dé por ausente? Con un segundo de margen."""
+    book = current
+    return book is not None and bool(book.fds) and \
+        (time.monotonic() if now is None else now) - book.last >= ORPHAN_S - 1
+
+
 def beat_due() -> str | None:
     """El latido, desde el bucle del gate. Por qué no se pudo; None si va bien o no hay cuaderno."""
     if current is None:
@@ -578,6 +585,16 @@ class Handover:
         return sec.path if sec is not None and getattr(sec, "pinned", False) and sec.path else None
 
     # ── volver ──
+    def _listed(self, ids: dict) -> None:
+        """Estos mapas, en la lista del conjunto. Si no caben (uno heredado, de una versión con menos sitio), el Keeper hace
+        sitio en su vuelta (`_make_room`) y la siguiente de aquí lo pone todo en el conjunto nuevo."""
+        try:
+            self.keeper.sec.guard_ids(ids)
+        except OSError as e:
+            if e.errno in (errno.E2BIG, errno.ENOSPC):
+                self.keeper.ids_full = True
+            raise
+
     def claim(self) -> bool:
         """Este gate, ya registrado en el conjunto, se apunta en lo que dejó el anterior: desde aquí no le niega nada. Una
         vez por conjunto. ¿Apuntado (o no había nada)?"""
@@ -595,7 +612,7 @@ class Handover:
                 ids = {f"{MAPS}old_{juego}{n}": b.map_info(fd)["id"] for juego, got in left.items()
                        for n, fd in got.items()}
                 if ids:
-                    self.keeper.sec.guard_ids(ids)   # siguen siendo solo del registrado hasta que se cuenten
+                    self._listed(ids)                # siguen siendo solo del registrado hasta que se cuenten
             except OSError as e:
                 self.why = "waiting: not registered in the set yet" if _no(e) else f"{type(e).__name__}: {str(e)[:160]}"
                 return False
@@ -754,7 +771,7 @@ class Handover:
     def _sync(self, path: str, at: str, maps: dict[str, int], want: dict[str, int], settled: set[str]) -> bool:
         named = {at + n: fd for n, fd in maps.items()}
         if named:
-            self.keeper.sec.guard_ids({n: b.map_info(fd)["id"] for n, fd in named.items()})
+            self._listed({n: b.map_info(fd)["id"] for n, fd in named.items()})
         return self.shelf.sync(path, {**named, **want}, settled, object_id)
 
     def _tell(self) -> None:
@@ -841,6 +858,12 @@ class Handover:
             why = "no maps" if current is None else "no pinned set" if self.path() is None else "starting"
         return {"on": bool(names), "why": why, "hooks": len(names), "seconds": b.GATE_GRACE_S,
                 "modules": sorted({n.split("_")[1] for n in names})}
+
+
+def failing(st) -> bool:
+    """¿No sigue nada porque algo falló (y no porque aún esté cargando, o porque aquí no toque)?"""
+    why = str(st.get("why") or "") if isinstance(st, dict) and not st.get("on") else ""
+    return bool(why) and why not in ("no maps", "no pinned set", "starting") and not why.startswith("waiting")
 
 
 def describe(st) -> str:
