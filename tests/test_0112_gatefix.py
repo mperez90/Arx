@@ -336,6 +336,9 @@ class ServiceOrder(unittest.TestCase):
             def loose(self):
                 """Aún no se sabe: la llave no se ha abierto."""
 
+            def accept_ok(self):
+                return True
+
         def loop_once(g):
             calls.append("loop_once")
             g.rounds.first.wait(5)            # las marcas las pone el hilo de los repasos (gaterounds)

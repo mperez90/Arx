@@ -211,6 +211,10 @@ class TheTranslation(unittest.TestCase):
             self.assertRaises(ValueError, hookmode.func_id, bad, "x")
 
     def test_each_hook_in_its_place(self):
+        # los números que otra prueba pidió antes de saber el modo, con su propio BTF, no son los de este
+        early = mock.patch.object(hookmode, "_early", set())
+        early.start()
+        self.addCleanup(early.stop)
         btf = b.BTF(self.data)
         asked = ("bpf_lsm_bprm_check_security", "bpf_lsm_task_free")
         with where("lsm"):
