@@ -163,6 +163,9 @@ POLKITD = ("/usr/lib/polkit-1/polkitd", "/usr/libexec/polkitd", "/usr/lib/policy
 ACCESS_CODES = frozenset({"login_password", "login_empty", "login_key", "login_key_command", "login_restricted",
                           "login_forced", "crontab", "linger", "rootless", "service"})
 NSS_REMOTE = ("sss", "ldap", "winbind", "nis", "nisplus", "db", "systemd-homed", "extrausers")
+# of those, the ones that ask another program or another server: with it silent, an account they give looks the same as
+# one that does not exist
+NSS_ASKED = ("sss", "ldap", "winbind", "nis", "nisplus")
 RECENT_KEYS_S = 14 * 86400
 DORMANT_S = 60 * 86400
 ACTIVE_AGAIN_S = 14 * 86400
@@ -177,6 +180,11 @@ LONG_LINES: dict[str, int] = {}   # {fichero: líneas así} de lo leído en este
 MAX_LINK_HOPS = 40           # como el núcleo (ELOOP): más saltos y el enlace no lleva a ningún sitio
 LATE_JOIN_S = 5.0             # al vencer un presupuesto: lo que se espera a lo que se acaba de matar
 NSS_BUDGET_S = 5.0            # enumerar un directorio (LDAP, sssd) que tarda: lo que llegue en ese tiempo
+DIR_PROOF_S = 3.0             # what the directory has to show that it answers (each service, each question)
+DIR_AGAIN_S = 300.0           # with accounts as last known, how often the directory is asked again
+DIR_KEEP_S = 30 * 86400       # an account the directory has not given for this long is no longer kept as last known
+DIR_LEARN_S = 86400           # how often the names that prove each service are chosen again
+DIR_BATCH = 500               # names per getent
 SUDO_TIMEOUT_S = 5
 SUDO_BUDGET_S = 8.0           # todas las consultas a `sudo -l` de un inventario, en paralelo (objetivo: < 10 s)
 SUDO_WORKERS = 8
@@ -558,54 +566,73 @@ def _tool(name: str) -> str | None:
     return shutil.which(name, path=FIXED_PATH)
 
 
-def _getent(keys: list[str], budget_s: float) -> list[list[str]]:
-    """Las líneas de `getent passwd [claves…]` que lleguen dentro del presupuesto (un directorio lento no para el
-    inventario: lo que llegó vale)."""
+def _ask_nss(db: str, keys: list[str], budget_s: float, source: str | None = None) -> tuple[list[list[str]], bool]:
+    """The lines of `getent <db> [keys…]` that come within the budget, and whether it finished. `source`: only that
+    service of nsswitch.conf (getent -s, which does not go through nscd's cache)."""
     import subprocess
 
     from arx import runcmd
     exe = _tool("getent")
     if not exe or budget_s <= 0:
-        return []
+        return [], False
+    done = True
     try:
-        r = runcmd.run([exe, "passwd", *keys], capture_output=True, text=True, timeout=budget_s,
-                       env={"LC_ALL": "C", "PATH": FIXED_PATH})
+        r = runcmd.run([exe, *(["-s", source] if source else []), db, *keys], capture_output=True, text=True,
+                       timeout=budget_s, env={"LC_ALL": "C", "PATH": FIXED_PATH})
         text = r.stdout or ""
     except subprocess.TimeoutExpired as e:
         raw = e.stdout or b""
         text = raw.decode("utf-8", "replace") if isinstance(raw, bytes) else raw
-        text = text.rsplit("\n", 1)[0]   # la última línea puede estar a medias
+        text, done = text.rsplit("\n", 1)[0], False   # la última línea puede estar a medias
     except OSError:
-        return []
-    return [p for p in (ln.split(":") for ln in textlines(text)) if len(p) >= 7]
+        return [], False
+    fields = 7 if db == "passwd" else 4
+    return [p for p in (ln.split(":") for ln in textlines(text)) if len(p) >= fields], done
+
+
+def _getent(keys: list[str], budget_s: float) -> list[list[str]]:
+    """Las líneas de `getent passwd [claves…]` que lleguen dentro del presupuesto (un directorio lento no para el
+    inventario: lo que llegó vale)."""
+    return _ask_nss("passwd", keys, budget_s)[0]
+
+
+def _nss_entry(p: list[str], seen: bool = False) -> dict | None:
+    """An account as NSS gives it, from its line of getent."""
+    try:
+        name, uid, gid = p[0], int(p[2]), int(p[3])
+    except (ValueError, IndexError):
+        return None
+    return {"name": name, "uid": uid, "gid": gid, "home": p[5], "shell": p[6], "pw": "directory", "source": "nss",
+            "seen": seen} if _NAME_RE.match(name) else None
 
 
 def nss_accounts(known: set[str], extra_names=(), extra_uids=(), getent=None,
-                 budget_s: float | None = None) -> list[dict]:
+                 budget_s: float | None = None, remembered=()) -> list[dict]:
     """Las cuentas que NSS da y passwd no (LDAP, sssd…): las que el directorio enumera y, una a una, las que se ven
     aquí (accesos, procesos, directorios de /home), con presupuesto. `seen`: si se ve aquí (solo de esas se mira la
-    carpeta: un home en NFS o autofs se monta al tocarlo)."""
+    carpeta: un home en NFS o autofs se monta al tocarlo). `remembered`: those Arx already knew, asked by name as well
+    (most directories are not enumerated)."""
     getent = getent or _getent
     budget_s = NSS_BUDGET_S if budget_s is None else budget_s
     deadline = time.monotonic() + budget_s
     found: dict[str, dict] = {}
 
     def add(p, seen: bool):
-        try:
-            name, uid, gid = p[0], int(p[2]), int(p[3])
-        except (ValueError, IndexError):
+        e = _nss_entry(p)
+        if e is None or e["name"] in known:
             return
-        if name in known or not _NAME_RE.match(name):
-            return
-        e = found.setdefault(name, {"name": name, "uid": uid, "gid": gid, "home": p[5], "shell": p[6],
-                                    "pw": "directory", "source": "nss", "seen": False})
+        e = found.setdefault(e["name"], e)
         e["seen"] = e["seen"] or seen
     for p in getent([], budget_s):
         add(p, False)
     wanted = [str(n) for n in extra_names if str(n) not in known] + [str(u) for u in extra_uids]
-    if wanted:
-        for p in getent(wanted, max(0.0, deadline - time.monotonic())):
-            add(p, True)
+    here = set(wanted)
+    only = {n for n in remembered if n not in known and n not in found and n not in here}
+    names = wanted + sorted(only)
+    for i in range(0, len(names), DIR_BATCH):
+        for p in getent(names[i:i + DIR_BATCH], max(0.0, deadline - time.monotonic())):
+            # asked only because Arx knew it: it has not been seen here (its uid may be, in a process)
+            add(p, p[0] not in only or (len(p) > 2 and p[2] in here))
     return list(found.values())
 
 
@@ -622,6 +649,125 @@ def _nss_groups(acc: dict) -> list[str]:
         except KeyError:
             continue
     return names
+
+
+# ── what the directory last said, for when it does not answer ────────────────
+class Directory:
+    """Whether the services of nsswitch.conf that ask elsewhere answer now. An account of a silent directory is, for
+    whoever asks, an account that does not exist: only a name that the service does give proves that it answers.
+    `proofs`: {service: {"passwd": [names], "group": [names]}}, what each one gave the last time (Directory.learn)."""
+
+    def __init__(self, services, proofs=None, accounts=(), groups=(), ask=None):
+        self.services = list(dict.fromkeys(services))
+        self.proofs = {s: p for s, p in (proofs if isinstance(proofs, dict) else {}).items() if isinstance(p, dict)}
+        self.accounts, self.groups, self.ask = list(accounts), list(groups), ask or _ask_nss
+
+    def _gives(self, service: str, db: str, names: list) -> list[str]:
+        names = [n for n in dict.fromkeys(names) if isinstance(n, str) and _NAME_RE.match(n)]
+        return [p[0] for p in self.ask(db, names, DIR_PROOF_S, service)[0]] if names else []
+
+    def answers(self) -> bool:
+        """Every service that has ever given a name gives one now, and at least one does."""
+        some = False
+        for s in self.services:
+            p = self.proofs.get(s) or {}
+            before = {db: p[db] for db in ("passwd", "group") if isinstance(p.get(db), list)}
+            if self._gives(s, "passwd", [*(before.get("passwd") or [])[:3], *self.accounts[:3]]) \
+                    or self._gives(s, "group", [*(before.get("group") or [])[:3], *self.groups[:3]]):
+                some = True
+            elif any(before.values()):
+                return False
+        return some
+
+    def learn(self) -> dict:
+        """The names that will prove each service from now on (what it gave before, if it gives nothing now)."""
+        out = {}
+        for s in self.services:
+            got = {"passwd": self._gives(s, "passwd", self.accounts[:50])[:3],
+                   "group": self._gives(s, "group", self.groups[:50])[:3]}
+            if any(got.values()):
+                out[s] = got
+            elif s in self.proofs:
+                out[s] = self.proofs[s]
+        return out
+
+
+def _directory_memory(known: dict, now: float) -> dict[str, dict]:
+    """{account: what the directory said of it the last time it was read}, of those not silent for too long."""
+    out = {}
+    acc = known.get("accounts")
+    for name, e in (acc if isinstance(acc, dict) else {}).items():
+        d = e.get("dir") if isinstance(e, dict) else None
+        if not isinstance(d, dict) or not _NAME_RE.match(str(name)) or type(e.get("uid")) is not int \
+                or type(d.get("gid")) is not int or not isinstance(d.get("home"), str) \
+                or not isinstance(d.get("shell"), str):
+            continue
+        since = _parse(e.get("unread_since"))
+        if since is not None and now - since > DIR_KEEP_S:
+            continue
+        out[name] = {"uid": e["uid"], "gid": d["gid"], "home": d["home"], "shell": d["shell"],
+                     "nss": d.get("nss") is True,
+                     "groups": [g for g in d.get("groups") or () if isinstance(g, str)],
+                     "sudo": [g for g in d.get("sudo") or () if isinstance(g, dict)]}
+    return out
+
+
+def _as_last_known(accounts: list[dict], mem: dict[str, dict], directory: Directory, here, passwd: bool = True,
+                   group: bool = True, read_groups=None) -> int:
+    """Completes `accounts` with what Arx last knew of those the directory gives, when what is missing from them cannot
+    be told from a directory that does not answer: the accounts it no longer gives, and the groups it no longer puts
+    them in. What the directory, answering before and after the question, says is gone, is gone. How many were completed
+    (they carry `unread`). `here(name, uid)`: whether the account is seen in this server."""
+    read_groups = read_groups or _nss_groups
+
+    def gone():
+        have = {a["name"] for a in accounts}
+        return [n for n, m in mem.items() if passwd and m["nss"] and n not in have]
+
+    def short():
+        return [a for a in accounts if a["name"] in mem and mem[a["name"]]["uid"] == a["uid"]
+                and (group or a.get("source") == "nss")
+                and not set(mem[a["name"]]["groups"]) <= set(a.get("nss_groups") or ())]
+    lost, less = gone(), short()
+    if not lost and not less:
+        return 0
+    if directory.answers():
+        sure = True
+        for i in range(0, len(lost), DIR_BATCH):
+            lines, done = directory.ask("passwd", lost[i:i + DIR_BATCH], DIR_PROOF_S, None)
+            sure = sure and done
+            for e in filter(None, map(_nss_entry, lines)):
+                if e["name"] in lost and not any(a["name"] == e["name"] for a in accounts):
+                    accounts.append({**e, "seen": here(e["name"], e["uid"])})
+                    less.append(accounts[-1])
+        got = bounded_map(lambda i: read_groups(less[i]), list(range(len(less))), NSS_BUDGET_S)
+        for i, g in got.items():
+            less[i]["nss_groups"] = g
+        sure = sure and len(got) == len(less)
+        lost, less = gone(), short()
+        if not lost and not less or sure and directory.answers():
+            return 0
+    for a in less:
+        m = mem[a["name"]]
+        a.update(nss_groups=sorted({*(a.get("nss_groups") or ()), *m["groups"]}), unread=True, sudo_was=m["sudo"])
+    for name in lost:
+        m = mem[name]
+        accounts.append({"name": name, "uid": m["uid"], "gid": m["gid"], "home": m["home"], "shell": m["shell"],
+                         "pw": "directory", "source": "nss", "seen": here(name, m["uid"]), "nss_groups": m["groups"],
+                         "unread": True, "sudo_was": m["sudo"]})
+    return len(less) + len(lost)
+
+
+def _directory_state(e: dict, acc: dict, a: dict, ctx: dict) -> dict | None:
+    """What to remember of an account just read: only what comes from the directory (None: nothing does)."""
+    nss = acc.get("source") == "nss"
+    here = groups_of({**acc, "nss_groups": ()}, ctx["groups"], ctx["group_index"])
+    groups = sorted(set(acc.get("nss_groups") or ()) - set(here))
+    if not nss and not groups:
+        return None
+    was = e.get("dir") if isinstance(e.get("dir"), dict) else {}
+    return {"nss": nss, "gid": acc["gid"], "home": acc["home"], "shell": acc["shell"], "groups": groups,
+            "sudo": (was.get("sudo") or []) if a.get("sudo_unknown") else a.get("sudo") or []}
 
 
 # ── sudo ─────────────────────────────────────────────────────────────────────
@@ -807,8 +953,8 @@ def resolve_sudo(ctx: dict, accounts: list[dict], first=()) -> dict[str, str | N
     gi = ctx["group_index"]
     named, rest = [], []
     for acc in accounts:
-        if acc["uid"] == 0:
-            continue
+        if acc["uid"] == 0 or acc.get("unread") and acc.get("source") == "nss":
+            continue   # sudo does not know it either while the directory is silent: what it last said (sudo_was)
         groups = groups_of(acc, ctx["groups"], gi)
         gids = {ctx["groups"][g][0] for g in groups if g in ctx["groups"]} | {acc["gid"]}
         if scope is None or scope["unknown"] or _named(acc, groups, gids, scope):
@@ -2471,6 +2617,43 @@ def _escapes(path: str, root: str = "") -> bool:
 
 
 # ── el contexto: lo que se lee una vez para todas ────────────────────────────
+def _add_directory(ctx: dict, accounts: list[dict], homes: list[str]) -> None:
+    """Adds to `accounts` those of the directory and the groups it puts each one in, or, while it does not answer, what
+    Arx last knew of them (ctx["unread"]: how many are so)."""
+    root, now = ctx["root"], ctx["now"]
+    asked = {db: [s for s in _nss_sources(root, db) if s in NSS_ASKED] for db in ("passwd", "group")}
+    mem = _directory_memory(ctx["known"], now) if any(asked.values()) else {}
+    extra = nss_accounts({a["name"] for a in accounts}, extra_names=[*ctx["logins"], *homes],
+                         extra_uids=[u for u in ctx["procs"] if u not in {a["uid"] for a in accounts}],
+                         remembered=[n for n, m in mem.items() if m["nss"] and asked["passwd"]])
+    accounts += extra
+    remote = [s for s in _nss_sources(root, "passwd") if s in NSS_REMOTE]
+    if remote:
+        ctx["notes"].append(tr("this server also takes accounts from a directory ({src}): those that log in or act "
+                               "here are assessed like the rest", src=", ".join(remote)))
+    # los grupos del directorio, con presupuesto: primero las cuentas que se ven aquí
+    need = accounts if [s for s in _nss_sources(root, "group") if s in NSS_REMOTE] else extra
+    need = sorted(need, key=lambda a: not (a.get("seen", True)))
+    names = bounded_map(lambda i: _nss_groups(need[i]), list(range(len(need))), NSS_BUDGET_S)
+    for i, g in names.items():
+        need[i]["nss_groups"] = g
+    if any(asked.values()):
+        local = set(ctx["groups"])
+        told = ctx["known"].get("directory")
+        ctx["directory"] = Directory(
+            [*asked["passwd"], *asked["group"]], told.get("proofs") if isinstance(told, dict) else None,
+            accounts=[a["name"] for a in extra],
+            groups=sorted({g for a in accounts for g in a.get("nss_groups") or ()} - local
+                          or {g for m in mem.values() for g in m["groups"]}))
+        seen = {*ctx["logins"], *homes}
+        ctx["unread"] = _as_last_known(accounts, mem, ctx["directory"],
+                                       lambda name, uid: name in seen or uid in ctx["procs"],
+                                       bool(asked["passwd"]), bool(asked["group"]))
+        if ctx["unread"]:
+            ctx["notes"].append(tr("the directory ({src}) does not answer now: its accounts are shown as Arx last "
+                                   "knew them", src=", ".join(ctx["directory"].services)))
+
+
 def context(root: str = "", now: float | None = None, **given) -> dict:
     """Todo lo que hace falta para valorar las cuentas. Con `root` (un árbol de pruebas) nada se lanza ni se mira en
     /proc: lo que no se dé en `given` queda vacío."""
@@ -2500,21 +2683,10 @@ def context(root: str = "", now: float | None = None, **given) -> dict:
     ctx["logins"] = given["logins"] if "logins" in given else (
         merge_logins(journal_logins(), wtmp_logins()) if live else {})
     ctx["procs"] = get("procs", processes, {})
+    ctx["known"] = given["known"] if "known" in given else load_known()
     if live and "accounts" not in given:
         homes = [n for n in _listdir("/home") if os.path.isdir(f"/home/{n}")]
-        extra = nss_accounts({a["name"] for a in accounts}, extra_names=[*ctx["logins"], *homes],
-                             extra_uids=[u for u in ctx["procs"] if u not in {a["uid"] for a in accounts}])
-        accounts += extra
-        remote = [s for s in _nss_sources(root, "passwd") if s in NSS_REMOTE]
-        if remote:
-            notes.append(tr("this server also takes accounts from a directory ({src}): those that log in or act here "
-                            "are assessed like the rest", src=", ".join(remote)))
-        # los grupos del directorio, con presupuesto: primero las cuentas que se ven aquí
-        need = accounts if [s for s in _nss_sources(root, "group") if s in NSS_REMOTE] else extra
-        need = sorted(need, key=lambda a: not (a.get("seen", True)))
-        names = bounded_map(lambda i: _nss_groups(need[i]), list(range(len(need))), NSS_BUDGET_S)
-        for i, g in names.items():
-            need[i]["nss_groups"] = g
+        _add_directory(ctx, accounts, homes)
     ctx["accounts"] = accounts
     ctx["group_index"] = group_index(ctx["groups"])
     ctx["sudo"] = given.get("sudo") or (sudo_list if live else (lambda name: None))
@@ -2541,7 +2713,6 @@ def context(root: str = "", now: float | None = None, **given) -> dict:
     ctx["verify_now"] = given.get("verify_now")   # arx report: verify_claim_now (lo que lo sellado aún no juzgó)
     ctx["webroots"] = given["webroots"] if "webroots" in given else _webroots(root)
     ctx["base"] = given["base"] if "base" in given else _baseline()
-    ctx["known"] = given["known"] if "known" in given else load_known()
     ctx["related"] = given.get("related") or {}
     ctx["network"] = given.get("network") or {}   # {cuenta: [(tipo, qué)]}: lo que sus programas hacen en la red
     ctx["sudo_out"] = given.get("sudo_out")
@@ -2974,7 +3145,10 @@ def _assess_paths(acc: dict, ctx: dict, host_paths: bool = True) -> dict:
             out = outs[acc["name"]]
             sudo_unknown = out is None
             grants = sudo_grants(out or "")
-            paths += _sudo_paths(grants, groups)
+        if acc.get("unread") and acc.get("sudo_was"):
+            grants += [g for g in acc["sudo_was"] if g not in grants]
+            sudo_unknown = False
+        paths += _sudo_paths(grants, groups)
     paths += _network_paths(ctx["network"].get(acc["name"]) or [])
     if acc["uid"] != 0:
         paths += _doas_paths(acc["name"], groups, ctx["root"])
@@ -3458,7 +3632,7 @@ NEW_SEV = {4: "crit", 3: "high", 2: "med", 1: "info", 0: "info"}   # §9-5: lo d
 WATCH_EXTRA = ("/etc/systemd/system", "/var/spool/cron/crontabs", "/var/spool/cron")
 _ACCT0 = {"sig": None, "watch": None, "full_at": None, "cost_s": None, "suid": None, "suid_scan": None,
           "sudo_out": None, "why": None, "scan_seen": None, "logins": None, "back": {}, "hist_at": None,
-          "risk": (), "settling": False, "runs": frozenset()}
+          "risk": (), "settling": False, "runs": frozenset(), "unread": False}
 _acct: dict = dict(_ACCT0)
 _asked_setuid: set[str] = set()
 
@@ -3621,6 +3795,8 @@ def _recalc_why(now: float, sig) -> str | None:
         return "periodic"
     if _acct["settling"] and now - _acct["full_at"] >= max(SETTLE_GAP_S, 20 * float(_acct["cost_s"] or 0)):
         return "settling"
+    if _acct["unread"] and now - _acct["full_at"] >= max(DIR_AGAIN_S, 20 * float(_acct["cost_s"] or 0)):
+        return "directory"   # some accounts are as last known: is the directory back?
     calm = _acct["why"] != "paths" or now - _acct["full_at"] >= WATCH_GAP_S
     if calm and not _acct["watch"].same():
         return "paths"   # lo que cambia sin parar (una carpeta con subidas) recalcula como mucho cada WATCH_GAP_S
@@ -3628,6 +3804,20 @@ def _recalc_why(now: float, sig) -> str | None:
     if (_acct["why"] != "risk" or now - _acct["full_at"] >= WATCH_GAP_S) and riskbook.mark(now) != _acct["risk"]:
         return "risk"    # 0.1.3 (B48): the 90-day book has another story to tell of some account
     return None
+
+
+def _directory_proofs(ctx: dict, now: float) -> dict | None:
+    """The names that prove each service of the directory, chosen again once a day (or with other services) while it
+    answers. None: those there are."""
+    directory = ctx.get("directory")
+    if directory is None or ctx.get("unread"):
+        return None
+    was = ctx["known"].get("directory")
+    was = was if isinstance(was, dict) else {}
+    at = _parse(was.get("at"))
+    if at is not None and 0 <= now - at < DIR_LEARN_S and was.get("services") == directory.services and was.get("proofs"):
+        return None
+    return directory.learn()
 
 
 def account_findings(ctx_factory=None, now: float | None = None, base: dict | None = None) -> list[dict]:
@@ -3654,16 +3844,20 @@ def account_findings(ctx_factory=None, now: float | None = None, base: dict | No
     risk = riskbook.mark(now)
     if ctx_factory is None:
         extra: dict = {} if base is None else {"base": base}
-        if why in ("paths", "setuid", "settling", "login", "risk") and _acct["sudo_out"] is not None:
+        if why in ("paths", "setuid", "settling", "login", "risk") and _acct["sudo_out"] is not None \
+                and not _acct["unread"]:
             extra["sudo_out"] = dict(_acct["sudo_out"])   # sudoers y grupos no cambiaron: sudo -l diría lo mismo
         ctx = context(now=now, logins={}, suid=_suid_now(why), **extra)
     else:
         ctx = ctx_factory()
     ctx["known"] = _remember_logins(note_seen(ctx["accounts"], now), now)
     accounts = inventory(ctx, note=False)
+    read = {a["name"]: a for a in ctx["accounts"]}
+    directory, proved, unsure = ctx.get("directory"), None, set()
     watch = sweepwatch.Watched(_watch_keys(ctx), _watch_sig, used=_used_sig(ctx))
     out: list[dict] = []
     win_now = _window() or {}
+    proofs = _directory_proofs(ctx, now)
     with config.locked(KNOWN_LOCK):   # releído dentro: la CLI pudo escribir entre medias
         k = load_known()
         acc_k = k.get("accounts") if isinstance(k.get("accounts"), dict) else {}
@@ -3674,6 +3868,22 @@ def account_findings(ctx_factory=None, now: float | None = None, base: dict | No
                 continue
             is_new = (sealed is not None and a["name"] not in sealed) or (sealed is None and not e.get("initial"))
             prev = e.get("level")
+            acc = read[a["name"]]
+            if acc.get("unread"):
+                e.setdefault("unread_since", _iso(now))
+            elif directory is not None:
+                if e.get("dir") and isinstance(prev, int) and (a["level"] < prev or a["sudo_unknown"] and a["level"] == prev):
+                    # it lost something: the directory must be answering still (sudo was asked after the accounts)
+                    proved = directory.answers() if proved is None else proved
+                    if not proved:
+                        unsure.add(a["name"])
+                        continue
+                e.pop("unread_since", None)
+                state = _directory_state(e, acc, a, ctx)
+                if state is not None:
+                    e["dir"] = state
+                else:
+                    e.pop("dir", None)
             if is_new and not e.get("alerted"):
                 out.append(_new_account_finding(a, e.get("window") or win_now, str(e.get("first_seen") or "")))
                 e["alerted"] = _iso(now)
@@ -3682,16 +3892,20 @@ def account_findings(ctx_factory=None, now: float | None = None, base: dict | No
             e["keys"] = _keys_state(a, e, ctx)
             e["level"], e["because"] = 0 if _only_running(a) else a["level"], a["because"]
         k["accounts"] = acc_k
+        if proofs is not None:
+            k["directory"] = {"at": _iso(now), "services": directory.services, "proofs": proofs}
         cost = round(time.monotonic() - t0, 3)
         k["recalc"] = {"at": _iso(now), "why": why, "cost_s": cost, "accounts": len(accounts), "watched": len(watch.keys)}
         config.write_json(_known_path(), k)
     from arx.modules import recon
     # 0.1.3 (F5): what suspicious_findings looks at, from this same recalculation (no second inventory)
-    _acct["last_accounts"] = [{k: a[k] for k in ("name", "uid", "level", "signals")} for a in accounts]
+    _acct["last_accounts"] = [{k: a[k] for k in ("name", "uid", "level", "signals")} for a in accounts
+                              if a["name"] not in unsure]
     if _acct["watch"] is not None:
         _acct["watch"].close()
     _acct.update(sig=sig, watch=watch, full_at=now, cost_s=cost, why=why, risk=risk,
                  sudo_out=ctx.get("sudo_out") if ctx_factory is None else None,
+                 unread=bool(ctx.get("unread") or unsure),
                  scan_seen=recon._suid_cache[0] if recon._suid_cache else None,
                  settling=any(w == "transaction" for _p, _o, w in ctx.get("unchecked_setuid") or []))
     return out

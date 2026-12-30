@@ -15315,6 +15315,8 @@ ES = {
         "no se pudieron leer los puertos en escucha",
     "this server also takes accounts from a directory ({src}): those that log in or act here are assessed like the rest":
         "este servidor también toma cuentas de un directorio ({src}): las que entran o actúan aquí se valoran como las demás",
+    "the directory ({src}) does not answer now: its accounts are shown as Arx last knew them":
+        "el directorio ({src}) no contesta ahora: sus cuentas se muestran como Arx las conocía",
     "sudo did not answer for it; check it with  sudo -l -U {name}":
         "sudo no contestó por ella; compruébalo con  sudo -l -U {name}",
     "the package database did not answer for these set-uid programs; they are checked again on the next run: {paths}":

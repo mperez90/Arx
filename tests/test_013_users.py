@@ -741,6 +741,227 @@ class GuardAlert(Tree):
                                "(Crítico → Medio) (arx users)")
 
 
+class FakeDirectory:
+    """A directory: its accounts {name: uid}, its groups {name: members}, whether it answers and whether it lists."""
+
+    def __init__(self, people=None, groups=None, sudoers=(), service="ldap"):
+        self.people, self.groups, self.sudoers = dict(people or {}), dict(groups or {}), set(sudoers)
+        self.service, self.up, self.lists, self.asked, self.down_after = service, True, True, 0, None
+
+    def answers(self):
+        self.asked += 1
+        if self.down_after is not None and self.asked > self.down_after:
+            self.up = False
+        return self.up
+
+    def row(self, name):
+        u = self.people[name]
+        return [name, "*", str(u), "50000", "", f"/home/{name}", "/bin/bash"]
+
+    def ask(self, db, keys, budget_s, source=None):
+        if source not in (None, self.service) or not self.answers():
+            return [], True
+        if db == "group":
+            return [[g, "*", "60000", ",".join(self.groups[g])] for g in keys if g in self.groups], True
+        if not keys:
+            return [self.row(n) for n in self.people] if self.lists else [], True
+        by_uid = {str(u): n for n, u in self.people.items()}
+        names = [k if k in self.people else by_uid.get(k) for k in keys]
+        return [self.row(n) for n in names if n], True
+
+    def groups_of(self, acc):
+        return [g for g, m in self.groups.items() if acc["name"] in m] if self.answers() else []
+
+    def sudo(self, name):
+        if name in SUDO:
+            return SUDO[name]
+        if not self.answers() or name not in self.people:
+            return None
+        return (f"User {name} may run the following commands on host:\n    (ALL : ALL) ALL\n" if name in self.sudoers
+                else f"User {name} is not allowed to run sudo on host.\n")
+
+
+class DirectorySilent(GuardAlert):
+    """The accounts of a directory while it does not answer: neither forgotten nor announced again when it is back,
+    with the level they had; what is new or goes up is said all the same, and what the directory says is gone, is."""
+
+    def setUp(self):
+        super().setUp()
+        self.dir = FakeDirectory({"ana": 50001, "luis": 50002}, {"ops-ldap": ["ana"]}, sudoers=["ana"])
+        self.write("etc/nsswitch.conf", "passwd: files ldap\ngroup: files ldap\n")
+        self.write("etc/sudoers.d/ldap", "%ops-ldap ALL=(ALL) ALL\n", 0o440)
+        self.seen = {}
+
+    def factory(self):
+        self.calls += 1
+        accounts = users.read_passwd(self.root)
+        ctx = {"root": self.root, "now": self.at, "known": users.load_known(), "logins": self.seen, "procs": self.over.get(
+            "procs", {}), "notes": [], "groups": users.read_groups(self.root, {a["name"] for a in accounts})}
+        with mock.patch.object(users, "_ask_nss", self.dir.ask), \
+                mock.patch.object(users, "_nss_groups", self.dir.groups_of):
+            users._add_directory(ctx, accounts, [])
+        self.after()
+        out = self.ctx(**{"known": ctx["known"], "units": self.units, "sudo": self.dir.sudo, "now": self.at,
+                          "accounts": accounts, "notes": ctx["notes"], **self.over})
+        out.update({k: ctx[k] for k in ("directory", "unread") if k in ctx})
+        if "directory" in out:
+            out["directory"].ask = self.dir.ask
+        return out
+
+    def after(self):
+        pass
+
+    def sweep(self, tag, at=0):
+        self.at = NOW + at
+        return self.by_user(self.run_guard((tag,), now=self.at))
+
+    def entry(self, name):
+        return users.load_known()["accounts"].get(name)
+
+    def test_silent_and_back_says_nothing(self):
+        self.sweep("a")
+        before = self.entry("ana")
+        self.assertEqual((before["level"], before["dir"]["groups"], len(before["dir"]["sudo"])), (4, ["ops-ldap"], 1))
+        self.dir.up = False
+        self.assertEqual(self.sweep("b", 60), {})
+        e = self.entry("ana")
+        self.assertEqual((e["level"], e["first_seen"], e["dir"]), (4, before["first_seen"], before["dir"]))
+        self.assertTrue(e["unread_since"])
+        self.assertTrue(users._acct["unread"])
+        self.dir.up = True
+        self.assertEqual(self.sweep("c", 120), {})
+        self.assertNotIn("unread_since", self.entry("ana"))
+        self.assertEqual(self.entry("luis")["first_seen"], before["first_seen"])
+        self.assertFalse(users._acct["unread"])
+
+    def test_the_inventory_says_it_is_as_last_known(self):
+        self.sweep("a")
+        self.dir.up = False
+        self.at = NOW + 60
+        ctx = self.factory()
+        got = {a["name"]: a for a in users.inventory(ctx, note=False)}
+        self.assertEqual((got["ana"]["level"], got["ana"]["sudo_unknown"]), (4, False))
+        self.assertIn("no contesta ahora", " ".join(ctx["notes"]))
+
+    def test_the_sweep_asks_again_while_it_is_silent(self):
+        self.sweep("a")
+        self.dir.up = False
+        self.sweep("b", 60)
+        with mock.patch.object(users, "_signature", lambda root="": ("b",)):
+            self.assertIsNone(users._recalc_why(NOW + 60 + users.DIR_AGAIN_S - 1, ("b",)))
+            self.assertEqual(users._recalc_why(NOW + 60 + users.DIR_AGAIN_S, ("b",)), "directory")
+
+    def test_what_the_directory_says_is_gone_is_forgotten(self):
+        self.sweep("a")
+        was = self.dir.people.pop("luis")
+        self.assertEqual(self.sweep("b", 60), {})
+        self.assertIsNone(self.entry("luis"))
+        self.dir.people["luis"] = was
+        self.assertEqual(self.sweep("c", 120)["luis"]["kind"], "account_new")
+
+    def test_a_new_account_is_said_while_it_is_silent(self):
+        self.sweep("a")
+        self.dir.up = False
+        self.accounts([("intruder", 1200, "/bin/bash", "$6$x$y")],
+                      {"sudo": "admin1", "adm": "logger", "docker": "deploy,intruder"})
+        self.assertEqual({u: f["kind"] for u, f in self.sweep("b", 60).items()}, {"intruder": "account_new_powerful"})
+
+    def test_what_goes_up_is_said_while_it_is_silent(self):
+        self.sweep("a")
+        self.dir.up = False
+        self.accounts(group={"sudo": "admin1", "adm": "logger", "docker": "deploy,luis"})
+        got = self.sweep("b", 60)
+        self.assertEqual({u: (f["target"]["previous"], f["target"]["level"]) for u, f in got.items()}, {"luis": (2, 4)})
+
+    def test_what_it_loses_in_the_directory_is_said(self):
+        self.sweep("a")
+        self.dir.sudoers.clear()
+        got = self.sweep("b", 60)
+        self.assertEqual({u: (f["target"]["previous"], f["target"]["level"]) for u, f in got.items()}, {"ana": (4, 2)})
+
+    def test_silent_between_the_accounts_and_sudo(self):
+        self.sweep("a")
+        self.after = lambda: setattr(self.dir, "up", False)
+        self.assertEqual(self.sweep("b", 60), {})
+        self.assertEqual(self.entry("ana")["level"], 4)
+        self.assertNotIn("ana", [a["name"] for a in users._acct["last_accounts"]])
+        self.assertTrue(users._acct["unread"])
+
+    def test_silent_at_any_moment_of_the_reading(self):
+        self.sweep("a")
+        self.dir.asked = 0
+        self.assertEqual(self.sweep("b", 60), {})
+        for n in range(self.dir.asked + 1):
+            with self.subTest(after=n):
+                self.dir.up, self.dir.asked, self.dir.down_after = True, 0, n
+                self.assertEqual(self.sweep(f"x{n}", 120 + n), {})
+                self.dir.up, self.dir.down_after = True, None
+                self.assertEqual(self.sweep(f"y{n}", 121 + n), {})
+
+    def test_a_local_account_keeps_the_groups_of_the_directory(self):
+        self.dir.groups["docker"] = ["alice"]
+        self.sweep("a")
+        self.assertEqual((self.entry("alice")["level"], self.entry("alice")["dir"]["groups"]), (4, ["docker"]))
+        self.dir.up = False
+        self.assertEqual(self.sweep("b", 60), {})
+        self.dir.up = True
+        self.assertEqual(self.sweep("c", 120), {})
+        self.dir.groups["docker"] = []
+        self.assertEqual(list(self.sweep("d", 180)), ["alice"])
+        self.assertNotIn("dir", self.entry("alice"))
+
+    def test_an_account_seen_only_by_its_process_is_not_forgotten_when_it_ends(self):
+        self.dir.lists = False
+        self.over = {"procs": {50002: ["bash"]}}
+        self.sweep("a")
+        self.assertIsNone(self.entry("ana"))
+        self.over = {}
+        self.assertEqual(self.sweep("b", 60), {})
+        self.assertIsNotNone(self.entry("luis"))
+        self.over = {"procs": {50002: ["bash"]}}
+        self.assertEqual(self.sweep("c", 120), {})
+
+    def test_not_kept_for_ever(self):
+        self.sweep("a")
+        self.dir.up = False
+        self.sweep("b", 60)
+        self.assertEqual(self.sweep("c", 60 + users.DIR_KEEP_S - 1), {})
+        self.assertIsNotNone(self.entry("ana"))
+        self.sweep("d", 62 + users.DIR_KEEP_S)
+        self.assertIsNone(self.entry("ana"))
+
+    def test_a_service_that_never_gave_anything_is_not_waited_for(self):
+        self.write("etc/nsswitch.conf", "passwd: files ldap sss\ngroup: files ldap sss\n")
+        self.sweep("a")
+        self.assertEqual(list(users.load_known()["directory"]["proofs"]), ["ldap"])
+        self.dir.people.pop("luis")
+        self.sweep("b", 60)
+        self.assertIsNone(self.entry("luis"))
+
+    def test_every_service_that_gave_something_has_to_answer(self):
+        got = {"ldap": ["ana"], "sss": []}
+        d = users.Directory(["ldap", "sss"], {"ldap": {"passwd": ["ana"]}, "sss": {"passwd": ["eva"], "group": []}},
+                            ask=lambda db, keys, b, src: ([[n] for n in keys if n in got[src]], True))
+        self.assertFalse(d.answers())
+        got["sss"] = ["eva"]
+        self.assertTrue(d.answers())
+        self.assertFalse(users.Directory(["ldap"], None, ask=lambda *a: ([], True)).answers())
+
+    def test_what_is_remembered_is_checked_when_read(self):
+        good = {"uid": 5, "dir": {"nss": True, "gid": 5, "home": "/h", "shell": "/s", "groups": ["a", 3], "sudo": [1]}}
+        bad = [{}, {"uid": 5}, {"uid": "5", "dir": good["dir"]}, {"uid": 5, "dir": {**good["dir"], "gid": True}},
+               {"uid": 5, "dir": {**good["dir"], "home": None}}, "x", None]
+        known = {"accounts": {"ok": good, **{f"b{i}": b for i, b in enumerate(bad)}}}
+        got = users._directory_memory(known, NOW)
+        self.assertEqual(list(got), ["ok"])
+        self.assertEqual((got["ok"]["groups"], got["ok"]["sudo"]), (["a"], []))
+        self.assertEqual(users._directory_memory({"accounts": []}, NOW), {})
+
+
+for _n in [n for n in dir(GuardAlert) if n.startswith("test_")]:   # those of its base run there
+    setattr(DirectorySilent, _n, None)
+
+
 class Review(Tree):
     """Los casos de la revisión independiente de F1 (DevelopDocs/coord/revisiones/rev-013-f1.md)."""
 
