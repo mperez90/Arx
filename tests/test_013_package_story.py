@@ -646,6 +646,34 @@ class Story(StoryBase):
         self.assertEqual(pkgstory._unit("exim4.service", {"exim4-base"}), "no")
 
 
+class TwoListenersOnOnePort(unittest.TestCase):
+    """El 68: el cliente DHCP del sistema en su interfaz y el servicio recién instalado en todas."""
+    PORTS = [{"proto": "udp", "local": "192.168.5.15%eth0:68", "exposed": "iface", "process": 'users:(("net",pid=416,fd=3))'},
+             {"proto": "udp", "local": "0.0.0.0:68", "exposed": "all", "process": 'users:(("charon",pid=9001,fd=4))'}]
+
+    def test_each_scope_has_its_own_listener(self):
+        from arx.modules import provenance, recon
+        with mock.patch.object(recon, "collect_ports", lambda: self.PORTS):
+            self.assertEqual(provenance._listener_pids("udp", 68, "all"), [9001])
+            self.assertEqual(provenance._listener_pids("udp", 68, "iface"), [416])
+            self.assertEqual(provenance._listener_pids("udp", 68), [416, 9001])
+            self.assertEqual(provenance._listener_pids("udp", 68, "local"), [416, 9001])    # cambió entretanto: todos
+
+    def test_the_one_of_the_package_is_the_one_that_counts(self):
+        from arx.modules import containers, exeid, recon, sensors
+        units = {"416": "systemd-networkd.service", "9001": "strongswan.service"}
+        with mock.patch.object(recon, "collect_ports", lambda: self.PORTS), \
+                mock.patch.object(containers, "of_pid", lambda p: None), \
+                mock.patch.object(exeid, "another", lambda pid, exe: False), \
+                mock.patch.object(sensors, "_unit_of_pid", units.get), \
+                mock.patch.object(os, "readlink", lambda p, **kw: "/usr/sbin/" + p.split("/")[2]), \
+                mock.patch.object(pkgstory, "_file", lambda exe, pkgs: "ok" if exe.endswith("9001") else "no"), \
+                mock.patch.object(pkgstory, "_unit", lambda u, pkgs: "ok" if u == "strongswan.service" else "no"):
+            for exposed, verdict in (("all", "ok"), ("iface", "no")):
+                got = pkgstory._port({"proto": "udp", "port": 68, "exposed": exposed}, {"charon-systemd"})
+                self.assertEqual(got[0], verdict)
+
+
 class Runs(StoryBase):
     """Qué acciones son la misma instalación, y cuándo y cómo se cuenta."""
 

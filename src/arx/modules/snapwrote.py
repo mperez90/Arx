@@ -599,7 +599,7 @@ def _listens(target: dict) -> tuple[snapseal.Seller | bool | None, str, str]:
     if not target.get("port") or target.get("gone"):
         return False, "", ""
     who = []
-    for pid in provenance._listener_pids(str(target.get("proto")), int(target["port"])):
+    for pid in provenance._listener_pids(str(target.get("proto")), int(target["port"]), target.get("exposed")):
         unit = sensors._unit_of_pid(str(pid)) or ""
         who.append(serves(pid, unit) if unit.startswith("snap.") else (False, ""))
         if who[-1][0] is False:

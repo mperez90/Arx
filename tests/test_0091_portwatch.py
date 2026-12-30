@@ -156,7 +156,7 @@ class ClosedListenerTests(unittest.TestCase):
 
     def test_enrichment_keeps_what_the_watcher_saw(self):
         f = guard._closed_listeners([self._rec()], set())[0]
-        with mock.patch.object(guard.provenance, "_listener_pids", lambda proto, port: []):
+        with mock.patch.object(guard.provenance, "_listener_pids", lambda proto, port, exposed=None: []):
             e = guard.provenance.enrich(f)
         self.assertEqual(e["provenance"]["reason"], "it closed before it could be checked")
 

@@ -473,7 +473,7 @@ class ProvenanceTests(unittest.TestCase):
         self.assertTrue(self.p.harm_signals("/opt/app/new", [10], {}))   # sin nacimientos (pids de ahora): como antes
 
     def test_enrich_needs_every_listener_to_prove_it(self):
-        self._patch(self.p, "_listener_pids", lambda proto, port: [1, 2])
+        self._patch(self.p, "_listener_pids", lambda proto, port, exposed=None: [1, 2])
         self._patch(self.p, "verify_process", lambda pid: {"verified": pid == 1, "reason": f"r{pid}"})
         f = self.p.enrich({"kind": "listen_ports", "why": "w", "target": {"proto": "tcp", "port": 80}})
         self.assertFalse(f["provenance"]["verified"])
@@ -483,7 +483,7 @@ class ProvenanceTests(unittest.TestCase):
         """lima-lab (Debian 13, 0.0.9.1): nginx con `daemon on` abre el 80, se bifurca y el primero termina. Con el
         vigía de puertos cada 2 s la lista traía ese pid, «ya no está» contaba como sin probar y el puerto de un nginx
         de apt quedaba bloqueado. Sin ninguno vivo, se decide en otro barrido."""
-        self._patch(self.p, "_listener_pids", lambda proto, port: [1, 2])
+        self._patch(self.p, "_listener_pids", lambda proto, port, exposed=None: [1, 2])
         self._patch(self.p, "_exe", lambda pid: "/usr/sbin/nginx" if pid == 2 else None)
         self._patch(self.p, "verify_file", lambda path, deep=False: {"verified": True, "package": "nginx", "reason": "ok"})
         self._patch(self.p, "source_package", lambda pkg: "nginx")

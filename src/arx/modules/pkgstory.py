@@ -406,7 +406,7 @@ def _made_env(path: str, packages) -> bool:
 def _port(target: dict, packages) -> tuple[str, dict]:
     """(veredicto, {exes, units}) de quien escucha en un puerto."""
     from arx.modules import containers, exeid, provenance, sensors, snapwrote
-    pids = provenance._listener_pids(str(target.get("proto")), int(target["port"]))
+    pids = provenance._listener_pids(str(target.get("proto")), int(target["port"]), target.get("exposed"))
     if not pids or any(containers.of_pid(p) for p in pids):
         return "no", {}
     exes, units, out = set(), set(), []

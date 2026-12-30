@@ -148,7 +148,7 @@ class PuertoQueCambia(StoryBase):
         self.start = {700: 5}
         self.by = {"exes": ["/usr/bin/containerd"], "units": ["containerd.service"]}
         self.patch(baseline, "_ephemeral_range", lambda: (32768, 60999))
-        self.patch(provenance, "_listener_pids", lambda proto, port: self.listening.get(port, []))
+        self.patch(provenance, "_listener_pids", lambda proto, port, exposed=None: self.listening.get(port, []))
         self.patch(provenance, "package_of", lambda path: "containerd.io")
         self.patch(exeid, "another", lambda *a, **k: False)
         self.patch(sensors, "_start_ticks", lambda pid: self.start.get(pid))
@@ -279,7 +279,7 @@ class PuertoDeUnoSinPaquete(StoryBase):
         self.listening, self.start = {44349: [700]}, {700: 5}
         self.runs, self.of, self.writer, self.drops, self.strict = self.exe, "containerd.service", 0, [], "ok"
         self.patch(baseline, "_ephemeral_range", lambda: (32768, 60999))
-        self.patch(provenance, "_listener_pids", lambda proto, port: self.listening.get(port, []))
+        self.patch(provenance, "_listener_pids", lambda proto, port, exposed=None: self.listening.get(port, []))
         self.patch(provenance, "package_of", lambda path: self.owned.get(path))
         self.patch(exeid, "package", lambda pid, path, **k: self.owned.get(path))
         self.patch(exeid, "another", lambda *a, **k: False)

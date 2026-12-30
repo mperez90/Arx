@@ -957,14 +957,18 @@ def harm_signals(exe: str, pids: list[int], finding: dict, births: dict | None =
 
 
 # ── enriquecer un hallazgo ───────────────────────────────────────────────────
-def _listener_pids(proto: str, port: int) -> list[int]:
+def _listener_pids(proto: str, port: int, exposed: object = None) -> list[int]:
+    """Quién escucha en ese puerto. Con `exposed`, solo quien lo hace con ese alcance: en el 68 el cliente DHCP del
+    sistema escucha en su interfaz y otro servicio puede escuchar en todas, y son dos entradas distintas de la base."""
     from arx.modules import recon
-    pids = []
+    pids, same = [], []
     for p in recon.collect_ports():
         local = str(p.get("local", ""))
         if p.get("proto") == proto and local.rsplit(":", 1)[-1] == str(port):
-            pids += [int(x) for x in re.findall(r"pid=(\d+)", str(p.get("process", "")))]
-    return list(dict.fromkeys(pids))
+            found = [int(x) for x in re.findall(r"pid=(\d+)", str(p.get("process", "")))]
+            pids += found
+            same += found if exposed and p.get("exposed") == exposed else []
+    return list(dict.fromkeys(same or pids))
 
 
 def _enrich_boxed(f: dict, exe: str, found: list) -> dict:
@@ -999,7 +1003,7 @@ def enrich(finding: dict) -> dict:
     target = finding.get("target") or {}
     f = dict(finding)
     if kind == "listen_ports" and target.get("port") and not target.get("gone"):  # lo que ya cerró trae lo suyo
-        pids = _listener_pids(str(target.get("proto", "tcp")), int(target["port"]))
+        pids = _listener_pids(str(target.get("proto", "tcp")), int(target["port"]), target.get("exposed"))
         if not pids:
             f["provenance"] = {"verified": False, "reason": tr("no owning process found")}
             return f

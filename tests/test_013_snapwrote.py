@@ -558,7 +558,7 @@ class Ports(Box):
         self.install()
         self.service()
         self.unit, self.who = "snap.demo.app.service", [41]
-        self.patch(provenance, "_listener_pids", lambda proto, port: self.who)
+        self.patch(provenance, "_listener_pids", lambda proto, port, exposed=None: self.who)
         self.patch(sensors, "_unit_of_pid", lambda pid: self.unit)
         self.patch(provenance, "_unit_files", lambda u: (f"{self.tmp}/units/{u}", self.drops))
         self.patch(provenance, "_risky_dropins", lambda drops: drops)

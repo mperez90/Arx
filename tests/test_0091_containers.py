@@ -111,7 +111,7 @@ class ContainerAttributionTests(unittest.TestCase):
              "fp_key": "listen_ports|nuevo en listen_ports: tcp 9090 all",
              "detail": "new in listen_ports: tcp 9090 all", "why": "not in the listen_ports baseline",
              "target": {"proto": "tcp", "port": 9090, "exposed": "all"}}
-        with mock.patch.object(provenance, "_listener_pids", lambda proto, port: [200]):
+        with mock.patch.object(provenance, "_listener_pids", lambda proto, port, exposed=None: [200]):
             e = provenance.enrich(f)
         self.assertEqual(e["sev"], "med")
         self.assertIn("container web (nginx:alpine)", e["detail"])
@@ -123,7 +123,7 @@ class ContainerAttributionTests(unittest.TestCase):
         self._proc(400, "0::/system.slice/nginx.service\n", ["/usr/sbin/nginx"], ppid=1)
         f = {"kind": "listen_ports", "sev": "high", "detail": "new in listen_ports: tcp 4444 all",
              "target": {"proto": "tcp", "port": 4444, "exposed": "all"}}
-        with mock.patch.object(provenance, "_listener_pids", lambda proto, port: [400]), \
+        with mock.patch.object(provenance, "_listener_pids", lambda proto, port, exposed=None: [400]), \
                 mock.patch.object(provenance, "verify_process",
                                   lambda pid: {"verified": False, "reason": "not from any package"}):
             e = provenance.enrich(f)
