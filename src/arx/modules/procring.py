@@ -479,27 +479,19 @@ def ancestry(pid: int, ppid: int, at: float) -> dict | None:
 
 
 def image_build(pid: int, ppid: int, at: float) -> dict | None:
-    """Si el proceso `pid`, hijo de `ppid`, trabajaba en `at` para la herramienta que arma la imagen de arranque:
-    {"scripts": los guiones que hubo en medio, "ran": ellos, ella y las shells que los corren, "alive": si ella aún corre}.
-    None si no se puede probar, también si en medio hay algo que no es un guion con su ruta."""
+    """Si el proceso `pid`, hijo de `ppid`, colgaba en `at` de la herramienta que arma la imagen de arranque: {"ran": ella y la
+    shell que la corre, "alive": si aún corre}. El parentesco lo da el kernel en cada nacimiento; lo que corre cada guion de en
+    medio no se pide, porque en una ráfaga muchos acaban antes de que se pueda leer. None si no se puede probar."""
     try:
         with _lock:
             own = _covering(pid, at)
             if own and own["ppid"] != ppid:
                 return None
-            node, depth, ran, scripts = _covering(ppid, at), 0, [], []
+            node, depth = _covering(ppid, at), 0
             while node and depth < MAX_DEPTH:
-                if node["argv"]:              # sin argumentos solo nació: corre lo mismo que su padre
-                    exe = node["exe"]
-                    if not exe:
-                        return None           # ejecutó algo y ya no se pudo leer qué
-                    script = _script_of(node["argv"]) if _SHELL.match(exe) else None
-                    if not script:
-                        return None
-                    ran += [exe, script]
-                    if _IMAGE_TOOL.match(script):
-                        return {"scripts": scripts, "ran": ran, "alive": node["exit"] is None}
-                    scripts.append(script)
+                script = _script_of(node["argv"]) if node["exe"] and _SHELL.match(node["exe"]) else None
+                if script and _IMAGE_TOOL.match(script):
+                    return {"ran": [node["exe"], script], "alive": node["exit"] is None}
                 node, depth = _ring.get(node["parent"]), depth + 1
     except Exception:  # noqa: BLE001
         return None

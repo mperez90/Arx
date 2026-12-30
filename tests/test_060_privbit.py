@@ -220,54 +220,70 @@ class PrivBit(unittest.TestCase):
                 mock.patch.object(pkgtx, "_any_window", lambda at: True):       # otro programa, aunque haya una
             self.assertEqual(len(self.read([other])), 1)
 
-    HOOK = "/usr/share/initramfs-tools/hooks/ntfs_3g"
+    HOOK, NTFS = "/usr/share/initramfs-tools/hooks/ntfs_3g", "/usr/bin/ntfs-3g"
+    ROOM = "/var/tmp/mkinitramfs_fRW1Rv/"
 
-    def image(self, *scripts, exe="/usr/bin/cp", path="", tool=lambda c, p: True, last=()):
-        """`cp -p` dentro de los `scripts` que lanza mkinitramfs, como lo ve el vigilante de procesos en tiempo real."""
+    def image(self, exe="/usr/bin/cp", path="", tool=lambda c, p: True, argv=None, top="/usr/sbin/mkinitramfs", read=True,
+              has=0o104755):
+        """`cp -p` dentro del guion que lanza mkinitramfs, como lo ve el vigilante de procesos; `read`: si llegó a tiempo de
+        leer qué corría el guion."""
         from arx.modules import procring
-        at, procs = 1765000000.1, {}
+        at, procs, stat_of = 1765000000.1, {}, os.stat
+        argv = argv or ["cp", "-pP", self.NTFS, self.ROOM + self.NTFS]
 
         def runs(pid, ppid, exe, argv):
             procs[pid] = (ppid, exe, argv)
+            procring.observe_fork(ppid, pid, now=at - 5)
             procring.observe_exec(pid, now=at - 5)
+
+        def st(p, *a, **k):
+            return os.stat_result((has, 1, 1, 1, 0, 0, 9, 0, 0, 0)) if p == self.NTFS else stat_of(p, *a, **k)
         with mock.patch.object(procring, "_ring", {}), mock.patch.object(procring, "_by_pid", {}), \
                 mock.patch.object(procring, "_stat", lambda p: (procs[p][0], p * 10) if p in procs else None), \
                 mock.patch.object(procring, "_exe", lambda p: procs[p][1] if p in procs else None), \
                 mock.patch.object(procring, "_argv", lambda p: procs[p][2] if p in procs else []), \
+                mock.patch.object(sensors.os, "stat", st), \
+                mock.patch.object(sensors.os.path, "realpath", lambda p, **k: p), \
                 mock.patch.object(pkgtx.Checker, "tool", tool):
-            runs(4000, 1, "/usr/bin/dash", ["/bin/sh", "/usr/sbin/mkinitramfs", "-o", "/boot/initrd.img-6.12.new"])
-            parent = 4000
-            for n, script in enumerate(scripts, 4001):
-                runs(n, parent, "/usr/bin/dash", ["/bin/sh", script])
-                parent = n
-            for n, argv in enumerate(last, 4100):
-                runs(n, parent, "/usr/bin/dash", argv)
-                parent = n
-            runs(4242, parent, exe, ["cp", "-pP", "/usr/bin/ntfs-3g", "/var/tmp/mkinitramfs_x/usr/bin/ntfs-3g"])
-            self.assertIsNone(procring.ancestry(4242, parent, at))        # no es un script de mantenimiento
+            runs(4000, 1, "/usr/bin/dash", ["/bin/sh", top, "-o", "/boot/initrd.img-6.12.new"])
+            runs(4001, 4000, "/usr/bin/dash" if read else None, ["/bin/sh", self.HOOK] if read else [""])
+            runs(4242, 4001, exe if read else None, argv if read else [""])
+            self.assertIsNone(procring.ancestry(4242, 4001, at))        # no es un script de mantenimiento
             self.assertFalse(procring.ran(exe, at - 60))
-            ev = [line.replace("ppid=1 ", f"ppid={parent} ") for line in event(52, "9ed", "0", path, exe=exe)
+            ev = [line.replace("ppid=1 ", "ppid=4001 ") for line in event(52, "9ed", "0", path, exe=exe)
                   if path or not line.startswith("type=PATH")]
+            ev.append("type=PROCTITLE msg=audit(1765000000.1:7): proctitle="
+                      + "\0".join(argv).encode().hex().upper())
             return [(f["kind"], f["sev"]) for f in self.read([ev])]
 
     def test_the_boot_image_takes_a_copy_of_a_packaged_program(self):
         """Medido en Debian 13 con ntfs-3g (set-uid de su paquete): `update-initramfs -u` lo copia a su carpeta de trabajo y
         la borra; salía «SUID puesto en ? por /usr/bin/cp», crítico."""
         told, alarm = [("suid_new", "info")], [("suid_new", "crit")]
-        self.assertEqual(self.image(self.HOOK), told)
-        self.assertEqual(self.image(self.HOOK, path="/var/tmp/mkinitramfs_x/usr/bin/ntfs-3g"), told)
+        self.assertEqual(self.image(), told)
+        self.assertEqual(self.image(read=False), told)               # el guion acabó antes de poder leerlo (una ráfaga)
+        self.assertEqual(self.image(path=self.ROOM + self.NTFS), told)
+        self.assertEqual(self.image(exe="/usr/bin/gnucp"), told)             # Ubuntu 26.04: cp es un enlace a él
         left = os.path.join(self.d, "ntfs-3g")
         open(left, "w").close()
-        self.assertEqual(self.image(self.HOOK, path=left), alarm)                                  # sigue en el disco
-        self.assertEqual(self.image("/etc/initramfs-tools/hooks/mine"), alarm)                     # no es del paquete
-        self.assertEqual(self.image(self.HOOK, "/opt/x.sh"), alarm)
-        self.assertEqual(self.image(), alarm)                                                      # ningún guion en medio
-        self.assertEqual(self.image(self.HOOK, last=[["sh", "-c", "cp a b"]]), alarm)
-        self.assertEqual(self.image(self.HOOK, last=[["sh", "-s", self.HOOK]]), alarm)
-        self.assertEqual(self.image(self.HOOK, exe="/usr/bin/install"), alarm)
-        for altered in (self.HOOK, "/usr/bin/cp", "/usr/bin/dash", "/usr/sbin/mkinitramfs"):
+        self.assertEqual(self.image(path=left), alarm)                                             # sigue en el disco
+        room = os.path.join(self.d, "mkinitramfs_fRW1Rv")
+        os.mkdir(room)
+        open(os.path.join(room, "x"), "w").close()
+        self.assertEqual(self.image(argv=["cp", "-p", self.NTFS, room + "/x"]), alarm)              # y con otro nombre
+        self.assertEqual(self.image(top="/opt/mkinitramfs"), alarm)
+        self.assertEqual(self.image(exe="/usr/bin/install"), alarm)
+        self.assertEqual(self.image(has=0o100755), alarm)                            # el del paquete no lleva ese permiso
+        self.assertEqual(self.image(has=0o040755), alarm)
+        for argv in (["cp", "-p", "/tmp/x", self.ROOM + "x"], ["cp", "-p", self.NTFS, "/usr/local/bin/x"],
+                     ["cp", "-p", self.NTFS, self.ROOM + "../../../usr/local/bin/x"], ["cp", self.NTFS],
+                     ["cp", "-p", self.NTFS, "/usr/bin/su", self.ROOM], ["cp", "-p", "ntfs-3g", self.ROOM + "x"],
+                     ["cp", "-p", self.NTFS, self.ROOM + "x" * 90]):
+            with self.subTest(argv):
+                self.assertEqual(self.image(argv=argv), alarm)
+        for altered in (self.NTFS, "/usr/bin/cp", "/usr/bin/dash", "/usr/sbin/mkinitramfs"):
             with self.subTest(altered):
-                self.assertEqual(self.image(self.HOOK, tool=lambda c, p, a=altered: p != a), alarm)
+                self.assertEqual(self.image(tool=lambda c, p, a=altered: p != a), alarm)
 
     def test_a_long_build_keeps_the_process_everything_hangs_from(self):
         from arx.modules import procring

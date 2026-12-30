@@ -2439,8 +2439,8 @@ def read_privbit_events(events: list[list[str]] | None = None, known: dict | Non
         names = names or ["?"]
         if temporary := setid.unnamed(sc, ev):
             names = [f"{names[0]}/{temporary}"]
-        if image := _into_boot_image(ev, sc, checker):
-            if not any(os.path.lexists(p) for p in names):
+        if image := _into_boot_image(ev, sc, mode, checker):
+            if not any(os.path.lexists(p) for p in (*names, image["to"])):
                 out += _set_id_in_image(sc, image, seen)
                 continue
             if live and image["alive"] and 0 <= time.time() - image["at"] < IMAGE_BUILD_S:
@@ -2480,41 +2480,56 @@ def read_privbit_events(events: list[list[str]] | None = None, known: dict | Non
 
 
 IMAGE_BUILD_S = 900      # lo que se espera a que acabe de armarse una imagen de arranque
-_IMAGE_HOOKS = "/usr/share/initramfs-tools/hooks/"
+_IMAGE_ROOM = re.compile(r"^/[^\0]*/mkinitramfs_[A-Za-z0-9]{6}/")
+_PACKAGED = re.compile(r"^/(?:usr|bin|sbin|lib|lib64)/")   # solo ahí se mira el origen: un argumento puede nombrar lo que sea
+_PROCTITLE = re.compile(r"\bproctitle=(\S+)")
+PROCTITLE_MAX = 128      # lo que el kernel guarda de los argumentos: con todo lleno pueden faltar
 
 
-def _into_boot_image(ev: list[str], sc: dict, checker) -> dict | None:
-    """¿Es la copia que hace la herramienta que arma la imagen de arranque en su carpeta de trabajo (el ntfs-3g de Debian es
-    set-uid y su guion lo mete tal cual)? Solo si se vio en tiempo real que cuelga de ella, y ella, cada guion de en medio y
-    el programa que copia son los de su paquete firmado, sin tocar: un guion del administrador no vale."""
+def _argv_of(ev: list[str]) -> list[str]:
+    """Los argumentos del proceso, del propio evento; vacío si no vienen o pueden venir cortados."""
+    found = next((m.group(1) for line in ev if line.startswith("type=PROCTITLE") and (m := _PROCTITLE.search(line))), "")
+    raw = _audit_value("proctitle", found)
+    return raw.split("\0") if raw and len(os.fsencode(raw)) < PROCTITLE_MAX - 1 else []
+
+
+def _into_boot_image(ev: list[str], sc: dict, mode: int, checker) -> dict | None:
+    """¿Es la copia de un programa de paquete que hace la herramienta que arma la imagen de arranque en su carpeta de trabajo
+    (el ntfs-3g de Debian es set-uid y su guion lo mete tal cual)? Solo si se vio en tiempo real que cuelga de ella, y ella,
+    `cp` y el programa copiado son los de su paquete firmado, sin tocar, con esos mismos permisos: {"from", "to", "at", "alive"}."""
     from arx.modules import pkgtx, procring
     exe = sc.get("exe", "")
-    if os.path.basename(exe) != "cp" or sc.get("uid") != "0":
+    if os.path.basename(exe) not in ("cp", "gnucp") or sc.get("uid") != "0":     # gnucp: el de Ubuntu 26.04
+        return None
+    paths = [a for a in _argv_of(ev)[1:] if not a.startswith("-")]
+    if len(paths) != 2 or not _PACKAGED.match(paths[0]) or not _IMAGE_ROOM.match(paths[1]) or ".." in paths[1].split("/"):
         return None
     try:
         at = (pkgtx.facts(ev) or {})["at"]
         image = procring.image_build(int(sc["pid"]), int(sc["ppid"]), at)
-    except (KeyError, ValueError):
+        source = os.path.realpath(paths[0])
+        st = os.stat(source)
+    except (OSError, KeyError, ValueError):
         return None
-    if not image or not image["scripts"] or not all(s.startswith(_IMAGE_HOOKS) for s in image["scripts"]):
+    if not image or not stat.S_ISREG(st.st_mode) or stat.S_IMODE(st.st_mode) != mode & 0o7777:
         return None
-    if not all(checker.tool(os.path.realpath(p)) for p in dict.fromkeys((exe, *image["ran"]))):
+    if not all(checker.tool(os.path.realpath(p)) for p in dict.fromkeys((exe, source, *image["ran"]))):
         return None
-    return {**image, "at": at}
+    return {"from": source, "to": paths[1], "at": at, "alive": image["alive"]}
 
 
 def _set_id_in_image(sc: dict, image: dict, seen: set) -> list[dict]:
     """Queda apuntado, sin alarma: la carpeta de trabajo se borra al acabar, y si algo quedara lo ve el recorrido."""
-    by = image["scripts"][0]
-    if ("image", by) in seen:
+    source = image["from"]
+    if ("image", source) in seen:
         return []
-    seen.add(("image", by))
+    seen.add(("image", source))
     return [{"sev": "info", "kind": "suid_new",
-             "detail": tr("{by} copied a SUID or SGID program into the boot image that was being built", by=by),
+             "detail": tr("{p} was copied, with its SUID or SGID bit, into the boot image that was being built", p=source),
              "why": tr("the tool that builds the boot image does it, as its package brings it"),
-             "target": {"by": by, "exe": sc.get("exe", "?"), "uid": sc.get("uid"),
+             "target": {"by": "mkinitramfs", "from": source, "exe": sc.get("exe", "?"), "uid": sc.get("uid"),
                         "pid": int(sc["pid"]) if str(sc.get("pid", "")).isdigit() else None},
-             "fp_key": f"suid_new|boot image|{by}"}]
+             "fp_key": f"suid_new|boot image|{source}"}]
 
 
 def _set_id_in_box(sc: dict, mode: int, inside: dict, seen: set) -> list[dict]:
