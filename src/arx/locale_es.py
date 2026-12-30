@@ -8978,8 +8978,8 @@ ES = {
         "pide otra vez el permiso",
     "Arx's gate is not answering: the maintenance pause it has not seen is ignored until it is back ({cmd})":
         'El gate de Arx no contesta: la pausa de mantenimiento que no ha visto se ignora hasta que vuelva ({cmd})',
-    "Arx's gate killed {n} process(es) that were not Arx inside the cgroup of {unit} (pids {pids})":
-        'el gate de Arx mató {n} proceso(s) que no eran de Arx dentro del cgroup de {unit} (pids {pids})',
+    "Arx's gate killed {n} process(es) that were not Arx inside the cgroup of {unit} (pids {pids}): {what}":
+        'el gate de Arx mató {n} proceso(s) que no eran de Arx dentro del cgroup de {unit} (pids {pids}): {what}',
     "only Arx runs in Arx's cgroups: anything else there uses up the tasks and CPU it keeps for containing an attack":
         'en los cgroups de Arx solo corre Arx: cualquier otra cosa ahí gasta las tareas y la CPU que guarda para contener un ataque',
     'accounts.require_key is on: what is critical needs a key, and {name} has none. Enroll the first one (it accepts your 6-digit code for that):  sudo arx account key add':

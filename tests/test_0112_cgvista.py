@@ -1472,6 +1472,7 @@ class WhoTouchesTheTreeByItsPath(unittest.TestCase):
         ("modules/selfprotect.py", "_slice_thaw"): COPY,
         ("modules/selfprotect.py", "_slices_above"): COPY,
         ("modules/selfprotect.py", "_still_the_gate"): NAME,
+        ("modules/selfprotect.py", "_left_unit"): NAME,
         ("modules/selfprotect.py", "_unit_cgroup"): NAME,
         ("modules/selfprotect.py", "_unit_limit"): COPY,
         ("modules/selfprotect.py", "_unit_procs"): COPY,

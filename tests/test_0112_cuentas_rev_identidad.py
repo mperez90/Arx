@@ -581,6 +581,47 @@ class N3_WhatDoesNotBelongInArxCgroupsIsKilled(_SweepBase):
         self.assertEqual(ev[0]["pids"], [777])
         self.assertTrue(selfprotect.findings(ev))
 
+    def test_it_says_what_it_was(self):
+        self.f.add(777, 4242, exe="/usr/bin/bash", argv=["bash", "-c", "x"])
+        self.tree["arx.service"]["/cg/arx.service"].append(777)
+        self.sweep()
+        ev = [e for e in self.k.events if e["action"] == "self_foreign_killed"]
+        self.assertEqual(ev[0]["what"], "bash -c x")
+        self.assertIn("bash -c x", selfprotect.findings(ev)[0]["detail"])
+
+    def test_one_that_ended_after_the_list_was_read_is_not_counted(self):
+        """The commands Arx runs last milliseconds: the list of the cgroup may still name one that has ended."""
+        self.tree["arx.service"]["/cg/arx.service"].append(777)          # no longer in /proc
+        self.sweep()
+        self.assertEqual(self.killed, [])
+        self.assertEqual([e for e in self.k.events if e["action"].startswith("self_foreign")], [])
+
+    def test_a_zombie_is_not_counted_and_one_with_threads_alive_is(self):
+        self.f.add(4194999, 4242, exe="/usr/bin/bash", argv=["bash"])
+        self.tree["arx.service"]["/cg/arx.service"].append(4194999)
+        fields = [b"Z", b"4242"] + [b"0"] * 15 + [b"1", b"0", b"9"]
+        with mock.patch.object(selfprotect.arxprog, "stat_fields", lambda path: fields):
+            self.sweep()
+            self.assertEqual(self.killed, [])
+            fields[17] = b"3"
+            self.sweep()
+        self.assertEqual(self.killed, [4194999])
+
+    def test_a_child_born_after_the_children_were_read_is_arx(self):
+        self.f.add(777, 501, exe="/usr/bin/true", argv=["true"])
+        self.tree["arx.service"]["/cg/arx.service"].append(777)
+        with mock.patch.object(selfprotect, "_children", lambda pid: {500: [501]}.get(pid, [])):
+            self.sweep()
+        self.assertEqual(self.killed, [])
+        self.assertEqual([e for e in self.k.events if e["action"].startswith("self_foreign")], [])
+
+    def test_a_number_that_now_belongs_outside_the_cgroup_is_left_alone(self):
+        self.f.add(777, 4242, exe="/usr/bin/bash", argv=["bash"])
+        self.f.cgroup[777] = "/user.slice/user-0.slice/session-1.scope"
+        self.tree["arx.service"]["/cg/arx.service"].append(777)
+        self.sweep()
+        self.assertEqual(self.killed, [])
+
     def test_a_subcgroup_is_killed_whole_and_removed(self):
         self.f.add(778, 4242, exe="/usr/bin/bash", argv=["bash"])
         self.tree["arx.service"]["/cg/arx.service/x"] = [778]
@@ -618,6 +659,7 @@ class N3_WhatDoesNotBelongInArxCgroupsIsKilled(_SweepBase):
 
     def test_a_subcgroup_with_the_guardian_inside_is_not_killed_whole(self):
         self.f.add(779, 4242, exe="/usr/bin/bash", argv=["bash"])
+        self.f.cgroup[779] = "/arx.slice/arx.service/x"
         self.tree["arx.service"] = {"/cg/arx.service": [501], "/cg/arx.service/x": [500, 779]}
         self.sweep()
         self.assertEqual(self.cgkill, [])

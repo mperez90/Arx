@@ -453,6 +453,19 @@ def labelled(box: dict) -> dict:
             "runtime": box.get("runtime")}
 
 
+def any_running() -> bool:
+    """¿Corre ahora algún contenedor de un motor de imágenes (Docker, Podman, containerd, CRI-O)? Sin poder leer /proc, sí."""
+    try:
+        pids = [int(p) for p in os.listdir(PROC_ROOT) if p.isdigit()]
+    except OSError:
+        return True
+    for pid in pids:
+        box = identify(_cgroup(pid))
+        if box and box["runtime"] not in SYSTEM_CONTAINERS:
+            return True
+    return False
+
+
 def in_systems(exe: str) -> list[tuple[int, int, dict]]:
     """[(pid, nacimiento, contenedor)] de lo que corre ese programa dentro de un contenedor de sistema (LXC, nspawn)."""
     from arx.modules import sweepcache

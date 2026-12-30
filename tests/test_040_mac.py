@@ -145,6 +145,31 @@ class Detect(Fs):
                 self.assertIn(f"apparmor-unloaded:{names[0]}",
                               [f["item"] for f in mac.detect(known, ["apparmor-present"])])
 
+    def test_the_profile_of_an_engine_comes_back_with_its_next_container(self):
+        """Podman 5.4 on Debian 13: the engine loads its default profile when it runs a container, not at boot."""
+        from arx.modules import containers
+        names = ("containers-default-0.62.2", "cri-containerd.apparmor.d", "docker-default")
+        known = ["apparmor-present"] + [f"apparmor:enforce:{n}" for n in names]
+        proc = os.path.join(self.d, "proc")
+        for pid, cg in ((4194901, "/system.slice/ssh.service"), (4194902, "/user.slice/user-0.slice/session-1.scope")):
+            os.makedirs(os.path.join(proc, str(pid)))
+            with open(os.path.join(proc, str(pid), "cgroup"), "w") as f:
+                f.write(f"0::{cg}\n")
+        with mock.patch.object(containers, "PROC_ROOT", proc):
+            self.assertEqual(mac.detect(known, ["apparmor-present"]), [])
+            # one is running: it lost the profile it was confined with
+            with open(os.path.join(proc, "4194902", "cgroup"), "w") as f:
+                f.write(f"0::/machine.slice/libpod-{'a' * 64}.scope\n")
+            self.assertEqual([(f["sev"], f["item"]) for f in mac.detect(known, ["apparmor-present"])],
+                             [("med", f"apparmor-unloaded:{n}") for n in names])
+            # updated: the engine loads the one of its new version
+            now = ["apparmor-present", "apparmor:enforce:containers-default-0.63.0"] + known[2:]
+            self.assertEqual(mac.detect(known, now), [])
+            # a name that only looks like it is not one of them
+            other = "docker-default-of-mine"
+            self.assertEqual([f["item"] for f in mac.detect([*known[:1], f"apparmor:enforce:{other}"],
+                                                            ["apparmor-present"])], [f"apparmor-unloaded:{other}"])
+
     def test_a_virtual_machine_of_lxd_is_still_there(self):
         """LXD deja el qemu.pid de sus máquinas en la carpeta de los registros (la del paquete o la del snap)."""
         names = [f"lxd-vm{n}_</var/lib/lxd>" for n in (1, 2)]

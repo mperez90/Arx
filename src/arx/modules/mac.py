@@ -133,6 +133,25 @@ def _gone_instance(name: str) -> bool:
                 or any(os.path.exists(f"{d}/{who}/qemu.pid") for d in (f"{RUN}/{engine}", *LXD_LOGS)))
 
 
+# el perfil de serie de cada motor de contenedores no está en /etc/apparmor.d: lo carga el motor al lanzar uno, y tras
+# arrancar la máquina no vuelve hasta el siguiente (Podman 5.4 en Debian 13, «containers-default-0.62.2»)
+_ENGINE = re.compile(r"(containers-default|docker-default|cri-containerd\.apparmor\.d|crio-default|nerdctl-default)"
+                     r"(?:-[0-9][0-9A-Za-z.+~-]*)?")
+
+
+def _idle_engine(name: str, loaded: dict[str, str]) -> bool:
+    """¿Es el perfil de serie de un motor sin contenedores en marcha, o que ya carga el de otra versión suya?"""
+    m = _ENGINE.fullmatch(name)
+    if m is None:
+        return False
+    for other, mode in loaded.items():
+        n = _ENGINE.fullmatch(other)
+        if n is not None and n.group(1) == m.group(1) and mode in _STRONG:
+            return True
+    from arx.modules import containers
+    return not containers.any_running()
+
+
 def _has_cgroup(path: str) -> bool:
     """¿Está ese cgroup, visto en la copia del árbol? Si no se puede saber, se da por presente: el aviso no se calla."""
     from arx.modules import selfprotect
@@ -190,7 +209,7 @@ def detect(known, now: list[str] | None = None) -> list[dict]:
                                     tr("in complain mode the profile only logs: the program it confines can do "
                                        "anything its user can")))
         elif cur is None and have_aa and not _snap(name) and not _gone_program(name) \
-                and not _gone_instance(name):
+                and not _gone_instance(name) and not _idle_engine(name, profiles):
             if f"apparmor-unloaded:{name}" not in known:
                 unloaded.append(name)
     if len(unloaded) > UNLOAD_MANY and "apparmor-teardown" not in known:

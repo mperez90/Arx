@@ -4958,6 +4958,41 @@ def _kill(pid: int) -> None:
         pass
 
 
+def _has_ended(pid: int) -> bool:
+    """¿Ya terminó? No está, o es un zombi sin más hilos (uno cuyo primer hilo salió antes que los demás sigue vivo)."""
+    if _stat(pid) is None:
+        return True
+    try:
+        rest = arxprog.stat_fields(f"/proc/{int(pid)}/stat")
+        return rest[0] in (b"Z", b"X", b"x") and int(rest[17]) <= 1
+    except (OSError, ValueError, IndexError):
+        return False
+
+
+def _descends(pid: int, keep: set[int]) -> bool:
+    """¿Sube su línea de padres hasta uno de `keep`? Lo dice de los procesos que nacieron después de leer sus hijos."""
+    for _ in range(LINEAGE_DEPTH):
+        if pid in keep:
+            return True
+        st = _stat(pid)
+        if st is None or st[0] <= 1:
+            return False
+        pid = st[0]
+    return pid in keep
+
+
+def _left_unit(pid: int, unit: str) -> bool:
+    """¿Está ese proceso fuera del cgroup de la unidad y de los que cuelgan de él? Sin saberlo, no."""
+    cg = _proc_cgroup(pid)
+    return cg is not None and not any(cg == own or cg.startswith(own + "/")
+                                      for own in (_unit_cgroup(unit), _unit_cgroup(unit, LEGACY_CGROUP)))
+
+
+def _named(pid: int) -> str:
+    got = _exe_argv(pid)
+    return " ".join((got[1] or [got[0]])[:4])[:80] if got else _comm(pid) or "?"
+
+
 def _cgroup_kill(d: str) -> bool:
     """Mata de golpe todo lo de un cgroup (cgroup.kill, núcleo ≥ 5.14; una bomba de fork no se escapa)."""
     try:
@@ -8962,6 +8997,7 @@ class Keeper:
                 continue
             full[unit] = now
             done: list[int] = []
+            what: list[str] = []
             spared: list[int] = []
             gone_dirs: set[str] = set()
             for _ in range(FOREIGN_PASSES):
@@ -8999,6 +9035,7 @@ class Keeper:
                 for d, pids in foreign.items():
                     mixed = any(x in procs or x in keep for x in tree.get(d, []))
                     if d != top and not mixed:     # un cgroup que systemd no crea: entero
+                        what += [_named(p) for p in pids[:4 - len(what)] if len(what) < 4]
                         if pids and (_cgroup_kill(d) or [_kill(p) for p in pids]):
                             done += [p for p in pids if p not in done]
                             acted = True
@@ -9011,6 +9048,17 @@ class Keeper:
                     for pid in pids:
                         if pid in keep or _systemd_newborn(pid):
                             continue
+                        # la lista es de hace un momento, y las órdenes que lanza Arx duran menos que eso: antes de tocar
+                        # nada se vuelve a mirar ese proceso. El que ya terminó no es de nadie (se vuelve a leer el
+                        # cgroup, por si dejó otros); el que nació después de leer los hijos lo dice su padre; y un
+                        # número que ya es de un proceso de fuera del cgroup no se toca
+                        if _has_ended(pid):
+                            acted = True
+                            continue
+                        if _descends(pid, keep) or _left_unit(pid, unit):
+                            continue
+                        if len(what) < 4:
+                            what.append(_named(pid))
                         _kill(pid)
                         if pid not in done:
                             done.append(pid)
@@ -9020,7 +9068,7 @@ class Keeper:
             if done:
                 with self.lock:
                     self.events.append({"at": time.time(), "action": "self_foreign_killed", "unit": unit,
-                                        "pids": done[:20], "n": len(done)})
+                                        "pids": done[:20], "n": len(done), "what": "; ".join(what)})
             self._note_spared(unit, [p for p in spared if p not in done])
 
     def _note_spared(self, unit: str, pids: list[int]) -> None:
@@ -22365,7 +22413,8 @@ def findings(events: list[dict]) -> list[dict]:
         elif a == "self_foreign_killed":
             out.append({"sev": "crit", "kind": "self_tamper",
                         "detail": tr("Arx's gate killed {n} process(es) that were not Arx inside the cgroup of {unit} "
-                                     "(pids {pids})", n=e.get("n") or len(e.get("pids") or []), unit=e.get("unit") or "?",
+                                     "(pids {pids}): {what}", n=e.get("n") or len(e.get("pids") or []),
+                                     unit=e.get("unit") or "?", what=e.get("what") or "?",
                                      pids=", ".join(str(x) for x in (e.get("pids") or [])[:8])),
                         "why": tr("only Arx runs in Arx's cgroups: anything else there uses up the tasks and CPU it keeps "
                                   "for containing an attack"),
