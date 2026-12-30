@@ -5,6 +5,7 @@ como root en Linux en test_0112_cob_kernel_root.py; aquí, el juicio con un /pro
 (no se simula lo que se prueba: el juicio lee ficheros como los de /proc).
 Corre con:  python -m unittest discover -s tests
 """
+import collections
 import os
 import tempfile
 
@@ -1266,6 +1267,25 @@ class ExecTap(unittest.TestCase):
         self.assertEqual(kcover._touch_args(["touch", "-d", "2019-01-01", "f"])[1], ["f"])
         self.assertEqual(kcover._touch_args(["touch", "-cr", "/bin/ls", "a", "b"])[1], ["a", "b"])
         self.assertEqual(kcover._touch_args(["touch", "--reference", "/bin/ls", "a"])[1], ["a"])
+
+    def test_the_tasks_the_guardian_left_are_picked_up_by_the_next_one(self):
+        own = [f"arx-maint-99{i}-1234567-{i}.scope" for i in range(6)]
+        stop = {"exe": "/usr/bin/systemctl", "loginuid": None, "parent_exe": "/usr/bin/python3",
+                "parent_argv": ["python3"], "package": False}
+        from arx.modules import provenance
+
+        def judged(units, cgroup):
+            fresh = {"stops": collections.deque(), "reported": set()}   # cada caso, sin lo que ya dijo el anterior
+            with mock.patch.object(provenance, "package_of", return_value=None), \
+                    mock.patch.dict(kcover._state, fresh):
+                return [f["kind"] for f in kcover.judge_execs(
+                    {0}, [{**stop, "cgroup": cgroup, "argv": ["systemctl", "stop", *units]}], now=7000.0)]
+        for cgroup in ("/arx.slice/arx.service", "system.slice/arx.service"):
+            self.assertEqual(judged(own, cgroup), [])
+        self.assertEqual(judged(own, "system.slice/x.service"), ["service_stop"])
+        self.assertEqual(judged(own, "system.slice/arx.service.d"), ["service_stop"])
+        others = ["mysql", "postgresql", "nginx", "cron", "ssh"]
+        self.assertEqual(judged(others, "/arx.slice/arx.service"), ["service_stop"])
 
     def test_globs_rescue_and_wrappers_in_service_stops(self):
         """S21: `systemctl stop '*.service'` cuenta lo que alcanza; `isolate rescue.target`/`emergency`, también; y que

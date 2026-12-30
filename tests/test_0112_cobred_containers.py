@@ -7,6 +7,7 @@ import struct
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 os.environ["ARX_LANG"] = "es"
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
@@ -32,13 +33,13 @@ class FakeProc:
                  root=self.hostroot)
 
     def pid(self, n, ns=None, status=None, mountinfo="", cgroup="0::/init.scope\n", label="", root=None, exe=None,
-            cmdline=b""):
+            cmdline=b"", ppid=1):
         d = os.path.join(self.proc, str(n))
         os.makedirs(os.path.join(d, "ns"), exist_ok=True)
         os.makedirs(os.path.join(d, "attr"), exist_ok=True)
         for k, v in (ns or {}).items():
             os.symlink(f"{k}:[{v}]", os.path.join(d, "ns", k))
-        for name, text in (("status", status or f"Name:\tx\nCapEff:\t{DEFAULT_CAPS}\nSeccomp:\t2\n"),
+        for name, text in (("status", status or f"Name:\tx\nPPid:\t{ppid}\nCapEff:\t{DEFAULT_CAPS}\nSeccomp:\t2\n"),
                            ("mountinfo", mountinfo), ("cgroup", cgroup), ("attr/current", label)):
             with open(os.path.join(d, name), "w") as f:
                 f.write(text)
@@ -144,6 +145,30 @@ class Escape(Base):
         found, _ = ctrescape.sweep(False, {"container_escape": {"sha256:img": 1}}, self.proc, procs=procs,
                                    peers=lambda: b"")
         self.assertEqual([f for f in found if f["kind"] == "container_escape"], [])
+
+    def test_the_runtime_on_its_way_into_the_container_is_not_out_of_it(self):
+        """runc se copia a memoria al crear un contenedor: ya en su cgroup y aún en el espacio de montaje del host."""
+        clone, out = "/memfd:runc_cloned:/proc/self/exe (deleted)", dict(CTR_NS, mnt="4026531840")
+        host = "0::/system.slice/containerd.service\n"
+        self.fp.pid(230, ns=HOST_NS, cgroup=host, exe="/usr/sbin/runc")
+        self.fp.pid(231, ns=out, cgroup=CG, exe=clone, ppid=230)
+        self.assertIsNone(ctrescape.on_exec(231, self.proc))
+        # el mismo nombre, sin runc del host detrás: su padre es otro programa, o está en un contenedor, o fuera del host
+        self.fp.pid(232, ns=HOST_NS, cgroup=host, exe="/usr/bin/bash")
+        self.fp.pid(233, ns=CTR_NS, cgroup=CG, exe="/usr/sbin/runc")
+        self.fp.pid(234, ns=HOST_NS, cgroup=CG, exe="/usr/sbin/runc")
+        for i, ppid in enumerate((232, 233, 234, 1)):
+            with self.subTest(ppid=ppid):
+                self.fp.pid(240 + i, ns=out, cgroup=CG, exe=clone, ppid=ppid)
+                self.assertEqual(ctrescape.on_exec(240 + i, self.proc)["escaped"], "mnt")
+        self.fp.pid(250, ns=out, cgroup=CG, exe="/tmp/runc_cloned:", ppid=230)
+        self.assertEqual(ctrescape.on_exec(250, self.proc)["escaped"], "mnt")
+        # y el que se queda fuera lo ve el barrido, venga de donde venga
+        ctrescape.drain()
+        procs = [{"pid": 231, "exe": clone, "box": self.box, "image": "sha256:img", "start": 1}]
+        with mock.patch.object(ctrescape, "_age", lambda *a: ctrescape.ESCAPE_MIN_AGE_S + 1):
+            found, _ = ctrescape.sweep(False, {}, self.proc, procs=procs, peers=lambda: b"")
+        self.assertEqual([f["kind"] for f in found], ["container_escape"])
 
     def test_the_exec_thread_notes_breakout_tools_inside_a_container(self):
         self.fp.pid(220, ns=CTR_NS, cgroup=CG, exe="/usr/bin/nsenter", cmdline=b"nsenter\0-t\0" b"1\0-m\0sh\0")

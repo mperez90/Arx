@@ -272,12 +272,19 @@ class TheGatesOwnCanary(unittest.TestCase):
         rows = [self.ev(**look, pid=5108, start=25576), self.ev(**look, pid=5108, start=99),
                 self.ev(**look, pid=5108, start=None), self.ev(**look, pid=6000, start=25576),
                 self.ev(pid=5108, start=25576), self.ev(pid=os.getpid())]
-        k = selfprotect.Keeper.__new__(selfprotect.Keeper)
-        for alive, own in ((guard, [True, None, None, None, None, True]), (None, [None] * 5 + [True])):
+        mine = [True, None, None, None, None, True]
+        gone = selfprotect.Keeper.__new__(selfprotect.Keeper)
+        gone._remember_guard(guard)            # comprobado vivo antes; al leer su fila ya había acabado
+        for k, alive, own in ((selfprotect.Keeper.__new__(selfprotect.Keeper), guard, mine),
+                              (selfprotect.Keeper.__new__(selfprotect.Keeper), None, [None] * 5 + [True]),
+                              (gone, None, mine), (gone, (7000, bpflsm.ROLE_GUARD, 30000), mine)):
             got = [dict(r) for r in rows]
             with self.subTest(alive=alive), mock.patch.object(selfprotect.Keeper, "_live_guard", staticmethod(lambda: alive)):
                 k._say_own(got)
                 self.assertEqual([e.get("own") for e in got], own)
+        for pid in range(20):
+            gone._remember_guard((pid, bpflsm.ROLE_GUARD, 1))
+        self.assertEqual(len(gone._guards_seen), selfprotect.GUARDS_SEEN_MAX)
 
 
 class DoctorSaysCredexec(unittest.TestCase):

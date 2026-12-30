@@ -407,6 +407,24 @@ def lineage_escapes(proc: str = PROC, host: dict | None = None, boxed=None) -> l
     return out
 
 
+def _runtime_clone(pid: int, exe: str, proc: str, host: dict) -> bool:
+    """¿Es la copia en memoria que runc hace de sí mismo al crear un contenedor o al entrar en él? Ya está en el cgroup
+    del contenedor y aún no en su espacio de montaje. No basta su nombre: la lanza el propio runc, que está en el host y
+    fuera de todo contenedor. Si sigue fuera pasados ESCAPE_MIN_AGE_S, lo ve el barrido como a cualquier otro."""
+    if not _CLONE.match(exe):
+        return False
+    try:
+        ppid = int(_field(_read(f"{proc}/{pid}/status"), "PPid") or 0)
+        if ppid <= 1 or not OCI_RUNTIMES.match(os.path.basename(
+                os.readlink(f"{proc}/{ppid}/exe").removesuffix(" (deleted)"))):
+            return False
+    except (OSError, ValueError):
+        return False
+    cg = _read(f"{proc}/{ppid}/cgroup")
+    return bool(cg) and containers.identify(cg) is None and _born_box(ppid) is None and \
+        bool(host.get("pid")) and _ns(ppid, "pid", proc) == host["pid"] and _ns(ppid, "mnt", proc) == host["mnt"]
+
+
 def on_exec(pid: int, proc: str = PROC, now: float | None = None) -> dict | None:
     """Para el hilo de exec: un exec dentro de un contenedor que es una herramienta de escape, o de un proceso que ya
     está fuera. Acotado por segundo; nada aquí actúa (lo juzga el barrido)."""
@@ -435,7 +453,10 @@ def on_exec(pid: int, proc: str = PROC, now: float | None = None) -> dict | None
         exe = os.readlink(f"{proc}/{pid}/exe").removesuffix(" (deleted)")
     except OSError:
         return None
-    out = escaped(pid, proc)
+    host = host_ns(proc)
+    out = escaped(pid, proc, host)
+    if out and _runtime_clone(pid, exe, proc, host):
+        return None
     tool = BREAKOUT_TOOLS.match(os.path.basename(exe))
     if not out and not tool:
         return None
@@ -748,6 +769,8 @@ def _socket_inodes(pid: int, proc: str = PROC) -> set[int]:
 
 # ── el barrido ───────────────────────────────────────────────────────────────
 ESCAPE_MIN_AGE_S = 5     # `runc init` entra en el cgroup del contenedor antes de tener su espacio de montaje (O2)
+OCI_RUNTIMES = re.compile(r"^(?:runc|crun|youki)$")
+_CLONE = re.compile(r"^/memfd:(?:runc|crun|youki)_cloned:")
 RUNTIME_HELPERS = re.compile(r"^(?:runc|crun|youki|runsc|conmon|containerd-shim[\w-]*|docker-init|tini)$")
 _state: dict = {"accepted": set()}
 

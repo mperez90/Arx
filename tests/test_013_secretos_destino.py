@@ -840,7 +840,7 @@ class WhenTheGuardianIsDown(_Guardian):
         self.assertEqual(sent, [TOKEN])                   # el gate aún no sabía quién era a la primera
         self.assertNotIn(TOKEN, json.dumps(kept))
 
-    def down(self, state="exhausted", active="failed", post=None):
+    def down(self, state="exhausted", active="failed", post=None, in_force=config.load_config_disk):
         """Una ejecución de la unidad, con reloj propio: (código, lo registrado)."""
         from arx.modules import response, service
         cfg = config.load_config_disk()
@@ -854,7 +854,7 @@ class WhenTheGuardianIsDown(_Guardian):
                 mock.patch.object(notify, "RETRY_WAITS", ()), \
                 mock.patch.object(response, "record", kept.append), \
                 mock.patch.object(service, "_down_incident", lambda: self.incident), \
-                mock.patch.object(config, "load_config", config.load_config_disk), \
+                mock.patch.object(config, "load_config", in_force), \
                 mock.patch.object(service, "_restart_status", lambda: {
                     "restart_state": states(), "active_state": active, "sub_state": "failed", "result": "x",
                     "restarts": 5}), contextlib.redirect_stderr(io.StringIO()):
@@ -878,6 +878,23 @@ class WhenTheGuardianIsDown(_Guardian):
         rc, kept = self.down()
         self.assertEqual((rc, len(self.out), notify.waiting_count()), (0, 1, 0))
         self.assertEqual(kept.count("self_down"), 3)               # la caída, el aviso que espera y el que salió
+
+    def test_with_nothing_vouched_it_goes_to_the_destinations_of_the_file(self):
+        """Sin gate no hay configuración avalada, y la que rige no trae destinos: el aviso espera y sale igual."""
+        from arx.modules import service
+        held = [True]
+
+        def in_force():
+            cfg = config.load_config_disk()
+            return {**cfg, "notify": {}} if held[0] else cfg
+        self.gate_gone()
+        with mock.patch.object(selfprotect, "held_back", lambda: held[0]):
+            rc, kept = self.down(in_force=in_force)
+            self.assertEqual((rc, self.out, notify.waiting_count()), (service.DOWN_AGAIN, [], 1))
+            held[0] = False
+            self.silent.stop()
+            rc, kept = self.down(in_force=in_force)
+        self.assertEqual((rc, len(self.out), notify.waiting_count()), (0, 1, 0))
 
     def test_the_gate_is_back_later_and_the_unit_runs_again(self):
         from arx.modules import service

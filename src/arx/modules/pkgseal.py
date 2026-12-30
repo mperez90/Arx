@@ -1502,9 +1502,9 @@ def update(record=None, now: float | None = None, download: bool = True, status_
     # H6: si dpkg empezó otra transacción mientras se verificaba (la base cambió o está a medias), un manifiesto
     # «cambiado sin cambiar de versión» de esta pasada puede ser solo lo que dpkg aún no terminó: no se dice todavía;
     # la pasada se repite en cuanto dpkg acabe (con `left`, en un minuto)
-    deferred = [k for k in todo if (pkgs[k].get("bad") or {}).get("kind") == "tamper"
+    deferred = [k for k in todo if (pkgs[k].get("bad") or {}).get("kind") in ("tamper", "mismatch")
                 and (pkgs[k].get("bad") or {}).get("at") == int(now)
-                and (before_recs[k].get("bad") or {}).get("kind") != "tamper"
+                and (before_recs[k].get("bad") or {}).get("kind") not in ("tamper", pkgs[k]["bad"]["kind"])
                 or (pkgs[k].get("scr_bad") or {}).get("at") == int(now) and not before_recs[k].get("scr_bad")]
     redeferred: set = set()
     if deferred and _unsettled(gen0, status_path):

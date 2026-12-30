@@ -42,6 +42,7 @@ DISK_READERS = {
     "modules.selfprotect:run": "arx protect: edita config.json (y su estado enseña lo que no está avalado)",
     "modules.setup:_run": "setup enseña lo que hay en el fichero y lo escribe entero con su pase",
     "modules.vulns:run_cli": "edita config.json",
+    "modules.service:_down_cfg": "sin nada avalado: solo los destinos del fichero, para el aviso fijo de la caída",
     "modules.guard:_held_notice": "sin nada avalado: solo los destinos del fichero, para un aviso fijo sin datos", "ai.cli:run": "les pasa el fichero a los editores (level, shadow, key)", "modules.witness:pair": "edita config.json",
     "modules.witness:remove": "edita config.json", "modules.witness_cli:run": "edita config.json",
     "telemetry:set_consent": "edita config.json",

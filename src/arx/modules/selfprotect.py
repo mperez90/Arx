@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import atexit
 import base64
+import collections
 import contextlib
 import copy
 import errno
@@ -1550,6 +1551,18 @@ def config_suspicious(old: dict | None, new: dict | None) -> list[str]:
 def _accounts_body(snap: dict | None) -> str | None:
     from arx import accounts
     return accounts.body_print(snap)
+
+
+GUARDS_SEEN_MAX = 8
+ACTIVATED_MAX = 4        # activaciones seguidas que se recuerdan (cada una parte de donde acabó la anterior)
+
+
+def _activated_kept(d) -> dict | None:
+    """La activación anotada en un estado que se comprueba: de qué cuentas (huellas) a cuáles."""
+    a = d.get("activated") if isinstance(d, dict) else None
+    if not isinstance(a, dict) or not isinstance(a.get("to"), str) or not isinstance(a.get("from"), list):
+        return None
+    return {"from": [p for p in a["from"] if isinstance(p, str)][-ACTIVATED_MAX:], "to": a["to"]}
 
 
 def _accounts_print(snap: dict | None) -> str | None:
@@ -6342,6 +6355,7 @@ class Keeper:
         if guard is not None:
             want.add(guard)
             self._guard_known = guard          # relevo: el guardián que este gate ya registró
+            self._remember_guard(guard)
         else:
             want |= _live_guards(self.sec)     # systemd no lo dice ahora: el que ya constaba sigue, mientras sea el mismo
         try:
@@ -8536,6 +8550,12 @@ class Keeper:
                 getattr(self, "_auth_recheck", None) is not None:
             return
         self._accounts_start = _accounts_print(self.accts)
+
+    def _accounts_first(self) -> dict:
+        """Las huellas de antes de la última activación, si este gate arrancó justo con las cuentas que dejó."""
+        a = self.auth.get("activated")
+        start = self.__dict__.get("_accounts_start")
+        return {"accounts_first": list(a["from"])} if a and start and a["to"] == start else {}
 
     def wait_followed(self, limit: float | None = None) -> bool:
         """Antes de irse: si las cuentas cambiaron con este gate, espera (como mucho `limit`) a que el guardián las haya
@@ -11769,6 +11789,12 @@ class Keeper:
             turns.failed("kcover", err)
             time.sleep(kguard.POLL_S)   # lo que falla podía ser la espera
 
+    def _remember_guard(self, guard: tuple) -> None:
+        """Los últimos guardianes que este gate comprobó vivos: (pid, inicio), que no se repite en un arranque."""
+        seen = self.__dict__.setdefault("_guards_seen", collections.deque(maxlen=GUARDS_SEEN_MAX))
+        if (guard[0], guard[2]) not in seen:
+            seen.append((guard[0], guard[2]))
+
     def _say_own(self, got: list[dict]) -> None:
         """Lo que hizo Arx se dice suyo aquí, con quien lo hizo vivo: si el gate se reinicia antes de que el guardián lo
         lea, su pid ya no estaría entre los de Arx (H14: el canario de credforge). Del guardián comprobado, solo mirar
@@ -11781,7 +11807,10 @@ class Keeper:
             elif ev.get("hook") == "ptrace" and not ev.get("denied") and ev.get("start") is not None:
                 if not asked:
                     guard, asked = self._live_guard(), True
-                if guard is not None and (ev["pid"], ev["start"]) == (guard[0], guard[2]):
+                    if guard is not None:
+                        self._remember_guard(guard)
+                # el que miró pudo acabar antes de que se lea su fila: vale el que este gate comprobó vivo (pid e inicio)
+                if (ev["pid"], ev["start"]) in self.__dict__.get("_guards_seen", ()):
                     ev["own"] = True
 
     def _kc_tell(self, got: list[dict], loads: list[dict]) -> None:
@@ -13689,6 +13718,7 @@ class Keeper:
                      "accounts": _accounts_print(self.accts), "started": self.started,
                      "accounts_body": _accounts_body(self.accts),
                      **({"accounts_start": self._accounts_start} if "_accounts_start" in self.__dict__ else {}),
+                     **self._accounts_first(),
                      "accounts_followed": getattr(self, "_accounts_followed", None),
                      **({"resealed": self._resealed()} if not getattr(self, "_return_seen", False) and
                         ((self.sealed or {}).get("reseal") or (self.sealed or {}).get("returned")) else {}),
@@ -13954,9 +13984,16 @@ class Keeper:
             # pierde si el gate se reinicia antes del anuncio, ni queda la foto en «pendiente» con el disco activo
             a = (self.accts.get("accounts") or {}).get(name)
             activated = info.get("factor") == "totp" and isinstance(a, dict) and a.get("status") == "pending"
+            last = self.auth.get("activated")
             if activated:
+                before = _accounts_print(self.accts)
                 self.accts = {**self.accts, "accounts": {**self.accts["accounts"], name: {**a, "status": "active"}}}
                 self._accts_vouched = True
+                # de qué cuentas a cuáles, sellado con lo demás: si el gate se reinicia antes de que el guardián lo
+                # apunte, el que arranca puede decir que las suyas son las de antes con ese paso y ninguno más
+                self.auth["activated"] = {
+                    "from": [*(last["from"] if last and last["to"] == before else ()), before][-ACTIVATED_MAX:],
+                    "to": _accounts_print(self.accts)}
             if (self.grants.get(token) or {}).get("full"):
                 bootclock.account(self)
         saved = self._persist_auth(now=resting or activated)
@@ -13967,6 +14004,9 @@ class Keeper:
                 cur = (self.accts.get("accounts") or {}).get(name)
                 if isinstance(cur, dict) and cur.get("status") == "active":
                     self.accts = {**self.accts, "accounts": {**self.accts["accounts"], name: {**cur, "status": "pending"}}}
+                self.auth.pop("activated", None)
+                if last:
+                    self.auth["activated"] = last
             activated = False
         if activated:
             self._event("self_account_activated", peer=pid, account=name, channel=channel)
@@ -14159,6 +14199,8 @@ class Keeper:
             self.auth["totp_prints"] = [p for p in d["totp_prints"] if isinstance(p, dict)][-2:]
         if not unverifiable and isinstance(d.get("unit_limits"), dict):
             self._take_unit_limits(d["unit_limits"])   # arx protect limits
+        if not unverifiable and (step := _activated_kept(d)):
+            self.auth["activated"] = step
         if not unverifiable and isinstance(d.get("kdump"), dict):
             self.auth["kdump"] = d["kdump"]             # lo avalado del kdump de la distribución (kdumpid)
         if not unverifiable and isinstance(d.get("first_counter"), int) and not isinstance(d["first_counter"], bool):
@@ -14501,6 +14543,8 @@ class Keeper:
                 self.auth["tpm_origins"] = d["tpm_origins"]
             if isinstance(d.get("unit_limits"), dict) and not self.auth.get("unit_limits"):
                 self._take_unit_limits(d["unit_limits"])   # los topes aceptados, comprobados ahora
+            if not self.auth.get("activated") and (step := _activated_kept(d)):
+                self.auth["activated"] = step
             if isinstance(d.get("kdump"), dict) and not self.auth.get("kdump"):
                 self.auth["kdump"] = d["kdump"]             # lo avalado del kdump, comprobado ahora
             self._take_keys_loose(d.get("keys"))   # gatesign: lo de las llaves que afloja, comprobado ahora
@@ -15131,6 +15175,7 @@ class Keeper:
                    else {}),
                 **({"totp_v": 2} if self.auth.get("totp_v") == 2 else {}),
                 **({"unit_limits": self.auth["unit_limits"]} if self.auth.get("unit_limits") else {}),
+                **({"activated": self.auth["activated"]} if self.auth.get("activated") else {}),
                 **{k: self.auth[k] for k in ("loose", "guard") if isinstance(self.auth.get(k), dict)},
                 **({"kdump": self.auth["kdump"]} if self.auth.get("kdump") else {}),
                 **({"first_counter": self.auth["first_counter"]} if self.auth.get("first_counter") else {}),
@@ -23594,8 +23639,10 @@ _seen_early: list = []             # los hallazgos de ese hilo, para el barrido
 
 def _other_accounts(known, st: dict) -> bool:
     """¿Tiene el gate otras cuentas que las que se le conocían? Las de ahora, o aquellas con las que arrancó: desde
-    entonces solo las cambia quien puede, a través de él."""
-    return st.get("accounts") != known and not ("accounts_start" in st and st["accounts_start"] == known)
+    entonces solo las cambia quien puede, a través de él. Tampoco son otras las de antes de que una cuenta pendiente
+    diera su primer código bueno, si el gate de antes lo dejó anotado en su estado sellado (accounts_first)."""
+    return st.get("accounts") != known and not ("accounts_start" in st and st["accounts_start"] == known) \
+        and not (known and known in (st.get("accounts_first") or ()))
 
 
 def follow_accounts() -> None:

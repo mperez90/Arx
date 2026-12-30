@@ -1097,8 +1097,14 @@ def _requester(r: dict) -> str:
     return pexe
 
 
+_OWN_SERVICE = re.compile(r"/?(?:arx|system)\.slice/arx\.service(?:/|$)")
+_OWN_SCOPE = re.compile(r"arx-maint-\d+-\d+-\d+\.scope(?:#|$)")   # maintenance.run
+
+
 def _stops(r: dict, admins, now: float) -> list[dict]:
     verb, units = _stop_units(r.get("argv") or [], expanded=r.get("expanded"))
+    if units and _OWN_SERVICE.match(str(r.get("cgroup") or "")):
+        units = [u for u in units if not _OWN_SCOPE.match(u)]   # el guardián recoge las tareas que dejó el de antes
     if not verb or not units:
         return []
     ctx = _context(r, admins)

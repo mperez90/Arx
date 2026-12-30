@@ -1727,7 +1727,16 @@ def _tamper(detail: str, key: str) -> dict:
 NOTIFY_BUDGET_S = 45
 
 
-def _notify_and_record(event: str, text: str, notify_send=None, keep: bool = False) -> dict:
+def _down_cfg() -> dict | None:
+    """Con qué configuración sale el aviso de la caída. None: la que está en vigor. Con el gate también parado no hay nada
+    avalado, y lo en vigor no trae destinos: entonces, solo los que dice config.json (selfprotect.held_notice_cfg), como
+    en el aviso del guardián. El texto es fijo: el servidor y el estado de la unidad."""
+    from arx.modules import selfprotect
+    config.load_config()
+    return selfprotect.held_notice_cfg(config.load_config_disk()) if selfprotect.held_back() else None
+
+
+def _notify_and_record(event: str, text: str, notify_send=None, keep: bool = False, cfg: dict | None = None) -> dict:
     """Conserva el resultado por canal sin sustituir el incidente crítico que motivó el aviso.
 
     «ok» acredita que el canal aceptó el envío local, no que una persona lo haya leído. El presupuesto
@@ -1738,7 +1747,8 @@ def _notify_and_record(event: str, text: str, notify_send=None, keep: bool = Fal
     from arx.modules import response
     try:
         results = notify_send(text) if notify_send is not None else \
-            notify.send(text, budget_s=NOTIFY_BUDGET_S, **({"keep": True} if keep else {}))
+            notify.send(text, budget_s=NOTIFY_BUDGET_S, **({"keep": True} if keep else {}),
+                        **({"cfg": cfg} if cfg is not None else {}))
     except Exception as e:  # avisar nunca puede impedir registrar el incidente ni romper ExecStopPost
         results = {"notifier": f"error: {e}"}
     if not isinstance(results, dict):
@@ -1879,7 +1889,7 @@ def _down_deliver(began: float, incident: str) -> int:
             return 0
         if not notify.waiting_count():      # ya salió; si arx.service volvió a caer entretanto, eso también se dice
             return 0 if _same_down(_down_incident() or incident, incident) else DOWN_AGAIN
-        if "telegram" not in notify.channels():
+        if "telegram" not in notify.channels(_down_cfg()):
             return 0
         left = DOWN_RUN_S - (time.monotonic() - began)
         if left < DOWN_SEND_S:
@@ -1887,7 +1897,7 @@ def _down_deliver(began: float, incident: str) -> int:
         destkeys.wait_for([notify.BOT_TOKEN], left - DOWN_SEND_S)
         if _down_over(_restart_status()):
             return 0
-        if notify.flush_waiting(budget_s=max(1.0, DOWN_RUN_S - (time.monotonic() - began))):
+        if notify.flush_waiting(_down_cfg(), budget_s=max(1.0, DOWN_RUN_S - (time.monotonic() - began))):
             response.record({"kind": "notify_result", "sev": "info", "event": "self_down", "results": {"telegram": "ok"}})
             continue
         time.sleep(2)
@@ -1934,7 +1944,7 @@ def _down(notify_send, incident: str | None, told: dict) -> int:
         destkeys.wait_for([notify.BOT_TOKEN], DOWN_KEY_WAIT_S)
     results = _notify_and_record("self_down", tr("🛑 Arx failure on {host}: {detail}",
                                                 host=socket.gethostname(), detail=detail), notify_send,
-                                 keep=notify_send is None)
+                                 keep=notify_send is None, cfg=_down_cfg() if notify_send is None else None)
     if notify_send is not None or (results or {}).get("telegram") != notify.WAITING:
         return 0
     _mark_down({"id": incident, "boot": selfprotect._boot_id(), "at": began if at is None else at,

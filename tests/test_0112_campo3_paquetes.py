@@ -116,6 +116,20 @@ class MidTransaction(unittest.TestCase):
             self.r.update()
         self.assertIn("manifest_tamper", self.r.kinds())
 
+    def test_a_list_that_does_not_match_yet_is_looked_at_again_too(self):
+        """La versión ya apuntada y la lista de sumas aún la de antes: otra pasada, y si sigue igual, se dice."""
+        m = aptchain.deb_manifest(self.r._tmpdeb(self.new))
+        path = os.path.join(self.r.d, "info", "openssh-server.md5sums")
+        self.r.install(self.new, "openssh-server", "1:9.2p1-3", "amd64")
+        with open(path, "w") as f:
+            f.write("".join(f"{'0' * 32}  {k}\n" for k in m["md5sums"]))
+        with mock.patch.object(pkgseal, "_unsettled", lambda gen0, status_path: True):
+            res = self.r.update()
+        self.assertEqual((self.r.kinds(), res["left"] >= 1), (set(), True))
+        with mock.patch.object(pkgseal, "_unsettled", lambda gen0, status_path: False):
+            self.r.update()
+        self.assertIn("manifest_mismatch", self.r.kinds())
+
 
 class PackageArchIsNotASecret(unittest.TestCase):
     def test_the_warning_names_the_package(self):

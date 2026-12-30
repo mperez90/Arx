@@ -372,4 +372,7 @@ test_013_tpm_salidas.AWipedOrChangedTPMHasAWayOut.test_wiped_and_without_the_dis
 test_013_tpm_salidas.AWipedOrChangedTPMHasAWayOut.test_wiped_before_any_file_of_codes_was_written  # corre en el trabajo root
 test_013_tpm_salidas.AWipedOrChangedTPMHasAWayOut.test_without_the_disk_half  # corre en el trabajo root
 test_013_tpm_salidas.TheRelayOfTheSetWithTheTPMSilent.test_it_waits_for_the_next_round  # corre en el trabajo root
+test_013_tpm_salidas.TheSetBringsWhatTheStateIsReadWith.test_it_is_taken_and_the_state_is_read  # corre en el trabajo root
+test_013_tpm_salidas.TheSetBringsWhatTheStateIsReadWith.test_what_the_tpm_does_not_vouch_for_is_not_taken  # corre en el trabajo root
+test_013_tpm_salidas.TheSetBringsWhatTheStateIsReadWith.test_without_a_set_of_this_boot_it_is_said_at_once  # corre en el trabajo root
 test_013_tpmek.RealTpm.test_who_answers_for_the_chip  # corre en el trabajo root

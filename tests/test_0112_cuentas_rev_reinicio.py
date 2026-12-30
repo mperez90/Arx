@@ -793,6 +793,65 @@ class TheAccountsItStartedWith(_Restart):
                 selfprotect._gate_seen.update(started=None, accounts=None, tainted=False)
                 (config.state_dir() / selfprotect.GATE_SEEN).unlink()
 
+    def _first_code(self, name="mperez", key=KEY):
+        """La cuenta pendiente da su primer código bueno: el gate la activa y quien lo pidió la apunta en disco."""
+        self.now += 60
+        r = self.ask({"op": "authorize", "account": name, "key": key, "code": code_at(self.secrets[name], self.now),
+                      "perm": "decide"})
+        self.assertTrue(r["ok"], r)
+        self.by_hand(lambda d: d["accounts"][name].update(status="active"))
+
+    def _pending(self, *names):
+        self.by_hand(lambda d: [d["accounts"][n].update(status="pending") for n in names])
+        self.start()
+        self.sweep()
+
+    def _judged(self, **k):
+        """(lo que dice el barrido, si se fía, si el gate vio cambiado su estado) tras un reinicio del gate con el
+        guardián en las cuentas de antes."""
+        self.restart_gate(**k)
+        trusted = selfprotect.gate_trusted(self.ask({"op": "status"}))
+        return ({f["fp_key"].split("|")[1] for f in self.sweep() if f["kind"] == "self_tamper"}, trusted,
+                "self_state_tampered" in [e["action"] for e in self.k.events])
+
+    def test_a_first_good_code_just_before_the_restart_is_the_same_accounts(self):
+        self._pending("mperez")
+        self._first_code()
+        self.assertNotIn("accounts_first", self.ask({"op": "status"}))
+        self.assertEqual(self._judged(), ({"gate_restart"}, True, False))
+        self.assertFalse(selfprotect._gate_seen["tainted"])
+
+    def test_two_first_codes_in_a_row_too(self):
+        self._pending("mperez", "luis")
+        self._first_code()
+        self._first_code("luis", LKEY)
+        self.assertEqual(self._judged(), ({"gate_restart"}, True, False))
+
+    def test_anything_else_with_it_is_other_accounts(self):
+        for what in ("no state", "back to pending", "another field"):
+            with self.subTest(what=what):
+                self._pending("mperez")
+                self._first_code()
+                if what == "back to pending":
+                    self.by_hand(lambda d: d["accounts"]["mperez"].update(status="pending"))
+                    selfprotect._gate_seen.update(accounts=selfprotect._accounts_print(self.k.accts))
+                elif what == "another field":
+                    self.by_hand(lambda d: d["accounts"]["mperez"].update(
+                        seed=accounts._seed_hash(accounts.seed_entropy(" ".join(accounts.new_seed("es"))))))
+                said, trusted, tampered = self._judged(without_its_state=what == "no state")
+                self.assertFalse(trusted)
+                self.assertTrue(tampered or "gate_accounts" in said, (said, tampered))
+                selfprotect._gate_seen.update(started=None, accounts=None, tainted=False)
+                (config.state_dir() / selfprotect.GATE_SEEN).unlink(missing_ok=True)
+
+    def test_a_first_code_that_could_not_be_sealed_leaves_no_step(self):
+        self._pending("mperez")
+        self.now += 60
+        with mock.patch.object(self.k, "_persist_auth", lambda **k: False):
+            self.ask({"op": "authorize", "account": "mperez", "key": KEY,
+                      "code": code_at(self.secrets["mperez"], self.now), "perm": "decide"})
+        self.assertNotIn("activated", self.k.auth)
+
     def test_the_start_is_said_once_its_secrets_are_there(self):
         self.start()
         first = self.ask({"op": "status"})
