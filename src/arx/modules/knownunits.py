@@ -164,7 +164,11 @@ def packages(paths, fresh: bool = False) -> dict[str, tuple[bool | None, str]]:
             of.setdefault(pkg, []).append(p)
         else:
             out[p] = (False, "changed" if pkg else "unpackaged")
-    bad, unknown = kdumpid.trust(kdumpid.ids_of(of), {}) if of else ([], [])
+    try:
+        bad, unknown = kdumpid.trust(kdumpid.ids_of(of), {}) if of else ([], [])
+    except OSError as e:        # el registro del que cuelga el sello no se puede leer ahora: ni sí ni no, y se vuelve a mirar
+        vitals.counted("knownunits.packages", e)
+        bad, unknown = [], list(of)
     for pkg, mine in of.items():
         out.update({p: (False, "unsigned") if pkg in bad else (None, "pending") if pkg in unknown else (True, "")
                     for p in mine})

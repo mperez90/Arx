@@ -779,7 +779,7 @@ class Thread(Gate):
 class Packages(unittest.TestCase):
     """packages(): de un paquete, sin cambios, y ese paquete, comprobado."""
 
-    def ask(self, owners, intact=(), bad=(), unknown=(), backend="dpkg", busy=(None,)):
+    def ask(self, owners, intact=(), bad=(), unknown=(), backend="dpkg", busy=(None,), trust=None):
         from arx.modules import provenance
         busy = iter(busy)
 
@@ -792,8 +792,8 @@ class Packages(unittest.TestCase):
                 mock.patch.object(provenance, "intact", lambda p, pkg: p in intact), \
                 mock.patch("arx.modules.kdumpid._conffile_ok", lambda p, pkg: p.startswith("/etc/ok")), \
                 mock.patch("arx.modules.kdumpid.ids_of", lambda pkgs: {p: "1 x" for p in pkgs}), \
-                mock.patch("arx.modules.kdumpid.trust", lambda ids, acc: ([p for p in ids if p in bad],
-                                                                         [p for p in ids if p in unknown])):
+                mock.patch("arx.modules.kdumpid.trust", trust or (lambda ids, acc: ([p for p in ids if p in bad],
+                                                                                   [p for p in ids if p in unknown]))):
             return ku.packages(["/a", "/a", "/etc/ok", "/c", "/d"])
 
     def test_who_vouches_for_each(self):
@@ -813,6 +813,15 @@ class Packages(unittest.TestCase):
         self.assertEqual(self.ask({"/a": "uno"}, intact=("/a",), busy=(None, "updates")),
                          {**pending, "/a": (True, "")})
         self.assertEqual(ku.packages([]), {})
+
+    def test_a_seal_that_cannot_be_read_now_is_a_pending_answer(self):
+        from arx.modules import vitals
+        trust = mock.Mock(side_effect=PermissionError(1, "Operation not permitted", "logchain.key"))
+        with mock.patch.dict(vitals._silenced, clear=True):
+            got = self.ask({"/a": "uno", "/c": "dos"}, intact=("/a",), trust=trust)
+            self.assertEqual(vitals._silenced["knownunits.packages"][0], 1)
+        self.assertEqual(got, {"/a": (None, "pending"), "/etc/ok": (False, "unpackaged"), "/c": (False, "changed"),
+                               "/d": (False, "unpackaged")})
 
 
 class Guardian(unittest.TestCase):
