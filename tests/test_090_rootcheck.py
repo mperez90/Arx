@@ -242,11 +242,13 @@ class Bpf(unittest.TestCase):
         self.assertEqual({p.rpartition("/")[2] for p in kshield.pinned_maps()}, maps | {m + "-new" for m in maps})
         links = set(kshield.LINEAGE_LINKS + kshield.TRACKER_LINKS)
         asked = []
-        tree = [("/sys/fs/bpf", ["arx"], ["other", "cgmap"]), (kshield.PIN_DIR, [], sorted(maps | links))]
+        # el valor que guarda arx-tpm-lock se abre una sola vez, y es para el gate; su guarda sí se mira
+        lock = ["arx-sec-tpm-half", "arx-sec-tpm-half-count", "arx-sec-tpm-half-link"]
+        tree = [("/sys/fs/bpf", ["arx"], ["other", "cgmap", *lock]), (kshield.PIN_DIR, [], sorted(maps | links))]
         with mock.patch.object(rootcheck.fswalk, "tree", lambda root, limit: iter(tree)), \
                 mock.patch.object(rootcheck, "_pinned_fd", lambda path: asked.append(path) or (_ for _ in ()).throw(OSError(1, "x"))):
             rootcheck.bpf_pinned()
-        self.assertEqual(set(asked), {"/sys/fs/bpf/other", "/sys/fs/bpf/cgmap"} | {f"{kshield.PIN_DIR}/{n}" for n in links})
+        self.assertEqual(set(asked), {"/sys/fs/bpf/other", "/sys/fs/bpf/cgmap", "/sys/fs/bpf/arx-sec-tpm-half-link"} | {f"{kshield.PIN_DIR}/{n}" for n in links})
 
     def test_what_is_pinned_is_opened_to_read_and_a_link_as_the_kernel_gives_it(self):
         flags = []

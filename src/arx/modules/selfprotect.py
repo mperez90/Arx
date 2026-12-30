@@ -7111,6 +7111,7 @@ class Keeper:
                             _advancing()
                     except Exception as _err:  # noqa: BLE001
                         vitals.swallowed("selfprotect.Keeper._establish_secrets", _err)
+                    self._half_for_state()
                     self._auth_recheck_at = 0.0
                     try:
                         self._recheck_auth()
@@ -7745,6 +7746,7 @@ class Keeper:
             self._adopt_unverified = False
             return
         if getattr(self, "_auth_recheck", None) is not None:
+            self._half_for_state()
             return                          # su estado aún sin comprobar: la vuelta siguiente
         self._adopt_unverified = False
         if getattr(self, "auth_seal", None) in ("forged", "rolled_back", "key_lost", "unavailable"):
@@ -8100,6 +8102,16 @@ class Keeper:
         else:
             self.__dict__.setdefault("_early_events", []).append(ev)
 
+    def _set_was_left(self, d, verdict: str, unverifiable: bool) -> bool:
+        """¿Dejó un gate anterior de este arranque un conjunto anotado? Con el estado sin comprobar porque el TPM no lo
+        abre, lo que dice el del disco, como _relay_set_why: solo decide si se espera antes de avisar."""
+        if verdict == "unavailable":
+            recs = [self._noted_on_disk("set"), self._noted_on_disk("set_prev")]
+        else:
+            recs = [d.get("set")] if not unverifiable and isinstance(d, dict) else []
+        boot = _boot_id()
+        return any(isinstance(r, dict) and bool(r.get("boot")) and r.get("boot") == boot for r in recs)
+
     def _half_at_start(self, early: list, trusted: bool = True, relay: bool = False) -> None:
         """La mitad del valor de autorización que guarda el TPM, según la leyó prepare_gate: otro índice en su sitio o
         el índice quitado, crítico y del disco solo lo que no afloja (lo sellado con las dos mitades no abre); ya
@@ -8330,6 +8342,13 @@ class Keeper:
         self._half_pending = auth                 # si el TPM no contesta, se vuelve a mirar en la vuelta siguiente
         self._half_pending_again()
 
+    def _half_for_state(self) -> None:
+        """El estado no se puede comprobar porque falta la mitad del TPM, y la trae el conjunto: se toma antes, que sin
+        ella no se comprobaría nunca. No hay que creerse el conjunto: la da por buena el propio TPM (half_verified)."""
+        if getattr(self, "half_state", None) != "locked" or getattr(self, "_half_pending", None) is not None:
+            return
+        self._half_from_set(self.sec)
+
     def _half_took(self, auth: bytes, ok: bool, done: bool = True) -> None:
         from arx import tpmseal
         from arx.modules import halfstore
@@ -8338,6 +8357,7 @@ class Keeper:
             return                                # no es el de esta instalación: al plazo, «ya leída» (_half_wait_due)
         tpmseal._half.update(auth=auth, done=done)
         self._half_wait, self.half_state = None, "ok"
+        self._auth_recheck_at = 0.0               # lo sellado ya abre: su estado, si faltaba por comprobar, ahora
         if halfstore.keep(auth, _PREPARED.get("half_fdname") or halfstore.FDNAME):
             _PREPARED["half_kept"] = True         # para el gate siguiente, otra vez por systemd
 
@@ -8727,6 +8747,7 @@ class Keeper:
             tpmlock.leave("next", *tpmseal.half_wrap(disk, auth))
         except (OSError, ValueError, tpmseal.TPMError) as e:
             vitals.swallowed("selfprotect.Keeper._half_to_next", e)
+        publish_all_loaded()                # su guarda queda en el núcleo sin nadie que la tenga: que conste de quién es
 
     def _drop_handed_back(self) -> list[str]:
         """B2: al irse por una bajada autorizada, del fichero de los secretos sale solo lo que se devolvió a esa versión
@@ -14112,9 +14133,7 @@ class Keeper:
             # lo que arrancó antes que la lectura temprana en los arranques que ya se dieron por buenos (de un estado que
             # se comprueba: una lista más larga taparía lo nuevo)
             self.auth["boot_before"] = [str(u)[:255] for u in d["boot_before"]][:400]
-        rec = d.get("set") if not unverifiable and isinstance(d, dict) else None
-        self._half_at_start(early, trusted=not unverifiable,
-                            relay=isinstance(rec, dict) and bool(rec.get("boot")) and rec.get("boot") == _boot_id())
+        self._half_at_start(early, trusted=not unverifiable, relay=self._set_was_left(d, verdict, unverifiable))
         bootclock.start(self, early, d, trusted=not unverifiable, sealed=verdict == "ok")
         self._state_totp_v = d.get("totp_v") if not unverifiable and isinstance(d, dict) else None
         if self._state_totp_v == 2:
@@ -17579,6 +17598,21 @@ def _publish_more() -> None:
     from arx.modules import bpflsm
     with contextlib.suppress(OSError, config.LockTimeout):
         _publish_ids(gate_ids() | set(bpflsm.loaded), more=True)
+
+
+def publish_all_loaded() -> None:
+    """El gate, al irse: lo que cargó para el siguiente, ya, y la lista completa. La escritura aplazada llegaría cuando
+    el conjunto ya no le deja escribir, y el guardián miraría esos programas como si no fueran de Arx."""
+    from arx.modules import bpflsm
+    with _publishing:
+        last = _published.get("last")
+        _published.update(last=None, loading=time.monotonic())
+    if last is not None:
+        last.cancel()
+        if last.is_alive() and last is not threading.current_thread():
+            last.join(LAST_WRITE_S)      # si ya estaba escribiendo: la suya dice que faltan, y esta va después
+    with contextlib.suppress(OSError, config.LockTimeout):
+        _publish_ids(gate_ids() | set(bpflsm.loaded))
 
 
 def gate_publishing() -> bool:

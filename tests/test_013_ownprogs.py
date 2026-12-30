@@ -212,6 +212,28 @@ class Programs(unittest.TestCase):
         self.boot = "b"
         self.assertFalse(selfprotect.gate_loading())
 
+    def test_what_the_gate_loads_as_it_leaves_is_listed_at_once(self):
+        with mock.patch.object(pkgdb, "NO_PROCESSES", True):
+            self.arx(3)                                    # las últimas, aplazadas
+        self.assertIsNotNone(selfprotect._published["last"])
+        selfprotect.publish_all_loaded()
+        self.assertEqual(self.other(), {101, 102, 103})
+        self.assertFalse(selfprotect.gate_loading())       # y la lista está entera
+        self.assertIsNone(selfprotect._published["last"])
+
+    def test_the_guard_left_for_the_next_gate_is_listed(self):
+        from arx import tpmseal
+        from arx.modules import tpmlock
+        done = []
+        with mock.patch.dict(tpmseal._half, {"auth": b"a" * 32}), \
+                mock.patch.object(tpmseal, "_auth_value", lambda create=True: b"d" * 32), \
+                mock.patch.object(tpmseal, "half_wrap", lambda disk, auth: (b"n", b"c")), \
+                mock.patch.object(tpmlock, "sysctl_guard", lambda: done.append("sysctl")), \
+                mock.patch.object(tpmlock, "leave", lambda *a: done.append("leave")), \
+                mock.patch.object(selfprotect, "publish_all_loaded", lambda: done.append("listed")):
+            selfprotect.Keeper._half_to_next(mock.Mock())
+        self.assertEqual(done, ["sysctl", "leave", "listed"])
+
     def test_a_program_is_judged_once_the_gate_has_listed_them_all(self):
         """Con la lista a medias, uno que no está en ella se mira en la pasada siguiente; con la lista entera, ya."""
         info = {"type": "lsm", "name": "x", "calls": [1], "uid": 0}

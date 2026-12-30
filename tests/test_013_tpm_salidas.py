@@ -203,5 +203,68 @@ class TheRelayOfTheSetWithTheTPMSilent(_Boots):
         self.assertEqual(tpmseal._half["auth"], auth)
 
 
+class TheSetBringsWhatTheStateIsReadWith(_Boots):
+    """El gate de antes se fue con permiso y dejó en su conjunto la mitad del TPM; el siguiente, en el mismo arranque, no
+    puede leerla del TPM ni, sin ella, comprobar el estado que dice qué conjunto era."""
+
+    def setUp(self):
+        super().setUp()
+        p = mock.patch.object(selfprotect, "_boot_id", lambda: "b1")
+        p.start()
+        self.addCleanup(p.stop)
+
+    def again(self, noted=True):
+        self.boot()
+        self.boot()
+        auth, path = tpmseal._half["auth"], "/sys/fs/bpf/arx-sec-7"
+        if noted:
+            self.k.auth["set"] = {"boot": "b1", "path": path}
+        self.k._persist_auth()
+        self.k.close()
+        tpmseal._half.update(auth=None, done=None, other=False)
+        for d in (tpmseal._read, tpmseal._keys, selfprotect._PREPARED):
+            d.clear()
+        selfprotect.prepare_gate()
+        self.start()
+        self.assertEqual((selfprotect._PREPARED["half"]["state"], self.k.auth_seal), ("locked", "unavailable"))
+        self.left = [(float("inf"), auth)]
+        self.k.sec = mock.Mock(path=path, half_take=lambda: self.left.pop() if self.left else None,
+                               **{"anchors.return_value": {}, "anchor_entries.return_value": {}})
+        self.k._adopt_unverified = True
+        return auth
+
+    def said(self):
+        return [e for e in self.k.events if e.get("action") == "self_tpm_half"]
+
+    def test_it_is_taken_and_the_state_is_read(self):
+        auth = self.again()
+        self.assertEqual(self.said(), [])                     # puede llegar: aún no hay nada que avisar
+        with mock.patch.object(selfprotect, "recorded_set_ok", lambda path, rec: None if rec else "x"):
+            self.k._check_adopted()
+            self.assertEqual((tpmseal._half["auth"], self.k.half_state, self.left), (auth, "ok", []))
+            self.k._recheck_auth()
+            self.assertEqual(self.k.auth_seal, "ok")
+            self.k._check_adopted()
+        self.assertFalse(self.k._adopt_unverified)
+        self.k._load_held()
+        self.assertEqual(self.codes(), ["ana", "luis", "mperez"])
+        self.assertIsNotNone(self.enters(KEY))
+        self.assertEqual(self.said(), [])
+
+    def test_what_the_tpm_does_not_vouch_for_is_not_taken(self):
+        self.again()
+        self.left = [(float("inf"), b"z" * 32)]
+        self.k._check_adopted()
+        self.assertIsNone(tpmseal._half["auth"])
+        self.assertEqual((self.k.half_state, self.k.auth_seal), ("locked", "unavailable"))
+        with mock.patch.object(selfprotect.time, "monotonic", lambda: self.k._half_wait + 1):
+            self.k._half_wait_due()
+        self.assertEqual([e["state"] for e in self.said()], ["locked"])
+
+    def test_without_a_set_of_this_boot_it_is_said_at_once(self):
+        self.again(noted=False)
+        self.assertEqual([e["state"] for e in self.said()], ["locked"])
+
+
 if __name__ == "__main__":
     unittest.main()
