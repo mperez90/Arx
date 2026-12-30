@@ -13,6 +13,7 @@ from unittest import mock
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent / "src"))
 os.environ.setdefault("ARX_LANG", "es")
 
+from arx import accounts  # noqa: E402
 from arx.modules import bpflsm, gate, selfprotect  # noqa: E402
 
 ON = {"protect": {"enabled": True}}
@@ -54,6 +55,7 @@ class _Left(unittest.TestCase):
                   mock.patch.object(bpflsm, "anchor_entries", lambda *a: [
                       {"set": SET, "kind": k, "aux": a, "id": i, "at": at, "digest": d}
                       for (k, a, i), (at, d) in self.sec.a.items()]),
+                  mock.patch.dict(accounts._GATE),
                   mock.patch.dict(selfprotect._seen_window, {"at": 0.0, "b_until": 0.0}),
                   mock.patch.dict(selfprotect._window_back, {"until": 0.0}),
                   mock.patch.dict(selfprotect._gate_seen, {"started": None, "accounts": None, "tainted": False})):
@@ -201,7 +203,31 @@ class WhileItIsOpen(_Left):
         self.assertEqual(why, "gate_silent")
         self.assertTrue(590 < s <= 601, s)
         self.over()
-        self.assertTrue(selfprotect._gate_silent_too_long(now=1101.0))
+        with self.unit("inactive"):
+            self.assertFalse(selfprotect._gate_silent_too_long(now=1101.0))     # systemd receives the order to start it
+            self.assertTrue(selfprotect._gate_silent_too_long(now=1100.0 + selfprotect.GATE_AFTER_WINDOW_S + 1))
+
+    def unit(self, state):
+        return mock.patch.object(selfprotect, "_systemd_show", lambda unit, props: {"ActiveState": state})
+
+    def test_a_gate_that_starts_when_it_is_over_has_the_time_of_any_start(self):
+        self.leave()
+        selfprotect._gate_seen["silent_since"] = 0.0
+        self.assertFalse(selfprotect._gate_silent_too_long(now=500.0))
+        self.over()
+        with self.unit("activating"):
+            for t in (1101.0, 1130.0, 1090.0 + selfprotect.GATE_STARTING_GRACE_S):
+                self.assertFalse(selfprotect._gate_silent_too_long(now=t), t)
+            self.assertTrue(selfprotect._gate_silent_too_long(now=1101.0 + selfprotect.GATE_STARTING_GRACE_S))
+
+    def test_a_window_closed_early_counts_from_then(self):
+        self.leave()
+        selfprotect._gate_seen["silent_since"] = 0.0
+        self.assertFalse(selfprotect._gate_silent_too_long(now=200.0))
+        self.over()
+        with self.unit("inactive"):
+            self.assertFalse(selfprotect._gate_silent_too_long(now=300.0))
+            self.assertTrue(selfprotect._gate_silent_too_long(now=301.0 + selfprotect.GATE_AFTER_WINDOW_S))
 
     def test_a_gate_that_went_without_a_window_is_told_as_always(self):
         self.leave(reason=None)

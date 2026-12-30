@@ -12826,7 +12826,7 @@ class Keeper:
                 out.append({"at": time.time(), "action": "self_denied", "sender": a["sender"],
                             "comm": a.get("comm") or _comm(a["sender"]), "exe": _exe(a["sender"]), "uid": a.get("uid"),
                             "sig": a["sig"], "n": a["n"], "target": a["target"], **_more(a),
-                            **({"limit": limit} if limit else {}),
+                            **({"limit": limit} if limit else _thaw_noted(a)),
                             **({"soft": True} if a["sig"] == bpflsm_dev_mark() and soft else {}),
                             **({"shutdown": True} if a["sender"] == 1 and a["sig"] == bpflsm.CG_MARK
                                and self._in_shutdown() else {}), **_procguard_extra(self.sg, a)})
@@ -12895,7 +12895,7 @@ class Keeper:
                 out.append({"at": time.time(), "action": "self_denied", "sender": a["sender"],
                             "comm": a.get("comm") or _comm(a["sender"]), "exe": exe, "uid": a.get("uid"),
                             "sig": a["sig"], "n": a["n"], "target": a["target"], **_more(a),
-                            **({"limit": limit} if limit else {}),
+                            **({"limit": limit} if limit else _thaw_noted(a)),
                             **({"watch_state": True} if self._watch_kept(a) else {}),
                             **({"relay_cg": True} if a.get("relay_cg") else {}),
                             **({"exe_id": _exe_ident(a["sender"], exe)} if a["sig"] == bpflsm.SECRET_MARK else {}),
@@ -21166,6 +21166,23 @@ def _cgroup_inodes(files) -> set:
     return {int(e[1]) for e in files if len(e) >= 2 and int(e[0]) == dev}
 
 
+def _thaw_noted(a: dict) -> dict:
+    """Lo que el gate apunta de una escritura de pid 1 en el cgroup.freeze de un slice de encima, al leerla: el nombre del
+    slice que systemd descongelaba. Los números de inodo de /sys/fs/cgroup son de cada arranque: el guardián que juzga el
+    suceso después de reiniciar el equipo ya no podría saberlo."""
+    from arx.modules import bpflsm
+    if a.get("sender") != 1 or a.get("sig") != bpflsm.CG_MARK:
+        return {}
+    name = _slice_thaw(a.get("target"))
+    return {"thaw": name} if name else {}
+
+
+def _thawed(e: dict) -> str | None:
+    """El slice que systemd descongelaba en ese suceso: lo que el gate vio al leerlo o, sin eso, lo que se ve ahora."""
+    noted = e.get("thaw")
+    return noted if isinstance(noted, str) and noted else _slice_thaw(e.get("target"))
+
+
 def _slice_thaw(target, root: str = CGROUP) -> str | None:
     """¿Ese inodo es el cgroup.freeze de un slice de encima de Arx (arx.slice; system.slice, donde vivía antes de tener el
     suyo: lo que se le negó a systemd al parar esa versión lo cuenta la que llega con la actualización) y systemd no lo
@@ -21393,21 +21410,21 @@ def findings(events: list[dict]) -> list[dict]:
             # secretreads. El núcleo lo niega igual
             secret_reads.append(e)   # FP (copias): uno por programa, con todo lo que quiso leer (al final)
         elif a == "self_denied" and e.get("sig") == 254 and e.get("sender") == 1 and e.get("relay_cg") and \
-                not _slice_thaw(e.get("target")):
+                not _thawed(e):
             # lab de canales: systemd vuelve a aplicar lo de la unidad del relevo (daemon-reload en una actualización)
             # mientras sujeta el conjunto; el núcleo se lo niega y el relevo sigue con lo que pidió al nacer
             out.append({"sev": "info", "kind": "self_tamper",
                         "detail": tr("systemd touched the cgroup of Arx's gate relay while it held the secrets during an "
                                      "update ({n} time(s)); the kernel held it, as it holds anyone else", n=e.get("n")),
                         "fp_key": f"self_tamper|relay_cg|{int(float(e.get('at') or 0)) // 86400}"})
-        elif a == "self_denied" and e.get("sig") == 254 and e.get("sender") == 1 and _slice_thaw(e.get("target")):
+        elif a == "self_denied" and e.get("sig") == 254 and e.get("sender") == 1 and _thawed(e):
             # systemd (desde la 25x) descongela el slice de encima cada vez que arranca un servicio: escribe 0 en su
             # cgroup.freeze. El núcleo se lo niega (ese fichero lo guarda: congelar arx.slice congela a Arx) y systemd
             # lo apunta en su diario («Failed to thaw slice»), pero no es un intento de congelar: dicho una vez al día
             out.append({"sev": "info", "kind": "self_tamper",
                         "detail": tr("systemd thaws {slice} every time it starts a service; the kernel holds that write "
                                      "from pid 1 so nobody can freeze Arx through the slice ({n} time(s)). systemd logs "
-                                     "«Failed to thaw slice»: it is expected", slice=_slice_thaw(e.get("target")),
+                                     "«Failed to thaw slice»: it is expected", slice=_thawed(e),
                                      n=e.get("n")),
                         "fp_key": f"self_tamper|slice_thaw|{int(float(e.get('at') or 0)) // 86400}"})
         elif a == "self_denied" and e.get("watch_state"):
@@ -23745,6 +23762,9 @@ def gate_beat(ask: bool = False) -> dict:
 # momento.
 GATE_SILENT_GRACE_S = 70.0
 GATE_STARTING_GRACE_S = 160.0
+# Al vencer la ventana con la que una cuenta lo paró, systemd aún tiene que recibir la orden de arrancarlo: ese margen, y
+# luego lo que tarde mientras systemd diga que está arrancando (hasta GATE_STARTING_GRACE_S desde el final de la ventana).
+GATE_AFTER_WINDOW_S = 15.0
 
 
 def _gate_silent_too_long(now: float | None = None) -> bool:
@@ -23754,12 +23774,20 @@ def _gate_silent_too_long(now: float | None = None) -> bool:
     since = _gate_seen.get("silent_since")
     if since is None:
         _gate_seen["silent_since"] = since = now
+    held = left_window_s()           # lo paró una cuenta, con su ventana: se dice si al acabar no ha vuelto
+    if held > 0:
+        _gate_seen["window_end"] = now + held
+    end = _gate_seen.get("window_end")
+    if end is not None and held <= 0 and end > now:
+        _gate_seen["window_end"] = end = now             # la cerraron antes de tiempo
     left = GATE_SILENT_GRACE_S - (now - since)
-    if left <= 0 and now - since < GATE_STARTING_GRACE_S and \
-            (_systemd_show("arx-gate.service", ("ActiveState",)) or {}).get("ActiveState") == "activating":
-        left = min(10.0, GATE_STARTING_GRACE_S - (now - since))
     if left <= 0:
-        left = left_window_s()       # lo paró una cuenta, con su ventana: se dice si al acabar no ha vuelto
+        left = held if held > 0 else GATE_AFTER_WINDOW_S - (now - end) if end is not None else 0.0
+    if left <= 0:
+        starting = GATE_STARTING_GRACE_S - (now - max(since, since if end is None else end))
+        if starting > 0 and \
+                (_systemd_show("arx-gate.service", ("ActiveState",)) or {}).get("ActiveState") == "activating":
+            left = min(10.0, starting)
     if left <= 0:
         return True
     try:
@@ -23794,6 +23822,7 @@ def gate_restart_findings(st: dict | None) -> list[dict]:
                      "fp_key": f"self_tamper|gate_down|{int(time.time()) // 3600}"}]
         return []
     _gate_seen.pop("silent_since", None)             # contesta: el próximo silencio cuenta desde cero
+    _gate_seen.pop("window_end", None)
     if st.get("totp_wait"):
         # verificación de 0c8abc4, punto 2: el gate (re)arrancado no lee los secretos hasta que el guardián le pasa el
         # conjunto fijado. Mientras, su huella de cuentas no está completa: no se compara (ni se desconfía por ello)

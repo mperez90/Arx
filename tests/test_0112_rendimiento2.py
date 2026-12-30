@@ -189,10 +189,11 @@ class SystemdThawingTheSliceIsNotAnAttack(unittest.TestCase):
         seen.start()
         self.addCleanup(seen.stop)
 
-    def found(self, state, sender=1, target=None):
+    def found(self, state, sender=1, target=None, **more):
         from arx import sdbus
         ev = {"action": "self_denied", "sender": sender, "comm": "systemd", "exe": "/usr/lib/systemd/systemd",
-              "uid": 0, "sig": 254, "n": 1, "target": self.ino if target is None else target, "at": 1797781388.0}
+              "uid": 0, "sig": 254, "n": 1, "target": self.ino if target is None else target, "at": 1797781388.0,
+              **more}
         with mock.patch.object(sdbus, "show_many", lambda units, props, path=None: {"system.slice":
                                                                                     {"FreezerState": state}}), \
                 mock.patch.object(selfprotect, "CGROUP", self.sl), \
@@ -202,6 +203,24 @@ class SystemdThawingTheSliceIsNotAnAttack(unittest.TestCase):
 
     def test_the_thaw_of_each_start_is_said_quietly(self):
         self.assertEqual(self.found("running"), [("info", "self_tamper")])
+
+    def test_one_read_by_the_gate_is_said_quietly_after_the_machine_restarts(self):
+        gone = self.ino + 99999                      # the inode numbers of that boot are no longer the ones of this one
+        self.assertEqual(self.found("running", target=gone, thaw="system.slice"), [("info", "self_tamper")])
+        self.assertEqual(self.found("running", target=gone), [("crit", "self_tamper")])
+        self.assertEqual(self.found("running", target=gone, thaw="system.slice", sender=77), [("crit", "self_tamper")])
+
+    def test_what_the_gate_notes_of_it(self):
+        from arx import sdbus
+        real = selfprotect._slice_thaw
+        a = {"sender": 1, "sig": 254, "target": self.ino}
+        for state, want in (("running", {"thaw": "system.slice"}), ("freezing", {})):
+            with mock.patch.object(sdbus, "show_many", lambda units, props, path=None, s=state:
+                                   {units[0]: {"FreezerState": s}}), \
+                    mock.patch.object(selfprotect, "_slice_thaw", lambda t: real(t, self.sl)):
+                self.assertEqual(selfprotect._thaw_noted(a), want)
+                self.assertEqual(selfprotect._thaw_noted({**a, "sender": 77}), {})
+                self.assertEqual(selfprotect._thaw_noted({**a, "sig": 9}), {})
 
     def test_the_one_where_the_version_before_lived_too(self):
         own = os.path.join(self.d, "arx.slice")
