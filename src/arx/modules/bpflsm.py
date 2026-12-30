@@ -5732,6 +5732,9 @@ class SecretGuard:
         if not self.path or getattr(self, "schema", 1) >= SET_SCHEMA:
             return True
         self._new_maps()
+        made = getattr(self, "maps_made", None)
+        if callable(made):
+            made()                        # el gate anota los ids que tiene ahora el conjunto
         self._exit_guards(self.who, prune=True)      # antes de que haya un valor (setrecover.sync), los que ya están
         self.mend([link for _hook, link, _build, _kname in SEC_PROGRAMS], btf_path)
         map_update(self.fds["occupied"], struct.pack("<I", 0), struct.pack("<I", SET_SCHEMA))

@@ -6354,7 +6354,7 @@ class Keeper:
             if self.sec is None:
                 self._write_waiting()
                 return
-        if getattr(self.sec, "created", None) is True:
+        if getattr(self.sec, "created", None) is True or self._record_behind(self.sec):
             self._record_set()             # P1: lo que no se pudo guardar al crearlo, en cada vuelta hasta que quede
         me = self._me()
         want = {(me[0], bpflsm.ROLE_GATE, me[1])}
@@ -7051,6 +7051,7 @@ class Keeper:
             # los mapas nuevos de un esquema que le falta tienen id desde que existen, antes de estar en «ids»:
             # mientras, el guardián de módulos no da ninguno por su id a quien no es Arx (creating)
             if upgrade:
+                self.sec.maps_made = self._record_set     # con mapas rehechos, sus ids: antes de cargar los programas
                 with self.creating():
                     self.sec.upgrade_programs()
             else:
@@ -7689,14 +7690,15 @@ class Keeper:
         if sec is self.sec and getattr(self, "_adopt_unverified", False):
             return False    # P1: el que le pasaron, solo después de compararlo con lo anotado (_check_adopted)
         done = getattr(self, "_recorded", None)
-        if isinstance(done, dict) and done.get("name") == os.path.basename(sec.path):
+        same = isinstance(done, dict) and done.get("name") == os.path.basename(sec.path)
+        if same and not self._record_behind(sec):
             return True
         try:
             rec = {"name": os.path.basename(sec.path), "ids": set_ids(sec.path), "boot": _boot_id()}
         except OSError:
             return False
-        if not rec["boot"]:
-            return False
+        if not rec["boot"] or (same and any(rec["ids"].get(n, mid) != mid for n, mid in _own_maps(sec).items())):
+            return False               # el mismo conjunto con otros mapas: solo los que puso este gate
         if self.auth.get("set") != rec:
             prev = self.auth.get("set")
             if isinstance(prev, dict) and prev.get("name") != rec["name"] and prev.get("boot") == rec["boot"] and \
@@ -7714,6 +7716,15 @@ class Keeper:
             self._recorded = rec
             return True
         return False
+
+    def _record_behind(self, sec) -> bool:
+        """¿Lleva el conjunto mapas que no son los que se anotaron? Subir de esquema uno heredado rehace alguno, con otro
+        id: el gate siguiente de este arranque compara los ids, así que se anotan otra vez."""
+        done, path = getattr(self, "_recorded", None), getattr(sec, "path", None)
+        if not isinstance(done, dict) or not isinstance(path, str) or done.get("name") != os.path.basename(path):
+            return False                   # otro conjunto, o ninguno anotado aún: eso lo ve quien lo anota
+        noted = done.get("ids") or {}
+        return any(noted.get(n, mid) != mid for n, mid in _own_maps(sec).items())
 
     def _record_intent(self, name: str) -> bool:
         """Lab de pinroot (protect off → protect on): antes de crear un conjunto fijado, su nombre en el estado sellado
@@ -24632,6 +24643,13 @@ def _try_handover_locked(st: dict) -> str | None:
     if held is not None:
         return "relay: " + str(held.get("why") or "waiting")
     return "no-set" + (f" ({'; '.join(failed)[:300]})" if failed else "")
+
+
+def _own_maps(sec) -> dict:
+    """Los ids de los mapas del conjunto que tiene abiertos el gate (sin los demás que anota en «ids»)."""
+    from arx.modules import bpflsm
+    ids = getattr(sec, "ids", None)
+    return {n: ids[n] for n in bpflsm.SEC_MAPS + bpflsm.SEC_OPTIONAL if n in ids} if isinstance(ids, dict) else {}
 
 
 def set_ids(path: str) -> dict:

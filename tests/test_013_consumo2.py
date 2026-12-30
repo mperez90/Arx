@@ -1148,9 +1148,10 @@ class TheCalmOfTheGate(Tmp):
         self.fds = [3, 4]
         self.k = mock.Mock(spec=["cfg", "sg", "sec", "mg", "rl", "why", "mg_why", "rl_why", "sec_state", "totp_wait",
                                  "accts_unknown", "watch", "unlocked_until", "mod_unlocked_until", "_arx_fds",
-                                 "slice_who", "_units_ready"])
+                                 "slice_who", "_units_ready", "_record_behind"])
         k = self.k
-        self.ready = False
+        self.ready = self.behind = False
+        k._record_behind = lambda sec: self.behind
         k._units_ready = lambda: self.ready
         k.__dict__["known"] = self.units = mock.Mock(tools=frozenset())
         k.slice_who = None
@@ -1239,7 +1240,7 @@ class TheCalmOfTheGate(Tmp):
             "auth_unsaved", "_unsure", "kexec_open", "crash_down")]
         cases += [attr(k, "unlocked_until", 1e9), attr(k, "mod_unlocked_until", 1e9), attr(k.sec, "created", True),
                   attr(k.sec, "unheld", {1: 1}), attr(self, "stale", True), attr(self, "resting", True),
-                  attr(self, "gen", OSError("x")), attr(self, "files", (statsig._Racy(),))]
+                  attr(self, "behind", True), attr(self, "gen", OSError("x")), attr(self, "files", (statsig._Racy(),))]
         cases += [entry(k.watch, "mode", {"since": 3.0}), entry(selfprotect._forged, "u", 1),
                   entry(selfprotect._ambiguous, "u", [1]), entry(selfprotect._refused, "u", {1: "x"})]
         old = self.look["arx.service"]

@@ -22,7 +22,7 @@ from unittest import mock  # noqa: E402
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
-from arx.modules import bpflsm, selfprotect  # noqa: E402
+from arx.modules import bpflsm, gatecalm, selfprotect  # noqa: E402
 
 BOOT = "boot-1"
 ROOT = "/sys/fs/bpf"
@@ -423,6 +423,94 @@ class TheGateDiesAtEachStep(_Patched):
         self.assertTrue(a.sec_state.startswith("unpinned ("), a.sec_state)
         self.assertIn("sealed state", a.sec_state)
         self.assertEqual(a.sec.files, {SECRETS}, "y guarda igual, mientras viva el gate")
+
+
+class ItsMapsAreMadeAgain(_Patched):
+    """Subir de esquema un conjunto heredado rehace alguno de sus mapas («keep», «coreok»), con otro id: lo anotado se
+    pone al día, para que el gate siguiente del mismo arranque lo reconozca."""
+
+    def adopted(self):
+        self.gate_a_makes_its_set(None)
+        (path,) = list(self.w.sets)
+        self.w.sets[path]["ids"].update(keep=212)
+        self.w.caller = 20
+        b = keeper(self.w, 20)
+        b.sec, b.sec_state = self.w.sets[path]["obj"], "kernel"
+        b.sec.ids, b.sec.created = dict(self.w.sets[path]["ids"]), False
+        self.w.sets[path]["who"].add(20)
+        self.assertTrue(b._record_set())
+        return b, path
+
+    def again(self, b, path, pinned=503, mine=503):
+        self.w.sets[path]["ids"]["keep"], b.sec.ids["keep"] = pinned, mine
+
+    def test_the_next_gate_takes_it(self):
+        b, path = self.adopted()
+        self.assertFalse(b._record_behind(b.sec))
+        self.again(b, path)
+        self.assertEqual(selfprotect.recorded_set_ok(path, self.w.disk["set"]), "not the recorded set")
+        self.assertTrue(b._record_behind(b.sec))
+        self.assertTrue(gatecalm._to_record(b))
+        self.assertTrue(b._record_set())
+        self.assertEqual(self.w.disk["set"]["ids"]["keep"], 503)
+        self.assertIsNone(selfprotect.recorded_set_ok(path, self.w.disk["set"]))
+        self.assertFalse(b._record_behind(b.sec))
+        self.assertFalse(gatecalm._to_record(b))
+
+    def test_it_is_written_once(self):
+        b, path = self.adopted()
+        self.again(b, path)
+        with mock.patch.object(b, "_persist_auth", side_effect=b._persist_auth) as written:
+            for _ in range(3):
+                self.assertTrue(b._record_set())
+        self.assertEqual(written.call_count, 1)
+
+    def test_what_did_not_reach_the_disk_is_tried_again(self):
+        b, path = self.adopted()
+        self.again(b, path)
+        self.w.persist_ok = False
+        self.assertFalse(b._record_set())
+        self.assertTrue(b._record_behind(b.sec), "sigue pendiente")
+        self.w.persist_ok = True
+        self.assertTrue(b._record_set())
+        self.assertEqual(self.w.disk["set"]["ids"]["keep"], 503)
+
+    def test_only_the_maps_that_this_gate_has_open(self):
+        b, path = self.adopted()
+        self.again(b, path, pinned=999)
+        self.assertFalse(b._record_set())
+        self.assertEqual(self.w.disk["set"]["ids"]["keep"], 212)
+
+    def test_the_other_ids_of_its_list_do_not_count(self):
+        b, _path = self.adopted()
+        b.sec.guard_ids({"kept-1": 7001})
+        self.assertFalse(b._record_behind(b.sec))
+
+    def test_the_upgrade_writes_it_before_it_loads_the_programs(self):
+        b, path = self.adopted()
+        seen = []
+
+        def upgrade():
+            self.again(b, path)
+            b.sec.maps_made()
+            seen.append(self.w.disk["set"]["ids"]["keep"])
+            raise OSError(12, "ENOMEM")
+        b.sec.upgrade_programs = upgrade
+        b._mend_set({"file_open": "old"}, True)
+        self.assertEqual(seen, [503])
+
+    def test_the_set_says_it_when_its_maps_are_made(self):
+        order = []
+        sec = bpflsm.SecretGuard.__new__(bpflsm.SecretGuard)
+        sec.path, sec.schema, sec.who, sec.fds = "/x", 1, set(), {"occupied": 9}
+        sec.maps_made = lambda: order.append("made")
+        with mock.patch.object(sec, "_new_maps", lambda: order.append("maps")), \
+                mock.patch.object(sec, "_exit_guards", lambda *a, **k: order.append("guards")), \
+                mock.patch.object(sec, "mend", lambda *a: order.append("mend")), \
+                mock.patch.object(bpflsm, "map_update", lambda *a, **k: None):
+            sec.upgrade_programs()
+        self.assertEqual(order[:2], ["maps", "made"])
+        self.assertIn("mend", order[2:])
 
 
 class TheWayOutWhenItMadeItsOwn(_Patched):

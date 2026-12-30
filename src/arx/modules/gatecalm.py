@@ -108,6 +108,8 @@ def pending(k) -> list[str]:
 def _to_record(k) -> bool:
     """¿Hizo este gate el conjunto que guarda y aún no consta en el disco? Lo intenta en cada vuelta hasta que queda
     (Keeper._record_set); `created` se queda puesto mientras vive el gate, así que por sí solo no dice que falte algo."""
+    if k._record_behind(k.sec):
+        return True
     if getattr(k.sec, "created", None) is not True:
         return False
     done, path = getattr(k, "_recorded", None), getattr(k.sec, "path", None)
