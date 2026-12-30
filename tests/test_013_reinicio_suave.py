@@ -2,6 +2,7 @@
 las demás salidas aceptadas, y el del arranque siguiente lo toma."""
 import os
 import sys
+import threading
 import unittest
 from types import SimpleNamespace
 from unittest import mock
@@ -278,7 +279,6 @@ class TheLastSaveComesFirst(unittest.TestCase):
         self.assertEqual((got, k._auth_nv), ([{"tpm": {"nv": 8}}], 8))
 
     def test_a_slow_one_does_not_hold_the_exit(self):
-        import threading
         self._commits()
         k, go = self._k(), threading.Event()
         k._persist_auth = lambda *a, **kw: go.wait(20)
@@ -297,6 +297,125 @@ class TheLastSaveComesFirst(unittest.TestCase):
                            (inspect.getsource(selfprotect.Keeper.close), "self.leave_secrets()")):
             self.assertIn("end_epoch()", src)
             self.assertLess(src.index("end_epoch()"), src.index(after))
+
+
+class NothingIsWrittenAfterwards(unittest.TestCase):
+    """Dejado el conjunto, las vueltas que quedan no escriben el estado ni dicen que no se pudo; una petición a medias sí."""
+
+    def _k(self, reason="window", **over):
+        k = _keeper(state_lock=threading.RLock(), _tl=threading.local(), said=[], tried=[], **over)
+        k._exit_reason = lambda: reason
+        k._auth_unsaved = lambda e: k.said.append(str(e))
+        k._auth_dirty = False
+        k._auth_loaded = None
+        k.accts = {"accounts": {"a": {}}}
+
+        def body():
+            k.tried.append(1)
+            raise PermissionError(1, "no")
+        k._auth_body = body
+        k._sealed_memory = lambda: {"x": 1}
+        k.sec = _Set()
+        for where, name, what in ((selfprotect, "package_transaction", lambda: False),
+                                  (selfprotect, "vacate_if_dead", lambda *a: None),
+                                  (selfprotect.config, "disk_resting", lambda: False)):
+            p = mock.patch.object(where, name, what)
+            p.start()
+            self.addCleanup(p.stop)
+        return k
+
+    def test_a_late_round(self):
+        for reason in ("window", "package", "soft-reboot"):
+            k = self._k(reason)
+            k._half_to_next = lambda: None
+            k.leave_secrets()
+            self.assertFalse(k._persist_auth())
+            self.assertFalse(k._persist_if_changed())
+            self.assertEqual((k.tried, k.said, k._auth_dirty), ([], [], True), reason)
+
+    def test_a_round_that_was_already_writing(self):
+        k = self._k()
+
+        def body():
+            k._left_set = True        # lo dejó mientras esto escribía
+            raise PermissionError(1, "no")
+        k._auth_body = body
+        self.assertFalse(k._persist_auth())
+        self.assertEqual((k.said, k._auth_dirty), ([], True))
+
+    def test_a_request_that_was_being_served_says_it(self):
+        k = self._k()
+        k._last_written()
+        k._tl.peer = (4194304 + 9, None, None)
+        self.assertFalse(k._persist_auth())
+        self.assertEqual((k.tried, len(k.said)), ([1], 1))
+
+    def test_still_its_own_set(self):
+        for reason in ("alone", None):
+            k = self._k(reason)
+            try:
+                k.leave_secrets()
+            except AttributeError:
+                pass                  # lo demás de esa salida no es de esta prueba
+            self.assertFalse(getattr(k, "_left_set", False), reason)
+
+    def test_the_write_in_course_ends_before(self):
+        k, order = self._k(), []
+        held, go = threading.Event(), threading.Event()
+
+        def writer():
+            with k.state_lock:
+                held.set()
+                go.wait(20)
+                order.append("written")
+        t = threading.Thread(target=writer)
+        t.start()
+        self.assertTrue(held.wait(20))
+        with mock.patch.object(selfprotect, "LAST_WRITE_S", 20.0):
+            threading.Timer(0.05, go.set).start()
+            k._last_written()
+        order.append("left")
+        t.join(20)
+        self.assertEqual(order, ["written", "left"])
+
+    def test_and_a_stuck_one_does_not_hold_the_exit(self):
+        k = self._k()
+        lock = mock.Mock()
+        lock.acquire.return_value = False
+        k.state_lock = lock
+        k._last_written()
+        lock.acquire.assert_called_once_with(timeout=selfprotect.LAST_WRITE_S)
+        lock.release.assert_not_called()
+        self.assertLessEqual(selfprotect.LAST_WRITE_S, 0.5)
+
+
+class TheGateThatLeavesTakesNothingNew(unittest.TestCase):
+    def _going(self):
+        k = _keeper(_persist_auth=lambda *a, **kw: False, _auth_nv=1, auth_unsaved=None)
+        with mock.patch.object(selfprotect.config, "disk_resting", lambda: False):
+            k.end_epoch()
+        return k
+
+    def test_no_answer_as_if_stopped(self):
+        k, c = self._going(), mock.Mock()
+        for op in selfprotect.GOING_CLOSED:
+            k._answer(c, {"op": op, "account": "a", "code": "000000"}, 4194304 + 9)
+        c.sendall.assert_not_called()
+
+    def test_a_code_in_course_is_not_used(self):
+        self.assertEqual(self._going()._inline({"account": "a", "code": "000000"}, 4194304 + 9, "accounts")[0], "going")
+
+    def test_the_order_waits_for_the_next_one(self):
+        from arx import accounts
+        self.addCleanup(accounts._forget_gate)
+        said = {"accounts": True, "going": True}
+        with mock.patch.object(accounts, "_ask_gate", lambda *a, **kw: said), \
+                mock.patch.object(accounts, "GATE_SILENT_RETRY_S", ()):
+            accounts._forget_gate()
+            self.assertFalse(accounts.gate_rules())
+            self.assertEqual(accounts.gate_state(), "silent")
+            said["going"] = False
+            self.assertEqual(accounts.gate_state(), "rules")
 
 
 if __name__ == "__main__":

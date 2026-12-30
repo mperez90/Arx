@@ -5215,6 +5215,7 @@ _PREPARED: dict = {}
 # el valor de las dos mitades del TPM por el conjunto fijado (sin systemd que lo guarde): lo que vale desde que el gate se
 # va, y lo que el gate que llega espera al relevo antes de decir que ya estaba leída
 HALF_RELAY_S = 180.0
+LAST_WRITE_S = 0.3   # lo que espera a la escritura de su estado que esté en curso, antes de dejar el conjunto
 EPOCH_WAIT_S = 1.0        # al salir, lo que se espera al último guardado del estado antes de dejar el conjunto
 HALF_WAIT_S = 90.0
 
@@ -8661,6 +8662,8 @@ class Keeper:
                 kept = self._half_to_set(sec, reason)
                 if reason == "soft-reboot" or (reason in ("window", "package") and not kept):
                     self._half_to_next()
+            if reason in ("window", "package", "soft-reboot"):
+                self._last_written()
             if reason in ("off", "remove"):
                 doing = tr("remove it")
                 sec.unpin()             # quitar Arx con permiso o la protección apagada: el conjunto se quita entero
@@ -8687,6 +8690,21 @@ class Keeper:
         finally:
             sec.close()
         self.sec_state = "off"
+
+    def _last_written(self) -> None:
+        """Antes de dejar el conjunto vacante: desde aquí el núcleo ya no le deja escribir su estado, y nada suyo lo
+        intenta (_gone_quiet). Lo que se esté escribiendo ahora termina antes, hasta LAST_WRITE_S."""
+        self._left_set = True
+        lock = getattr(self, "state_lock", None)
+        if lock is not None and lock.acquire(timeout=LAST_WRITE_S):
+            lock.release()
+
+    def _gone_quiet(self) -> bool:
+        """¿Dejó ya el conjunto y esto no es la petición de nadie? Lo que una vuelta rezagada vería (un fichero, un reloj)
+        lo vuelve a ver el gate siguiente, y lo que se guardó al irse está entero: no hay nada que escribir ni que avisar.
+        Lo que cambió una petición que ya se atendía sí se intenta, y si no cabe se dice."""
+        return getattr(self, "_left_set", False) and \
+            getattr(getattr(self, "_tl", None), "peer", None) is None
 
     def _half_to_next(self) -> None:
         """Al salir en un soft-reboot, o en una parada con permiso que no es un reinicio del servicio: systemd suelta lo
@@ -13258,6 +13276,8 @@ class Keeper:
 
     def _answer(self, c: socket.socket, req: dict, pid) -> None:
         op = req.get("op")
+        if op in GOING_CLOSED and getattr(self, "_going", False):
+            return
         if getattr(self, "ops", None) is not None and op not in self.ops:
             c.sendall((json.dumps({"ok": False, "why": "op"}) + "\n").encode())
             return
@@ -13639,6 +13659,7 @@ class Keeper:
                      # None: aún comprueba lo que tiene avalado (la foto provisional)
                      "off_vouched": None if "config" in (getattr(self, "_strict_files", None) or {}) else self.off_vouched(),
                      # gate-vuelve: la ventana de un gate anterior se sabe al tener su conjunto (_window_from_set)
+                     "going": bool(getattr(self, "_going", False)),
                      "window_known": self._window_known(), "window_left": self._window_left_said(),
                      "unit_limits": dict(self.auth.get("unit_limits") or {}),
                      "accounts": _accounts_print(self.accts), "started": self.started,
@@ -14880,6 +14901,9 @@ class Keeper:
         reposo del disco de un apagado espera, salvo con `now` (un código gastado): entonces se escribe ya, si el
         directorio de estado sigue siendo el de siempre. `loose`: solo cambió lo de keep_loose o _guard_says. True si quedó escrito."""
         from arx import accounts
+        if self._gone_quiet():
+            self._auth_dirty = True
+            return False
         if config.disk_resting() and not (now and self._state_writable()):
             self._auth_dirty = True       # en el reposo de un apagado: al disco cuando acabe
             return False
@@ -14895,6 +14919,9 @@ class Keeper:
             # por un cliente y aún con la huella de antes, y daba su propia escritura por la de otro (crítico, visto
             # reiniciando arx-gate en el lab); y dos clientes a la vez podían dejar en el disco la más vieja
             with self.state_lock if hasattr(self, "state_lock") else _nolock():
+                if self._gone_quiet():        # se fue mientras esto esperaba el cerrojo
+                    self._auth_dirty = True
+                    return False
                 d = self._auth_body()
                 sealed = {k: d.get(k) for k in SEALED_KEYS if k in d}
                 nv = getattr(self, "_auth_nv", None)
@@ -14924,6 +14951,9 @@ class Keeper:
             return True
         except (OSError, TypeError, ValueError) as e:
             self._auth_dirty = self._auth_dirty or config.disk_resting()
+            if self._gone_quiet():
+                self._auth_dirty = True
+                return False
             from arx import tpmseal
             loaded = getattr(self, "_auth_loaded", None)
             if isinstance(e, tpmseal.SealUnavailable) and getattr(self, "_auth_handover", False) and \
@@ -15054,6 +15084,8 @@ class Keeper:
         estado la próxima vez. False si había algo que guardar y no se pudo."""
         if not self.accts.get("accounts") and not getattr(self, "accts_unknown", None):
             return True
+        if getattr(self, "_left_set", False):
+            return False       # lo del vigilante, después de irse: del gate siguiente (_gone_quiet)
         if self._sealed_memory() != getattr(self, "_sealed_last", None):
             return bool(self._persist_auth())
         return True
@@ -16990,6 +17022,8 @@ class Keeper:
         igual, contra la foto. Devuelve (por qué no, cuenta)."""
         from arx import accounts
         name = str(req.get("account") or "")[:32]
+        if getattr(self, "_going", False):
+            return "going", name            # el código no se gasta: lo toma el gate siguiente
         resting = config.disk_resting()
         if resting and not self._state_writable():
             return self._rest_why(), name   # 0.1.2 · apagado: ver _authorize
@@ -17376,7 +17410,9 @@ class Keeper:
     def end_epoch(self, wait_s: float = EPOCH_WAIT_S) -> None:
         """El último guardado del estado (_close_epoch) mientras este gate sigue registrado en el conjunto: ya dejado, si
         el guardián lo sujeta todavía, el núcleo no le deja escribir en sus directorios. En otro hilo y hasta `wait_s`: un
-        TPM lento no gasta el tiempo de dejar el conjunto (close espera lo que quede)."""
+        TPM lento no gasta el tiempo de dejar el conjunto (close espera lo que quede). Desde aquí no toma nada nuevo de una
+        cuenta (GOING_CLOSED): lo que se guarda ahora es lo último."""
+        self._going = True
         if getattr(self, "_epoch_thread", None) is not None or getattr(self, "_epoch_closed", False):
             return
         t = threading.Thread(target=self._close_epoch, name="arx-epoch", daemon=True)
@@ -18020,6 +18056,10 @@ _SIGN_OPS = frozenset(("sign_keys", "sign_beat", "sign_pair", "sign_node", "sign
 VERSION_DROPS_MAX = 64      # peticiones de `arx recover --drop` que esperan al guardián
 RELAY_OPS = ("auth_begin", "authorize", "code", "unlock", "lock", "permit", "permit_check", "status", "names",
              "grant_check", "secrets_state", "dest_check")
+# lo que un gate que se va ya no atiende (Keeper._going): lo que gasta un código o cambia lo que guarda de las cuentas. Se
+# le deja sin respuesta, como un gate parado, y la orden de la terminal se lo repite al siguiente
+GOING_CLOSED = ("auth_begin", "authorize", "code", "recover_set", "unlock", "lock", "permit", "trust", "wrote", "refresh",
+                "adopt_accounts", "tree_accept", "hibernate", "reopen", "dest_wrote")
 RELAY_SERVED = RELAY_OPS + ("relay_proof",)   # lo que atiende el socket del relevo (relay_proof: el reto, R2)
 
 

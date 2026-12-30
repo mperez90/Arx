@@ -12205,6 +12205,8 @@ ES = {
         "Vigía del DNS: el montaje de su directorio llegó después de que arrancara; vuelve a arrancar para verlo",
     "DNS watch: its directory is not mounted yet; starting again to see it when it is back":
         "vigía de DNS: su directorio aún no está montado; vuelve a arrancar para verlo cuando vuelva",
+    "Arx's gate is restarting: nothing was checked or used; run the command again in a moment":
+        "el gate de Arx se está reiniciando: no se ha comprobado ni gastado nada; repite la orden en un momento",
     "a shutdown is in progress: Arx's gate takes codes again when it ends or is cancelled":
         "hay un apagado en curso: el gate de Arx vuelve a tomar códigos cuando termine o se cancele",
     "⚠ Self-protection is in the configuration, but Arx's gate does not answer, so nothing says it is in force: {fix}":

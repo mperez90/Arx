@@ -1794,7 +1794,7 @@ def gate_rules() -> bool:
     st = _ask_gate({"op": "status"}, timeout=3.0)
     if st and st.get("accounts"):
         _see_gate()
-        return True
+        return not st.get("going")   # el que se está yendo ya no comprueba nada: manda y calla, hasta que esté el siguiente
     return False
 
 
@@ -2419,6 +2419,8 @@ def _gate_why(name: str, channel: str, r: dict | None) -> str:
     if why == "challenge":
         return tr("that signature is for another challenge or another action, or it came too late: run the command "
                   "again and sign the new challenge")
+    if why == "going":
+        return tr("Arx's gate is restarting: nothing was checked or used; run the command again in a moment")
     if why == "shutting_down":
         return tr("a shutdown is in progress: Arx's gate takes codes again when it ends or is cancelled")
     if why == "pending":
