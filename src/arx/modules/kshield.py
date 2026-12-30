@@ -5665,7 +5665,9 @@ TOOL_DIRS = ("/usr/bin", "/usr/sbin", "/bin", "/sbin", "/usr/lib/systemd", "/lib
              # revisión de L1 (#19): udisks2 y fwupd viven fuera de /usr/bin
              "/usr/libexec/udisks2", "/usr/lib/udisks2", "/usr/libexec/fwupd", "/usr/lib/fwupd",
              # Incus: el paquete de Debian y Fedora, y el de Zabbly; LXD: el de openSUSE y Alpine
-             "/usr/libexec/incus", "/usr/lib/incus", "/opt/incus/bin", "/usr/lib/lxd")
+             "/usr/libexec/incus", "/usr/lib/incus", "/opt/incus/bin", "/usr/lib/lxd",
+             # systemd-gpt-auto-generator lee la tabla de particiones en cada daemon-reload
+             "/usr/lib/systemd/system-generators", "/lib/systemd/system-generators")
 
 
 _names: dict = {}              # directorio → (su firma, lo que tiene)

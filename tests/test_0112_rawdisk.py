@@ -345,6 +345,23 @@ class Who(unittest.TestCase):
                 self.assertEqual(rawdisk.path_of(7, "x2"), f"{d}/x2", "el mismo número en otro sistema de ficheros: por su nombre")
                 self.assertIsNone(rawdisk.path_of(7, "y"))
 
+    def test_every_known_reader_of_systemd_is_looked_for_where_it_lives(self):
+        """systemd-gpt-auto-generator no está con los demás de systemd, sino con los generadores."""
+        from arx.modules import procid
+        self.assertIn("systemd-gpt-auto-generator", rawdisk.TOOLS)
+        self.assertIn("/usr/lib/systemd/system-generators", kshield.TOOL_DIRS)
+        d = os.path.realpath(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, d)
+        exe = f"{d}/systemd-gpt-auto-generator"
+        with open(exe, "w"):
+            pass
+        os.chmod(exe, 0o755)
+        dirs = tuple(d if x == "/usr/lib/systemd/system-generators" else f"{d}/nada" for x in kshield.TOOL_DIRS)
+        with mock.patch.object(kshield, "TOOL_DIRS", dirs), mock.patch.object(rawdisk, "UDEV_DIRS", ()), \
+                mock.patch.object(procid, "trusted_file", lambda p: p):
+            self.assertEqual(list(kshield.find_tools(rawdisk.TOOLS)), [exe])
+            self.assertEqual(rawdisk.path_of(os.stat(exe).st_ino & (1 << rawdisk.INO_BITS) - 1, "systemd-gpt-aut"), exe)
+
     def test_who_asked(self):
         d = os.path.realpath(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, d)
