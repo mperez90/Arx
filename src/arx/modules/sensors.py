@@ -2439,6 +2439,13 @@ def read_privbit_events(events: list[list[str]] | None = None, known: dict | Non
         names = names or ["?"]
         if temporary := setid.unnamed(sc, ev):
             names = [f"{names[0]}/{temporary}"]
+        if image := _into_boot_image(ev, sc, checker):
+            if not any(os.path.lexists(p) for p in names):
+                out += _set_id_in_image(sc, image, seen)
+                continue
+            if live and image["alive"] and 0 <= time.time() - image["at"] < IMAGE_BUILD_S:
+                later.append(ev)      # aún la está armando: se mira cuando acabe
+                continue
         exe, who = sc.get("exe", "?"), f"pid {sc.get('pid', '?')}, uid {sc.get('uid', '?')}"
         # el acto (su número de evento de auditd): otro chmod sobre la misma ruta es OTRA vez, aunque la huella sea la
         # misma (medido con Atomic Red Team: el mismo /tmp/evilBinary replantado dentro de la hora no avisaba)
@@ -2472,6 +2479,44 @@ def read_privbit_events(events: list[list[str]] | None = None, known: dict | Non
     return _summed_up(out)
 
 
+IMAGE_BUILD_S = 900      # lo que se espera a que acabe de armarse una imagen de arranque
+_IMAGE_HOOKS = "/usr/share/initramfs-tools/hooks/"
+
+
+def _into_boot_image(ev: list[str], sc: dict, checker) -> dict | None:
+    """¿Es la copia que hace la herramienta que arma la imagen de arranque en su carpeta de trabajo (el ntfs-3g de Debian es
+    set-uid y su guion lo mete tal cual)? Solo si se vio en tiempo real que cuelga de ella, y ella, cada guion de en medio y
+    el programa que copia son los de su paquete firmado, sin tocar: un guion del administrador no vale."""
+    from arx.modules import pkgtx, procring
+    exe = sc.get("exe", "")
+    if os.path.basename(exe) != "cp" or sc.get("uid") != "0":
+        return None
+    try:
+        at = (pkgtx.facts(ev) or {})["at"]
+        image = procring.image_build(int(sc["pid"]), int(sc["ppid"]), at)
+    except (KeyError, ValueError):
+        return None
+    if not image or not image["scripts"] or not all(s.startswith(_IMAGE_HOOKS) for s in image["scripts"]):
+        return None
+    if not all(checker.tool(os.path.realpath(p)) for p in dict.fromkeys((exe, *image["ran"]))):
+        return None
+    return {**image, "at": at}
+
+
+def _set_id_in_image(sc: dict, image: dict, seen: set) -> list[dict]:
+    """Queda apuntado, sin alarma: la carpeta de trabajo se borra al acabar, y si algo quedara lo ve el recorrido."""
+    by = image["scripts"][0]
+    if ("image", by) in seen:
+        return []
+    seen.add(("image", by))
+    return [{"sev": "info", "kind": "suid_new",
+             "detail": tr("{by} copied a SUID or SGID program into the boot image that was being built", by=by),
+             "why": tr("the tool that builds the boot image does it, as its package brings it"),
+             "target": {"by": by, "exe": sc.get("exe", "?"), "uid": sc.get("uid"),
+                        "pid": int(sc["pid"]) if str(sc.get("pid", "")).isdigit() else None},
+             "fp_key": f"suid_new|boot image|{by}"}]
+
+
 def _set_id_in_box(sc: dict, mode: int, inside: dict, seen: set) -> list[dict]:
     """El aviso de un SUID o SGID que el root de un contenedor puso en un fichero suyo: con los permisos de ese root, no con
     los del host. Va sin la ruta como si fuera del host, para que aceptarlo no valga para el fichero de aquí."""
@@ -2498,9 +2543,10 @@ def _summed_up(found: list[dict]) -> list[dict]:
     """Los MAX_EVENTS más graves, y uno con los demás: ninguno se calla."""
     if len(found) <= MAX_EVENTS:
         return found
-    found = sorted(found, key=lambda f: f["kind"] != "suid_new")
+    found = sorted(found, key=lambda f: (f["sev"] == "info", f["kind"] != "suid_new"))
     out, rest = found[:MAX_EVENTS], found[MAX_EVENTS:]
-    paths = sorted({f["target"].get("path") or f"{f['target']['container']}:{f['target']['inner']}" for f in rest})
+    paths = sorted({f["target"].get("path") or f["target"].get("by")
+                    or f"{f['target']['container']}:{f['target']['inner']}" for f in rest})
     shown = ", ".join(paths[:10]) + (tr(" and {n} more", n=len(paths) - 10) if len(paths) > 10 else "")
     return [*out, {"sev": rest[0]["sev"], "kind": rest[0]["kind"], "why": rest[0]["why"],
                    "detail": tr("SUID or SGID set on {n} more files at the same time: {files}", n=len(paths), files=shown),

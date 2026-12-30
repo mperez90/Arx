@@ -1525,6 +1525,10 @@ ES = {
         "fichero en cuarentena (recupéralo con: arx restore {q})",
     "the process had already ended: its file is inside the container and was not touched":
         "el proceso ya había terminado: su fichero está dentro del contenedor y no se ha tocado",
+    "{by} copied a SUID or SGID program into the boot image that was being built":
+        "{by} copió un programa SUID o SGID en la imagen de arranque que se estaba armando",
+    "the tool that builds the boot image does it, as its package brings it":
+        "lo hace la herramienta que arma la imagen de arranque, tal como la trae su paquete",
     "SUID or SGID set on {n} more files at the same time: {files}":
         "SUID o SGID puesto a la vez en {n} ficheros más: {files}",
     "the file could not be quarantined":

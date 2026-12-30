@@ -7,7 +7,9 @@ acotado, solo lo que sirve para eso:
   · un `exec` cuyo padre es `/usr/bin/dpkg` y que ejecuta `/var/lib/dpkg/info/<P>.{pre,post}{inst,rm}` (o
     `/var/lib/dpkg/tmp.ci/…`, con el paquete que dpkg pone en `DPKG_MAINTSCRIPT_PACKAGE`): el script de mantenimiento de P;
   · un proceso que nace de uno del anillo, o un `exec` cuyo padre ya está en él: lo que lanza ese script (y lo que lanza
-    eso). El aviso de nacimiento trae padre e hijo, así que no hace falta que siga vivo para apuntarlo.
+    eso). El aviso de nacimiento trae padre e hijo, así que no hace falta que siga vivo para apuntarlo;
+  · la herramienta que arma la imagen de arranque (`mkinitramfs`), la lance quien la lance, y lo que cuelga de
+    ella. No es un script de mantenimiento: `ancestry` no la cuenta; `image_build` dice qué programas hubo en medio.
 
 Nada más: ni los demás hijos de dpkg ni lo que cuelgue de cualquier otro proceso del host. Lo alimenta el lector del
 conector de `privwatch` (nacimientos, `exec` y salidas, en el orden y con el instante del kernel), que no espera detrás del
@@ -26,6 +28,7 @@ instante: desde su exec (con 2 s de margen de reloj hacia atrás) hasta su salid
 from __future__ import annotations
 
 import collections
+import itertools
 import os
 import re
 import struct
@@ -47,6 +50,7 @@ _PYTHON_EXE = re.compile(r"^/usr/(?:bin/python3(?:\.\d+)?|libexec/platform-pytho
 TTL_S = 3600          # cuánto se recuerda un proceso; una transacción larga, o un evento que espera, caben de sobra
 MAX_ENTRIES = 8192    # cada nacimiento dentro de un script cuenta
 SLACK_S = 2.0         # solo hacia atrás desde el exec: el instante de Arx y el del kernel no son el mismo reloj
+OLDEST_LOOKED = 64    # de cuántos de los más viejos se busca uno que ya salió, para hacer sitio
 MAX_DEPTH = 16        # cada subshell es un nivel
 CN_IDX_PROC = 1
 FORK, EXEC, PTRACE, EXIT = 0x1, 0x2, 0x100, 0x80000000
@@ -59,6 +63,9 @@ _by_pid: dict = {}    # pid → [claves], las más recientes al final
 # FP (podman sin root): el nombre de TODO lo que se ejecuta, para quien pregunte después por un proceso de vida corta
 # (un borrado en masa que se juzga en el barrido, con el proceso ya salido): pid → [(nacimiento, exe, uid, ppid, at,
 # salida)]. Un readlink y un stat por exec, en el hilo del conector
+# Quién arma la imagen de arranque en Debian y Ubuntu: un guion de la distribución, que corre una shell.
+_IMAGE_TOOL = re.compile(r"^(?:/usr)?/sbin/mkinitramfs$")
+_SHELL = re.compile(r"^(?:/usr)?/bin/(?:da|ba)sh$")
 NAMES_TTL_S = 600
 NAMES_MAX = 8192
 _names: dict = {}
@@ -120,6 +127,16 @@ def _argv(pid: int) -> list[str]:
     return _read(f"/proc/{pid}/cmdline", 2048).decode("utf-8", "replace").split("\0")[:6]
 
 
+def _script_of(argv: list[str]) -> str | None:
+    """El guion que corre una shell con esos argumentos («/bin/sh -e /ruta/guion …»); None si no es eso (`sh -c …`)."""
+    for arg in argv[1:3]:
+        if arg.startswith("/"):
+            return arg
+        if not re.fullmatch(r"-[efux]+", arg):
+            return None
+    return None
+
+
 def package_manager(pid) -> bool:
     """¿Es ese proceso un gestor de paquetes rpm de verdad (rpm, dnf5, PackageKit, microdnf, o dnf4/yum: Python con su
     script de sistema)? Por su ejecutable y sus argumentos, nunca por su nombre."""
@@ -179,7 +196,9 @@ def _store(entry: dict, now: float) -> None:
         _ring[key] = entry
         _by_pid.setdefault(entry["pid"], []).append(key)
         while len(_ring) > MAX_ENTRIES:
-            _forget(next(iter(_ring)))
+            # primero lo que ya salió: de lo que sigue vivo (un script que lanza miles de programas) aún cuelga lo que venga
+            oldest = itertools.islice(_ring.items(), OLDEST_LOOKED)
+            _forget(next((k for k, e in oldest if e["exit"] is not None), next(iter(_ring))))
 
 
 def _alive_entry(pid: int) -> dict | None:
@@ -364,6 +383,11 @@ def observe_exec(pid: int, now: float | None = None) -> None:
         if _exe(ppid) != DPKG or _another(ppid, DPKG):
             # rpm: el padre es rpm o dnf (python con librpm) y el hijo, la shell con el scriptlet temporal
             argv = _argv(pid)
+            tool = _script_of(argv)
+            if tool and _IMAGE_TOOL.match(tool):
+                _store({"pid": pid, "start": start, "ppid": ppid, "at": now, "exit": None, "kind": "image",
+                        "parent": None, "pkg": None, "script": tool, "exe": _exe(pid), "argv": argv[:3]}, now)
+                return
             script = next((a for a in argv[1:3] if _RPM_SCRIPT.match(a)), None)
             if script and package_manager(ppid):
                 _store({"pid": pid, "start": start, "ppid": ppid, "at": now, "exit": None, "kind": "script",
@@ -431,7 +455,7 @@ def ran(exe: str, since: float) -> bool:
     """¿Lo ejecutó desde `since` el script de mantenimiento de un paquete, o algo que cuelga de uno?"""
     try:
         with _lock:
-            return any(e.get("exe") == exe and e["at"] >= since for e in _ring.values())
+            return any(e.get("exe") == exe and e["at"] >= since and e["pkg"] is not None for e in _ring.values())
     except Exception:  # noqa: BLE001
         return False
 
@@ -448,6 +472,34 @@ def ancestry(pid: int, ppid: int, at: float) -> dict | None:
             while node and depth < MAX_DEPTH:
                 if node["kind"] == "script":
                     return {"package": node["pkg"], "script": node["script"], "manager": node.get("manager")}
+                node, depth = _ring.get(node["parent"]), depth + 1
+    except Exception:  # noqa: BLE001
+        return None
+    return None
+
+
+def image_build(pid: int, ppid: int, at: float) -> dict | None:
+    """Si el proceso `pid`, hijo de `ppid`, trabajaba en `at` para la herramienta que arma la imagen de arranque:
+    {"scripts": los guiones que hubo en medio, "ran": ellos, ella y las shells que los corren, "alive": si ella aún corre}.
+    None si no se puede probar, también si en medio hay algo que no es un guion con su ruta."""
+    try:
+        with _lock:
+            own = _covering(pid, at)
+            if own and own["ppid"] != ppid:
+                return None
+            node, depth, ran, scripts = _covering(ppid, at), 0, [], []
+            while node and depth < MAX_DEPTH:
+                if node["argv"]:              # sin argumentos solo nació: corre lo mismo que su padre
+                    exe = node["exe"]
+                    if not exe:
+                        return None           # ejecutó algo y ya no se pudo leer qué
+                    script = _script_of(node["argv"]) if _SHELL.match(exe) else None
+                    if not script:
+                        return None
+                    ran += [exe, script]
+                    if _IMAGE_TOOL.match(script):
+                        return {"scripts": scripts, "ran": ran, "alive": node["exit"] is None}
+                    scripts.append(script)
                 node, depth = _ring.get(node["parent"]), depth + 1
     except Exception:  # noqa: BLE001
         return None

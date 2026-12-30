@@ -220,6 +220,66 @@ class PrivBit(unittest.TestCase):
                 mock.patch.object(pkgtx, "_any_window", lambda at: True):       # otro programa, aunque haya una
             self.assertEqual(len(self.read([other])), 1)
 
+    HOOK = "/usr/share/initramfs-tools/hooks/ntfs_3g"
+
+    def image(self, *scripts, exe="/usr/bin/cp", path="", tool=lambda c, p: True, last=()):
+        """`cp -p` dentro de los `scripts` que lanza mkinitramfs, como lo ve el vigilante de procesos en tiempo real."""
+        from arx.modules import procring
+        at, procs = 1765000000.1, {}
+
+        def runs(pid, ppid, exe, argv):
+            procs[pid] = (ppid, exe, argv)
+            procring.observe_exec(pid, now=at - 5)
+        with mock.patch.object(procring, "_ring", {}), mock.patch.object(procring, "_by_pid", {}), \
+                mock.patch.object(procring, "_stat", lambda p: (procs[p][0], p * 10) if p in procs else None), \
+                mock.patch.object(procring, "_exe", lambda p: procs[p][1] if p in procs else None), \
+                mock.patch.object(procring, "_argv", lambda p: procs[p][2] if p in procs else []), \
+                mock.patch.object(pkgtx.Checker, "tool", tool):
+            runs(4000, 1, "/usr/bin/dash", ["/bin/sh", "/usr/sbin/mkinitramfs", "-o", "/boot/initrd.img-6.12.new"])
+            parent = 4000
+            for n, script in enumerate(scripts, 4001):
+                runs(n, parent, "/usr/bin/dash", ["/bin/sh", script])
+                parent = n
+            for n, argv in enumerate(last, 4100):
+                runs(n, parent, "/usr/bin/dash", argv)
+                parent = n
+            runs(4242, parent, exe, ["cp", "-pP", "/usr/bin/ntfs-3g", "/var/tmp/mkinitramfs_x/usr/bin/ntfs-3g"])
+            self.assertIsNone(procring.ancestry(4242, parent, at))        # no es un script de mantenimiento
+            self.assertFalse(procring.ran(exe, at - 60))
+            ev = [line.replace("ppid=1 ", f"ppid={parent} ") for line in event(52, "9ed", "0", path, exe=exe)
+                  if path or not line.startswith("type=PATH")]
+            return [(f["kind"], f["sev"]) for f in self.read([ev])]
+
+    def test_the_boot_image_takes_a_copy_of_a_packaged_program(self):
+        """Medido en Debian 13 con ntfs-3g (set-uid de su paquete): `update-initramfs -u` lo copia a su carpeta de trabajo y
+        la borra; salía «SUID puesto en ? por /usr/bin/cp», crítico."""
+        told, alarm = [("suid_new", "info")], [("suid_new", "crit")]
+        self.assertEqual(self.image(self.HOOK), told)
+        self.assertEqual(self.image(self.HOOK, path="/var/tmp/mkinitramfs_x/usr/bin/ntfs-3g"), told)
+        left = os.path.join(self.d, "ntfs-3g")
+        open(left, "w").close()
+        self.assertEqual(self.image(self.HOOK, path=left), alarm)                                  # sigue en el disco
+        self.assertEqual(self.image("/etc/initramfs-tools/hooks/mine"), alarm)                     # no es del paquete
+        self.assertEqual(self.image(self.HOOK, "/opt/x.sh"), alarm)
+        self.assertEqual(self.image(), alarm)                                                      # ningún guion en medio
+        self.assertEqual(self.image(self.HOOK, last=[["sh", "-c", "cp a b"]]), alarm)
+        self.assertEqual(self.image(self.HOOK, last=[["sh", "-s", self.HOOK]]), alarm)
+        self.assertEqual(self.image(self.HOOK, exe="/usr/bin/install"), alarm)
+        for altered in (self.HOOK, "/usr/bin/cp", "/usr/bin/dash", "/usr/sbin/mkinitramfs"):
+            with self.subTest(altered):
+                self.assertEqual(self.image(self.HOOK, tool=lambda c, p, a=altered: p != a), alarm)
+
+    def test_a_long_build_keeps_the_process_everything_hangs_from(self):
+        from arx.modules import procring
+        ring, by_pid = {}, {}
+        with mock.patch.object(procring, "_ring", ring), mock.patch.object(procring, "_by_pid", by_pid), \
+                mock.patch.object(procring, "MAX_ENTRIES", 10):
+            for pid in range(1, 40):
+                procring._store({"pid": pid, "start": pid, "ppid": 1, "at": 100.0 + pid, "kind": "image", "pkg": None,
+                                 "parent": None, "exit": None if pid == 1 else 100.5 + pid}, 100.0 + pid)
+        self.assertEqual(len(ring), 10)
+        self.assertIn((1, 1), ring)
+
     def test_planted_again_is_new_again(self):
         """Medido con Atomic Red Team: «Set a SetUID flag on file» y su variante replantan el mismo /tmp/evilBinary
         (borrado entre medias); el segundo no avisaba porque el recorrido de cada hora no había visto que se fue. Cada
