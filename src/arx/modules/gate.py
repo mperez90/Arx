@@ -4231,9 +4231,9 @@ WAKE_ACTIONS = (b'"action": "session_exec"', b'"action": "denied"', b'"action": 
                 b'"action": "brake_denied"', b'"action": "kernel_code"', b'"action": "break_ask"', b'"action": "break_open"',
                 b'"action": "secrets_wait"', b'"action": "gate_gave_up"', b'"action": "kernel_switch"',
                 b'"action": "resume_denied"', b'"action": "resume_again"', b'"action": "self_version_drop"')
-# y con estas, solo se apunta qué cuentas tiene el gate (selfprotect.follow_accounts), sin barrer
+# y con estas, solo se apunta qué cuentas tiene el gate y hasta cuándo su ventana (selfprotect.follow_accounts), sin barrer
 ACCOUNT_ACTIONS = (b'"action": "self_account_activated"', b'"action": "self_accounts_adopted"',
-                   b'"action": "self_accounts_follow"')
+                   b'"action": "self_accounts_follow"', b'"action": "self_unlock"', b'"action": "self_lock"')
 _wake_state: dict = {"mode": "off", "wakes": 0}
 
 

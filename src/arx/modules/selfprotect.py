@@ -7227,14 +7227,17 @@ class Keeper:
     def _window_to_set(self, leaving: bool = False, sec=None) -> None:
         """gate-vuelve: la última ventana, en el conjunto (solo la escribe el gate registrado): un gate que vuelve sabe que
         el drop-in lo quitó ella. Con `leaving`, este gate se para con ella abierta: con su arranque, que es lo que el
-        guardián conoce de él (gate_restart_findings)."""
+        guardián conoce de él (gate_restart_findings), y con cuándo acaba por el reloj desde el arranque, para que el
+        guardián sepa si sigue abierta mientras no haya gate a quien preguntar (left_window_open)."""
         from arx.modules import bpflsm
         put = getattr(sec if sec is not None else getattr(self, "sec", None), "anchor_put", None)
         if put is None or not self.last_window:
             return
         with contextlib.suppress(OSError):
             put(bpflsm.ANCHOR_WINDOW, 0, 0, float(self.last_window),
-                struct.pack("<d24x", float(self.started) if leaving else 0.0), only=True)
+                struct.pack("<dd16s", float(self.started) if leaving else 0.0,
+                            float(self.__dict__.get("_unlock_boot") or 0.0) if leaving else 0.0,
+                            (_accounts_print(getattr(self, "accts", None)) or "").encode() if leaving else b""), only=True)
 
     def _window_from_set(self) -> None:
         from arx.modules import bpflsm
@@ -20216,6 +20219,8 @@ class StopPolicy:
         st = self._ask()({"op": "status"})
         if self._window(st):
             return "unlocked"
+        if st is None and self.ask is None and left_window_open():
+            return "unlocked"      # el gate se paró con esa ventana: no contesta, y lo que dejó dicho vale por él
         return "off" if isinstance(st, dict) and st.get("off_vouched") is True and gate_trusted(st) else None
 
     def _window(self, st: dict | None) -> bool:
@@ -23759,6 +23764,9 @@ def gate_restart_findings(st: dict | None) -> list[dict]:
     if st.get("accounts"):
         accounts._see_gate()
     _gate_seen["down"] = False
+    # hasta cuándo, por el reloj desde el arranque, la ventana que ahora enseña este gate (left_window_open)
+    left = float(st.get("unlocked_until") or 0) - time.time()
+    _seen_window["b_until"] = _boot_clock() + left if left > 0 and followed_window(st) and gate_trusted(st) else 0.0
     _gate_seen.update(files=st.get("files"), auth=st.get("auth"), runs=st.get("runs"))
     if isinstance(st.get("totp_held"), dict) and st.get("accounts"):
         scrub_totp(st["totp_held"])                # revisión de L3: lo que ya tiene el gate sale de secrets.json
@@ -25743,6 +25751,33 @@ def gate_trusted(st: dict) -> bool:
     return st.get("started") == started or not _other_accounts(acc, st)
 
 
+def left_window_open() -> bool:
+    """Sin gate que conteste: ¿se paró con la ventana de una cuenta, y sigue abierta? Lo dice lo que ese gate dejó en su
+    conjunto del núcleo al irse (ANCHOR_WINDOW, que solo escribe quien está registrado en él): su arranque y sus cuentas,
+    que tienen que ser las del gate que este guardián ha seguido (gate_trusted), y cuándo acaba la ventana, por la hora y
+    por el reloj desde el arranque. Solo cuenta un conjunto de Arx, que el núcleo guarda y en el que este guardián está
+    registrado. Donde no hay conjuntos, la que este guardián vio abierta la última vez que ese gate contestó."""
+    from arx.modules import bpflsm
+    try:
+        sets = bpflsm.secret_sets()
+        if not sets:
+            return not _gate_seen.get("tainted") and _boot_clock() < _seen_window.get("b_until", 0.0)
+        now, boot = time.time(), _boot_clock()
+        for a in bpflsm.anchor_entries() or []:
+            if a["kind"] != bpflsm.ANCHOR_WINDOW:
+                continue
+            started, b_until, accts = struct.unpack("<dd16s", a["digest"])
+            if not (now < a["at"] < float("inf") and boot < b_until < float("inf") and started > 0.0):
+                continue
+            left = {"started": started, "accounts": accts.rstrip(b"\0").decode("ascii", "replace") or None}
+            if gate_trusted(left) and _guard_registered(a["set"]) and _arx_sets([a["set"]]) \
+                    and probe_outsider(a["set"]) is None:
+                return True
+    except Exception as _err:  # noqa: BLE001 - sin poder leerlo no hay ventana que valga: se niega, como siempre
+        vitals.swallowed("selfprotect.left_window_open", _err)
+    return False
+
+
 def followed_window(st: dict | None) -> bool:
     """¿Dice el gate que hay una ventana abierta (arx protect unlock) y, si hay cuentas, es el gate que se ha seguido?"""
     if not isinstance(st, dict) or not st.get("unlocked_until") or float(st["unlocked_until"]) <= time.time():
@@ -26322,7 +26357,9 @@ def keep_units(cfg_at_start: dict | None, st: dict | None = None, wait: bool | N
     return out
 
 
-_seen_window: dict = {"at": 0.0}   # gate-vuelve: la última ventana que el guardián vio abierta (sigue tras reiniciar el gate)
+# gate-vuelve: la última ventana que el guardián vio abierta (sigue tras reiniciar el gate): cuándo la vio y, por el reloj
+# desde el arranque, cuándo acaba
+_seen_window: dict = {"at": 0.0, "b_until": 0.0}
 _dropin_doubt: dict = {}           # el drop-in, repuesto sin saber aún si lo quitó una ventana (el gate que vuelve)
 
 
