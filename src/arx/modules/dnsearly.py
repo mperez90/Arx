@@ -667,6 +667,8 @@ class Watch:
         self.answers = 0
         self.refused = 0
         self.refused_at: float | None = None
+        self.unheard = 0                             # de esas, las negadas sin que el gate contestara, y la última
+        self.unheard_at: float | None = None
         self.restart: str | None = None
         self.code = code_id()
         self.code_at = float("-inf")
@@ -700,6 +702,8 @@ class Watch:
             self.boot_s = data.get("boot_s") if isinstance(data.get("boot_s"), (int, float)) else None
             self.refused = int(data.get("refused") or 0) if isinstance(data.get("refused"), int) else 0
             self.refused_at = data.get("refused_at") if isinstance(data.get("refused_at"), (int, float)) else None
+            self.unheard = data["unheard"] if isinstance(data.get("unheard"), int) else 0
+            self.unheard_at = data.get("unheard_at") if isinstance(data.get("unheard_at"), (int, float)) else None
             self.first_of_boot = False
         else:
             self.first_of_boot = True
@@ -890,6 +894,7 @@ class Watch:
                 "resolved": {ip: [dom, round(t, 3)] for ip, (dom, t) in self.resolved.items()
                              if now - t <= dnstunnel.RESOLVED_TTL_S},
                 "refused": self.refused, "refused_at": self.refused_at, "restart": self.restart,
+                "unheard": self.unheard, "unheard_at": self.unheard_at,
                 "silenced": vitals.silenced_status(5)}   # 05-B R7: lo que este proceso apartó sin decir nada
 
     def persist(self, force: bool = False) -> bool:
@@ -919,9 +924,13 @@ class Watch:
         self.dirty = False
         return True
 
-    def refused_stop(self, event: dict | None = None) -> None:
+    def refused_stop(self, event: dict | None = None, unheard: bool = False) -> None:
+        """Una parada negada. `unheard`: el gate no contestó; si había una ventana abierta lo sabe el guardián."""
         self.refused += 1
         self.refused_at = self.now()
+        if unheard:
+            self.unheard += 1
+            self.unheard_at = self.refused_at
         self.dirty = True
         print(tr("⚠ DNS watch: someone tried to stop it without an Arx account; it keeps listening"), flush=True)
         self.persist(force=True)
@@ -1114,7 +1123,7 @@ def run_service(cfg: dict | None = None) -> int:
     def refused(entry: dict) -> None:
         got = stepping.acquire(timeout=2)
         try:
-            w.refused_stop(entry)
+            w.refused_stop(entry, unheard=policy.unheard)
         finally:
             if got:
                 stepping.release()
@@ -1305,6 +1314,8 @@ def parse(raw: dict, boot: str | None = None, now: float | None = None) -> dict 
             "boot_s": raw.get("boot_s") if same and isinstance(raw.get("boot_s"), (int, float)) else None,
             "refused": raw.get("refused") if isinstance(raw.get("refused"), int) else 0,
             "refused_at": raw.get("refused_at") if isinstance(raw.get("refused_at"), (int, float)) else None,
+            "unheard": raw.get("unheard") if isinstance(raw.get("unheard"), int) else 0,
+            "unheard_at": raw.get("unheard_at") if isinstance(raw.get("unheard_at"), (int, float)) else None,
             "started": raw.get("started") if isinstance(raw.get("started"), (int, float)) else None,
             "answers": raw.get("answers") if isinstance(raw.get("answers"), int) else 0,
             "restart": raw.get("restart"), "pid": raw.get("pid"), "code": raw.get("code"),
@@ -1352,6 +1363,26 @@ def before() -> tuple[float, frozenset] | None:
 
 
 _told: dict = {"refused": None}
+_unheard: dict = {"n": 0, "waits": 0}   # las negadas sin gate de las que ya se decidió, y los barridos esperando saberlo
+UNHEARD_WAITS = 3
+
+
+def _in_a_window(data: dict) -> int | None:
+    """Cuántas de las paradas negadas desde la última vez lo fueron sin gate a quien preguntar y dentro de la ventana de
+    una cuenta: esas las pidió quien la abrió. None: aún no se sabe (el gate está volviendo), como mucho UNHEARD_WAITS
+    barridos."""
+    n, at = data.get("unheard") or 0, data.get("unheard_at")
+    new = n - _unheard["n"] if n >= _unheard["n"] else n
+    if new <= 0 or at is None:
+        _unheard.update(n=n, waits=0)
+        return 0
+    from arx.modules import selfprotect
+    known = selfprotect.window_while_silent(at)
+    if known is None and _unheard["waits"] < UNHEARD_WAITS:
+        _unheard["waits"] += 1
+        return None
+    _unheard.update(n=n, waits=0)
+    return new if known else 0
 
 
 def sealed() -> bool:
@@ -1440,8 +1471,11 @@ def findings(now: float | None = None) -> list[dict]:
     out = []
     refused = data["refused"] if data and data["same_boot"] else 0
     seen = _told["refused"] or 0
-    _told["refused"] = refused
-    if refused > seen:
+    asked = _in_a_window(data) if refused > seen else 0
+    if asked is not None:
+        _told["refused"] = refused
+        seen += asked
+    if asked is not None and refused > seen:
         out.append({"sev": "high", "kind": "self_tamper",
                     "detail": tr("someone tried to stop Arx's DNS watch without an Arx account ({n} time(s)): it keeps "
                                  "listening", n=refused - seen),

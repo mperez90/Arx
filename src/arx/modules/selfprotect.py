@@ -20324,6 +20324,7 @@ class StopPolicy:
         self.refused = 0
         self.why_refused: str | None = None
         self.undecided = False   # el último decide() no pudo leer los trabajos de systemd
+        self.unheard = False     # el último decide() no tuvo respuesta del gate
         self.left: str | None = None
         self._thread: threading.Thread | None = None
         self._leaving = threading.Lock()
@@ -20338,7 +20339,7 @@ class StopPolicy:
     def decide(self) -> str | None:
         """Por qué puede irse («shutdown», «package», «unlocked», «off»), o None."""
         self.why_refused = None
-        self.undecided = False
+        self.undecided = self.unheard = False
         enabled = settings(self.cfg)["enabled"]
         if not enabled and self.live_settings:
             try:
@@ -20370,6 +20371,7 @@ class StopPolicy:
         """Lo que una cuenta abrió, según el gate que este proceso sigue: «unlocked» con su ventana abierta (arx protect
         unlock), «off» si apagó la autoprotección después de arrancar este proceso (arx protect off), o None."""
         st = self._ask()({"op": "status"})
+        self.unheard = st is None
         if self._window(st):
             return "unlocked"
         if st is None and self.ask is None and left_window_open():
@@ -25983,6 +25985,24 @@ def left_window_s() -> float:
     except Exception as _err:  # noqa: BLE001 - sin poder leerlo no hay ventana que valga: se niega, como siempre
         vitals.swallowed("selfprotect.left_window_s", _err)
     return 0.0
+
+
+def window_while_silent(at: float) -> bool | None:
+    """¿Estaba abierta la ventana de una cuenta en `at`, un momento en que el gate no contestaba? Lo pregunta el guardián
+    por un proceso de Arx que no puede leerlo él (el vigía del DNS no tiene con qué mirar los conjuntos del núcleo). Sin
+    gate, lo que dejó dicho al irse; con el que ha vuelto, hasta cuándo llegó la última ventana, si `at` es anterior a su
+    arranque: la que abrió él después no dice nada de entonces. None: aún no se puede saber."""
+    st = gate_status()
+    if not isinstance(st, dict):
+        if left_window_open():
+            return at <= time.time()
+        return None if _main_pid("arx-gate.service") is not None else False
+    if not gate_trusted(st) or st.get("window_known") is False:
+        return None
+    started, last = st.get("started"), st.get("last_window")
+    if not isinstance(started, (int, float)) or not isinstance(last, (int, float)):
+        return False
+    return at <= last <= started
 
 
 def followed_window(st: dict | None) -> bool:

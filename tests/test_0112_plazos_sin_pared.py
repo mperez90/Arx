@@ -53,6 +53,8 @@ REVIEWED = {
         "housekeeping: the record of a window already over is forgotten; nothing is decided with it",
     ("modules/vitals.py", 'now - d["ok_since"] < DETECTOR_OK_S'):
         "strict on purpose: with the wall moved back a detector stays unproven longer, never proven sooner",
+    ("modules/selfprotect.py", "return at <= time.time()"):
+        "strict on purpose: with the wall moved back the refused stop is told, never left out",
 }
 
 
