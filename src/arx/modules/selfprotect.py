@@ -14233,7 +14233,8 @@ class Keeper:
                 self._prudent("unsaved")
                 self._relearn_keys()
                 print(tr("⚠ gate: the gate before could not save the counters of used codes and keys; this one refuses "
-                         "the codes of the window in progress, makes remote channels wait and asks each security key "
+                         "the codes of the window in progress, makes remote channels and those with failed attempts wait "
+                         "and asks each security key "
                          "for the account's code the first time it is used"), flush=True)
         step = max(step, accounts._boot_counter(accounts._now()))
         counters = self.auth.setdefault("counters", {})
@@ -25959,7 +25960,8 @@ def gate_health_findings(st: dict | None) -> list[dict]:
         out.append({"sev": "high", "kind": "self_state_unsaved",
                     "detail": tr("Arx's gate restarted without being able to recover the counters of used codes, of the "
                                  "security keys and the failed attempts (unsaved since {at}): it refuses the codes of the "
-                                 "window in progress, remote channels wait the maximum and each security key needs the "
+                                 "window in progress, remote channels and those with failed attempts wait the maximum "
+                                 "and each security key needs the "
                                  "account's code the first time it is used", at=_at(c.get("since"))),
                     "why": tr("a restart of the gate while it could not write its state: look at the free space where "
                               "Arx keeps its state and at who restarted the gate"),
