@@ -931,8 +931,8 @@ class WhoWroteIt(WithOrigin):
         self.assertTrue(sensors._note_writer(self.audited(pid=5)))
         self.assertTrue(sensors._note_writer(self.audited(at=time.time() - 30)))
         self.assertEqual(authorwatch.poll(), 0)                                  # ya estaba el 77 de hace un momento
-        self.book.clear()
-        self.assertTrue(sensors._note_writer(self.audited(at=time.time() - 30)))
+        self.book.clear()                                                        # más de SAME_LATE_S: también si se lee tarde
+        self.assertTrue(sensors._note_writer(self.audited(at=time.time() - authorwatch.SAME_LATE_S - 30)))
         self.take(an_event(authorwatch.FAN_CLOSE_WRITE, 4000000))
         authorwatch.poll()
         self.assertEqual(len(self.book[self.path]), 2)
