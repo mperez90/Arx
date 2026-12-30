@@ -194,7 +194,7 @@ class WhatStartedBeforeTheIndexWasClosed(unittest.TestCase):
                 mock.patch.object(sdbus, "manager_property", {"InitRDTimestampMonotonic": initrd}.get), \
                 mock.patch.object(runcmd, "tool", lambda name: "/bin/" + name), \
                 mock.patch.object(runcmd, "run", lambda *a, **k: types.SimpleNamespace(stdout=out)):
-            return tpmlock.started_before()
+            return tpmlock.started()[0]
 
     def test_the_first_time(self):
         self.assertEqual(self.said(self.FIRST, 0, 30), ["early.service"])

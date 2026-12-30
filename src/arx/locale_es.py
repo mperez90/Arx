@@ -12272,6 +12272,8 @@ ES = {
         "cada una:  sudo arx account recover <nombre>  (con sus 12 palabras). Si no fue {a}, alguien tiene sus palabras",
     "  code secrets   the TPM does not open their key: nothing is overwritten and no account code can be checked (restart the gate when the TPM is back, or  arx account recover <name>)":
         "  secretos TOTP   el TPM no abre su llave: no se sobrescribe nada y no se puede comprobar ningún código de cuenta (reinicia el gate cuando vuelva el TPM, o  arx account recover <nombre>)",
+    "  code secrets   the gate does not take the ones on this disk, because it could not verify that they are the ones it wrote: no account code can be checked until an account makes its code again with its 12 recovery words:  sudo arx account recover <name>":
+        "  secretos TOTP   el gate no toma los de este disco, porque no pudo comprobar que son los que él escribió: no se puede comprobar ningún código de cuenta hasta que una cuenta vuelva a hacer el suyo con sus 12 palabras:  sudo arx account recover <nombre>",
     " Your account's key is stored so that version can check it.":
         " La clave de tu cuenta queda guardada para que esa versión pueda comprobarla.",
     # 0.1.2 · refactors
@@ -14587,6 +14589,8 @@ ES = {
         'arx-tpm-lock: el TPM no contestó ({e}); el gate de Arx lo vuelve a intentar al arrancar',
     'in this boot something started before Arx read the TPM half of its authorization value, and it did not before: {units}':
         'en este arranque algo arrancó antes de que Arx leyera la mitad de su valor de autorización que guarda el TPM, y antes no lo hacía: {units}',
+    '. Arx could not check whether these are as their package installed them: {units}':
+        '. Arx no ha podido comprobar si estas están como las instaló su paquete: {units}',
     'what runs that early could read it, and self-protection takes from the disk only what does not loosen it. If it is yours (a new disk unlock, an update of the initrd), an account makes it yours by recovering its codes:':
         'lo que corre tan pronto pudo leerla, y la autoprotección toma del disco solo lo que no la afloja. Si es tuyo (un desbloqueo de disco nuevo, una actualización del initrd), una cuenta lo hace suyo recuperando sus códigos:',
     'the gate before this one left the value of the two halves in the kernel set, and this gate came after its {s} s: it was deleted without using it':

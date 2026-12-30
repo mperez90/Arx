@@ -35,7 +35,7 @@ class _Boots(una._Halves, _Gate):
                   mock.patch.object(halfstore, "keep", lambda *a, **k: False),
                   mock.patch.object(tpmlock, "take", lambda: None),
                   mock.patch.object(tpmlock, "present", lambda: False),
-                  mock.patch.object(tpmlock, "started_before", lambda: [])):
+                  mock.patch.object(tpmlock, "started", lambda: ([], []))):
             p.start()
             self.addCleanup(p.stop)
 

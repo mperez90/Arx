@@ -6,7 +6,9 @@ guarda cargada, lo toma, lo pone a ceros y quita el mapa. Sin TPM, o con un TPM 
 """
 from __future__ import annotations
 
+import json
 import os
+import re
 import struct
 import time
 
@@ -475,46 +477,62 @@ def _first_sysinit(seen: list[tuple[int, str]]) -> int | None:
     return min((when for when, unit in seen if unit == "sysinit.target" and when > left), default=None)
 
 
-def started_before() -> list[str] | None:
+# Lo que PID 1 dice antes de que haya diario va al registro del núcleo, sin campos: «Starting NOMBRE - descripción...».
+_SAID = re.compile(r"(?:Starting|Started|Finished|Mounting|Mounted|Listening on|Activating swap|Activated swap) "
+                   r"(\S+\.(?:service|socket|mount|swap))(?: - .*|\.*)")
+
+
+def _record(line: str) -> tuple[int, str, bool] | None:
+    """(cuándo, unidad, si solo está en el registro del núcleo) de un registro del diario; None si no dice ninguna."""
+    try:
+        rec = json.loads(line)
+        if rec.get("_TRANSPORT") == "kernel":
+            said = _SAID.fullmatch(str(rec.get("MESSAGE") or "").strip()) if rec.get("SYSLOG_PID") == "1" else None
+            when = rec.get("_SOURCE_MONOTONIC_TIMESTAMP") or rec.get("__MONOTONIC_TIMESTAMP")
+            return (int(when or 0), said[1], True) if said else None
+        return int(rec.get("__MONOTONIC_TIMESTAMP") or 0), str(rec.get("UNIT") or ""), False
+    except (ValueError, TypeError, AttributeError):
+        return None
+
+
+def started() -> tuple[list[str] | None, list[str]]:
     """Las unidades que empezaron a arrancar en este arranque antes de llegar a sysinit.target (el diario de PID 1,
     initrd incluido), por su nombre; None si arx-tpm-lock no corrió en este arranque o no hay diario. Lo que corre
     antes de que ella cierre el índice pudo leerlo; hasta sysinit.target, y no hasta que ella sale, para que lo que
     arranca a la vez que ella cuente siempre, y no según quién llegue antes. Un dispositivo, un target, una slice o lo que
     solo activa a otra no ejecutan nada: no cuentan (lo que activan sale con su nombre). Tras un soft-reboot el índice
-    sigue cerrado y PID 1 da la hora de la última vez: cuenta lo de antes de la primera, que está en el diario."""
-    import json
+    sigue cerrado y PID 1 da la hora de la última vez: cuenta lo de antes de la primera, que está en el diario.
+    Aparte, las que PID 1 solo dijo en el registro del núcleo, antes de que hubiera diario: cuántas son cambia de un
+    arranque a otro con lo que tarde el diario en estar."""
     import subprocess
 
     from arx import runcmd
     from arx.modules import earlyunits, selfprotect
     if not _mono("ExecMainStartTimestampMonotonic", UNIT):
-        return None
+        return None, []
     again = bool(selfprotect._soft_count())
     cut = _mono("ActiveEnterTimestampMonotonic", "sysinit.target")
     tool = runcmd.tool("journalctl")
     if not cut or not tool:
-        return None
+        return None, []
     try:
         out = runcmd.run([tool, "-b", "-o", "json", "--no-pager", "_PID=1",
-                          *(f"MESSAGE_ID={m}" for m in STARTED_MSGS), "--output-fields=UNIT,__MONOTONIC_TIMESTAMP"],
+                          *(f"MESSAGE_ID={m}" for m in STARTED_MSGS), "+", "_TRANSPORT=kernel", "SYSLOG_IDENTIFIER=systemd",
+                          "--output-fields=UNIT,MESSAGE,SYSLOG_PID,_TRANSPORT,_SOURCE_MONOTONIC_TIMESTAMP,"
+                          "__MONOTONIC_TIMESTAMP"],
                          capture_output=True, text=True, check=False, timeout=20).stdout or ""
     except (OSError, ValueError, subprocess.SubprocessError) as e:
-        vitals.swallowed("tpmlock.started_before", e)
-        return None
-    seen = []
-    for line in out.split("\n"):
-        try:
-            rec = json.loads(line)
-            when, unit = int(rec.get("__MONOTONIC_TIMESTAMP") or 0), str(rec.get("UNIT") or "")
-        except (ValueError, TypeError, AttributeError):
-            continue
-        if unit and when > 0:
-            seen.append((when, unit))
-    if again and not (cut := _first_sysinit(seen)):
-        return None
-    names = {unit[:UNIT_NAME_MAX] for when, unit in seen
-             if when < cut and unit != UNIT and not unit.endswith(earlyunits.QUIET)}
-    return sorted(names)[:BEFORE_MAX]
+        vitals.swallowed("tpmlock.started", e)
+        return None, []
+    seen = [r for r in map(_record, out.split("\n")) if r and r[1] and r[0] > 0]
+    if again and not (cut := _first_sysinit([(when, unit) for when, unit, early in seen if not early])):
+        return None, []
+
+    def names(early: bool) -> set[str]:
+        return {unit[:UNIT_NAME_MAX] for when, unit, e in seen
+                if e is early and when < cut and unit != UNIT and not unit.endswith(earlyunits.QUIET)}
+    told = names(False)
+    return sorted(told)[:BEFORE_MAX], sorted(names(True) - told)[:BEFORE_MAX]
 
 
 def unit_text(exec_start: str) -> str:

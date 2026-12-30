@@ -5241,7 +5241,8 @@ def prepare_gate() -> None:
         _PREPARED["half"] = half_prepare()
         if _PREPARED["half"].get("state") not in ("none", "unused"):
             from arx.modules import tpmlock
-            _PREPARED["boot_before"] = tpmlock.started_before()   # lo que arrancó antes que la lectura temprana
+            # lo que arrancó antes que la lectura temprana, y de eso lo que PID 1 dijo antes de que hubiera diario
+            _PREPARED["boot_before"], _PREPARED["boot_early"] = tpmlock.started()
     if "totp_key" not in _PREPARED:
         _PREPARED["totp_key"] = totp_data_key(create=True)
 
@@ -8155,12 +8156,20 @@ class Keeper:
         before, known = _PREPARED.get("boot_before"), self.auth.get("boot_before")
         if not isinstance(before, list):
             return
+        early_names = _PREPARED.get("boot_early") or []
         if not isinstance(known, list):
             if trusted:   # la primera vez, con un estado que se comprueba: lo de este arranque (_persist_if_changed)
-                self.auth["boot_before"] = before
+                self.auth["boot_before"], self.auth["boot_early"] = sorted({*before, *early_names}), True
             return
+        if early_names and self.auth.get("boot_early") is not True and trusted:
+            # una lista hecha sin mirar el registro del núcleo: lo que solo está ahí entra una vez
+            known = self.auth["boot_before"] = self._boot_before_with(known, early_names)
+            self.auth["boot_early"] = True
+        if self.auth.get("boot_early") is True:
+            before = sorted({*before, *early_names})
         new = set(before) - set(known)
-        if new and (proven := earlyunits.explained(new)):
+        proven, unsure = earlyunits.look(new) if new else (set(), set())
+        if proven:
             # un disco nuevo en fstab, un snap al día, el servicio de un paquete: probado con su fichero, pasa a lo de siempre
             self.auth["boot_before"] = self._boot_before_with(known, sorted(set(before) - (new - proven)))
             new -= proven
@@ -8169,7 +8178,8 @@ class Keeper:
             # algo arrancó antes que la lectura temprana y no arrancaba antes: pudo leer el índice. Crítico, y del disco solo
             # lo que no afloja hasta que una cuenta lo dé por bueno
             self._state_unverified, self._unverified_why = True, "boot_before"
-            early.append({"at": time.time(), "action": "self_boot_before", "units": new[:24]})
+            early.append({"at": time.time(), "action": "self_boot_before", "units": new[:24],
+                          **({"unsure": sorted(unsure)[:24]} if unsure else {})})
 
     @staticmethod
     def _boot_before_with(known: list, cur: list) -> list:
@@ -8396,6 +8406,8 @@ class Keeper:
         bootclock.account(self, sealed_again=True)
         cur = _PREPARED.get("boot_before")
         if isinstance(cur, list) and isinstance(getattr(self, "auth", None), dict):
+            if early_names := _PREPARED.get("boot_early"):
+                cur, self.auth["boot_early"] = sorted({*cur, *early_names}), True
             known = self.auth.get("boot_before") if isinstance(self.auth.get("boot_before"), list) else []
             self.auth["boot_before"] = self._boot_before_with(known, cur)
             if set(cur) - set(known):
@@ -14173,6 +14185,8 @@ class Keeper:
             # lo que arrancó antes que la lectura temprana en los arranques que ya se dieron por buenos (de un estado que
             # se comprueba: una lista más larga taparía lo nuevo)
             self.auth["boot_before"] = [str(u)[:255] for u in d["boot_before"]][:400]
+            if d.get("boot_early") is True:
+                self.auth["boot_early"] = True
         self._half_at_start(early, trusted=not unverifiable, relay=self._set_was_left(d, verdict, unverifiable))
         bootclock.start(self, early, d, trusted=not unverifiable, sealed=verdict == "ok")
         self._state_totp_v = d.get("totp_v") if not unverifiable and isinstance(d, dict) else None
@@ -14551,6 +14565,8 @@ class Keeper:
             if not isinstance(self.auth.get("boot_before"), list):
                 if isinstance(d.get("boot_before"), list):
                     self.auth["boot_before"] = [str(u)[:255] for u in d["boot_before"]][:400]
+                    if d.get("boot_early") is True:
+                        self.auth["boot_early"] = True
                 late: list = []
                 self._boot_before_look(late, trusted=True)
                 bootclock.start(self, late, d, trusted=not self._state_unverified, sealed=verdict == "ok")
@@ -15180,6 +15196,7 @@ class Keeper:
                 **({"kdump": self.auth["kdump"]} if self.auth.get("kdump") else {}),
                 **({"first_counter": self.auth["first_counter"]} if self.auth.get("first_counter") else {}),
                 **({"boot_before": self.auth["boot_before"]} if isinstance(self.auth.get("boot_before"), list) else {}),
+                **({"boot_early": True} if self.auth.get("boot_early") is True else {}),
                 **({"half_map_boot": self.auth["half_map_boot"]} if self.auth.get("half_map_boot") else {}),
                 **bootclock.body(self.auth),
                 # 0.1.2 (gatesign): que tiene las llaves que firman, y sus públicas
@@ -21908,12 +21925,15 @@ def findings(events: list[dict]) -> list[dict]:
             out.append(bootclock.finding(e))
         elif a == "self_boot_before":   # algo nuevo arrancó antes que la lectura temprana de la mitad del TPM
             units = ", ".join(str(u) for u in (e.get("units") or [])[:12]) or "?"
+            unsure = ", ".join(str(u) for u in (e.get("unsure") or [])[:12])
             out.append({"sev": "crit", "kind": "self_tamper", "item": "tpm",
                         "detail": tr("in this boot something started before Arx read the TPM half of its "
                                      "authorization value, and it did not before: {units}", units=units),
                         "why": tr("what runs that early could read it, and self-protection takes from the disk only "
                                   "what does not loosen it. If it is yours (a new disk unlock, an update of the "
-                                  "initrd), an account makes it yours by recovering its codes:") + _recover_all(),
+                                  "initrd), an account makes it yours by recovering its codes:") + _recover_all()
+                        + (tr(". Arx could not check whether these are as their package installed them: {units}",
+                              units=unsure) if unsure else ""),
                         "fp_key": f"self_tamper|boot_before|{int(float(e.get('at') or 0)) // 86400}"})
         elif a == "self_tpm_half_rotated":   # la mitad del TPM, nueva
             out.append({"sev": "info", "kind": "self_tamper", "item": "tpm",
@@ -23423,6 +23443,10 @@ def run(args) -> int:
                 from arx.modules import setrecover
                 print(tr("  code secrets   guarded in the kernel for a gate that is gone and nobody can hand them over: "
                          "no account code can be checked; {way}", way=setrecover.way_out(gst)))
+            elif gst.get("totp_wait") and gst.get("totp_wait_why") in _TOTP_REFUSED:
+                print(tr("  code secrets   the gate does not take the ones on this disk, because it could not verify that "
+                         "they are the ones it wrote: no account code can be checked until an account makes its code "
+                         "again with its 12 recovery words:  sudo arx account recover <name>"))
             elif not st["enabled"]:
                 print(tr("  code secrets   in the gate's file (self-protection is off:  arx protect on)"))
             elif gst.get("totp_wait") and gst.get("totp_wait_why") == "tpm":
@@ -24590,6 +24614,9 @@ def hand_set(path: str, who_fd: int, gate: int, ask=None, extra: dict | None = N
     return got
 
 
+_TOTP_REFUSED = ("unverified", "replaced")
+
+
 def secrets_handover(st: dict) -> list[dict]:
     """En el guardián: el gate espera los secretos (totp_wait). Si es el gate comprobado (único candidato, sin nada
     ajeno en su unidad), se le registra en el conjunto fijado donde está el guardián y se le dice por el socket cuál
@@ -24601,8 +24628,9 @@ def secrets_handover(st: dict) -> list[dict]:
     if why is None:
         _gate_seen["wait_since"].pop(st.get("started"), None)
         return []
-    if now - first < HANDOVER_GRACE_S or _gate_seen.get("wait_told") == st.get("started"):
-        return []
+    if now - first < HANDOVER_GRACE_S or _gate_seen.get("wait_told") == st.get("started") \
+            or st.get("totp_wait_why") in _TOTP_REFUSED:
+        return []   # lo que no tomó del disco ya lo dijo él, con su motivo (Keeper._totp_refuse)
     _gate_seen["wait_told"] = st.get("started")
     if why == "tpm":
         return [{"sev": "high", "kind": "self_tamper",

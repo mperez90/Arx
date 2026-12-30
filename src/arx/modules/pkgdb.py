@@ -440,7 +440,7 @@ def _batches(paths: list[str]) -> Iterable[list[str]]:
         yield batch
 
 
-def _search(paths: list[str], dpkg_host: bool) -> dict[str, list[str]]:
+def _search(paths: list[str], dpkg_host: bool, **once) -> dict[str, list[str]]:
     """{ruta: paquetes que la listan} de las que dpkg conoce, de una llamada por lote. NoAnswer si dpkg no contesta. En un host rpm,
     por el índice de nombres de fichero de rpmdb.sqlite (sin procesos)."""
     if backend() == "rpm":
@@ -451,7 +451,7 @@ def _search(paths: list[str], dpkg_host: bool) -> dict[str, list[str]]:
             raise NoAnswer(str(e)) from e
         return {p: [n] for p, n in got.items() if n}
     if NO_PROCESSES:
-        return _list_owners(paths)
+        return _list_owners(paths, **once)
     here = _search_here(paths) if dpkg_host else None
     if here is not None:
         return here
@@ -492,16 +492,17 @@ def _search_lists(paths: list[str], info_dir: str | None = None) -> dict[str, st
     return {p: pkgs[0] for p, pkgs in _list_owners(paths, info_dir).items()}
 
 
-def _list_owners(paths: list[str], info_dir: str | None = None) -> dict[str, list[str]]:
+def _list_owners(paths: list[str], info_dir: str | None = None, once: bool = False) -> dict[str, list[str]]:
     """{ruta: paquetes que la listan} leyendo las listas de ficheros de dpkg, sin procesos (arx-gate). El paquete, como
     lo dice `dpkg-query -S` («nginx» o «libc6:arm64»). Una lista que no se puede leer es NoAnswer, nunca «de ningún
-    paquete»."""
+    paquete». `once`: una pregunta de quien junta todas las suyas en una (earlyunits), fuera del tope por minuto."""
     info_dir = INFO_DIR if info_dir is None else info_dir
     now = time.monotonic()   # el tope de recorridos, solo para quien no puede lanzar dpkg (arx-gate)
     _list_scans[:] = [t for t in _list_scans if 0 <= now - t < 60]
-    if len(_list_scans) >= LIST_SCANS_PER_MIN:   # muchas rutas nuevas seguidas: no se recorre el disco sin fin
+    if not once and len(_list_scans) >= LIST_SCANS_PER_MIN:   # muchas rutas nuevas seguidas: no se recorre el disco sin fin
         raise NoAnswer("dpkg lists: too many scans this minute")
-    _list_scans.append(now)
+    if not once:
+        _list_scans.append(now)
     return _scan_lists(paths, info_dir)
 
 
@@ -535,10 +536,10 @@ def _scan_lists(paths: list[str], info_dir: str) -> dict[str, list[str]]:
     return found
 
 
-def owners(paths: Iterable[str]) -> dict[str, str | None]:
+def owners(paths: Iterable[str], once: bool = False) -> dict[str, str | None]:
     """{ruta: paquete dueño, o None si no es de ninguno}. Una llamada a dpkg para todas las que no estén ya en
     caché; la caché vale hasta el siguiente cambio de dpkg. NoAnswer si dpkg no contesta (y no se guarda nada
-    de lo que faltó: un «no hay respuesta» no es «no es de ningún paquete»)."""
+    de lo que faltó: un «no hay respuesta» no es «no es de ningún paquete»). `once`: ver _list_owners."""
     global _owner_gen
     result: dict[str, str | None] = {}
     todo: list[str] = []
@@ -572,7 +573,7 @@ def owners(paths: Iterable[str]) -> dict[str, str | None]:
     for r in warm:
         asked[r] = listed(r)
     query = list(dict.fromkeys(n for ns in asked.values() for n, _o, _b in ns))
-    found = _search(query, gen is not None)  # NoAnswer sube: nada se guarda
+    found = _search(query, gen is not None, **({"once": True} if once else {}))  # NoAnswer sube: nada se guarda
     resolved = {p: _pick(ns, found) for p, ns in asked.items()}
     with _lock:
         if gen is not None and _owner_gen == gen:  # nadie rotó la caché a otra generación mientras tanto

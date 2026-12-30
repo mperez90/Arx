@@ -757,8 +757,9 @@ class TheGateNotesWhatStartedBeforeTheEarlyRead(_Gate):
         from arx.modules import selfprotect
         if self.k is not None and not killed:
             self.k.close()
+        early = selfprotect._PREPARED.get("boot_early")   # lo de _early: es de la prueba, no del arranque anterior
         selfprotect._PREPARED.clear()
-        selfprotect._PREPARED.update(half={"state": "ok"}, boot_before=before)
+        selfprotect._PREPARED.update(half={"state": "ok"}, boot_before=before, boot_early=early)
         self.start()
         return [e for e in self.k.events if e["action"] == "self_boot_before"]
 
@@ -778,6 +779,42 @@ class TheGateNotesWhatStartedBeforeTheEarlyRead(_Gate):
         self.assertTrue(self.start_with(["cryptsetup.target", "systemd-udevd.service", "lee-pronto.service"]),
                         "hasta que una cuenta lo dé por bueno, cada arranque")
 
+    def _early(self, names):
+        from unittest import mock
+        from arx.modules import selfprotect
+        return mock.patch.dict(selfprotect._PREPARED, {"boot_early": names})
+
+    def test_what_only_the_kernel_log_has_comes_and_goes_without_a_word(self):
+        """Lo que PID 1 dijo antes de que hubiera diario cambia de un arranque a otro."""
+        with self._early(["sys-kernel-debug.mount"]):
+            self.assertEqual(self.start_with(["a.service"]), [])
+        with self._early([]):
+            self.assertEqual(self.start_with(["a.service", "sys-kernel-debug.mount"]), [])
+        with self._early(["a.service", "x.service"]):
+            self.assertEqual([e["units"] for e in self.start_with(["sys-kernel-debug.mount"])], [["x.service"]])
+
+    def test_a_list_made_without_the_kernel_log_takes_it_once(self):
+        with self._early([]):
+            self.start_with(["a.service"])
+            self.k.auth.pop("boot_early")
+            self.assertTrue(self.k._persist_auth())
+            self.assertEqual([e["units"] for e in self.start_with(["a.service", "b.service"])], [["b.service"]])
+        self.k._state_unverified = False
+        self.start_with(["a.service"])
+        with self._early(["c.mount"]):
+            self.assertEqual(self.start_with(["a.service"]), [])
+            self.assertIs(self.k.auth["boot_early"], True)
+        with self._early(["c.mount", "d.mount"]):
+            self.assertEqual([e["units"] for e in self.start_with(["a.service"])], [["d.mount"]])
+
+    def test_what_could_not_be_checked_is_said_apart(self):
+        from unittest import mock
+        from arx.modules import earlyunits
+        self.start_with(["a.service"])
+        with mock.patch.object(earlyunits, "look", lambda units: (set(), {"n.service"})):
+            ev, = self.start_with(["a.service", "m.service", "n.service"])
+        self.assertEqual((ev["units"], ev["unsure"]), (["m.service", "n.service"], ["n.service"]))
+
     def test_a_new_unit_that_explains_itself_becomes_the_usual_without_a_word(self):
         """Un disco nuevo, un snap al día o el servicio de un paquete: ni aviso ni nada que rehacer, y queda como lo de siempre."""
         from unittest import mock
@@ -785,10 +822,10 @@ class TheGateNotesWhatStartedBeforeTheEarlyRead(_Gate):
         self.start_with(["a.service"])
         asked = []
 
-        def explained(units):
+        def look(units):
             asked.append(sorted(units))
-            return set(units) & {"systemd-fsck@dev-sdb1.service"}
-        with mock.patch.object(earlyunits, "explained", explained):
+            return set(units) & {"systemd-fsck@dev-sdb1.service"}, set()
+        with mock.patch.object(earlyunits, "look", look):
             now = ["a.service", "systemd-fsck@dev-sdb1.service"]
             self.assertEqual(self.start_with(now), [])
             self.assertFalse(self.k._state_unverified)
@@ -991,7 +1028,24 @@ class WhatStartedBeforeSysinit(unittest.TestCase):
                 x if isinstance(x, str) else json.dumps(x) for x in journal), stderr="")
         with mock.patch.object(sdbus, "show", lambda unit, props: None), mock.patch.object(service, "systemctl", show), \
                 mock.patch.object(runcmd, "tool", lambda n: "/bin/" + n), mock.patch.object(runcmd, "run", run):
-            return tpmlock.started_before()
+            got, self.early = tpmlock.started()
+            return got
+
+    def test_what_it_only_said_to_the_kernel_log(self):
+        from arx.modules import tpmlock
+
+        def said(text, at="50", pid="1", **more):
+            return {"_TRANSPORT": "kernel", "SYSLOG_IDENTIFIER": "systemd", "SYSLOG_PID": pid, "MESSAGE": text,
+                    "_SOURCE_MONOTONIC_TIMESTAMP": at, "__MONOTONIC_TIMESTAMP": "1900", **more}
+        got = self.run_with({("ExecMainStartTimestampMonotonic", tpmlock.UNIT): 900,
+                             ("ActiveEnterTimestampMonotonic", "sysinit.target"): 2000},
+                            [{"UNIT": "a.service", "__MONOTONIC_TIMESTAMP": "100"},
+                             said("Mounting sys-kernel-debug.mount - Kernel Debug File System..."),
+                             said("Starting b.service..."), said("Listening on c.socket - C socket."),
+                             said("Started a.service - A."), said("Started d.path - D."), said("Reached target e.target."),
+                             said("Starting Load Kernel Modules..."), said("Starting f.service - F...", at="2001"),
+                             said("Starting g.service - G...", pid="77"), said("Starting b.service", MESSAGE=[1, 2])])
+        self.assertEqual((got, self.early), (["a.service"], ["b.service", "c.socket", "sys-kernel-debug.mount"]))
 
     def test_up_to_sysinit_without_itself(self):
         from arx.modules import tpmlock
@@ -1019,7 +1073,7 @@ class WhatStartedBeforeSysinit(unittest.TestCase):
             with self.subTest(state=state), mock.patch.dict(selfprotect._PREPARED, {}, clear=True), \
                     mock.patch.object(selfprotect, "half_prepare", lambda s=state: {"state": s}), \
                     mock.patch.object(selfprotect, "totp_data_key", lambda create=False: None), \
-                    mock.patch.object(tpmlock, "started_before", lambda: ["x.service"]):
+                    mock.patch.object(tpmlock, "started", lambda: (["x.service"], ["y.mount"])):
                 selfprotect.prepare_gate()
                 self.assertEqual(selfprotect._PREPARED.get("boot_before"), want)
 

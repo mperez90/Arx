@@ -26,11 +26,20 @@ class _Host(unittest.TestCase):
         self.addCleanup(self.sbin.cleanup)
         for p in (mock.patch.object(earlyunits, "HELPERS", (self.sbin.name,)),
                   mock.patch.object(earlyunits, "_bytes", lambda path, limit: self.files.get(path)),
-                  mock.patch.object(earlyunits, "_packaged_now", lambda path: path in self.packaged),
+                  mock.patch.object(pkgdb, "owners", self.owners),
+                  mock.patch.object(earlyunits, "_as_installed", self.as_installed),
+                  mock.patch.object(earlyunits, "RETRY_WAITS", ()),
                   mock.patch.object(sdbus, "show_many", lambda units, props: {u: self.loaded.get(u, {}) for u in units}),
                   mock.patch.object(service, "sealed_units", lambda: {})):
             p.start()
             self.addCleanup(p.stop)
+
+    def owners(self, paths, once=False):
+        self.asked = [*getattr(self, "asked", []), (sorted(paths), once)]
+        return dict.fromkeys(paths, "pkg")
+
+    def as_installed(self, real, pkg):
+        return pkg == "pkg" and real in {os.path.realpath(p) for p in self.packaged}
 
     def unit(self, name, path, text="", drops=(), packaged=False, **props):
         self.files[path] = text.encode()
@@ -47,10 +56,10 @@ class _Host(unittest.TestCase):
             self.packaged.add(path)
 
     def ok(self, *names):
-        self.assertEqual(earlyunits.explained(names), set(names))
+        self.assertEqual(earlyunits.look(names), (set(names), set()))
 
     def no(self, *names):
-        self.assertEqual(earlyunits.explained(names), set())
+        self.assertEqual(earlyunits.look(names), (set(), set()))
 
 
 class ServicesOfAPackage(_Host):
@@ -233,7 +242,7 @@ class NothingToAsk(_Host):
     def test_systemd_does_not_answer(self):
         name = self.unit("p.service", LIB + "p.service", packaged=True)
         with mock.patch.object(sdbus, "show_many", lambda units, props: None):
-            self.no(name)
+            self.assertEqual(earlyunits.look([name]), (set(), {name}))
         self.ok(name)
 
     def test_one_that_cannot_be_looked_at_does_not_stop_the_others(self):
@@ -246,7 +255,7 @@ class NothingToAsk(_Host):
                 raise RuntimeError("x")
             return real(unit, got, seen)
         with mock.patch.object(earlyunits, "_explained", look):
-            self.assertEqual(earlyunits.explained(["p.service", "q.service"]), {"p.service"})
+            self.assertEqual(earlyunits.look(["p.service", "q.service"])[0], {"p.service"})
 
     def test_an_arx_unit_as_arx_wrote_it(self):
         name = self.unit("arx-nueva.service", ETC + "arx-nueva.service", "[Service]\nExecStart=/x\n")
@@ -256,6 +265,42 @@ class NothingToAsk(_Host):
                 self.ok(name)
             with mock.patch.object(service, "sealed_units", lambda: {ETC + name: "def"}):
                 self.no(name)
+
+
+class AskedTogether(_Host):
+    """El gate arranca: la base de paquetes puede tardar en contestar, y cada pregunta la recorre entera."""
+
+    def setUp(self):
+        super().setUp()
+        self.names = [self.unit(f"u{n}.service", f"/usr/lib/systemd/system/u{n}.service", packaged=True) for n in range(9)]
+
+    def test_all_of_them_in_one_question(self):
+        self.assertEqual(earlyunits.look(self.names), (set(self.names), set()))
+        self.assertEqual([(len(paths), once) for paths, once in self.asked], [(9, True)])
+
+    def _late(self, fails):
+        left = [fails]
+
+        def owners(paths, once=False):
+            left[0] -= 1
+            if left[0] >= 0:
+                raise pkgdb.NoAnswer("busy")
+            return dict.fromkeys(paths, "pkg")
+        return owners
+
+    def test_what_had_no_answer_is_asked_again(self):
+        with mock.patch.object(pkgdb, "owners", self._late(2)), mock.patch.object(earlyunits, "RETRY_WAITS", (0, 0, 0)):
+            self.assertEqual(earlyunits.look(self.names), (set(self.names), set()))
+
+    def test_without_an_answer_it_is_not_proven_and_it_is_told(self):
+        with mock.patch.object(pkgdb, "owners", self._late(9)), mock.patch.object(earlyunits, "RETRY_WAITS", (0, 0)):
+            self.assertEqual(earlyunits.look(self.names), (set(), set(self.names)))
+        with mock.patch.object(earlyunits, "_as_installed", lambda real, pkg: None):
+            self.assertEqual(earlyunits.look(self.names), (set(), set(self.names)))
+
+    def test_what_is_not_as_installed_is_not_a_doubt(self):
+        self.packaged.discard("/usr/lib/systemd/system/u3.service")
+        self.assertEqual(earlyunits.look(self.names), (set(self.names) - {"u3.service"}, set()))
 
 
 class AsThePackageInstalledIt(unittest.TestCase):
@@ -268,14 +313,14 @@ class AsThePackageInstalledIt(unittest.TestCase):
                 f.write(b"[Unit]\n")
             good = {("md5", hashlib.md5(b"[Unit]\n", usedforsecurity=False).hexdigest())}
 
-            def silent(p):
+            def silent(p, k):
                 raise pkgdb.NoAnswer("x")
-            for owner, want, answer in ((lambda p: "pkg", good, True), (lambda p: "pkg", {("md5", "0" * 32)}, False),
-                                        (lambda p: "pkg", None, False), (lambda p: None, good, False), (silent, good, False)):
-                with self.subTest(want=want, answer=answer), mock.patch.object(pkgdb, "owner", owner), \
-                        mock.patch.object(pkgdb, "backend", lambda: "dpkg"), \
-                        mock.patch.object(provenance, "expected_digests", lambda p, k, w=want: w):
-                    self.assertIs(earlyunits._packaged_now(path), answer)
+            for pkg, want, answer in (("pkg", good, True), ("pkg", {("md5", "0" * 32)}, False),
+                                      ("pkg", None, False), (None, good, False), ("pkg", silent, None)):
+                with self.subTest(want=want, answer=answer), mock.patch.object(pkgdb, "backend", lambda: "dpkg"), \
+                        mock.patch.object(provenance, "expected_digests",
+                                          want if callable(want) else lambda p, k, w=want: w):
+                    self.assertIs(earlyunits._as_installed(path, pkg), answer)
 
     def test_a_pipe_in_its_place_does_not_stop_the_gate(self):
         with tempfile.TemporaryDirectory() as d:

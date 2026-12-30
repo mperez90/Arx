@@ -970,6 +970,28 @@ class C0d_ASealedFileThatDoesNotOpenIsNeverOverwritten(_Held):
         self.assertEqual(f[0]["sev"], "crit")
         self.assertIn("TPM", f[0]["detail"])
 
+    def test_what_the_gate_refused_is_told_once_by_the_gate(self):
+        """Lo que no tomó del disco lo dice el gate con su motivo: del conjunto no se dice nada, que no es la causa."""
+        for n, why in enumerate((None, "kernel", "replaced", "unverified")):
+            st = {"started": 40.0 + n, "totp_wait": True, "totp_wait_why": why}
+            with self.subTest(why=why), mock.patch.object(selfprotect, "_try_handover", lambda st: "no-set"):
+                self.assertEqual(selfprotect.secrets_handover(st), [])
+                with mock.patch.object(selfprotect.time, "monotonic", lambda: 1e12):
+                    self.assertEqual(len(selfprotect.secrets_handover(st)), 0 if why in ("replaced", "unverified") else 1)
+
+    def test_the_status_says_which_wait_it_is(self):
+        import contextlib
+        import io
+        import types
+        for why, said in (("replaced", True), ("unverified", True), ("kernel", False)):
+            st, buf = {"ok": True, "totp_held": True, "totp_wait": True, "totp_wait_why": why}, io.StringIO()
+            with self.subTest(why=why), contextlib.redirect_stdout(buf), \
+                    mock.patch.object(selfprotect, "orphaned_seen", lambda st: False), \
+                    mock.patch.object(selfprotect, "ask_gate", lambda req, **kw: st):
+                selfprotect.run(types.SimpleNamespace(protect_cmd="status"))
+            self.assertEqual("el gate no toma los de este disco" in buf.getvalue(), said)
+            self.assertEqual("sudo arx account recover <nombre>" in buf.getvalue(), said)
+
 
 @_fakeproc.isolated
 class C0d_ASeedRecoveryIsTheWayOutWithoutARestart(_Held):
