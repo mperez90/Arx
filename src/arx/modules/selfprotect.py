@@ -13645,6 +13645,10 @@ class Keeper:
             reply = self._guard_says(req)
         elif op == "tpm_check":   # gatepin: `arx protect tpm-sync`, al terminar dpkg: lo de ahora, juzgado ahora
             reply = {"ok": True, "tpm": self._tpm_check()}
+        elif op == "accounts_told" and is_service(pid):   # 0.1.3: quién administra, al abrirse una sesión; nada más
+            if (accounts := getattr(self, "accounts", None)) is not None:
+                accounts.tell(req.get("admins"), req.get("nonadmins"))
+            reply = {"ok": True}
         elif op == "kcover_state" and is_service(pid):   # 0.1.2: solo el guardián verificado (N4 y gatefix 2), no sus hijos
             self.set_kernel_state(req.get("sessions"), req.get("marked"), req.get("fcaps"), req.get("admins"),
                                   req.get("nonadmins"), req.get("zfs"), exempt=req.get("exempt"),

@@ -1313,7 +1313,7 @@ class TheCalmOfTheGate(Tmp):
         for op in gatecalm.ONLY_ASKS:
             self.calm.note(op)
         self.assertTrue(self.turn())
-        for op in ("kcover_state", "guard_says", "units_told", "accounts_followed", "returned_seen", "unlock"):
+        for op in ("kcover_state", "accounts_told", "guard_says", "units_told", "accounts_followed", "returned_seen", "unlock"):
             self.calm.note(op)
             self.assertFalse(self.turn(), op)
             self.assertTrue(self.turn(), op)

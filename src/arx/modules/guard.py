@@ -3953,6 +3953,8 @@ def run(once: bool = False, interval: int = 30, chat: bool = False, enforce: boo
         from arx.modules import auditwake   # W12: SUID/SGID, ptrace y lecturas negadas, cuando auditd las escribe
         print(tr("  auditd (SUID/SGID, ptrace, denied reads): {mode}", mode=tr("seen as auditd writes them")
                  if _quietly(lambda: auditwake.start(_wakeup), False) else tr("each sweep")))
+        from arx.modules import kcover   # 0.1.3: quién administra, al abrirse cada sesión
+        _quietly(kcover.sessions_start, None)
         # M5.4b: un `journalctl -f`, no uno por barrido (con un apagado sin terminar, no: tiene abierto el diario)
         following = False if resting else _quietly(sensors.follow_start, False)
         print(tr("  SSH log: {mode}", mode=tr("followed live (journal)") if following else tr("read each sweep")))

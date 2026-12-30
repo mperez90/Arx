@@ -33,11 +33,12 @@ import os
 import platform
 import re
 import struct
+import threading
 import time
 
 from arx import config
 from arx.i18n import tr
-from arx.modules import statsig
+from arx.modules import statsig, vitals
 from arx.textio import textlines
 
 AUDIT_PROCMEM, AUDIT_USERNS = "arx_procmem", "arx_userns"
@@ -210,6 +211,8 @@ def _bpf_now() -> list[dict]:
 
 # ── quién administra ─────────────────────────────────────────────────────────
 _accounts: list = []
+_accounts_lock = threading.Lock()   # el barrido y el hilo de las sesiones deciden con las mismas cuentas
+SESSIONS_WAIT_S = 60.0              # sin sesiones nuevas, cada cuánto se comprueba que se sigue vigilando
 
 
 def _admins(now: float, proc: str = "/proc") -> set[int] | None:
@@ -217,10 +220,6 @@ def _admins(now: float, proc: str = "/proc") -> set[int] | None:
     (user-<uid>.slice) y cada loginuid de los procesos vivos; se repite al cambiar passwd, group, sudoers, doas.conf o
     pam_wheel, sin caché por tiempo. A privwatch van los que administran y, aparte, los comprobados que no (lo
     desconocido no decide nada)."""
-    from arx.modules import kguard, privwatch
-    if not _accounts:
-        _accounts.append(kguard.Accounts())
-    acc = _accounts[0]
     loginuids = set()
     try:
         for pid in os.listdir(proc):
@@ -230,11 +229,76 @@ def _admins(now: float, proc: str = "/proc") -> set[int] | None:
                     loginuids.add(int(v))
     except OSError:
         pass
-    admins_, nonadmins, _changed = acc.refresh(extra=loginuids)
-    uids = set(admins_) | {0}
-    privwatch.set_admins(uids, nonadmins=nonadmins)
-    _state.update(admins=uids, nonadmins=set(nonadmins), admins_at=now)
+    return _decide_accounts(loginuids, now)
+
+
+def _decide_accounts(extra: set[int], now: float, again: bool = False) -> set[int]:
+    """Decide las cuentas de las sesiones y las de `extra`. Con `again`, las de `extra` se vuelven a mirar aunque se haya
+    preguntado por ellas hace un momento (ya hay respuesta guardada)."""
+    from arx.modules import kguard, privwatch
+    with _accounts_lock:
+        if not _accounts:
+            _accounts.append(kguard.Accounts())
+        acc = _accounts[0]
+        if again:
+            for uid in extra:
+                acc.__dict__.get("asked", {}).pop(uid, None)
+        admins_, nonadmins, _changed = acc.refresh(extra=extra)
+        uids = set(admins_) | {0}
+        privwatch.set_admins(uids, nonadmins=nonadmins)
+        _state.update(admins=uids, nonadmins=set(nonadmins), admins_at=now)
     return uids
+
+
+def _who_administers() -> dict:
+    """Quién administra y quién no, como se le dice al gate. {} si no se ha calculado todavía: el gate no confunde «aún no se
+    sabe» con «nadie»."""
+    from arx.modules import kguard
+    admins_ = _state.get("admins")
+    if admins_ is None:
+        return {}
+    return {"admins": sorted(u for u in admins_ if u != 0)[:kguard.MAX_ADMINS],
+            "nonadmins": sorted(_state.get("nonadmins") or ())[:kguard.MAX_ADMINS]}
+
+
+def session_opened(fresh: set[int]) -> bool:
+    """0.1.3: de cada cuenta que abre sesión y de la que aún no se sabe si administra, se pregunta en el acto (también a sudo,
+    que el gate no lanza) y se le dice al gate, sin esperar al barrido. ¿Se le dijo algo?"""
+    from arx.modules import kguard, selfprotect
+    told = _state.get("admins") or set(), _state.get("nonadmins") or set()
+    new = {u for u in fresh if u and not any(u in t for t in told)}
+    # fuera del cerrojo: un directorio de cuentas que tarda en contestar no para el barrido
+    answered = {u for u in new if kguard._account_is_admin(u, block=True) is not None}
+    if not answered or _state.get("admins") is None:   # sin el primer barrido, lo manda él, entero
+        return False
+    _decide_accounts(answered, time.monotonic(), again=True)
+    return selfprotect.ask_gate({"op": "accounts_told", **_who_administers()}, timeout=1.0) is not None
+
+
+def _sessions_loop() -> None:
+    from arx.modules import kguard
+    watch = kguard.SliceWatch()
+    try:
+        while watch.fd >= 0:
+            fresh = watch.wait(SESSIONS_WAIT_S)
+            watch.changed()   # vuelve a poner la vigilancia que haya caído con su carpeta
+            if fresh:
+                session_opened(fresh)
+    finally:
+        watch.close()
+
+
+def _sessions_forever() -> None:
+    while True:
+        try:
+            _sessions_loop()
+        except Exception as err:  # noqa: BLE001 - se cuenta, y se vuelve a vigilar
+            vitals.swallowed("kcover._sessions_forever", err)
+        time.sleep(SESSIONS_WAIT_S)   # sin carpetas que vigilar todavía, o tras un error
+
+
+def sessions_start() -> None:
+    threading.Thread(target=_sessions_forever, name="arx-sessions", daemon=True).start()
 
 
 SHIELD_EVERY_S = 300
@@ -415,10 +479,7 @@ def _send_state(now: float) -> None:
           "privileged": _quiet(privcontent.refs, []),
           "exempt": dict(_state.get("exempt") or {}), "suid_pairs": list(_state.get("suid_pairs") or []),
           "powers": _state.get("powers")}
-    admins_ = _state.get("admins")
-    if admins_ is not None:   # sin calcular todavía, nada: el gate no confunde «aún no se sabe» con «nadie»
-        st["admins"] = sorted(u for u in admins_ if u != 0)[:kguard.MAX_ADMINS]
-        st["nonadmins"] = sorted(_state.get("nonadmins") or ())[:kguard.MAX_ADMINS]
+    st.update(_who_administers())
     # gatefix3: los discos de los pools de ZFS (`zpool status`, que el gate no puede lanzar), para que el gate los
     # cuente entre los montados que nadie escribe en crudo
     st["zfs"] = _quiet(lambda: kguard._zfs_devices() if snapkeep.held.zfs() or kguard.zfs_mounted() else [], [])
