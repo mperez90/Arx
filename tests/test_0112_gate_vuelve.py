@@ -371,6 +371,12 @@ class FakeSet:
     def prog_drop(self, kind, aux, aid):
         self.p.pop((kind, aux, aid), None)
 
+    def vacate(self, entry):
+        return True
+
+    def close(self):
+        pass
+
 
 class WhatTheKernelFailedWithIsSealed(unittest.TestCase):
     def setUp(self):
@@ -937,6 +943,45 @@ class RestartingTheGateWithTheWindowSaysNothingFalse(unittest.TestCase):
         k3.sec = sec
         k3._window_from_set()
         self.assertEqual(k3.last_window, k2.started)
+
+    def test_one_that_stops_with_it_open_says_so_to_the_next(self):
+        sec = FakeSet()
+        k = selfprotect.Keeper({})
+        k.sec, k.started = sec, time.time() - 300
+        with mock.patch.object(k, "_valuable_windows", lambda: None):
+            k._unlock_until(time.time() + 600, None, "word")
+        with mock.patch.object(k, "_leave_to_guard", lambda sec: None, create=True):
+            k._leave_held(sec, "window")
+        k2 = selfprotect.Keeper({})
+        self.assertIsNone(k2._window_left_said())            # sin su conjunto aún no lo sabe
+        k2.sec = sec
+        k2._window_from_set()
+        self.assertEqual(k2._window_left_said(), k.started)
+        k2._window_from_set()                                # leído una vez: lo de después es suyo
+        self.assertEqual(k2._window_left_said(), k.started)
+        k3 = selfprotect.Keeper({})
+        k3.sec = sec
+        k3._window_from_set()                                # el segundo no se paró con ella: no lo dice
+        self.assertEqual(k3._window_left_said(), 0.0)
+
+    def test_no_other_way_of_leaving_says_it(self):
+        for reason in (None, "package", "soft-reboot"):
+            sec = FakeSet()
+            k = selfprotect.Keeper({})
+            k.sec = sec
+            with mock.patch.object(k, "_valuable_windows", lambda: None):
+                k._unlock_until(time.time() + 600, None, "word")
+            with mock.patch.object(k, "_leave_to_guard", lambda sec: None, create=True):
+                k._leave_held(sec, reason)
+            k2 = selfprotect.Keeper({})
+            k2.sec = sec
+            k2._window_from_set()
+            self.assertEqual(k2._window_left_said(), 0.0, reason)
+
+    def test_without_a_set_nobody_said_it(self):
+        k = selfprotect.Keeper({})
+        k.started -= k.WINDOW_KNOWN_S + 1
+        self.assertEqual(k._window_left_said(), 0.0)
 
     def test_one_that_was_already_over_keeps_its_end(self):
         sec = FakeSet()

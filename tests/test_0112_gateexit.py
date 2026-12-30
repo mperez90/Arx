@@ -161,6 +161,61 @@ class Journal(unittest.TestCase):
         self.assertEqual(says({"program": old, **on}, {"program": new, **on}, [exited(T + 90)]), [("crit", "gate_signal")])
         self.assertEqual(says({"program": old, **on}, {"program": new, "accounts": "b", **on})[0][0], "crit")
 
+    def test_one_that_stopped_within_the_window_of_an_account(self):
+        me, clock = ["a" * 64, "1"], [1000.0]
+        seen = {"started": T, "accounts": "a", "tainted": False, "down": False, "mine": me, "program": me, "loaded": True}
+
+        def says(**now):
+            return [(f["sev"], *f["fp_key"].split("|")[1:]) for f in selfprotect.gate_restart_findings(
+                {"started": T + 100, "accounts": "a", "program": me, "loaded": True, **now})]
+        within, restarted = [("info", "gate_relieved", str(T + 100))], [("high", "gate_restart", str(T + 100))]
+        for script in (
+                [({"window_left": T}, within), ({"window_left": T}, [])],
+                [({"window_left": 0.0}, restarted), ({"window_left": 0.0}, [])],
+                [({"window_left": T - 50}, restarted)],                                 # lo dijo otro, no el que se paró
+                [({"window_left": T, "program": ["b" * 64, "1"]}, restarted)],            # vuelve con otro programa
+                [({}, restarted)],                                                        # un gate que no lo dice
+                [({"window_left": None}, []), ({"window_left": None}, []), ({"window_left": T}, within), ({"window_left": T}, [])],
+                [({"window_left": None}, []), ({"window_left": 0.0}, restarted)],
+                [({"window_left": None}, []), (1000, None), ({"window_left": None}, restarted), ({"window_left": None}, [])],
+                [({"window_left": None}, []), ({"started": T + 200, "window_left": 0.0},   # otra vez, antes de saberse
+                                               [*restarted, ("high", "gate_restart", str(T + 200))])]):
+            self.lines = []
+            with mock.patch.dict(selfprotect._gate_seen, seen, clear=True), \
+                    mock.patch.object(selfprotect, "_save_seen", lambda: None), \
+                    mock.patch.object(selfprotect.time, "monotonic", lambda: clock[0]), \
+                    mock.patch.object(selfprotect, "_tell_distrust", lambda st: None):
+                for now, want in script:
+                    if want is None:
+                        clock[0] += now
+                    else:
+                        self.assertEqual(says(**now), want, script)
+
+    def test_a_return_still_to_be_told_outlives_the_guardian(self):
+        me, answer = ["a" * 64, "1"], {}
+
+        def says(**now):
+            answer.clear()
+            answer.update({"started": T + 100, "accounts": "a", "program": me, "loaded": True, **now})
+            return [(f["sev"], f["fp_key"].split("|")[1]) for f in selfprotect.gate_restart_findings(dict(answer))]
+        for now, want in (({"window_left": T}, ("info", "gate_relieved")), ({"window_left": 0.0}, ("high", "gate_restart")),
+                          ({"started": T + 200, "window_left": T + 100}, ("high", "gate_restart"))):
+            self.lines = []
+            with mock.patch.dict(selfprotect._gate_seen, {"started": T, "accounts": "a", "tainted": False, "down": False,
+                                                          "mine": me, "program": me, "loaded": True}, clear=True), \
+                    mock.patch.object(selfprotect, "_program_id", lambda: me), \
+                    mock.patch.object(selfprotect, "_boot_id", lambda: "b"), \
+                    mock.patch.object(selfprotect, "_tell_distrust", lambda st: None):
+                selfprotect._save_seen()
+                self.assertEqual(says(window_left=None), [])
+                selfprotect._gate_seen.clear()                      # otro guardián, sin haberlo contado el de antes
+                self.assertEqual(says(window_left=None), [])
+                selfprotect._gate_seen.clear()
+                self.assertEqual(says(**now), [want], now)
+                self.assertEqual(says(**now), [])
+                selfprotect._gate_seen.clear()                      # y una vez contado, contado está
+                self.assertEqual(says(**now), [], now)
+
     def test_what_the_kernel_stopped_is_kept(self):
         base = {"action": "self_denied", "at": T, "comm": "sh", "exe": None, "uid": 0, "n": 1}
         selfprotect.findings([{**base, "sender": 7, "sig": 9, "target": 5}, {**base, "sender": 8, "sig": 242, "target": 1 << 32},

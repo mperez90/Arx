@@ -6059,6 +6059,9 @@ class Keeper:
         # (window_return_event), y la de su conjunto al tenerlo (_window_from_set)
         # nunca después de este arranque: la ventana no sigue en el gate nuevo, se acabó con el que se paró
         self.last_window = min(float(_window_back.get("until") or 0.0), self.started)
+        # el arranque del gate que se paró con la ventana de una cuenta y dejó el conjunto que este ha tomado (0.0: ninguno;
+        # None: aún no lo ha leído)
+        self.window_left: float | None = None
         self.shutdown = False                  # un apagado de verdad en curso (comprobado aquí)
         self.shutdown_power = False            # el guardián se va por ese apagado: systemd puede con él hasta que salga
         self.shutdown_at: float | None = None  # cuándo empezó (reloj monotónico)
@@ -7220,15 +7223,17 @@ class Keeper:
         if getattr(self.sec, "anchor_put", None) is not None:
             self.__dict__["_places_due"] = not republish_places(self._anchor_places)
 
-    def _window_to_set(self) -> None:
+    def _window_to_set(self, leaving: bool = False, sec=None) -> None:
         """gate-vuelve: la última ventana, en el conjunto (solo la escribe el gate registrado): un gate que vuelve sabe que
-        el drop-in lo quitó ella."""
+        el drop-in lo quitó ella. Con `leaving`, este gate se para con ella abierta: con su arranque, que es lo que el
+        guardián conoce de él (gate_restart_findings)."""
         from arx.modules import bpflsm
-        put = getattr(self.sec, "anchor_put", None) if getattr(self, "sec", None) is not None else None
+        put = getattr(sec if sec is not None else getattr(self, "sec", None), "anchor_put", None)
         if put is None or not self.last_window:
             return
         with contextlib.suppress(OSError):
-            put(bpflsm.ANCHOR_WINDOW, 0, 0, float(self.last_window), bytes(32), only=True)
+            put(bpflsm.ANCHOR_WINDOW, 0, 0, float(self.last_window),
+                struct.pack("<d24x", float(self.started) if leaving else 0.0), only=True)
 
     def _window_from_set(self) -> None:
         from arx.modules import bpflsm
@@ -7237,14 +7242,30 @@ class Keeper:
         try:
             have = anchors() if anchors is not None else {}
         except OSError:
+            self._window_left_was(b"")
             return
-        ats = [at for (kind, _a, _i), (at, _d) in (have.items() if isinstance(have, dict) else [])
-               if kind == bpflsm.ANCHOR_WINDOW]
+        kept = [v for (kind, _a, _i), v in (have.items() if isinstance(have, dict) else []) if kind == bpflsm.ANCHOR_WINDOW]
+        ats = [at for at, _d in kept]
+        self._window_left_was(kept[0][1] if len(kept) == 1 else b"")
         # la que seguía abierta se acabó con el gate que se paró: cuenta hasta el arranque de este, y así queda apuntada
         if ats and max(ats) > self.last_window:
             self.last_window = max(self.last_window, min(float(max(ats)), self.started))
             if max(ats) > self.last_window:
                 self._window_to_set()
+
+    def _window_left_was(self, digest: bytes) -> None:
+        """Lo que el gate anterior dejó dicho al irse, leído una vez: lo que este escriba después es suyo."""
+        if getattr(self, "window_left", None) is None:
+            at = struct.unpack_from("<d", digest)[0] if len(digest) == 32 else 0.0
+            self.window_left = at if 0.0 < at < float("inf") else 0.0
+
+    def _window_left_said(self) -> float | None:
+        """Para el guardián: el arranque del gate que se paró con la ventana de una cuenta; 0.0, ninguno; None, aún no se
+        sabe (este acaba de arrancar y no tiene su conjunto)."""
+        left = getattr(self, "window_left", None)
+        if left is None and time.time() - float(getattr(self, "started", 0.0) or 0.0) >= self.WINDOW_KNOWN_S:
+            return 0.0
+        return left
 
     WINDOW_KNOWN_S = 60.0   # un gate recién arrancado, sin su conjunto aún, tanto como esto: «aún no lo sé»
 
@@ -8613,9 +8634,18 @@ class Keeper:
             sec, self.sec = self.sec, None
             self._leave_held(sec, why)
 
+    def _say_window_left(self, sec) -> None:
+        """Se va con la ventana de una cuenta: dicho en su conjunto, aún registrado en él, para el gate que lo tome."""
+        try:
+            self._window_to_set(leaving=True, sec=sec)
+        except Exception as _err:  # noqa: BLE001 - sin poder decirlo se va igual, y el guardián avisa del reinicio
+            vitals.swallowed("selfprotect.Keeper._say_window_left", _err)
+
     def _leave_held(self, sec, reason: str | None) -> None:
         doing = tr("leave it to the guardian")
         try:
+            if reason == "window":
+                self._say_window_left(sec)
             if reason in TREE_PERMITTED_EXITS:
                 # los árboles de Arx: una salida con permiso (la protección apagada, quitar Arx con permiso, la ventana de una cuenta, la
                 # transacción del paquete): los programas de los árboles abren en el acto. Una caída no pasa por aquí
@@ -13609,7 +13639,7 @@ class Keeper:
                      # None: aún comprueba lo que tiene avalado (la foto provisional)
                      "off_vouched": None if "config" in (getattr(self, "_strict_files", None) or {}) else self.off_vouched(),
                      # gate-vuelve: la ventana de un gate anterior se sabe al tener su conjunto (_window_from_set)
-                     "window_known": self._window_known(),
+                     "window_known": self._window_known(), "window_left": self._window_left_said(),
                      "unit_limits": dict(self.auth.get("unit_limits") or {}),
                      "accounts": _accounts_print(self.accts), "started": self.started,
                      "accounts_body": _accounts_body(self.accts),
@@ -23506,6 +23536,8 @@ def _seen_seal(d: dict | None) -> str | None:
     if not isinstance(d, dict):
         return None
     keep = {k: d.get(k) for k in ("started", "accounts", "tainted", "boot")}
+    if d.get("due") is not None:
+        keep["due"] = d["due"]
     return hashlib.sha256(json.dumps(keep, sort_keys=True, default=str).encode()).hexdigest()[:16]
 
 
@@ -23563,6 +23595,8 @@ def _save_seen() -> None:
     escrito: queda pendiente («unsaved») y vale el sello de antes; solo que ya no se fía del gate se apunta igual."""
     d = {"started": _gate_seen.get("started"), "accounts": _gate_seen.get("accounts"),
          "tainted": bool(_gate_seen.get("tainted")), "boot": _boot_id()}
+    if _gate_seen.get("return_due"):
+        d["due"] = _gate_seen["return_due"]["prev"]      # un reinicio del gate por contar: el guardián que siga lo cuenta
     try:
         config.write_json(config.state_dir() / GATE_SEEN, d)
         written = True
@@ -23726,6 +23760,11 @@ def gate_restart_findings(st: dict | None) -> list[dict]:
     if "mine" not in _gate_seen:
         _gate_seen["mine"] = _program_id()         # el programa de este guardián, al empezar a mirar
     out: list[dict] = []
+    due = _gate_seen.pop("return_due", None)
+    if due is not None:           # volvió hace un momento, y aún no se sabía cómo se fue el de antes
+        out += _returned(st, due)
+        if "return_due" not in _gate_seen:
+            _gate_seen["unsaved"] = True          # contado: lo apuntado deja de decir que está por contar
     if prev_started is None:      # el guardián acaba de arrancar
         saved = _load_seen()
         rec = _last_seen_record()
@@ -23772,6 +23811,11 @@ def gate_restart_findings(st: dict | None) -> list[dict]:
                                 "fp_key": f"self_accounts|migrated|{st.get('accounts')}"})
         elif saved.get("started") != st.get("started") and _other_accounts(saved.get("accounts"), st):
             out.append(_permitted_return_finding(st) if _permitted_return(st) else _restart_finding(st))
+        elif saved.get("due") is not None and saved.get("boot") == boot:
+            # el guardián anterior se fue sin contar cómo volvió el gate. Ni una actualización ni la autoprotección recién
+            # cargada: eso lo habría dicho en el acto
+            out += _returned(st, {"started": saved.get("started"), "prev": saved["due"], "since": time.monotonic(),
+                                  "before": {"program": _gate_seen["mine"], "loaded": True}})
     elif prev_started != st.get("started") and _other_accounts(prev_accounts, st):
         if _permitted_return(st):
             out.append(_permitted_return_finding(st))
@@ -23783,15 +23827,8 @@ def gate_restart_findings(st: dict | None) -> list[dict]:
     elif prev_started != st.get("started"):
         # verificación S-N1: con el guardián corriendo, nada explica un reinicio del gate (ni el arranque del servidor ni
         # una actualización: ahí se reinician los dos). Es el primer paso para hacerse pasar por Arx: sin gate no hay bpf
-        from arx.modules import gateexit
-        out.append(gateexit.finding(st["started"], prev_started) or _relieved_finding(st, before) or {
-                    "sev": "high", "kind": "self_tamper",
-                    "detail": tr("Arx's gate was restarted while the guardian kept running (it came back with the same "
-                                 "Arx accounts)"),
-                    "why": tr("a gate that hung and systemd restarted, or someone with root restarting it: while it is "
-                              "down nothing protects Arx in the kernel. If nobody did it, look at:  journalctl -u "
-                              "arx-gate"),
-                    "fp_key": f"self_tamper|gate_restart|{st.get('started')}"})
+        out += _returned(st, {"started": st.get("started"), "prev": prev_started, "before": before,
+                              "since": time.monotonic()})
     if (prev_started, prev_accounts) != (st.get("started"), st.get("accounts")):
         _gate_seen.update(started=st.get("started"), accounts=st.get("accounts"))
         _save_seen()
@@ -23805,10 +23842,35 @@ def gate_restart_findings(st: dict | None) -> list[dict]:
     return out
 
 
-def _relieved_finding(st: dict, before: dict) -> dict | None:
+RETURN_WAIT_S = 90.0     # lo que el guardián espera a que el gate que vuelve lea su conjunto (Keeper.WINDOW_KNOWN_S, y algo más)
+
+
+def _returned(st: dict, back: dict) -> list[dict]:
+    """El gate volvió, con las mismas cuentas, mientras el guardián corría: por qué, o el aviso de que nadie lo explica. Si el
+    nuevo aún no ha leído lo que dejó el anterior, se dice en cuanto lo lea (RETURN_WAIT_S como mucho)."""
+    from arx.modules import gateexit
+    same = back["started"] == st.get("started")
+    if same:
+        found = gateexit.finding(back["started"], back["prev"]) or _relieved_finding(st, back["before"], back["prev"])
+        if found:
+            return [found]
+        if "window_left" in st and st["window_left"] is None and time.monotonic() - back["since"] < RETURN_WAIT_S:
+            _gate_seen["return_due"] = back
+            return []
+    return [{"sev": "high", "kind": "self_tamper",
+             "detail": tr("Arx's gate was restarted while the guardian kept running (it came back with the same "
+                          "Arx accounts)"),
+             "why": tr("a gate that hung and systemd restarted, or someone with root restarting it: while it is "
+                       "down nothing protects Arx in the kernel. If nobody did it, look at:  journalctl -u "
+                       "arx-gate"),
+             "fp_key": f"self_tamper|gate_restart|{back['started']}"}]
+
+
+def _relieved_finding(st: dict, before: dict, previous: float | None = None) -> dict | None:
     """El gate volvió con las mismas cuentas y sin una señal de fuera, y su reinicio se explica: es el relevo de una
-    actualización (corre el mismo programa que este guardián, y el de antes corría otro), o el de antes no tenía la
-    autoprotección cargada y este sí. None si no es ninguno de los dos."""
+    actualización (corre el mismo programa que este guardián, y el de antes corría otro), el de antes no tenía la
+    autoprotección cargada y este sí, o el de antes (`previous`, su arranque) se paró con la ventana de una cuenta, dicho
+    por él en el conjunto que el núcleo guarda. None si no es nada de eso."""
     mine = _gate_seen.get("mine")
     new = isinstance(mine, list) and st.get("program") == mine
     if new and before["program"] != mine:
@@ -23819,6 +23881,11 @@ def _relieved_finding(st: dict, before: dict) -> dict | None:
         detail = tr("Arx's gate started again and now has its self-protection loaded, which it did not have before (with "
                     "the same Arx accounts)")
         why = tr("this is what turning on the protection does. If nobody did it, look at:  journalctl -u arx-gate")
+    elif new and previous and st.get("window_left") == previous:
+        detail = tr("Arx's gate was restarted within the window an Arx account had opened (it came back with the same Arx "
+                    "accounts)")
+        why = tr("the gate that stopped left it said in the kernel. The notice of its stop names the account: if that "
+                 "person did not do it, change their credentials")
     else:
         return None
     return {"sev": "info", "kind": "self_accounts", "detail": detail, "why": why,

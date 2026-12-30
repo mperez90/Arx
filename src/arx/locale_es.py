@@ -8854,6 +8854,10 @@ ES = {
         "el gate de Arx volvió a arrancar y ahora tiene cargada su autoprotección, que antes no tenía (con las mismas cuentas de Arx)",
     "this is what turning on the protection does. If nobody did it, look at:  journalctl -u arx-gate":
         "es lo que hace encender la protección. Si no lo hizo nadie, mira:  journalctl -u arx-gate",
+    "Arx's gate was restarted within the window an Arx account had opened (it came back with the same Arx accounts)":
+        "el gate de Arx se reinició con la ventana que había abierto una cuenta de Arx (volvió con las mismas cuentas de Arx)",
+    "the gate that stopped left it said in the kernel. The notice of its stop names the account: if that person did not do it, change their credentials":
+        "el gate que se paró lo dejó dicho en el núcleo. El aviso de su parada nombra la cuenta: si no fue esa persona, cambia sus credenciales",
     "the other version could change them. If one of them is not yours, remove it:  sudo arx account remove <name>":
         "la otra versión podía cambiarlas. Si alguna no es tuya, quítala:  sudo arx account remove <nombre>",
     "Arx's gate was restarted and came back with different Arx accounts than it held (it takes them from /etc/arx when it starts)":
