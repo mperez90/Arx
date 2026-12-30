@@ -9063,6 +9063,10 @@ ES = {
     "it has in memory":
         "  destinos       el gate guarda las claves y los tokens de {n} y ahora no puede darlos: el guardián sigue con lo "
         "que tiene en memoria",
+    "                 if it stays like this, look at what Arx said about it; if the change is yours, an Arx account puts "
+    "them back with  sudo arx protect adopt":
+        "                 si sigue así, mira lo que Arx dijo de ello; si el cambio es tuyo, una cuenta de Arx los repone con  "
+        "sudo arx protect adopt",
     "  destinations   the keys and tokens of {n} are in /etc/arx/secrets.json (0600, root only)":
         "  destinos       las claves y los tokens de {n} están en /etc/arx/secrets.json (0600, solo root)",
     "Until then Arx goes on with the one an account set, which its gate keeps.":
@@ -9074,8 +9078,10 @@ ES = {
     "no keys or tokens of destinations": "no hay claves ni tokens de destinos",
     "Arx's gate keeps the ones of {n}, out of /etc/arx/secrets.json":
         "el gate de Arx guarda los de {n}, fuera de /etc/arx/secrets.json",
-    "the gate cannot give them now: the guardian goes on with what it has in memory":
-        "el gate ahora no puede darlos: el guardián sigue con lo que tiene en memoria",
+    "the gate cannot give them now: the guardian goes on with what it has in memory. If it stays like this and the "
+    "change is yours, an Arx account puts them back with  sudo arx protect adopt":
+        "el gate ahora no puede darlos: el guardián sigue con lo que tiene en memoria. Si sigue así y el cambio es tuyo, "
+        "una cuenta de Arx los repone con  sudo arx protect adopt",
     "in /etc/arx/secrets.json (0600): {n}": "en /etc/arx/secrets.json (0600): {n}",
     "  code secrets   only the gate opens them; the kernel keeps refusing them to everyone else, also with the gate stopped (pinned in bpffs)":
         '  secretos TOTP   solo los abre el gate; el núcleo se los sigue negando a todos los demás, también con el gate parado (fijado en bpffs)',

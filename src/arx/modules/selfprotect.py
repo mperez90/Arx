@@ -23553,6 +23553,8 @@ def run(args) -> int:
             elif who == "silent":
                 print(tr("  destinations   the gate keeps the keys and tokens of {n} and cannot give them now: the guardian "
                          "goes on with what it has in memory", n=", ".join(held[:12])))
+                print(tr("                 if it stays like this, look at what Arx said about it; if the change is yours, an Arx "
+                         "account puts them back with  sudo arx protect adopt"))
             if here:
                 print(tr("  destinations   the keys and tokens of {n} are in /etc/arx/secrets.json (0600, root only)",
                          n=", ".join(here[:12])))

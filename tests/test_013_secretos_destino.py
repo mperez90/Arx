@@ -1097,7 +1097,8 @@ class WhoKeepsThem(_Guardian):
         both = out.getvalue() + json.dumps(check, ensure_ascii=False)
         for value in (OPENAI, TOKEN, HOOK):
             self.assertNotIn(value, both)
-        return [x for x in out.getvalue().split("\n") if x.startswith("  destinos")], check
+        self.whole = out.getvalue()
+        return [x for x in self.whole.split("\n") if x.startswith("  destinos")], check
 
     def test_the_gate(self):
         self.taken()
@@ -1105,6 +1106,7 @@ class WhoKeepsThem(_Guardian):
         self.assertEqual(len(lines), 1)
         self.assertIn("ai.openai", lines[0])
         self.assertIn("su propio fichero", lines[0])
+        self.assertNotIn("los repone", self.whole)
         self.assertEqual(check["status"], "ok")
         self.assertIn(notify.BOT_TOKEN, check["detail"])
 
@@ -1114,6 +1116,8 @@ class WhoKeepsThem(_Guardian):
             lines, check = self.said()
         self.assertIn("ahora no puede darlos", lines[0])
         self.assertEqual(check["status"], "warn")
+        for text in (self.whole, check["detail"]):
+            self.assertIn("sudo arx protect adopt", text)
 
     def test_the_file(self):
         self.put(openai=OPENAI)

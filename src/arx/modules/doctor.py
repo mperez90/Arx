@@ -1586,7 +1586,8 @@ def check_dest_keys(c: dict) -> dict:
             parts.append(tr("Arx's gate keeps the ones of {n}, out of /etc/arx/secrets.json", n=", ".join(held[:12])))
         if who == "silent":
             status, fix = WARN, tr("look at  sudo arx protect status  and  journalctl -u arx-gate")
-            parts.append(tr("the gate cannot give them now: the guardian goes on with what it has in memory"))
+            parts.append(tr("the gate cannot give them now: the guardian goes on with what it has in memory. If it stays "
+                            "like this and the change is yours, an Arx account puts them back with  sudo arx protect adopt"))
         if here:
             parts.append(tr("in /etc/arx/secrets.json (0600): {n}", n=", ".join(here[:12])))
     if lost:
