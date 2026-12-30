@@ -252,6 +252,9 @@ class _Guardian(_Box):
         self.unit = mock.patch.object(selfprotect, "in_own_unit", lambda u: self.pid == GUARD)
         self.unit.start()
         self.addCleanup(self.unit.stop)
+        p = mock.patch.dict(selfprotect._unit_cache, {"on": False})      # this process is not the gate
+        p.start()
+        self.addCleanup(p.stop)
 
     def quiet(self):
         return mock.patch.object(selfprotect, "ask_gate", lambda *a, **k: None)
@@ -700,11 +703,10 @@ class AnAlertIsNeverLost(_Guardian):
         def sleep(s):
             raise Stop
         with self.quiet(), mock.patch.object(sys, "stderr"), mock.patch.object(telegram.time, "sleep", sleep), \
-                mock.patch.object(telegram, "poll_once") as poll, self.assertRaises(Stop):
+                mock.patch.object(telegram, "poll_once", side_effect=Stop) as poll, self.assertRaises(Stop):
             notify.bot_token()
             telegram.loop(self.cfg())
         poll.assert_not_called()
-
 
     def test_a_long_one_goes_whole_in_parts(self):
         self.taken()

@@ -623,6 +623,13 @@ class WhatWaitsForTheRegister(unittest.TestCase):
 
 
 class TheOneThatOnlyChecks(unittest.TestCase):
+    def setUp(self):
+        for d in (gate._ready_state, gate._vigil, selfprotect._unit_cache):      # as they were, for the next module
+            p = mock.patch.dict(d)
+            p.start()
+            self.addCleanup(p.stop)
+        gate._vigil["stop"] = threading.Event()
+
     def test_it_says_there_is_no_brake(self):
         """Sin freno que cargar, los programas del de un gate anterior se quitan en vez de esperar a caducar."""
         made = []
@@ -634,12 +641,12 @@ class TheOneThatOnlyChecks(unittest.TestCase):
             made.append(mock.Mock())
             return made[0]
         with mock.patch.object(gate, "_barriers", lambda: None), mock.patch.object(gate, "_open_kept", lambda: None), \
+                mock.patch.object(selfprotect, "start_unit_cache", lambda: None), \
                 mock.patch.object(selfprotect, "Keeper", keeper), \
                 mock.patch.object(config, "set_in_force", side_effect=Stop):
             with self.assertRaises(Stop):
                 gate._verifier_only({})
         self.assertEqual(made[0].kept.brake(), (None, True))
-
 
     def stopped(self, at):
         """La señal de systemd mientras `at` corre: lo que se le pidió al Keeper, en orden."""
