@@ -72,6 +72,11 @@ class Local:
         acc = self.names.get(uid)
         return acc is not None and (acc[1] in self.gids or acc[0] in self.members)
 
+    def groups_of(self) -> list[tuple[str, set[str]]]:
+        """Cada grupo local y las cuentas que nombra."""
+        rows = (line.split(":") for line in textlines(_read(self.group)))
+        return [(f[0], {n for n in f[3].split(",") if n}) for f in rows if len(f) >= 4]
+
 
 class Asker:
     """El hilo que pregunta a NSS por una cuenta. `value` da lo que contestó, o None si aún no lo ha hecho."""

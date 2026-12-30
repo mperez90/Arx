@@ -220,6 +220,7 @@ _ENTRIES = (
     StateFile("gate-totp.json.locked-{}", "selfprotect", kernel_guarded=True, decides="no"),
     StateFile("gate-totp.key", "selfprotect", shape="bin", decides="no"),
     StateFile("gate_admins.json", "gate", decides="no"),
+    StateFile("gate_accounts.json", "guard", decides="no"),
     StateFile("gate_cursor.json", "gate", run_overlay=True, lock="gate_cursor", decides="no"),
     StateFile("gate_events.jsonl", "gate", shape="jsonl", decides="no"),
     StateFile("gate_files.jsonl", "gate", shape="jsonl", decides="no"),

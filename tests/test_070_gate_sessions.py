@@ -16,7 +16,9 @@ from unittest import mock  # noqa: E402
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
-from arx.modules import gate, gate_cli, guard, intrusion, selfprotect  # noqa: E402
+from arx.modules import gate, gate_cli, guard, intrusion, lastknown, selfprotect  # noqa: E402
+
+_stat = os.stat
 
 SESSION = "0::/user.slice/user-{uid}.slice/session-3.scope\n"
 ZONE = {"kind": "tmpfs", "name": "/tmp", "dev": 77}
@@ -155,7 +157,9 @@ def _slices(*names):
 class GuardAdmins(Base):
     def setUp(self):
         super().setUp()
-        self.addCleanup(guard._gate_admins_state.update, dict(guard._gate_admins_state))
+        before = dict(guard._gate_admins_state)
+        self.addCleanup(lambda: (guard._gate_admins_state.clear(), guard._gate_admins_state.update(before)))
+        guard._gate_admins_state.pop("past", None)
         guard._gate_admins_state.update(at=-1e9, sig=None, base=set(), seen={})
 
     def test_only_with_the_gate_on(self):
@@ -173,6 +177,136 @@ class GuardAdmins(Base):
                 mock.patch.object(guard, "_is_admin_uid", lambda uid: uid == 5001) as _:
             self.assertTrue(guard._gate_admins(cfg, now=0.0))
         self.assertEqual(gate.read_admins(), {0, 1000, 5001})
+
+
+class TheDirectoryIsSilent(GuardAdmins):
+    """Una cuenta de la que nadie contesta: lo último que se supo de ella, y se vuelve a preguntar pronto."""
+
+    def setUp(self):
+        super().setUp()
+        self.wall, self.answers, self.asked, self.listed = 1_700_000_000.0, {}, [], set()
+        self.sudoers = os.path.join(os.environ["ARX_CONFIG_DIR"], "sudoers-of-the-test")
+        os.makedirs(os.path.dirname(self.sudoers), exist_ok=True)
+        with open(self.sudoers, "w", encoding="utf-8") as f:
+            f.write("root ALL=(ALL) ALL\n")
+        self.addCleanup(os.unlink, self.sudoers)
+        self.changed = 1_600_000_000.0
+        self.groups = []
+        for p in (mock.patch.object(guard.response, "_admin_accounts", lambda: {"root"}),
+                  mock.patch.object(guard, "_is_admin_uid", self.ask),
+                  mock.patch.object(guard, "_account_name", lambda uid: {7000: "dira", 7001: "dirn"}.get(uid)),
+                  mock.patch.object(guard, "_sudoers_names", lambda: self.listed),
+                  mock.patch.object(guard, "_SUDOERS", (self.sudoers,)),
+                  mock.patch.object(guard, "_sudoers_files", lambda: []),
+                  mock.patch.object(guard.os, "stat", self.stat),
+                  mock.patch.object(guard.time, "time", lambda: self.wall),
+                  mock.patch.object(lastknown.Local, "read", lambda s: s.names.update({0: ("root", 0)})),
+                  mock.patch.object(lastknown.Local, "groups_of", lambda s: self.groups),
+                  mock.patch.object(selfprotect, "_cg_view", _slices("user-7000.slice", "user-7001.slice"))):
+            p.start()
+            self.addCleanup(p.stop)
+
+    def stat(self, path, *a, **k):
+        if path == self.sudoers:
+            return mock.Mock(st_ctime=self.changed)
+        return _stat(path, *a, **k)
+
+    def ask(self, uid):
+        self.asked.append(uid)
+        return self.answers.get(uid)
+
+    def round(self, now):
+        """Una vuelta a los `now` segundos."""
+        self.wall = 1_700_000_000.0 + now
+        self.asked.clear()
+        guard._gate_admins_compute(now)
+        return gate.read_admins()
+
+    def restart(self):
+        guard._gate_admins_state.clear()
+        guard._gate_admins_state.update(at=-1e9, sig=None, base=set(), seen={})
+
+    def test_what_was_known_holds_across_a_restart(self):
+        self.answers.update({7000: True, 7001: False})
+        self.assertEqual(self.round(0), {0, 7000})
+        self.answers.clear()
+        self.restart()
+        self.assertEqual(self.round(60), {0, 7000})
+        self.assertEqual(self.round(4000), {0, 7000})
+        self.assertEqual(self.asked, [7000, 7001])
+
+    def test_a_silent_answer_is_asked_again_soon(self):
+        self.assertEqual(self.round(0), {0, 7000, 7001})          # nunca se supo: el gate no deniega a quien quizá administra
+        self.assertEqual(self.round(guard.GATE_UNSURE_S - 1), {0, 7000, 7001})
+        self.assertEqual(self.asked, [])
+        self.answers.update({7000: True, 7001: False})
+        self.assertEqual(self.round(guard.GATE_UNSURE_S), {0, 7000})
+        self.assertEqual(self.asked, [7000, 7001])
+
+    def test_a_no_does_not_outlive_what_can_change_it(self):
+        def changed():
+            self.changed = 1_700_000_000.0 + 10
+        for what in (changed, lambda: self.listed.add("dirn"), lambda: self.listed.add("ALL"),
+                     lambda: self.listed.add("#7001"), lambda: self.groups.append(("sudo", {"dirn"})),
+                     lambda: (self.groups.append(("ops", {"dirn"})), self.listed.add("%ops"))):
+            self.changed, self.listed, self.groups = 1_600_000_000.0, set(), []
+            self.restart()
+            self.answers.update({7000: True, 7001: False})
+            self.assertEqual(self.round(0), {0, 7000})
+            self.answers.clear()
+            self.groups.append(("video", {"dirn"}))
+            self.restart()
+            self.assertEqual(self.round(60), {0, 7000})
+            what()
+            self.restart()
+            self.assertEqual(self.round(120), {0, 7000, 7001})
+
+    def test_an_administrator_with_no_session_is_kept_until_the_directory_says_no(self):
+        self.answers.update({7000: True, 7001: False})
+        self.round(0)
+        with mock.patch.object(selfprotect, "_cg_view", _slices()):
+            self.answers.clear()
+            self.restart()
+            self.assertEqual(self.round(60), {0, 7000})
+            self.answers[7000] = False
+            self.assertEqual(self.round(60 + guard.GATE_UNSURE_S), {0})
+
+    def test_a_round_waits_so_long_in_all(self):
+        tick = [0.0]
+
+        def slow(uid):
+            tick[0] += guard.GATE_ASK_S
+            return self.ask(uid)
+        with mock.patch.object(guard.time, "monotonic", lambda: tick[0]), mock.patch.object(guard, "_is_admin_uid", slow):
+            self.round(0)
+        self.assertEqual(self.asked, [7000])
+
+
+class WhatOneAccountIs(unittest.TestCase):
+    """Sin nadie que conteste no hay respuesta: ni sí ni no."""
+
+    def test_no_answer_is_no_answer(self):
+        import grp
+        import pwd
+
+        def groups(gid):
+            if gid == 7200:
+                raise KeyError(gid)
+            return mock.Mock(gr_name="people")
+        person = mock.Mock(pw_name="dira", pw_gid=7100)
+        with mock.patch.object(pwd, "getpwuid", side_effect=KeyError("no")):
+            self.assertIsNone(guard._is_admin_uid(7000))
+            self.assertIsNone(guard._account_name(7000))
+        with mock.patch.object(pwd, "getpwuid", lambda uid: person), mock.patch.object(grp, "getgrgid", groups), \
+                mock.patch.object(guard.os, "getgrouplist", lambda n, g: [7100]), \
+                mock.patch.object(guard, "_sudoers_names", lambda: set()), \
+                mock.patch.object(guard.runcmd, "tool", lambda n: "/usr/bin/sudo"), \
+                mock.patch.object(guard, "_sudo_says_admin_cached", lambda n: self.said), \
+                mock.patch.object(lastknown, "session_gids", lambda uid: self.gids):
+            for said, gids, want in ((None, set(), None), (True, {7200}, True), (False, {7100}, False),
+                                     (False, {7100, 7200}, None)):   # la sesión lleva un grupo que ahora no tiene nombre
+                self.said, self.gids = said, gids
+                self.assertIs(guard._is_admin_uid(7000), want, (said, gids))
 
 
 if __name__ == "__main__":

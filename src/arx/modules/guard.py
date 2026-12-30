@@ -1537,9 +1537,13 @@ _ADMIN_FILES = ("/etc/passwd", "/etc/group", "/etc/sudoers", "/etc/sudoers.d")
 # Revisión 0.1.2, 04-M6: `sudo -n -l -U` por cada uid con sesión, en el hilo del barrido. Con sssd caído cada uno tarda
 # sus 5 s: 300 cuentas eran 25 min con el barrido parado → el watchdog lo mataba → al volver, lo mismo. Ahora todo esto
 # corre en su propio hilo (el barrido solo le avisa) y `sudo -l` es el último recurso: antes, los grupos (getgrouplist)
-# y lo que nombra /etc/sudoers*; y como mucho GATE_SUDO_PER_HOUR por hora. Sin respuesta, «sí administra» (el gate
+# y lo que nombra /etc/sudoers*; y como mucho GATE_SUDO_PER_HOUR por hora. Sin respuesta (0.1.3), lo último que se supo de
+# esa cuenta (`_admin_by_memory`), y se vuelve a preguntar a los GATE_UNSURE_S; si nunca se supo, «sí administra» (el gate
 # nunca deniega a quien quizá administra).
 GATE_SUDO_PER_HOUR = 60   # un cambio en passwd, group o sudoers pregunta dos veces: al verlo y ya asentado (statsig)
+GATE_UNSURE_S = 300       # cuándo se vuelve a preguntar por una cuenta de la que nadie contestó
+GATE_ASK_S = 20.0         # lo que una vuelta espera en total a las cuentas: las que falten, por lo último que se supo
+GATE_ACCOUNTS = "gate_accounts.json"
 _SUDOERS = ("/etc/sudoers", "/etc/sudoers.d")
 _sudoers_cache: dict = {"sig": None, "names": frozenset()}
 _sudo_runs: list[float] = []
@@ -1640,16 +1644,16 @@ def _sudo_says_admin_cached(name: str, now: float | None = None) -> bool | None:
     return said
 
 
-def _is_admin_uid(uid: int) -> bool:
+def _is_admin_uid(uid: int) -> bool | None:
     """¿Administra esta cuenta? Sus grupos (sudo, wheel, admin) por NSS, también los de LDAP/SSSD; lo que nombra
-    sudoers; y, si nada de eso lo dice, `sudo -l`. Sin poder saberlo, sí: el gate nunca deniega a quien quizá
-    administra."""
+    sudoers; y, si nada de eso lo dice, `sudo -l`. None si no se puede saber ahora: su directorio no contesta, o contesta
+    de la cuenta y no de los grupos que lleva su sesión."""
     import pwd
-    from arx.modules import response
+    from arx.modules import lastknown, response
     try:
         p = pwd.getpwuid(uid)
     except KeyError:
-        return True
+        return None
     import grp
     try:
         names = set()
@@ -1666,10 +1670,47 @@ def _is_admin_uid(uid: int) -> bool:
             return True
         if runcmd.tool("sudo"):
             said = _sudo_says_admin_cached(p.pw_name)
-            return True if said is None else said
-        return p.pw_name in response._admin_accounts()
+        else:
+            said = p.pw_name in response._admin_accounts()
+        if said is False:
+            for gid in lastknown.session_gids(uid):
+                try:
+                    grp.getgrgid(gid)
+                except KeyError:
+                    return None
+        return said
     except OSError:
+        return None
+
+
+def _admin_by_memory(uid: int, past, now: float) -> bool:
+    """De una cuenta de la que nadie contesta: lo último que se supo. Un «no» solo vale si desde entonces no cambió sudoers
+    y los ficheros locales no la ponen en un grupo que administra. Sin nada que recordar, sí."""
+    from arx.modules import lastknown
+    row = past.last.get(uid)
+    if row is None or not 0 <= now - row[1] < lastknown.YES_S or row[2] and uid not in past.local.names or row[0]:
         return True
+    name, listed = past.names.get(uid), _sudoers_names()
+    if name is None or name in listed or "ALL" in listed or f"#{uid}" in listed:
+        return True
+    for path in (*_SUDOERS, *_sudoers_files()):
+        try:
+            if os.stat(path).st_ctime >= row[1]:
+                return True
+        except FileNotFoundError:
+            continue
+        except OSError:
+            return True
+    return any(name in members and (group in ("sudo", "wheel", "admin") or f"%{group}" in listed)
+               for group, members in past.local.groups_of())
+
+
+def _account_name(uid: int) -> str | None:
+    import pwd
+    try:
+        return pwd.getpwuid(uid).pw_name
+    except KeyError:
+        return None
 
 
 def _gate_admins(cfg: dict | None, now: float | None = None) -> bool:
@@ -1726,7 +1767,7 @@ def _gate_admins_compute(now: float | None = None) -> bool:
             except KeyError:
                 continue
         st.update(base=base, at=now, sig=sig, seen={})
-    from arx.modules import selfprotect
+    from arx.modules import lastknown, selfprotect
     active = set()
     try:
         with selfprotect._cg_view(f"{selfprotect.CGROUP_ROOT}/user.slice", ns=True) as (r, base, _real):
@@ -1736,10 +1777,28 @@ def _gate_admins_compute(now: float | None = None) -> bool:
                     active.add(int(m.group(1)))
     except OSError:
         pass
-    for uid in active - st["base"] - {0}:
+    past = st.get("past")
+    if past is None:
+        past = st["past"] = lastknown.Past(config.state_dir() / GATE_ACCOUNTS)
+    past.local.read()
+    wall, start = time.time(), time.monotonic()
+    for uid in st["base"] - past.local.names.keys():
+        past.learn(uid, True, wall)
+    # y las de un directorio que administraban y ahora no salen: o ya no, o su directorio no contesta
+    kept = {u for u, row in past.last.items() if row[0] and not row[2] and 0 <= wall - row[1] < lastknown.YES_S}
+    for uid in sorted((active | kept) - st["base"] - {0}):
         hit = st["seen"].get(uid)
         if hit is None or now - hit[1] >= GATE_ADMINS_EVERY_S:
-            st["seen"][uid] = (_is_admin_uid(uid), now)
+            said = _is_admin_uid(uid) if time.monotonic() - start < GATE_ASK_S else None
+            if said is None:
+                st["seen"][uid] = (_admin_by_memory(uid, past, wall), now - GATE_ADMINS_EVERY_S + GATE_UNSURE_S)
+                continue
+            st["seen"][uid] = (said, now)
+            past.learn(uid, said, wall)
+            name = _account_name(uid)
+            if name:
+                past.note_name(uid, name)
+    past.save()
     admins = st["base"] | {u for u, (yes, _t) in st["seen"].items() if yes}
     before, st["told"] = st.get("told"), sorted(admins)
     if st["told"] != before:                     # y en cada barrido, con el modo (_say_mode)
