@@ -14,7 +14,8 @@ os.environ["ARX_LANG"] = "es"
 ROOT = Path(__file__).resolve().parent.parent
 sys.path[:0] = [str(ROOT / "src"), str(ROOT / "tests")]
 from arx import config, state_migrate  # noqa: E402
-from arx.modules import arxprog, baseline, bpflsm, exeid, guard, pkgstory, pkgtx, provenance, selfprotect, sensors, treeops  # noqa: E402
+from arx.modules import (arxprog, baseline, bpflsm, containers, exeid, fsworker, guard, pkgstory, pkgtx, provenance,  # noqa: E402
+                         selfprotect, sensors, treeops)
 from test_0112_cuentas_rev_identidad import _Base as Unidades  # noqa: E402
 from test_0112_preinst import _Scripts, deb_script, rpm_scriptlet  # noqa: E402
 from test_013_package_story import StoryBase  # noqa: E402
@@ -257,6 +258,108 @@ class PuertoQueCambia(StoryBase):
                 change()
                 self.assertEqual(self.kinds(item), ["listen_ports"])
                 self.by = by
+
+
+class PuertoDeUnoSinPaquete(StoryBase):
+    """Lo mismo con un servicio que nadie empaquetó: un containerd copiado en /usr/local, o el de k3s."""
+    OLD, NEW = PuertoQueCambia.OLD, PuertoQueCambia.NEW
+    restart, kinds = PuertoQueCambia.restart, PuertoQueCambia.kinds
+
+    def setUp(self):
+        super().setUp()
+        d = tempfile.TemporaryDirectory()
+        self.addCleanup(d.cleanup)
+        self.windows, self.owned = {}, {}
+        self.exe, self.unit, self.env, self.helper, self.drop = (
+            os.path.join(os.path.realpath(d.name), n) for n in ("containerd", "c.service", "c.env", "modprobe", "x.conf"))
+        for path in (self.exe, self.unit, self.env, self.helper):
+            Path(path).write_text(path)
+        self.owned[self.helper] = "kmod"
+        self.base = {"meta": {"sealed": "x"}, "sets": {"listen_ports": [self.OLD]}}
+        self.listening, self.start = {44349: [700]}, {700: 5}
+        self.runs, self.of, self.writer, self.drops, self.strict = self.exe, "containerd.service", 0, [], "ok"
+        self.patch(baseline, "_ephemeral_range", lambda: (32768, 60999))
+        self.patch(provenance, "_listener_pids", lambda proto, port: self.listening.get(port, []))
+        self.patch(provenance, "package_of", lambda path: self.owned.get(path))
+        self.patch(exeid, "package", lambda pid, path, **k: self.owned.get(path))
+        self.patch(exeid, "another", lambda *a, **k: False)
+        self.patch(sensors, "_start_ticks", lambda pid: self.start.get(pid))
+        self.patch(sensors, "_unit_of_pid", lambda pid: self.of)
+        self.patch(containers, "of_pid", lambda pid: None)
+        readlink = os.readlink
+        self.patch(pkgstory.os, "readlink", lambda path, **k: self.runs if str(path).startswith("/proc/") else readlink(path, **k))
+        self.patch(guard, "_unit_files", lambda unit: (self.unit, self.drops))
+        self.patch(guard, "_exec_entries", lambda unit: [(self.helper, [self.helper, "overlay"]), (self.exe, [self.exe])])
+        self.patch(guard, "_unit_env_files", lambda unit: [self.env, self.env + ".no"])
+        self.patch(guard, "_pkg_file_strict", lambda path: self.strict)
+        self.patch(fsworker, "chain", lambda path: [[path, {"uid": 0, "mode": 0o755}, None],
+                                                    ["/", {"uid": self.writer, "mode": 0o755}, None]])
+        self.sweep()
+
+    def test_el_mismo_servicio_con_otro_numero(self):
+        self.restart()
+        self.assertEqual(self.kinds(), [])
+        self.assertEqual(self.kinds(), [])
+        self.listening, self.start = {50123: [30]}, {30: 2}
+        self.assertEqual(self.kinds("tcp 50123 local"), [])
+        self.assertEqual(list(pkgstory._load()["ports"]), ["tcp 50123 local"])
+
+    def test_con_algo_distinto_avisa(self):
+        def write(name):
+            return lambda: Path(getattr(self, name)).write_text("otra cosa")
+
+        def drop():
+            Path(self.drop).write_text("[Service]")
+            self.drops = [self.drop]
+        for name, change in (("el programa", write("exe")), ("la unidad", write("unit")),
+                             ("su entorno", write("env")), ("un añadido", drop),
+                             ("falta su entorno", lambda: os.unlink(self.env)),
+                             ("otra unidad", lambda: setattr(self, "of", "x.service")),
+                             ("sin unidad", lambda: setattr(self, "of", None)),
+                             ("de un arranque suelto", lambda: setattr(self, "of", "run-u5.service")),
+                             ("otra cuenta puede cambiarlo", lambda: setattr(self, "writer", 1000)),
+                             ("un programa de paquete alterado", lambda: setattr(self, "strict", "no")),
+                             ("un contenedor", lambda: self.patch(containers, "of_pid", lambda pid: "c")),
+                             ("un programa cambiado en marcha", lambda: self.patch(exeid, "another", lambda *a, **k: True)),
+                             ("con señales de daño", lambda: self.patch(pkgstory, "_harm", lambda e, f: True))):
+            with self.subTest(name):
+                self.setUp()
+                self.restart()
+                change()
+                self.assertEqual(self.kinds(), ["listen_ports"])
+                self.assertEqual(list(pkgstory._load()["ports"]), [self.OLD])
+
+    def test_ya_reconocido_un_cambio_vuelve_a_avisar(self):
+        self.restart()
+        self.assertEqual(self.kinds(), [])
+        Path(self.exe).write_text("otra cosa")
+        self.assertEqual(self.kinds(), ["listen_ports"])
+
+    def test_un_interprete_no_dice_que_ejecuta(self):
+        pkgstory._load()["ports"].clear()
+        pkgstory._state.pop("movers", None)
+        self.runs = os.path.join(os.path.dirname(self.exe), "python3")
+        Path(self.runs).write_text("x")
+        self.sweep()
+        self.assertEqual(pkgstory._load()["ports"], {})
+
+    def test_un_disco_que_no_contesta_no_es_un_cambio(self):
+        self.restart()
+        with mock.patch.object(fsworker, "chain", lambda path: None):
+            self.assertTrue(self.sweep(self.listen(self.NEW))[0].get("postponed"))
+        self.assertEqual(self.kinds(), [])
+
+    def test_del_avisado_se_avisa_hasta_que_alguien_lo_acepta(self):
+        pkgstory._load()["ports"].clear()
+        self.restart()
+        self.assertEqual(self.kinds(), ["listen_ports"])
+        self.assertEqual(pkgstory._load()["warned"], {})
+        self.listening, self.start = {50123: [30]}, {30: 2}
+        self.assertEqual(self.kinds("tcp 50123 local"), ["listen_ports"])
+        self.base["sets"]["listen_ports"].append("tcp 50123 local")     # lo acepta una persona
+        self.sweep()
+        self.listening, self.start = {41000: [31]}, {31: 3}
+        self.assertEqual(self.kinds("tcp 41000 local"), [])
 
 
 class LaUnidadQueEjecutaUnEnlace(unittest.TestCase):

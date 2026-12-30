@@ -497,11 +497,12 @@ def _known_port(f: dict) -> bool:
     known = _load()["ports"].get(str(f.get("item")))
     if not known or (f.get("target") or {}).get("gone"):
         return False
-    v, by = _port(f["target"], known["packages"])
+    v, by = _mover(str(f["item"])) if known.get("files") else _port(f["target"], known["packages"])
     if v == "pending":
         f["postponed"] = True
         return False
-    if v == "ok" and set(by["exes"]) <= set(known["exes"]) and set(by["units"]) <= set(known["units"]):
+    if v == "ok" and set(by["exes"]) <= set(known["exes"]) and set(by["units"]) <= set(known["units"]) and \
+            by.get("files") == known.get("files"):
         return True
     del _load()["ports"][str(f["item"])]
     return False
@@ -523,8 +524,63 @@ def _births(item: str) -> list | None:
     return sorted(out) if out and all(b[2] is not None for b in out) else None
 
 
+def _as_put(path: str) -> tuple[str, list]:
+    """(veredicto, [ruta real, contenido]) de un fichero de un servicio puesto a mano: el de un paquete, intacto; el que
+    no es de ninguno, por su resumen, y solo si nadie más que root puede cambiarlo."""
+    from arx.modules import exeid, fsworker, guard, provenance
+    real = os.path.realpath(path)
+    try:
+        if provenance.package_of(real):
+            return guard._pkg_file_strict(real), [real, "package"]
+        st = os.lstat(real)
+    except provenance.NoAnswer:
+        return "pending", []
+    except OSError:
+        return "no", []
+    chain = fsworker.chain(path)   # el fichero y cada directorio, por la ruta escrita y por la real
+    if not stat.S_ISREG(st.st_mode) or chain and any(at and (at["uid"] != 0 or at["mode"] & 0o022) for _p, at, *_ in chain):
+        return "no", []
+    got = exeid._sum(real, st) if chain and all(x[1] for x in chain) else None
+    return ("ok", [real, got]) if got else ("pending", [])   # un disco que no contesta no es un cambio
+
+
+def _by_hand(pids) -> tuple[str, dict]:
+    """(veredicto, {exes, units, files}) de un servicio que nadie empaquetó (k3s, o containerd copiado en /usr/local).
+    No hay paquete que lo avale: lo que lo identifica es el contenido de cada fichero suyo, y con uno distinto es otro."""
+    from arx.modules import containers, exeid, guard, sensors
+    exes, units = set(), set()
+    for pid in pids:
+        unit = sensors._unit_of_pid(str(pid))
+        try:
+            exe = os.readlink(f"/proc/{pid}/exe")
+        except OSError:
+            return "pending", {}
+        if not unit or unit.startswith("snap.") or guard._TRANSIENT.search(unit) or containers.of_pid(pid) or \
+                exe.endswith(" (deleted)") or exeid.another(pid, exe) or _INTERPRETER.match(os.path.basename(exe)):
+            return "no", {}
+        exes.add(exe)
+        units.add(unit)
+    parts = set(exes)
+    for unit in units:
+        frag, drops = guard._unit_files(unit)
+        entries = guard._exec_entries(unit)
+        if not frag or not entries or frag.startswith("/run/"):
+            return "no", {}
+        parts |= {frag} | {p for p in drops if not _arx_wrote(p)}
+        for path, argv in entries:
+            path = path if "/" in path else shutil.which(path, path=UNIT_PATH) or path
+            parts |= {path, *guard._interp_scripts(path, argv)}
+        parts |= {p for p in guard._unit_env_files(unit) if os.path.lexists(p)}
+    files = {}
+    for path in sorted(parts):
+        v, files[path] = _as_put(path)
+        if v != "ok":
+            return v, {}
+    return "ok", {"exes": sorted(exes), "units": sorted(units), "files": files}
+
+
 def _mover(item: str) -> tuple[str, dict]:
-    """(veredicto, apunte) del servicio de paquete que escucha en un puerto de los que cambian de número."""
+    """(veredicto, apunte) del servicio que escucha en un puerto de los que cambian de número."""
     from arx.modules import exeid, provenance
     target = {"proto": "tcp", "port": int(item.split()[1])}
     born = _births(item)
@@ -535,7 +591,8 @@ def _mover(item: str) -> tuple[str, dict]:
         except (OSError, provenance.NoAnswer):
             return "pending", {}
         if not pkg:
-            return "no", {}
+            v, by = _by_hand([b[1] for b in born])
+            return v, {**by, "packages": [], "born": born} if by else {}
         packages.add(pkg.partition(":")[0])
     if not packages:
         return "no", {}
@@ -563,8 +620,8 @@ def keep(change) -> None:
 
 
 def _owner(item: str, now: float) -> dict | None:
-    """El apunte del servicio de paquete que escucha en ese puerto, si lo hay; de lo que no es de uno no se vuelve a
-    preguntar en un rato."""
+    """El apunte del servicio que escucha en ese puerto, si lo hay; de lo que no es de uno no se vuelve a preguntar en un
+    rato."""
     asked = _state.setdefault("movers", {})
     for old in [i for i, at in asked.items() if not 0 <= now - at < MOVER_AGAIN_S]:
         del asked[old]
@@ -592,19 +649,22 @@ def _note_movers(base: dict, now: float) -> None:
 
 def _note_warned(f: dict, now: float) -> None:
     """De quién es un puerto de esos del que se acaba de avisar. El aviso sigue su camino; cuando su servicio vuelva a
-    arrancar con otro número, es el mismo puerto y no otro aviso."""
+    arrancar con otro número, es el mismo puerto y no otro aviso. El que nadie empaquetó no se apunta aquí: a ese solo lo
+    avala la línea base, así que avisa hasta que una persona lo acepte."""
     item, warned = str(f.get("item")), _load()["warned"]
     if (f.get("target") or {}).get("gone") or f.get("postponed") or item in warned or not _moving(item):
         return
     rec = _owner(item, now)
-    if rec is not None and not any(_harm(e, f) for e in rec["exes"]):
+    if rec is not None and rec.get("files"):
+        _state["movers"].pop(item, None)   # al aceptarlo se apunta sin esperar
+    elif rec is not None and not any(_harm(e, f) for e in rec["exes"]):
         _keep_port(item, rec, now, "warned")
 
 
 def _moved_port(f: dict, now: float) -> bool:
-    """El puerto de siempre de un servicio de paquete, con otro número porque el servicio volvió a arrancar: mismo
-    programa y misma unidad, intactos; procesos nuevos, y el número de antes ya no escucha. Se toma en su lugar. Sin
-    alguna de esas cosas, avisa como cualquier puerto nuevo."""
+    """El puerto de siempre de un servicio, con otro número porque el servicio volvió a arrancar: mismo programa y misma
+    unidad, intactos (o, sin paquete, con el mismo contenido); procesos nuevos, y el número de antes ya no escucha. Se
+    toma en su lugar. Sin alguna de esas cosas, avisa como cualquier puerto nuevo."""
     from arx.modules import provenance
     item, ports, warned = str(f.get("item")), _load()["ports"], _load()["warned"]
     if (f.get("target") or {}).get("gone") or not _moving(item):
@@ -618,7 +678,7 @@ def _moved_port(f: dict, now: float) -> bool:
     if v != "ok" or not rec["born"]:
         return False
     for old, was in before.items():
-        if was["exes"] == rec["exes"] and was["units"] == rec["units"] and \
+        if was["exes"] == rec["exes"] and was["units"] == rec["units"] and was.get("files") == rec.get("files") and \
                 not any(b in was["born"] for b in rec["born"]) and \
                 not provenance._listener_pids("tcp", int(old.split()[1])) and not any(_harm(e, f) for e in rec["exes"]):
             ports.pop(old, None)
