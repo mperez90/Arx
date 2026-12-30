@@ -139,6 +139,87 @@ class WhatTheGateLeftSaid(_Left):
             self.assertIsNone(self.policy.decide())
 
 
+class WhileItIsOpen(_Left):
+    """What the guardian does in its sweeps while the gate is out with that window."""
+
+    def setUp(self):
+        super().setUp()
+        self.put, self.woken = [], []
+        from arx.modules import guard
+        for p in (mock.patch.object(selfprotect, "_dropins_wanted", lambda: {os.path.join(self.d, "no-dropin"): "x"}),
+                  mock.patch.object(selfprotect, "_put_back", lambda st: (self.put.append(1), (True, None))[1]),
+                  mock.patch.object(selfprotect, "_systemd_show", lambda *a, **k: {"ActiveState": "inactive"}),
+                  mock.patch.object(guard, "_wake_in", lambda why, s: self.woken.append((why, s))),
+                  mock.patch.dict(selfprotect._dropin_doubt, clear=True)):
+            p.start()
+            self.addCleanup(p.stop)
+
+    def over(self):
+        wall, boot = time.time() + 601, selfprotect._boot_clock() + 601
+        for p in (mock.patch.object(selfprotect.time, "time", lambda: wall),
+                  mock.patch.object(selfprotect, "_boot_clock", lambda: boot)):
+            p.start()
+            self.addCleanup(p.stop)
+
+    def test_the_dropins_wait_for_its_end_and_come_back_without_a_notice(self):
+        self.leave()
+        self.assertEqual(selfprotect._keep_dropin(ON, wait=False), [])
+        self.assertEqual(self.put, [])
+        self.over()
+        self.assertEqual(selfprotect._keep_dropin(ON, wait=False), [])
+        self.assertEqual(self.put, [1])
+
+    def test_without_that_window_they_come_back_and_it_is_said(self):
+        self.leave(reason=None)
+        self.assertEqual([f["sev"] for f in selfprotect._keep_dropin(ON, wait=False)], ["high"])
+        self.assertEqual(self.put, [1])
+
+    def test_the_units_are_judged_once_it_is_over(self):
+        seen = []
+
+        class Judged(Exception):
+            pass
+
+        def foreign(unit, *a, **k):
+            seen.append(unit)
+            raise Judged
+
+        self.leave()
+        with mock.patch.object(selfprotect, "_in_guard_unit", lambda: True), \
+                mock.patch.object(selfprotect, "foreign_dropins", foreign):
+            self.assertEqual(selfprotect.keep_units(ON, wait=False), [])
+            self.assertEqual(seen, [])
+            self.over()
+            with self.assertRaises(Judged):
+                selfprotect.keep_units(ON, wait=False)
+
+    def test_the_silence_of_the_gate_is_told_once_it_is_over(self):
+        self.leave()
+        selfprotect._gate_seen["silent_since"] = 0.0
+        self.assertFalse(selfprotect._gate_silent_too_long(now=500.0))
+        (why, s), = self.woken                              # y se vuelve a mirar justo al acabar
+        self.assertEqual(why, "gate_silent")
+        self.assertTrue(590 < s <= 601, s)
+        self.over()
+        self.assertTrue(selfprotect._gate_silent_too_long(now=1101.0))
+
+    def test_a_gate_that_went_without_a_window_is_told_as_always(self):
+        self.leave(reason=None)
+        selfprotect._gate_seen["silent_since"] = 0.0
+        self.assertTrue(selfprotect._gate_silent_too_long(now=500.0))
+
+    def test_the_holding_of_opens_is_told_missing_once_it_is_over(self):
+        from arx import config
+        from arx.modules import filewatch
+        self.leave()
+        (pathlib.Path(config.state_dir()) / "self.json").write_text('{"%s": "x"}' % gate.UNIT_PATH, encoding="utf-8")
+        with mock.patch.object(filewatch, "gate_word", lambda: None), \
+                mock.patch.dict(gate._quiet, {"since": time.monotonic() - 500, "ran": True}):
+            self.assertEqual(gate.health_findings(), [])
+            self.over()
+            self.assertEqual([f["kind"] for f in gate.health_findings()], ["sensor_loss"])
+
+
 class WithoutASetInTheKernel(_Left):
     def setUp(self):
         super().setUp()

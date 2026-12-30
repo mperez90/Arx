@@ -6969,6 +6969,8 @@ def health_findings() -> list[dict]:
                       bool((config.read_json(_state_path(), {}) or {}).get("ran")))
     if not _quiet["ran"] or now - _quiet["since"] < selfprotect.GATE_SILENT_GRACE_S:
         return []
+    if selfprotect.left_window_open():
+        return []       # lo paró una cuenta con su ventana, que sigue abierta: al acabar, si no ha vuelto
     return [{"kind": "sensor_loss", "sev": "high", "fp_key": "sensor_loss|arx-gate",
              "detail": tr("arx-gate is not running: sensitive-file reads are only noticed (not held) and exec prevention "
                           "is off"),

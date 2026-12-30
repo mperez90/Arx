@@ -23759,6 +23759,8 @@ def _gate_silent_too_long(now: float | None = None) -> bool:
             (_systemd_show("arx-gate.service", ("ActiveState",)) or {}).get("ActiveState") == "activating":
         left = min(10.0, GATE_STARTING_GRACE_S - (now - since))
     if left <= 0:
+        left = left_window_s()       # lo paró una cuenta, con su ventana: se dice si al acabar no ha vuelto
+    if left <= 0:
         return True
     try:
         from arx.modules import guard
@@ -25787,7 +25789,12 @@ def gate_trusted(st: dict) -> bool:
 
 
 def left_window_open() -> bool:
-    """Sin gate que conteste: ¿se paró con la ventana de una cuenta, y sigue abierta? Lo dice lo que ese gate dejó en su
+    """Sin gate que conteste: ¿se paró con la ventana de una cuenta, y sigue abierta? (left_window_s)"""
+    return left_window_s() > 0
+
+
+def left_window_s() -> float:
+    """Los segundos que le quedan a la ventana de una cuenta con la que se paró el gate, sin él; 0, ninguna. Lo dice lo que ese gate dejó en su
     conjunto del núcleo al irse (ANCHOR_WINDOW, que solo escribe quien está registrado en él): su arranque y sus cuentas,
     que tienen que ser las del gate que este guardián ha seguido (gate_trusted), y cuándo acaba la ventana, por la hora y
     por el reloj desde el arranque. Solo cuenta un conjunto de Arx, que el núcleo guarda y en el que este guardián está
@@ -25796,7 +25803,7 @@ def left_window_open() -> bool:
     try:
         sets = bpflsm.secret_sets()
         if not sets:
-            return not _gate_seen.get("tainted") and _boot_clock() < _seen_window.get("b_until", 0.0)
+            return 0.0 if _gate_seen.get("tainted") else max(0.0, _seen_window.get("b_until", 0.0) - _boot_clock())
         now, boot = time.time(), _boot_clock()
         for a in bpflsm.anchor_entries() or []:
             if a["kind"] != bpflsm.ANCHOR_WINDOW:
@@ -25807,10 +25814,10 @@ def left_window_open() -> bool:
             left = {"started": started, "accounts": accts.rstrip(b"\0").decode("ascii", "replace") or None}
             if gate_trusted(left) and _guard_registered(a["set"]) and _arx_sets([a["set"]]) \
                     and probe_outsider(a["set"]) is None:
-                return True
+                return min(a["at"] - now, b_until - boot)
     except Exception as _err:  # noqa: BLE001 - sin poder leerlo no hay ventana que valga: se niega, como siempre
-        vitals.swallowed("selfprotect.left_window_open", _err)
-    return False
+        vitals.swallowed("selfprotect.left_window_s", _err)
+    return 0.0
 
 
 def followed_window(st: dict | None) -> bool:
@@ -26316,6 +26323,8 @@ def keep_units(cfg_at_start: dict | None, st: dict | None = None, wait: bool | N
     if not isinstance(st, dict) and wait:
         return []   # el gate vivo no contesta: puede haber una ventana abierta; el barrido siguiente
     blind = not isinstance(st, dict)
+    if blind and left_window_open():
+        return []   # el gate se paró con la ventana de una cuenta, que sigue abierta: igual que si contestara
     st = st if isinstance(st, dict) else {}
     if st.get("unlocked_until") and float(st["unlocked_until"]) > time.time():
         return []   # la ventana de una cuenta: lo que se cambie ahora es a propósito
@@ -26474,6 +26483,12 @@ def _keep_dropin(cfg_at_start: dict | None, st: dict | None = None, wait: bool |
         wait = _window_unknown(st) if wait is None else wait
     if not isinstance(st, dict) and wait:
         return []   # el gate vivo no contesta: puede haber una ventana abierta; el barrido siguiente
+    if not isinstance(st, dict) and left_window_open():
+        # el gate se paró con esa ventana, que sigue abierta: igual que si contestara. Con ellos puestos, systemd no deja
+        # parar ni reiniciar lo que la ventana permite
+        _seen_window["at"] = time.time()
+        _dropin_doubt.clear()
+        return []
     st = st if isinstance(st, dict) else {}
     if followed_window(st):
         # la hora en que se vio abierta, no la de su fin: cerrada antes de tiempo (protect lock), ese fin aún no ha llegado
