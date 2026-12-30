@@ -914,6 +914,34 @@ def _short(items, n: int = 3) -> str:
     return shown + (f" (+{len(items) - n})" if len(items) > n else "")
 
 
+_NO_LOGIN = ("nologin", "false")   # el programa de una cuenta con la que nadie entra
+
+
+def service_accounts(added, removed, before: Parsed | None, after: Parsed | None) -> bool:
+    """¿Lo que cambia en /etc/passwd son solo cuentas de servicio nuevas, como las que crea un paquete al instalarse?
+    Todas las líneas son añadidas; cada una, de una cuenta que no estaba, con número y grupo propios de un servicio
+    (ni el de root ni uno que ya tuviera otra cuenta) y sin programa con el que entrar. Lo demás es un cambio de cuentas
+    como cualquiera. Lo que cada cuenta nueva puede hacer lo mira aparte users.py, por sus grupos y por sudo."""
+    if not added or removed or before is None or after is None:
+        return False
+    try:
+        old = [str(line).split(":") for line in before.canon or ()]
+        names, uids = {f[0] for f in old}, {f[2] for f in old if len(f) > 2}
+        for line in added:
+            f = str(line).split(":")
+            if len(f) != 7 or not f[0] or f[0][0] in "+-" or f[0] in names or f[2] in uids:
+                return False
+            if not (f[2].isascii() and f[2].isdigit() and f[3].isascii() and f[3].isdigit()):
+                return False
+            if not (0 < int(f[2]) < 1000 and int(f[3]) >= 100) or f[6].rsplit("/", 1)[-1] not in _NO_LOGIN:
+                return False
+            names.add(f[0])
+            uids.add(f[2])
+    except (TypeError, ValueError):
+        return False
+    return True
+
+
 def classify(group: str, before: Parsed | None, after: Parsed | None) -> Change | None:
     """¿Cambió lo que el sistema hará? None si no. `before`/`after` None = el fichero no existía."""
     if after is not None and not after.ok:
@@ -1099,6 +1127,9 @@ def classify(group: str, before: Parsed | None, after: Parsed | None) -> Change 
     if got is not None or group in ("boot_menu", "sysctl_conf"):   # de estos, solo lo que dice esa función es noticia
         return got
     if group == "passwd":
+        if service_accounts(added, removed, before, after):
+            return Change("med", tr("new service accounts that cannot log in: {items}", items=_short(added)),
+                          added, removed)
         return Change("high" if added else "med", tr("accounts changed: {items}", items=_short(added or removed)),
                       added, removed)
     if group == "apt_keys":

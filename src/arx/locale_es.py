@@ -2395,6 +2395,8 @@ ES = {
         'orden programada retirada: {items}',
     'accounts changed: {items}':
         'cambiaron las cuentas: {items}',
+    'new service accounts that cannot log in: {items}':
+        'cuentas de servicio nuevas, con las que no se puede entrar: {items}',
     'new APT signing key':
         'nueva clave de firma de APT',
     'APT signing key removed':
