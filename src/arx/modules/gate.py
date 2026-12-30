@@ -5515,8 +5515,8 @@ def _run_service(cfg: dict | None = None) -> int:
         writer.start()
         looker = threading.Thread(target=_watchdog, args=(g, writer), name="arx-gate-watchdog", daemon=True)
         looker.start()
-        watched.set()          # desde aquí, el plazo de la parada lo lleva él
         turns.essential("watchdog", looker)
+        watched.set()          # desde aquí, el plazo de la parada lo lleva él
         _stop_policy(g, keeper)
         # gatefix: las marcas de PERMISO, lo último antes del bucle. Hasta aquí nadie espera al gate (arrancar el
         # backend, el freno y la autoprotección lleva su tiempo); desde aquí, cada apertura retenida tiene quien la
