@@ -720,6 +720,8 @@ class GuardLoop(Base):
 
 
 SOFT_CALLS = {
+    # qué intentos de parar el vigía de DNS se avisaron ya; sin disco sigue en memoria y tras un reinicio se repite el aviso
+    "modules/dnsearly.py:_remember",
     # lo que contestó el TPM sobre su certificado; sin disco se le vuelve a preguntar
     "modules/tpmchip.py:update",
     # lo contado del libro de accesos; sin disco sigue en memoria, y lo encontrado se avisa igual

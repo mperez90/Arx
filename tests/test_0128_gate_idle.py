@@ -59,7 +59,7 @@ class PublishedIds(unittest.TestCase):
         p = mock.patch.object(selfprotect.config, "write_json", lambda path, data, **k: self.writes.append(data))
         p.start()
         self.addCleanup(p.stop)
-        selfprotect._published.update(ids=None, at=0.0)
+        selfprotect._published.update(ids=None, at=0.0, before=None)
 
     def test_the_same_ids_are_not_written_every_two_seconds(self):
         for t in range(10):

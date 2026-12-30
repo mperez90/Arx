@@ -155,6 +155,28 @@ class Programs(unittest.TestCase):
         selfprotect._publish_ids({101, 900})
         self.assertEqual(self.other(), {101, 102, 103, 900})
 
+    def test_the_ones_of_the_gate_before_stay_a_while(self):
+        """El guardián puede haberlos mirado justo antes del relevo."""
+        with mock.patch.object(pkgdb, "NO_PROCESSES", True):
+            self.arx(2)
+        selfprotect._publish_ids({101, 102}, now=10.0)
+        with mock.patch.dict(selfprotect._published, {"ids": None, "at": 0.0, "before": None}), \
+                mock.patch.object(bpflsm, "loaded", set()):
+            t = 1000.0
+            selfprotect._publish_ids({201}, now=t)
+            self.assertEqual(self.other(), {101, 102, 201})
+            selfprotect._publish_ids({201, 202}, now=t + selfprotect.PUBLISH_BEFORE_S - 1)
+            self.assertEqual(self.other(), {101, 102, 201, 202})
+            selfprotect._publish_ids({201, 202}, now=t + selfprotect.PUBLISH_BEFORE_S)
+            self.assertEqual(self.other(), {201, 202})
+
+    def test_the_ones_of_a_gate_of_another_boot_do_not_stay(self):
+        selfprotect._publish_ids({101}, now=10.0)
+        self.boot = "b"
+        with mock.patch.dict(selfprotect._published, {"ids": None, "at": 0.0, "before": None}):
+            selfprotect._publish_ids({201}, now=1000.0)
+            self.assertEqual(self.other(), {201})
+
     def test_the_gate_writes_now_and_then_while_it_loads(self):
         with mock.patch.object(pkgdb, "NO_PROCESSES", True), mock.patch.object(config, "write_json", wraps=config.write_json) as w:
             self.arx(50)

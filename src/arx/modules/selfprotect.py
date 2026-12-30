@@ -17649,8 +17649,9 @@ IDS_FILE = "arx-bpf-ids.json"
 
 
 PUBLISH_EVERY_S = 60.0
-_published: dict = {"ids": None, "at": 0.0, "loading": -1e9, "last": None, "more": False}
+_published: dict = {"ids": None, "at": 0.0, "loading": -1e9, "last": None, "more": False, "before": None, "before_until": 0.0}
 _publishing = threading.Lock()
+PUBLISH_BEFORE_S = 300.0     # lo que siguen en la lista los programas que apuntó el gate anterior
 PUBLISH_LOADING_S = 0.25     # mientras carga: cada escritura llega al disco
 GATE_LOADING_S = 5.0         # entre dos escrituras de un gate que está cargando
 GATE_LOAD_MAX_S = 60.0       # lo que vale, desde que se escribió, que la lista diga que faltan
@@ -17669,6 +17670,15 @@ def _zfs_dev_ok(d) -> bool:
         return False
 
 
+def _listed_before(now: float) -> frozenset:
+    """Los ids que apuntó el gate anterior en este arranque, durante PUBLISH_BEFORE_S desde que publica este: el
+    guardián compara la lista con los programas que miró al empezar su vuelta, y entre ellos están los que el anterior
+    dejó puestos hasta el relevo."""
+    if _published.get("before") is None:
+        _published.update(before=frozenset(gate_ids()), before_until=now + PUBLISH_BEFORE_S)
+    return _published["before"] if now < _published["before_until"] else frozenset()
+
+
 def _publish_ids(ids, now: float | None = None, more: bool = False) -> None:
     """Los ids de los programas y mapas de Arx, para que las comprobaciones de Arx no los pidan (lo negaría el núcleo
     a la CLI, que no es un proceso del servicio). rc12: los mismos ids no se reescriben cada 2 s (0,3 ms): al cambiar,
@@ -17676,6 +17686,7 @@ def _publish_ids(ids, now: float | None = None, more: bool = False) -> None:
     from arx.modules import bpflsm
     now = time.monotonic() if now is None else now
     ids = frozenset(int(i) for i in ids) | bpflsm.loaded     # y los que cargó este proceso, estén o no en la lista
+    ids |= _listed_before(now)
     if ids == _published["ids"] and more == _published.get("more", False) and 0 <= now - _published["at"] < PUBLISH_EVERY_S:
         return
     try:

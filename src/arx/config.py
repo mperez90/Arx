@@ -2057,7 +2057,8 @@ CACHE_NAMES = frozenset({
 })
 SEALED_NAMES = CACHE_NAMES | frozenset({
     "access-book.json", "authsvc-origins.json", "baseline.json", "box-programs.json", "canaries.json",
-    "cfg-writers.json", "decided_marks.json", "decisions.json", "deferred-alerts.json", "dns_seen.json",
+    "cfg-writers.json", "decided_marks.json", "decisions.json", "deferred-alerts.json", "dns-told.json",
+    "dns_seen.json",
     "dnslong.json", "egress.json", "exfil.json", "flow_openings.json", "human_cleared.json", "image-loads-seen.json",
     "integrity_bursts.json", "learn-auto.json", "localnet.json", "maturation-hwm.json", "netmemory.json",
     "netnew.json", "nft_table.json", "notify_mute.json", "own-artifacts.json", "past.json", "pkg-accounts.json",

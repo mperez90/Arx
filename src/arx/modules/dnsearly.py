@@ -30,7 +30,7 @@ import sys
 import threading
 import time
 
-from arx import config
+from arx import config, statefile
 from arx.i18n import tr
 from arx.modules import vitals
 from arx.textio import textread
@@ -1365,6 +1365,28 @@ def before() -> tuple[float, frozenset] | None:
 _told: dict = {"refused": None}
 _unheard: dict = {"n": 0, "waits": 0}   # las negadas sin gate de las que ya se decidió, y los barridos esperando saberlo
 UNHEARD_WAITS = 3
+TOLD_FILE = statefile.lookup("dns-told.json")
+
+
+def _recall() -> None:
+    """Lo que ya decidió el guardián anterior de las paradas negadas en este arranque: al reiniciarse no se vuelven a
+    contar ni a juzgar. Lo que no se pueda dar por bueno, o sea de otro arranque, se juzga de nuevo."""
+    _told["refused"] = 0
+    d = TOLD_FILE.read({})
+    boot = boot_id()
+    if not isinstance(d, dict) or not boot or d.get("boot") != boot:
+        return
+    refused, unheard = d.get("refused"), d.get("unheard")
+    if all(type(n) is int and n >= 0 for n in (refused, unheard)):
+        _told["refused"] = refused
+        _unheard.update(n=unheard, waits=0)
+
+
+def _remember() -> None:
+    """Lo decidido, para el guardián siguiente."""
+    boot = boot_id()
+    if boot:
+        TOLD_FILE.write({"boot": boot, "refused": _told["refused"], "unheard": _unheard["n"]}, soft=True)
 
 
 def _in_a_window(data: dict) -> int | None:
@@ -1470,10 +1492,14 @@ def findings(now: float | None = None) -> list[dict]:
     data = store()
     out = []
     refused = data["refused"] if data and data["same_boot"] else 0
-    seen = _told["refused"] or 0
+    if _told["refused"] is None:
+        _recall()
+    seen = _told["refused"]
     asked = _in_a_window(data) if refused > seen else 0
     if asked is not None:
         _told["refused"] = refused
+        if refused != seen:
+            _remember()
         seen += asked
     if asked is not None and refused > seen:
         out.append({"sev": "high", "kind": "self_tamper",

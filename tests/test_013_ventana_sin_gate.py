@@ -197,6 +197,36 @@ class TheDnsWatchWasRefused(_Left):
         self.back(k)
         self.assertEqual(self.said(), [])
 
+    @staticmethod
+    def another_guard():
+        """The guard starts again: nothing in its memory."""
+        dnsearly._told.update(refused=None)
+        dnsearly._unheard.update(n=0, waits=0)
+
+    def test_the_next_guard_does_not_judge_it_again(self):
+        self.leave()
+        self.refuse()
+        self.assertEqual(self.said(), [])
+        self.another_guard()
+        self.sec.a.clear()                      # the window is not known any more
+        self.assertEqual(self.said(), [])
+        self.refuse()                           # another one, with no window: only that one
+        out = self.said()
+        self.assertEqual(len(out), 1)
+        self.assertIn("(1 ", out[0])
+        self.another_guard()
+        self.assertEqual(self.said(), [])
+
+    def test_what_was_decided_in_another_boot_or_makes_no_sense_does_not_count(self):
+        for left in ({"boot": "arranque-0", "refused": 9, "unheard": 9}, {"boot": "arranque-1", "refused": "9"},
+                     {"boot": "arranque-1", "refused": True, "unheard": 9}, []):
+            with self.subTest(left=left):
+                dnsearly.TOLD_FILE.write(left)
+                self.another_guard()
+                self.leave(reason=None)
+                self.refuse()
+                self.assertEqual(len(self.said()), 1)
+
     def test_while_the_gate_is_starting_it_waits_and_then_decides(self):
         k = self.leave()
         self.refuse()

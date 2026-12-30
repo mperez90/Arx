@@ -197,6 +197,7 @@ _ENTRIES = (
     StateFile("daily_report.json", "guard", run_overlay=True, lock="daily_report", decides="no"),
     StateFile("decisions.json", "ai.decisions", decides="seal"),
     StateFile("deferred-alerts.json", "notify", lock="notify_deferred", decides="seal"),
+    StateFile("dns-told.json", "dnsearly", decides="seal"),   # las paradas negadas del vigía que el guardián ya decidió
     StateFile("dns_early.json", "dnsearly", decides="no"),
     StateFile("dns_seen.json", "dnstunnel", decides="seal"),
     StateFile("dnslong.json", "dnstunnel", decides="seal"),
