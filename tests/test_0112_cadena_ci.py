@@ -240,10 +240,29 @@ class Pinning(unittest.TestCase):
 
     def test_ci_image_resolves_and_refuses_what_is_not_pinned(self):
         tool = os.path.join(ROOT, "scripts", "ci-image")
-        r = subprocess.run(["sh", tool, "rocky9"], capture_output=True, text=True)
+        env = {**os.environ, "ARX_CI_PULL": ""}
+        r = subprocess.run(["sh", tool, "rocky9"], capture_output=True, text=True, env=env)
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertRegex(r.stdout.strip(), r"^rockylinux/rockylinux:9@sha256:[0-9a-f]{64}$")
-        self.assertNotEqual(subprocess.run(["sh", tool, "nope"], capture_output=True).returncode, 0)
+        self.assertNotEqual(subprocess.run(["sh", tool, "nope"], capture_output=True, env=env).returncode, 0)
+
+    def test_the_image_is_downloaded_first_and_a_cut_download_is_tried_again(self):
+        """Con ARX_CI_PULL=1: si no está se baja, un corte se reintenta, y por la salida solo va la referencia."""
+        self.assertIn('ARX_CI_PULL: "1"', read(".github/workflows/ci.yml"))
+        for fails, there, rc, pulls in ((0, False, 0, 1), (2, False, 0, 3), (9, False, 1, 4), (0, True, 0, 0)):
+            with self.subTest(fails=fails, there=there), tempfile.TemporaryDirectory() as d:
+                for name, body in (("docker", f'[ "$1" = image ] && exit {0 if there else 1}\n'
+                                              f'echo "$*" >> {d}/calls; echo ruido\n'
+                                              f'[ "$(grep -c . {d}/calls)" -gt {fails} ]\n'), ("sleep", ":\n")):
+                    with open(os.path.join(d, name), "w") as f:
+                        f.write("#!/bin/sh\n" + body)
+                    os.chmod(os.path.join(d, name), 0o755)
+                r = subprocess.run(["sh", os.path.join(ROOT, "scripts", "ci-image"), "rocky9"], capture_output=True, text=True,
+                                   env={**os.environ, "ARX_CI_PULL": "1", "PATH": d + ":" + os.environ["PATH"]})
+                self.assertEqual(r.returncode, rc, r.stderr)
+                self.assertRegex(r.stdout, r"^rockylinux/rockylinux:9@sha256:[0-9a-f]{64}\n$" if rc == 0 else r"^$")
+                calls = os.path.join(d, "calls")
+                self.assertEqual(sum(1 for _ in open(calls)) if os.path.exists(calls) else 0, pulls)
 
     def test_the_apt_index_goes_with_the_images(self):
         """El índice de apt de las imágenes de Debian y Ubuntu, fijado en los snapshots a una fecha junto a los digests."""

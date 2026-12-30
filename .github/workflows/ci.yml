@@ -17,6 +17,9 @@ on:
 permissions:
   contents: read
 
+env:
+  ARX_CI_PULL: "1"   # cada imagen se baja antes de usarla, con reintentos (scripts/ci-image)
+
 # En una rama de trabajo, un push nuevo reemplaza la ejecución del anterior: solo interesa el último commit, y así la
 # cola no se llena. En la rama principal, las de versión, las etiquetas y a mano, cada ejecución termina.
 concurrency:
