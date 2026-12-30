@@ -146,7 +146,7 @@ def _respond_webshell_file(finding: dict, target: dict, cfg, ttl_min) -> tuple[s
 def _respond_ptrace(finding: dict, target: dict, cfg, ttl_min) -> tuple[str, dict | None]:
     """Leer la memoria de otro proceso: el que lee, suspendido."""
     if finding.get("sev") in ("info", "low"):
-        return tr("debugging in a login session: logged only"), None
+        return tr("debugging in a login session, or of its own child: logged only"), None
     if target.get("service_packaged"):   # 0.1.2 (O10): EDR, KernelCare, CRIU: aviso, sin suspender
         return tr("a packaged service reading another process's memory: alert only"), None
     return actuators._suspend_tracer(target, finding)

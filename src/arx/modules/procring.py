@@ -49,7 +49,7 @@ MAX_ENTRIES = 8192    # cada nacimiento dentro de un script cuenta
 SLACK_S = 2.0         # solo hacia atrás desde el exec: el instante de Arx y el del kernel no son el mismo reloj
 MAX_DEPTH = 16        # cada subshell es un nivel
 CN_IDX_PROC = 1
-FORK, EXEC, EXIT = 0x1, 0x2, 0x80000000
+FORK, EXEC, PTRACE, EXIT = 0x1, 0x2, 0x100, 0x80000000
 _SCRIPT = re.compile(r"^/var/lib/dpkg/(?:info/(?P<pkg>[A-Za-z0-9][A-Za-z0-9+.:_-]*)\.(?:preinst|postinst|prerm|postrm)"
                      r"|tmp\.ci/(?:preinst|postinst|prerm|postrm))$")
 
@@ -62,6 +62,10 @@ _by_pid: dict = {}    # pid → [claves], las más recientes al final
 NAMES_TTL_S = 600
 NAMES_MAX = 8192
 _names: dict = {}
+BIRTHS_MAX = 4096
+_born: dict[int, int] = {}      # proceso → quién lo creó, de los últimos que han nacido
+TRACERS_MAX = 1024
+_tracers: dict[int, dict] = {}  # quien se ha enganchado a otros → {"own", "other": los segundos en que lo hizo, "cgroup"}
 engines_run: collections.deque = collections.deque(maxlen=64)   # los motores de contenedores recién ejecutados (ransomware.meet_engines)
 
 
@@ -70,6 +74,8 @@ def clear() -> None:
         _ring.clear()
         _by_pid.clear()
         _names.clear()
+        _born.clear()
+        _tracers.clear()
         engines_run.clear()
 
 
@@ -223,7 +229,12 @@ def feed(data: bytes, births_only: bool = False) -> None:
             if what == FORK and len(body) >= 52:
                 _thread, parent, tid, tgid = struct.unpack_from("=IIII", body, 36)
                 if tid == tgid:   # un hilo no es un proceso
+                    _note_birth(parent, tgid)
                     observe_fork(parent, tgid, at)
+            elif what == PTRACE and len(body) >= 52:
+                _thread, victim, _tid, tracer = struct.unpack_from("=IIII", body, 36)
+                if tracer:        # 0: se suelta
+                    observe_attach(tracer, victim, at)
             elif births_only:
                 continue
             elif what == EXEC:
@@ -234,6 +245,44 @@ def feed(data: bytes, births_only: bool = False) -> None:
                     observe_exit(tgid, at)
     except Exception:  # noqa: BLE001 - como observe_exec
         return
+
+
+def _note_birth(parent: int, pid: int) -> None:
+    with _lock:
+        _born.pop(pid, None)
+        _born[pid] = parent
+        while len(_born) > BIRTHS_MAX:
+            del _born[next(iter(_born))]
+
+
+def observe_attach(tracer: int, victim: int, at: float) -> None:
+    """Un proceso se engancha a otro con ptrace: se apunta si es hijo suyo y dónde vive quien lo hace. auditd lo cuenta después,
+    cuando los dos pueden haber salido ya, y con el número que la víctima tiene dentro de su contenedor."""
+    with _lock:
+        parent = _born.get(victim)
+    if parent is None:
+        parent = (_stat(victim) or (None,))[0]
+    cgroup = next((line[3:].strip("/") for line in _read(f"/proc/{tracer}/cgroup", 4096).decode("utf-8", "replace").split("\n")
+                   if line.startswith("0::")), "")
+    with _lock:
+        row = _tracers.pop(tracer, None) or {"own": set(), "other": set(), "cgroup": ""}
+        _tracers[tracer] = row
+        row["cgroup"] = cgroup or row["cgroup"]
+        for seconds in (row["own"], row["other"]):
+            seconds.difference_update([s for s in seconds if at - s > NAMES_TTL_S])
+        row["own" if parent == tracer else "other"].add(int(at))
+        while len(_tracers) > TRACERS_MAX:
+            del _tracers[next(iter(_tracers))]
+
+
+def attached(tracer: int, at: float | None) -> tuple[bool, str]:
+    """(¿todo aquello a lo que se enganchó alrededor de ese instante eran hijos suyos?, el cgroup de quien lo hizo)."""
+    with _lock:
+        row = _tracers.get(tracer)
+        if row is None or at is None:
+            return False, ""
+        near = range(int(at) - 1, int(at) + 2)
+        return any(s in row["own"] for s in near) and not any(s in row["other"] for s in near), row["cgroup"]
 
 
 # los motores de contenedores sin root (ransomware.engine_store_dirs): de estos se anota también qué fichero corre
@@ -346,6 +395,8 @@ def lost(now: float | None = None) -> None:
     try:
         now = time.time() if now is None else now
         with _lock:
+            _born.clear()
+            _tracers.clear()
             for entry in _ring.values():
                 if entry["exit"] is None:
                     entry["exit"] = now

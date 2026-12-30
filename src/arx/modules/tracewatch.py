@@ -14,6 +14,7 @@ Ninguna fuente lo enseña todo, y se cruzan:
 Las funciones con las que se esconde algo las mira rootcheck.check_hooks, y los parches en caliente (livepatch) son del núcleo."""
 from __future__ import annotations
 
+import bisect
 import ctypes
 import hashlib
 import os
@@ -57,6 +58,7 @@ _by_fd: dict[int, tuple] = {}            # lo mismo de los que solo enseña un d
 _walked: dict[int, int] = {}             # programa sin enlace → vueltas que lleva así
 _loose: dict[str, int] = {}              # lo que nadie explica → vueltas seguidas que lleva
 _syms: dict[int, str] = {}               # dirección → función (con KASLR no cambia hasta reiniciar)
+_from: dict[str, str] = {}               # sitio dado por su posición en el núcleo, o por su dirección → función
 _at: dict[str, set[int]] = {}            # función → sus direcciones, de las que ha hecho falta comparar
 _mounts: dict[str, int | None] = {}
 
@@ -91,6 +93,9 @@ def text(name: str, places, fs: str) -> str | None:
         return None
 
 
+PLACE = re.compile(r"_s?text\+(?:[1-9]\d{0,11}|0x[0-9a-fA-F]{1,12})|0x[0-9a-fA-F]{1,16}")
+
+
 def plain(name: str) -> str:
     """El nombre de la función, sin su módulo («módulo:función») ni la posición dentro de ella."""
     return name.rpartition(":")[2].split("+", 1)[0].split("%", 1)[0]
@@ -98,13 +103,14 @@ def plain(name: str) -> str:
 
 def events(text_: str) -> list[tuple[str, str]]:
     """[(qué, función)] de un kprobe_events o un dynamic_events: «p:grupo/nombre [módulo:]función[+n] args…», «r4:…» de vuelta,
-    «f:…» de entrada o de salida (función%return), que puede llevar varias."""
+    «f:…» de entrada o de salida (función%return), que puede llevar varias. Lo que se da por su posición en el núcleo queda como está,
+    para named()."""
     out = []
     for line in textlines(text_):
         part = line.split()
         if len(part) >= 2 and re.fullmatch(r"[prf]\d*(?::\S+)?", part[0]) and not part[1].startswith("/"):
             what = "fprobe" if part[0][0] == "f" else "kprobe"
-            out += [(what, plain(f)) for f in part[1].split(",") if f and not f.startswith("!")]
+            out += [(what, f if PLACE.fullmatch(f) else plain(f)) for f in part[1].split(",") if f and not f.startswith("!")]
     return out
 
 
@@ -154,6 +160,32 @@ def _symbols(addrs) -> list[str]:
             for a in _syms.keys() - set(addrs):
                 del _syms[a]
     return sorted({_syms.get(a, "?") for a in addrs})
+
+
+def named(places) -> dict[str, str]:
+    """{sitio: función} de los que se dan contando desde el principio del núcleo («_text+n», como los pone perf) o por su dirección:
+    la función que los contiene."""
+    want = {p for p in places if PLACE.fullmatch(p)}
+    if new := want - _from.keys():
+        try:
+            with open("/proc/kallsyms", encoding="ascii", errors="replace", newline="\n") as f:
+                code = [(int(part[0], 16), part[2]) for part in map(str.split, f) if len(part) > 2 and part[1] in "tTwW"]
+            base = {n: at for at, n in reversed(code) if n in ("_text", "_stext")}
+            code = sorted((c for c in code if c[0] and c[1] not in base), key=lambda c: c[0])
+            starts = [at for at, _n in code]
+            for p in new:
+                name, _, off = p.partition("+")
+                at = int(p, 16) if p.startswith("0x") else base.get(name, 0) and base[name] + int(off, 0)
+                if at and (i := bisect.bisect_right(starts, at)):
+                    _from[p] = code[bisect.bisect_left(starts, starts[i - 1])][1]
+        except (OSError, ValueError) as err:
+            vitals.swallowed("tracewatch.named", err)
+            return {p: _from.get(p) or plain(p) for p in want}
+        for p in new:
+            _from.setdefault(p, plain(p))
+    for gone in _from.keys() - want:
+        del _from[gone]
+    return dict(_from)
 
 
 def _same(lost: dict[str, set[int]], names: set[str]) -> set[str]:
@@ -342,7 +374,9 @@ def others(known: set[str]) -> list[tuple[str, set[str], str]]:
     núcleo no dice la función de un enlace (antes de 6.6) ni queda un descriptor perf, su kprobe sale aquí, sin dueño."""
     from arx.modules import rootcheck, uprobes
     files = None
-    typed = dict.fromkeys(e for name in ("kprobe_events", "dynamic_events") for e in events(text(name, rootcheck.TRACING, "tracefs") or ""))
+    asked = [e for name in ("kprobe_events", "dynamic_events") for e in events(text(name, rootcheck.TRACING, "tracefs") or "")]
+    where = named(f for _what, f in asked)
+    typed = dict.fromkeys((what, where.get(f, f)) for what, f in asked)
     out = [(what, f, "tracefs") for what, f in typed if f not in known]
     for path, _off in uprobes.parse_events(text("uprobe_events", rootcheck.TRACING, "tracefs") or ""):
         files = arx_files() if files is None else files

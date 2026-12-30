@@ -2655,8 +2655,10 @@ ES = {
         'suspender el proceso que se enganchó (caduca solo)',
     'suspending is reversible and stops the memory reading at once':
         'suspender es reversible y corta la lectura de memoria al momento',
-    'debugging in a login session: logged only':
-        'depuración en una sesión de login: solo se registra',
+    'debugging in a login session, or of its own child: logged only':
+        'depuración en una sesión de login, o de un hijo suyo: solo se registra',
+    ' · its own child':
+        ' · hijo suyo',
     'its command line names a miner or a mining pool':
         'su línea de órdenes nombra un minero o un pool de minería',
     'it is a known miner':

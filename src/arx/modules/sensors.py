@@ -1981,8 +1981,10 @@ def read_ptrace_events(lines: list[str] | None = None) -> list[dict]:
     """W3: quién se enganchó a qué proceso. Gravedad por la víctima y el contexto:
     · víctima sshd, sudo, su, un agente de claves, logind, polkit o el propio Arx → crit (robo de credenciales);
     · quien se engancha es un servicio o vive en un contenedor → high;
+    · un hijo de quien se engancha (`strace orden`, `gdb programa`) → info, también desde un servicio: ya era suyo;
     · un depurador (gdb, strace…) en una sesión de login → info (alguien depurando);
     · lo demás → med."""
+    from arx.modules import kcover, privwatch, procring
     lines = [line for ev in _audit_new(PTRACE_KEY) for line in ev] if lines is None else lines
     out, seen = [], set()
     for line in lines:
@@ -2003,6 +2005,8 @@ def read_ptrace_events(lines: list[str] | None = None) -> list[dict]:
             pass
         tname, vname = os.path.basename(exe), os.path.basename(target_exe)
         cg = _proc_cgroup(int(tracer)) if str(tracer).isdigit() else ""
+        own, was = procring.attached(int(tracer), kcover._audit_time([line])) if str(tracer).isdigit() else (False, "")
+        cg = cg or was                                   # ya ha salido: donde vivía al engancharse
         login = f.get("auid", "4294967295") not in ("4294967295", "-1")
         quiet = False
         if _PTRACE_SENSITIVE.match(vname):
@@ -2010,12 +2014,14 @@ def read_ptrace_events(lines: list[str] | None = None) -> list[dict]:
             # núcleo para el mismo acto: una sesión de administración, informativo (el `sudo strace -p sshd` de un
             # admin ya no es crítico por aquí); un servicio de paquete (EDR, KernelCare/libcare, CRIU), alto sin
             # suspender; de fuera de un paquete o desde un sitio temporal, crítico
-            from arx.modules import kcover, privwatch
+            own = False
             auid = int(f["auid"]) if login and str(f.get("auid", "")).isdigit() else None
             # la sesión de quien tiene ahora ese número solo si aún es quien se enganchó (kcover._audit_actor)
             actor = kcover._audit_actor(int(tracer), exe, kcover._audit_time([line])) if str(tracer).isdigit() else None
             sev = privwatch.memory_sev(auid, exe, actor)
             quiet = sev != "crit" and auid is None
+        elif own:
+            sev = "info"
         elif (str(tracer).isdigit() and _in_a_container(cg, int(tracer))) or \
                 (cg.startswith(("system.slice/", "arx.slice/")) and cg.endswith(".service")):
             sev = "high"
@@ -2023,21 +2029,21 @@ def read_ptrace_events(lines: list[str] | None = None) -> list[dict]:
             sev = "info"
         else:
             sev = "med"
-        key = (exe, target_exe or str(victim))
+        key = (exe, target_exe or str(victim), own)
         if key in seen:
             continue
         seen.add(key)
         out.append({
             "sev": sev, "kind": "ptrace_attach",
             "detail": tr("{exe} (pid {pid}) attached to {victim} (pid {vpid}) and can read its memory",
-                         exe=exe, pid=tracer, victim=target_exe or "?", vpid=victim),
+                         exe=exe, pid=tracer, victim=target_exe or "?", vpid=victim) + (tr(" · its own child") if own else ""),
             "why": tr("attaching to another process reads or changes its memory: it is how passwords are stolen "
                       "from sshd or sudo and how code is injected into a service"),
             "target": {"pid": int(tracer) if str(tracer).isdigit() else None, "exe": exe, "victim_pid": victim,
                        "victim_exe": target_exe, "uid": f.get("uid"), **({"service_packaged": True} if quiet else {}),
                        # 02-H3: contra sshd, sudo, un agente de claves…: la prueba que el operador puede citar
                        **({"rule": "sensitive_victim"} if _PTRACE_SENSITIVE.match(vname) else {})},
-            "fp_key": f"ptrace_attach|{exe}|{target_exe or victim}"})
+            "fp_key": f"ptrace_attach|{exe}|{target_exe or victim}" + ("|own" if own else "")})
     return out[-MAX_EVENTS:]
 
 

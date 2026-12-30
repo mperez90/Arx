@@ -10,6 +10,7 @@ Corre con:  python -m unittest discover -s tests
 """
 import os
 import shutil
+import struct
 
 os.environ["ARX_LANG"] = "es"
 
@@ -20,7 +21,7 @@ from unittest import mock  # noqa: E402
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
-from arx.modules import execwatch, response, sensors  # noqa: E402
+from arx.modules import execwatch, procring, response, sensors  # noqa: E402
 import _fakeproc  # noqa: E402  (pids inventados: su /proc, simulado)
 
 
@@ -163,6 +164,76 @@ class Ptrace(unittest.TestCase):
         self.cg[777] = "system.slice/web.service"
         ev = sensors.read_ptrace_events([self.line(exe="/usr/bin/python3.12", a1="64")])
         self.assertEqual(ev[0]["sev"], "high")
+
+    def connector(self, what, *numbers, at=1765000000.1):
+        """Un aviso del conector de procesos, con el reloj puesto en `at`."""
+        body = struct.pack("=I", procring.CN_IDX_PROC).ljust(20, b"\0") + struct.pack("=IIQ", what, 0, 0) + struct.pack("=IIII", *numbers)
+        with mock.patch.object(procring.time, "time", return_value=at), mock.patch.object(procring.time, "monotonic", return_value=0.0):
+            procring.feed(struct.pack("=I", 16 + len(body)).ljust(16, b"\0") + body)
+
+    def attach(self, *events, **line):
+        """Lo que se dice del enganche de un servicio después de esos avisos."""
+        procring.clear()
+        self.addCleanup(procring.clear)
+        self.cg[777] = "system.slice/web.service"
+        with mock.patch.object(procring, "_stat", return_value=None), \
+                mock.patch.object(procring, "_read", return_value=b"0::/system.slice/web.service\n"):
+            for what, *numbers in events:
+                self.connector(what, *numbers)
+        return sensors.read_ptrace_events([self.line(**{"exe": "/usr/bin/strace", "a1": "64", **line})])
+
+    def test_a_service_that_attaches_to_its_own_child_is_info(self):
+        (one,) = self.attach((procring.FORK, 777, 777, 100, 100), (procring.PTRACE, 100, 100, 777, 777))
+        self.assertEqual(one["sev"], "info")
+        self.assertIn("hijo suyo", one["detail"])
+        from arx.modules.response import tier1
+        status, undo = tier1._respond_ptrace(one, one["target"], {}, None)
+        self.assertIn("solo se registra", status)
+        self.assertIsNone(undo)
+
+    def test_a_child_of_somebody_else_is_not_its_own(self):
+        for events in (
+                [(procring.FORK, 555, 555, 100, 100), (procring.PTRACE, 100, 100, 777, 777)],
+                [(procring.PTRACE, 100, 100, 777, 777)],                                          # no se sabe de quién es
+                [(procring.FORK, 777, 777, 100, 100)],                                            # no consta el enganche
+                [(procring.FORK, 777, 777, 100, 100), (procring.PTRACE, 100, 100, 777, 777), (procring.PTRACE, 90, 90, 777, 777)]):
+            (one,) = self.attach(*events)
+            self.assertEqual(one["sev"], "high", events)
+
+    def test_another_moment_does_not_count(self):
+        procring.clear()
+        self.addCleanup(procring.clear)
+        with mock.patch.object(procring, "_stat", return_value=(777, 1)):
+            procring.observe_attach(777, 100, 1765000000.1)
+        self.assertTrue(procring.attached(777, 1765000001.0)[0])
+        self.assertFalse(procring.attached(777, 1765000009.0)[0])
+        self.assertFalse(procring.attached(777, None)[0])
+        procring.lost(1765000002.0)
+        self.assertEqual(procring.attached(777, 1765000000.1), (False, ""))
+
+    def test_its_own_child_with_the_name_of_sshd_is_critical(self):
+        (one,) = self.attach((procring.FORK, 777, 777, 100, 100), (procring.PTRACE, 100, 100, 777, 777), a1="4d2",
+                             exe="/tmp/strace")             # uno de paquete da otra gravedad, esté o no en este servidor
+        self.assertEqual(one["sev"], "crit")
+
+    def test_a_service_that_has_already_exited_is_still_a_service(self):
+        procring.clear()
+        self.addCleanup(procring.clear)
+        with mock.patch.object(procring, "_stat", return_value=(1, 1)), \
+                mock.patch.object(procring, "_read", return_value=b"0::/system.slice/web.service\n"):
+            procring.observe_attach(777, 100, 1765000000.1)
+        (one,) = sensors.read_ptrace_events([self.line(exe="/usr/bin/strace", a1="64")])
+        self.assertEqual(one["sev"], "high")
+
+    def test_what_is_kept_has_a_size(self):
+        procring.clear()
+        self.addCleanup(procring.clear)
+        for n in range(procring.BIRTHS_MAX + 5):
+            procring._note_birth(1, n)
+        with mock.patch.object(procring, "_read", return_value=b""):
+            for n in range(procring.TRACERS_MAX + 5):
+                procring.observe_attach(5000 + n, 7, 1.0)
+        self.assertEqual((len(procring._born), len(procring._tracers)), (procring.BIRTHS_MAX, procring.TRACERS_MAX))
 
     def test_the_response_only_suspends_and_never_touches_files(self):
         calls = []

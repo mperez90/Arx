@@ -481,6 +481,30 @@ class Watching(hooks.Kernel):
         self.look()
         self.assertEqual([r["shown"] for r in tw._now["rows"]], ["kprobe do_exit (tracefs)", "fprobe tcp_close (tracefs)", "fprobe nf_x (tracefs)"])
 
+    def test_a_place_counted_from_the_start_of_the_kernel(self):
+        tw._from.clear()
+        self.addCleanup(tw._from.clear)
+        self.files = {"kprobe_events": "p:probe/a _text+4660\np:probe/b 0xffff800000002010\np:probe/c _text+16\np:probe/d tcp_close+8\n"}
+        symbols = ("ffff800000000000 T _text\nffff800000000000 t _stext\nffff800000001200 T vfs_fallocate\n"
+                   "ffff800000001200 T __alias\nffff800000002000 t do_exit\nffff800000003000 D data\n")
+        opened = mock.mock_open(read_data=symbols)
+        with mock.patch.object(tw, "open", opened, create=True):
+            self.look()
+            self.look()
+        self.assertEqual(sorted(r["shown"] for r in tw._now["rows"]), [
+            "kprobe _text (tracefs)", "kprobe do_exit (tracefs)", "kprobe tcp_close (tracefs)", "kprobe vfs_fallocate (tracefs)"])
+        self.assertEqual(opened.call_count, 1)
+
+    def test_a_kernel_that_does_not_show_its_addresses(self):
+        for symbols in ("0000000000000000 T _text\n0000000000000000 T do_exit\n", ""):
+            tw._from.clear()
+            with mock.patch.object(tw, "open", mock.mock_open(read_data=symbols), create=True):
+                self.assertEqual(tw.named(["_text+4660", "do_exit"]), {"_text+4660": "_text"})
+        tw._from.clear()
+        with mock.patch.object(tw, "open", side_effect=OSError, create=True):
+            self.assertEqual(tw.named(["_text+4660"]), {"_text+4660": "_text"})
+        self.assertEqual(tw._from, {})                       # se vuelve a mirar
+
     def test_the_callbacks_of_the_kernel(self):
         for name in ("irqsoff_tracer_call", "wakeup_tracer_call", "pstore_ftrace_call", "function_trace_call"):
             self.assertEqual(tw.callbacks(f"schedule (1) \t({name}+0x0/0x50)\n"), [], name)
