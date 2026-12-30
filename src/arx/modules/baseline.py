@@ -30,7 +30,7 @@ from pathlib import Path
 
 from arx import config
 from arx.i18n import tr
-from arx.modules import recon, safepath, statsig
+from arx.modules import recon, safepath, statsig, sweepcache
 from arx.textio import textlines
 from arx.statelock import serialized
 
@@ -61,17 +61,26 @@ def _baseline_path():
 
 
 # ── instantánea de comportamiento ────────────────────────────────────────────
-def _launched_by_arx(pid: int) -> bool:
+def _launched_by_arx(pid: int, judged: dict[str | None, bool] | None = None) -> bool:
     """M4 (revisión): fuera de la muestra solo lo que lanzó Arx: desciende del guardián, del gate o del vigía comprobados
     (selfprotect.is_arx). Dónde corra da igual: lo que root meta en el slice de mantenimiento o en el cgroup del servicio
-    tiene otro padre, y cuenta como cualquier otro. El propio servicio, también: es un programa de este sistema."""
+    tiene otro padre, y cuenta como cualquier otro. El propio servicio, también: es un programa de este sistema. En
+    `judged`, lo que se contestó de cada texto de cgroup en esta pasada: casi todos los procesos comparten unos pocos."""
     from arx.modules import proctable, selfprotect
     st = proctable.stat_fields(pid)
     try:
         ppid = int(st[1]) if st else 0
     except (ValueError, IndexError):
         return False
-    return ppid > 1 and _in_arx_cgroup(proctable.cgroup_text(pid)) and selfprotect.is_arx(pid)
+    if ppid <= 1:
+        return False
+    text = proctable.cgroup_text(pid)
+    ours = judged.get(text) if judged is not None else None
+    if ours is None:
+        ours = _in_arx_cgroup(text)
+        if judged is not None:
+            judged[text] = ours
+    return ours and selfprotect.is_arx(pid)
 
 
 def _in_arx_cgroup(cgroup_text: str | None) -> bool:
@@ -99,6 +108,7 @@ def _executables() -> list[str]:
         exes = set()
         engineup.forget_seen()
         boxed = _container_pids()
+        judged: dict[str | None, bool] = {}
         if live:
             pids = proctable.pids()
         else:
@@ -106,7 +116,7 @@ def _executables() -> list[str]:
         for pid in pids:
             if pid in boxed:
                 continue
-            if live and _launched_by_arx(pid):
+            if live and _launched_by_arx(pid, judged):
                 continue   # H16 (campo rc3): lo que lanza Arx (sus scopes de mantenimiento: systemd-run) no es del sistema
             if live:
                 exe = proctable.exe_link(pid)
@@ -1064,10 +1074,14 @@ def _parse(s):
 HWM_PERSIST_S = 300
 
 
-@serialized("baseline_hwm", soft=True)
 def _maturation_hwm(now):
     """Marca MÁXIMA de tiempo vista, persistida: un reloj que retrocede no la encoge, así que no reabre ni alarga
-    la ventana de maduración (HZ#M3-4)."""
+    la ventana de maduración. En un barrido se lee del disco una vez: la preguntan muchas comprobaciones."""
+    return max(now, sweepcache.memo(("maturation_hwm", str(config.state_dir())), lambda: _stored_hwm(now)))
+
+
+@serialized("baseline_hwm", soft=True)
+def _stored_hwm(now):
     path = config.state_dir() / "maturation-hwm.json"
     prev = _parse((config.read_json(path, {}) or {}).get("hwm"))
     hwm = max(prev, now) if prev else now

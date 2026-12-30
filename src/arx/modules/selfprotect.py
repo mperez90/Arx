@@ -1537,13 +1537,15 @@ def _channel_keeps(g: dict | None, key: str, old: dict | None, new: dict | None)
 
 def config_suspicious(old: dict | None, new: dict | None) -> list[str]:
     """Las claves de config.json que cambiaron de una forma que pide cuenta (vacío: todo endurece o es contabilidad)."""
+    # una sección vacía es como no tenerla: quitar lo último que había en ella (o escribirla vacía) no es otro cambio
+    a, b = ({k: v for k, v in _flat(d).items() if v != {}} for d in (old, new))
+    if a == b:
+        return []
     try:
         from arx.modules import config_cli
         schema = config_cli._schema()
     except Exception:  # noqa: BLE001 - sin el esquema, nada se da por inofensivo
         schema = {}
-    # una sección vacía es como no tenerla: quitar lo último que había en ella (o escribirla vacía) no es otro cambio
-    a, b = ({k: v for k, v in _flat(d).items() if v != {}} for d in (old, new))
     return [k for k in sorted(set(a) | set(b))
             if a.get(k) != b.get(k) and not _free_change(k, a.get(k), b.get(k), k in b, schema)]
 

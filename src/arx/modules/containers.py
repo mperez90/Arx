@@ -24,7 +24,7 @@ import stat
 
 from arx import redact
 from arx.memo import UNKNOWN, Memo
-from arx.modules import fusefence, statsig
+from arx.modules import fusefence, proctable, statsig
 from arx.textio import textlines
 
 PROC_ROOT = "/proc"
@@ -459,11 +459,9 @@ def any_running() -> bool:
         pids = [int(p) for p in os.listdir(PROC_ROOT) if p.isdigit()]
     except OSError:
         return True
-    for pid in pids:
-        box = identify(_cgroup(pid))
-        if box and box["runtime"] not in SYSTEM_CONTAINERS:
-            return True
-    return False
+    # casi todos los procesos comparten unos pocos cgroups: cada texto se juzga una vez
+    texts = {(proctable.cgroup_text(pid) if PROC_ROOT == "/proc" else _cgroup(pid)) or "" for pid in pids}
+    return any(box and box["runtime"] not in SYSTEM_CONTAINERS for box in map(identify, texts))
 
 
 def in_systems(exe: str) -> list[tuple[int, int, dict]]:

@@ -20,6 +20,7 @@ import contextlib
 import errno
 import hashlib
 import json
+import marshal
 import os
 import re
 import secrets
@@ -196,6 +197,41 @@ def _managed(path: Path) -> bool:
     return False
 
 
+# El guardián relee en cada barrido ficheros que casi nunca cambian: los mismos bytes dan siempre los mismos valores, así
+# que se analizan una vez. Se compara el contenido entero, no su fecha, y cada lectura recibe su propia copia. Solo entra lo
+# que se lee dos veces igual, y nunca un fichero de STRICT_CAPS (entre ellos, los que llevan secretos).
+PARSED_MIN, PARSED_MAX, PARSED_TOTAL = 4 << 10, 2 << 20, 6 << 20
+_parsed: dict[tuple[str, bytes], bytes] = {}
+_parsed_once: dict[tuple[str, int, int], None] = {}
+_parsed_lock = threading.Lock()
+
+
+def _parsed_as(kind: str, raw: bytes, parse):
+    """`parse()`, recordado por el contenido de `raw`. Lo que `parse` lanza no se recuerda."""
+    if not PARSED_MIN <= len(raw) <= PARSED_MAX:
+        return parse()
+    key = (kind, raw)
+    kept = _parsed.get(key)
+    if kept is not None:
+        return marshal.loads(kept)
+    value = parse()
+    once = (kind, len(raw), hash(raw))
+    with _parsed_lock:
+        if once not in _parsed_once:
+            _parsed_once[once] = None
+            while len(_parsed_once) > 64:
+                del _parsed_once[next(iter(_parsed_once))]
+            return value
+        del _parsed_once[once]
+        try:
+            _parsed[key] = marshal.dumps(value)
+        except ValueError:      # demasiado anidado para guardarlo: se analiza cada vez
+            return value
+        while sum(len(k[1]) + len(v) for k, v in _parsed.items()) > PARSED_TOTAL:
+            del _parsed[next(iter(_parsed))]
+    return value
+
+
 def _parse(raw: bytes):
     """El JSON de unos bytes; ValueError si no lo es (también un fichero vacío: la huella típica de un corte)."""
     return json.loads(raw)
@@ -275,7 +311,8 @@ def parse_strict(path, raw: bytes, size: int | None = None):
 
 
 def _parse_for(path, raw: bytes, size: int | None = None):
-    return parse_strict(path, raw, size) if strict_cap(path) is not None else _parse(raw)
+    return parse_strict(path, raw, size) if strict_cap(path) is not None else \
+        _parsed_as("json", raw, lambda: _parse(raw))
 
 
 def _read_bounded(path, cap_of=None) -> tuple[bytes, int]:

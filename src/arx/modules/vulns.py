@@ -41,7 +41,7 @@ from arx import config, runcmd
 from arx.i18n import tr
 from arx.textio import textlines
 from arx.statelock import serialized
-from arx.modules import treeops
+from arx.modules import statsig, treeops
 
 OSV = "https://osv-vulnerabilities.storage.googleapis.com"
 UBUNTU_OVAL = "https://security-metadata.canonical.com/oval"
@@ -675,13 +675,23 @@ def report() -> dict:
 
 # ── en el guardián ───────────────────────────────────────────────────────────
 _seen_report = [None]
+_seen_file: list = [None]
 
 
 def findings(rep: dict | None = None) -> list[dict]:
     """Del informe, lo que merece un aviso: un KEV expuesto (crítico), un KEV o un EPSS alto expuesto (alto). Una vez
     por informe nuevo; el fp hace el resto (un mismo aviso no se repite)."""
-    rep = report() if rep is None else rep
+    seen = None
+    if rep is None:
+        try:
+            seen = statsig.sig(os.stat(_dir() / "report.json"))
+        except OSError:
+            pass
+        if seen is not None and _seen_report[0] is not None and seen == _seen_file[0]:
+            return []   # el mismo fichero que ya se miró: no se vuelve a leer
+        rep = report()
     if not rep.get("ok") or rep.get("at") == _seen_report[0]:
+        _seen_file[0] = seen
         return []
     _seen_report[0] = rep.get("at")
     out = []

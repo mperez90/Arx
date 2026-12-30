@@ -1561,10 +1561,25 @@ def _contains(path: str, needle: bytes) -> bool:
     return st is None or bool(_inside.get((path, needle, statsig.sig(st)), look, unknown=True))
 
 
+_listed = Memo(ttl=86400, size=64)      # (directorio, qué se busca, versión del directorio) → los nombres que hay
+
+
+def _names_in(d: str, what, wanted) -> tuple[str, ...]:
+    """Los nombres de ese directorio que cumplen `wanted` (`what` lo identifica). Se lista una vez por versión del directorio:
+    crear, borrar o cambiar de nombre una entrada la mueve, y uno que acaba de cambiar se lista siempre."""
+    st = fusefence.safe_stat(d)
+    if st is None:
+        return ()
+    return _listed.get((d, what, statsig.sig(st)), lambda: tuple(n for n in os.listdir(d) if wanted(n)), unknown=())
+
+
+def _like(d: str, start: str, end: str = "") -> list[str]:
+    return [f"{d}/{n}" for n in _names_in(d, (start, end), lambda n: n.startswith(start) and n.endswith(end))]
+
+
 def _libs(stem: str) -> list[str]:
-    import glob
-    return [p for d in ("/usr/lib/*-linux-gnu", "/usr/lib64", "/usr/lib", "/usr/local/lib") for p in glob.glob(f"{d}/{stem}*")
-            if not os.path.islink(p)]
+    where = [*_like("/usr/lib", "", "-linux-gnu"), "/usr/lib64", "/usr/lib", "/usr/local/lib"]
+    return [p for d in where for p in _like(d, stem) if not os.path.islink(p)]
 
 
 _PHP_INI = ("/etc/php", "/etc/php.d", "/etc/php.ini", "/etc/php-fpm.d", "/etc/php-fpm.conf", "/usr/local/etc")
@@ -1597,11 +1612,11 @@ def php_jit(roots=_PHP_INI) -> bool:
 
 def _jit_off(path: str) -> bool:
     """¿Se compiló ese python con el JIT dentro pero apagado (`yes-off`, lo que traen las distribuciones)?"""
-    import glob
     stem = re.search(r"3\.\d+", path.rpartition("/")[2])
     root = path.rpartition("/bin/")[0]
-    conf = [p for lib in ("lib", "lib64") for p in glob.glob(f"{root}/{lib}/{'python' + stem.group(0) if stem else 'python3*'}"
-                                                             "/_sysconfigdata_*.py")]
+    homes = [h for lib in ("lib", "lib64")
+             for h in ([f"{root}/{lib}/python{stem.group(0)}"] if stem else _like(f"{root}/{lib}", "python3"))]
+    conf = [p for h in homes for p in _like(h, "_sysconfigdata_", ".py")]
     return bool(conf) and all(_contains(p, b"experimental-jit=yes-off") for p in conf)
 
 
@@ -1643,16 +1658,14 @@ def interpreters(dirs=_DIRS) -> dict[str, int]:
     excepción."""
     ks = _ks()
     from arx.modules import execwatch
+
+    def reads(n: str) -> bool:
+        return bool(execwatch._SCRIPT_INTERPRETER_RE.match(n)) or n.startswith("php-")
+
     out: dict[str, int] = {}
     for d in dirs:
-        try:
-            names = os.listdir(d)
-        except OSError:
-            continue
-        for n in names:
-            interp, script = _INTERP_RE.match(n), execwatch._SCRIPT_INTERPRETER_RE.match(n) or n.startswith("php-")
-            if not interp and not script:
-                continue
+        for n in _names_in(d, "interpreters", lambda n: _INTERP_RE.match(n) or reads(n)):
+            interp, script = _INTERP_RE.match(n), reads(n)
             p = os.path.realpath(f"{d}/{n}")
             if not os.path.isfile(p) or p.rpartition("/")[2] in ("busybox", "coreutils", "pypy3", "luajit"):
                 continue
@@ -1663,8 +1676,7 @@ def interpreters(dirs=_DIRS) -> dict[str, int]:
                 out[p] = out.get(p, 0) | bits
     for p in sorted(_running())[:64]:
         n = p.rpartition("/")[2]
-        reads = execwatch._SCRIPT_INTERPRETER_RE.match(n) or n.startswith("php-")
-        out[p] = (0 if _jits(p, n) else ks.X_INTERP) | (ks.X_SCRIPT | family(n) << ks.X_FAMILY_SHIFT if reads else 0)
+        out[p] = (0 if _jits(p, n) else ks.X_INTERP) | (ks.X_SCRIPT | family(n) << ks.X_FAMILY_SHIFT if reads(n) else 0)
     for d in _MODPHP:
         try:
             if any(n.startswith("libphp") for n in os.listdir(d)) and not php_jit():

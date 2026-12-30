@@ -775,7 +775,7 @@ SOFT_CALLS = {
     "modules/witness.py:_update_target", "modules/witness.py:beat_once",
     "notify.py:defer_findings", "notify.py:_record_results", "notify.py:take_deferred",
     "telemetry.py:due", "telemetry.py:send", "export/prom.py:deliver", "export/runner.py:update_state",
-    "modules/baseline.py:_maturation_hwm", "modules/baseline.py:auto_start",
+    "modules/baseline.py:_stored_hwm", "modules/baseline.py:auto_start",
     # 0.1.2 · límites (L4-3): la medida de una regla de vacuna sobre el host es una caché (se vuelve a medir si falta)
     "modules/vaccines.py:_note_bench",
     # 0.1.2 · quién intentó leer lo que solo lee el gate; sin disco va a la capa de /run, y si se pierde el aviso se repite
