@@ -3972,10 +3972,33 @@ def window_return(start=None) -> bool:
 WATCHDOG_SIGNALS = (6, 9)     # SIGABRT, SIGKILL: el vigía de systemd (WatchdogSignal=): una carga colgada
 
 
+TAINT_DIE = 128               # /proc/sys/kernel/tainted: el núcleo falló (oops o BUG) en este arranque
+SEAL_DEATHS_BLIND = 5         # muertes seguidas cargando el mismo programa, sin nada que diga que fue él, que lo sellan
+
+
+def _load_failed_the_kernel(at: float) -> str:
+    """¿Hay algo que diga que al gate anterior lo paró el programa que cargaba desde `at` (segundos desde el arranque del
+    equipo)? «oops»: el núcleo falló en este arranque, o no se puede saber; «hung»: seguía cargándolo pasado lo que se
+    espera a un paso del núcleo; «»: no, murió por otra cosa mientras lo cargaba (el equipo muy cargado, la memoria)."""
+    from arx.modules import gate
+    try:
+        with open("/proc/sys/kernel/tainted", "rb") as fh:
+            if int(fh.read(64)) & TAINT_DIE:
+                return "oops"
+    except (OSError, ValueError):
+        return "oops"
+    try:
+        mine = int(arxprog.stat_fields("/proc/self/stat")[19]) / (os.sysconf("SC_CLK_TCK") or 100)
+    except (OSError, ValueError, IndexError):
+        return "oops"
+    return "hung" if mine - float(at) >= gate.KERNEL_STEP_MAX_S else ""
+
+
 def _killed_by_someone(sec, have: dict) -> bool:
     """¿Al gate anterior (el que apuntaba lo que cargaba: ANCHOR_GATE_PID) lo mató alguien conocido? Lo dice el núcleo
     (SecretGuard.killed_by, de ftguard). Sin registro (murió solo: un fallo del núcleo, la memoria) o con la señal del
-    vigía de systemd (PID 1 con WatchdogSignal: una carga colgada), no: esa muerte cuenta."""
+    vigía de systemd (PID 1 con WatchdogSignal: una carga colgada), no: esa muerte cuenta (si basta para sellarlo lo dice
+    _load_failed_the_kernel)."""
     from arx.modules import bpflsm
     killed_by = getattr(sec, "killed_by", None)
     pids = [aid for (kind, _a, aid) in have if kind == bpflsm.ANCHOR_GATE_PID]
@@ -5383,6 +5406,7 @@ def _advancing(since: float | None = None) -> float:
         return since
     if not gate._giving_up["done"]:
         gate._sd_notify("WATCHDOG=1")
+        gate.beat_between(now)
     return now
 
 
@@ -7261,15 +7285,20 @@ class Keeper:
                 sec.prog_drop(kind, a, aid)
                 if known:
                     continue                                 # lo mató alguien conocido mientras cargaba: no cuenta
-                if (bpflsm.ANCHOR_PROG_DIED, a, aid) in have and (bpflsm.ANCHOR_PROG_SEALED, a, aid) not in have:
-                    # la segunda muerte seguida cargando el mismo: un oops repite (un kill ajeno coincide una vez)
+                if (bpflsm.ANCHOR_PROG_SEALED, a, aid) in have:
+                    continue
+                deaths = 1 + round(have.get((bpflsm.ANCHOR_PROG_DIED, a, aid), (0.0, b""))[0])
+                why = _load_failed_the_kernel(at) if deaths >= 2 else ""
+                if why or deaths >= SEAL_DEATHS_BLIND:
+                    # la segunda muerte seguida cargando el mismo, con algo que diga que fue él: un oops repite. Sin nada
+                    # que lo diga puede ser el equipo, que va lento: se sigue cargando, hasta SEAL_DEATHS_BLIND
                     sec.prog_put(bpflsm.ANCHOR_PROG_SEALED, a, aid, at, digest)
                     sec.prog_drop(bpflsm.ANCHOR_PROG_DIED, a, aid)
                     with self.lock:
                         self.events.append({"at": time.time(), "action": "self_program_sealed", "id": aid,
-                                            "why": "oops"})
-                elif (bpflsm.ANCHOR_PROG_SEALED, a, aid) not in have and bpflsm._prog_room(sec):
-                    sec.prog_put(bpflsm.ANCHOR_PROG_DIED, a, aid, at, digest)
+                                            "why": why or "deaths"})
+                elif deaths > 1 or bpflsm._prog_room(sec):
+                    sec.prog_put(bpflsm.ANCHOR_PROG_DIED, a, aid, float(deaths), digest)
         except OSError as _err:
             vitals.swallowed("selfprotect.Keeper._seal_programs", _err)
         bpflsm.seal_with(sec)
@@ -9797,7 +9826,8 @@ class Keeper:
         now = time.monotonic() if now is None else now
         if now - getattr(self, "_sealed_said", -1e12) < self.SEALED_SAY_S:
             return
-        names = sorted(str(v) for v in bpflsm.sealed_now().values())
+        # «?»: uno que este gate aún no ha ido a cargar; se dice cuando se sepa cuál es y qué deja de cubrir
+        names = sorted(str(v) for v in bpflsm.sealed_now().values() if v != "?")
         if not names:
             return
         self._sealed_said = now
@@ -22095,12 +22125,17 @@ def findings(events: list[dict]) -> list[dict]:
                                   "them, look at who did"),
                         "fp_key": f"self_tamper|bpf_env|{','.join(e.get('changed') or [])}"})
         elif a == "self_program_sealed":   # gate-vuelve (2)
+            failed = e.get("why") in (None, "oops")
             out.append({"sev": "high", "kind": "self_tamper",
                         "detail": tr("Arx's gate died while it was loading one of its kernel programs: it does not load "
                                      "that one again until the server restarts or Arx or the kernel is updated, and "
                                      "the protection it gives is missing until then"),
                         "why": tr("the kernel failed with that program (look at:  journalctl -k -b | grep -i bpf). "
-                                  "The rest of Arx keeps working; arx protect status says which one is missing"),
+                                  "The rest of Arx keeps working; arx protect status says which one is missing")
+                        if failed else
+                        tr("the kernel did not finish loading it, or the gate stopped several times in a row while it "
+                           "did (look at:  journalctl -b -u arx-gate). The rest of Arx keeps working; arx protect "
+                           "status says which one is missing"),
                         "fp_key": f"self_tamper|prog_sealed|{e.get('id')}"})
         elif a == "self_places_record" and e.get("why") == "old":
             out.append({"sev": "info", "kind": "self_tamper",
@@ -23590,10 +23625,12 @@ def gate_beat(ask: bool = False) -> dict:
 # B111a: un reinicio legítimo del gate (needrestart tras actualizar Python, systemd tras un fallo) lo deja sin contestar
 # unos segundos. Lo más largo es el del watchdog: congelado, WatchdogSec=10s hasta que systemd lo da por colgado, parar
 # (TimeoutStopSec=15s), RestartSec=500ms y, como mucho, READY_LIMIT_S=30 hasta READY (tras un arranque bueno no espera
-# nada): 56 s (needrestart, 46 s). El aviso
+# nada): 56 s (needrestart, 46 s). En un equipo muy cargado el arranque puede tardar READY_BUSY_MAX_S más sin estar parado:
+# mientras systemd diga que está arrancando, se espera hasta GATE_STARTING_GRACE_S. El aviso
 # de un gate parado sale cuando lleva sin contestar más que eso, con margen; mientras, el barrido se adelanta a ese
 # momento.
 GATE_SILENT_GRACE_S = 70.0
+GATE_STARTING_GRACE_S = 160.0
 
 
 def _gate_silent_too_long(now: float | None = None) -> bool:
@@ -23604,6 +23641,9 @@ def _gate_silent_too_long(now: float | None = None) -> bool:
     if since is None:
         _gate_seen["silent_since"] = since = now
     left = GATE_SILENT_GRACE_S - (now - since)
+    if left <= 0 and now - since < GATE_STARTING_GRACE_S and \
+            (_systemd_show("arx-gate.service", ("ActiveState",)) or {}).get("ActiveState") == "activating":
+        left = min(10.0, GATE_STARTING_GRACE_S - (now - since))
     if left <= 0:
         return True
     try:

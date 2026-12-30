@@ -10,7 +10,6 @@ import secrets
 import shutil
 import socket
 import struct
-import subprocess
 import sys
 import tempfile
 import time
@@ -21,6 +20,7 @@ from unittest import mock
 os.environ["ARX_LANG"] = "es"
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import _swtpm  # noqa: E402
 import _x509make as X  # noqa: E402
 
 from arx import tpm_roots, tpmek, tpmseal as T, x509min  # noqa: E402
@@ -93,9 +93,8 @@ class RealTpm(unittest.TestCase):
     def setUpClass(cls):
         cls.dir = tempfile.TemporaryDirectory(prefix="ek", dir="/tmp")            # un socket Unix: ruta corta
         path = f"{cls.dir.name}/s"
-        cls.proc = subprocess.Popen(["swtpm", "socket", "--tpm2", "--tpmstate", f"dir={cls.dir.name}", "--server",
-                                     f"type=unixio,path={path}", "--flags", "startup-clear"],
-                                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        cls.proc = _swtpm.launch(["socket", "--tpm2", "--tpmstate", f"dir={cls.dir.name}", "--server",
+                                  f"type=unixio,path={path}", "--flags", "startup-clear"])
         cls.sock = socket.socket(socket.AF_UNIX)
         cls.sock.settimeout(60)
         end = time.monotonic() + 20
@@ -111,8 +110,7 @@ class RealTpm(unittest.TestCase):
 
     @classmethod
     def tearDownClass(cls):
-        cls.proc.kill()        # con SIGTERM mientras se cierra la conexión, swtpm a veces no termina; su estado es de usar y tirar
-        cls.proc.wait(20)
+        _swtpm.finish(cls.proc)
         cls.sock.close()
         cls.dir.cleanup()
 
@@ -229,6 +227,50 @@ class RealTpm(unittest.TestCase):
             self.assertEqual(tpmek.examine(), {"state": "program"})
         with mock.patch.object(T, "available", lambda: False):
             self.assertEqual(tpmek.examine(), {"state": "none"})
+
+
+class NothingIsLeftRunning(unittest.TestCase):
+    def test_what_a_test_launches_ends_with_it(self):
+        """El programa que simula el TPM termina al cerrarlo, y también si a la prueba la matan sin limpiar."""
+        import subprocess
+        with tempfile.TemporaryDirectory() as d:
+            fake, pid = os.path.join(d, "tpm"), os.path.join(d, "pid")
+            with open(fake, "w", encoding="utf-8", newline="\n") as fh:
+                fh.write(f"#!/bin/sh\necho $$ > {pid}.new; mv {pid}.new {pid}\nexec sleep 300\n")
+            os.chmod(fake, 0o700)
+
+            def started():
+                for _ in range(2000):
+                    if os.path.exists(pid):
+                        with open(pid, encoding="utf-8") as fh:
+                            n = int(fh.read())
+                        os.unlink(pid)
+                        return n
+                    time.sleep(0.01)
+                self.fail("did not start")
+
+            def ended(n):
+                for _ in range(2000):
+                    try:
+                        os.kill(n, 0)
+                    except ProcessLookupError:
+                        return True
+                    time.sleep(0.01)
+                return False
+            with mock.patch.object(_swtpm, "SWTPM", fake):
+                p = _swtpm.launch(["x"])
+                n = started()
+                _swtpm.finish(p)
+                self.assertTrue(ended(n))
+                code = ("import sys, time; import _swtpm; _swtpm.SWTPM = sys.argv[1]; _swtpm.launch(['x']); "
+                        "time.sleep(300)")
+                here = os.path.dirname(os.path.abspath(__file__))
+                env = dict(os.environ, PYTHONPATH=os.pathsep.join([here, os.path.join(here, "..", "src")]))
+                q = subprocess.Popen([sys.executable, "-c", code, fake], env=env)
+                n = started()
+                q.kill()
+                q.wait(20)
+                self.assertTrue(ended(n))
 
 
 if __name__ == "__main__":

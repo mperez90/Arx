@@ -121,5 +121,100 @@ class NoBeatWithoutTheVigil(unittest.TestCase):
         t.join(2)
 
 
+class ForTheLoop(unittest.TestCase):
+    """El bucle espera al núcleo más que un latido: late el vigilante por él, hasta KERNEL_STEP_MAX_S."""
+
+    def setUp(self):
+        self.sent = []
+        self.keeper = mock.Mock()
+        self.keeper.accept_ok.return_value = True
+        self.inside = [True]
+        for p in (mock.patch.dict(gate._beat, {"thread": threading.current_thread(), "at": 100.0, "keeper": self.keeper,
+                                               "stood": 0.0}),
+                  mock.patch.dict(gate._giving_up, {"done": False}),
+                  mock.patch.object(gate, "_sd_notify", self.sent.append),
+                  mock.patch.object(gate, "_in_the_kernel", lambda t: self.inside[0])):
+            p.start()
+            self.addCleanup(p.stop)
+
+    def until(self, seconds, step=0.5):
+        now, at = 100.0, []
+        while now < 100.0 + seconds:
+            now += step
+            if gate.stand_in(now):
+                at.append(now - 100.0)
+        return at
+
+    def test_it_beats_while_the_kernel_works_and_no_longer(self):
+        at = self.until(200)
+        self.assertEqual(at[0], 2 * gate.WATCHDOG_PING_S)
+        self.assertLessEqual(at[-1], gate.KERNEL_STEP_MAX_S)
+        self.assertGreater(at[-1], gate.KERNEL_STEP_MAX_S - 10)
+        self.assertLessEqual(max(b - a for a, b in zip(at, at[1:])), 3.0)       # muy por debajo de WatchdogSec
+        self.assertEqual(self.sent, ["WATCHDOG=1"] * len(at))
+        self.assertEqual(self.keeper.alive.call_count, len(at))
+
+    def test_a_loop_stuck_elsewhere_is_left_to_systemd(self):
+        self.inside[0] = False
+        self.assertEqual(self.until(60), [])
+
+    def test_a_deaf_gate_or_one_that_gives_up_does_not_beat(self):
+        self.keeper.accept_ok.return_value = False
+        self.assertEqual(self.until(30), [])
+        self.keeper.accept_ok.return_value = True
+        with mock.patch.dict(gate._giving_up, {"done": True}):
+            self.assertEqual(self.until(30), [])
+
+    def test_a_loop_that_beats_needs_nobody(self):
+        gate.beat(self.keeper, now=100.0)
+        self.assertFalse(gate.stand_in(103.0))
+        gate.beat_between(108.0)
+        self.assertFalse(gate.stand_in(111.0))
+        other = threading.Thread(target=gate.beat_between, args=(500.0,))        # otro hilo no habla por el bucle
+        other.start()
+        other.join(5)
+        self.assertEqual(gate._beat["at"], 108.0)
+
+    def test_the_vigil_asks_it_each_round(self):
+        stop, asked = threading.Event(), []
+
+        def sleep(s):
+            if len(asked) >= 3:
+                stop.set()
+
+        def stand_in(now):
+            asked.append(now)
+            raise ValueError("x")                # lo que falle aquí no deja al gate sin vigilante
+        with mock.patch.object(gate, "stand_in", stand_in), mock.patch.object(turns, "essentials", lambda: {}):
+            gate.threads_vigil(stop, exit_=self.fail, sleep=sleep, now=lambda: 1.0)
+        self.assertEqual(asked, [1.0] * 3)
+
+
+class InTheKernel(unittest.TestCase):
+    def test_during_a_long_order_and_only_then(self):
+        from arx.modules import bpflsm
+        me, seen = threading.current_thread(), []
+        fake = mock.Mock()
+        fake.syscall.side_effect = lambda *a: seen.append(bpflsm.in_the_kernel(me.ident)) or 3
+        with mock.patch.object(bpflsm, "_libc", fake), mock.patch.object(bpflsm.platform, "machine", lambda: "x86_64"):
+            bpflsm._sys(28, b"\0" * 16)
+            bpflsm._sys(1, b"\0" * 16)
+            fake.syscall.side_effect = lambda *a: seen.append(bpflsm.in_the_kernel(me.ident)) or -1
+            with self.assertRaises(bpflsm.BpfError):
+                bpflsm._sys(28, b"\0" * 16)
+        self.assertEqual(seen, [True, False, True])
+        self.assertFalse(bpflsm.in_the_kernel(me.ident))
+
+    def test_a_wait_that_nothing_interrupts(self):
+        from arx.modules import arxprog
+        me = threading.current_thread()
+        for state, want in ((b"D", True), (b"I", True), (b"S", False), (b"R", False)):
+            with mock.patch.object(arxprog, "stat_fields", lambda p, s=state: [s, b"1"]):
+                self.assertIs(gate._in_the_kernel(me), want, state)
+        with mock.patch.object(arxprog, "stat_fields", side_effect=OSError(2, "no")):
+            self.assertFalse(gate._in_the_kernel(me))
+        self.assertFalse(gate._in_the_kernel(None))
+
+
 if __name__ == "__main__":
     unittest.main()

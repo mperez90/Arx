@@ -71,6 +71,10 @@ ES = {
     "protect status says which one is missing":
         "el núcleo falló con ese programa (mira:  journalctl -k -b | grep -i bpf). El resto de Arx sigue; arx protect "
         "status dice cuál falta",
+    "the kernel did not finish loading it, or the gate stopped several times in a row while it did (look at:  "
+    "journalctl -b -u arx-gate). The rest of Arx keeps working; arx protect status says which one is missing":
+        "el núcleo no terminó de cargarlo, o el gate se paró varias veces seguidas mientras lo hacía (mira:  "
+        "journalctl -b -u arx-gate). El resto de Arx sigue; arx protect status dice cuál falta",
     "⚠ gate: not ready after {s} s: it leaves and systemd starts it again":
         "⚠ gate: sin estar listo a los {s} s: sale y systemd lo vuelve a arrancar",
     "▸ gate: the last {n} start(s) did not get ready: waiting {s} s before trying again":

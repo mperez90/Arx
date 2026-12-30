@@ -3807,17 +3807,21 @@ def may_seal(name: bytes) -> bool:
 
 
 READY_TPM_MAX_S = 300.0   # gate-vuelve (5): lo que espera al TPM antes de READY no cuenta en el plazo, hasta esto
+READY_BUSY_MAX_S = 90.0    # ni lo que pasa trabajando (o dentro del núcleo), hasta esto: un equipo cargado va más lento
+READY_BUSY_SHARE = 0.1    # trabajando: gasta al menos esta parte de un núcleo entre dos miradas
 READY_TICK_S = 1.0
 EXTEND_MARGIN_S = 10.0    # a systemd, el plazo que queda más esto (TimeoutStartSec no lo saca antes que el gate)
 
 
 class _ReadyDeadline(threading.Thread):
-    """Sin READY en `limit` segundos que cuenten, el gate sale con error (un arranque colgado no se queda). Lo que espera
-    al TPM no cuenta (uno lento tarda segundos por comando), hasta READY_TPM_MAX_S en total; mientras lo espera, a
-    systemd se le alarga el plazo de arranque (EXTEND_TIMEOUT_USEC) y se dice una vez."""
+    """Sin READY en `limit` segundos que cuenten, el gate sale con error (un arranque colgado no se queda). No cuenta lo
+    que espera al TPM (uno lento tarda segundos por comando), hasta READY_TPM_MAX_S en total, ni lo que pasa avanzando
+    (gastando procesador, o con el hilo que arranca dentro del núcleo), hasta READY_BUSY_MAX_S: cuenta lo que está sin
+    hacer nada. Mientras, a systemd se le alarga el plazo de arranque (EXTEND_TIMEOUT_USEC). La espera al TPM se dice una
+    vez."""
 
     def __init__(self, limit: float, exit_, clock=time.monotonic, tpm_since=None, notify=None,
-                 tick: float = READY_TICK_S):
+                 tick: float = READY_TICK_S, spent=time.process_time, inside=None):
         super().__init__(name="arx-gate-ready", daemon=True)
         from arx import tpmseal
         self.limit, self.exit_, self.clock, self.tick = float(limit), exit_, clock, float(tick)
@@ -3825,6 +3829,10 @@ class _ReadyDeadline(threading.Thread):
         self.notify = notify or _sd_notify
         self.t0 = self.prev = clock()
         self.tpm = 0.0                  # lo esperado al TPM, que no cuenta
+        self.busy = 0.0                 # lo que pasó avanzando, que tampoco
+        self.spent, self.cpu = spent, spent()
+        starter = threading.current_thread()     # quien arranca el gate es quien pone el plazo
+        self.inside = inside or (lambda: _in_the_kernel(starter))
         self.said = False
         self.stop = threading.Event()
 
@@ -3832,7 +3840,11 @@ class _ReadyDeadline(threading.Thread):
         self.stop.set()
 
     def counted(self, now: float) -> float:
-        return now - self.t0 - min(self.tpm, READY_TPM_MAX_S)
+        return now - self.t0 - min(self.tpm, READY_TPM_MAX_S) - min(self.busy, READY_BUSY_MAX_S)
+
+    def _extend(self, now: float) -> None:
+        left = max(0.0, self.limit - self.counted(now))
+        self.notify(f"EXTEND_TIMEOUT_USEC={int((left + EXTEND_MARGIN_S) * 1e6)}")
 
     def step(self) -> bool:
         """Una mirada; False cuando ya no hay que mirar más (listo, o salió)."""
@@ -3840,11 +3852,17 @@ class _ReadyDeadline(threading.Thread):
             return False
         now = self.clock()
         since = self.tpm_since()
-        if since is not None:
+        cpu, was = self.spent(), self.cpu
+        self.cpu = cpu
+        if since is None:
+            took = max(0.0, now - self.prev)
+            if took and self.busy < READY_BUSY_MAX_S and (cpu - was >= took * READY_BUSY_SHARE or self.inside()):
+                self.busy += took
+                self._extend(now)
+        else:
             self.tpm += max(0.0, now - max(self.prev, since))
             if self.tpm <= READY_TPM_MAX_S:
-                left = max(0.0, self.limit - self.counted(now))
-                self.notify(f"EXTEND_TIMEOUT_USEC={int((left + EXTEND_MARGIN_S) * 1e6)}")
+                self._extend(now)
                 if not self.said:
                     self.said = True
                     print(tr("▸ gate: waiting for the TPM, which answers slowly: that time does not count toward "
@@ -4883,6 +4901,53 @@ THREAD_EXIT = 70                    # un hilo esencial muerto: systemd lo vuelve
 _vigil: dict = {"thread": None, "stop": threading.Event()}
 
 
+# Quién late en el bucle (su hilo) y cuándo lo hizo por última vez.
+_beat: dict = {"thread": None, "at": None, "keeper": None, "stood": 0.0}
+KERNEL_STEP_MAX_S = 60.0            # lo más que se espera a que el núcleo termine un paso del bucle
+
+
+def beat(keeper, now: float | None = None) -> None:
+    """El bucle del gate acaba de latir: desde aquí se cuenta lo que calla."""
+    _beat.update(thread=threading.current_thread(), at=time.monotonic() if now is None else now, keeper=keeper)
+
+
+def beat_between(now: float) -> None:
+    """Un latido a mitad de una vuelta (selfprotect._advancing), si es del hilo del bucle."""
+    if _beat["thread"] is threading.current_thread():
+        _beat["at"] = now
+
+
+def _in_the_kernel(thread) -> bool:
+    """¿Espera ese hilo a que el núcleo termine algo suyo? Dentro de una orden larga de bpf, o en una espera que nada
+    interrumpe (D, o I en los núcleos que la marcan así): ahí una señal no lo saca antes, y matarlo solo añade otro
+    arranque a un equipo que ya va lento."""
+    from arx.modules import arxprog, bpflsm
+    if thread is None or not thread.is_alive():
+        return False
+    if bpflsm.in_the_kernel(thread.ident):
+        return True
+    try:
+        return arxprog.stat_fields(f"/proc/self/task/{int(thread.native_id)}/stat")[0] in (b"D", b"I")
+    except (OSError, TypeError, ValueError, IndexError):
+        return False
+
+
+def stand_in(now: float) -> bool:
+    """El vigilante late por el bucle mientras este espera al núcleo (poner o quitar un programa puede tardar más de
+    WatchdogSec con el equipo cargado): hasta KERNEL_STEP_MAX_S desde su último latido; después, systemd decide. Los
+    permisos los atienden otros hilos. True si latió."""
+    at, keeper = _beat["at"], _beat["keeper"]
+    if at is None or not 2 * WATCHDOG_PING_S <= now - at <= KERNEL_STEP_MAX_S or \
+            now - _beat["stood"] < WATCHDOG_PING_S or _giving_up["done"]:
+        return False
+    if not _in_the_kernel(_beat["thread"]) or not keeper.accept_ok():
+        return False
+    _beat["stood"] = now
+    _sd_notify("WATCHDOG=1")
+    keeper.alive()
+    return True
+
+
 def threads_vigil(stop: threading.Event, exit_=os._exit, sleep=time.sleep, now=time.monotonic) -> None:
     """El vigilante de los hilos esenciales del gate (turns.essentials): uno muerto no se queda colgado esperando a que
     nadie lo note. El de fanotify, muerto, saca al gate en el acto; el que atiende conexiones y el de kcover, cuando
@@ -4907,6 +4972,11 @@ def threads_vigil(stop: threading.Event, exit_=os._exit, sleep=time.sleep, now=t
                 finally:                      # sin poder escribirlo (el diario caído, el disco lleno), también se va
                     exit_(THREAD_EXIT)
                 return
+        try:
+            if not stop.is_set():
+                stand_in(t_now)
+        except Exception as err:  # noqa: BLE001 - sin poder latir por el bucle, sigue vigilando los hilos
+            vitals.swallowed("gate.threads_vigil", err)
         sleep(VIGIL_EVERY_S)
 
 
@@ -5402,6 +5472,8 @@ def _run_service(cfg: dict | None = None) -> int:
         tpmseal.set_budget(LOOP_TPM_BUDGET_S, everywhere=True)   # N1: también los hilos que atienden peticiones
         # una vuelta que crea o compara un conjunto carga decenas de programas: late entre uno y otro
         beaten = [time.monotonic()]
+        if _beats(keeper):
+            beat(keeper)
         _b.between_loads(lambda: beaten.__setitem__(0, selfprotect._advancing(beaten[0])))
         ready_tick()
         last_mark = last_ping = last_files = last_self = time.monotonic()
@@ -5480,6 +5552,7 @@ def _run_service(cfg: dict | None = None) -> int:
                     if _beats(keeper):
                         _sd_notify("WATCHDOG=1")   # congelado, systemd lo reinicia
                         keeper.alive()             # y el núcleo lo deja (un gate colgado, systemd puede con él)
+                        beat(keeper)
             if time.monotonic() - last_mark > REMARK_EVERY_S or behind:
                 last_mark = time.monotonic()
                 if g.bpf is not None:

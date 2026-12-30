@@ -454,6 +454,19 @@ class B111a_AShortGateRestartIsNotAStoppedGate(unittest.TestCase):
             self.assertIn(line, unit)
         self.assertGreater(self.sp.GATE_SILENT_GRACE_S, 10 + 15 + 0.5 + gate.READY_LIMIT_S)
 
+    def test_a_gate_that_systemd_is_starting_has_a_longer_grace(self):
+        """En un equipo muy cargado el arranque tarda más: mientras systemd lo esté arrancando, y no sin fin."""
+        from arx.modules import gate
+        sp, state = self.sp, ["activating"]
+        self.assertGreater(sp.GATE_STARTING_GRACE_S, 10 + 15 + 0.5 + gate.READY_LIMIT_S + gate.READY_BUSY_MAX_S)
+        with mock.patch.object(sp, "_systemd_show", lambda unit, props: {"ActiveState": state[0]}):
+            self.assertFalse(sp._gate_silent_too_long(now=1000.0))
+            self.assertFalse(sp._gate_silent_too_long(now=1000.0 + sp.GATE_SILENT_GRACE_S + 1))
+            self.assertLessEqual(self.woken[-1][1], 11.0)
+            self.assertTrue(sp._gate_silent_too_long(now=1000.0 + sp.GATE_STARTING_GRACE_S))
+            state[0] = "inactive"
+            self.assertTrue(sp._gate_silent_too_long(now=1000.0 + sp.GATE_SILENT_GRACE_S + 1))
+
     def test_a_gate_back_within_the_grace_gives_no_down_alert(self):
         self.assertEqual(self.sp.gate_restart_findings(None), [])
         self.sp.gate_restart_findings({"started": 1009.0, "accounts": "a1"})

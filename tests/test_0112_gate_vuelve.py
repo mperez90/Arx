@@ -222,12 +222,13 @@ class OnlyStartsThatDieBeforeReadyCount(unittest.TestCase):
 
     def test_not_ready_in_time_leaves(self):
         exits = []
-        t = self.gate._ready_deadline(0.05, exit_=exits.append)
+        idle = {"spent": lambda: 0.0, "inside": lambda: False}
+        t = self.gate._ready_deadline(0.05, exit_=exits.append, **idle)
         t.join(1)
         self.assertEqual(exits, [self.gate.PRE_READY_EXIT])
         self.gate._ready_state["sent"] = True
         exits.clear()
-        self.gate._ready_deadline(0.05, exit_=exits.append).join(1)
+        self.gate._ready_deadline(0.05, exit_=exits.append, **idle).join(1)
         self.assertEqual(exits, [])
 
     def test_a_slow_tpm_does_not_count_toward_getting_ready(self):
@@ -238,7 +239,8 @@ class OnlyStartsThatDieBeforeReadyCount(unittest.TestCase):
         now = [0.0]
         sent, exits = [], []
         t = self.gate._ReadyDeadline(30, exits.append, clock=lambda: now[0],
-                                     tpm_since=lambda: 5.0 if 5.0 <= now[0] < 45.0 else None, notify=sent.append)
+                                     tpm_since=lambda: 5.0 if 5.0 <= now[0] < 45.0 else None, notify=sent.append,
+                                     spent=lambda: 0.0, inside=lambda: False)
         out = io.StringIO()
         with redirect_stdout(out):
             while now[0] < 68.0:                 # 30 s que cuentan + 40 s del TPM (mirado cada segundo)
@@ -254,10 +256,36 @@ class OnlyStartsThatDieBeforeReadyCount(unittest.TestCase):
         self.assertAlmostEqual(left[-1], 30 - 5 + self.gate.EXTEND_MARGIN_S, delta=1.5)
         self.assertEqual(out.getvalue().count("TPM"), 1)
 
+    def deadline(self, spent=lambda now: 0.0, inside=lambda now: False):
+        """Cuándo se va un arranque que nunca llega a READY, y lo que se le dijo a systemd."""
+        import io
+        from contextlib import redirect_stdout
+        now, exits, sent = [0.0], [], []
+        t = self.gate._ReadyDeadline(30, exits.append, clock=lambda: now[0], tpm_since=lambda: None, notify=sent.append,
+                                     spent=lambda: spent(now[0]), inside=lambda: inside(now[0]))
+        with redirect_stdout(io.StringIO()):
+            while t.step():
+                now[0] += 1.0
+        self.assertEqual(exits, [self.gate.PRE_READY_EXIT])
+        return now[0], sent
+
+    def test_a_start_that_keeps_working_has_more_time(self):
+        """Lo que pasa gastando procesador, o con el núcleo haciendo algo suyo, no cuenta: hasta READY_BUSY_MAX_S."""
+        most = self.gate.READY_BUSY_MAX_S
+        at, sent = self.deadline()
+        self.assertAlmostEqual(at, 30, delta=1.5)               # sin hacer nada: el plazo de siempre
+        self.assertEqual(sent, [])
+        at, sent = self.deadline(spent=lambda now: now * 0.3)
+        self.assertAlmostEqual(at, 30 + most, delta=1.5)
+        self.assertTrue(sent and all(m.startswith("EXTEND_TIMEOUT_USEC=") for m in sent))
+        self.assertAlmostEqual(self.deadline(inside=lambda now: True)[0], 30 + most, delta=1.5)
+        self.assertAlmostEqual(self.deadline(spent=lambda now: min(now, 20.0))[0], 50, delta=1.5)   # trabajó y se paró
+        self.assertAlmostEqual(self.deadline(spent=lambda now: now * 0.01)[0], 30, delta=1.5)
+
     def test_a_tpm_that_never_answers_counts_after_a_while(self):
         now, exits = [0.0], []
         t = self.gate._ReadyDeadline(30, exits.append, clock=lambda: now[0], tpm_since=lambda: 0.0,
-                                     notify=lambda m: None)
+                                     notify=lambda m: None, spent=lambda: 0.0, inside=lambda: False)
         import io
         from contextlib import redirect_stdout
         with redirect_stdout(io.StringIO()):
@@ -467,13 +495,62 @@ class WhatTheKernelFailedWithIsSealed(unittest.TestCase):
             (fd, _l), _c = self.load()
         self.assertEqual(fd, 33)
 
-    def comes_back(self, killed=None):
+    def comes_back(self, killed=None, failed="oops"):
         k = selfprotect.Keeper({})
         k.sec = self.sec
         if killed is not False:
             self.sec.killed_by = lambda pid: killed
-        k._seal_programs()
+        with mock.patch.object(selfprotect, "_load_failed_the_kernel", lambda at: failed):
+            k._seal_programs()
         return [e for e in k.events if e["action"] == "self_program_sealed"]
+
+    def test_deaths_with_nothing_against_the_program_do_not_seal_it_soon(self):
+        """El gate paró dos veces cargando el mismo, y nada dice que fuera por él: se sigue cargando. Tras varias seguidas,
+        sellado; si carga bien entre medias, se empieza a contar otra vez."""
+        aux = bpflsm.seal_aux()
+        loading, sealed = (bpflsm.ANCHOR_PROG_LOADING, aux, 77), (bpflsm.ANCHOR_PROG_SEALED, aux, 77)
+        for n in range(1, selfprotect.SEAL_DEATHS_BLIND):
+            self.sec.p[loading] = (100.0 * n, b"k" * 32)
+            self.assertEqual(self.comes_back(failed=""), [])
+            self.assertEqual(self.sec.p, {(bpflsm.ANCHOR_PROG_DIED, aux, 77): (float(n), b"k" * 32)})
+        self.sec.p[loading] = (900.0, b"k" * 32)
+        (ev,) = self.comes_back(failed="")
+        self.assertEqual(ev["why"], "deaths")
+        self.assertEqual(self.sec.p, {sealed: (900.0, b"k" * 32)})
+        self.assertNotIn("grep -i bpf", selfprotect.findings([ev])[0]["why"])
+
+    def test_what_says_that_it_was_the_program(self):
+        """El núcleo falló en este arranque, o seguía cargándolo pasado lo que se espera a un paso del núcleo."""
+        import builtins
+        import io
+        from arx.modules import arxprog
+        from arx.modules import gate
+        real, tick = builtins.open, os.sysconf("SC_CLK_TCK") or 100
+
+        def said(tainted, at, started=1000.0):
+            def fake(path, *a, **k):
+                if path != "/proc/sys/kernel/tainted":
+                    return real(path, *a, **k)
+                if tainted is None:
+                    raise OSError(13, "no")
+                return io.BytesIO(b"%d\n" % tainted)
+            with mock.patch.object(builtins, "open", fake), \
+                    mock.patch.object(arxprog, "stat_fields", lambda p: [b"R"] * 19 + [b"%d" % int(started * tick)]):
+                return selfprotect._load_failed_the_kernel(at)
+        self.assertEqual(said(0, 995.0), "")
+        self.assertEqual(said(4097, 995.0), "")                  # módulos de fuera, propietarios: no es un fallo
+        self.assertEqual(said(128, 995.0), "oops")
+        self.assertEqual(said(None, 995.0), "oops")
+        self.assertEqual(said(0, 1000.0 - gate.KERNEL_STEP_MAX_S), "hung")
+
+    def test_what_is_sealed_is_told_with_its_name(self):
+        k = selfprotect.Keeper({})
+        with mock.patch.object(bpflsm, "sealed_now", lambda: {1: "?"}):
+            k._sealed_say(now=10.0)
+        self.assertEqual(k.events, [])
+        with mock.patch.object(bpflsm, "sealed_now", lambda: {1: "?", 2: "arx_burst_unlin"}):
+            k._sealed_say(now=11.0)                              # sabido, en el acto
+        self.assertEqual([e["names"] for e in k.events], [["arx_burst_unlin"]])
 
     def test_one_death_loading_it_is_not_enough_two_in_a_row_are(self):
         aux = bpflsm.seal_aux()

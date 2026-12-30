@@ -697,7 +697,17 @@ _libc = None
 # por otro objeto pasa por aquí: quien guarda ids por descriptor (modguard.protect_ids) sabe que debe releerlos.
 created = [0]
 _CREATES = (0, 5, 17)   # BPF_MAP_CREATE, BPF_PROG_LOAD, BPF_RAW_TRACEPOINT_OPEN
+# las órdenes que pueden tardar segundos dentro del núcleo (el verificador; poner, cambiar o quitar un programa espera a
+# que acaben las tareas que lo usan): BPF_PROG_LOAD, BPF_PROG_ATTACH, BPF_PROG_DETACH, BPF_RAW_TRACEPOINT_OPEN,
+# BPF_LINK_CREATE, BPF_LINK_UPDATE, BPF_LINK_DETACH
+_LONG = (5, 8, 9, 17, 28, 29, 34)
+_inside: dict = {}               # {hilo: cuántas de esas tiene en curso}
 _READS_ATTR = (1, 2, 3, 4, 21)   # BPF_MAP_{LOOKUP,UPDATE,DELETE}_ELEM, BPF_MAP_GET_NEXT_KEY, BPF_MAP_LOOKUP_AND_DELETE_ELEM
+
+
+def in_the_kernel(thread: int) -> bool:
+    """¿Está ese hilo dentro de una orden larga (_LONG)?"""
+    return bool(_inside.get(thread))
 
 
 def _sys(cmd: int, attr: bytes) -> int:
@@ -714,9 +724,20 @@ def _sys(cmd: int, attr: bytes) -> int:
     # un búfer de ctypes va tal cual: quien lo pasa lee en él lo que el núcleo escribe (BPF_PROG_QUERY). En las órdenes de
     # un elemento el núcleo solo lee el attr: los bytes, sin copiarlos
     buf = attr if cmd in _READS_ATTR or isinstance(attr, ctypes.Array) else ctypes.create_string_buffer(attr, len(attr))
-    r = _libc.syscall(ctypes.c_long(nr), ctypes.c_int(cmd), buf, ctypes.c_uint(len(attr)))
+    if cmd in _LONG:
+        me = threading.get_ident()
+        _inside[me] = _inside.get(me, 0) + 1
+        try:
+            r = _libc.syscall(ctypes.c_long(nr), ctypes.c_int(cmd), buf, ctypes.c_uint(len(attr)))
+            e = ctypes.get_errno() if r < 0 else 0
+        finally:
+            _inside[me] -= 1
+            if not _inside[me]:
+                del _inside[me]
+    else:
+        r = _libc.syscall(ctypes.c_long(nr), ctypes.c_int(cmd), buf, ctypes.c_uint(len(attr)))
+        e = ctypes.get_errno() if r < 0 else 0
     if r < 0:
-        e = ctypes.get_errno()
         raise BpfError(e, os.strerror(e))
     if cmd in _CREATES:
         created[0] += 1
@@ -4648,7 +4669,7 @@ ANCHOR_GATE_READY = 9     # gate-vuelve (1): el gate llegó a READY (id: su pid;
 # quedó sellado (no se vuelve a cargar). En el conjunto del propio gate (nadie más escribe ahí): aux, la versión de Arx y
 # del núcleo (con otra, ya no vale); id y huella, del programa (nombre, tipo, gancho y flags)
 ANCHOR_PROG_LOADING, ANCHOR_PROG_SEALED = 10, 11
-ANCHOR_PROG_DIED = 12     # una muerte del gate cargándolo (la segunda seguida, con el mismo, lo sella)
+ANCHOR_PROG_DIED = 12     # muertes seguidas del gate cargándolo (su `at` es cuántas): a la segunda o a la quinta, se sella
 ANCHOR_GATE_PID = 13      # el gate que apunta lo que carga (id: su pid): el siguiente pregunta quién lo mató (killed_by)
 ANCHOR_WINDOW = 14        # la última ventana (at: hasta cuándo, reloj de pared): la recupera el gate siguiente
 SEAL_ERRNOS = (22, 13, 7)          # EINVAL, EACCES, E2BIG: el verificador lo rechaza (otra vez igual)…

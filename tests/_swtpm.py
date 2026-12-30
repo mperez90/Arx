@@ -22,6 +22,21 @@ def _free_port() -> int:
         return s.getsockname()[1]
 
 
+def launch(args) -> subprocess.Popen:
+    """swtpm atado a esta prueba: su padre es un sh que lo cierra en cuanto se corta su entrada, también si a la prueba la
+    matan sin pasar por stop(). Con stop(), lo mismo."""
+    return subprocess.Popen(["/bin/sh", "-c", '"$@" </dev/null >/dev/null 2>&1 & p=$!; read _; kill -9 "$p"; wait "$p"',
+                             "swtpm", SWTPM, *args], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
+                            stderr=subprocess.DEVNULL)
+
+
+def finish(proc) -> None:
+    """Lo cierra y espera. Con SIGKILL: mientras se cierra una conexión, con SIGTERM a veces no termina; lo que escribe en
+    su NVRAM lo deja en el disco antes de contestar a la orden."""
+    proc.stdin.close()
+    proc.wait(20)
+
+
 class SwTPM:
     def __init__(self):
         self.dir = tempfile.mkdtemp(prefix="arx-swtpm-")
@@ -31,11 +46,10 @@ class SwTPM:
     def start(self):
         self.port = _free_port()
         ctrl = _free_port()
-        self.proc = subprocess.Popen(
-            [SWTPM, "socket", "--tpm2", "--tpmstate", f"dir={self.dir}",
+        self.proc = launch(
+            ["socket", "--tpm2", "--tpmstate", f"dir={self.dir}",
              "--server", f"type=tcp,port={self.port},bindaddr=127.0.0.1",
-             "--ctrl", f"type=tcp,port={ctrl},bindaddr=127.0.0.1", "--flags", "not-need-init,startup-clear"],
-            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+             "--ctrl", f"type=tcp,port={ctrl},bindaddr=127.0.0.1", "--flags", "not-need-init,startup-clear"])
         end = time.monotonic() + 10
         while time.monotonic() < end:          # listo cuando contesta a un comando entero (TPM2_ReadClock)
             time.sleep(0.1)
@@ -50,12 +64,7 @@ class SwTPM:
 
     def stop(self):
         if self.proc is not None:
-            self.proc.terminate()
-            try:
-                self.proc.wait(10)
-            except subprocess.TimeoutExpired:
-                self.proc.kill()
-                self.proc.wait(10)
+            finish(self.proc)
             self.proc = None
 
     def restart(self):
