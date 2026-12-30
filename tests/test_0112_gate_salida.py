@@ -6,6 +6,7 @@
   · el tope de la parada (STOP_TOTAL_S) y el TimeoutStopSec de la unidad casan con lo que tarda;
   · el vigía que sale por el tope deja el conjunto y, en esa misma salida, vence su latido antes de irse."""
 import os
+import inspect
 import re
 import sys
 import threading
@@ -184,6 +185,45 @@ class TheWatcherLeavingByTheDeadline(unittest.TestCase):
         with mock.patch.object(gate, "STOP_BUDGET_S", 0.05), mock.patch("builtins.print", lambda *a, **k: None):
             self.assertFalse(gate._watch_stop(g, exit_=lambda code: order.append(("exit", code))))
         self.assertEqual(order, ["leave", "beat", ("exit", 0)])
+
+
+class AStopWhileItStarts(unittest.TestCase):
+    """Antes de que haya vigía, la parada tiene el mismo plazo."""
+
+    def cap(self, late=None, **over):
+        order = []
+        sg = SimpleNamespace(leaving=lambda: order.append("beat"))
+        keeper = SimpleNamespace(sg=sg, sec=object())
+        keeper.leave_secrets = lambda: (order.append("leave"), setattr(keeper, "sec", None))
+        g = SimpleNamespace(stop=threading.Event(), keeper=keeper, finished=threading.Event(), fd=-1,
+                            stop_signal=over.get("signal"))
+        g.stop.at = time.monotonic()
+        watched = threading.Event()
+        if late:
+            late(g, watched)
+        with mock.patch.multiple(gate, STOP_TOTAL_S=gate.LEAVE_RESERVE_S + 0.1, THREADS_EVERY_S=0.01), \
+                mock.patch("builtins.print", lambda *a, **k: None):
+            return gate._cap_start(g, watched, exit_=lambda code: order.append(("exit", code))), order
+
+    def test_a_step_that_takes_too_long_does_not_hold_it(self):
+        self.assertEqual(self.cap(signal=15), (False, ["leave", "beat", ("exit", 0)]))
+
+    def test_nothing_to_do_when_the_start_ends_or_the_watcher_takes_over(self):
+        for late in (lambda g, w: g.finished.set(), lambda g, w: w.set()):
+            for sig in (None, 15):
+                self.assertEqual(self.cap(late, signal=sig), (True, []))
+
+    def test_the_start_looks_between_one_step_and_the_next(self):
+        src = inspect.getsource(gate._run_service)
+        steps = src[src.index("for step in (g.bpf_sync, g.brake_sync"):]
+        self.assertLess(steps.index("step()"), steps.index("if _take_stop_signal(g):"))
+        self.assertLess(src.index("target=_cap_start"), src.index("keeper.sync()\n"))
+        self.assertLess(src.index("looker.start()"), src.index("watched.set()"))
+
+    def test_what_could_not_be_loaded_is_tried_again_in_its_round(self):
+        src = inspect.getsource(gate._run_service)
+        loop = src[src.index("last_mark > REMARK_EVERY_S or behind"):]
+        self.assertLess(loop.index("g.still_sync()"), loop.index("sig_now = _cfg_sig()"))
 
 
 class TheStopFitsTheUnit(unittest.TestCase):

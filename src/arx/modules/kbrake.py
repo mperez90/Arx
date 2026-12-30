@@ -30,7 +30,7 @@ import time
 from arx import config
 from arx.i18n import tr
 from arx.modules import bpflsm as b
-from arx.modules import vitals
+from arx.modules import kept, vitals
 
 HOOKS = {"permission": "bpf_lsm_file_permission", "open": "bpf_lsm_file_open", "unlink": "bpf_lsm_inode_unlink",
          "rename": "bpf_lsm_inode_rename", "truncate": "bpf_lsm_path_truncate",
@@ -238,8 +238,7 @@ def program(hook: str, off: dict, armed_fd: int, tgid_fd: int, cg_fd: int, hits_
         b.mov_reg(3, 10), b.add_imm(3, -32), b.mov_imm(4, b.BPF_ANY),
         b.call(b.HELPER_MAP_UPDATE),
         "deny",
-        b.mov_imm(0, -b.EPERM),
-        b.exit_(),
+        *kept.refuse([b.mov_imm(0, -b.EPERM)], kept.FROZEN),
         "allow",
         b.mov_imm(0, 0),
         b.exit_(),
@@ -273,6 +272,35 @@ def _boot_ns() -> int:
     """CLOCK_BOOTTIME, el reloj de task->start_boottime."""
     clock = getattr(time, "CLOCK_BOOTTIME", None)
     return time.clock_gettime_ns(clock) if clock is not None else time.monotonic_ns()
+
+
+def _ticks(pid: int) -> int | None:
+    """Cuándo nació, en ticks desde el arranque; None si no está."""
+    got = _stat_tail(pid)
+    return int(got[19]) if got is not None and len(got) > 19 and got[19].isdigit() else None
+
+
+def _parent(pid: int) -> int:
+    got = _stat_tail(pid)
+    return int(got[1]) if got is not None and len(got) > 1 and got[1].isdigit() else 0
+
+
+def _stat_tail(pid: int) -> list[str] | None:
+    try:
+        with open(f"/proc/{int(pid)}/stat", encoding="ascii", errors="replace", newline="\n") as f:
+            return f.read(4096).rsplit(")", 1)[1].split()
+    except (OSError, ValueError, IndexError):
+        return None
+
+
+def _cgroup_of(pid: int) -> tuple[str | None, int]:
+    """(ruta, id) del cgroup de un proceso; (None, 0) si no se sabe."""
+    try:
+        with open(f"/proc/{int(pid)}/cgroup", encoding="utf-8", errors="surrogateescape", newline="\n") as f:
+            path = next((ln[3:] for ln in f.read(8192).split("\n") if ln.startswith("0::")), None)
+        return path, (b.cgroup_id(path) or 0 if path else 0)
+    except (OSError, ValueError):
+        return None, 0
 
 
 class Brake:
@@ -387,6 +415,11 @@ class Brake:
         """¿Están enganchados todos (también el de las escrituras)?"""
         return all(h in self.links for h in self.hooks)
 
+    def ready(self) -> bool:
+        """¿Niega ya este freno todo lo que le toca? Con alguien frenado, también las escrituras (o se sabe que no se deja):
+        hasta entonces sigue haciéndolo lo que dejó el gate anterior."""
+        return self.engaged or not (self.frozen or self.frozen_cg) or self.attach_why is not None
+
     def freeze(self, pid: int, start=None, cgroup: int | None = None, cg_path: str | None = None,
                anchor: int | None = None, hold_ns: int = HOLD_NS, root: int | None = None,
                uid: int | None = None) -> bool:
@@ -421,6 +454,7 @@ class Brake:
             rec = self.frozen_cg.setdefault(cgroup, {"until": until, "path": cg_path, "anchors": set(), "seen": set(),
                                                      "uid": uid, "since": since})
             rec["until"], rec["since"], rec["uid"] = until, since, uid
+            rec.pop("left", None)                    # frenado por este gate: ya se renueva como los demás
             rec["anchors"] |= {anchor}
             rec["seen"] |= {pid}
             if cg_path:
@@ -438,6 +472,48 @@ class Brake:
         except b.BpfError:
             return
         self._armed()
+
+    def inherit(self, tgid_fd: int | None, cg_fd: int | None, parent=None) -> int:
+        """Lo que el gate anterior tenía frenado y sigue en plazo, en los mapas de este antes de que releve a aquel: nada se
+        suelta por haber vuelto. Un proceso se lleva como cualquier frenado (si es el mismo: nació antes de que lo
+        frenaran); un cgroup, hasta su plazo, sin renovar mientras nadie lo vuelva a frenar. Cuántos."""
+        now, tick = _now_ns(), 2 * b.NSEC_PER_TICK
+        procs = b.map_items(tgid_fd, 4, 16, MAX_FROZEN) if tgid_fd is not None else {}
+        groups = b.map_items(cg_fd, 8, 24, MAX_FROZEN) if cg_fd is not None else {}
+        n = 0
+        for k, v in groups.items():
+            (cg,), (until, since, uid) = struct.unpack("<Q", k), struct.unpack("<QQI4x", v)
+            if until <= now or cg in self.frozen_cg or len(self.frozen_cg) >= MAX_FROZEN:
+                continue
+            b.map_update(self.cg_fd, k, v)
+            with self.lock:
+                self.frozen_cg[cg] = {"until": until, "path": None, "anchors": set(), "seen": set(), "uid": uid,
+                                      "since": since, "left": True}
+            n += 1
+        for k, v in procs.items():
+            (pid,), (until, since) = struct.unpack("<I", k), struct.unpack("<QQ", v)
+            start = _ticks(pid)
+            if until <= now or start is None or start * b.NSEC_PER_TICK > since + tick or pid in self.frozen or \
+                    len(self.frozen) >= MAX_FROZEN:
+                continue
+            b.map_update(self.tgid_fd, k, v)
+            path, cg = _cgroup_of(pid)
+            with self.lock:
+                self.frozen[pid] = {"start": start, "until": until, "since": since, "cg": cg if cg in self.frozen_cg else None}
+                if cg in self.frozen_cg and self.frozen_cg[cg].get("left"):
+                    self.frozen_cg[cg]["seen"].add(pid)
+                    self.frozen_cg[cg]["path"] = path
+            n += 1
+        for pid, rec in list(self.frozen.items()):   # de quién descienden, para soltarlos con él
+            up, seen = (parent or _parent)(pid), {pid}
+            while up and up not in seen and len(seen) < 64:
+                if up in self.frozen and "root" not in rec:
+                    rec["root"] = self.frozen[up].get("root") or up
+                    break
+                seen.add(up)
+                up = (parent or _parent)(up)
+        self._armed()
+        return n
 
     def _drop_cg(self, cgroup: int) -> None:
         b.map_delete(self.cg_fd, struct.pack("<Q", cgroup))
@@ -471,6 +547,10 @@ class Brake:
         cg_alive = cg_alive or _cg_has_procs
         pid_alive = pid_alive or (lambda p: os.path.exists(f"/proc/{p}"))
         for cg, rec in list(self.frozen_cg.items()):
+            if rec.get("left"):                      # del gate anterior: hasta su plazo
+                if rec["until"] <= _now_ns() or (rec.get("path") and not cg_alive(rec["path"])):
+                    self._drop_cg(cg)
+                continue
             rec["anchors"] = {p for p in rec["anchors"] if pid_alive(p)}
             if not rec["anchors"] or not cg_alive(rec.get("path")):
                 self._drop_cg(cg)
@@ -480,7 +560,7 @@ class Brake:
                 b.map_update(self.tgid_fd, struct.pack("<I", p), struct.pack("<QQ", until, r["since"]))
                 r["until"] = until
         for cg, rec in self.frozen_cg.items():
-            if rec["until"] - _now_ns() < HOLD_NS // 2:
+            if not rec.get("left") and rec["until"] - _now_ns() < HOLD_NS // 2:
                 b.map_update(self.cg_fd, struct.pack("<Q", cg), struct.pack("<QQI4x", until, rec["since"], rec["uid"]))
                 rec["until"] = until
         self._armed()
@@ -497,9 +577,11 @@ class Brake:
                 out[tgid] = new
         return out
 
-    def close(self) -> None:
+    def close(self, stays: bool = False) -> None:
+        """`stays`: lo fijado sigue negando sin este gate; quien vaya a reanudar a uno tiene que saberlo todavía."""
         try:
-            config.write_json(frozen_path(), [])   # sin freno no hay a quién esperar
+            if not stays:
+                config.write_json(frozen_path(), [])   # sin freno no hay a quién esperar
         except OSError:
             pass
         if self.stop is not None:

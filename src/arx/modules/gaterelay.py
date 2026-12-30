@@ -337,6 +337,7 @@ class Hold:
     def __init__(self, path: str):
         self.path = path
         self.who = self.occ = self.files = self.hb = self.denied = self.by = None
+        self.kept: list[tuple[int, int]] = []        # latidos de lo demás fijado (kept): (descriptor, su mayor cgroup)
         self.offset = 0
         self.owed: dict = {}
         self.cg_keys: list[bytes] = []
@@ -345,7 +346,7 @@ class Hold:
         self.links: list[int] = []
 
     def open(self) -> None:
-        from arx.modules import bpflsm
+        from arx.modules import bpflsm, kept
         self.who = bpflsm.obj_get(os.path.join(self.path, "who"))
         self.occ = bpflsm.obj_get(os.path.join(self.path, "occupied"))
         self.files = bpflsm.obj_get(os.path.join(self.path, "files"))
@@ -355,6 +356,17 @@ class Hold:
             if self.hb is None or self.denied is None:
                 raise OSError("gate maps")
             self.by = bpflsm.gate_map_fd(self.path, bpflsm.BY_MAP, 0)   # sin él (un gate anterior), no se sabe la cuenta
+        for juego in kept.map_sets(self.path):  # lo demás que dejó fijado el gate, y otro antes de él: lo que aún niega
+            with contextlib.suppress(OSError):
+                fd = bpflsm.obj_get(os.path.join(self.path, juego + "hb"), 0)
+                try:
+                    when, high = kept.beat_of(fd)
+                except OSError:
+                    when, high = bpflsm.BEAT_RELEASED, 0
+                if kept.in_force(when):
+                    self.kept.append((fd, high))
+                else:                           # caducado o suelto: latir por él lo haría negar otra vez
+                    os.close(fd)
         self.offset = bpflsm.timens_monotonic_offset_ns()
         self.guarded = all(os.path.exists(os.path.join(self.path, n)) for n in ("l_kill", "l_ptrace"))
         # pinguard: el directorio (O_PATH: el montaje de bpffs sigue aunque lo desmonten por encima) y los enlaces
@@ -396,6 +408,11 @@ class Hold:
         from arx.modules import bpflsm
         if self.hb is not None:
             bpflsm.map_update(self.hb, struct.pack("<I", 0), struct.pack("<Q", time.monotonic_ns() - self.offset))
+        if self.kept:                       # sin caducar, y sabiendo que no hay gate: a nadie se le hace esperarlo
+            from arx.modules import kept
+            when = max(0, time.monotonic_ns() - self.offset - kept.ORPHAN_NS - 1)
+            for fd, high in self.kept:
+                bpflsm.map_update(fd, struct.pack("<I", 0), struct.pack("<QQ", when, high))
 
     def release_backend(self) -> None:
         """El programa fijado deja de negar ya (nadie se queda para apuntarlo)."""
@@ -403,6 +420,9 @@ class Hold:
         if self.hb is not None:
             with contextlib.suppress(OSError):
                 bpflsm.map_update(self.hb, struct.pack("<I", 0), struct.pack("<Q", bpflsm.BEAT_RELEASED))
+        for fd, _high in self.kept:
+            with contextlib.suppress(OSError):
+                bpflsm.map_update(fd, struct.pack("<I", 0), struct.pack("<QQ", bpflsm.BEAT_RELEASED, 0))
 
     def registered(self, key: bytes) -> bool:
         """¿Sigue esa entrada en «who»? Solo «no» si el núcleo dice que no está (ENOENT)."""
@@ -413,12 +433,13 @@ class Hold:
             return getattr(e, "errno", None) != errno.ENOENT
 
     def close(self) -> None:
-        for fd in (self.who, self.occ, self.files, self.hb, self.denied, self.by, self.dir_fd, *self.links):
+        for fd in (self.who, self.occ, self.files, self.hb, self.denied, self.by, self.dir_fd,
+                   *(fd for fd, _high in self.kept), *self.links):
             if isinstance(fd, int) and fd >= 0:
                 with contextlib.suppress(OSError):
                     os.close(fd)
         self.who = self.occ = self.files = self.hb = self.denied = self.by = self.dir_fd = None
-        self.links = []
+        self.links, self.kept = [], []
 
 
 class Relay:

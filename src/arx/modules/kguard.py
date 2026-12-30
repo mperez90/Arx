@@ -48,7 +48,7 @@ import time
 from arx import memo, runcmd
 from arx.i18n import tr
 from arx.modules import bpflsm as b
-from arx.modules import bpfasks, hookmode, lastknown, proctrace, rareasks, sealedcopy, statsig, unitpowers
+from arx.modules import bpfasks, hookmode, kept, lastknown, proctrace, rareasks, sealedcopy, statsig, unitpowers
 from arx.textio import textlines
 
 HOOKS = {"setuid": "bpf_lsm_task_fix_setuid", "ptrace": "bpf_lsm_ptrace_access_check", "blk": "bpf_lsm_file_open",
@@ -651,9 +651,8 @@ def program(hook: str, off: dict, fds: dict, task_btf: bool = True) -> bytes:
         b.mov_imm(1, 1), b.atomic_add_dw(0, 1, 0),
         "done",
         ("jne_imm", 7, DEC_DENY, "allow"),                                  # solo 1 niega (2: fcap aprendida)
-        *([b.mov_imm(1, SIGSTOP), b.call(HELPER_SEND_SIGNAL), b.mov_imm(0, 0)] if fds.get("_fentry") else
-          [b.mov_imm(0, -b.EPERM)]),
-        b.exit_(),
+        *([b.mov_imm(1, SIGSTOP), b.call(HELPER_SEND_SIGNAL), b.mov_imm(0, 0), b.exit_()] if fds.get("_fentry") else
+          kept.refuse([b.mov_imm(0, -b.EPERM)], kept.POWER, kept.LISTED, [(9, CLS_NONADMIN)])),
         "allow",
         # 0.1.2 · lim-kernel (L1-3): lo que se deja pasar en setuid es la nueva identidad legítima del hilo (credforge)
         *(_ks.setuid_track(off, fds) if hook == "setuid" else []),
@@ -1445,6 +1444,15 @@ class KernelCover:
         self.links = [*getattr(self, "links", []), (name, prog_fd, link, info.get("prog_tag"), info.get("prog_id"))]
         return link
 
+    def kept_links(self) -> dict[str, int]:
+        """Los enlaces que deben seguir sin el gate (kept): todos, menos los que ya lleva el linaje fijado y los que solo
+        paran a un proceso para que el gate lo mire o cuentan algo para él."""
+        from arx.modules import kept
+        skip = {"userns", *getattr(self, "fentry", set()), *(getattr(self, "pinned_trk", None) or ())}
+        if "heir" not in kept.fds():
+            skip |= set(_ks.PIN_GUARD)
+        return {name: link for name, _prog, link, _tag, _pid in list(getattr(self, "links", [])) if name not in skip}
+
     def verify(self) -> dict:
         """Revisión de L1 (punto 5a): cada enlace esperado sigue vivo, con SU programa (el prog_id del enlace es el del
         programa que se cargó) y la huella del programa (prog_tag, un resumen de sus instrucciones) es la de la carga.
@@ -1686,6 +1694,18 @@ class KernelCover:
                      live_watch: bool = False) -> dict:
         """Revisión de L1 (punto 5c): el freno de árboles valiosos, cargado la primera vez que hay árboles; sin árboles se
         suelta. {árbol: id}."""
+        try:
+            return self._set_valuable(trees, budget, window_s, accept=accept, budgets=budgets,
+                                      actor_budgets=actor_budgets, names=names, roots=roots, pool_caps=pool_caps,
+                                      live_budgets=live_budgets, live_learning=live_learning, live_watch=live_watch)
+        finally:
+            # cargado y con sus listas, o sin árboles: puede sustituir a lo del gate anterior. Si no cargó, sigue aquello
+            self.valuable_told = not trees or self.valuable is not None
+
+    def _set_valuable(self, trees, budget: int, window_s: int, accept=False, budgets: dict | None = None,
+                      actor_budgets: dict | None = None, names: dict | None = None, roots: dict | None = None,
+                      pool_caps: dict | None = None, live_budgets: dict | None = None, live_learning=(),
+                      live_watch: bool = False) -> dict:
         vb = getattr(self, "valuable", None)
         if not trees:
             if vb is not None:

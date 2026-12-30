@@ -306,6 +306,16 @@ class Gate(unittest.TestCase):
         x.ring = None
         self.assertFalse(x.take(0)["ok"])
 
+    def test_what_is_attached_is_let_go_first_and_as_a_link(self):
+        x = self.asked()
+        x.ring.close = lambda: None
+        x.disp, x.fds, x.asked, x.links = None, [20, 21, 22], 22, {"a": [30, 31]}
+        with mock.patch.object(dnsasked.b, "close_fds") as close:
+            x.close()
+            x.close()
+        self.assertEqual(close.mock_calls, [mock.call([20, 21, 22], links=[30, 31, 22]), mock.call([], links=[])])
+        self.assertEqual((x.fds, x.links, x.asked), ([], {}, None))
+
     def test_the_open_files_can_be_listed_while_they_change(self):
         x = self.asked()
 

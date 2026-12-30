@@ -229,13 +229,16 @@ def _sets(ctx: dict) -> str | None:
         return None
     for p in left:
         try:
+            from arx.modules import kept
+            kept.hush(p)
             bpflsm.discard_set(p)
         except OSError as e:
             return tr("the pinned set {p} could not be removed ({e})", p=p, e=e.strerror or type(e).__name__)
     try:
-        from arx.modules import kshield, unithome
-        unithome.let_go()                      # antes de soltar lo que les contesta
-        kshield.PinStore(create=False).clear()
+        from arx.modules import kept
+        held = kept.clear_pins()
+        if held:
+            return tr("still pinned in the kernel: {names}; a restart of the server clears it", names=", ".join(held))
     except Exception as e:  # noqa: BLE001
         vitals.swallowed("uninstall._sets.kshield", e)
     try:                                   # lo de arx-tpm-lock: su programa de sysctl en la raíz, y su mapa y su guarda

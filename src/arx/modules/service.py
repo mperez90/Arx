@@ -2723,9 +2723,11 @@ def _uninstall() -> int:
             except Exception:  # noqa: BLE001
                 pass
             try:   # revisión de L1 (#11): sin el gate, el linaje que dejó clavado en bpffs se suelta (y sus rastreadores)
-                from arx.modules import kshield, unithome
-                unithome.let_go()
-                kshield.PinStore(create=False).clear()
+                from arx.modules import kept
+                left = kept.clear_pins()
+                if left:
+                    print(tr("⚠ still pinned in the kernel: {names}; a restart of the server clears it",
+                             names=", ".join(left)))
             except Exception:  # noqa: BLE001
                 pass
             try:   # y lo que dejó en /run de sus directorios: otra instalación en este arranque toma los suyos

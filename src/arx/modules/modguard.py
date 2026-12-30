@@ -41,7 +41,7 @@ from arx import config, fswalk, runcmd
 from arx.i18n import tr
 from arx.textio import kernel_set
 from arx.modules import bpflsm as b
-from arx.modules import vitals
+from arx.modules import kept, vitals
 
 SIG_PARAM = "/sys/module/module/parameters/sig_enforce"
 SIG_MAGIC = b"~Module signature appended~\n"
@@ -59,6 +59,7 @@ HOOK_ARGS = {"read": ("id", "file"), "load": ("id",), "bpf": ("cmd", "attr"), "r
 PTRACE_MODE_ATTACH = 2
 BPF_PROG_GET_FD_BY_ID, BPF_MAP_GET_FD_BY_ID, BPF_LINK_GET_FD_BY_ID = 13, 14, 30
 OBJ_PROG, OBJ_MAP, OBJ_LINK = 1, 2, 3
+ID_OF_SET = 2           # en «ids»: lo del conjunto fijado, que el gate siguiente pide por su id antes de estar registrado
 BPF_NEXT_ID = ((11, OBJ_PROG), (12, OBJ_MAP), (31, OBJ_LINK))        # pedir el siguiente: así se recorren
 ENOENT = 2
 BPF_MAP_TYPE_LRU_HASH = 9
@@ -411,8 +412,7 @@ def kexec_mem_program(off: dict, state_fd: int, exes_fd: int, log_fd: int) -> by
         b.call(b.HELPER_KTIME), b.ldx_dw(3, 7, 0), ("jgt_reg", 3, 0, "allow"),
         b.mov_imm(6, 1), b.mov_imm(8, 0), b.mov_imm(9, KIND_KEXEC_MEM),
         *_record(log_fd, off),
-        b.mov_imm(0, -b.EPERM),
-        b.exit_(),
+        *kept.refuse([b.mov_imm(0, -b.EPERM)], kept.MODULE),
         "allow",
         b.mov_imm(0, 0),
         b.exit_()])
@@ -503,8 +503,7 @@ def load_program(hook: str, off: dict, state_fd: int, log_fd: int, win_fd: int |
             *([("jeq_imm", 6, NOT_KNOWN, "no")] if homes else []),
             ("jne_imm", 6, 1, "allow"),
             "no",
-            b.mov_imm(0, -b.EPERM),
-            b.exit_(),
+            *kept.refuse([b.mov_imm(0, -b.EPERM)], kept.MODULE, *((kept.LISTED, [(6, 1)]) if homes else ())),
             "allow",
             b.mov_imm(0, 0),
             b.exit_()]
@@ -724,7 +723,7 @@ def _kmem_branch(off: dict, state_fd: int, win_fd: int | None, homes: dict | Non
         b.ldx_dw(2, 8, 24), b.and_imm(2, BPF_F_UNITS), ("jeq_imm", 2, 0, "kmno"),
         *(_is_arx(off, procs_fd, "kmno", True) if procs_fd is not None else []),
         *unithome.placed(off, homes, LV - 32, "kmno", "kmstray", "ul", start="start", chain=chain, wait="kmwait" if chain else None),
-        *(["kmwait", *unitchain.wait_exit()] if chain else []),
+        *(["kmwait", *kept.refuse(unitchain.wait_exit()[:-1], kept.BPF, kept.WAITS, tag="kw")] if chain else []),
         "kmstray", ("jeq_imm", 7, 1, "kmno"), b.mov_imm(7, 8), ("ja", "lrec")]
     return [b.st_w(10, -16, 0),
             b.ld_map_fd(1, state_fd), b.mov_reg(2, 10), b.add_imm(2, -16), b.call(b.HELPER_MAP_LOOKUP),
@@ -804,8 +803,21 @@ def _hold_branch(off: dict, ids_fd: int, procs_fd: int, hold_fd: int, task_btf: 
         b.mov_reg(1, 7), b.rsh_imm(1, 32), b.add_imm(1, 1), b.stx_w(10, 1, -20), b.stx_w(10, 9, -24),
         b.ld_map_fd(1, hold_fd), b.mov_reg(2, 10), b.add_imm(2, -8),
         b.mov_reg(3, 10), b.add_imm(3, -24), b.mov_imm(4, b.BPF_ANY), b.call(b.HELPER_MAP_UPDATE),
-        ("ja", "deny"),
+        ("ja", "hdeny" if kept.fds() else "deny"),
     ]
+
+
+def _denials(loads: bool, holds: bool) -> list:
+    """Las salidas de bpf_program que niegan una carga y un objeto que Arx está creando: la segunda, solo con gate."""
+    no = [b.mov_imm(0, -b.EPERM)]
+    if not kept.fds():
+        return ["deny", *no, b.exit_()] if loads or holds else []
+    return [*(["deny", *refuse_load()] if loads else []), *(["hdeny", *kept.only_alive(no)] if holds else [])]
+
+
+def refuse_load() -> list:
+    """Negar una carga BPF (r7, lo que decidió _load_branch: 8 es por la unidad, que está en una lista)."""
+    return kept.refuse([b.mov_imm(0, -b.EPERM)], kept.BPF, kept.LISTED, [(7, 1), (7, 6)])
 
 
 def bpf_program(off: dict, ids_fd: int, procs_fd: int, denied_fd: int, state_fd: int | None = None,
@@ -861,10 +873,11 @@ def bpf_program(off: dict, ids_fd: int, procs_fd: int, denied_fd: int, state_fd:
         b.ld_map_fd(1, denied_fd), b.mov_reg(2, 10), b.add_imm(2, -8),
         b.mov_reg(3, 10), b.add_imm(3, -24), b.mov_imm(4, b.BPF_ANY), b.call(b.HELPER_MAP_UPDATE),
         "gone",
-        b.mov_imm(0, -ENOENT),
-        b.exit_(),
+        *kept.refuse([b.mov_imm(0, -ENOENT)], kept.BPF, tag="ki", quiet=lambda out: [
+            b.ld_map_fd(1, ids_fd), b.mov_reg(2, 10), b.add_imm(2, -16), b.call(b.HELPER_MAP_LOOKUP),
+            ("jeq_imm", 0, 0, out), b.ldx_w(1, 0, 0), ("jeq_imm", 1, ID_OF_SET, out)]),
         *loads,
-        *(["deny", b.mov_imm(0, -b.EPERM), b.exit_()] if (loads and grant is None) or hold_fd is not None else []),
+        *_denials(loads and grant is None, hold_fd is not None),
         "allow",
         b.mov_imm(0, 0),
         b.exit_()])
@@ -958,6 +971,19 @@ EXTRA_REFRESH_S = 10.0
 STATE_EVERY_S = 30.0
 
 
+def _with_progs(fds) -> frozenset:
+    """(clase, id) de esos descriptores y, de cada enlace, también los de su programa."""
+    out = {i for i in (obj_id(fd) for fd in fds) if i}
+    for fd in fds:
+        try:
+            got = obj_id(fd)
+            if got and got[0] == OBJ_LINK:
+                out.add((OBJ_PROG, struct.unpack_from("<I", b.obj_info(fd, 32), 8)[0]))
+        except OSError:
+            continue
+    return frozenset(out)
+
+
 def obj_id(fd: int, proc: str = "/proc/self") -> tuple[int, int] | None:
     """(clase, id) de un programa, mapa o enlace BPF por su descriptor, de su fdinfo (prog_id / map_id / link_id)."""
     try:
@@ -1009,6 +1035,7 @@ class ModGuard:
         self.maps = maps            # 0.1.2: los mapas de sesión de kguard (quién administra), compartidos
         self.fds: list[int] = []
         self.links: list[int] = []
+        self.named: dict[str, int] = {}          # los enlaces que siguen puestos sin el gate (kept), por su gancho
         self.frozen = provisional is not None
         try:
             if self.frozen:
@@ -1049,9 +1076,10 @@ class ModGuard:
             self.kdump_fd = self._map(16, KDUMP_VALUE, MAX_KDUMP, b"arx_mod_kdump")
             self.kexe_fd = self._map(16, 4, MAX_KDUMP, b"arx_mod_kexe")
             self.kdump_why: str | None = None if self.off.get("ident") else tr("this kernel's BTF lacks what it needs")
-            for fd in self._load_programs():
+            for name, fd in zip(("read", "load"), self._load_programs()):
                 self.fds.append(fd)
                 self.links.append(b.attach(fd))
+                self.named[name] = self.links[-1]
             self.bpf_hook = "bpf" in self.off["hooks"]
             self.bpf_loads = False
             # por qué no se apunta quién hace cada carga (vacío: se apunta); lo dicen el estado del gate y arx doctor
@@ -1084,6 +1112,7 @@ class ModGuard:
                                                self.off["hooks"]["bpf"], b"arx_mod_bpf", variant=b"nolu")
                 self.fds.append(fd)
                 self.links.append(b.attach(fd))
+                self.named["bpf"] = self.links[-1]
                 self.bpf_loads = self.bpf_loads or self.grant is not None
             if self.kdump_ready and "ptrace" in self.off["hooks"] and not self.frozen:
                 try:
@@ -1091,6 +1120,7 @@ class ModGuard:
                                            self.off["hooks"]["ptrace"], b"arx_mod_kexmem")
                     self.fds.append(fd)
                     self.links.append(b.attach(fd))
+                    self.named["kexmem"] = self.links[-1]
                 except (b.BpfError, OSError) as e:   # sin él, lo que kexec tiene en memoria no se puede dar por bueno
                     self.kdump_why = f"{type(e).__name__}: {str(e)[:200]}"
             elif self.kdump_ready and not self.frozen:
@@ -1253,6 +1283,7 @@ class ModGuard:
             return None
         self.fds += [x for x in (asked, fd) if x is not None]
         self.links.append(link)
+        self.named["grant"] = link
         return g
 
     def _map(self, k: int, v: int, n: int, name: bytes, kind: int = b.BPF_MAP_TYPE_HASH, flags: int = 0) -> int:
@@ -1401,19 +1432,20 @@ class ModGuard:
 
     tell = None      # a quién se dicen los ids de los programas que se van a guardar (selfprotect._publish_ids)
 
-    def protect_ids(self, fds, now: float | None = None, extra=None) -> None:
+    def protect_ids(self, fds, now: float | None = None, extra=None, shared=()) -> None:
         """Los ids de los objetos BPF de Arx, en el mapa que niega pedirlos a cualquier otro. rc12: leer el fdinfo de
         cada descriptor costaba 1,8 ms cada 2 s (31 descriptores). El id de un objeto no cambia mientras su descriptor
         sigue abierto: se relee si cambian los descriptores, si este proceso creó otro objeto BPF (un número
         reutilizado) o cada IDS_REFRESH_S. `extra`: función que da los (clase, id) de los objetos del guardián; se mira
-        cada EXTRA_REFRESH_S o si cambia quién es Arx."""
+        cada EXTRA_REFRESH_S o si cambia quién es Arx. `shared`: descriptores que el gate siguiente pide por su id antes de
+        estar registrado (ID_OF_SET)."""
         now = time.monotonic() if now is None else now
         who = frozenset(getattr(self, "procs", ()) or ())
         if extra is not None and (who != getattr(self, "_extra_who", None) or
                                   not 0 <= now - getattr(self, "_extra_at", -1e9) < EXTRA_REFRESH_S):
             self._extra, self._extra_who, self._extra_at = frozenset(extra()), who, now
         more = getattr(self, "_extra", frozenset())
-        key = (tuple(sorted(fds)), b.created[0], more)
+        key = (tuple(sorted(fds)), b.created[0], more, tuple(sorted(shared)))
         if key == getattr(self, "_ids_key", None) and 0 <= now - getattr(self, "_ids_at", 0.0) < IDS_REFRESH_S:
             return
         own = {i for i in (obj_id(fd) for fd in fds) if i}
@@ -1422,8 +1454,10 @@ class ModGuard:
             b.map_delete(self.ids_fd, struct.pack("<II", cls, i))
         if self.tell is not None:
             self.tell({i for cls, i in want if cls == OBJ_PROG})     # antes de guardarlos: quien la lee no los pide
-        for cls, i in want - self.ids:
-            b.map_update(self.ids_fd, struct.pack("<II", cls, i), struct.pack("<I", 1))
+        of_set = _with_progs(shared)
+        for cls, i in (want - self.ids) | (want & (of_set ^ getattr(self, "_of_set", frozenset()))):
+            b.map_update(self.ids_fd, struct.pack("<II", cls, i), struct.pack("<I", ID_OF_SET if (cls, i) in of_set else 1))
+        self._of_set = of_set
         self.ids = want
         self._ids_key, self._ids_at = key, now
 
@@ -2056,7 +2090,7 @@ def status(cfg: dict | None) -> dict:
             "dns": st.get("dnsasked"), "dns_why": st.get("dnsasked_why"),
             "dns_over": st.get("dnsasked_over"),
             "kcover": st.get("kcover"), "kcover_why": st.get("kcover_why"),
-            "kcover_modes": st.get("kcover_modes") or {}, "kcover_enforcing": st.get("kcover_enforcing") or []}
+            "kept": st.get("kept"), "kcover_modes": st.get("kcover_modes") or {}, "kcover_enforcing": st.get("kcover_enforcing") or []}
 
 
 def state_path():

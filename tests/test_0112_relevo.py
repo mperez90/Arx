@@ -282,8 +282,9 @@ class TheSetIsLetGoAlsoWhenTheStopRunsOutOfTime(unittest.TestCase):
         self.assertLess(tail.index("g.bpf_exit_pins(reason)"), tail.index("keeper.leave_secrets()"))
         self.assertLess(tail.index("keeper.leave_secrets()"), tail.index("g.bpf_exit(reason)"))
         # el backend y el freno, después, a la vez que lo del Keeper (close_together)
-        self.assertLess(tail.index("keeper.leave_secrets()"), tail.index('("brake", brake.close)'))
-        self.assertLess(tail.index('("brake", brake.close)'), tail.index("target=selfprotect.close_together"))
+        self.assertLess(tail.index("_leave_kept(keeper, reason)"), tail.index("keeper.leave_secrets()"))   # aún registrado
+        self.assertLess(tail.index("keeper.leave_secrets()"), tail.index('("brake", lambda: brake.close('))
+        self.assertLess(tail.index('("brake", lambda: brake.close('), tail.index("target=selfprotect.close_together"))
 
     def test_the_backend_pins_go_while_the_gate_is_still_registered(self):
         calls = []

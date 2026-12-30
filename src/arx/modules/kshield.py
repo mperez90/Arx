@@ -69,7 +69,7 @@ import weakref
 from arx import memo, runcmd
 from arx.i18n import tr
 from arx.modules import bpflsm as b
-from arx.modules import bpfasks, fusefence, hookmode, proctrace, rareasks, statsig, unitpowers, vitals
+from arx.modules import bpfasks, fusefence, hookmode, kept, proctrace, rareasks, statsig, unitpowers, vitals
 from arx.textio import textlines
 
 # ── lo que se suma a kguard ───────────────────────────────────────────────────
@@ -1046,7 +1046,7 @@ def _unplaced(off: dict, fds: dict) -> list:
         b.ldx_dw(1, 10, _v("O_A")), *[("jeq_imm", 1, v, "ml_reads") for v in reads], ("ja", "ml_placed"),
         "ml_reads", *unithome.placed(off, fds, UH, "ml_unit", "ml_stray", "ur", chain=True, wait="ml_wait",
                                      unless=[b.ldx_dw(1, 10, _v("O_A")), *opens, ("ja", "ml_stray"), "ml_opens"]),
-        "ml_wait", *unitchain.wait_exit(), "ml_placed"]
+        "ml_wait", *kept.refuse(unitchain.wait_exit()[:-1], kept.POWER, kept.WAITS, tag="kw"), "ml_placed"]
     return [b.ldx_dw(1, 8, 0), b.and_imm(1, LOCK_UNITS), ("jeq_imm", 1, 0, "ml_unit"), *follow,
             *unithome.placed(off, fds, UH, "ml_unit", "ml_stray", "uh"),
             "ml_stray", _or_imm(7, PX_UNIT), "ml_unit"]
@@ -2268,7 +2268,7 @@ def valuable_guard_program(off: dict, fds: dict, kind: str) -> bytes:
             *_vt_task_read(off, ("group_leader", "start_boottime"), VT_BIRTH),
             b.ldx_dw(1, 10, VT_BIRTH), b.insn(0x37, 1, 0, 0, NSEC_PER_TICK), ("jeq_reg", 1, 6, "g_release"),
             "g_win", *_vt_window(off, fds, "g_release", "g_deny"),
-            "g_deny", b.mov_imm(0, -b.EPERM), b.exit_(),
+            "g_deny", *kept.refuse([b.mov_imm(0, -b.EPERM)], kept.FILES),
             # reanudado por quien puede: deja de retenerse (su página siguiente vuelve a ser la primera)
             "g_release",
             b.ld_map_fd(1, fds["vstopped"]), b.mov_reg(2, 10), b.add_imm(2, VT_TGK), b.call(b.HELPER_MAP_LOOKUP),
@@ -2835,7 +2835,8 @@ def valuable_program(off: dict, fds: dict, kind: str, arg: int) -> bytes:
                 "bfirst", b.st_dw(10, -64, 1),
                 b.ld_map_fd(1, fds["vbraked"]), b.mov_reg(2, 10), b.add_imm(2, -40), b.mov_reg(3, 10),
                 b.add_imm(3, -64), b.mov_imm(4, b.BPF_ANY), b.call(b.HELPER_MAP_UPDATE)]),
-            "deny", b.mov_imm(0, 0 if kind == "mkwrite" else -b.EPERM), b.exit_()]
+            "deny", *([b.mov_imm(0, 0), b.exit_()] if kind == "mkwrite" else
+                      kept.refuse([b.mov_imm(0, -b.EPERM)], kept.FILES))]
     if write or truncating:   # contado en esta ventana: la próxima escritura o truncado de ese fichero no cuenta
         out += ["wrote", b.call(b.HELPER_KTIME), b.stx_dw(10, 0, -56),
                 b.ld_map_fd(1, fds["vwritten"]), b.mov_reg(2, 10), b.add_imm(2, VT_WK), b.mov_reg(3, 10),
@@ -2845,7 +2846,7 @@ def valuable_program(off: dict, fds: dict, kind: str, arg: int) -> bytes:
         out += ["lv_deny", b.call(b.HELPER_KTIME), b.stx_dw(10, 0, -56),
                 b.ld_map_fd(1, fds["vwritten"]), b.mov_reg(2, 10), b.add_imm(2, VT_WK), b.mov_reg(3, 10),
                 b.add_imm(3, -56), b.mov_imm(4, b.BPF_ANY), b.call(b.HELPER_MAP_UPDATE),
-                b.mov_imm(0, -b.EPERM), b.exit_()]
+                *kept.refuse([b.mov_imm(0, -b.EPERM)], kept.FILES, tag="kv")]
     if live:   # el subprograma del recorrido, después de todo
         out += _vt_live_cb(off, fds)
     return b.assemble(out)
@@ -3201,6 +3202,7 @@ class ValuableBrake:
     def __init__(self, off: dict, arxid_fd: int, exempt_fd: int | None = None):
         from arx.modules import kguard
         self.fds: list[int] = []
+        self.named: dict[str, int] = {}          # los enlaces que siguen puestos sin el gate (kept), por su gancho
         self.loaded: dict[str, bool] = {}
         self.why: dict[str, str] = {}
         self.trees: dict[str, int] = {}
@@ -3265,6 +3267,7 @@ class ValuableBrake:
                         raise fd
                     self.fds.append(fd)
                     self.fds.append(b.attach(fd))
+                    self.named[name] = self.fds[-1]
                     self.loaded[name] = True
                 except b.BpfError as e:
                     self.why[name] = str(e)[:200]
@@ -3371,6 +3374,10 @@ class ValuableBrake:
             fd = self._prog_load(name, kind, 0, off, fds, tid, b.BPF_PROG_TYPE_TRACING, attach_type)
             self.fds.append(fd)
             self.fds.append(b.attach(fd))
+            if kind != "mkwrite":              # ese detiene a quien escribe: solo con el gate, que lo reanuda
+                self.named[name] = self.fds[-1]
+            else:
+                self.waker = self.fds[-1]
             self.loaded[name] = True
         except b.BpfError as e:
             self.why[name] = f"{without} ({str(e)[:160]})"
@@ -3398,6 +3405,7 @@ class ValuableBrake:
                 fd, _log = b.prog_load(valuable_guard_program(off, fds, kind), tid, f"arx_{name}"[:15].encode())
                 self.fds.append(fd)
                 self.fds.append(b.attach(fd))
+                self.named[name] = self.fds[-1]
                 self.loaded[name] = True
             except b.BpfError as e:
                 self.why[name] = str(e)[:200]
@@ -4424,12 +4432,9 @@ class ValuableBrake:
     def close(self) -> None:
         with self._live_lock():      # la pasada de lo vivo, en su hilo: ni a mitad de una escritura ni después
             self._closed = True
-            for fd in reversed(self.fds):
-                try:
-                    os.close(fd)
-                except OSError:
-                    pass
-            self.fds = []
+            fds, self.fds = self.fds, []
+            links = [*(getattr(self, "named", None) or {}).values(), getattr(self, "waker", None)]
+            b.close_fds(fds, links=[fd for fd in links if fd in fds])
 
 
 SNAP_KEEP = 24
@@ -4535,7 +4540,8 @@ def pin_guard_program(off: dict, fds: dict, dirs) -> bytes:
             "first", b.st_dw(10, -40, 1),
             b.ld_map_fd(1, fds["pindeny"]), b.mov_reg(2, 10), b.add_imm(2, -28), b.mov_reg(3, 10), b.add_imm(3, -40),
             b.mov_imm(4, b.BPF_ANY), b.call(b.HELPER_MAP_UPDATE),
-            "deny", b.mov_imm(0, -b.EPERM), b.exit_(),
+            "deny", *(kept.refuse([b.mov_imm(0, -b.EPERM)], kept.PINS) if "heir" in kept.fds()
+                      else kept.only_alive([b.mov_imm(0, -b.EPERM)])),
             "allow", b.mov_imm(0, 0), b.exit_()]
     return b.assemble(out)
 
@@ -5458,10 +5464,10 @@ class Lineage:
         """Revisión de L1 (#22): {«holds_full»: marcas de retención que no cupieron, «ctrs_full»: de contenedor,
         «scripts_full»: procesos de los que no cupo su guion, «homes_full»: ni su unidad}."""
         out = {}
-        for name, kept in (("scripts_full", getattr(self, "scripts", None)), ("homes_full", getattr(self, "homes", None))):
-            if kept is not None:
+        for name, store in (("scripts_full", getattr(self, "scripts", None)), ("homes_full", getattr(self, "homes", None))):
+            if store is not None:
                 try:
-                    out[name] = kept.lost()
+                    out[name] = store.lost()
                 except (b.BpfError, OSError):
                     out[name] = 0
         for i, name in enumerate(LCNT):
@@ -5546,8 +5552,8 @@ class Lineage:
         return n
 
     def close(self) -> None:
-        for kept in self._kept():
-            kept.close()
+        for store in self._kept():
+            store.close()
         for fd in reversed(self.fds):
             try:
                 os.close(fd)

@@ -86,6 +86,7 @@ GATE_GRACE_NS = GATE_GRACE_S * 1_000_000_000
 GATE_PINS = ("g_link",)
 BY_MAP = b"arx_denied_by"  # lo negado, por (cgroup, cuenta). El de un gate anterior a la 0.1.2 no lo tiene: no se sabe la cuenta
 GATE_DENIED = ("g_denied", "g_denied_by")
+KEPT_MAPS = "k_m_"         # los de kept.py: los pone y los quita quien los tiene
 KEPT_IDS = ("intents",)    # mapas fijados fuera del conjunto que siguen en «ids» de un gate a otro (keep_pinned)
 IDS_ANY_FD = 2             # valor en «ids»: ningún descriptor (ni para leer) a quien no esté registrado
 
@@ -1259,6 +1260,14 @@ CLOSE_WIDTH = 8        # los hilos que sueltan enlaces a la vez (cuentan en el T
 CLOSE_WAIT_S = 8.0     # lo que se espera, como mucho, a que los suelten
 
 
+_aside = None       # al irse el gate: quien suelta los enlaces sin esperar al núcleo (kept.let_go)
+
+
+def set_aside(how) -> None:
+    global _aside
+    _aside = how
+
+
 def close_fds(fds, links=(), width: int = CLOSE_WIDTH, wait: float = CLOSE_WAIT_S) -> None:
     """Cierra los descriptores, cada número una vez: primero los enlaces, varios a la vez (soltar uno hace al núcleo
     rehacer el trampolín de su gancho; en serie, lo que tarda cada uno se suma), y después el resto, del último al
@@ -1274,7 +1283,10 @@ def close_fds(fds, links=(), width: int = CLOSE_WIDTH, wait: float = CLOSE_WAIT_
         return out
     first = once(links)
     rest = once(reversed(list(fds)))
-    _close_together(first, width, wait)
+    if _aside is not None and first:
+        _aside(first)
+        first = []
+    close_links(first, width, wait)
     _close_each(rest)
 
 
@@ -1286,7 +1298,8 @@ def _close_each(fds: list[int]) -> None:
             pass
 
 
-def _close_together(fds: list[int], width: int, wait: float) -> None:
+def close_links(fds: list[int], width: int = CLOSE_WIDTH, wait: float = CLOSE_WAIT_S) -> None:
+    """Varios a la vez y esperando al núcleo, haya o no quien los suelte sin esperar (set_aside)."""
     n = min(max(1, int(width)), len(fds))
     if n <= 1:
         _close_each(fds)
@@ -4184,6 +4197,7 @@ class SelfGuard:
         if self.off is None:
             raise BpfError(0, tr("this kernel's BTF lacks what self-protection needs"))
         self.fds: list[int] = []
+        self.links: list[int] = []       # los de `fds` que enganchan: al cerrar, los primeros (close_fds)
         try:
             self.protect_fd = map_create(4, 4, MAX_SELF, b"arx_self")
             self.fds.append(self.protect_fd)
@@ -4219,7 +4233,7 @@ class SelfGuard:
                     self.not_loaded.append(name.decode())
                     continue
                 self.fds.append(fd)
-                self.fds.append(attach(fd))
+                self._hooked(attach(fd))
             self.devs_fd = None
             self.exes_fd = None
             self.tpm_guarded = False
@@ -4233,7 +4247,7 @@ class SelfGuard:
                                                          self.devs_fd, self.exes_fd), self.off["open"],
                                          b"arx_self_tpm")
                     self.fds.append(fd)
-                    self.fds.append(attach(fd))
+                    self._hooked(attach(fd))
                     self.tpm_guarded = True
                 except BpfError:
                     self.tpm_guarded = False
@@ -4244,7 +4258,7 @@ class SelfGuard:
                     fd, _log = prog_load(mkdir_program(self.off, self.protect_fd, self.state_fd, self.tries_fd,
                                                        self.files_fd), self.off["mkdir"], b"arx_self_mkdir")
                     self.fds.append(fd)
-                    self.fds.append(attach(fd))
+                    self._hooked(attach(fd))
                     self.mkdir_guarded = True
                 except BpfError:
                     self.mkdir_guarded = False
@@ -4266,7 +4280,7 @@ class SelfGuard:
                                              self.off[key],
                                              b"arx_self_" + key.encode()[:6])
                         self.fds.append(fd)
-                        self.fds.append(attach(fd))
+                        self._hooked(attach(fd))
                         self.mounts_guarded.append(key)
                     except BpfError:
                         continue
@@ -4279,7 +4293,7 @@ class SelfGuard:
                                                          self.off["sb_set_mnt_opts_arg"], cg2dev, ring),
                                          self.off["sb_set_mnt_opts"], b"arx_self_cg2op")
                     self.fds.append(fd)
-                    self.fds.append(attach(fd))
+                    self._hooked(attach(fd))
                     self.cg2opts_guarded.append("sb_set_mnt_opts")
                 except BpfError:
                     pass
@@ -4291,7 +4305,7 @@ class SelfGuard:
                                                         self.off["mount_type_arg"], self.off["mount_flags_arg"]),
                                          self.off["mount"], b"arx_self_cg2mn")
                     self.fds.append(fd)
-                    self.fds.append(attach(fd))
+                    self._hooked(attach(fd))
                     self.cg2opts_guarded.append("sb_mount")
                 except BpfError:
                     pass
@@ -4303,7 +4317,7 @@ class SelfGuard:
                                          self.off["sb_remount"],
                                          b"arx_self_remnt")
                     self.fds.append(fd)
-                    self.fds.append(attach(fd))
+                    self._hooked(attach(fd))
                     self.remount_guarded = True
                 except BpfError:
                     self.remount_guarded = False
@@ -4313,7 +4327,7 @@ class SelfGuard:
                     fd, _log = prog_load(setattr_program(self.off, self.protect_fd, self.state_fd, self.tries_fd,
                                                          self.files_fd), self.off["setattr"], b"arx_self_attr")
                     self.fds.append(fd)
-                    self.fds.append(attach(fd))
+                    self._hooked(attach(fd))
                     self.setattr_guarded = True
                 except BpfError:
                     self.setattr_guarded = False
@@ -4365,7 +4379,7 @@ class SelfGuard:
                 fd, _log = prog_load(exewrite_program(self.off, self.protect_fd, self.state_fd, self.tries_fd,
                                                       self.exes_fd), self.off["open"], b"arx_self_tpmw")
                 self.fds.append(fd)
-                self.fds.append(attach(fd))
+                self._hooked(attach(fd))
                 self.exes_write_guarded = True
             except BpfError:
                 self.exes_write_guarded = False
@@ -4378,7 +4392,7 @@ class SelfGuard:
                                                           self.tries_fd, self.exes_fd, by_path),
                                          self.off[hook], tname)
                     self.fds.append(fd)
-                    self.fds.append(attach(fd))
+                    self._hooked(attach(fd))
                     self.exes_truncate_guarded.append(hook)
                 except BpfError:
                     continue
@@ -4567,12 +4581,12 @@ class SelfGuard:
 
     def close(self) -> None:
         self.strict_writes(False)
-        for fd in reversed(self.fds):
-            try:
-                os.close(fd)
-            except OSError:
-                pass
-        self.fds = []
+        fds, links, self.fds, self.links = self.fds, getattr(self, "links", []), [], []
+        close_fds(fds, links=links)      # uno tras otro, cada enlace esperaba al núcleo: más de un segundo de la parada
+
+    def _hooked(self, link: int) -> None:
+        self.__dict__.setdefault("links", []).append(link)
+        self.fds.append(link)
 
 
 # ── el conjunto fijado de los secretos del gate (verificación de 0c8abc4, punto 2) ─────────────────────────────────
@@ -4855,6 +4869,11 @@ def open_episodes(root: str | None = None) -> dict:
                 opened[eid] = {"since": struct.unpack_from("<d", v)[0],
                                "sha": digest.hex() if digest.strip(b"\0") else None}
     return {eid: e for eid, e in opened.items() if eid not in seen}
+
+
+def _kept_id(name: str) -> bool:
+    """¿Es de los que siguen en «ids» aunque cambie el backend del gate?"""
+    return name in SEC_MAPS + SEC_OPTIONAL + KEPT_IDS or name.startswith(KEPT_MAPS)
 
 
 def who_key(tgid: int, role: int, ticks: int) -> bytes:
@@ -5495,7 +5514,9 @@ def set_shape_why(path: str, btf_path: str = BTF_PATH) -> str | None:
                     elif a != e:
                         return f"foreign {link}"
             except OSError as e:
-                return f"unsure: {link}" if passing(e) else f"foreign {link}"
+                # ENOENT: el enlace está en la mano, así que su programa existe; quien no lo enseña por su id es lo que un
+                # gate que ya no está dejó fijado (kept), y deja de hacerlo en segundos
+                return f"unsure: {link}" if passing(e) or e.errno == _errno.ENOENT else f"foreign {link}"
             finally:
                 for fd in (lfd, pfd):
                     if fd is not None:
@@ -6305,6 +6326,13 @@ class SecretGuard:
                 self.ids.pop(name, None)
             raise
 
+    def forget_ids(self, names) -> None:
+        """Fuera de «ids» esos mapas, si ningún otro nombre los tiene."""
+        for name in names:
+            mid = self.ids.pop(name, None)
+            if mid is not None and mid not in self.ids.values():
+                map_delete(self.fds["ids"], struct.pack("<I", int(mid)))
+
     def keep_pinned(self, name: str, mid: int, dev: int, ino: int) -> None:
         """Un mapa de Arx fijado fuera del conjunto, que dura más que un gate (KEPT_IDS): solo el registrado lo pide para
         escribir (su id, en «ids») y solo el gate quita su nombre (su inodo, en `pins`). Lo de uno anterior, fuera."""
@@ -6321,7 +6349,7 @@ class SecretGuard:
     def prune_ids(self, keep=()) -> int:
         """Revisión de gatepin (G2): fuera de «ids» todo lo que no es del conjunto ni está en `keep` (lo del backend
         de ahora): los de backends anteriores, de este gate o de otro, no se acumulan hasta llenarlo. Cuántos quitó."""
-        own = {int(v) for k, v in self.ids.items() if k in SEC_MAPS + SEC_OPTIONAL + KEPT_IDS}
+        own = {int(v) for k, v in self.ids.items() if _kept_id(k)}
         want = own | {int(x) for x in keep}
         gone = 0
         for k in list(map_items(self.fds["ids"], 4, 4, MAX_IDS)):
@@ -6329,7 +6357,7 @@ class SecretGuard:
             if mid not in want:
                 map_delete(self.fds["ids"], k)
                 gone += 1
-        for name in [n for n, v in self.ids.items() if n not in SEC_MAPS + SEC_OPTIONAL + KEPT_IDS and
+        for name in [n for n, v in self.ids.items() if not _kept_id(n) and
                      int(v) not in want]:
             self.ids.pop(name, None)
         return gone

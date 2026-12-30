@@ -393,20 +393,22 @@ class TheMergedSetKnowsItsSchema(unittest.TestCase):
         self.assertEqual(unheld, {"l_ioctl": "missing"}, "este núcleo lo admite y no está")
 
     def test_the_relay_holds_the_directory_and_the_links(self):
-        from arx.modules import gaterelay
+        from arx.modules import gaterelay, kept
         h = gaterelay.Hold("/sys/fs/bpf/arx-sec-77")
         got, closed = [], []
         with mock.patch.object(bpflsm, "obj_get", lambda path, flags=0: got.append(os.path.basename(path)) or 700 + len(got)), \
                 mock.patch.object(bpflsm, "set_dir_fd", lambda path: 900), \
                 mock.patch.object(bpflsm, "timens_monotonic_offset_ns", lambda: 0), \
+                mock.patch.object(kept, "map_sets", lambda path: [kept.MAPS]), \
+                mock.patch.object(kept, "beat_of", lambda fd: (1, 0)), mock.patch.object(kept, "in_force", bool), \
                 mock.patch.object(gaterelay.os.path, "exists", lambda p: False):
             h.open()
         self.assertEqual(h.dir_fd, 900)
-        self.assertEqual(sorted(got[3:]), sorted(bpflsm.SEC_LINKS))
+        self.assertEqual(sorted(got[3:]), sorted((*bpflsm.SEC_LINKS, "k_m_hb")))    # y el latido de lo que sigue sin el gate
         with mock.patch.object(gaterelay.os, "close", closed.append):
             h.close()
         self.assertIn(900, closed)
-        self.assertEqual(len(closed), 3 + 1 + len(bpflsm.SEC_LINKS))
+        self.assertEqual(len(closed), 3 + 1 + len(bpflsm.SEC_LINKS) + 1)
 
 
 class EarlierProgramsAreKnown(unittest.TestCase):

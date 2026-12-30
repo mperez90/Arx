@@ -35,7 +35,7 @@ def _guard(refused: tuple):
         def protect(self, procs):
             pass
 
-        def protect_ids(self, fds, extra=None):
+        def protect_ids(self, fds, extra=None, shared=()):
             pass
 
         def hold_attempts(self):

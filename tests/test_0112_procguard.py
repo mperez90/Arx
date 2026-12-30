@@ -415,6 +415,7 @@ class Loading(unittest.TestCase):
         p.start()
         self.addCleanup(p.stop)
         self.sg = types.SimpleNamespace(protect_fd=3, state_fd=4, tries_fd=5, fds=[])
+        self.sg._hooked = self.sg.fds.append
         with mock.patch.object(procguard, "offsets", lambda btf: off or OFF):
             return k, procguard.ProcGuard(self.sg, object())
 

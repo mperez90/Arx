@@ -33,6 +33,7 @@ RENAMES = {
     ("arx/modules/safepath.py", "_put", "os.rename", "tmp"): "su directorio lo da _temp_place (treeops.tmp_dir), y una unidad "
                                                              "la pone treeops.replace",
     ("arx/modules/bpflsm.py", "replace_pin", "os.replace", "tmp"): "bpffs",
+    ("arx/modules/kept.py", "Shelf.sync", "os.replace", "step"): "bpffs",
     ("arx/config.py", "_recover_corrupt", "os.replace", "path"): "apartar un fichero dañado; si el núcleo lo niega, "
                                                                  "la copia apartada se escribe aparte",
     ("arx/tpmseal.py", "state_key_commit", "os.replace", "new"): "la llave del estado del gate (clase a): el gate",

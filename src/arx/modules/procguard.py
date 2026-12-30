@@ -342,7 +342,7 @@ class ProcGuard:
             try:
                 fd, _log = b.prog_load(self._build(name), off[name], b"arx_self_" + name.encode("ascii")[:6])
                 sg.fds.append(fd)
-                sg.fds.append(b.attach(fd))
+                sg._hooked(b.attach(fd))
                 self.loaded.append(name)
             except OSError as e:
                 vitals.swallowed("procguard.ProcGuard", e)

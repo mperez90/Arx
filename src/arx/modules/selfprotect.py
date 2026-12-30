@@ -5920,6 +5920,14 @@ def _procguard_extra(sg, a: dict) -> dict:
     return {**noted, "packaged": bool(exe) and tpmusers.verdict(exe) is True}
 
 
+def _shared_fds(keeper) -> list[int]:
+    """De los objetos del gate, los que el siguiente vuelve a usar tal cual (el conjunto fijado y la guarda de sysctl): lo
+    que este deje en el núcleo no se los niega."""
+    cg, sec = _sysctl_guard(keeper), getattr(keeper, "sec", None)
+    return [fd for fd in (getattr(sec, "fds", None) or {}).values() if isinstance(fd, int) and fd >= 0] + \
+        (list(cg.own_fds()) if cg is not None else [])
+
+
 def _sysctl_guard(keeper):
     """El programa de sysctl del gate (sysctlguard.SysctlGuard), o None fuera de él."""
     return getattr(getattr(keeper, "fg", None), "cg", None)
@@ -5958,6 +5966,8 @@ class Keeper:
         # reescribe ni comprueba códigos
         self.sec = None
         self.sec_state = "off"
+        from arx.modules import kept
+        self.kept = kept.Handover(self)      # lo que niega y sigue en el núcleo mientras este gate no está
         self._handover: dict | None = None
         self.totp_wait = False
         self.totp_wait_why: str | None = None            # "kernel" (guardado para el gate anterior) o "sealed" (TPM)
@@ -10073,6 +10083,8 @@ class Keeper:
             if self.sg is not None:
                 self.sg.close()
                 self.sg = None
+            if (stays := getattr(self, "kept", None)) is not None:
+                stays.drop_all()
             self.leave_secrets("off")        # verificación de 0c8abc4: sin protección, sin el conjunto fijado
             self.why, self.why_code = tr("off (arx protect on)"), "off"
             if way == "leave":
@@ -10137,6 +10149,8 @@ class Keeper:
                 whole = False
                 self.rl_why = f"{type(e).__name__}: {str(e)[:200]}"
                 vitals.swallowed("keeper.readers", e)
+        with section("keeper.kept"):
+            self._kept_turn()
         if self.sg is not None or getattr(self, "kc", None) is not None:
             try:
                 self._sync_core()
@@ -10152,6 +10166,28 @@ class Keeper:
                 self.signer.tick()
             except Exception as _err:  # noqa: BLE001
                 vitals.swallowed("selfprotect.Keeper.sync", _err)
+
+    def _kept_turn(self) -> None:
+        """Lo que sigue en el núcleo sin el gate: apuntarse en lo que dejó el anterior (el linaje lo esperaba) y tomar los
+        nombres de lo que ya está puesto."""
+        stays = getattr(self, "kept", None)
+        if stays is None:
+            return
+        try:
+            if stays.claim() and self.__dict__.pop("_lin_held", False):
+                self._sync_lineage()
+            stays.tick()
+        except Exception as _err:  # noqa: BLE001 - sin fijar, como antes: vive con el gate
+            vitals.swallowed("selfprotect.Keeper._kept_turn", _err)
+
+    def kept_told(self, got: dict) -> None:
+        """Lo que decidió el núcleo mientras no había gate, en un solo evento."""
+        from arx.modules import gate, kept
+        try:
+            names = gate._cgroup_names()
+        except OSError:
+            names = {}
+        self._event("kept_refused", **kept.rows_of(got, names))
 
     def _sync_readers(self) -> None:
         """Quién abre lo guardado, apuntado por el núcleo (readerlog), delante de los programas que lo niegan: con los
@@ -10781,6 +10817,10 @@ class Keeper:
 
     def _sync_lineage_locked(self) -> None:
         if self.lin is not None or not self.retry["lineage"].ready():
+            return
+        if (stays := getattr(self, "kept", None)) is not None and stays.lineage_waits():
+            self._lin_held = True     # sus nombres los guarda aún lo que dejó el gate anterior: en cuanto este se apunte
+            self.lin_why = tr("waiting for the set the previous gate left")
             return
         if not (os.path.exists("/sys/kernel/btf/vmlinux") and hasattr(os, "geteuid") and os.geteuid() == 0):
             self.lin_why = tr("needs root and BTF")
@@ -11481,6 +11521,10 @@ class Keeper:
                 self.kc_why = why
                 self.kc_failed = False
                 return
+            from arx.modules import kept
+            if (stays := getattr(self, "kept", None)) is not None and stays.lineage_waits(kept.COVER_WAIT_S):
+                self.kc_why = tr("waiting for the set the previous gate left")
+                return
             maps = self._session_maps()
             if maps is None and getattr(self, "maps_why", None):
                 self.kc_failed = True
@@ -11509,6 +11553,7 @@ class Keeper:
         try:
             self.kc.set_policy(kguard.CREDENTIAL_HOOKS + kguard.SHIELD_HOOKS + kguard.STRICT_HOOKS if mode == "strict"
                                else kguard.CREDENTIAL_HOOKS + kguard.SHIELD_HOOKS if mode == "enforce" else ())
+            self.kc_ready = self.kc
         except OSError as e:
             self.kc_why = f"{type(e).__name__}: {str(e)[:200]}"
         self._sync_memlock()
@@ -11722,9 +11767,11 @@ class Keeper:
                     self.accounts.seen |= fresh
                     self._kc_at["accounts"] = -1e9
                 if now - self._kc_at.get("sync", -1e9) >= 2.0:
-                    self._kc_at["sync"] = now
+                    self._kc_at["sync"], at_ = now, self._kc_at.get("accounts", -1e9)
                     with selfprofile.section("kcover.sync"):
                         self._sync_kcover()
+                    if (stays := getattr(self, "kept", None)) is not None and at_ > 0:
+                        stays.tick()
                     if self.kc is not None:
                         self.kc.keep_answering()
                     if self.kc is not None and self.kc.retry_pin_guard():
@@ -12201,9 +12248,10 @@ class Keeper:
             with section("modules.fds"):
                 fds = self._arx_fds()
             with section("modules.ids"):
-                self.mg.protect_ids(fds, extra=self._guardian_objects)
+                self.mg.protect_ids(fds, extra=self._guardian_objects, shared=_shared_fds(self))
             with section("modules.publish"):
                 _publish_ids(self.mg.prog_ids)     # solo los de programas: check_bpf enumera programas
+            self.mg_ready = self.mg
             if not getattr(self, "_mg_told", True):
                 self._mg_told = True
                 self._announce(_modguard_loaded_text(self.mg))
@@ -12545,7 +12593,7 @@ class Keeper:
                 before, self.mg = getattr(self, "mg", None), mg
                 try:
                     mg.protect(arx)
-                    mg.protect_ids(self._arx_fds(), extra=self._guardian_objects)
+                    mg.protect_ids(self._arx_fds(), extra=self._guardian_objects, shared=_shared_fds(self))
                     if getattr(self, "_holds", 0):
                         mg.hold()                 # una creación en curso (Keeper.creating) sigue guardada
                 except (OSError, ValueError):
@@ -12582,6 +12630,8 @@ class Keeper:
             ([fd for fd in self.sec.fds.values() if isinstance(fd, int) and fd >= 0]
              if getattr(self, "sec", None) is not None else []) + self.own_links().fds() + \
             (cg.own_fds() if (cg := _sysctl_guard(self)) is not None else [])
+        from arx.modules import kept
+        fds += list(kept.fds().values())
         if self.extra_fds is not None:
             try:
                 fds += list(self.extra_fds() or [])
@@ -12607,7 +12657,7 @@ class Keeper:
             with lock:
                 if getattr(self, "mg", None) is not None:
                     try:
-                        self.mg.protect_ids(self._arx_fds(), extra=self._guardian_objects)
+                        self.mg.protect_ids(self._arx_fds(), extra=self._guardian_objects, shared=_shared_fds(self))
                     except Exception as _err:  # noqa: BLE001
                         vitals.swallowed("selfprotect.Keeper.creating", _err)
                 self._holds -= 1
@@ -13816,6 +13866,7 @@ class Keeper:
                      "dnsasked_over": self.da_over,
                      "dnsasked_why": self.da_why,
                      "kcover": sorted(self.kc.loaded) if self.kc is not None else None, "kcover_why": self.kc_why,
+                     "kept": self.kept.status() if getattr(self, "kept", None) is not None else None,
                      "kcover_failed": bool(self.kc_failed and self.kc is None),
                      "kcover_degraded": kguard_degraded(self.kc),
                      "kcover_modes": dict(self.kc.modes) if self.kc is not None else {},
@@ -17468,7 +17519,8 @@ class Keeper:
         # los programas del núcleo, a la vez: soltar cada enlace espera al núcleo (un periodo de gracia por
         # trampolín) y en serie se sumaban; la autoprotección (sg), la última
         work = []
-        for name, attr in (("cover", "kc"), ("lineage", "lin"), ("maps", "maps"), ("bind", "bt"), ("modules", "mg")):
+        for name, attr in (("cover", "kc"), ("lineage", "lin"), ("maps", "maps"), ("bind", "bt"), ("modules", "mg"),
+                           ("dnsasked", "da")):
             obj = getattr(self, attr, None)
             if obj is not None:
                 setattr(self, attr, None)
@@ -23002,6 +23054,8 @@ def modules_cmd(cfg: dict, args) -> int:
                                                                     st.get("shield_verified"), st.get("kcover_degraded"),
                                                                     st.get("powers_held") or ()))
                  if kc else tr("not active: {why}", why=st.get("kcover_why") or tr("the gate is not running"))))
+        from arx.modules import kept
+        print(tr("  without gate   {v}", v=kept.describe(st.get("kept"))))
         return 0
     if act == "lock":
         r = ask_gate({"op": "lock", "scope": "modules"})
@@ -25424,7 +25478,8 @@ def _stop_relay() -> None:
 def _release_gate_backend(path: str) -> None:
     """Sin relevo: el backend fijado deja de negar ya (un latido «en el futuro»; el guardián, registrado, pide el mapa
     del latido para escribir)."""
-    from arx.modules import bpflsm
+    from arx.modules import bpflsm, kept
+    kept.hush(path)
     fd = bpflsm.gate_map_fd(path, b"arx_gate_hb", 0) if os.path.exists(os.path.join(path, "g_link")) else None
     if fd is None:
         return

@@ -309,6 +309,7 @@ class Asked:
 
     def __init__(self, btf_path: str = b.BTF_PATH):
         self.fds: list[int] = []
+        self.asked: int | None = None                 # el enlace del que apunta quién pregunta
         self.gone = 0                                 # los que se pidieron y ya no estaban
         self.links: dict[str, list[int]] = {}         # cgroup del contenedor → sus dos enlaces
         self.why: dict[str, str] = {}
@@ -365,7 +366,7 @@ class Asked:
                 continue
             try:
                 fd = self._keep(b.prog_load(asked_program(off, m), off["hook"], b"arx_dnsasked", **extra)[0])
-                self._keep(b.attach(fd))
+                self.asked = self._keep(b.attach(fd))
             except (OSError, ValueError) as e:
                 self.why["clients"] = f"{type(e).__name__}: {str(e)[:200]}"
                 continue
@@ -452,13 +453,11 @@ class Asked:
     def close(self) -> None:
         with self.lock:
             old, self.links = list(self.links.values()), {}
-        for links in old:
-            _close(links)
         if self.disp is not None:
             self.disp.stop()
             self.disp = None
-        _close(self.fds)
-        self.fds = []
+        fds, self.fds, asked, self.asked = self.fds, [], self.asked, None
+        b.close_fds(fds, links=[*(fd for links in old for fd in links), *([] if asked is None else [asked])])
         with self.lock:
             ring, self.ring = self.ring, None
         if ring is not None:

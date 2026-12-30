@@ -74,6 +74,27 @@ class TheWindowIsOfTheGateThatOpenedIt(unittest.TestCase):
                          "el plazo ya cuenta; la parada empieza después")
         self.assertEqual(g.stop_signal, gate.signal.SIGTERM)
 
+    def test_the_loop_does_not_sleep_a_whole_round_after_the_decision(self):
+        import select
+        g, k, got = mock.Mock(stop_signal=None), mock.Mock(cfg={}), {}
+        g.stop = mock.Mock(at=None)
+        pair = os.pipe()
+        for fd in pair:
+            os.set_blocking(fd, False)
+        with mock.patch.object(gate, "_wake", [pair]), \
+                mock.patch.object(selfprotect, "GateStopPolicy",
+                                  lambda keeper, cfg, record=None, on_leave=None: got.setdefault("leave", on_leave)
+                                  or mock.Mock()):
+            gate._stop_policy(g, k)
+            seen = []
+            k.wait_followed.side_effect = lambda: seen.append(select.select([pair[0]], [], [], 0)[0])
+            got["leave"]("package")
+            self.assertEqual(seen, [[]], "antes de decidir, no")
+            self.assertEqual(select.select([pair[0]], [], [], 0)[0], [pair[0]], "la decisión despierta al bucle")
+            self.assertEqual(g.stop_signal, gate.signal.SIGTERM)
+            gate._drop_wake()
+            got["leave"]("package")      # con el servicio acabado no hay a quién despertar, ni falla
+
     def test_opening_it_says_that_a_restart_of_the_gate_closes_it(self):
         import contextlib
         import io

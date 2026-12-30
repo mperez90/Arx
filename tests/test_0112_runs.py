@@ -456,7 +456,8 @@ class InTheGate(unittest.TestCase):
             def __getattr__(self, name):
                 return lambda *a, **k: None
         with contextlib.redirect_stdout(io.StringIO()), mock.patch.object(gate, "_barriers", lambda: None), \
-                mock.patch.object(selfprotect, "Keeper", Keeper), mock.patch.object(gate.time, "sleep", lambda s: None), \
+                mock.patch.object(selfprotect, "Keeper", Keeper), mock.patch.object(gate, "_rest", lambda g, s: False), \
+                mock.patch.object(gate, "_stop_on_signals", lambda g: None), \
                 mock.patch.object(selfprotect, "start_unit_cache", lambda: None), \
                 mock.patch.object(selfprotect, "lock_memory", lambda: None), \
                 mock.patch.object(gate, "_limits_watch", lambda *a: None), \

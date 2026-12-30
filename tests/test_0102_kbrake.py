@@ -128,6 +128,22 @@ class BrakeLogic(unittest.TestCase):
     def armed(self):
         return struct.unpack("<Q", self.m.by_name(b"arx_brk_armed")[struct.pack("<I", 0)])[0]
 
+    def test_what_the_gate_before_stopped_goes_on_until_its_time(self):
+        now, sec = 100 * 10 ** 9, 10 ** 9
+        old, groups = self.m.create(4, 16, 9, b"old"), self.m.create(8, 24, 9, b"oldcg")
+        for pid, until, since in ((501, 160, 90), (502, 99, 50), (503, 160, 90), (504, 160, 90)):
+            self.m.update(old, struct.pack("<I", pid), struct.pack("<QQ", until * sec, since * sec))
+        self.m.update(groups, struct.pack("<Q", 71), struct.pack("<QQI4x", 150 * sec, 90 * sec, 33))
+        self.m.update(groups, struct.pack("<Q", 72), struct.pack("<QQI4x", 80 * sec, 60 * sec, 33))
+        ticks = {501: 4000, 502: 4000, 503: 9500}      # 503: otro con su pid; 504 ya no está
+        with mock.patch.object(kbrake, "_now_ns", lambda: now), mock.patch.object(kbrake, "_ticks", ticks.get), \
+                mock.patch.object(kbrake, "_cgroup_of", lambda pid: (None, 0)):
+            self.assertEqual(self.k.inherit(old, groups, parent=lambda pid: 0), 2)
+        self.assertEqual(self.m.maps[self.k.tgid_fd]["items"],
+                         {struct.pack("<I", 501): struct.pack("<QQ", 160 * sec, 90 * sec)})      # su plazo, sin renovar
+        self.assertEqual(list(self.m.maps[self.k.cg_fd]["items"]), [struct.pack("<Q", 71)])
+        self.assertGreaterEqual(self.armed(), 1)
+
     def test_all_hooks_are_loaded(self):
         self.assertEqual(sorted(self.k.hooks), sorted(kbrake.HOOKS))
 

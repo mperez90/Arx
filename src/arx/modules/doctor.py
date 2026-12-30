@@ -1485,6 +1485,10 @@ def check_gate_pin(c: dict) -> dict:
     note = _places_note()
     if note:
         got = dict(got, detail=f"{got['detail']}; {note}")
+    from arx.modules import kept, selfprotect
+    st = (selfprotect.ask_gate({"op": "status"}) or {}).get("kept")
+    if isinstance(st, dict):           # 0.1.3: qué sigue negando el núcleo mientras el gate no está
+        got = dict(got, detail=f"{got['detail']}; " + tr("without the gate: {v}", v=kept.describe(st)))
     return got
 
 

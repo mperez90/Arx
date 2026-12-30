@@ -1606,7 +1606,7 @@ class KeeperCreating(unittest.TestCase):
         k.lock = __import__("threading").Lock()
         log = []
         k.mg = mock.Mock(hold=lambda: log.append("hold"), release=lambda: log.append("release"),
-                         protect_ids=lambda fds, extra=None: log.append(("ids", tuple(fds))), hold_attempts=lambda: [])
+                         protect_ids=lambda fds, extra=None, shared=(): log.append(("ids", tuple(fds))), hold_attempts=lambda: [])
         k._arx_fds = lambda: [7]
         with k.creating():
             log.append("create-a")
@@ -1641,7 +1641,7 @@ class KeeperCreating(unittest.TestCase):
             def hold(self):
                 log.append(("hold", self.name))
 
-            def protect_ids(self, fds, extra=None):
+            def protect_ids(self, fds, extra=None, shared=()):
                 self.ids = {(modguard.OBJ_MAP, 5)}
                 log.append(("ids", self.name))
 

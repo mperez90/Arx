@@ -356,7 +356,7 @@ class InTheKeeper(unittest.TestCase):
             lin = types.SimpleNamespace(reused=reused, continuous=True, why={}, loaded={"trk_exec"}, seeded=0)
             k = mock.MagicMock()
             k.retry = {"lineage": mock.MagicMock()}
-            k.lin, k.fg = None, types.SimpleNamespace(found_off=off)
+            k.lin, k.fg, k.kept = None, types.SimpleNamespace(found_off=off), None
             with mock.patch.object(kshield, "Lineage", lambda store=None: lin), \
                     mock.patch.object(kshield, "PinStore", lambda *a, **k: None), \
                     mock.patch.object(selfprotect.os.path, "exists", lambda p: True), \

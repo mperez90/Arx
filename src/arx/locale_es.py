@@ -18711,4 +18711,56 @@ ES = {
         'el gate de Arx no pudo guardar su propio estado (¿está lleno el disco?): no se escribió nada en {file}; libera espacio y vuelve a probar',
     "  ⚠ {file}: it was rotated twice before it was read; some of its notes were not read.":
         "  ⚠ {file}: se rotó dos veces antes de leerlo; algunas de sus notas no se leyeron.",
+    "without the gate: {v}":
+        "sin el gate: {v}",
+    "⚠ gate: still pinned in the kernel ({names}); it no longer refuses anything":
+        "⚠ gate: sigue fijado en el núcleo ({names}); ya no niega nada",
+    "{n} programs stay in the kernel for up to {s} s while it comes back: {what}":
+        "{n} programas siguen en el núcleo hasta {s} s mientras vuelve: {what}",
+    "nothing: {why}":
+        "nada: {why}",
+    "privileges and Arx's own objects":
+        "privilegios y lo que es de Arx",
+    "valuable folders":
+        "carpetas valiosas",
+    "kernel modules and BPF":
+        "módulos del núcleo y BPF",
+    "what was stopped for ransomware":
+        "lo parado por ransomware",
+    "writes of what was stopped for ransomware":
+        "escrituras de lo parado por ransomware",
+    "changes in valuable folders":
+        "cambios en carpetas valiosas",
+    "privileges":
+        "privilegios",
+    "kernel modules":
+        "módulos del núcleo",
+    "BPF programs":
+        "programas BPF",
+    "Arx's own pinned objects":
+        "lo que Arx tiene fijado",
+    "what the gate protects stays in the kernel while it restarts, and this is what happened meanwhile. If you do not know who tried it, look at that service or account; why the gate stopped is in journalctl -u arx-gate":
+        "lo que protege el gate sigue en el núcleo mientras se reinicia, y esto es lo que pasó entretanto. Si no sabes quién lo intentó, mira ese servicio o esa cuenta; por qué paró el gate está en journalctl -u arx-gate",
+    " (not up to date: {why})":
+        " (sin poner al día: {why})",
+    "while the gate was not running, the kernel refused {n} attempts by itself ({who})":
+        "mientras no había gate, el núcleo negó por sí solo {n} intentos ({who})",
+    "while the gate was not running, the kernel let through {n} requests that only the gate decides ({who})":
+        "mientras no había gate, el núcleo dejó pasar {n} peticiones que solo decide el gate ({who})",
+    "still pinned: {names}":
+        "sigue fijado: {names}",
+    "this kernel does not give the gate the maps for it":
+        "este núcleo no le da al gate los mapas para ello",
+    "the self-protection set is not pinned":
+        "el conjunto de autoprotección no está fijado",
+    "the gate is still loading them":
+        "el gate aún los está cargando",
+    "waiting for the set the previous gate left":
+        "esperando al conjunto que dejó el gate anterior",
+    "  without gate   {v}":
+        "  sin el gate    {v}",
+    "⚠ still pinned in the kernel: {names}; a restart of the server clears it":
+        "⚠ sigue fijado en el núcleo: {names}; se quita al reiniciar el servidor",
+    "still pinned in the kernel: {names}; a restart of the server clears it":
+        "sigue fijado en el núcleo: {names}; se quita al reiniciar el servidor",
 }

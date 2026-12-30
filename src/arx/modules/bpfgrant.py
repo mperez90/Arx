@@ -101,8 +101,7 @@ def program(off: dict, grant: dict, state_fd: int, maps: dict, loads_fd: int, se
         *modguard._load_branch(off, state_fd, maps, loads_fd, seq_fd, what=what, arg=None if grant["asks"] else grant["arg"],
                                 win_fd=win_fd, homes=homes, procs_fd=procs_fd),
         "deny",
-        b.mov_imm(0, -b.EPERM),
-        b.exit_(),
+        *modguard.refuse_load(),
         "allow",
         b.mov_imm(0, 0),
         b.exit_()])

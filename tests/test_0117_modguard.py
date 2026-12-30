@@ -176,7 +176,7 @@ class OnlyOne(unittest.TestCase):
                 case.made.append(self)
                 time.sleep(0.02)
 
-            def protect_ids(self, _fds, extra=()):
+            def protect_ids(self, _fds, extra=(), shared=()):
                 if case.fails and self is case.made[-1]:
                     raise OSError(12, "")
 

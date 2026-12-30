@@ -1688,17 +1688,17 @@ class TheStopSaysWhatItTook(_Env):
         from arx.modules import gate
         k = selfprotect.Keeper({"auth_word": config.hash_word("w")})
         closed = []
-        for attr in ("kc", "lin", "maps", "bt", "mg", "sg"):
+        for attr in ("kc", "lin", "maps", "bt", "mg", "da", "sg"):
             setattr(k, attr, SimpleNamespace(close=lambda a=attr: closed.append(a)))
         clock = gate.StopClock()
         with mock.patch.object(k, "leave_secrets", lambda: None):
             k.close(clock)
-        self.assertEqual(sorted(closed[:-1]), ["bt", "kc", "lin", "maps", "mg"])   # a la vez
+        self.assertEqual(sorted(closed[:-1]), ["bt", "da", "kc", "lin", "maps", "mg"])   # a la vez
         self.assertEqual(closed[-1], "sg")                                        # la autoprotección, la última
         names = [n for n, _d in clock.parts]
         self.assertEqual(names[:3], ["state", "secrets", "state"])     # el guardado, con tope; el conjunto; lo que quede de él
-        self.assertEqual(sorted(names[3:8]), ["bind", "cover", "lineage", "maps", "modules"])
-        self.assertEqual(names[8:], ["programs", "self"])
+        self.assertEqual(sorted(names[3:9]), ["bind", "cover", "dnsasked", "lineage", "maps", "modules"])
+        self.assertEqual(names[9:], ["programs", "self"])
         self.assertIsNone(k.sg)
 
     def test_closing_together_overlaps_the_waits(self):

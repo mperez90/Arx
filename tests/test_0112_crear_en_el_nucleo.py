@@ -29,7 +29,8 @@ ONLY_OF_ITS_MODULE = {"attach", "_link", "load"}     # nombres de muchos: cuenta
 OF_THE_GATE = {
     ("modules/bpflsm.py", "Enforcer"), ("modules/bpflsm.py", "SelfGuard"), ("modules/bpflsm.py", "SecretGuard"),
     ("modules/bindtrace.py", "BindTrace"), ("modules/execscript.py", "Scripts"), ("modules/execscript.py", "Kept"),
-    ("modules/unithome.py", "Homes"), ("modules/kbrake.py", "Brake"),
+    ("modules/unithome.py", "Homes"), ("modules/kbrake.py", "Brake"), ("modules/kept.py", "Book"),
+    ("modules/kept.py", "open_book"),            # lo llama gate._open_kept, antes de cargar nada
     ("modules/kguard.py", "SessionMaps"), ("modules/kguard.py", "KernelCover"), ("modules/kshield.py", "ValuableBrake"),
     ("modules/kshield.py", "Lineage"), ("modules/kshield.py", "ShieldMaps"), ("modules/modguard.py", "ModGuard"),
     ("modules/readerlog.py", "ReaderLog"), ("modules/selfprotect.py", "Keeper"), ("modules/gate.py", "Gate"),

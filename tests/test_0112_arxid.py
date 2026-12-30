@@ -315,7 +315,7 @@ class TheGateKnowsArx(Machine):
         k.lock = threading.Lock()
         k.log = []
         k.mg = mock.Mock(hold=lambda: k.log.append("hold"), release=lambda: k.log.append("release"),
-                         protect_ids=lambda fds, extra=None: k.log.append("ids"), hold_attempts=lambda: [],
+                         protect_ids=lambda fds, extra=None, shared=(): k.log.append("ids"), hold_attempts=lambda: [],
                          forget_extra=lambda: k.log.append("again"))
         k._arx_fds = lambda: [7]
         k._sync_modules = lambda ids=None: k.log.append(("modules", sorted(ids)))

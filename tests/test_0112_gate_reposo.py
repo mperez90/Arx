@@ -482,7 +482,7 @@ ROUNDS = {
 }
 # Los que esperan a que alguien llame, los de una sola vez, los que solo están con una ventana de cuenta abierta o un sospechoso (arx-gateown)
 # y los que no son del gate.
-NO_ROUNDS = {"arx-gate-protect", "arx-gate-client", "arx-gate-leave", "arx-close", "arx-close-", "arx-close-links", "arx-epoch", "arx-kbrake-load", "arx-burst-load", "arx-gate-burst",
+NO_ROUNDS = {"arx-gate-protect", "arx-gate-client", "arx-gate-leave", "arx-gate-start-cap", "arx-close", "arx-close-", "arx-close-links", "arx-epoch", "arx-kbrake-load", "arx-burst-load", "arx-gate-burst",
              "arx-gate-burst-dir", "arx-gate-burst-pkg", "arx-gate-burst-who", "arx-still", "arx-still-load", "arx-canary",
              "arx-cg2-options", "arx-gateown", "arx-gatewake", "arx-held", "arx-hibernated", "arx-kdump-accept",
              "arx-launched", "arx-secrets-relay", "arx-tpm-seal", "arx-vlive-maps"}

@@ -593,7 +593,7 @@ _NO_PLAN = (
     "gate_thread_late", "gate_writer_stuck", "gate_zone_deep", "hot_stop", "incident",
     "incident_group",
     "integrity_watch_added", "intrusion",
-    "kernel_code_denied", "kernel_code_load", "kernel_shield_degraded", "kubelet_stale", "landlock_cleared", "landlock_healed",
+    "kernel_code_denied", "kernel_code_load", "kernel_kept", "kernel_shield_degraded", "kubelet_stale", "landlock_cleared", "landlock_healed",
     "landlock_stale",
     "landlock_suspect", "local_auth_failure", "log_chain_restart", "log_compacted", "log_epoch",
     "log_gate_late", "log_keep_rule", "log_queue_overflow", "log_rekey", "log_rotated", "log_seal_bound",

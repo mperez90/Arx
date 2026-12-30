@@ -1334,6 +1334,19 @@ class AFailureThatPassesIsNotAVerdict(unittest.TestCase):
         with mock.patch("builtins.open", mock.Mock(side_effect=OSError(5, "EIO"))):
             self.assertEqual(bpflsm.set_shape_why(self.SET), "unsure: btf")
 
+    def test_a_program_not_shown_by_its_id_is_a_doubt(self):
+        """Su enlace está abierto, así que existe: se vuelve a mirar en vez de recordar que no es de Arx."""
+        for num, want in ((errno.ENOENT, "unsure: l_open"), (errno.EPERM, "foreign l_open"), (errno.EINVAL, "foreign l_open")):
+            k = _ShapeKernel(self)
+            shown = k.link_program
+
+            def link_program(lfd, num=num, k=k, shown=shown):
+                if k.fds[lfd][1] == "l_open":
+                    raise bpflsm.BpfError(num, "x")
+                return shown(lfd)
+            k.link_program = link_program
+            self.assertEqual(k.run(), want)
+
 
 
 class TheRecordedSetOnly(unittest.TestCase):
