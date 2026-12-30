@@ -261,8 +261,11 @@ class AsThisKernelDoes(unittest.TestCase):
         pid, ino, rest = held[0]
         self.addCleanup(lambda: os.path.exists(f"/proc/{pid}") and os.kill(pid, signal.SIGKILL))
         self.assertNotIn(self.state(pid), "Tt")
-        os.kill(pid, signal.SIGSTOP)
-        time.sleep(0.05)
+        for _ in range(5):              # la que llega justo mientras el programa retira la suya se va con ella: se vuelve a mandar
+            os.kill(pid, signal.SIGSTOP)
+            time.sleep(0.05)
+            if self.state(pid) == "T":
+                break
         seen = set()
         for _ in range(100):
             seen.add(self.state(pid))
