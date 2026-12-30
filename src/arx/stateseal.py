@@ -862,6 +862,11 @@ def staging(path, raw: bytes | None) -> object | None:
     return _order(Path(path), name, raw)
 
 
+def waiting(path) -> bool:
+    """¿Hay algo escrito que aún espera en memoria? El fichero del disco es entonces el de antes, y su firma también."""
+    return str(path) in _staged
+
+
 def remove(path) -> bool:
     """Para config.remove_state: True si lo quitar ya lo lleva esto (el guardián: a memoria hasta el barrido; una orden:
     anunciado); False si se quita como siempre."""

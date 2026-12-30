@@ -35,7 +35,7 @@ import threading
 import time
 from datetime import datetime, timedelta, timezone
 
-from arx import config, engine, notify, redact, runcmd, telemetry
+from arx import config, engine, notify, redact, runcmd, stateseal, telemetry
 from arx import license as lic
 from arx.i18n import lang, tr
 from arx.modules import (authsvc, baseline, burst, canaries, cnsilence, containers, dnswatch, events, execwatch, explain, filewatch, fleet, flood, integrity, metrics, modguard, peers, pkgdb, pkgtx, portwatch, pressure, profile, provenance,
@@ -478,6 +478,27 @@ def _proposal_change(path: str, group: str, before, after, added, removed) -> bo
     return bootlock.expected_boot_change(path, group, before, after, added, removed)
 
 
+def _dropped_meanwhile(files: dict, now_files: dict) -> None:
+    """Quita de `files` (lo sellado, leído al empezar el barrido) lo que ya no está en el disco y la base sellada tampoco
+    tiene ya: Arx saca de la base sus piezas antes de borrarlas (integrity.retire_own), y puede hacerlo en este mismo
+    barrido o en una orden. La base solo se relee si falta algo y cambió desde que se leyó."""
+    gone = [p for p in files if p not in now_files]
+    if not gone:
+        return
+    try:
+        sig = statsig.sig(os.stat(baseline._baseline_path()))
+    except OSError:
+        return
+    if sig == _base_seen["sig"] and not stateseal.waiting(baseline._baseline_path()):
+        return
+    kept = (baseline.load() or {}).get("integrity_files")
+    if not isinstance(kept, dict) or not kept:
+        return
+    for path in gone:
+        if path not in kept:
+            del files[path]
+
+
 def _integrity_drift(base: dict, include_suid: bool) -> list[dict]:
     """Ficheros críticos contra la base sellada, fichero a fichero (B77).
 
@@ -552,6 +573,7 @@ def _integrity_drift(base: dict, include_suid: bool) -> list[dict]:
     from arx.modules import snapwrote
     own, skip = _own_artifacts()
     own.update(integrity.package_files(now_files))   # los complementos de dnf que trae el paquete de esta versión
+    _quietly(lambda: _dropped_meanwhile(files, now_files), None)
     found, adopt = integrity.drift(files, now_files, own, vault_read=response.vault_copy,
                                    skip=skip | skip_legacy, writers=sensors.authors_of,
                                    package_wrote=_package_wrote, package_enabled=_package_enabled,
@@ -1437,7 +1459,6 @@ def _detectors_010(base: dict, snap: dict, sets: dict) -> list[dict]:
 
 
 def _stateseal_findings() -> list[dict]:
-    from arx import stateseal
     return stateseal.findings()
 
 
@@ -3474,7 +3495,8 @@ def _reload_base(base: dict | None) -> dict | None:
         return baseline.load() or base
     sig = statsig.sig(st)
     now = time.monotonic()
-    if base is not None and sig == _base_seen["sig"] and now - _base_seen["at"] < BASE_RELOAD_MAX_S:
+    if base is not None and sig == _base_seen["sig"] and now - _base_seen["at"] < BASE_RELOAD_MAX_S \
+            and not stateseal.waiting(baseline._baseline_path()):      # sin sellar aún: el disco es el de antes
         return base
     fresh = baseline.load()
     if fresh is not None:

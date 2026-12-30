@@ -76,6 +76,104 @@ class LeftOver(_Case):
         self.assertNotIn("dropin", " ".join(str(f.get("fp_key")) for f in out))
 
 
+class WithoutTheGate(_Case):
+    """El guardián que arranca sin gate: va como si la autoprotección estuviera puesta. Repone los drop-ins y no dice que
+    alguien los quitó hasta que el gate diga cómo la dejó la cuenta."""
+    ON = {"protect": {"enabled": True}}
+
+    def setUp(self):
+        super().setUp()
+        for target, values in ((selfprotect._dropin_doubt, {}), (selfprotect._in_force_cache, {"cfg": None}),
+                               (selfprotect._seen_window, {"at": 0.0})):
+            p = mock.patch.dict(target, values, clear=target is selfprotect._dropin_doubt)
+            p.start()
+            self.addCleanup(p.stop)
+        p = mock.patch.object(selfprotect, "write_dropin", lambda: self.did.append("write") or self.put() or True)
+        p.start()
+        self.addCleanup(p.stop)
+
+    def keep(self, st, disk):
+        with mock.patch.object(selfprotect, "ask_gate", lambda req, **k: st), \
+                mock.patch.object(selfprotect, "_dropins_wanted", lambda: [self.path]), \
+                mock.patch.object(selfprotect, "left_window_open", lambda: False), \
+                mock.patch.object(selfprotect, "followed_window", lambda st: False), \
+                mock.patch.object(selfprotect.config, "load_config_disk", lambda: disk):
+            return [f["fp_key"].split("|")[1] for f in selfprotect._keep_dropin(self.ON, st, wait=False)]
+
+    def test_off_in_the_configuration_it_waits_for_the_gate(self):
+        self.assertEqual(self.keep(None, OFF), [])
+        self.assertEqual(self.did, ["write"])
+        self.assertEqual(self.keep(None, OFF), [])
+        self.assertEqual(self.keep({"off_vouched": None}, OFF), [])
+        self.assertIn("at", selfprotect._dropin_doubt)
+
+    def test_the_gate_that_comes_back_with_it_off_takes_them_away(self):
+        self.assertEqual(self.keep(None, OFF), [])
+        with mock.patch.object(selfprotect, "ask_gate", lambda req, **k: {"off_vouched": True}):
+            out = selfprotect.keep_dropin(self.ON)
+        self.assertEqual(self.did, ["write", "remove"])
+        self.assertNotIn("dropin", " ".join(str(f.get("fp_key")) for f in out))
+        self.assertEqual(dict(selfprotect._dropin_doubt), {})
+
+    def test_the_gate_that_comes_back_with_it_on_has_it_told(self):
+        self.assertEqual(self.keep(None, OFF), [])
+        self.assertEqual(self.keep({"off_vouched": False}, OFF), ["dropin"])
+
+    def test_on_in_the_configuration_it_is_told_at_once(self):
+        self.assertEqual(self.keep(None, self.ON), ["dropin"])
+
+    def test_without_a_configuration_it_is_told_at_once(self):
+        self.assertEqual(self.keep(None, {}), ["dropin"])
+
+    def test_with_what_the_gate_vouched_it_is_told_at_once(self):
+        selfprotect._in_force_cache["cfg"] = self.ON
+        self.assertEqual(self.keep(None, OFF), ["dropin"])
+
+
+class TakenAwayDuringTheSweep(unittest.TestCase):
+    """Lo que Arx saca de la base antes de borrarlo, con el barrido ya empezado, no se compara con lo que se leyó."""
+
+    def left(self, kept, sig=None):
+        from arx.modules import baseline, guard
+        files = {"/etc/a": {"g": "x"}, "/etc/b": {"g": "x"}}
+        with mock.patch.object(baseline, "_baseline_path", lambda: __file__), \
+                mock.patch.object(baseline, "load", lambda: kept), \
+                mock.patch.dict(guard._base_seen, {"sig": sig}):
+            guard._dropped_meanwhile(files, {"/etc/b": {"g": "x"}})
+        return sorted(files)
+
+    def test_what_the_base_no_longer_has_goes(self):
+        self.assertEqual(self.left({"integrity_files": {"/etc/b": {}}}), ["/etc/b"])
+
+    def test_what_the_base_still_has_is_compared(self):
+        self.assertEqual(self.left({"integrity_files": {"/etc/a": {}, "/etc/b": {}}}), ["/etc/a", "/etc/b"])
+
+    def test_without_a_base_that_can_be_read_everything_is_compared(self):
+        for kept in (None, {}, {"integrity_files": {}}):
+            self.assertEqual(self.left(kept), ["/etc/a", "/etc/b"])
+
+    def test_the_same_base_is_not_read_again(self):
+        from arx.modules import statsig
+        with mock.patch.object(statsig, "settled", lambda *a, **k: True):
+            sig = statsig.sig(os.stat(__file__))
+            self.assertEqual(self.left({"integrity_files": {"/etc/b": {}}}, sig=sig), ["/etc/a", "/etc/b"])
+
+    def test_a_base_still_waiting_in_memory_is_read(self):
+        from arx import stateseal
+        from arx.modules import guard, statsig
+        with mock.patch.object(statsig, "settled", lambda *a, **k: True), \
+                mock.patch.dict(stateseal._staged, {__file__: (b"{}", None, 0.0)}):
+            sig = statsig.sig(os.stat(__file__))
+            self.assertEqual(self.left({"integrity_files": {"/etc/b": {}}}, sig=sig), ["/etc/b"])
+            with mock.patch.object(guard.baseline, "_baseline_path", lambda: __file__), \
+                    mock.patch.object(guard.baseline, "load", lambda: {"new": 1}), \
+                    mock.patch.dict(guard._base_seen, {"sig": sig, "at": guard.time.monotonic()}):
+                self.assertEqual(guard._reload_base({"old": 1}), {"new": 1})
+                stateseal._staged.clear()
+                guard._base_seen.update(sig=sig, at=guard.time.monotonic())
+                self.assertEqual(guard._reload_base({"old": 1}), {"old": 1})
+
+
 class AfterInstalling(_Case):
     def install(self, *answers):
         left, slept = list(answers), []

@@ -26661,6 +26661,20 @@ def _put_back(st: dict | None) -> tuple[bool | None, dict | None]:
     return ok, st
 
 
+def _off_on_disk_only() -> bool:
+    """¿Dice config.json que la autoprotección está apagada, y este proceso no tuvo nunca lo que avaló el gate? Entonces va
+    como si estuviera encendida (without_loosening) sin saberlo: los drop-ins se reponen, pero nadie los quitó sin la
+    palabra mientras no lo diga el gate."""
+    if _in_force_cache["cfg"] is not None:
+        return False
+    try:
+        disk = config.load_config_disk()
+        return bool(disk) and not settings(disk)["enabled"]     # sin fichero no se sabe: se avisa como siempre
+    except Exception as e:  # noqa: BLE001 - sin poder leerla, se avisa como siempre
+        vitals.swallowed("selfprotect._off_on_disk_only", e)
+        return False
+
+
 def _drop_left_over() -> None:
     """Con la autoprotección apagada por una cuenta, quita los drop-ins que quedaran puestos (una instalación que no pudo
     preguntar al gate): con ellos, systemctl stop arx se negaría. Lo que el gate dijo al empezar el barrido puede ser de
@@ -26730,8 +26744,10 @@ def _keep_dropin(cfg_at_start: dict | None, st: dict | None = None, wait: bool |
                 _seen_window["at"] = time.time()
             _dropin_doubt.clear()
             return []
-    if st.get("window_known") is False:
-        # gate-vuelve: repuesto ya; si lo quitó una ventana se sabe cuando el gate que vuelve lea su conjunto
+    unsure = not st or ("off_vouched" in st and st["off_vouched"] is None)     # nadie, o el gate con su foto provisional
+    if st.get("window_known") is False or (unsure and _off_on_disk_only()):
+        # gate-vuelve: repuesto ya; si lo quitó una ventana se sabe cuando el gate que vuelve lea su conjunto. Y sin gate,
+        # si una cuenta tenía apagada la autoprotección lo dirá él cuando vuelva
         _dropin_doubt.setdefault("at", time.time())
         _dropin_doubt["ok"] = ok
         return []
