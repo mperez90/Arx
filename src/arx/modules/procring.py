@@ -65,7 +65,8 @@ _names: dict = {}
 BIRTHS_MAX = 4096
 _born: dict[int, int] = {}      # proceso → quién lo creó, de los últimos que han nacido
 TRACERS_MAX = 1024
-_tracers: dict[int, dict] = {}  # quien se ha enganchado a otros → {"own", "other": los segundos en que lo hizo, "cgroup"}
+OWN_MAX = 256                   # hijos a los que se enganchó que se recuerdan de cada uno
+_tracers: dict[int, dict] = {}  # quien se ha enganchado a otros → {"own": {hijo: segundo}, "other": los segundos, "cgroup"}
 engines_run: collections.deque = collections.deque(maxlen=64)   # los motores de contenedores recién ejecutados (ransomware.meet_engines)
 
 
@@ -257,7 +258,7 @@ def _note_birth(parent: int, pid: int) -> None:
 
 def observe_attach(tracer: int, victim: int, at: float) -> None:
     """Un proceso se engancha a otro con ptrace: se apunta si es hijo suyo y dónde vive quien lo hace. auditd lo cuenta después,
-    cuando los dos pueden haber salido ya, y con el número que la víctima tiene dentro de su contenedor."""
+    cuando los dos pueden haber salido ya."""
     with _lock:
         parent = _born.get(victim)
     if parent is None:
@@ -265,24 +266,32 @@ def observe_attach(tracer: int, victim: int, at: float) -> None:
     cgroup = next((line[3:].strip("/") for line in _read(f"/proc/{tracer}/cgroup", 4096).decode("utf-8", "replace").split("\n")
                    if line.startswith("0::")), "")
     with _lock:
-        row = _tracers.pop(tracer, None) or {"own": set(), "other": set(), "cgroup": ""}
+        row = _tracers.pop(tracer, None) or {"own": {}, "other": set(), "cgroup": ""}
         _tracers[tracer] = row
         row["cgroup"] = cgroup or row["cgroup"]
-        for seconds in (row["own"], row["other"]):
-            seconds.difference_update([s for s in seconds if at - s > NAMES_TTL_S])
-        row["own" if parent == tracer else "other"].add(int(at))
+        row["own"] = {pid: s for pid, s in row["own"].items() if pid != victim and at - s <= NAMES_TTL_S}
+        row["other"].difference_update([s for s in row["other"] if at - s > NAMES_TTL_S])
+        if parent == tracer:
+            row["own"][victim] = int(at)
+            while len(row["own"]) > OWN_MAX:
+                del row["own"][next(iter(row["own"]))]
+        else:
+            row["other"].add(int(at))
         while len(_tracers) > TRACERS_MAX:
             del _tracers[next(iter(_tracers))]
 
 
-def attached(tracer: int, at: float | None) -> tuple[bool, str]:
-    """(¿todo aquello a lo que se enganchó alrededor de ese instante eran hijos suyos?, el cgroup de quien lo hizo)."""
+def attached(tracer: int, at: float | None, victim: int | None = None) -> tuple[bool, str]:
+    """(¿era hijo suyo ese al que se enganchó alrededor de ese instante?, el cgroup de quien lo hizo). Sin saber cuál (`victim`, con el
+    número de fuera de los contenedores), solo si todos los de ese instante lo eran."""
     with _lock:
         row = _tracers.get(tracer)
         if row is None or at is None:
             return False, ""
         near = range(int(at) - 1, int(at) + 2)
-        return any(s in row["own"] for s in near) and not any(s in row["other"] for s in near), row["cgroup"]
+        if victim is not None:
+            return row["own"].get(victim) in near, row["cgroup"]
+        return any(s in near for s in row["own"].values()) and not any(s in near for s in row["other"]), row["cgroup"]
 
 
 # los motores de contenedores sin root (ransomware.engine_store_dirs): de estos se anota también qué fichero corre

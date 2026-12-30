@@ -200,6 +200,24 @@ class Ptrace(unittest.TestCase):
             (one,) = self.attach(*events)
             self.assertEqual(one["sev"], "high", events)
 
+    def test_the_record_of_the_kernel_says_which_one_it_was(self):
+        """`strace -p` prueba primero con un hijo suyo, que acaba enseguida, y después se engancha a quien se le pidió."""
+        procring.clear()
+        self.addCleanup(procring.clear)
+        self.cg[777] = "system.slice/web.service"
+        with mock.patch.object(procring, "_stat", return_value=None), \
+                mock.patch.object(procring, "_read", return_value=b"0::/system.slice/web.service\n"):
+            for what, *numbers in ((procring.FORK, 777, 777, 100, 100), (procring.PTRACE, 100, 100, 777, 777),
+                                   (procring.PTRACE, 90, 90, 777, 777)):
+                self.connector(what, *numbers)
+        line = self.line(exe="/usr/bin/strace", a1="7")                       # el 7 de su contenedor
+        for opid, sev in ((100, "info"), (90, "high"), (7, "high")):
+            (one,) = sensors.read_ptrace_events(
+                [line, f'type=OBJ_PID msg=audit(1765000000.1:42): opid={opid} oauid=-1 ouid=0 oses=-1 ocomm="x"OAUID="unset"'])
+            self.assertEqual((one["sev"], one["target"]["victim_pid"]), (sev, opid))
+        (one,) = sensors.read_ptrace_events([line, "type=OBJ_PID msg=audit(1765000000.1:43): opid=100 oauid=-1"])
+        self.assertEqual((one["sev"], one["target"]["victim_pid"]), ("high", 7))     # de otro evento
+
     def test_another_moment_does_not_count(self):
         procring.clear()
         self.addCleanup(procring.clear)
@@ -233,6 +251,10 @@ class Ptrace(unittest.TestCase):
         with mock.patch.object(procring, "_read", return_value=b""):
             for n in range(procring.TRACERS_MAX + 5):
                 procring.observe_attach(5000 + n, 7, 1.0)
+            for n in range(procring.OWN_MAX + 5):
+                procring._note_birth(4000, 10_000 + n)
+                procring.observe_attach(4000, 10_000 + n, 1.0)
+        self.assertEqual(len(procring._tracers[4000]["own"]), procring.OWN_MAX)
         self.assertEqual((len(procring._born), len(procring._tracers)), (procring.BIRTHS_MAX, procring.TRACERS_MAX))
 
     def test_the_response_only_suspends_and_never_touches_files(self):

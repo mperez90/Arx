@@ -1774,6 +1774,7 @@ def _audit_text_raw(events: list[list[str]]) -> list[str]:
 
 _AUDIT_FIELD = re.compile(r'(\w+)=("[^"]*"|\S+)')
 _AUDIT_SERIAL = re.compile(r"msg=audit\([\d.]+:(\d+)\)")
+_AUDIT_OPID = re.compile(r"\bopid=(\d{1,10})\b")
 
 
 _AUDIT_HEX_FIELDS = {"name", "cwd", "exe", "comm", "proctitle"}
@@ -1987,14 +1988,20 @@ def read_ptrace_events(lines: list[str] | None = None) -> list[dict]:
     from arx.modules import kcover, privwatch, procring
     lines = [line for ev in _audit_new(PTRACE_KEY) for line in ev] if lines is None else lines
     out, seen = [], set()
+    whose = {}      # evento → el proceso al que se engancharon, con su número de fuera de los contenedores (a1 es el que ve quien llama)
+    for line in lines:
+        if line.startswith("type=OBJ_PID") and (serial := _AUDIT_SERIAL.search(line)) and (pid := _AUDIT_OPID.search(line)):
+            whose[serial.group(1)] = int(pid.group(1))
     for line in lines:
         if not line.startswith("type=SYSCALL"):
             continue
         f = {k: _audit_value(k, v) for k, v in _AUDIT_FIELD.findall(line)}
         if f.get("success") != "yes":
             continue  # el kernel lo negó (Yama, permisos): nadie leyó nada
+        serial = _AUDIT_SERIAL.search(line)
+        known = whose.get(serial.group(1)) if serial else None
         try:
-            victim = int(f.get("a1", ""), 16)
+            victim = known if known is not None else int(f.get("a1", ""), 16)
         except ValueError:
             continue
         tracer, exe = f.get("pid", "?"), f.get("exe", "?")
@@ -2005,7 +2012,7 @@ def read_ptrace_events(lines: list[str] | None = None) -> list[dict]:
             pass
         tname, vname = os.path.basename(exe), os.path.basename(target_exe)
         cg = _proc_cgroup(int(tracer)) if str(tracer).isdigit() else ""
-        own, was = procring.attached(int(tracer), kcover._audit_time([line])) if str(tracer).isdigit() else (False, "")
+        own, was = procring.attached(int(tracer), kcover._audit_time([line]), known) if str(tracer).isdigit() else (False, "")
         cg = cg or was                                   # ya ha salido: donde vivía al engancharse
         login = f.get("auid", "4294967295") not in ("4294967295", "-1")
         quiet = False
