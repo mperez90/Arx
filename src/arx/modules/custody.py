@@ -54,8 +54,13 @@ SHELL_S = 30                  # between a room presenting itself and its shell b
 UNIT_FRESH_S = 120.0          # what a unit that was just asked for has to present itself
 TRIES = 3
 ROLES = ("operator", "subadmin", "admin", "superadmin")
-WINDOWED = ("protect-off", "gate-off", "uninstall", "downgrade")   # approved, then the same command again
+# reading the kernel's memory, the swap or a raw disk (kshield.X_*): what custody only gives with two signatures
+DEEP = 2 | 4 | 8 | 16 | 256         # BPFREAD, KCORE, SWAP, DEVMEM, DISK
+# approved, then the same command again
+WINDOWED = ("protect-off", "gate-off", "modules-off", "protect-unlock", "protect-modules", "uninstall", "downgrade")
 DONE_BY_GATE = ("release", "remove", "reader", "unread", "budget")
+CGROUPS = "/sys/fs/cgroup"
+BRIEF_S = 1.0                 # what the closing waits, at most, to know which services are reading
 HINT = "custody.on"           # next to the gate's socket: there is something in custody (says nothing else)
 _ID = re.compile(r"^[0-9a-f]{6}$")
 _UNIT = re.compile(r"^[A-Za-z0-9@_.:\\-]{1,200}\.service$")
@@ -122,12 +127,16 @@ def parts_of(photo: dict, totp) -> dict:
 
 def turned_off(old, new) -> list[tuple[str, str]]:
     """What a new configuration turns off of what custody rests on: (key, kind of request)."""
+    from arx.modules import modguard
+
     def on(d) -> dict:
         d = d if isinstance(d, dict) else {}
         p, g = (d.get(k) if isinstance(d.get(k), dict) else {} for k in ("protect", "gate"))
-        return {"protect.enabled": p.get("enabled") is not False, "gate.mode": g.get("mode") in ("observe", "prevent")}
+        return {"protect.enabled": p.get("enabled") is not False, "gate.mode": g.get("mode") in ("observe", "prevent"),
+                "modules.guard": modguard.settings(d)["guard"] == "enforce"}
     was, now = on(old), on(new)
-    return [(k, kind) for k, kind in (("protect.enabled", "protect-off"), ("gate.mode", "gate-off"))
+    return [(k, kind) for k, kind in (("protect.enabled", "protect-off"), ("gate.mode", "gate-off"),
+                                      ("modules.guard", "modules-off"))
             if was[k] and not now[k]]
 
 
@@ -337,6 +346,7 @@ class Bus:
         got = self.show(unit, ("LoadState", "FragmentPath", "DropInPaths"))
         if not got or got.get("LoadState") != "loaded" or not got.get("FragmentPath"):
             return None
+        from arx.modules import custodyready
         h = hashlib.sha256()
         for p in [got["FragmentPath"], *str(got.get("DropInPaths") or "").split()]:
             try:
@@ -344,8 +354,19 @@ class Bus:
                     raw = f.read(1 << 20)
             except OSError:
                 return None
+            if custodyready.is_own(p, raw):       # the one Arx puts there: it is not part of what was signed
+                continue
             h.update(os.fsencode(p) + b"\0%d\0" % len(raw) + raw)
         return h.hexdigest()
+
+
+def _slice_path(name: str) -> str:
+    """The cgroup of a slice: `a-b.slice` is inside `a.slice`."""
+    base = name.removesuffix(".slice")
+    if not name.endswith(".slice") or not base.strip("-") or "/" in name:
+        return ""
+    parts = base.split("-")
+    return "".join(f"/{'-'.join(parts[:i])}.slice" for i in range(1, len(parts) + 1))
 
 
 def _real_book(keeper):
@@ -433,8 +454,9 @@ class _Watch:
     """Tells at once when systemd creates the cgroup of a reader (inotify on the folder it is created in), so that a
     service that restarts can read from its start. Without inotify the round does it."""
 
-    def __init__(self):
+    def __init__(self, open_dir=None):
         self.fd, self.libc, self.dirs = -1, None, {}
+        self.open_dir = open_dir or (lambda d: os.open(d, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC))
         try:
             import ctypes
             self.libc = ctypes.CDLL(None, use_errno=True)
@@ -448,7 +470,14 @@ class _Watch:
         for d in set(self.dirs) - dirs:
             self.libc.inotify_rm_watch(self.fd, self.dirs.pop(d))
         for d in dirs - set(self.dirs):
-            wd = self.libc.inotify_add_watch(self.fd, os.fsencode(d), 0x100 | 0x1000000)   # IN_CREATE | IN_ONLYDIR
+            try:
+                at = self.open_dir(d)
+            except OSError:
+                continue
+            try:                                                            # IN_CREATE | IN_ONLYDIR
+                wd = self.libc.inotify_add_watch(self.fd, b"/proc/self/fd/%d" % at, 0x100 | 0x1000000)
+            finally:
+                os.close(at)
             if wd >= 0:
                 self.dirs[d] = wd
 
@@ -486,10 +515,13 @@ class Desk:
         self.why: str | None = None          # why what is in custody is not closed by this gate yet
         self.links: dict[str, _Link] = {}
         self.cgs: dict[str, tuple[int, str]] = {}     # reader unit → (cgroup number, cgroup)
+        self._slices: dict[str, str] = {}             # reader unit → the slice systemd starts it in
+        self._cg_lock = threading.RLock()             # one look at the readers at a time; taken before `lock`, never after
         self.jobs: dict[int, int] = {}       # cgroup of a job that reads → root
         self.cut: dict[str, float] = {}      # room → when its connection was cut (steady clock)
         self.absent: dict[int, str] = {}
         self.noted: dict[int, str] = {}      # root → what to know of one that is closed
+        self._left_out: set[str] = set()     # accepted to read the kernel or a raw disk, and left out (_keep_deep)
         self.moved: dict[int, str] = {}      # root → where it is closed now, if that is not its path
         self.own = 0                         # refusals of Arx's own guardian: it does not read them either
         self._thread: threading.Thread | None = None
@@ -581,7 +613,63 @@ class Desk:
         book = self.book()
         if book is None:
             return tr("this Arx does not have the kernel part of custody")
-        return book.ready()
+        return book.ready() or self._loose()
+
+    def _loose(self) -> str | None:
+        """What is open now that with something in custody takes two signatures."""
+        from arx.modules import modguard
+        now = time.time()
+        if any(float(getattr(self.k, k, 0) or 0) > now for k in ("unlocked_until", "mod_unlocked_until")):
+            return tr("there is a change window open: close it first (arx protect lock, arx protect modules lock)")
+        if modguard.settings(getattr(self.k, "cfg", None))["guard"] != "enforce":
+            return tr("the module guard is not in force: arx protect modules guard enforce")
+        return None
+
+    def places(self) -> list[str]:
+        """The folders whose disk is not read raw either (coreguard.disks)."""
+        out = []
+        for p in self._own_paths():
+            with contextlib.suppress(OSError):
+                out.append(p if stat.S_ISDIR(os.lstat(p).st_mode) else os.path.dirname(p))
+        return out
+
+    def learned(self, given: dict, window: bool) -> dict:
+        """What was learned or accepted to read (path: bits of kshield), as it holds now. With something in custody, reading
+        the kernel's memory or a raw disk takes two signatures: what there was when the first folder went in holds, and
+        what is accepted while a change window is open. The rest is left out. It takes no lock."""
+        had = self.st().get("deep") if self.active() else None
+        if window or not isinstance(had, dict):
+            return given
+        return {p: v & ~DEEP | v & int(had.get(p, 0)) for p, v in given.items()}
+
+    def _keep_deep(self) -> None:
+        """Keeps what holds for `learned`, and says once what it leaves out."""
+        given, window = getattr(self.k, "shield_learned", None), float(getattr(self.k, "unlocked_until", 0) or 0) > time.time()
+        if not self.active():
+            if "deep" in self.st():
+                with self.lock:
+                    self.st().pop("deep", None)
+                self._save()
+                if self._left_out and (again := getattr(self.k, "_shield_refresh", None)) is not None:
+                    again()                      # nothing in custody any more: it holds again
+            self._left_out.clear()
+            return
+        if not isinstance(given, dict):
+            return                               # the guardian has not said it yet
+        asked = {p: v & DEEP for p, v in given.items() if v & DEEP}
+        had = self.st().get("deep")
+        if window or not isinstance(had, dict):
+            if had != asked:
+                with self.lock:
+                    self.st()["deep"] = asked
+                self._save()
+            self._left_out.clear()
+            return
+        late = {p for p, v in asked.items() if v & ~int(had.get(p, 0))}
+        self._left_out &= late
+        for p in sorted(late - self._left_out)[:20]:
+            self._left_out.add(p)
+            self._note("left_out", program=p[:300])
 
     def _apply(self) -> None:
         """What the kernel keeps closed becomes what the record says."""
@@ -663,6 +751,11 @@ class Desk:
                 book = self.book()
                 why = tr("this Arx does not have the kernel part of custody") if book is None else book.ready()
             if why is None:
+                if self.active() and not self.armed:
+                    # what a service that is running now reads is known before the closing, and enters with it
+                    with contextlib.suppress(OSError, ValueError):
+                        self._refresh_readers(brief=True)
+                        self._readers(loading=True)
                 self._apply()
                 self._readers()
         except (OSError, ValueError) as e:
@@ -679,8 +772,19 @@ class Desk:
         self._unsaid, self._calm_until = False, float("-inf")
         return True
 
-    def _readers(self) -> None:
-        """The cgroups that can read, whole: the declared services that run now, and the jobs of Arx."""
+    def _readers(self, loading: bool = False) -> None:
+        """The cgroups that can read, whole: the declared services that run now, and the jobs of Arx. If they change
+        while they are being told, they are told again: what stays is always the last."""
+        if not self.armed and not loading:
+            return
+        out = self._reading()
+        while True:
+            self.book().set_readers(out)
+            told, out = out, self._reading()
+            if out == told:
+                return
+
+    def _reading(self) -> dict[int, set]:
         with self.lock:
             out: dict[int, set] = {}
             for r in self.st().get("readers") or []:
@@ -689,8 +793,7 @@ class Desk:
                     out.setdefault(cg[0], set()).add(r["root"])
             for cg, root in self.jobs.items():
                 out.setdefault(cg, set()).add(root)
-        if self.armed:
-            self.book().set_readers(out)
+            return out
 
     # ── what changed in the accounts ─────────────────────────────────────────
     def look(self) -> list[tuple[str, list[str]]]:
@@ -878,7 +981,7 @@ class Desk:
         fn = {"custody_list": self._list, "custody_add": self._add, "custody_remove": self._remove,
               "custody_reader": self._reader, "custody_budget": self._budget, "custody_open": self._open,
               "custody_ask": self._ask, "custody_req": self._show, "custody_sign": self._sign,
-              "custody_join": self._join}.get(op)
+              "custody_join": self._join, "custody_ready": self._unit_ready}.get(op)
         if fn is None:
             return {"ok": False, "why": "op"}
         try:
@@ -1585,6 +1688,7 @@ class Desk:
         if accts is not self._looked or not self._ticks % 30:
             self._looked = accts
             self.look()
+        self._keep_deep()
         if not self.active():
             return
         if not self.armed and time.monotonic() >= self._next_arm:
@@ -1659,7 +1763,8 @@ class Desk:
 
     def _patrol(self) -> None:
         from arx.modules import vitals
-        watch, at = _Watch(), 0.0
+        from arx.modules import selfprotect
+        watch, at = _Watch(selfprotect._cg_opendir), 0.0
         try:
             while not self._stopping:
                 with self.lock:
@@ -1713,16 +1818,38 @@ class Desk:
         elif not link.over:
             self._job_said(link, {"error": "job"})
 
-    def _refresh_readers(self, force: bool = False) -> None:
-        """Which cgroup each declared service has now, and whether it is still defined as it was signed."""
+    def _unit_ready(self, req: dict, _pid) -> dict:
+        """A service is about to start (its drop-in of Arx asks): its cgroup is noted before the answer."""
+        unit = str(req.get("unit") or "")
+        if not _UNIT.match(unit):
+            raise No("unit")
+        reader = any(r["unit"] == unit for r in self.st().get("readers") or [])
+        if self.armed:
+            self._refresh_readers(only=unit if reader else None)      # by another of its names: all of them
+        return {"active": self.active(), "armed": self.armed, "reader": reader}
+
+    def _refresh_readers(self, force: bool = False, only: str | None = None, brief: bool = False) -> None:
+        """Which cgroup each declared service has now, and whether it is still defined as it was signed. `brief`: systemd
+        is asked no more once it does not answer or takes long."""
+        with self._cg_lock:
+            said = self._look_readers(force, only, time.monotonic() + BRIEF_S if brief else None)
+        for r in said:
+            self._note("reader_changed", unit=r["unit"], path=(self._root(r["root"]) or {}).get("path"))
+
+    def _look_readers(self, force: bool, only: str | None, end: float | None) -> list[dict]:
         changed, said = force, []
         units: dict[str, list] = {}
         for r in self.st().get("readers") or []:
-            units.setdefault(r["unit"], []).append(r)
+            if only in (None, r["unit"]):
+                units.setdefault(r["unit"], []).append(r)
         for unit, entries in units.items():
-            got = self.bus.show(unit, ("ControlGroup",))
+            got = self.bus.show(unit, ("ControlGroup", "Slice"))
+            if end is not None and (got is None or time.monotonic() > end):
+                break
             if got is None:
                 continue
+            if got.get("Slice"):
+                self._slices[unit] = str(got["Slice"])
             cg = str(got.get("ControlGroup") or "")
             num = self.bus.cgid(cg) if cg else None
             new, old = (num, cg) if num else None, self.cgs.get(unit)
@@ -1743,18 +1870,22 @@ class Desk:
             changed = True
         for unit in set(self.cgs) - {r["unit"] for r in self.st().get("readers") or []}:
             del self.cgs[unit]
+            self._slices.pop(unit, None)
             changed = True
         if changed:
             self._readers()
-        for r in said:
-            self._note("reader_changed", unit=r["unit"], path=(self._root(r["root"]) or {}).get("path"))
+        return said
 
     def _watched(self) -> set:
+        """Where the cgroup of each reader is, or will be, created. While its slice does not exist, where that one will."""
+        from arx.modules import selfprotect
         out = set()
         for r in self.st().get("readers") or []:
             cg = self.cgs.get(r["unit"])
-            where = os.path.dirname(cg[1]) if cg else "/system.slice"
-            out.add("/sys/fs/cgroup" + where)
+            where = os.path.dirname(cg[1]) if cg else _slice_path(self._slices.get(r["unit"]) or "system.slice")
+            while where.strip("/") and not selfprotect._cg_isdir(CGROUPS + where):
+                where = os.path.dirname(where)
+            out.add(CGROUPS + where.rstrip("/"))
         return out
 
     def _late(self, mark, most: float = OPENING_S) -> bool:
@@ -1939,6 +2070,7 @@ def within(folder: str) -> tuple[str, ...]:
 KIND_TEXT = {
     "protect-off": N_("turn self-protection off (arx protect off)"),
     "gate-off": N_("turn the gate off (arx gate off)"),
+    "modules-off": N_("let any kernel module load (arx protect modules guard)"),
     "uninstall": N_("uninstall Arx"),
 }
 CHANGE_TEXT = {"new": N_("new account"), "role": N_("role"), "custodian": N_("custodian mark"), "status": N_("status"),
@@ -1960,6 +2092,10 @@ def what_text(kind: str, d: dict) -> str:
     if kind == "budget":
         return tr("raise what a terminal may show to {hour} MiB per hour and {day} MiB per day",
                   hour=int(d.get("hour") or 0) // MIB, day=int(d.get("day") or 0) // MIB)
+    if kind == "protect-unlock":
+        return tr("open a change window of {n} min in self-protection (arx protect unlock)", n=int(d.get("minutes") or 0))
+    if kind == "protect-modules":
+        return tr("open a window of {n} min to load kernel modules (arx protect modules unlock)", n=int(d.get("minutes") or 0))
     if kind == "downgrade":
         return tr("go back to an older version of Arx ({to})", to=printable(str(d.get("to"))))
     return tr(KIND_TEXT[kind]) if kind in KIND_TEXT else printable(str(kind))
@@ -2213,6 +2349,12 @@ def event_findings(e: dict) -> list[dict]:
                                               "{path}. If the change is yours, declare it again: arx custody reader add "
                                               "{unit} {path}", unit=printable(str(e.get("unit"))), path=path),
                    f"reader:{e.get('unit')}:{e.get('at')}", unit=e.get("unit"), **t)]
+    if what == "left_out":
+        prog = printable(str(e.get("program")))
+        return [_f("custody_alert", "med", tr("{program} was accepted to read the kernel's memory or a raw disk, and it does not "
+                                             "read them: there are files in custody, and that takes the signature of two "
+                                             "other people. They give it by opening a change window: arx protect unlock",
+                                             program=prog), f"left_out:{prog}", **t)]
     if what == "absent":
         return [_f("custody_alert", "high", tr("{path} is in custody and it is not in its place: {why}. Once it is back "
                                               "there it is closed there", path=path, why=printable(str(e.get("why")))),

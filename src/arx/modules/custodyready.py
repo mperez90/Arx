@@ -1,0 +1,147 @@
+"""The start of a service that reads a folder in custody.
+
+systemd makes a new control group each time a service starts, and the gate has to know it before the service opens its
+first file. A drop-in of Arx in the unit asks the gate for it and waits for the answer: `ExecCondition=` runs before every
+other command of the unit and inside its control group. It never keeps the service from starting: without an answer the
+service starts and the folder stays closed to it."""
+from __future__ import annotations
+
+import contextlib
+import glob
+import os
+import sys
+import time
+
+NAME = "90-arx-custody.conf"
+DIR = "/etc/systemd/system"
+WAIT_S = 20.0
+AGAIN_S = 0.25
+HEAD = "# Arx: this service reads a folder in custody. Before it starts, Arx notes its control group.\n"
+
+
+def _text(argv) -> str:
+    # «+»: with all privileges and outside the unit's own view of the disk. «-»: whatever it answers, the service starts.
+    return HEAD + "[Service]\nExecCondition=-+" + " ".join(argv) + " custody __ready -- %n\n"
+
+
+def text() -> str:
+    from arx.modules import service
+    return _text(service.arx_command())
+
+
+def _known() -> set[str]:
+    """Every text Arx writes there, whichever way it was installed."""
+    from arx.modules import arxprog
+    out = {_text(["/usr/bin/arx"])}
+    for py in {"/usr/bin/python3", sys.executable or "/usr/bin/python3"}:
+        out.add(_text([py, "-I", "-S", arxprog.PACKAGED]))
+    with contextlib.suppress(OSError, ValueError):
+        out.add(text())
+    return out
+
+
+def path_of(unit: str) -> str:
+    return os.path.join(DIR, unit + ".d", NAME)
+
+
+def is_own(path: str, content) -> bool:
+    """Is it the drop-in of Arx, in its place and word for word?"""
+    folder = os.path.dirname(path)
+    if os.path.basename(path) != NAME or os.path.dirname(folder) != DIR or not folder.endswith(".service.d"):
+        return False
+    if isinstance(content, bytes):
+        try:
+            content = content.decode("utf-8")
+        except UnicodeDecodeError:
+            return False
+    return content in _known()
+
+
+def _ours() -> set[str]:
+    from arx.modules import integrity
+    return {p for p in integrity.own_artifacts() if os.path.basename(p) == NAME}
+
+
+def _drop(paths, left: list) -> None:
+    from arx.modules import integrity, service
+    for p in sorted(paths):
+        integrity.retire_own(p)
+        service._taken(p, left)
+        service._taken(os.path.dirname(p), left, rmdir=True)
+
+
+def _reads(path: str) -> str | None:
+    try:
+        with open(path, encoding="utf-8", newline="\n") as f:
+            return f.read(65536)
+    except (OSError, UnicodeDecodeError):
+        return None
+
+
+def keep() -> list[str]:
+    """The drop-in in the units that read a folder in custody, and in no other. It costs nothing where there is no custody.
+    Without an answer of the gate nothing changes. Returns what could not be done."""
+    from arx.modules import custody, integrity, selfprotect
+    ours = _ours()
+    if not ours and not os.path.exists(os.path.join(os.path.dirname(selfprotect.SOCK), custody.HINT)):
+        return []
+    got = selfprotect.ask_gate({"op": "custody_list"}, limit=1 << 20)
+    if not isinstance(got, dict) or not got.get("ok") or not isinstance(got.get("readers"), list):
+        return []
+    want = {path_of(r["unit"]) for r in got["readers"]}
+    body, left, changed = text(), [], False
+    for p in sorted(want):
+        if p in ours and _reads(p) == body:
+            continue
+        try:
+            os.makedirs(os.path.dirname(p), mode=0o755, exist_ok=True)
+            integrity.place_own(p, body)
+            changed = True
+        except OSError as e:
+            left.append(f"{p}: {e}")
+    if gone := ours - want:
+        _drop(gone, left)
+        changed = True
+    if changed and not selfprotect._daemon_reload():
+        left.append("systemctl daemon-reload")
+    return left
+
+
+def release_all() -> list[str]:
+    """All of them out: Arx is being removed."""
+    left: list[str] = []
+    _drop(_ours(), left)
+    return left
+
+
+def closed() -> bool:
+    """Is the kernel keeping a folder closed, whether or not the gate answers?"""
+    return bool(glob.glob("/sys/fs/bpf/arx-sec-*/cu_*"))
+
+
+def _most(unit: str) -> float:
+    """What can be waited: never more than a third of the time that systemd gives the service to start."""
+    from arx import sdbus
+    try:
+        given = int((sdbus.show(unit, ("TimeoutStartUSec",)) or {}).get("TimeoutStartUSec") or 0) / 1e6
+    except (OSError, ValueError):
+        given = 0.0
+    return min(WAIT_S, given / 3) if given > 0 else WAIT_S
+
+
+def ready(unit: str) -> int:
+    """Asked by the unit itself, before it starts: waits until the gate has noted its control group. Always 0."""
+    from arx.modules import selfprotect
+    start, most = time.monotonic(), None
+    while True:
+        got = selfprotect.ask_gate({"op": "custody_ready", "unit": unit})
+        if isinstance(got, dict) and got.get("ok") and (got.get("armed") or not got.get("active")):
+            return 0
+        if isinstance(got, dict) and got.get("why") == "unit":
+            return 0
+        if not closed():
+            return 0
+        most = _most(unit) if most is None else most
+        if time.monotonic() - start >= most:
+            return 0
+        time.sleep(AGAIN_S)

@@ -1504,7 +1504,8 @@ class Book:
             if not self._state()[6]:
                 self._set_state(since=time.clock_gettime(time.CLOCK_BOOTTIME))
             if self._readers and not self._state()[3]:
-                self._put_readers(self._readers)
+                with contextlib.suppress(OSError):         # quien los da los vuelve a dar después, y ahí se sabe el motivo
+                    self._put_readers(self._readers)
         except BaseException:
             if first and not self.links and (self._stale or had):      # sigue decidiendo lo de antes, con sus mapas
                 b.close_fds(self.maps.values())

@@ -689,6 +689,9 @@ def _is_arx_dropin(path: str, text: str) -> bool:
         return text == want or text == want.replace("ExecStartPre=-+", "ExecStartPre=-")
     if name == "90-arx-nftset.conf":   # el mismo confinamiento con systemd ≥ 254 (response.confinement)
         return bool(_ARX_NFTSET_DROPIN.match(text))
+    if name == "90-arx-custody.conf":   # un servicio que lee lo que está en custodia (custodyready)
+        from arx.modules import custodyready
+        return custodyready.is_own(path, text)
     return name == "90-arx-confine.conf" and bool(_ARX_CONFINE_DROPIN.match(text))
 
 

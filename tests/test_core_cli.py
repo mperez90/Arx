@@ -662,7 +662,7 @@ class ManualTests(unittest.TestCase):
             self.assertRegex(man, rf"(?m)^\.(TP\n\.)?(B|BR|BI) \"?{cmd}\b", cmd)
             for action in spec["actions"]:
                 if action in ("stopped", "down", "refresh-maintenance", "restore", "ask", "revive-due", "scrub-codes",
-                              "revive-dns", "revive-tx", "__room", "__job"):
+                              "revive-dns", "revive-tx", "__room", "__job", "__ready"):
                     continue  # los ejecutan systemd, el paquete o el instalador
                 for name, text in docs.items():
                     self.assertIn(action, text, (name, cmd, action))

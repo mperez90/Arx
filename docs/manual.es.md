@@ -2258,14 +2258,18 @@ sudo arx custody reader add backup.service /srv/nominas
 sudo arx custody reader remove backup.service /srv/nominas
 ```
 
-Solo pueden leer, y solo mientras su unidad sea la que se firmó: si cambia su definición, dejan de leer hasta que se firme
+Leen desde que arrancan: Arx añade a cada uno un fichero de systemd (`90-arx-custody.conf`) y lo quita cuando deja de
+estar declarado. Solo pueden leer, y solo mientras su unidad sea la que se firmó: si cambia su definición, dejan de leer hasta que se firme
 otra vez.
 
 **Terminarla, y lo que afloja.** `arx custody remove RUTA` pide dos firmas; después los ficheros se abren como antes.
-Mientras haya algo en custodia, `arx protect off`, `arx gate off`, quitar Arx e instalar una versión anterior también
-piden dos: la orden dice el número de la petición, dos personas la firman con `arx custody approve` y quien la pidió
+Mientras haya algo en custodia, `arx protect off`, `arx gate off`, quitar Arx, instalar una versión anterior y abrir una
+ventana de cambios (`arx protect unlock`, `arx protect modules unlock`, `arx protect limits`) también piden dos: la orden dice el número de la petición, dos personas la firman con `arx custody approve` y quien la pidió
 repite la orden en 15 minutos. Actualizar a una versión nueva no pide nada más. Sin nada en custodia, ninguna de esas
 órdenes cambia.
+
+El disco donde están los ficheros, la swap y la memoria del núcleo solo los leen en crudo los programas que ya lo hacían en
+este servidor cuando entró la primera carpeta. Uno nuevo se acepta dentro de una ventana de cambios.
 
 La custodia no caduca. Si el gate se para, los ficheros siguen cerrados y no se abre ninguna sala hasta que vuelva. Si el
 superadmin pierde sus factores, `arx account recover` funciona como siempre, y la cuenta vuelve a firmar a las 72

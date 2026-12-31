@@ -51,6 +51,7 @@ def register(sub) -> None:
     s.add_parser("log", help=tr("what was done with it: rooms, requests, signatures and copies"))
     # what the units of the gate run (custodyroom)
     s.add_parser("__room").add_argument("id")
+    s.add_parser("__ready").add_argument("unit")
     j = s.add_parser("__job")
     j.add_argument("mode")
     j.add_argument("id")
@@ -85,6 +86,9 @@ def run(args) -> int:
     if os.geteuid() != 0:
         print(tr("This needs root:  sudo arx custody …"))
         return 1
+    if cmd == "__ready":
+        from arx.modules import custodyready
+        return custodyready.ready(args.unit)
     if cmd in ("__room", "__job"):
         from arx.modules import custodyroom
         return custodyroom.room(args.id) if cmd == "__room" else custodyroom.job(args.mode, args.id)
@@ -271,7 +275,7 @@ def _where(q: dict) -> str:
         return tr("denied by {name}", name=printable(str(q.get("why"))))
     if state == "failed":
         return tr("it was not done: {why}", why=custody.fail_text(q.get("why")))
-    if state == "approved" and q["left"] > 0 and q["kind"] in ("protect-off", "gate-off", "uninstall", "downgrade"):
+    if state == "approved" and q["left"] > 0 and q["kind"] in custody.WINDOWED:
         return tr("signed: whoever asked repeats the command now ({left} left)", left=hours(q["left"]))
     return state_text(state)
 
@@ -298,6 +302,8 @@ def _sign(args) -> int:
         print("⚠ " + tr("The gate is taking long to answer. This is how the request is now:"))
         for line in _whole(now):
             print(line)
+        if now["state"] == "done":
+            _starts()
         return 0 if now["state"] in (("approved", "copying", "done") if yes else ("denied",)) else 1
     if not (r or {}).get("ok"):
         return _no(r)
@@ -310,7 +316,16 @@ def _sign(args) -> int:
         return 1
     else:
         print(tr("✓ signed by two people: {state}", state=state_text(r["state"])))
+        if r["state"] == "done":
+            _starts()
     return 0
+
+
+def _starts() -> None:
+    """The services that read now what is in custody are ready to read from their start. The guardian does it too."""
+    from arx.modules import custodyready
+    for why in custodyready.keep():
+        print("⚠ " + tr("a service may not be able to read from its start yet: {why}", why=why))
 
 
 def _whole(q: dict) -> list[str]:

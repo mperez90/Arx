@@ -2241,14 +2241,18 @@ sudo arx custody reader add backup.service /srv/payroll
 sudo arx custody reader remove backup.service /srv/payroll
 ```
 
-It can only read, and only while its unit is the one that was signed: if its definition changes, it stops reading until
+It reads from the moment it starts: Arx adds a systemd file (`90-arx-custody.conf`) to each one, and takes it out when it is
+no longer declared. It can only read, and only while its unit is the one that was signed: if its definition changes, it stops reading until
 it is signed again.
 
 **Ending it, and what loosens.** `arx custody remove PATH` needs two signatures; then the files open as before. While
-something is in custody, `arx protect off`, `arx gate off`, removing Arx and installing an older version also need two:
-the command says the number of the request, two people sign it with `arx custody approve`, and whoever asked repeats the
+something is in custody, `arx protect off`, `arx gate off`, removing Arx, installing an older version and opening a
+change window (`arx protect unlock`, `arx protect modules unlock`, `arx protect limits`) also need two: the command says the number of the request, two people sign it with `arx custody approve`, and whoever asked repeats the
 command within 15 minutes. Updating to a newer version asks for nothing more. With nothing in custody, none of these
 commands changes.
+
+The disk the files are on, the swap and the kernel's memory are only read raw by the programs that already did on this
+server when the first folder went in. A new one is accepted inside a change window.
 
 Custody does not expire. If the gate stops, the files stay closed and no room opens until it is back. If the superadmin
 loses their factors, `arx account recover` works as always, and the account signs again after 72 hours.

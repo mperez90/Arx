@@ -798,6 +798,7 @@ class CoreGuard:
         self._want: dict | None = None
         self.units = True                       # in_own_units()
         self.nodes: dict[int, int] = {}         # los dispositivos de swap y los discos: lo que va en `swaps`
+        self.strict = False                     # hay ficheros en custodia: tampoco en la primera semana pasa nada de esto
         self.seen: tuple = (None, 0.0)          # (cómo estaban los discos cuando se miraron, cuándo)
         self.ran, self.counted = 0.0, None      # los segundos de la semana aún sin guardar, y hasta cuándo se contó
         self.new: dict[str, set[str]] = {k: set() for k in WEEKLY}      # lo apuntado en ella, aún sin guardar
@@ -869,6 +870,10 @@ class CoreGuard:
         from arx.modules import rawdisk
         return rawdisk.WEEK_S if self.base is None else max(0, math.ceil(rawdisk.WEEK_S - self.base["week"] - self.ran))
 
+    def lenient(self) -> int:
+        """Los que le quedan de dejar pasar lo que solo se apunta: ninguno con ficheros en custodia (`strict`)."""
+        return 0 if self.strict else self.left()
+
     def opened(self) -> bool:
         """¿Hay una ventana abierta, o la había en la vuelta anterior?"""
         return self.window or any(until > time.monotonic_ns() - b.timens_monotonic_offset_ns() for until in self.until)
@@ -877,7 +882,7 @@ class CoreGuard:
         """Un servicio que abrió un disco en esa semana, o con una ventana: ¿es de los que se apuntan?"""
         from arx.modules import rawdisk
         kind, name = ("reader_boxes", box if box != "?" else None) if box else ("readers", exe)
-        if name is None or not (self.left() or self.opened()) or kind == "readers" and not rawdisk.usual(name):
+        if name is None or not (self.lenient() or self.opened()) or kind == "readers" and not rawdisk.usual(name):
             return False
         self.new[kind].add(name)
         return True
@@ -885,7 +890,7 @@ class CoreGuard:
     def serves(self, code: int, exe: str | None) -> bool:
         """Un servicio que hizo en esa semana algo de lo demás: ¿es de un paquete comprobado? Se apunta, y de un módulo, cuál es."""
         from arx.modules import rawdisk
-        if exe is None or code not in NAMES or not self.left() or not rawdisk.usual(exe):
+        if exe is None or code not in NAMES or not self.lenient() or not rawdisk.usual(exe):
             return False
         if code == MODULE:
             self.built()
@@ -941,14 +946,14 @@ class CoreGuard:
         want = grants(*of)
         paths = tuple(dict.fromkeys((*want, *named)))
         self.files, self.bits = (paths, signature(paths)), {os.path.realpath(p): v for p, v in want.items()}
-        asked = rules(base, kshield.strict_devmem(), memory, code, self.units, self._disk_rule(), self.left() > 0)
+        asked = rules(base, kshield.strict_devmem(), memory, code, self.units, self._disk_rule(), self.lenient() > 0)
         self._want = {"coreok": _by_key(want), "swaps": self._nodes(),
                       "core": {struct.pack("<I", c): (f, uprobe_pmu() if c == PROBE else 0) for c, f in asked.items()}}
 
     def _disk_rule(self) -> int:
         if DISK not in self.nodes.values():
             return 0
-        return SESSIONS | OTHERS | TOOLS | (LEARN if self.left() else 0) | (CONTAINERS if self.base["reader_boxes"] else 0)
+        return SESSIONS | OTHERS | TOOLS | (LEARN if self.lenient() else 0) | (CONTAINERS if self.base["reader_boxes"] else 0)
 
     def open(self, whole_ns: int = 0, mine_ns: int = 0, session=None) -> None:
         """Hasta cuándo dura cada ventana, en CLOCK_MONOTONIC de este proceso (0: no hay): la de toda la autoprotección, y la de
@@ -1033,7 +1038,7 @@ class CoreGuard:
             return False
         if told and (self.opened() or not self.flags().get(DISK, LEARN) & LEARN):
             return False
-        if self.left():
+        if self.lenient():
             a["left"] = self.left()
         return True
 

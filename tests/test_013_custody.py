@@ -587,6 +587,8 @@ class Apagar(Base):
         self.assertEqual({k for _k, k in custody.turned_off(on, {"protect": {"enabled": False}, "gate": {"mode": "off"}})},
                          {"protect-off", "gate-off"})
         self.assertEqual(custody.turned_off({"gate": {"mode": "off"}}, {"gate": {"mode": "prevent"}}), [])
+        self.assertEqual(custody.turned_off(on, {**on, "modules": {"guard": "observe"}}), [("modules.guard", "modules-off")])
+        self.assertEqual(custody.turned_off({**on, "modules": {"guard": "off"}}, on), [])
 
     def test_presupuesto(self):
         def budget(hour, day):

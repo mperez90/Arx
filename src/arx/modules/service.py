@@ -2743,10 +2743,10 @@ def _uninstall() -> int:
                 pass
             try:   # revisión de L1 (#11): sin el gate, el linaje que dejó clavado en bpffs se suelta (y sus rastreadores)
                 from arx.modules import kept
-                left = kept.clear_pins()
-                if left:
+                pinned = kept.clear_pins()
+                if pinned:
                     print(tr("⚠ still pinned in the kernel: {names}; a restart of the server clears it",
-                             names=", ".join(left)))
+                             names=", ".join(pinned)))
             except Exception:  # noqa: BLE001
                 pass
             try:   # y lo que dejó en /run de sus directorios: otra instalación en este arranque toma los suyos
@@ -2758,8 +2758,9 @@ def _uninstall() -> int:
         os.unlink(PLANNED_STOP)
     except OSError:
         pass
-    from arx.modules import profile, response
+    from arx.modules import custodyready, profile, response
     profile.release_all()  # sin Arx, los drop-ins de vigilancia no tienen sentido
+    left += custodyready.release_all()
     released = response.release_all_confinements()
     if released:
         print(tr("  {n} confined service(s) or program(s) got their network back.", n=released))

@@ -39,8 +39,12 @@ other people sign it.
   why, and signs with a second factor from their own session. The copy is in memory for 15 minutes, for whoever asked.
 - **In the log.** Every room, request, signature and delivery goes to the sealed log and to your alert channels. The text
   of the screen is never kept.
-- **To loosen it.** With something in custody, turning protection off, removing Arx or installing an older version takes
-  two signatures as well. To have a folder open again, take it out with `arx custody remove`.
+- **To loosen it.** With something in custody, turning protection off, removing Arx, installing an older version or opening
+  a change window (`arx protect unlock`, `arx protect modules unlock`) takes two signatures as well. To have a folder open again, take it out with `arx custody remove`.
+- **Below the files.** The disk they are on, the swap and the kernel's memory can only be read raw by the programs of this
+  server that already did when the first folder went into custody. A new one is accepted inside a change window.
+- **Declared services.** They read from the moment they start: Arx adds a small systemd drop-in to each one, and takes it
+  out when it is no longer declared.
 - **If the gate is stopped by force.** What is in custody stays closed, and the gate governs it again when it starts.
   `arx custody status` says how each folder is.
 - **If somebody moves the folder.** It stays closed where it is now, and you get a notice with its new path. Rooms and

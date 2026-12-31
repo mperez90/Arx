@@ -18858,6 +18858,22 @@ ES = {
     "login session of the server":
         "hay ficheros en custodia, así que esto necesita la firma de otras dos personas: usa tu cuenta de Arx, "
         "desde una sesión iniciada en el servidor",
+    "there is a change window open: close it first (arx protect lock, arx protect modules lock)":
+        "hay una ventana de cambios abierta: ciérrala antes (arx protect lock, arx protect modules lock)",
+    "the module guard is not in force: arx protect modules guard enforce":
+        "el guardián de módulos no está en vigor: arx protect modules guard enforce",
+    "let any kernel module load (arx protect modules guard)":
+        "dejar que se cargue cualquier módulo del núcleo (arx protect modules guard)",
+    "open a change window of {n} min in self-protection (arx protect unlock)":
+        "abrir una ventana de cambios de {n} min en la autoprotección (arx protect unlock)",
+    "open a window of {n} min to load kernel modules (arx protect modules unlock)":
+        "abrir una ventana de {n} min para cargar módulos del núcleo (arx protect modules unlock)",
+    "{program} was accepted to read the kernel's memory or a raw disk, and it does not read them: there are files in "
+    "custody, and that takes the signature of two other people. They give it by opening a change window: arx protect unlock":
+        "{program} se aceptó para leer la memoria del núcleo o un disco en crudo, y no los lee: hay ficheros en custodia, "
+        "y eso necesita la firma de otras dos personas. La dan al abrir una ventana de cambios: arx protect unlock",
+    "a service may not be able to read from its start yet: {why}":
+        "puede que un servicio aún no pueda leer desde que arranca: {why}",
     "{who} could work in it, and two people above it are needed to sign what comes out; now there is: {have}. "
     "Mark accounts as custodians (arx account custodian NAME on), or leave that role out with --roles.":
         "{who} podría trabajar en ello, y hacen falta dos personas por encima para firmar lo que sale; ahora hay: "

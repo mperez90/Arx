@@ -10472,7 +10472,9 @@ class Keeper:
         from arx.modules import coreguard
         core, now = self._core(), time.monotonic()
         window = _window_left(self, "unlock") > 0 or _window_left(self, "mod_unlock") > 0
-        core.disks(now, self._own_places(), self._zfs_now())
+        held = self._desk_now()
+        core.disks(now, (*self._own_places(), *(held.places() if held else ())), self._zfs_now())
+        core.strict, was = held is not None, core.strict
         self._disk_week(core, now)
         if core.due(now, window):
             had = (self.auth.get("host") or {}).get("core")
@@ -10486,14 +10488,15 @@ class Keeper:
                             later=had is not None and any(k in added for k in coreguard.LISTS))
             self._core_prepare(core)
             self._sync_memlock()
-        elif core.stale():                        # un paquete cambió uno de los ejecutables que llevan los mapas
+        elif core.stale() or was != core.strict:  # un paquete cambió uno de los ejecutables que llevan los mapas
             self._core_prepare(core)
         self._core_window()
 
     def _core_prepare(self, core) -> None:
         from arx.modules import modguard
+        learned = self._learned_now()
         with core.lock:
-            core.prepare(getattr(self, "shield_learned", None), memory=self.memlock(),
+            core.prepare(learned, memory=self.memlock(),
                          code=modguard.settings(self.cfg)["guard"] == "enforce")
 
     def _vouch(self):
@@ -10529,6 +10532,19 @@ class Keeper:
         core.kept(base)
         if added:
             self._event("self_host_core", added=added, week=True, later=core.left() == 0)
+
+    def _desk_now(self):
+        """La custodia, si hay ficheros en ella; None si no."""
+        desk = getattr(self, "desk", None)
+        return desk if desk is not None and desk.active() else None
+
+    def _learned_now(self) -> dict | None:
+        """Lo que dijo el guardián que está aprendido o aceptado (shield_learned). Con ficheros en custodia, leer la memoria del
+        núcleo o un disco en crudo lo dan dos firmas: vale lo que ya había, y lo que haya con una ventana abierta."""
+        learned, desk = getattr(self, "shield_learned", None), getattr(self, "desk", None)
+        if desk is None or learned is None:
+            return learned
+        return desk.learned(learned, _window_left(self, "unlock") > 0)
 
     @staticmethod
     def _own_places() -> tuple[str, ...]:
@@ -11684,7 +11700,7 @@ class Keeper:
                                         and [type(x) for x in v] == [int, int, str]}
         before = kc.shield.first_seen
         try:
-            kc.shield.refresh(getattr(self, "shield_learned", None), suid_pairs=getattr(self, "shield_pairs", None),
+            kc.shield.refresh(self._learned_now(), suid_pairs=getattr(self, "shield_pairs", None),
                               powers=rareasks.allowed(getattr(self, "shield_powers", None), getattr(self, "kc_rare", True)))
             kc.set_shield_flags(bool(getattr(self, "shield_strict", False)), kshield.strict_devmem() is False)
             if kc.shield.first_seen != before:
@@ -17416,6 +17432,9 @@ class Keeper:
             self._event("self_auth_refused", peer=pid, comm=_comm(pid) if pid else None,
                         account=(g or {}).get("account"), channel="local", why="grant", perm="configure")
             return {"ok": False, "why": "grant"}
+        if self.unlocked_until <= time.time() and \
+                (no := self._window_signed("protect-unlock", g["account"], pid, 1)):
+            return no
         with self.state_lock:
             box = dict(self.auth.get("unit_limits") or {})
             if props:
@@ -17445,10 +17464,8 @@ class Keeper:
                             account=(g or {}).get("account"), channel="local", why="grant", perm="maintain")
                 return {"ok": False, "why": "grant"}
             name = g["account"]
-            if g.get("op") == "protect-off" and (desk := getattr(self, "desk", None)) is not None \
-                    and (no := desk.need("protect-off", name, pid)):
-                return no                          # con algo en custodia: antes de abrir nada, las dos firmas
         else:
+            g = None
             why, name = self._inline(req, pid, "maintain")
             if why:
                 return {"ok": False, "why": why}
@@ -17458,6 +17475,8 @@ class Keeper:
                 minutes = max(1, min(modguard.UNLOCK_MAX_MIN, int(req.get("minutes") or 10)))
             except (TypeError, ValueError):
                 minutes = 10
+            if no := self._window_signed("protect-modules", name, pid, minutes, g):
+                return no
             self.mod_unlocked_until = time.time() + 60 * minutes
             self._mod_unlocked_by = name           # rev-gatepin15: quién la abrió (_revoke_with)
             # la de módulos, por la sesión que la abrió (como las de cuenta): acaba con ella
@@ -17471,7 +17490,26 @@ class Keeper:
             minutes = max(1, min(UNLOCK_MAX_MIN, int(req.get("minutes") or 5)))
         except (TypeError, ValueError):
             minutes = 5
+        if no := self._window_signed("protect-unlock", name, pid, minutes, g):
+            return no
         return self._unlock_until(time.time() + 60 * minutes, pid, "unlock", account=name)
+
+    def _window_signed(self, kind: str, name: str | None, pid, minutes: int, g: dict | None = None) -> dict | None:
+        """Con ficheros en custodia, abrir una ventana pide las dos firmas: con ella abierta, su sesión puede cargar código en
+        el núcleo y leer su memoria y los discos. None si se puede abrir; si no, la respuesta, con la petición por firmar.
+        La de una orden que apaga algo (protect off, modules guard) lleva la petición de esa orden, que se gasta al
+        cambiarse la configuración."""
+        desk = getattr(self, "desk", None)
+        if desk is None:
+            return None
+        whole = {"protect-off": "protect-off", "protect-modules-guard": "modules-off"}.get((g or {}).get("op") or "")
+        if whole:
+            return desk.need(whole, name, pid)
+        detail = {"minutes": int(minutes)}
+        no = desk.need(kind, name, pid, detail)
+        if no is None:
+            desk.spend(kind, name, detail)
+        return no
 
     def _unlock(self, word: str, minutes, pid) -> dict:
         if not word or not config.verify_word(word, self.word or {}):
@@ -17490,6 +17528,8 @@ class Keeper:
             minutes = max(1, min(UNLOCK_MAX_MIN, int(minutes or 5)))
         except (TypeError, ValueError):
             minutes = 5
+        if no := self._window_signed("protect-unlock", None, pid, minutes):
+            return no
         return self._unlock_until(time.time() + 60 * minutes, pid, "unlock")
 
     def _unlock_modules(self, word: str, minutes, pid, req: dict | None = None) -> dict:
@@ -17503,6 +17543,8 @@ class Keeper:
             minutes = max(1, min(modguard.UNLOCK_MAX_MIN, int(minutes or 10)))
         except (TypeError, ValueError):
             minutes = 10
+        if no := self._window_signed("protect-modules", None, pid, minutes):
+            return no
         self.mod_unlocked_until = time.time() + 60 * minutes
         self._mod_unlocked_by = None             # rev-gatepin16 (N1): por palabra, de ninguna cuenta
         opened = self._window_opened(req or {}, pid)      # con la palabra, también de la sesión que la abre
@@ -23172,6 +23214,10 @@ def limits_cmd(args) -> int:
     if creds is None:
         return 1
     r = ask_relaying({"op": "unit_limits", "unit": unit, "set": props, **creds.gate}, timeout=15) or {}
+    if r.get("why") == "custody":
+        from arx.modules import custody
+        print("⚠ " + custody.hold_text(r))
+        return 1
     if not r.get("ok"):
         print(tr("The gate did not take those limits ({why}): nothing changed.", why=r.get("why") or "?"))
         return 1
@@ -23315,6 +23361,10 @@ def modules_cmd(cfg: dict, args) -> int:
         req.update({k: True for k in ("kdump", "keep_kexec") if getattr(args, k, False)})
     req.update(creds.gate)   # 0.1.2: el pase del gate, la palabra (sin cuentas) o lo escrito
     r = ask_gate(req)
+    if r is not None and r.get("why") == "custody":
+        from arx.modules import custody
+        print("⚠ " + custody.hold_text(r))
+        return 1
     if r is not None and not r.get("ok"):
         print(tr("Wrong word. Nothing changed."))
         return 1
