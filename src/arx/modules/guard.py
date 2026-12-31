@@ -35,7 +35,7 @@ import threading
 import time
 from datetime import datetime, timedelta, timezone
 
-from arx import config, engine, notify, redact, runcmd, stateseal, telemetry
+from arx import config, engine, notify, redact, runcmd, sdbus, stateseal, telemetry
 from arx import license as lic
 from arx.i18n import lang, tr
 from arx.modules import (authsvc, baseline, burst, canaries, cnsilence, containers, dnswatch, events, execwatch, explain, filewatch, fleet, flood, integrity, metrics, modguard, peers, pkgdb, pkgtx, portwatch, pressure, profile, provenance,
@@ -2978,6 +2978,7 @@ def _wait(interval: float, last_start: float) -> list[str]:
     como un evento a su hora. Devuelve los motivos. Nunca lanza: va fuera del try del barrido, y sin directorio de
     estado (ARX_STATE_DIR quitado con su carpeta, revisión de tmpleak T2) tumbaba al guardián; ahora ese fallo cuenta
     como el de un detector (aviso al repetirse) y se espera el intervalo entero."""
+    _quietly(sdbus.rest, None)
     # el barrido de cierre de una ventana abierta, a su hora y no al final del intervalo
     left = _quietly(burst.next_deadline, None)
     first = interval if left is None else max(1.0, min(interval, left))
@@ -3959,6 +3960,8 @@ def run(once: bool = False, interval: int = 30, chat: bool = False, enforce: boo
     # apagado cancelado después de desmontarlos, en su sitio está el directorio del disco raíz, y ahí no escribe nada.
     service = bool(not once and response._is_linux_root())
     from arx.modules import selfprotect
+    if service:
+        sdbus.keep_open()                # pregunta en cada barrido; si deja de hacerlo, _wait la cierra
     if service and hangguard.in_service():
         # otro guardián de Arx sigue haciendo su trabajo (systemd dio por parado al que negó su parada y arrancó este):
         # este espera sin hacer nada y, cuando el otro se va, arranca como él (selfprotect.standby, que no vuelve)

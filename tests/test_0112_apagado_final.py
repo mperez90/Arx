@@ -349,11 +349,53 @@ class ItKeepsItsCheckedConnection(_Clean):
         self.checked = []
         for p in (mock.patch.object(sdbus, "PRIVATE", self.path), mock.patch.object(sdbus, "BEGIN_PAUSE_S", 0.0),
                   mock.patch.object(sdbus, "TIMEOUT_S", 0.5), mock.patch.object(sdbus, "_peer_pid", lambda s: 1),
-                  mock.patch.object(sdbus, "_check_peer", lambda s, deadline=None: self.checked.append(s.fileno()))):
+                  mock.patch.object(sdbus, "_check_peer", lambda s, deadline=None: self.checked.append(s.fileno())),
+                  mock.patch.dict(sdbus._live, keep=None)):
             p.start()
             self.addCleanup(p.stop)
         self.addCleanup(sdbus.forget_connection)
         sdbus.forget_connection()
+        sdbus.keep_open()
+
+    def ask(self):
+        self.assertEqual(sdbus.show("arx.service", ("ActiveState",), path=self.path), {"ActiveState": "active"})
+
+    def test_who_does_not_say_it_leaves_nothing_open(self):
+        sdbus._live["keep"] = None
+        for n in (1, 2):
+            self.ask()
+            self.assertIsNone(sdbus._live["s"])
+            self.assertEqual(len(self.checked), n)          # cada una, comprobada
+        self.sd.first = [self.sd.message(3, [(4, ("s", "x.Error")), (5, ("u", 1))], "s", "no")]
+        sdbus.show("arx.service", ("ActiveState",), path=self.path)
+        self.assertIsNone(sdbus._live["s"])
+
+    def test_a_child_of_who_keeps_it_does_not(self):
+        with mock.patch.object(sdbus.os, "getpid", lambda: -1):
+            self.ask()
+            self.assertIsNone(sdbus._live["s"])
+
+    def test_following_units_keeps_it(self):
+        sdbus._live["keep"] = None
+        with mock.patch.dict(sdbus._heard):
+            sdbus.follow(("arx.service",))
+            self.ask()
+        self.assertIsNotNone(sdbus._live["s"])
+
+    def test_it_is_closed_when_nobody_asks(self):
+        self.ask()
+        sdbus.rest()
+        self.assertIsNotNone(sdbus._live["s"])
+        before = sdbus.heard()
+        sdbus._live["used"] -= sdbus.REST_S
+        with sdbus._live_lock:                              # en uso: no se toca
+            sdbus.rest()
+        self.assertIsNotNone(sdbus._live["s"])
+        sdbus.rest()
+        self.assertIsNone(sdbus._live["s"])
+        self.assertIsNot(sdbus.heard(), before)             # lo que hubiera en camino ya no llega
+        self.ask()
+        self.assertEqual(len(self.checked), 2)
 
     def test_it_is_checked_once_and_used_again(self):
         for _ in range(3):

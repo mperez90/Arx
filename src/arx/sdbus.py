@@ -299,7 +299,9 @@ _heard: dict = {"words": (), "last": None}
 
 
 def follow(units) -> None:
-    """Desde ahora se apunta si pasa una señal que nombra a una de esas unidades, o que systemd vuelve a leerlas todas."""
+    """Desde ahora se apunta si pasa una señal que nombra a una de esas unidades, o que systemd vuelve a leerlas todas.
+    Las señales llegan por la conexión de este proceso, que por eso se conserva."""
+    keep_open()
     _heard["words"] = (b"\0Reloading\0", *(unit_path(u).encode() + b"\0" for u in units))
 
 
@@ -798,8 +800,28 @@ def _connect(path: str, deadline: float) -> socket.socket:
     return s
 
 
-_live: dict = {"s": None, "serial": 0, "pid": None, "path": None}
+# systemd manda todas sus señales a quien esté en su socket privado, las pida o no, y guarda en PID 1 las que no se leen:
+# la conexión solo se conserva en el proceso que dice que va a seguir preguntando (keep_open), y no si deja de hacerlo
+REST_S = 60.0
+_live: dict = {"s": None, "serial": 0, "pid": None, "path": None, "keep": None, "used": 0.0}
 _live_lock = threading.Lock()
+
+
+def keep_open() -> None:
+    """Este proceso pregunta a systemd a menudo: su conexión comprobada se conserva de una consulta a otra. Un hijo suyo
+    lo dice por su cuenta."""
+    _live["keep"] = os.getpid()
+
+
+def rest(after: float = REST_S) -> None:
+    """Cierra la conexión conservada si hace `after` segundos que nadie pregunta por ella. Si está en uso, nada."""
+    if _live["s"] is None or not _live_lock.acquire(blocking=False):
+        return
+    try:
+        if time.monotonic() - _live["used"] >= after:
+            _drop_live()
+    finally:
+        _live_lock.release()
 
 
 def _drop_live() -> None:
@@ -822,8 +844,9 @@ def forget_connection() -> None:
 @contextlib.contextmanager
 def _session(path: str, deadline: float):
     """(socket, siguiente número de serie) para una consulta. En PRIVATE, la conexión ya comprobada de este proceso (o
-    una nueva, que se comprueba); cualquier fallo que no sea un error de systemd la cierra. Si otro hilo la está usando,
-    o en otra ruta, una conexión para esta consulta."""
+    una nueva, que se comprueba); cualquier fallo que no sea un error de systemd la cierra, y también el final de la
+    consulta si el proceso no la conserva (keep_open). Si otro hilo la está usando, o en otra ruta, una conexión para
+    esta consulta."""
     if path != PRIVATE or not _live_lock.acquire(blocking=False):
         # otra ruta, o la conexión de este proceso ocupada por otro hilo (quien decide una parada no espera a nadie):
         # una conexión para esta consulta, comprobada igual
@@ -853,6 +876,10 @@ def _session(path: str, deadline: float):
         except BaseException:
             _drop_live()
             raise
+        finally:
+            _live["used"] = time.monotonic()
+            if _live["keep"] != os.getpid():
+                _drop_live()
     finally:
         _live_lock.release()
 
