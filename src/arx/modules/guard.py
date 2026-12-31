@@ -947,9 +947,12 @@ def _pkg_file_strict(path: str) -> str:
         if (seller := snapwrote.program(path)) is not False:
             return "pending" if seller is None else "ok" if snapwrote.trusted(seller) else "no"
         pkg = provenance.package_of(path)
-        if not pkg or provenance.intact(path, pkg) is not True:
+        if not pkg:
             return "no"
-        if not provenance.signed_origin(pkg, installed_only=True)[0]:
+        same = provenance.intact(path, pkg)
+        if same is None:    # un conffile no está en md5sums: su resumen lo guarda aparte el estado de dpkg
+            same = provenance.conffile_intact(path, pkg)
+        if same is not True or not provenance.signed_origin(pkg, installed_only=True)[0]:
             return "no"
         t = trust.assess_async(pkg)
         if t.get("state") == "pending":

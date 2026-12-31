@@ -68,6 +68,10 @@ MANAGERS = frozenset(d + t for d in ("/usr/bin/", "/bin/", "/usr/sbin/", "/sbin/
     "apt", "apt-get", "aptitude", "dpkg", "dpkg-deb", "dpkg-split", "dpkg-trigger", "dpkg-preconfigure", "rpm",
     *procnames.RPM_FRONTENDS)) | {
     "/usr/lib/apt/methods/" + t for t in ("http", "https", "gpgv", "file", "store")}
+# Lo que al faltar entero avisa por encima de «bajo» y un paquete se lleva consigo al quitarse. No las piezas de PAM
+# que otras incluyen: sin ellas deja de funcionar la entrada de los demás servicios.
+GOES_WHOLE = frozenset({"systemd", "unit_files", "pam", "pam_modules", "pam_modules_local"})
+PAM_SHARED = re.compile(r"/(?:common-[^/]+|[^/]*-auth|postlogin|other|pam\.conf)$")
 _state: dict = {"data": None, "said": {}}   # `said`: lo que se acaba de contar y aún no se sabe registrado
 
 
@@ -892,12 +896,21 @@ def _note_owners(base: dict, now: float) -> None:
     d.update(own=own, own_sig=sig)
 
 
+def _as_expected(f: dict, path: str) -> bool:
+    """Que falte ese fichero, ¿es lo que hace la retirada de su paquete?"""
+    if f.get("sev") in ("info", "low"):
+        return True
+    group = (f.get("target") or {}).get("file")
+    return f.get("sev") in ("med", "high") and group in GOES_WHOLE and \
+        not (group == "pam" and PAM_SHARED.search(path))
+
+
 def _went(f: dict, gone, blocked: dict, base: dict) -> str | None:
     """Un fichero vigilado que ya no está: «ok» si era de un paquete que se acaba de quitar (y deja de vigilarse);
     «pending» mientras se quita; None si no es eso, y sigue su camino."""
     from arx.modules import baseline, burst
     path = str((f.get("target") or {}).get("path") or "")
-    if not gone or not path or path == "/etc/passwd" or f.get("sev") not in ("info", "low") or os.path.lexists(path):
+    if not gone or not path or path == "/etc/passwd" or os.path.lexists(path) or not _as_expected(f, path):
         return None
     d = _load()
     run = next((r for r in reversed(gone) if d["own"].get(path) in r["packages"]), None)

@@ -874,6 +874,29 @@ class Removed(Story):
         Path(self.conf).write_text("otro")
         self.assertEqual([f["kind"] for f in self.sweep(self.missing(self.conf))], ["integrity"])
 
+    def test_what_a_package_takes_whole_with_it(self):
+        self.remove()
+        for group, sev in (("pam", "high"), ("pam_modules", "med"), ("systemd", "med")):
+            with self.subTest(group):
+                self.base["integrity_files"][self.conf] = "h"
+                f = self.missing(self.conf, sev)
+                f["target"]["file"] = group
+                self.assertNotIn("integrity", [x["kind"] for x in self.sweep(f)])
+        self.assertEqual(self.dropped, [self.conf] * 3)
+
+    def test_what_other_services_use_or_of_another_kind_alerts(self):
+        self.remove()
+        own = pkgstory._load()["own"]
+        for name, group in (("common-auth", "pam"), ("system-auth", "pam"), ("password-auth", "pam"), ("other", "pam"),
+                            ("postlogin", "pam"), ("redis-server", "sudoers"), ("redis-server", None)):
+            with self.subTest(name, group=group):
+                path = os.path.join(self.dir, name)
+                own[path] = "redis-server"
+                f = self.missing(path, "high")
+                f["target"]["file"] = group
+                self.assertIn("integrity", [x["kind"] for x in self.sweep(f)])
+        self.assertEqual(self.dropped, [])
+
     def account(self, line="redis:x:111:112::/var/lib/redis:/usr/sbin/nologin", left=("redis",)):
         """El barrido en el que se ve que ya no está la cuenta del paquete."""
         from arx.modules import cfgsem, integrity
@@ -968,6 +991,28 @@ class Removed(Story):
 
 for _n in [n for n in dir(Story) if n.startswith("test_") and n not in Removed.__dict__]:
     setattr(Removed, _n, None)   # (solo comparte la preparación)
+
+
+class StrictFile(unittest.TestCase):
+    """`guard._pkg_file_strict`: el contenido lo prueba md5sums o, en un conffile, el estado de dpkg."""
+
+    def ask(self, intact, conffile, signed=True, state="done"):
+        from arx.modules import provenance, snapwrote, trust
+        asked = []
+        with mock.patch.object(snapwrote, "program", lambda p: False), \
+                mock.patch.object(provenance, "package_of", lambda p: "mariadb-server"), \
+                mock.patch.object(provenance, "intact", lambda p, k: intact), \
+                mock.patch.object(provenance, "conffile_intact", lambda p, k: asked.append(p) or conffile), \
+                mock.patch.object(provenance, "signed_origin", lambda p, installed_only=False: (signed, "")), \
+                mock.patch.object(trust, "assess_async", lambda p: {"state": state, "trusted": True}):
+            return guard._pkg_file_strict("/etc/mysql/debian-start"), len(asked)
+
+    def test_what_proves_the_content(self):
+        for args, want in (((True, None), ("ok", 0)), ((False, True), ("no", 0)), ((None, True), ("ok", 1)),
+                           ((None, False), ("no", 1)), ((None, None), ("no", 1)), ((None, True, False), ("no", 1)),
+                           ((None, True, True, "pending"), ("pending", 1))):
+            with self.subTest(args):
+                self.assertEqual(self.ask(*args), want)
 
 
 class AccountTool(Base):
