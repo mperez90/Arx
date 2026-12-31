@@ -1863,7 +1863,7 @@ class Watch:
         self._temp = False                        # ¿marcados los temporales? (`mark_temp`)
         self.del_fd = -1                          # 0.1.2 (H7): el grupo de borrados (FAN_REPORT_FID)
         self.deletes = Deletes()
-        self._mount_fds: dict[str, int] = {}      # punto de montaje marcado → descriptor (open_by_handle_at)
+        self._mounts: list[str] = []              # los puntos de montaje marcados (open_by_handle_at)
         self._inside: collections.OrderedDict = collections.OrderedDict()   # directorio → ¿en las raíces?
         self._dir_paths: collections.OrderedDict = collections.OrderedDict()
         self._system_hits: dict[int, collections.deque] = {}
@@ -1994,8 +1994,8 @@ class Watch:
 
     def mark_deletes(self, libc) -> None:
         """Las marcas de sistema de ficheros del grupo de borrados (las raíces de datos y las del sistema; lo de fuera se
-        descarta en `_outside` con una caché por directorio, antes de contar) y un descriptor de cada montaje para
-        resolver los directorios."""
+        descarta en `_outside` con una caché por directorio, antes de contar). De cada montaje se guarda el nombre y no
+        un descriptor: con uno abierto, su administrador no podría desmontar el disco."""
         if self.del_fd < 0:
             return
         marked = []
@@ -2006,11 +2006,7 @@ class Watch:
             if libc.fanotify_mark(self.del_fd, FAN_MARK_ADD | FAN_MARK_FILESYSTEM,
                                   FAN_DELETE | FAN_MOVED_FROM | FAN_MOVED_TO, AT_FDCWD, os.fsencode(m)) == 0:
                 marked.append(m)
-                if m not in self._mount_fds:
-                    try:
-                        self._mount_fds[m] = os.open(m, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
-                    except OSError:
-                        pass
+        self._mounts = marked
         _state["delete_marks"] = marked
 
     def dir_path(self, key: bytes) -> str | None:
@@ -2024,8 +2020,15 @@ class Watch:
             libc = self._handles = getattr(self, "_handles", None) or _libc_handles()
         except (OSError, AttributeError):
             libc = None
-        for mfd in list(self._mount_fds.values()) if libc else []:
-            fd = libc.open_by_handle_at(mfd, handle, O_PATH | os.O_CLOEXEC)
+        for mount in self._mounts if libc else []:
+            try:
+                mfd = os.open(mount, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+            except OSError:                        # desmontado
+                continue
+            try:
+                fd = libc.open_by_handle_at(mfd, handle, O_PATH | os.O_CLOEXEC)
+            finally:
+                os.close(mfd)
             if fd < 0:
                 continue
             try:
@@ -2753,12 +2756,11 @@ class Watch:
             _state["mode"] = "off" if _stop.is_set() else _state["mode"]
             fanfd.retire(self.fd)
             fanfd.release(self.fd)
-            for fd in [self.del_fd, *self._mount_fds.values()]:
-                if fd >= 0:
-                    try:
-                        os.close(fd)
-                    except OSError:
-                        pass
+            if self.del_fd >= 0:
+                try:
+                    os.close(self.del_fd)
+                except OSError:
+                    pass
 
 
 def start(wake=None, enforce=None, cfg: dict | None = None) -> str:

@@ -513,7 +513,7 @@ class RootlessEngineStore(unittest.TestCase):
     def test_the_owner_seen_goes_with_its_path(self):
         d = os.path.join(self.root, "uno")
         os.mkdir(d)
-        self.w._mount_fds = {"/": -1}
+        self.w._mounts = ["/no-existe"]
         with mock.patch.object(ransomware, "DELETE_PATHS_MAX", 2):
             for i in range(4):
                 self.w._dir_paths[b"z%d" % i] = d

@@ -224,7 +224,7 @@ class Kept(unittest.TestCase):
 class Rounds(unittest.TestCase):
     def test_one_bad_round_does_not_end_the_watch_of_writes(self):
         w = ransomware.Watch.__new__(ransomware.Watch)
-        w.fd, w.del_fd, w._mount_fds = 90, -1, {}
+        w.fd, w.del_fd = 90, -1
         rounds = [ValueError("raro"), None, None]
 
         def turn(libc, poll):
