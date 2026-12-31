@@ -507,7 +507,7 @@ def started() -> tuple[list[str] | None, list[str]]:
     import subprocess
 
     from arx import runcmd
-    from arx.modules import earlyunits, selfprotect
+    from arx.modules import custodyboot, earlyunits, selfprotect
     if not _mono("ExecMainStartTimestampMonotonic", UNIT):
         return None, []
     again = bool(selfprotect._soft_count())
@@ -530,7 +530,7 @@ def started() -> tuple[list[str] | None, list[str]]:
 
     def names(early: bool) -> set[str]:
         return {unit[:UNIT_NAME_MAX] for when, unit, e in seen
-                if e is early and when < cut and unit != UNIT and not unit.endswith(earlyunits.QUIET)}
+                if e is early and when < cut and unit not in (UNIT, custodyboot.UNIT) and not unit.endswith(earlyunits.QUIET)}
     told = names(False)
     return sorted(told)[:BEFORE_MAX], sorted(names(True) - told)[:BEFORE_MAX]
 
@@ -541,13 +541,16 @@ Description=Arx - read and close the TPM half of its authorization value, once p
 # As early as the state directory is there, before sysinit.target and the gate: what reads the index before this
 # leaves no trace in the TPM.
 DefaultDependencies=no
-After=local-fs.target var.mount var-lib.mount var-lib-arx.mount
-Before=sysinit.target arx-gate.service
+After=local-fs.target
+Before=sysinit.target arx-gate.service shutdown.target
+Conflicts=shutdown.target
 ConditionPathExists=|/dev/tpmrm0
 ConditionPathExists=|/dev/tpm0
 
 [Service]
 Type=oneshot
+# Once per start of the server: without this, whatever starts sysinit.target again would run it again.
+RemainAfterExit=yes
 ExecStart={exec_start} gate tpm-lock
 UnsetEnvironment=LD_PRELOAD LD_LIBRARY_PATH PYTHONPATH PYTHONHOME PYTHONSTARTUP
 LimitCORE=0

@@ -481,7 +481,7 @@ def bpf_pinned(root: str = "/sys/fs/bpf", limit: int = 512) -> dict[int, str]:
     """{id de programa BPF: dónde está fijado, él o su enlace}. Aquí no hace falta ningún mapa: los que Arx deja clavados
     ni se piden (el núcleo se los niega a quien no es su gate o su guardián, y lo cuenta; el de arx-tpm-lock se abre una
     sola vez, y es para el gate), y los demás, solo para leer."""
-    from arx.modules import kshield, tpmlock
+    from arx.modules import bpflsm, kshield, tpmlock
     out: dict[int, str] = {}
     seen, maps = 0, set()
     if root == os.path.dirname(kshield.PIN_DIR):
@@ -492,7 +492,7 @@ def bpf_pinned(root: str = "/sys/fs/bpf", limit: int = 512) -> dict[int, str]:
             if seen > limit:
                 return out
             path = os.path.join(base, name)
-            if path in maps:
+            if path in maps or base == bpflsm.EARLY_CUSTODY and name.startswith(bpflsm.CUSTODY_MAPS):
                 continue
             try:
                 fd = _pinned_fd(path)

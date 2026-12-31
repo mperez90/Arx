@@ -945,6 +945,26 @@ class ThePutFolders(WithKernel):
             self.book._hunt()
         self.assertEqual((self.book.absent(), self.book.moved()), ({}, {1: "/otra/a"}))
 
+    def test_what_is_mounted_is_looked_at_soon_and_not_more_than_every_ten_seconds(self):
+        self._set([ONE])
+        start, clock, turns = cb.time.monotonic(), [0.0], []
+        mounted: set = set()
+        self.patch(cb.time, "monotonic", lambda: start + clock[0])
+        self.patch(cb.Book, "_mounted_now", lambda s: clock[0] in mounted)
+        self.patch(cb.Book, "_shifted", lambda *_a: turns.append(clock[0]) or False)
+
+        def run(first, last):
+            turns.clear()
+            for n in range(first, last):
+                clock[0] = float(n)
+                self.book.poll()
+            return list(turns)
+        self.assertEqual(run(1, 60), [30.0])
+        mounted.update(map(float, range(60, 85)))
+        self.assertEqual(run(60, 120), [60.0, 70.0, 80.0, 90.0])      # the last one is seen as well
+        mounted.add(135.0)
+        self.assertEqual(run(120, 150), [120.0, 135.0])
+
     def _turn(self):
         self.book._retry_at = 0.0
         with contextlib.redirect_stdout(None):

@@ -116,7 +116,7 @@ class Run(unittest.TestCase):
 
 
 class WhatItLoads(unittest.TestCase):
-    def loaded(self, order: list, writes: tuple = ()) -> str:
+    def loaded(self, order: list, writes: tuple = (), says: bool = False) -> str:
         d = tempfile.mkdtemp(prefix="arx-step-")
         self.addCleanup(shutil.rmtree, d, True)
         pyz = os.path.join(d, "arx.pyz")
@@ -131,7 +131,7 @@ class WhatItLoads(unittest.TestCase):
         env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
         env.update(ARX_CONFIG_DIR=os.path.join(d, "c"), ARX_STATE_DIR=os.path.join(d, "s"))
         r = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=60, env=env, cwd=d)
-        self.assertEqual((r.returncode, r.stderr), (0, ""))
+        self.assertEqual((r.returncode, "" if says else r.stderr), (0, ""))
         self.assertEqual(sorted(os.listdir(d)), ["arx.pyz", *writes])      # ni escribe nada
         return r.stdout.strip()
 
@@ -141,6 +141,11 @@ class WhatItLoads(unittest.TestCase):
     def test_what_the_boot_waits_for_does_not_load_the_command_line(self):
         got = self.loaded(launch.TPM_LOCK, ("c", "s"))
         self.assertIn("'arx.modules.tpmlock'", got)
+        for m in ("cli", "accounts", "modules.selfprotect", "modules.guard"):
+            self.assertNotIn(f"'arx.{m}'", got)
+
+    def test_what_closes_custody_at_the_boot_does_not_load_the_command_line(self):
+        got = self.loaded(launch.CUSTODY_CLOSE, says=True)
         for m in ("cli", "accounts", "modules.selfprotect", "modules.guard"):
             self.assertNotIn(f"'arx.{m}'", got)
 

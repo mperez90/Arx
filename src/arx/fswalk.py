@@ -259,3 +259,11 @@ def spooled(top, spool, skip=(), unreadable: list | None = None, skip_ids=(), ma
                     unreadable.append((d, err))
     finally:
         q.close()
+
+
+def clean_path(p) -> str | None:
+    """An absolute path without repeated bars, `.` or `..`. None: it is not one."""
+    if not isinstance(p, str) or not p.startswith("/") or "\0" in p or len(p) > 4000:
+        return None
+    n = os.path.normpath(p)
+    return "/" + n.lstrip("/")

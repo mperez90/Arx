@@ -20,7 +20,7 @@ from unittest import mock  # noqa: E402
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
 from arx import config  # noqa: E402
-from arx.modules import dnsearly, gate, guard, response, safepath, selfprotect, service, tpmlock  # noqa: E402
+from arx.modules import custodyboot, dnsearly, gate, guard, response, safepath, selfprotect, service, tpmlock  # noqa: E402
 
 EXE = "/usr/bin/env python3 -I -S /usr/lib/arx/arx.pyz"
 MAIN = {"UNIT_PATH": "arx.service", "EARLY_UNIT_PATH": "arx-firewall.service", "DOWN_UNIT_PATH": "arx-down.service",
@@ -49,6 +49,7 @@ class Units(unittest.TestCase):
                   mock.patch.object(gate, "UNIT_PATH", os.path.join(self.u, "arx-gate.service")),
                   mock.patch.object(dnsearly, "UNIT_PATH", os.path.join(self.u, "arx-dnsearly.service")),
                   mock.patch.object(tpmlock, "UNIT_PATH", os.path.join(self.u, "arx-tpm-lock.service")),
+                  mock.patch.object(custodyboot, "UNIT_PATH", os.path.join(self.u, custodyboot.UNIT)),
                   mock.patch.object(service, "_systemd_available", lambda: True), mock.patch.object(service, "_is_root", lambda: True),
                   mock.patch.object(service, "_default_exec", lambda: EXE),
                   mock.patch.object(service, "systemctl", self.systemctl)):
@@ -264,16 +265,20 @@ class Orders(Units):
         self.assertFalse(os.path.exists(service.TXWATCH_TIMER_PATH))
         self.assertTrue([f for f in service.self_check(dropin_dirs=()) if service.TXWATCH_TIMER_PATH in f["detail"]])
 
-    EARLY = ("enable", "arx-tpm-lock.service")
+    EARLY = ("arx-tpm-lock.service", "arx-early-custody.service")
 
     def without_the_early_read(self):
-        os.unlink(tpmlock.UNIT_PATH)
-        config.write_json(config.state_dir() / "self.json", {p: s for p, s in self.seals().items() if p != tpmlock.UNIT_PATH})
+        early = (tpmlock.UNIT_PATH, custodyboot.UNIT_PATH)
+        for path in early:
+            os.unlink(path)
+        config.write_json(config.state_dir() / "self.json", {p: s for p, s in self.seals().items() if p not in early})
 
     def whole(self):
-        self.assertEqual(self.read(tpmlock.UNIT_PATH).decode(), self.texts[tpmlock.UNIT_PATH])
-        self.assertEqual(self.seals()[tpmlock.UNIT_PATH], sha(self.texts[tpmlock.UNIT_PATH]))
-        self.assertIn(self.EARLY, self.ctl)
+        for path in (tpmlock.UNIT_PATH, custodyboot.UNIT_PATH):
+            self.assertEqual(self.read(path).decode(), self.texts[path])
+            self.assertEqual(self.seals()[path], sha(self.texts[path]))
+        for unit in self.EARLY:
+            self.assertTrue(any(c[0] == "enable" and unit in c for c in self.ctl), (unit, self.ctl))
         self.assertFalse(os.path.exists(config.state_dir() / service.UNITS_OWED))
 
     def test_an_update_brings_the_early_read_of_the_gate_enabled(self):
@@ -329,7 +334,7 @@ class Orders(Units):
         self.whole()
 
     def test_the_gate_and_the_dns_watch_say_so_too(self):
-        for mod in (gate, dnsearly, tpmlock):
+        for mod in (gate, dnsearly, tpmlock, custodyboot):
             with self.full(), mock.patch.object(service, "_seal_extra") as seal:
                 self.assertFalse(mod.install_unit("/usr/bin/otro"))
             self.assertFalse(seal.called)

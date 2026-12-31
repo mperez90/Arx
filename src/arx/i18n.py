@@ -8,6 +8,7 @@ a un atacante leer atributos de los argumentos (`{x.__class__}`). Los datos van 
 """
 from __future__ import annotations
 
+import contextlib
 import os
 
 SUPPORTED = ("en", "es")
@@ -41,6 +42,20 @@ def set_lang(value: str | None) -> None:
     """Fija el idioma de este proceso (None: volver a resolverlo). Lo usa `arx setup`."""
     global _lang
     _lang = value
+
+
+def set_from_disk() -> None:
+    """For a process that runs while the server starts: the language of config.json as it is, without asking the gate."""
+    from arx import config
+
+    global _lang
+    _lang = "en"
+    disk = None
+    if not os.environ.get("ARX_LANG"):
+        with contextlib.suppress(Exception, SystemExit):
+            disk = config.load_config_disk().get("lang")
+    value = os.environ.get("ARX_LANG") or disk or os.environ.get("LC_ALL") or os.environ.get("LANG") or ""
+    _lang = "es" if str(value).lower().startswith("es") else "en"
 
 
 def N_(text: str) -> str:

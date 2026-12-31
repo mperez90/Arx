@@ -157,7 +157,7 @@ def ask(unit: str, path: str = GATE_SOCK, timeout: float = REPLY_S) -> dict | No
 
 def closed() -> bool:
     """Is the kernel keeping a folder closed, whether or not the gate answers?"""
-    return bool(glob.glob("/sys/fs/bpf/arx-sec-*/cu_*"))
+    return bool(glob.glob("/sys/fs/bpf/arx-sec-*/cu_*") or glob.glob("/sys/fs/bpf/arx-early-custody/cu_*"))
 
 
 def _most(unit: str) -> float:

@@ -2080,6 +2080,17 @@ def check_dnf5(c: dict) -> dict:
     return _check("dnf5", OK, tr("dnf5 asks Arx before it installs an Arx package"))
 
 
+def _custody_unit() -> dict | None:
+    from arx.modules import custodyboot, service
+    if not service._systemd_available():
+        return None
+    enabled = service.systemctl("is-enabled", custodyboot.UNIT, capture_output=True, text=True, check=False)
+    if str(getattr(enabled, "stdout", "") or "").strip() not in ("enabled", "static"):
+        return _check("custody", WARN, tr("{u} is not enabled: at the next start what is in custody is closed later, when the "
+                                          "gate starts", u=custodyboot.UNIT), f"sudo systemctl enable {custodyboot.UNIT}")
+    return None
+
+
 def check_custody(c: dict) -> dict:
     """What is in custody is closed since this start, in its place and on an encrypted disk."""
     from arx.modules import custody, custody_cli, selfprotect
@@ -2105,6 +2116,8 @@ def check_custody(c: dict) -> dict:
                                               why=printable(str(x["absent"]))), "sudo arx custody status")
     if left is not None:
         return left
+    if (late := _custody_unit()) is not None:
+        return late
     for x in roots:
         if x.get("note"):
             return _check("custody", WARN, printable(str(x["note"])), "sudo arx custody status")

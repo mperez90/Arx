@@ -1148,6 +1148,7 @@ sudo arx service uninstall
 | `arx.service` | the guardian (`arx guard`), hardened, restarted on failure |
 | `arx-firewall.service` | puts Arx's containment back in the kernel early at boot |
 | `arx-dnsearly.service` | listens to the DNS answers this host receives from boot, before the network comes up, for the guardian |
+| `arx-early-custody.service` | with something in custody, closes it again at boot before the services of the server start; with nothing in custody it does not run |
 | `arx-down.service` | reports Arx's real restart state when it fails; if the alert has to wait for the gate or the network, it is tried again for up to 30 minutes, and after that the guardian sends it when it is back; it ends at once if you stop Arx |
 | `arx-revive.timer` | every 15 minutes, starts Arx again if it is down after a failure |
 | `arx-maintenance.slice` | apt and dpkg checks run here, outside the guardian's memory |
@@ -5225,7 +5226,8 @@ the forced command of `arx remote`. `service stopped`, `service down`, `service 
 `service refresh-maintenance` are run by the systemd units and the package upgrade. `gate relay` is started by the
 guardian during a package upgrade: it keeps the gate's protection in the kernel and hands it to the new gate. `gate
 tpm-lock` is started by arx-tpm-lock.service early in the boot: it reads the TPM half of the authorization value once
-and closes it. Not for manual use.
+and closes it. `gate custody-close` is started by arx-early-custody.service: it closes what is in custody before the
+services of the server start. Not for manual use.
 
 **Telegram commands** (section 9.7; `<code>` = 6-digit one-time code; with Arx accounts, what loosens is a request confirmed from somewhere else):
 

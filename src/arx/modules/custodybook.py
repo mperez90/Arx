@@ -19,6 +19,7 @@ import contextlib
 import errno
 import os
 import re
+import select
 import stat
 import struct
 import sys
@@ -67,6 +68,7 @@ SWEEP_TURNS = 20
 IS_BTRFS = 1                       # en el sitio de la generación, con el inodo a 0
 HOLDS, AROUND = 1 << 63, 1 << 62   # en el inodo
 WHOLE_DISK = 1                     # en una clave de `readers`: el número es el del disco, y no el de una carpeta
+NAME_BIT = 1 << 31                 # in the disk of a key of `roots`: its name (`name_of`), and not its number
 MAX_SUBVOLS = 256                  # los que puede tener dentro una carpeta
 
 HOOKS = ("task_alloc", "file_open", "file_receive", "inode_unlink", "inode_rmdir", "inode_rename", "inode_link",
@@ -86,7 +88,7 @@ IOC_DESTROY, IOC_DESTROY_ID = 0x4000940F, 0x4000943F               # quitarlo de
 # PID 1, y desde cuándo están puestas las listas
 STATE = struct.Struct("<8Q")
 ROOT_KEY, ROOM_VAL, READER_KEY = struct.Struct("<QII"), struct.Struct("<II"), struct.Struct("<QII")
-MAPS = {"state": (b.BPF_MAP_TYPE_ARRAY, 4, STATE.size, 1), "roots": (b.BPF_MAP_TYPE_HASH, ROOT_KEY.size, 4, MAX_ROOTS * 4),
+MAPS = {"state": (b.BPF_MAP_TYPE_ARRAY, 4, STATE.size, 1), "roots": (b.BPF_MAP_TYPE_HASH, ROOT_KEY.size, 4, MAX_ROOTS * 8),
         "rooms": (b.BPF_MAP_TYPE_HASH, 8, ROOM_VAL.size, MAX_ROOMS), "readers": (b.BPF_MAP_TYPE_HASH, READER_KEY.size, 4,
                                                                                 MAX_READERS),
         "marks": (b.BPF_MAP_TYPE_TASK_STORAGE, 4, 8, 0),
@@ -95,7 +97,7 @@ MAPS = {"state": (b.BPF_MAP_TYPE_ARRAY, 4, STATE.size, 1), "roots": (b.BPF_MAP_T
 # la pila de los programas; de -88 a -40 y -16 son de _sec_tail
 K32, MYCG, MYROOT, MYTMP, ROOT_A, DEPTH_A, ROOT_B, DEPTH_B = -96, -104, -112, -120, -128, -136, -144, -152
 S_ROOMS, S_INO, S_DEV, S_READERS, S_NS, S_INIT, T_CG = -160, -168, -176, -184, -192, -200, -208
-RK, RDK, TMP, CUR = -224, -240, -248, -256
+RK, RDK, TMP, CUR, DSK = -224, -240, -248, -256, -264       # DSK: the number of the disk, and its name
 SLOTS = (MYCG, MYROOT, MYTMP, ROOT_A, DEPTH_A, ROOT_B, DEPTH_B, T_CG, TMP, CUR)
 
 
@@ -122,7 +124,7 @@ def _event_in_mode() -> bool:
 
 def offsets(btf: b.BTF) -> dict:
     """Los desplazamientos y los ganchos. Lo que este núcleo no tenga, en `missing`."""
-    from arx.modules import kbrake, kshield
+    from arx.modules import kbrake
     m = btf.member
     out = {"f_inode": m("file", "f_inode"), "f_mode": m("file", "f_mode"), "i_mode": m("inode", "i_mode"),
            "i_ino": m("inode", "i_ino"), "i_gen": m("inode", "i_generation"), "i_sb": m("inode", "i_sb"),
@@ -130,7 +132,7 @@ def offsets(btf: b.BTF) -> dict:
            "s_dev": m("super_block", "s_dev"), "s_magic": m("super_block", "s_magic"),
            "d_inode": m("dentry", "d_inode"), "d_parent": m("dentry", "d_parent"), "d_sb": m("dentry", "d_sb"),
            "p_dentry": m("path", "dentry"), "nsproxy": m("task_struct", "nsproxy"), "mnt_ns": m("nsproxy", "mnt_ns"),
-           "mntns_inum": kshield._mntns_inum(btf), "t_flags": m("task_struct", "flags"),
+           "mntns_inum": b.mntns_inum(btf), "t_flags": m("task_struct", "flags"),
            "group_leader": m("task_struct", "group_leader"), "f_flags": m("file", "f_flags"), "event_in_mode": _event_in_mode(),
            "cgroups": m("task_struct", "cgroups"), "dfl_cgrp": m("css_set", "dfl_cgrp"), "cg_kn": m("cgroup", "kn"),
            "kn_id": m("kernfs_node", "id"), "sk_cgrp": m("sock", "sk_cgrp_data"), "sock_sk": m("socket", "sk")}
@@ -143,6 +145,7 @@ def offsets(btf: b.BTF) -> dict:
     out["hooks"] = {h: btf.find(btf.KIND_FUNC, "bpf_lsm_" + h) for h in (*HOOKS, ENTER_HOOK)}
     out["missing"] = [k for k, v in out.items() if v is None] + [h for h, v in out["hooks"].items() if v is None]
     out["hooks"].update({h: btf.find(btf.KIND_FUNC, "bpf_lsm_" + h) for h in DISK_HOOKS})
+    out["s_uuid"] = m("super_block", "s_uuid")
     return out
 
 
@@ -179,11 +182,30 @@ def _bit(value: int, bloom: int, no: str) -> list:
             ("jeq_imm", 3, 0, no)]
 
 
-def _near(off: dict, dentry: int, no: str) -> list:
-    """Deja el disco de la entrada en la clave de `roots`; a `no`, si en él no hay ninguna carpeta. Gasta r1-r4."""
-    return [b.ldx_dw(1, dentry, off["d_sb"]), ("jeq_imm", 1, 0, no), b.ldx_w(1, 1, off["s_dev"]),
-            b.stx_w(10, 1, RK + 8), b.st_w(10, RK + 12, 0),
-            b.mov_reg(2, 1), b.rsh_imm(2, 20), b.add_reg(2, 1), *_bit(2, S_DEV, no)]
+def _near(off: dict, dentry: int, no: str, tag: str) -> list:
+    """The disk of the entry in the key of `roots` (its number) and in DSK (its number and its name, `name_of`). To `no`, if
+    there is no folder on it by either. Uses r1-r4."""
+    named = off.get("s_uuid")
+    out = [b.ldx_dw(1, dentry, off["d_sb"]), ("jeq_imm", 1, 0, no)]
+    if named is not None:
+        out += [b.ldx_dw(2, 1, named), b.ldx_dw(3, 1, named + 8), b.insn(0xAF, 2, 3), b.mov_reg(3, 2), b.rsh_imm(3, 32),
+                b.insn(0xAF, 2, 3), b.insn(0x44, 2, 0, 0, NAME_BIT - (1 << 32)), b.stx_w(10, 2, DSK + 4)]     # xor, or32
+    out += [b.ldx_w(1, 1, off["s_dev"]), b.stx_w(10, 1, DSK), b.stx_w(10, 1, RK + 8), b.st_w(10, RK + 12, 0),
+            b.mov_reg(2, 1), b.rsh_imm(2, 20), b.add_reg(2, 1), *_bit(2, S_DEV, no if named is None else f"{tag}_named")]
+    if named is not None:
+        out += [("ja", f"{tag}_near"), f"{tag}_named", b.ldx_w(1, 10, DSK + 4),
+                b.mov_reg(2, 1), b.rsh_imm(2, 20), b.add_reg(2, 1), *_bit(2, S_DEV, no), f"{tag}_near"]
+    return out
+
+
+def _find(off: dict, m: dict, hit: str) -> list:
+    """To `hit`, with its entry in r0, if the key of `roots` is there with the number of the disk or with its name. After
+    `_near`. Uses r0-r5."""
+    out = [*_lookup(m["roots"], RK), ("jne_imm", 0, 0, hit)]
+    if off.get("s_uuid") is not None:
+        out += [b.ldx_w(1, 10, DSK + 4), b.stx_w(10, 1, RK + 8), *_lookup(m["roots"], RK),
+                b.ldx_w(1, 10, DSK), b.stx_w(10, 1, RK + 8), ("jne_imm", 0, 0, hit)]
+    return out
 
 
 def _walk(off: dict, m: dict, root: int, depth: int, tag: str) -> list:
@@ -191,10 +213,10 @@ def _walk(off: dict, m: dict, root: int, depth: int, tag: str) -> list:
     [r10+depth] a cuántos niveles está. Gasta r0-r5, r7, r8 y r9.
     El nivel pasa por bpf_probe_read_kernel: así el verificador no lo sigue como un número distinto en cada vuelta."""
     loop, up, done, hit = f"{tag}_loop", f"{tag}_up", f"{tag}_done", f"{tag}_hit"
-    return [("jeq_imm", 8, 0, done), *_near(off, 8, done), b.mov_imm(9, 0),
+    return [("jeq_imm", 8, 0, done), *_near(off, 8, done, tag), b.mov_imm(9, 0),
             loop, b.ldx_dw(1, 8, off["d_inode"]), ("jeq_imm", 1, 0, up),          # aún sin inodo: lo que se va a crear
             b.ldx_dw(2, 1, off["i_ino"]), b.stx_dw(10, 2, RK), *_bit(2, S_INO, up),
-            b.ldx_w(1, 1, off["i_gen"]), b.stx_w(10, 1, RK + 12), *_lookup(m["roots"], RK), ("jne_imm", 0, 0, hit),
+            b.ldx_w(1, 1, off["i_gen"]), b.stx_w(10, 1, RK + 12), *_find(off, m, hit),
             up, b.ldx_dw(1, 8, off["d_parent"]), ("jeq_imm", 1, 0, done), ("jeq_reg", 1, 8, done),
             b.mov_reg(8, 1), b.add_imm(9, 1), ("jgt_imm", 9, LOOP - 1, done), ("ja", loop),
             hit, b.ldx_w(1, 0, 0), b.stx_dw(10, 1, root), b.stx_dw(10, 9, depth),
@@ -331,7 +353,7 @@ def open_program(off: dict, m: dict, receive: bool = False) -> bytes:
         *room,
         # una entrada suelta (abierta por su identificador, no por su nombre) en un disco con carpetas: no se sabe de cuál es
         "loose", *file, *dentry, b.ldx_dw(1, 8, off["d_parent"]), ("jne_reg", 1, 8, "allow"),
-        *_near(off, 8, "allow"), b.st_dw(10, RK, 0), *_lookup(m["roots"], RK), ("jeq_imm", 0, 0, "allow"),
+        *_near(off, 8, "allow", "l"), b.st_dw(10, RK, 0), *_find(off, m, "loose_in"), ("ja", "allow"), "loose_in",
         b.call(b.HELPER_CURRENT_TASK_BTF), b.ldx_w(1, 0, off["t_flags"]), b.and_imm(1, PF_KTHREAD),
         ("jeq_imm", 1, 0, "no_read"), ("ja", "allow"),
         "in", *_whoami(m), *_mine(ROOT_A, "allow"), *event,
@@ -407,9 +429,9 @@ def _keeps_subvolumes(off: dict, m: dict, old: int, new: int) -> list:
     for at in (old, new):
         skip = f"stays_{at}"
         out += [b.ldx_dw(8, 6, at), ("jeq_imm", 8, 0, skip), b.ldx_dw(7, 8, off["d_inode"]), ("jeq_imm", 7, 0, skip),
-                b.ldx_dw(1, 7, off["i_ino"]), ("jne_imm", 1, btrfstree.ROOT_INO, skip), *_near(off, 8, skip),
+                b.ldx_dw(1, 7, off["i_ino"]), ("jne_imm", 1, btrfstree.ROOT_INO, skip), *_near(off, 8, skip, skip),
                 b.ldx_w(1, 7, off["i_gen"]), b.stx_w(10, 1, RK + 12), b.ld_imm64(1, btrfstree.ROOT_INO | AROUND),
-                b.stx_dw(10, 1, RK), *_lookup(m["roots"], RK), ("jne_imm", 0, 0, "no"), skip]
+                b.stx_dw(10, 1, RK), *_find(off, m, "no"), skip]
     return [*out, "stays"]
 
 
@@ -422,15 +444,15 @@ def disk_program(off: dict, m: dict) -> bytes:
         b.ldx_dw(2, 1, 8), b.and_imm(2, 0xFF00), ("jne_imm", 2, IOC_BTRFS, "allow"),
         *_begin(m), *order, *(("jeq32_imm", 2, c, "disk") for c in (IOC_TREE, IOC_SEND, IOC_DESTROY_ID)),
         *(("jeq32_imm", 2, c, "folder") for c in (*IOC_MAKE, IOC_DESTROY)), ("ja", "allow"),
-        "disk", *here, *_near(off, 8, "allow"), b.st_dw(10, RK, 0), b.st_w(10, RK + 12, IS_BTRFS),
-        *_lookup(m["roots"], RK), ("jeq_imm", 0, 0, "allow"),
+        "disk", *here, *_near(off, 8, "allow", "d"), b.st_dw(10, RK, 0), b.st_w(10, RK + 12, IS_BTRFS),
+        *_find(off, m, "disk_in"), ("ja", "allow"), "disk_in",
         *_gate(off, m, "allow", "other"), "other", *_whoami(m), b.ldx_dw(1, 10, MYCG), ("jne_imm", 1, 0, "leave"),
         *order, ("jeq32_imm", 2, IOC_DESTROY_ID, "no"), *_reader(m, "allow", "no_read", disk=True), ("ja", "no_read"),
         "folder", *here, *_walk(off, m, ROOT_A, DEPTH_A, "a"), b.ldx_dw(1, 10, ROOT_A), ("jne_imm", 1, 0, "no"),
         *order, ("jne32_imm", 2, IOC_DESTROY, "out"), *here, b.ldx_dw(7, 8, off["d_inode"]), ("jeq_imm", 7, 0, "out"),
-        *_near(off, 8, "out"), b.ldx_w(1, 7, off["i_gen"]), b.stx_w(10, 1, RK + 12),
+        *_near(off, 8, "out", "f"), b.ldx_w(1, 7, off["i_gen"]), b.stx_w(10, 1, RK + 12),
         b.ldx_dw(1, 7, off["i_ino"]), b.ld_imm64(2, HOLDS), b.or_reg(1, 2), b.stx_dw(10, 1, RK),
-        *_lookup(m["roots"], RK), ("jne_imm", 0, 0, "no"),
+        *_find(off, m, "no"),
         "out", *_outside(m),
         *_end(m, _deny(m, b.mov_imm(7, READ_MARK), "no_read", None), _deny(m, b.mov_imm(7, NAMES_MARK), "no"), _leave(m))])
 
@@ -683,6 +705,19 @@ def _disk_id(dev: int) -> str:
             return next((row[13:].strip() for row in f if row.startswith("E:ID_FS_UUID=")), "")
     except OSError:
         return ""
+
+
+def name_of(uuid: str) -> int | None:
+    """The disk with that UUID in a key of `roots` in place of its number, which can change each time it is mounted: the four
+    words of super_block.s_uuid together, with the bit that no number has. None: the text is not a whole UUID, or is zero."""
+    try:
+        raw = bytes.fromhex(uuid.replace("-", ""))
+    except ValueError:
+        return None
+    if len(raw) != 16 or not any(raw):
+        return None
+    one, two, three, four = struct.unpack("<4I", raw)
+    return one ^ two ^ three ^ four | NAME_BIT
 
 
 def _btrfs_id(dev: int) -> str:
@@ -1216,8 +1251,31 @@ def carry(old: str | None, new: str | None) -> None:
         else:
             os.unlink(os.path.join(old, n))
     from arx.modules import selfprotect
-    if names and not selfprotect._set_occupied(old):
+    if names and old != b.EARLY_CUSTODY and not selfprotect._set_occupied(old):
         b.discard_set(old)
+
+
+def _open_all(fd: int) -> None:
+    """Nothing in the map of folders: the programs that use it refuse nothing from this moment. The kernel takes its time
+    to remove them, and who waits for them to go looks at what is pinned (custodyready.closed)."""
+    with contextlib.suppress(OSError):
+        for k in b.map_items(fd, ROOT_KEY.size, 4, MAPS["roots"][3], whole=True):
+            b.map_delete(fd, k)
+
+
+def let_early_go() -> None:
+    """What custodyboot closed is open again."""
+    if (path := b.early_custody()) is None:
+        return
+    fd = None
+    with contextlib.suppress(OSError):
+        fd = b.obj_get(os.path.join(path, PIN_MAP + "roots"))
+    if fd is not None:
+        try:
+            _open_all(fd)
+        finally:
+            b.close_fds([fd])
+    b.drop_early_custody()
 
 
 # ── el libro ─────────────────────────────────────────────────────────────────
@@ -1228,6 +1286,8 @@ class Book:
     Orden de los cerrojos: Desk.lock (el state_lock del Keeper) → _sweeping → _lock → Keeper._hold_lock → Keeper.lock. Lo que
     se llama desde dentro de Keeper.creating() (own_fds) no toma ninguno de aquí."""
     RETRY_S = 30.0                     # cada cuánto se vuelve a buscar lo que no estaba
+    MOUNT_GAP_S = 10.0                 # lo que hay entre dos vueltas, como mínimo, por mucho que se monte: lo que llega con su
+                                       # disco ya lo cierra el núcleo por el nombre del disco
     WAIT_S = 15.0                      # lo que más espera su hilo entre dos vueltas
     PROBE_S = 5.0                      # lo que se espera a la lectura de prueba de una carpeta
     HUNT_AGAIN_S, HUNT_MAX_S = 3600.0, 86400.0           # cuándo se repite la búsqueda por el disco: cada vez el doble
@@ -1258,8 +1318,13 @@ class Book:
         self._tmp: dict[int, list[int]] = {}           # temporal → sus carpetas abiertas: mientras, su inodo no se reutiliza
         self._ok = self._bad = None
         self._retry_at = 0.0
+        self._turn, self._came = float("-inf"), False  # when the last turn was, and whether something was mounted since
         self._looked: str | None = None
         self._again: float | None = None               # cuándo se repite lo que falló al recoger lo del gate anterior
+        self._names: dict[int, int] = {}               # disk number → its name (`name_of`)
+        self._recalled: dict[bytes, int] = {}          # the named keys of the last start, until they are in the kernel
+        self._named: tuple[tuple[int, int, int, int], ...] = ()      # the ones in the kernel now, for the next start
+        self._mounts_fd = -1                           # /proc/self/mountinfo, that says when it changes
         self._settle_at = 0.0                          # y cuándo se vuelve a fijar todo en el conjunto de ahora, si falló
         self._signed = True
         self._forget()
@@ -1282,7 +1347,6 @@ class Book:
 
     def _recover(self) -> None:
         """Lo que dejó fijado el gate anterior, que sigue decidiendo. No lanza: lo que falle se repite en `_follow`."""
-        from arx.modules import kshield
         path = self._looked = self._path()
         if not path:
             return
@@ -1302,6 +1366,7 @@ class Book:
                     links[hook] = b.obj_get(os.path.join(path, PIN + hook))
                 except OSError as e:
                     vitals.swallowed("custodybook.recover", e)
+        from arx.modules import kshield
         try:
             for name, (kind, ks, vs, n) in MAPS.items():
                 fd = maps[name] = b.obj_get(os.path.join(path, PIN_MAP + name))
@@ -1331,7 +1396,6 @@ class Book:
     def _gather(self) -> None:
         """Al conjunto de ahora, lo que quedó en los que ya no son de nadie. Se empieza por el último: lo que otro repita se
         quita. Uno que no se deja leer no impide los demás."""
-        from arx.modules import selfprotect
         path = self._path()
         try:
             others = [p for p in reversed(b.secret_sets()) if p != path]
@@ -1339,9 +1403,16 @@ class Book:
             vitals.swallowed("custodybook.gather", e)
             self._again = time.monotonic() + self.RETRY_S
             return
+        if (early := b.early_custody()) not in (None, path):        # what was closed before this gate started: the last to repeat it
+            others.append(early)
+        if others:
+            from arx.modules import selfprotect
         for other in others:
             try:
-                if any(n.startswith(PIN) for n in os.listdir(other)) and not selfprotect._set_occupied(other):
+                if other == early:
+                    carry(other, path)
+                    b.drop_early_custody()
+                elif any(n.startswith(PIN) for n in os.listdir(other)) and not selfprotect._set_occupied(other):
                     carry(other, path)
             except FileNotFoundError:
                 continue
@@ -1594,6 +1665,10 @@ class Book:
         b.map_update(self.maps["state"], b"\0" * 4, STATE.pack(*now))
 
     def _keys(self) -> dict[bytes, int]:
+        """The ones by the number of their disk: the named ones are the same folders again."""
+        return {k: v for k, v in self._all_keys().items() if not ROOT_KEY.unpack(k)[1] & NAME_BIT}
+
+    def _all_keys(self) -> dict[bytes, int]:
         return {k: struct.unpack("<I", v)[0] for k, v in
                 b.map_items(self.maps["roots"], ROOT_KEY.size, 4, MAPS["roots"][3], whole=True).items()}
 
@@ -1603,11 +1678,14 @@ class Book:
         return {struct.unpack("<Q", k)[0]: ROOM_VAL.unpack(v) for k, v in
                 b.map_items(self.maps["rooms"], 8, ROOM_VAL.size, MAX_ROOMS, whole=True).items()}
 
-    def _put_keys(self, want: dict[bytes, int]) -> None:
-        """`roots` y sus filtros. Primero los filtros con lo de antes y lo nuevo: en ningún momento se ve menos que uno u otro."""
-        have = self._keys()
+    def _put_keys(self, want: dict[bytes, int], ids: set[int] | None = None, sure: bool = False) -> None:
+        """`roots` y sus filtros. Primero los filtros con lo de antes y lo nuevo: en ningún momento se ve menos que uno u otro.
+        The folders go in again with the name of their disk, so that they are closed from the moment it is mounted, with
+        whatever number. `ids` and `sure`, as in `_put`: which named ones stay of those that are not in `want`; None, all."""
+        have = self._all_keys()
         for k in list(want):
             want[ROOT_KEY.pack(0, ROOT_KEY.unpack(k)[1], 0)] = 0       # en ese disco hay algo
+        want.update(self._with_name(want, {**self._recalled, **have}, ids, sure))
         inos, devs = _bits([*have, *want])
         self._set_state(inos=inos, devs=devs)
         for k, v in want.items():
@@ -1619,6 +1697,42 @@ class Book:
         if gone:
             inos, devs = _bits(want)
             self._set_state(inos=inos, devs=devs)
+        self._recalled = {}
+        named = tuple(sorted((*ROOT_KEY.unpack(k), v) for k, v in want.items() if ROOT_KEY.unpack(k)[1] & NAME_BIT))
+        if named != self._named:
+            self._named = named
+
+    def _with_name(self, want: dict[bytes, int], have: dict[bytes, int], ids: set[int] | None, sure: bool) -> dict[bytes, int]:
+        """The named keys: the ones of the folders of `want`, and of those in `have` the ones of a folder that stays."""
+        out: dict[bytes, int] = {}
+        disks = {ROOT_KEY.unpack(k)[1] for k, v in want.items() if v and not v & TMP_BIT}
+        for k, v in want.items():
+            ino, dev, gen = ROOT_KEY.unpack(k)
+            if dev in disks and dev in self._names and not v & TMP_BIT:
+                out[ROOT_KEY.pack(ino, self._names[dev], gen)] = v
+        old = {k: v for k, v in have.items() if ROOT_KEY.unpack(k)[1] & NAME_BIT and k not in out}
+        out.update({k: v for k, v in old.items() if v and (ids is None or v in ids)})
+        seen = {self._names[d] for d in disks if d in self._names} if sure else set()       # with all its marks above
+        there = {ROOT_KEY.unpack(k)[1] for k, v in out.items() if v} - seen
+        out.update({k: 0 for k, v in old.items() if not v and ROOT_KEY.unpack(k)[1] in there})
+        return out
+
+    def recall(self, keys) -> None:
+        """The named keys of the last start (`named`), for the folders whose disk is not mounted yet: they go in with the next
+        `set_roots`, only for the folders that it has. ValueError, if they are not such keys."""
+        got = {}
+        for ino, name, gen, i in keys:
+            if not (name & NAME_BIT and 0 <= i < TMP_BIT):
+                raise ValueError("custody keys")
+            got[ROOT_KEY.pack(ino, name, gen)] = i
+        if len(got) > MAX_ROOTS * 4:
+            raise ValueError("custody keys")
+        with self._lock:
+            self._recalled = got
+
+    def named(self) -> tuple[tuple[int, int, int, int], ...]:
+        """(inode, name of the disk, generation, folder) of what is closed by the name of its disk. Another tuple, if it changes."""
+        return self._named
 
     # ── las carpetas ──────────────────────────────────────────────────────
     @staticmethod
@@ -1724,6 +1838,7 @@ class Book:
                 return
             self._refused = {}
             self._trees = {}                           # somebody asks for it: everything is read again
+            self._mounted_now()                        # from here on, whatever is mounted is seen
             self._apply(roots)
 
     def _pinned(self) -> bool:
@@ -1785,7 +1900,9 @@ class Book:
                 for tree in trees.values():
                     want = {**tree.marks, **want}
                 want = {**disks_of, **want}
-                if found or self.maps:
+                self._names.update({ROOT_KEY.unpack(key)[1]: name for i, (_fd, key, _r) in found.items()
+                                    if (name := name_of(disks[i])) is not None})
+                if found or self.maps or self._recalled:
                     why = self._put(want, {r.id for r in roots}, not unread and len(found) == len(roots),
                                     lambda have: reused | self._moved_disk(have, found, disks),
                                     [(key, i) for i, tree in sorted(trees.items()) for key in tree.inside.values()])
@@ -1816,8 +1933,10 @@ class Book:
             self._tell({i: text for i, text in self._unlisted().items() if i not in away})
             self._lost = {i: self._lost.get(i, (0.0, self.HUNT_AGAIN_S)) for i in lost}
             for i in lost:
-                away[i] = self._where_is(self.roots[i], self._kept(self.roots[i], known.get(i, ())), bool(self._lost[i][0])) or away[i]
-            self._away, self._retry_at = away, time.monotonic() + self.RETRY_S
+                kept = self._kept(self.roots[i], known.get(i, ())) or self._kept_by_name(self.roots[i])
+                away[i] = self._where_is(self.roots[i], kept, bool(self._lost[i][0])) or away[i]
+            self._away, self._turn = away, time.monotonic()
+            self._retry_at = self._turn + self.RETRY_S
             self._view = away, {r.id: self._at[r.id] for r in roots
                                 if r.id not in away and self._at[r.id] != r.path}, notes
         finally:
@@ -1872,6 +1991,10 @@ class Book:
                     return True
         return False
 
+    def _kept_by_name(self, r: Root) -> bool:
+        name = name_of(r.fs)
+        return name is not None and any((ino, disk, i) == (r.ino, name, r.id) for ino, disk, _gen, i in self._named)
+
     @staticmethod
     def _where_is(r: Root, kept: bool, searched: bool) -> str:
         """Lo que se sabe de una que no está en su ruta. `kept`: su clave sigue en el núcleo, y esté donde esté está cerrada."""
@@ -1915,7 +2038,7 @@ class Book:
     def _fitting(self, inside: list[tuple[bytes, int]], base: dict[bytes, int]) -> dict[bytes, int]:
         """The keys of the subvolumes inside that fit next to `base`, the ones that are put anyway: half of the map is for the
         folders of the rooms, and the whole of it has to hold what is there now too, that is removed after."""
-        size, now, base = MAPS["roots"][3], self._keys(), dict(base)
+        size, now, base = MAPS["roots"][3] // 2, self._keys(), dict(base)       # the other half, for the named ones
         for k in [*base, *(k for k, _i in inside)]:
             base.setdefault(ROOT_KEY.pack(0, ROOT_KEY.unpack(k)[1], 0), 0)
         half, free = size // 2 - sum(not v & TMP_BIT for v in base.values()), size - len({*base, *now})
@@ -1954,7 +2077,7 @@ class Book:
             want = {k: v for k, v in want.items() if v or ROOT_KEY.unpack(k)[1] in disks}
             for _ in range(2):                         # the second one, in the room that the removed ones leave
                 fit = self._fitting(inside, want) if inside else {}
-                self._put_keys({**fit, **want})
+                self._put_keys({**fit, **want}, ids, sure)
                 if all(k in fit for k, _i in inside):
                     break
             fresh = self._fresh
@@ -2129,7 +2252,7 @@ class Book:
     def _guard_disks(self, renew: bool) -> str | None:
         """El programa que mira las órdenes de un btrfs, solo mientras hay algo suyo en custodia. `renew`: los que hubiera son de
         otro gate. El motivo, si no se pudo poner: lo demás sigue cerrado, y se prueba otra vez cada RETRY_S."""
-        if not self._on_disks():
+        if not any(ROOT_KEY.unpack(k)[::2] == (0, IS_BTRFS) for k in self._all_keys()):
             if self._guarding():
                 self._unhook(DISK_HOOKS)
             return None
@@ -2306,7 +2429,8 @@ class Book:
         with self._lock:
             if self._over or not self.roots or time.monotonic() < self._retry_at:
                 return
-            self._retry_at = time.monotonic() + self.RETRY_S
+            self._turn = time.monotonic()
+            self._retry_at = self._turn + self.RETRY_S
             away, roots, at = self._away, list(self.roots.values()), self._at
             have = self._keys() if self.maps else {}
         if not away and not self._unread and not self._shifted(roots, at, have):
@@ -2364,7 +2488,8 @@ class Book:
                     continue
                 self._lost = {**self._lost, i: (time.monotonic() + gap, min(gap * 2, self.HUNT_MAX_S))}
                 if at is None:
-                    kept = self._kept(r, [k for k, v in self._keys().items() if v == i] if self.maps else ())
+                    kept = self._kept_by_name(r) or \
+                        self._kept(r, [k for k, v in self._keys().items() if v == i] if self.maps else ())
                     self._away = {**self._away, i: self._where_is(r, kept, True)}
                     self._view = self._away, *self._view[1:]
                 else:
@@ -2503,6 +2628,12 @@ class Book:
             return []
         try:
             self._follow()
+            if self.roots and not self._over:
+                if self._mounted_now():
+                    self._came, self._retry_at = True, min(self._retry_at, self._turn + self.MOUNT_GAP_S)
+                if self._came and time.monotonic() >= self._retry_at:
+                    self._came = False
+                    self._wake.set()
             if self.roots and not self._over and (self._away or time.monotonic() >= self._retry_at):
                 self._work_soon()
             if not self.maps:
@@ -2530,11 +2661,28 @@ class Book:
         finally:
             self._lock.release()
 
+    def _mounted_now(self) -> bool:
+        """Has anything been mounted or unmounted since the last call? What is there is looked at again soon (MOUNT_GAP_S)."""
+        try:
+            if self._mounts_fd < 0:
+                self._mounts_fd = os.open("/proc/self/mountinfo", os.O_RDONLY | os.O_CLOEXEC)
+            look = select.poll()
+            look.register(self._mounts_fd, select.POLLPRI)
+            return any(got & (select.POLLPRI | select.POLLERR) for _fd, got in look.poll(0))
+        except (OSError, AttributeError):
+            return False
+
+    def _forget_mounts(self) -> None:
+        fd, self._mounts_fd = self._mounts_fd, -1
+        if fd >= 0:
+            os.close(fd)
+
     # ── irse ──────────────────────────────────────────────────────────────
     def handover(self) -> None:
         """Este gate se va: cierra lo suyo y lo fijado sigue decidiendo hasta que otro lo recoja."""
         with self._lock:
             self._over, self._again = True, None
+            self._forget_mounts()
             self._wake.set()
             try:
                 if self.maps:
@@ -2580,6 +2728,7 @@ class Book:
                 for n in sorted(names, key=lambda n: n.startswith(PIN_MAP)):
                     os.unlink(os.path.join(other, n))
                 b.discard_set(other)
+        let_early_go()
 
     def release(self) -> None:
         """Suelta todo: solo tras la doble firma. Lo que estuviera en custodia queda como cualquier otra carpeta. Lo temporal de
@@ -2599,6 +2748,8 @@ class Book:
                 for cg in gone:
                     for fd in self._tmp.get(rooms[cg][1], ()):
                         fds.append(self._dup(fd))
+                if "roots" in self.maps:
+                    _open_all(self.maps["roots"])
                 self._drop()
             except BaseException:
                 b.close_fds(fds)
@@ -2606,9 +2757,11 @@ class Book:
             if fds:
                 threading.Thread(target=vitals.keep, args=(self._clean, fds), name="arx-custody-end", daemon=True).start()
             self._over, self._again = True, None
+            self._forget_mounts()
             self._wake.set()
             self.roots, self._away, self._readers, self._lost, self._at, self._subs = {}, {}, {}, {}, {}, {}
             self._trees, self._refused, self._was, self._cut, self._left = {}, {}, {}, {}, {}
+            self._names, self._recalled, self._named = {}, {}, ()
             self._view = {}, {}, {}
             self._drop_vacant()
 

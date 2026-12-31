@@ -6366,10 +6366,11 @@ def install_unit(exec_start: str | None = None) -> bool:
             service.say_not_written(failed)
             return False
         service._seal_extra(done, add=True)
-        # con la del gate, su lectura temprana. Con la del gate ya puesta la trae la actualización, o el guardián: esta
+        # con la del gate, las que corren antes que él. Con la del gate ya puesta las trae la actualización, o el guardián: esta
         # orden puede no tener paso para escribir aquí
-        from arx.modules import tpmlock
-        tpmlock.install_unit(exec_start or _main_exec() or service._default_exec())
+        from arx.modules import custodyboot, tpmlock
+        for early in (tpmlock, custodyboot):
+            early.install_unit(exec_start or _main_exec() or service._default_exec())
     return True
 
 

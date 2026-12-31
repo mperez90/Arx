@@ -23,10 +23,12 @@ import secrets
 import socket
 import stat
 import struct
+import sys
 import threading
 import time
 
 from arx import fdwait
+from arx.fswalk import clean_path
 from arx.i18n import N_, tr
 from arx.redact import printable
 
@@ -61,7 +63,12 @@ WINDOWED = ("protect-off", "gate-off", "modules-off", "protect-unlock", "protect
 DONE_BY_GATE = ("release", "remove", "reader", "unread", "budget")
 CGROUPS = "/sys/fs/cgroup"
 BRIEF_S = 1.0                 # what the closing waits, at most, to know which services are reading
+FIRST_MAX = 128               # units already said that begin before the closing
+FIRST_AGAIN_S = 30.0          # when systemd does not answer which ones they are, until it is asked again: twice as long
+FIRST_SLOW_S = 3600.0         # each time, up to this
 HINT = "custody.on"           # next to the gate's socket: there is something in custody (says nothing else)
+# what the gate says of its record (auth_seal) when what is missing from it means nothing
+_NO_RECORD = ("forged", "gone", "previous", "reinstalled", "rolled_back", "key_lost", "unavailable")
 _ID = re.compile(r"^[0-9a-f]{6}$")
 _UNIT = re.compile(r"^[A-Za-z0-9@_.:\\-]{1,200}\.service$")
 # units that run what other people tell them to: declaring one a reader would open the files to anybody
@@ -95,13 +102,6 @@ def request_sha(r: dict) -> str:
 
 def sign_action(rid: str, sha: str, yes: bool) -> str:
     return f"custody {'approve' if yes else 'deny'} {rid} {str(sha)[:12]}"
-
-
-def clean_path(p) -> str | None:
-    if not isinstance(p, str) or not p.startswith("/") or "\0" in p or len(p) > 4000:
-        return None
-    n = os.path.normpath(p)
-    return "/" + n.lstrip("/")
 
 
 def who_list(roles, names) -> tuple[list[str], list[str]]:
@@ -558,6 +558,11 @@ class Desk:
         self.ahead: dict[str, tuple[float, int]] = {}   # account → (gate's time, bytes written down as shown and not yet)
         self._asks: list = []                # rooms waiting for the next time it can be written down
         self._kept_at = float("-inf")
+        self._listed = None                           # what the list for the next start says (custodyboot), once written
+        self._recalled = False                        # the names of the disks in that list, already told to the book
+        self._first = None                            # the thread that looks at what ran before the closing, once per gate
+        self._first_due, self._first_wait = 0.0, FIRST_AGAIN_S   # systemd did not answer it: when to ask again
+        self._first_said = False
 
     # ── the record ───────────────────────────────────────────────────────────
     def st(self, make: bool = False) -> dict:
@@ -711,6 +716,110 @@ class Desk:
         self.armed = bool(roots)
         self.why = None
         self._hint()
+        self._boot_list()
+
+    # ── the next start of the server ─────────────────────────────────────────
+    def _stands(self) -> bool:
+        """Does the configuration want custody to be in force? What it does not say counts as in force."""
+        cfg = getattr(self.k, "cfg", None)
+        protect, gate = ((cfg.get(k) if isinstance(cfg, dict) else None) or {} for k in ("protect", "gate"))
+        return protect.get("enabled") is not False and gate.get("mode", "observe") in ("observe", "prevent")
+
+    def _known_record(self) -> bool:
+        """Can what the record does NOT have be trusted too? Then what is closed without being in it has no owner."""
+        return self.trusted() and getattr(self.k, "auth_seal", None) not in _NO_RECORD
+
+    def _boot_list(self) -> None:
+        """What arx-early-custody.service closes at the next start is what is in custody now. While it cannot be closed for
+        a moment, the list stays."""
+        from arx.modules import custodyboot
+        try:
+            if not self.active() or not self._stands():
+                if self._listed != () and self._known_record():
+                    custodyboot.forget()
+                    self._listed = ()
+                return
+            if not self.armed or self._book is None:
+                return
+            named = getattr(self._book, "named", tuple)()
+            now = [_root_of(r) for r in self.roots() if not r.get("new")], named
+            if not now[0] or self._listed == now and (at := custodyboot.list_path()) is not None and at.exists():
+                return
+            custodyboot.save(*now)
+            self._listed = now
+        except OSError as e:
+            from arx.modules import vitals
+            vitals.swallowed("custody.boot", e)
+
+    def _boot_names(self) -> None:
+        """To the book, which disk is which, as the last list had it: a disk that is not here yet is closed when it comes."""
+        from arx.modules import custodyboot
+        if self._recalled or (tell := getattr(self._book, "recall", None)) is None:
+            return
+        self._recalled = True
+        try:
+            ids = {r["id"] for r in self.roots()}
+            tell([k for k in custodyboot.load()[1] if not k[3] or k[3] in ids])
+        except FileNotFoundError:
+            pass
+        except (OSError, ValueError) as e:
+            from arx.modules import vitals
+            vitals.swallowed("custody.boot", e)
+
+    def _boot_left(self) -> None:
+        """What the start of the server closed and is not in custody any more (a list from before a power cut, or the
+        protection turned off since) is let go: nobody else would."""
+        from arx.modules import bpflsm
+        if self.active() and self._stands() or not self._known_record() or bpflsm.early_custody() is None:
+            return
+        try:
+            if self.active():
+                from arx.modules import custodybook
+                custodybook.let_early_go()
+            elif (book := self.book()) is not None:
+                book.release()
+                self._book = None
+        except OSError as e:
+            from arx.modules import vitals
+            vitals.swallowed("custody.boot", e)
+
+    def _look_first(self) -> None:
+        """What began at this start before the closing, said once with its name (custodyboot.ran_before)."""
+        def look():
+            from arx.modules import custodyboot, vitals
+            try:
+                got = custodyboot.ran_before()
+                if got is None:                       # systemd did not answer: a later turn asks again
+                    self._ask_later()
+                    return
+                with self.lock:
+                    st = self.st()
+                    told = [u for u in st.get("first") or [] if isinstance(u, str)]
+                    readers = {r["unit"] for r in st.get("readers") or []}
+                    new = [u for u in got if u not in told and u not in readers]
+                    if not new or not self.active():
+                        return
+                    st["first"] = (told + new)[-FIRST_MAX:]
+                    self._save()
+                self._note("first", units=new[:24])
+            except Exception as e:  # noqa: BLE001 - what is closed does not depend on this
+                vitals.swallowed("custody.first", e)
+        self._first = threading.Thread(target=look, name="arx-custody-first", daemon=True)
+        try:
+            self._first.start()
+        except RuntimeError:                          # no tasks left now: the next turn tries again
+            self._first = None
+
+    def _ask_later(self) -> None:
+        """systemd did not say what began before the closing: it is asked less and less often, and that is said once."""
+        wait = self._first_wait
+        self._first_due, self._first_wait = time.monotonic() + wait, min(FIRST_SLOW_S, wait * 2)
+        if wait >= FIRST_SLOW_S and not self._first_said:
+            self._first_said = True
+            with contextlib.suppress(OSError):        # nobody reads it: it is asked again all the same
+                print(tr("▸ custody: systemd does not say which units began before what is in custody was closed at "
+                         "this start; it is asked again every hour"), file=sys.stderr, flush=True)
+        self._first = None                            # the last thing: from here on another turn can start
 
     def _away(self) -> dict:
         """What the kernel is not keeping closed now, with the reason."""
@@ -755,6 +864,8 @@ class Desk:
             st = self.st()
             _known.update(here=_here(), own=[r["path"] for r in self.roots()])
             if not st.get("roots"):
+                self._boot_left()
+                self._boot_list()
                 return
             left = [r for r in self.roots() if not r.get("new")]
             unfinished = len(left) != len(st["roots"])
@@ -762,6 +873,7 @@ class Desk:
                 st["roots"] = left
                 self._save()
         self._hint()                              # also if it cannot be closed now: the rest of Arx leaves it alone
+        self._boot_left()
         self._calm_until = time.monotonic() + ARM_CALM_S      # the gate takes its own set just after this
         self._arm()
         self._run()
@@ -779,6 +891,8 @@ class Desk:
                     with contextlib.suppress(OSError, ValueError):
                         self._refresh_readers(brief=True)
                         self._readers(loading=True)
+                if self.active():
+                    self._boot_names()
                 self._apply()
                 self._readers()
         except (OSError, ValueError) as e:
@@ -996,6 +1110,9 @@ class Desk:
             for r in self.st().get("rooms") or []:
                 self.bus.stop(r["unit"])
             book.release()
+            from arx.modules import custodyboot
+            with contextlib.suppress(OSError):
+                custodyboot.forget()
         else:
             book.handover()
 
@@ -1729,6 +1846,9 @@ class Desk:
             self._looked = accts
             self.look()
         self._keep_deep()
+        self._boot_list()
+        if self._ticks % 30 == 1:
+            self._boot_left()
         if not self.active():
             return
         if not self.armed and time.monotonic() >= self._next_arm:
@@ -1737,6 +1857,8 @@ class Desk:
         self._expire()
         if self._book is None or not self.armed:
             return
+        if self._first is None and time.monotonic() >= self._first_due and self._stands():
+            self._look_first()
         self._negations(self._book.poll())
         now, moved, notes = self._book.look()
         for rid, why in now.items():
@@ -2407,6 +2529,13 @@ def event_findings(e: dict) -> list[dict]:
         return [_f("custody_alert", "high" if e.get("moved") else "med",
                    tr("{path} is in custody: {why}", path=path, why=printable(str(e.get("why")))),
                    f"noted:{path}:{e.get('why')}", **t)]
+    if what == "first":
+        units = ", ".join(printable(str(u)) for u in e.get("units") or ())
+        return [_f("custody_alert", "med", tr("at the start of the server these units run before the services, and what is in "
+                                             "custody may not be closed yet for them: {units}. They are not of the system "
+                                             "or of a package. Look at what they do; to have it closed first, add After={ours} "
+                                             "to them", units=units, ours="arx-early-custody.service"),
+                   f"first:{units}", **t)]
     if what == "back":
         return [_f("custody_alert", "low", tr("{path} is in its place again, and closed", path=path), f"back:{path}:{e.get('at')}",
                    **t)]

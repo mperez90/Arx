@@ -28,7 +28,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(HERE), "src"))
 sys.path.insert(0, HERE)
 
 from arx import config  # noqa: E402
-from arx.modules import gate, selfprotect, service, tpmlock  # noqa: E402
+from arx.modules import custodyboot, gate, selfprotect, service, tpmlock  # noqa: E402
 from _cuentas_fake import _Gate  # noqa: E402
 import _fakeproc  # noqa: E402,F401  (pids inventados: su /proc, simulado)
 
@@ -437,6 +437,7 @@ class TheGateUnitOfThisVersionBeforeItsGateStarts(unittest.TestCase):
         for p in (mock.patch.object(service, "UNIT_PATH", str(self.paths["unit"])),
                   mock.patch.object(gate, "UNIT_PATH", str(self.paths["gate"])),
                   mock.patch.object(tpmlock, "UNIT_PATH", str(d / "arx-tpm-lock.service")),
+                  mock.patch.object(custodyboot, "UNIT_PATH", str(d / custodyboot.UNIT)),
                   # las demás (las que esta versión trae y 0.1.1.1 no tenía), también en la carpeta de la prueba
                   *(mock.patch.object(service, k, str(d / os.path.basename(getattr(service, k))))
                     for k in ("EARLY_UNIT_PATH", "DOWN_UNIT_PATH", "REVIVE_UNIT_PATH", "REVIVE_TIMER_PATH", "SCRUB_UNIT_PATH",

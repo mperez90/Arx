@@ -1090,14 +1090,15 @@ UNITS_OWED = "units-owed.json"
 
 def _to_enable() -> dict[str, tuple[str, ...]]:
     """Las unidades que `service install` habilita además de la del guardián, y cómo."""
-    from arx.modules import tpmlock
-    return {EARLY_UNIT_PATH: (), REVIVE_TIMER_PATH: ("--now",), TXWATCH_TIMER_PATH: ("--now",), tpmlock.UNIT_PATH: ()}
+    from arx.modules import custodyboot, tpmlock
+    return {EARLY_UNIT_PATH: (), REVIVE_TIMER_PATH: ("--now",), TXWATCH_TIMER_PATH: ("--now",), tpmlock.UNIT_PATH: (),
+            custodyboot.UNIT_PATH: ()}
 
 
 def _ours_here() -> tuple:
-    """Las unidades que lleva este servidor: las del guardián y, donde está la del gate, la lectura temprana de su mitad."""
-    from arx.modules import gate, tpmlock
-    return (*_units(), *((tpmlock.UNIT_PATH,) if os.path.exists(gate.UNIT_PATH) else ()))
+    """Las unidades que lleva este servidor: las del guardián y, donde está la del gate, las que corren antes que él."""
+    from arx.modules import custodyboot, gate, tpmlock
+    return (*_units(), *((tpmlock.UNIT_PATH, custodyboot.UNIT_PATH) if os.path.exists(gate.UNIT_PATH) else ()))
 
 
 @serialized("self_seal")
@@ -1261,13 +1262,14 @@ def _own_command(sealed: dict) -> tuple[str, bool] | None:
 
 
 def _unit_texts(exec_start: str, enforce: bool) -> dict[str, str]:
-    from arx.modules import dnsearly, gate, tpmlock
+    from arx.modules import custodyboot, dnsearly, gate, tpmlock
     return {UNIT_PATH: unit_text(exec_start, enforce), EARLY_UNIT_PATH: early_unit_text(exec_start),
             DOWN_UNIT_PATH: down_unit_text(exec_start), REVIVE_UNIT_PATH: revive_unit_text(exec_start),
             SCRUB_UNIT_PATH: scrub_unit_text(exec_start), TXWATCH_UNIT_PATH: txwatch_unit_text(exec_start),
             TXWATCH_TIMER_PATH: txwatch_timer_text(),
             REVIVE_TIMER_PATH: revive_timer_text(), gate.UNIT_PATH: gate.unit_text(exec_start),
-            dnsearly.UNIT_PATH: dnsearly.unit_text(exec_start), tpmlock.UNIT_PATH: tpmlock.unit_text(exec_start)}
+            dnsearly.UNIT_PATH: dnsearly.unit_text(exec_start), tpmlock.UNIT_PATH: tpmlock.unit_text(exec_start),
+            custodyboot.UNIT_PATH: custodyboot.unit_text(exec_start)}
 
 
 def _say_mended(path: str) -> None:
@@ -1546,11 +1548,13 @@ def mended_findings() -> list[dict]:
     """En el guardián, antes de comprobar lo demás: las unidades de Arx que alguien (o un disco lleno) dejó vacías o a medias. Y
     lo que una actualización dejó por habilitar."""
     if _systemd_available() and _is_root():
-        from arx.modules import tpmlock
-        sealed, early = sealed_units(), tpmlock.UNIT_PATH
-        if UNIT_PATH in sealed and early in _ours_here() and early not in sealed and not os.path.exists(early):
+        from arx.modules import custodyboot, tpmlock
+        sealed, ours = sealed_units(), _ours_here()
+        new = [p for p in (tpmlock.UNIT_PATH, custodyboot.UNIT_PATH)
+               if UNIT_PATH in sealed and p in ours and p not in sealed and not os.path.exists(p)]
+        if new:
             with contextlib.suppress(OSError):     # la actualización que puso el gate aún no la traía
-                _owe_enable([early])
+                _owe_enable(new)
         enable_owed()
     return [{**_tamper(tr("Arx's unit {path} was empty or cut short: written again, whole", path=path), f"unit|{path}|cut"),
              "sev": "high", "why": tr("a disk that filled up or a power cut while it was being written leaves it like that; if "
@@ -2734,8 +2738,8 @@ def _uninstall() -> int:
         print(tr("arx-gate keeps running until the package is removed: it holds the permit to remove Arx. Now:  sudo "
                  "apt remove arx  (or dnf remove arx)"))
     # lo que Arx apunta de sí mismo lo firma el gate: se olvida antes de pararlo, o quedaría como estaba
-    from arx.modules import gate, tpmlock
-    _seal_extra([*(() if keep_gate else (gate.UNIT_PATH,)), tpmlock.UNIT_PATH], add=False)
+    from arx.modules import bpflsm, custodyboot, gate, tpmlock
+    _seal_extra([*(() if keep_gate else (gate.UNIT_PATH,)), tpmlock.UNIT_PATH, custodyboot.UNIT_PATH], add=False)
     remove_auto_timer(left)   # el temporizador de learn --auto apuntaría cada hora a un programa que ya no está
     try:   # rc8: los cebos contra ransomware son de Arx: sin Arx no quedan ficheros ocultos en tus carpetas
         from arx.modules import ransomcanary
@@ -2785,8 +2789,9 @@ def _uninstall() -> int:
             print(tr("  nftables did not answer: remove Arx's table by hand with  sudo nft delete table inet arx"))
         except OSError as e:
             print(tr("  could not run nft ({e}): remove Arx's table by hand with  sudo nft delete table inet arx", e=e))
-    systemctl("disable", tpmlock.UNIT, check=False)       # su lectura temprana de la mitad del TPM
-    for unit in (*_units(), *(() if keep_gate else (gate.UNIT_PATH,)), DNSEARLY_UNIT_PATH, tpmlock.UNIT_PATH):
+    systemctl("disable", "--now", tpmlock.UNIT, custodyboot.UNIT, check=False)       # las que corren antes que el gate
+    for unit in (*_units(), *(() if keep_gate else (gate.UNIT_PATH,)), DNSEARLY_UNIT_PATH, tpmlock.UNIT_PATH,
+                 custodyboot.UNIT_PATH):
         _taken(unit, left)
     for unit in selfprotect.LIMITS_UNITS.values():   # los topes que aceptó una cuenta (arx protect limits)
         _taken(selfprotect.dropin_limits(unit), left)
@@ -2798,6 +2803,12 @@ def _uninstall() -> int:
         _taken(d, left, rmdir=True)                                                # vacíos tampoco quedan
     try:   # lo que vio el vigía del DNS es de esta instalación: una posterior empieza de cero
         treeops.remove(config.state_dir() / 'dns_early.json', missing_ok=False)
+    except OSError:
+        pass
+    try:   # lo que se cierra al arrancar, y lo cerrado así que ningún gate recogió
+        custodyboot.forget()
+        if not keep_gate:
+            bpflsm.drop_early_custody()
     except OSError:
         pass
     from arx.modules import sensors
@@ -2825,8 +2836,8 @@ def _uninstall() -> int:
 
 UNIT_PATTERNS = ("arx.service", "arx-firewall.service", "arx-down.service", "arx-revive.service", "arx-revive.timer",
                  "arx-txwatch.service", "arx-txwatch.timer", "arx-codes-scrub.service",
-                 "arx-dnsearly.service", "arx-tpm-lock.service", "arxhold.service", "arx-maint-*.scope",
-                 "arx-custody-*.service", "arxconfine-*.scope")
+                 "arx-dnsearly.service", "arx-tpm-lock.service", "arx-early-custody.service", "arxhold.service",
+                 "arx-maint-*.scope", "arx-custody-*.service", "arxconfine-*.scope")
 ARX_SLICES = ("arx-maintenance.slice", "arxconfine.slice", "arx.slice")   # de dentro afuera
 CGROUP_FS = "/sys/fs/cgroup"
 

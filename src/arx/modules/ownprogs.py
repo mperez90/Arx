@@ -1,6 +1,6 @@
 """Los programas BPF que cargó Arx, reconocidos por su identidad entre todos sus procesos.
 
-El gate publica los suyos (selfprotect.IDS_FILE), también mientras los carga. Los demás procesos de Arx también cargan: el guardián, un
+El gate publica los suyos (IDS_FILE), también mientras los carga. Los demás procesos de Arx también cargan: el guardián, un
 `arx guard` en marcha en otro servicio, una orden suelta. Cada uno apunta aquí lo que carga, al cargarlo: el id, el
 instante en que lo cargó el núcleo (bpf_prog_info.load_time) y el arranque. Los tres juntos no los repite ningún otro
 programa; el nombre no cuenta, porque lo elige quien carga. El fichero vive en el estado de Arx, donde solo escribe Arx.
@@ -20,6 +20,8 @@ from arx import config
 
 FILE = "arx-own-programs.json"
 LOCK = "own_programs"
+IDS_FILE = "arx-bpf-ids.json"  # lo escribe selfprotect
+PUBLISH_EVERY_S = 60.0
 WAIT_S = 2.0                 # al cerrojo, como mucho: cargar una protección no espera más por apuntarla
 SETTLE_S = 3.0               # lo que se espera, como mucho, a que un gate que está cargando publique los suyos
 NOTED_S = 0.5                # de cargar un programa a verlo en la lista, con el gate sin nada más que cargar
@@ -57,12 +59,31 @@ def _still(prog: int, when: int) -> bool | None:
         os.close(fd)
 
 
+def published() -> set[int]:
+    """Los que publicó el gate en este arranque. Aquí, y no en selfprotect, porque lo pregunta también quien arranca con la
+    máquina y no carga ese módulo."""
+    path = config.state_dir() / IDS_FILE
+    d = config.read_json(path, {})
+    if isinstance(d, list):
+        # un gate de la versión anterior, que sigue hasta su relevo, publica la lista sola: vale mientras la renueve
+        try:
+            age = time.time() - os.stat(path).st_mtime
+        except OSError:
+            return set()
+        d = {"boot": boot_id(), "ids": d} if 0 <= age < min(2 * PUBLISH_EVERY_S, time.monotonic()) else {}
+    if not isinstance(d, dict) or d.get("boot") != boot_id():     # los de otro arranque son ya otros programas
+        return set()
+    try:
+        return {int(i) for i in d.get("ids") or ()}
+    except (TypeError, ValueError):
+        return set()
+
+
 def _here(prog: int, when: int) -> bool:
     """¿Sigue siendo de Arx el programa `prog` que se apuntó en `when`? Los que publica el gate los tiene él delante y el
     núcleo no los da a quien no es el servicio: no se piden. La lista se lee justo antes de pedir cada uno: el gate la
     escribe antes de que el núcleo empiece a guardarlos (ModGuard.tell)."""
-    from arx.modules import selfprotect
-    return prog in selfprotect.gate_ids() or _still(prog, when) is not False
+    return prog in published() or _still(prog, when) is not False
 
 
 def _read(boot: str) -> dict[int, int]:

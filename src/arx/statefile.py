@@ -194,6 +194,7 @@ _ENTRIES = (
     StateFile("console-relay.json", "console.relay", decides="no"),
     StateFile("corpus", "ai.corpus", shape="dir", decides="no"),
     StateFile("crowdsec.json", "crowdsec", run_overlay=True, decides="no"),
+    StateFile("custody-boot.json", "custodyboot", decides="no"),   # 0.1.3: what is closed before the services start
     StateFile("daily_report.json", "guard", run_overlay=True, lock="daily_report", decides="no"),
     StateFile("decisions.json", "ai.decisions", decides="seal"),
     StateFile("deferred-alerts.json", "notify", lock="notify_deferred", decides="seal"),

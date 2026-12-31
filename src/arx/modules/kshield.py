@@ -355,10 +355,7 @@ def _mkdir_proto(btf: b.BTF) -> dict:
     return {"mkdir_dentry": names.index("dentry"), "mkdir_nargs": vlen, "mkdir_ret_ptr": kind == 2}
 
 
-def _mntns_inum(btf: b.BTF) -> int | None:
-    ns = btf.member("mnt_namespace", "ns")
-    inum = btf.member("ns_common", "inum")
-    return None if ns is None or inum is None else ns + inum
+_mntns_inum = b.mntns_inum
 
 
 def _ctime(btf: b.BTF) -> dict:

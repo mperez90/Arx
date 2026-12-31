@@ -47,6 +47,7 @@ from pathlib import Path
 from arx import config, fdwait, i18n, memo, obstime, runcmd
 from arx.i18n import tr
 from arx.modules import arxprog, bootclock, earlyunits, statsig, unitcheck, vitals
+from arx.modules.ownprogs import IDS_FILE, PUBLISH_EVERY_S
 from arx.textio import textlines, textread
 from arx.modules import treeops
 
@@ -1298,7 +1299,7 @@ NO_CONFIG_OPS = frozenset({
     "protect-hibernate", "protect-hibernate-allow", "protect-hibernate-ask",
     # lo que solo endurece o no escribe config.json
     "ai-shadow-on", "gate-on", "gate-deny-hash", "gate-immutable", "gate-status", "gate-log", "gate-run", "gate-relay",
-    "gate-tpm-lock",
+    "gate-tpm-lock", "gate-custody-close",
     "gate-backend", "network-status", "network-reviews", "network-preview", "proposals-list", "protect-on",
     "protect-status", "protect-tpm-sync", "protect-tree-accept", "protect-limits", "protect-modules",
     "protect-modules-status", "vulns-list", "vulns-on", "vulns-review", "vulns-update",
@@ -17919,10 +17920,6 @@ def _user(uid) -> str | None:
         return None
 
 
-IDS_FILE = "arx-bpf-ids.json"
-
-
-PUBLISH_EVERY_S = 60.0
 _published: dict = {"ids": None, "at": 0.0, "loading": -1e9, "last": None, "more": False, "before": None, "before_until": 0.0}
 _publishing = threading.Lock()
 PUBLISH_BEFORE_S = 300.0     # lo que siguen en la lista los programas que apuntó el gate anterior
@@ -18061,21 +18058,7 @@ def arx_bpf_ids() -> set[int]:
 def gate_ids() -> set[int]:
     """Los que publicó el gate en este arranque."""
     from arx.modules import ownprogs
-    path = config.state_dir() / IDS_FILE
-    d = config.read_json(path, {})
-    if isinstance(d, list):
-        # un gate de la versión anterior, que sigue hasta su relevo, publica la lista sola: vale mientras la renueve
-        try:
-            age = time.time() - os.stat(path).st_mtime
-        except OSError:
-            return set()
-        d = {"boot": ownprogs.boot_id(), "ids": d} if 0 <= age < min(2 * PUBLISH_EVERY_S, time.monotonic()) else {}
-    if not isinstance(d, dict) or d.get("boot") != ownprogs.boot_id():     # los de otro arranque son ya otros programas
-        return set()
-    try:
-        return {int(i) for i in d.get("ids") or ()}
-    except (TypeError, ValueError):
-        return set()
+    return ownprogs.published()
 
 
 def _activated_by_gate(snap: dict, body: str | None, most: int = 8) -> frozenset | None:

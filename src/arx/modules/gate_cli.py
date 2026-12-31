@@ -35,6 +35,7 @@ def register(sub) -> None:
     s = p.add_subparsers(dest="gate_cmd")
     s.add_parser("status", help=tr("requested and effective mode, zones, counts, latest decisions"))
     s.add_parser("tpm-lock", help=argparse.SUPPRESS)   # arx-tpm-lock.service: leer y cerrar la mitad del TPM
+    s.add_parser("custody-close", help=argparse.SUPPRESS)   # arx-early-custody.service
     s.add_parser("on", help=tr("start observing (records what it would deny; denies nothing)"))
     pp = s.add_parser("prevent", help=tr("deny for real (asks for your word; needs guard --enforce and days of "
                                          "observation)"))
@@ -193,6 +194,9 @@ def run(args: argparse.Namespace) -> int:
     if cmd == "tpm-lock":
         from arx.modules import tpmlock
         return tpmlock.run_unit()
+    if cmd == "custody-close":
+        from arx.modules import custodyboot
+        return custodyboot.run_unit()
     if cmd == "relay":
         from arx.modules import gaterelay
         return gaterelay.run(args.relay_set, args.relay_digest,

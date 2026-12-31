@@ -48,6 +48,14 @@ other people sign it.
   out when it is no longer declared.
 - **If the gate is stopped by force.** What is in custody stays closed, and the gate governs it again when it starts.
   `arx custody status` says how each folder is.
+- **In rescue mode, or if the gate does not start.** What is in custody is closed too, and there are no rooms until the gate
+  runs. To open it, go on with the normal start (`systemctl default`) or start the gate (`sudo systemctl start arx-gate`), and
+  then use a room, or `arx custody remove` with its two signatures.
+- **When the server starts.** What is in custody is closed right after the local disks are mounted, before the services of the
+  server start; the gate takes it over when it arrives. A declared service that starts early waits for the gate, and reads.
+- **When a disk is mounted later.** A folder on a disk that is mounted by hand, or unmounted and mounted again, is closed from
+  the moment it is mounted: Arx knows the disk by its identifier, not by the number the kernel gives it. A copy of the disk
+  with the same identifier is closed as well.
 - **If somebody moves the folder.** It stays closed where it is now, and you get a notice with its new path. Rooms and
   deliveries wait until it is back in its place.
 

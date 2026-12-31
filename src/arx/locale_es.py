@@ -19456,4 +19456,14 @@ ES = {
         "un proceso de la sala tiene varios hilos antes de abrirse",
     "the temporary folder of the room could not be opened":
         "la carpeta temporal de la sala no se puede abrir",
+    "▸ custody: not closed before the services start ({e}); the gate closes it when it arrives":
+        "▸ custodia: no se ha cerrado antes de que arranquen los servicios ({e}); la cierra el gate al llegar",
+    "▸ custody: systemd does not say which units began before what is in custody was closed at this start; it is asked again every hour":
+        "▸ custodia: systemd no dice qué unidades empezaron en este arranque antes de que se cerrara lo que está en custodia; se le vuelve a preguntar cada hora",
+    "{p} is not mounted yet":
+        "{p} aún no está montada",
+    "at the start of the server these units run before the services, and what is in custody may not be closed yet for them: {units}. They are not of the system or of a package. Look at what they do; to have it closed first, add After={ours} to them":
+        "al arrancar el servidor, estas unidades corren antes que los servicios, y lo que está en custodia puede no estar cerrado aún para ellas: {units}. No son del sistema ni de un paquete. Mira qué hacen; para que se cierre antes, añádeles After={ours}",
+    "{u} is not enabled: at the next start what is in custody is closed later, when the gate starts":
+        "{u} no está habilitada: en el próximo arranque lo que está en custodia se cierra más tarde, cuando arranca el gate",
 }

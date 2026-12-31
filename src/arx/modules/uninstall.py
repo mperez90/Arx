@@ -247,6 +247,12 @@ def _sets(ctx: dict) -> str | None:
         tpmlock._drop()
     except Exception as e:  # noqa: BLE001
         vitals.swallowed("uninstall._sets.tpmlock", e)
+    try:                                   # lo que arx-early-custody dejó cerrado y ningún gate recogió, y su lista
+        from arx.modules import custodyboot
+        bpflsm.drop_early_custody()
+        custodyboot.forget()
+    except OSError as e:
+        return tr("the pinned set {p} could not be removed ({e})", p=bpflsm.EARLY_CUSTODY, e=e.strerror or type(e).__name__)
     return None
 
 

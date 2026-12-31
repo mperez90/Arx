@@ -46,6 +46,7 @@ HELD_AGAIN_S = (0.01, 0.02, 0.05, 0.1, 0.2)   # las pausas entre miradas a quié
 TRIES = 3
 AUTH_MAX = 512
 REPLY_MAX = 1 << 20
+LIST_MAX = 8 << 20             # la lista de unidades: unos 400 bytes cada una, y un nodo de contenedores tiene miles de montajes
 MAX_DEPTH = 64
 SIGNAL = 4                     # el tipo de mensaje de una señal
 _ALIGN = {"y": 1, "b": 4, "n": 2, "q": 2, "i": 4, "u": 4, "x": 8, "t": 8, "d": 8, "s": 4, "o": 4, "g": 1, "h": 4,
@@ -318,7 +319,7 @@ def _left(deadline: float) -> float:
     return left
 
 
-def _recv_message(s: socket.socket, deadline: float) -> tuple[int, dict, bytes]:
+def _recv_message(s: socket.socket, deadline: float, most: int = REPLY_MAX) -> tuple[int, dict, bytes]:
     """(tipo, campos de cabecera, cuerpo) del siguiente mensaje."""
     head = _recv_exact(s, 16, deadline)
     if head[0:1] != b"l":
@@ -326,7 +327,7 @@ def _recv_message(s: socket.socket, deadline: float) -> tuple[int, dict, bytes]:
     mtype = head[1]
     body_len, _serial, fields_len = struct.unpack_from("<III", head, 4)
     rest_len = fields_len + ((-(16 + fields_len)) % 8) + body_len
-    if rest_len > REPLY_MAX:
+    if rest_len > most:
         raise Error("too big")
     data = head + _recv_exact(s, rest_len, deadline)
     if mtype == SIGNAL:                 # systemd manda a cada conexión las de todas las unidades: no se interpretan
@@ -1081,13 +1082,14 @@ def show_raw(units, props: tuple[str, ...], iface: str = "org.freedesktop.system
 MANAGER = ("/org/freedesktop/systemd1", "org.freedesktop.systemd1.Manager")
 
 
-def _call_once(path: str, deadline: float, obj: str, iface: str, member: str, sig: str, args: list, reply: str):
+def _call_once(path: str, deadline: float, obj: str, iface: str, member: str, sig: str, args: list, reply: str,
+               most: int = REPLY_MAX):
     with _session(path, deadline) as (s, nxt):
         serial = nxt()
         s.settimeout(min(TIMEOUT_S, _left(deadline)))
         s.sendall(_message(serial, obj, iface, member, sig, args))
         while True:
-            mtype, fields, body = _recv_message(s, deadline)
+            mtype, fields, body = _recv_message(s, deadline, most)
             if fields.get(5) != serial:
                 continue                    # una señal u otra cosa: no es nuestra respuesta
             if mtype == 3:
@@ -1097,9 +1099,9 @@ def _call_once(path: str, deadline: float, obj: str, iface: str, member: str, si
             return _Reader(body).read(reply)
 
 
-def _call(obj: str, iface: str, member: str, sig: str, args: list, reply: str, path: str = PRIVATE):
+def _call(obj: str, iface: str, member: str, sig: str, args: list, reply: str, path: str = PRIVATE, most: int = REPLY_MAX):
     """Una llamada a systemd con el mismo plazo total y los mismos reintentos que `show_many`; None si no se pudo."""
-    return _tries(lambda deadline: _call_once(path, deadline, obj, iface, member, sig, args, reply))
+    return _tries(lambda deadline: _call_once(path, deadline, obj, iface, member, sig, args, reply, most))
 
 
 def list_jobs(path: str = PRIVATE, ids: bool = False) -> list[tuple] | None:
@@ -1112,6 +1114,18 @@ def list_jobs(path: str = PRIVATE, ids: bool = False) -> list[tuple] | None:
     if ids:
         return [(int(j[0]), str(j[1]), str(j[2])) for j in rows]
     return [(str(j[1]), str(j[2])) for j in rows]
+
+
+def list_units(patterns, path: str = PRIVATE) -> list[str] | None:
+    """Las unidades que systemd tiene cargadas con un nombre de esos (`*.service`…), en marcha o no; None si no se pudo.
+    Una consulta por nombre, cada una con su plazo."""
+    out: list[str] = []
+    for p in patterns:
+        got = _call(*MANAGER, "ListUnitsByPatterns", "asas", [[], [p]], "a(ssssssouso)", path=path, most=LIST_MAX)
+        if not isinstance(got, list):
+            return None
+        out += [str(u[0]) for u in got if isinstance(u, tuple) and u]
+    return out
 
 
 def system_state(path: str = PRIVATE) -> str | None:

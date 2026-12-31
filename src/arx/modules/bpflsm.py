@@ -87,6 +87,7 @@ GATE_PINS = ("g_link",)
 BY_MAP = b"arx_denied_by"  # lo negado, por (cgroup, cuenta). El de un gate anterior a la 0.1.2 no lo tiene: no se sabe la cuenta
 GATE_DENIED = ("g_denied", "g_denied_by")
 KEPT_MAPS = "k_m_"         # los de kept.py: los pone y los quita quien los tiene
+EARLY_CUSTODY = "/sys/fs/bpf/arx-early-custody"        # what custodyboot closes, until the gate takes it into its set
 CUSTODY_PIN, CUSTODY_MAPS = "cu_", "cu_m_"      # lo de custodybook.py: sigue aunque su conjunto se descarte
 KEPT_IDS = ("intents",)    # mapas fijados fuera del conjunto que siguen en «ids» de un gate a otro (keep_pinned)
 IDS_ANY_FD = 2             # valor en «ids»: ningún descriptor (ni para leer) a quien no esté registrado
@@ -262,6 +263,12 @@ _BTF = BTF
 BTF_KEEP_S = 30.0          # cuánto se guarda sin que nadie lo pida
 _kernel_btf: dict = {"key": None, "btf": None, "at": 0.0}
 _kernel_btf_lock = threading.Lock()
+
+
+def mntns_inum(btf: BTF) -> int | None:
+    """Where the number of a mount namespace is, inside `struct mnt_namespace`."""
+    ns, inum = btf.member("mnt_namespace", "ns"), btf.member("ns_common", "inum")
+    return None if ns is None or inum is None else ns + inum
 
 
 def kernel_btf(path: str | None = None) -> BTF:
@@ -5212,6 +5219,28 @@ def discard_set(path: str) -> None:
             os.unlink(os.path.join(path, n))
     if not kept:
         os.rmdir(path)
+
+
+def early_custody() -> str | None:
+    """The place where custodyboot left what is in custody, if it is there: a directory of the bpffs itself."""
+    try:
+        st = os.lstat(EARLY_CUSTODY)
+        if stat.S_ISDIR(st.st_mode) and st.st_dev == os.stat(os.path.dirname(EARLY_CUSTODY)).st_dev and \
+                pin_root_ok(os.path.dirname(EARLY_CUSTODY)) is not False:
+            return EARLY_CUSTODY
+    except OSError:
+        pass
+    return None
+
+
+def drop_early_custody() -> None:
+    """Takes away that place and what is pinned there, the programs before their maps. Without it, nothing."""
+    if (path := early_custody()) is None:
+        return
+    for n in sorted(os.listdir(path), key=lambda n: n.startswith(CUSTODY_MAPS)):
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(os.path.join(path, n))
+    os.rmdir(path)
 
 
 def link_program(lfd: int) -> tuple[int, bytes, bytes]:
