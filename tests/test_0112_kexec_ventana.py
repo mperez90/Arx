@@ -726,6 +726,33 @@ class Told(unittest.TestCase):
         self.assertEqual(f[0]["sev"], "high")
         self.assertIn("machine.slice/run-u3.service", f[0]["detail"])
 
+    def test_a_unit_found_before_is_asked_where_it_was(self):
+        d = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, d, True)
+        p = mock.patch.dict(m._unit_at, clear=True)
+        p.start()
+        self.addCleanup(p.stop)
+        web, user = d / "system.slice/web.service", d / "user.slice/user-1000.slice"
+        web.mkdir(parents=True)
+        user.mkdir(parents=True)
+        cg, person = web.stat().st_ino, user.stat().st_ino
+        self.assertEqual((m.unit_of(cg, str(d)), m.unit_of(person, str(d))), ("web.service", None))
+        with mock.patch.object(m.os, "listdir", side_effect=AssertionError("no hace falta")), \
+                mock.patch.object(m.os, "scandir", side_effect=AssertionError("no hace falta")):
+            self.assertEqual((m.unit_of(cg, str(d)), m.unit_of(person, str(d))), ("web.service", None))
+        web.rename(d / "system.slice/other.service")                       # con otro nombre: se busca de nuevo
+        self.assertEqual(m.unit_of(cg, str(d)), "other.service")
+        web.mkdir()                                                        # y el nombre de antes es de otra
+        self.assertEqual((m.unit_of(cg, str(d)), m.unit_of(web.stat().st_ino, str(d))), ("other.service", "web.service"))
+        (d / "system.slice/other.service").rmdir()
+        self.assertEqual(m.unit_of(cg, str(d)), "")
+        self.assertNotIn((str(d), cg), m._unit_at)
+        m._unit_at.clear()
+        with mock.patch.object(m, "UNITS_KEPT", 1):
+            m.unit_of(web.stat().st_ino, str(d))
+            m.unit_of(person, str(d))
+            self.assertEqual(len(m._unit_at), 1)
+
     def test_two_units_are_two_alerts(self):
         fps = {m.findings([self.ev(unit=u)])[0]["fp_key"] for u in ("a.service", "b.service")}
         self.assertEqual(len(fps), 2)

@@ -29,6 +29,7 @@ Los tres: CONFIG_MODULE_SIG=y, sig_enforce=N y escribible, ningún módulo carga
 """
 from __future__ import annotations
 
+import contextlib
 import glob
 import lzma
 import os
@@ -1562,13 +1563,28 @@ def user_slice_id() -> int | None:
 OWN_NAME_SLICES = ("system.slice", "arx.slice")      # las unidades de estas se dicen por su nombre a secas
 
 
+_unit_at: dict[tuple[str, int], tuple[str, str]] = {}     # {(árbol, id): (slice, unidad)}: dónde estaba la última vez
+UNITS_KEPT = 512
+
+
+def _unit_name(top: str, name: str) -> str | None:
+    return None if top == "user.slice" and re.fullmatch(r"user-\d+\.slice", name) else \
+        name if top in OWN_NAME_SLICES else f"{top}/{name}"
+
+
 def unit_of(cg_id: int, root: str = b.CGROUP_ROOT) -> str | None:
     """La unidad de un cgroup de segundo nivel, en cualquier slice: su nombre (en system.slice y en arx.slice),
     «slice/unidad» (en otro) o None si es la sesión de alguien (user-UID.slice) o no hay ninguno. «» si ya no existe (una
-    unidad efímera). Desde la copia del árbol (selfprotect._cg_entries)."""
+    unidad efímera). Desde la copia del árbol (selfprotect._cg_entries). La que ya se encontró se comprueba en su sitio
+    (el id de un cgroup es el inodo de su carpeta) y solo si ya no es ella se busca otra vez."""
     from arx.modules import selfprotect
     if not cg_id:
         return None
+    if at := _unit_at.get((root, cg_id)):
+        with contextlib.suppress(OSError):
+            if selfprotect._cg_stat(os.path.join(root, *at)).st_ino == cg_id:
+                return _unit_name(*at)
+        _unit_at.pop((root, cg_id), None)
     try:
         tops = sorted((n for n, isdir, _ino in selfprotect._cg_entries(root) if isdir),
                       key=lambda n: (n not in OWN_NAME_SLICES, n))
@@ -1578,8 +1594,10 @@ def unit_of(cg_id: int, root: str = b.CGROUP_ROOT) -> str | None:
         try:
             for name, isdir, ino in selfprotect._cg_entries(os.path.join(root, top)):
                 if isdir and ino == cg_id:
-                    return None if top == "user.slice" and re.fullmatch(r"user-\d+\.slice", name) else \
-                        name if top in OWN_NAME_SLICES else f"{top}/{name}"
+                    if len(_unit_at) >= UNITS_KEPT:
+                        _unit_at.clear()
+                    _unit_at[root, cg_id] = top, name
+                    return _unit_name(top, name)
         except OSError:
             continue
     return ""
