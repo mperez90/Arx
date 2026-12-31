@@ -1013,6 +1013,11 @@ class EveryProgram(unittest.TestCase):
         """Con una carpeta y un lector: los programas entran, deciden sobre lo suyo y al soltarla se abre como antes."""
         there = tempfile.mkdtemp(prefix="arx-load-", dir="/srv")          # /run y /tmp no pueden ir a custodia
         self.addCleanup(shutil.rmtree, there, True)
+        fd = os.open(there, os.O_PATH)
+        self.addCleanup(os.close, fd)
+        if custodybook._fs_of(fd) is None:        # /srv on a file system that cannot go into custody (btrfs)
+            subprocess.run(["mount", "-t", "tmpfs", "tmpfs", there], check=True, capture_output=True)
+            self.addCleanup(subprocess.run, ["umount", there], capture_output=True)
         one = os.path.join(there, "uno")
         pathlib.Path(one).write_text("a", encoding="utf-8")
         cg = tempfile.mkdtemp(prefix="arx-load-", dir=CGROUP2)

@@ -109,6 +109,7 @@ test_0112_nucleo_carga_root.EveryProgram.test_burst  # corre en el trabajo root,
 test_0112_nucleo_carga_root.EveryProgram.test_cg2_watch  # corre en el trabajo root, en la VM Debian 13 (núcleo de Debian al día)
 test_0112_nucleo_carga_root.EveryProgram.test_closed_ports  # corre en el trabajo root, en la VM Debian 13 (núcleo de Debian al día)
 test_0112_nucleo_carga_root.EveryProgram.test_crypt_probe  # corre en el trabajo root, en la VM Debian 13 (núcleo de Debian al día)
+test_0112_nucleo_carga_root.EveryProgram.test_custody_book  # corre en el trabajo root, en la VM Debian 13 (núcleo de Debian al día)
 test_0112_nucleo_carga_root.EveryProgram.test_dns_asked  # corre en el trabajo root, en la VM Debian 13 (núcleo de Debian al día)
 test_0112_nucleo_carga_root.EveryProgram.test_enforcer  # corre en el trabajo root, en la VM Debian 13 (núcleo de Debian al día)
 test_0112_nucleo_carga_root.EveryProgram.test_landlock_trace  # corre en el trabajo root, en la VM Debian 13 (núcleo de Debian al día)

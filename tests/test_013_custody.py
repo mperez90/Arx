@@ -629,6 +629,9 @@ class Salas(Base):
         self.k._tl.peer = (pid, 0, a)
         with mock.patch.object(selfprotect, "_peer_pid", return_value=pid):
             r = self.desk.answer("custody_join", {"id": rid, "what": what}, pid)
+        link = self.desk.links.get(rid)
+        if link is not None:
+            self.addCleanup(link.close)
         return r, b
 
     def opened(self, who="opi"):

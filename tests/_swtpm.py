@@ -44,6 +44,13 @@ class SwTPM:
         self.port = None
 
     def start(self):
+        for _ in range(4):      # otro programa puede quedarse con el puerto entre elegirlo y usarlo: se elige otro
+            if self._up():
+                return
+            self.stop()
+        raise RuntimeError("swtpm did not start")
+
+    def _up(self) -> bool:
         self.port = _free_port()
         ctrl = _free_port()
         self.proc = launch(
@@ -57,10 +64,10 @@ class SwTPM:
                 with socket.create_connection(("127.0.0.1", self.port), timeout=2) as c:
                     c.sendall(struct.pack(">HII", tpmseal.TPM_ST_NO_SESSIONS, 10, tpmseal.CC_READ_CLOCK))
                     if len(c.recv(64)) >= 10:
-                        return
+                        return True
             except OSError:
                 pass
-        raise RuntimeError("swtpm did not start")
+        return False
 
     def stop(self):
         if self.proc is not None:

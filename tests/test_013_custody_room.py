@@ -90,6 +90,7 @@ class Shell(unittest.TestCase):
         self.addCleanup(os.close, self.wake_r)
         self.addCleanup(os.close, self.wake)
         self.gate = gate or Gate()
+        self.addCleanup(self.gate.close)
         self.s = room.Session(master, room.Wire(a), self.gate, -1, self.wake_r, lambda: room.end_of(self.pid), again, orphan_s)
 
         def run():
@@ -199,6 +200,7 @@ class Terminal(Shell):
 class Reinicio(Shell):
     def test_el_gate_vuelve_y_la_sala_sigue(self):
         new = Gate()
+        self.addCleanup(new.close)
         self.open(again=lambda: new)
         self.type(b"echo a-$((1+1))\n")
         self.until(lambda: b"a-2" in self.shown)

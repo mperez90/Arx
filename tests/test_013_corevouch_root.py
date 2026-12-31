@@ -9,6 +9,7 @@ import os
 os.environ["ARX_LANG"] = "es"
 
 import contextlib  # noqa: E402
+import itertools  # noqa: E402
 import platform  # noqa: E402
 import shutil  # noqa: E402
 import struct  # noqa: E402
@@ -67,6 +68,7 @@ def logged_in() -> None:
 
 class WithTheSet(unittest.TestCase):
     """El conjunto de códigos con los mapas de coreguard, y este proceso como gate."""
+    names = itertools.count()       # sin repetir entre pruebas: systemd puede no haber soltado aún la unidad de la anterior
 
     def setUp(self):
         self.g = bpflsm.SecretGuard.create((os.getpid(), kshield.start_ticks(os.getpid())), name=bpflsm.new_set_name())
@@ -75,7 +77,6 @@ class WithTheSet(unittest.TestCase):
         self.core = cg.CoreGuard()
         self.dir = tempfile.mkdtemp(prefix="arx-vouch-", dir="/run")
         self.addCleanup(shutil.rmtree, self.dir, True)
-        self.names = iter(range(100))
 
     def rule(self, *codes, week):
         """Lo que se hace con esos códigos (con los demás, nada), en la primera semana o pasada."""
