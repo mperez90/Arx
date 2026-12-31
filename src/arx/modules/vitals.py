@@ -250,13 +250,18 @@ def counted(where: str, error: BaseException) -> None:
     _count_silenced(where, error)
 
 
+# The folder of the package, as the compiled code names it (also inside the .pyz): a checkout under a folder with the
+# same name does not count.
+_ARX_CODE = os.path.dirname(os.path.dirname(counted.__code__.co_filename)) + os.sep
+
+
 def _place(error: BaseException) -> str:
     """« (kshield:6445 < kguard:1971)»: dónde saltó, en el código de Arx, y quién lo llamó. Sin eso, el error de un hilo
     con cien pasos no dice cuál era."""
     at, tb = [], error.__traceback__
     while tb is not None:
         code = tb.tb_frame.f_code
-        if f"{os.sep}arx{os.sep}" in code.co_filename:
+        if code.co_filename.startswith(_ARX_CODE):
             at.append(f"{os.path.basename(code.co_filename).removesuffix('.py')}:{tb.tb_lineno}")
         tb = tb.tb_next
     return f" ({' < '.join(at[:-4:-1])})" if at else ""

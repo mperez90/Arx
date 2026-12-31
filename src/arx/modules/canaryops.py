@@ -319,28 +319,36 @@ def serve(execute, _stop_for_tests: bool = False):
                 w["to"] = _ended(float(w.get("beat") or w["from"]), now)   # Y2: hasta que acabó, no hasta ahora
         st["windows"] = (ws + [{"pid": os.getpid(), "from": now, "to": None, "guard": True, "beat": now}])[-MAX_WINDOWS:]
         _write(st)
-    stop = threading.Event()
+    stop, busy = threading.Event(), threading.Lock()
+
+    def end():
+        with busy:             # the round under way finishes first: nothing is written after this returns
+            stop.set()
 
     def loop():
         seen, beat = None, time.monotonic()
         bell = sweepwatch.Bell(lambda: [str(_path())])
         while not stop.wait(0 if bell.wait(IDLE_S) else POLL_S):
             try:
-                bell.arm()     # antes de mirar: la petición que llegue desde ahora despierta al hilo
-                if time.monotonic() - beat >= BEAT_S:
-                    beat = time.monotonic()
-                    _beat_window(os.getpid(), time.time())
-                stamp = _stamp()
-                if stamp == seen:
-                    continue
-                for req in _claim_all():   # Y1: cada una en su hilo: un `plant` largo no hace esperar a un `count`
-                    threading.Thread(target=_serve_one, args=(execute, req), name="arx-canary-op", daemon=True).start()
-                seen = _stamp()
+                with busy:
+                    if stop.is_set():
+                        break
+                    bell.arm()     # antes de mirar: la petición que llegue desde ahora despierta al hilo
+                    if time.monotonic() - beat >= BEAT_S:
+                        beat = time.monotonic()
+                        _beat_window(os.getpid(), time.time())
+                    stamp = _stamp()
+                    if stamp == seen:
+                        continue
+                    for req in _claim_all():   # cada una en su hilo: un `plant` largo no hace esperar a un `count`
+                        threading.Thread(target=_serve_one, args=(execute, req), name="arx-canary-op",
+                                         daemon=True).start()
+                    seen = _stamp()
             except Exception:  # noqa: BLE001 - un disco lleno o un fichero roto no tumban al guardián
                 pass
     threading.Thread(target=loop, name="arx-canary-ops", daemon=True).start()
     if _stop_for_tests:
-        return stop.set
+        return end
     atexit.register(_leave_quietly)
     return None
 

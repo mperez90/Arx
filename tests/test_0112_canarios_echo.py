@@ -1017,6 +1017,27 @@ class Final(Base):
         rc, lines = ops.run("count", {}, lambda: ran.append(1) or (0, ["local"]))
         self.assertEqual((rc, ran), (0, [1]))
 
+    def test_nothing_is_written_once_it_has_stopped(self):
+        ops = self.ops
+        inside, go = threading.Event(), threading.Event()
+        real = ops._beat_window
+
+        def beat(pid, at):
+            inside.set()
+            go.wait(5)
+            real(pid, at)
+        with mock.patch.object(ops, "BEAT_S", 0.0), mock.patch.object(ops, "IDLE_S", 0.05), \
+                mock.patch.object(ops, "_beat_window", beat):
+            stop = ops.serve(lambda op, a: (0, []), _stop_for_tests=True)
+            self.assertTrue(inside.wait(5))
+            t = threading.Thread(target=stop)
+            t.start()
+            t.join(0.2)
+            self.assertTrue(t.is_alive())       # it waits for the round under way
+            go.set()
+            t.join(5)
+            self.assertFalse(t.is_alive())
+
     def test_y2_the_guardian_beats_and_its_window_closes_at_its_last_beat(self):
         ops, t = self.ops, time.time()
         ops._add_window(4242, t - 100, None, guard=True)   # el guardián anterior: latió por última vez a t - 60 y murió

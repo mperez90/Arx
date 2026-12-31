@@ -57,6 +57,15 @@ class Counting(Isolated):
             vitals.swallowed("guard.y", err)
         self.assertRegex(vitals.silenced_status()["where"]["guard.y"]["error"], r"^TypeError: .* \(vitals:\d+\)$")
 
+    def test_a_checkout_in_a_folder_with_the_same_name_does_not_count(self):
+        scope = {}
+        exec(compile("def fail():\n    raise TypeError('x')\n", os.sep.join(("", "home", "t", "arx", "tests", "a.py")),
+                     "exec"), scope)
+        try:
+            scope["fail"]()
+        except TypeError as err:
+            self.assertEqual(vitals._place(err), "")
+
     def test_a_record_that_cannot_be_described_does_not_lose_the_others(self):
         from arx.modules import kguard
         c = object.__new__(kguard.KernelCover)

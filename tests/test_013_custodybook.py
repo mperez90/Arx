@@ -393,7 +393,7 @@ class TheDescriptors(WithKernel):
         k = self.kp = self.keeper(self.set("one"))
         k.lock, k._guardian_objects, self.shown = threading.Lock(), [], []
         k.mg = types.SimpleNamespace(hold=lambda: None, release=lambda: None, hold_attempts=lambda: [],
-                                     protect_ids=lambda fds, **kw: self.shown.append(set(fds)))
+                                     protect_ids=lambda fds, **kw: self.shown.append(set(fds())))
         k._arx_fds = lambda: k.custody.own_fds()
         k.creating = types.MethodType(selfprotect.Keeper.creating, k)
         self.patch(selfprotect, "_shared_fds", lambda k: [])
