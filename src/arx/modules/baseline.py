@@ -1288,14 +1288,26 @@ def is_sealed(base: dict | None) -> bool:
 
 def _auto_retire() -> list[str]:
     """Quita el temporizador y el estado del aprendizaje automático. Devuelve lo que no se pudo quitar."""
+    from arx import stateseal
     from arx.modules import service
     left: list[str] = []
-    service.remove_auto_timer(left)
+    if config.in_service() or not stateseal.governs():   # con un gate que firma, el temporizador lo retira el guardián
+        service.remove_auto_timer(left)
     try:
         config.remove_state(_auto_path())
     except OSError as e:
         left.append(f"{_auto_path()} ({e.strerror or type(e).__name__})")
     return left
+
+
+def auto_upkeep(base: dict | None) -> list[str]:
+    """El guardián, en cada barrido: con la base sellada, o sin aprendizaje automático en marcha, no queda ni su
+    temporizador ni su estado. Una orden de la terminal no puede olvidar esas piezas de Arx sin una cuenta."""
+    from arx.modules import service
+    kept = os.path.lexists(_auto_path())
+    if kept and not is_sealed(base):
+        return []
+    return _auto_retire() if kept or service.auto_timer_left() else []
 
 
 def auto_already_sealed() -> int:
@@ -1326,11 +1338,11 @@ def auto_cancel() -> int:
 def auto_tick() -> int:
     """Lo ejecuta el temporizador cada hora: una muestra y, si procede, sella sola y se retira."""
     from arx import stateseal
-    if is_sealed(load()):   # la selló el guardián, o alguien a mano: el temporizador ya no tiene nada que hacer
+    if stateseal.governs():
+        return 0   # base-firmada: con un gate que firma, aprende y retira el guardián en sus barridos (sin cuenta, root no)
+    if is_sealed(load()):   # la selló alguien a mano: el temporizador ya no tiene nada que hacer
         _auto_retire()
         return 0
-    if stateseal.governs():
-        return 0   # base-firmada: con un gate que firma, aprende el guardián en sus barridos (sin cuenta, root no)
     state = auto_state()
     if not state:
         return 0  # ya no está activo

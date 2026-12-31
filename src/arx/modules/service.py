@@ -803,15 +803,29 @@ def _refresh_auto_timer() -> bool:
     return True
 
 
+def auto_timer_left() -> bool:
+    """¿Queda algo del temporizador del aprendizaje automático: sus ficheros, o apuntado como pieza de Arx?"""
+    from arx.modules import integrity
+    return any(os.path.lexists(p) for p in (AUTO_TIMER_PATH, AUTO_SERVICE_PATH, AUTO_TIMER_WANTS)) or \
+        not {AUTO_TIMER_PATH, AUTO_SERVICE_PATH}.isdisjoint(integrity.own_artifacts())
+
+
 def remove_auto_timer(left: list[str] | None = None) -> None:
+    from arx.modules import integrity
     if _systemd_available() and _is_root():
-        there = any(os.path.lexists(p) for p in (AUTO_TIMER_PATH, AUTO_SERVICE_PATH, AUTO_TIMER_WANTS))
+        units = (AUTO_SERVICE_PATH, AUTO_TIMER_PATH)
+        there = any(os.path.lexists(p) for p in (*units, AUTO_TIMER_WANTS))
+        if there:   # primero deja de ser de Arx y de la base, y después se borra: al revés, su falta se avisaría
+            for p in (*units, AUTO_TIMER_WANTS):
+                integrity.retire_own(p)
+        _seal_extra(list(units), add=False)
         if there:
             systemctl("disable", "--now", "arx-learn.timer", check=False)
-        for p in (AUTO_TIMER_PATH, AUTO_SERVICE_PATH):
+        for p in units:
             _taken(p, [] if left is None else left)
         # la que no se pudo quitar sigue siendo de Arx: olvidarla la haría pasar luego por ajena
-        _seal_extra([p for p in (AUTO_SERVICE_PATH, AUTO_TIMER_PATH) if not os.path.lexists(p)], add=False)
+        if stay := [p for p in units if os.path.lexists(p)]:
+            _seal_extra(stay, add=True)
         if there:
             systemctl("daemon-reload", check=False)
 

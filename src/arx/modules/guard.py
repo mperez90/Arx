@@ -4330,6 +4330,7 @@ def run(once: bool = False, interval: int = 30, chat: bool = False, enforce: boo
             _quietly(lambda: _daily_report(cfg), None)
             if not once:
                 from arx.modules import custodyready
+                _quietly(lambda: baseline.auto_upkeep(base), [])
                 _quietly(custodyready.keep, [])   # los servicios que leen lo que está en custodia, desde que arrancan
             if not once:   # 0.1.2 (cadena, S-H4, S-H5): las llaves de Arx en la base de rpm, como las trae el paquete
                 from arx.modules import repokeys

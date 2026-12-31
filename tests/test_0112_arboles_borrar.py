@@ -558,7 +558,7 @@ class TheCommandSide(_Dirs):
                 mock.patch.object(service, "_taken", taken), \
                 mock.patch.object(service, "_seal_extra", lambda paths, add: forgot.append((list(paths), add))):
             service.remove_auto_timer(left)
-        self.assertEqual((left, forgot), ([str(stays)], [([str(goes)], False)]))
+        self.assertEqual((left, forgot), ([str(stays)], [([str(goes), str(stays)], False), ([str(stays)], True)]))
 
     def test_what_is_not_there_or_has_others_files_is_not_left(self):
         from arx.modules import service

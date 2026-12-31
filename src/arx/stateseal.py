@@ -1403,6 +1403,11 @@ def removing():
         _st["removing"] = before
 
 
+def leaving() -> bool:
+    """¿Se está desinstalando, con un gate que gobierna? Solo se olvida lo de REMOVAL: el resto se queda como está."""
+    return bool(_st["removing"]) and governs()
+
+
 def _order(path: Path, name: str, raw: bytes | None):
     """Una orden: el anuncio, si gobierna un gate con manifiesto (None: como siempre; STAGED: se queda sin escribir)."""
     m = _cli_mode()

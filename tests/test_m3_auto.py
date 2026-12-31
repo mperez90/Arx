@@ -97,7 +97,7 @@ class AutoTickFlow(unittest.TestCase):
         base = _mature_base()
         base["meta"]["sealed"] = True
         for gate in False, True:
-            for what in self.b.auto_tick, self.b.auto_already_sealed:
+            for what in self.b.auto_already_sealed, *(() if gate else (self.b.auto_tick,)):
                 with self.subTest(gate=gate, what=what.__name__):
                     self.b.config.write_json(self.b._auto_path(), {"started_at": NOW.isoformat(), "days": 3})
                     with mock.patch.object(self.b, "run") as run, mock.patch.object(self.b, "load", return_value=base), \
@@ -105,8 +105,24 @@ class AutoTickFlow(unittest.TestCase):
                          mock.patch("arx.modules.service.remove_auto_timer") as rm:
                         self.assertEqual(what(), 0)
                     run.assert_not_called()
-                    rm.assert_called_once()
+                    self.assertEqual(rm.call_count, 0 if gate else 1)   # con un gate que firma, el guardián
                     self.assertEqual(self.b.auto_state(), {})
+
+    def test_the_guardian_retires_what_is_left_of_the_timer(self):
+        sealed = {"meta": {"sealed": True}}
+        for base, state, units, want in ((sealed, True, True, 1), (sealed, True, False, 1), (sealed, False, True, 1),
+                                         (sealed, False, False, 0), ({}, True, True, 0), ({}, False, True, 1), (None, False, False, 0)):
+            with self.subTest(base=base, state=state, units=units):
+                self.b._auto_path().unlink(missing_ok=True)
+                if state:
+                    self.b.config.write_json(self.b._auto_path(), {"started_at": NOW.isoformat(), "days": 3})
+                with mock.patch.object(self.b.config, "in_service", return_value=True), \
+                     mock.patch("arx.stateseal.governs", return_value=True), \
+                     mock.patch("arx.modules.service.auto_timer_left", return_value=units), \
+                     mock.patch("arx.modules.service.remove_auto_timer") as rm:
+                    self.assertEqual(self.b.auto_upkeep(base), [])
+                self.assertEqual(rm.call_count, want)
+                self.assertEqual(self.b._auto_path().exists(), state and not want)
 
     def test_with_a_gate_that_signs_the_guard_takes_the_samples(self):
         self.b.config.write_json(self.b._auto_path(), {"started_at": NOW.isoformat(), "days": 3})
@@ -152,6 +168,29 @@ class AutoTickFlow(unittest.TestCase):
 
 
 class TheTimerOfTheUnits(unittest.TestCase):
+    def test_it_stops_being_of_arx_before_it_goes(self):
+        from arx.modules import integrity, service
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, True)
+        paths = {n: os.path.join(d, n) for n in ("AUTO_SERVICE_PATH", "AUTO_TIMER_PATH", "AUTO_TIMER_WANTS")}
+        for p in paths.values():
+            with open(p, "w", encoding="utf-8") as f:
+                f.write("[Unit]\n")
+        seen, own = [], {paths["AUTO_SERVICE_PATH"]: "x"}
+
+        def step(what):
+            return lambda *_a, **_k: seen.append((what, all(os.path.lexists(p) for p in list(paths.values())[:2])))
+        with mock.patch.multiple(service, **paths, _systemd_available=lambda: True, _is_root=lambda: True,
+                                 _seal_extra=step("seal"), systemctl=step("systemctl")), \
+                mock.patch.multiple(integrity, retire_own=step("retire"), own_artifacts=lambda: own):
+            self.assertTrue(service.auto_timer_left())
+            service.remove_auto_timer()
+            self.assertEqual(seen, [("retire", True)] * 3 + [("seal", True), ("systemctl", True), ("systemctl", False)])
+            os.unlink(paths["AUTO_TIMER_WANTS"])
+            self.assertTrue(service.auto_timer_left())       # ya no hay ficheros, y sigue apuntado como pieza de Arx
+            own.clear()
+            self.assertFalse(service.auto_timer_left())
+
     def removed(self, *there):
         from arx.modules import service
         d = tempfile.mkdtemp()
@@ -161,6 +200,7 @@ class TheTimerOfTheUnits(unittest.TestCase):
             with open(paths[n], "w", encoding="utf-8") as f:
                 f.write("[Unit]\n")
         with mock.patch.multiple(service, **paths, _systemd_available=lambda: True, _is_root=lambda: True), \
+             mock.patch("arx.modules.integrity.retire_own"), \
              mock.patch.object(service, "_seal_extra") as seal, mock.patch.object(service, "systemctl") as ctl:
             service.remove_auto_timer()
         self.assertEqual(seal.call_args.kwargs, {"add": False})
