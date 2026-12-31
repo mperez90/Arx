@@ -10,7 +10,9 @@ identidad en duda, algo por escribir. Y lo que no se puede leer cuenta como un c
 """
 from __future__ import annotations
 
+import hashlib
 import os
+import stat
 import time
 
 from arx import config
@@ -22,12 +24,15 @@ CALM_S = 20.0           # con todo igual, cada cuánto se da la vuelta entera
 ONLY_ASKS = frozenset({"status", "windows", "names", "grant_check", "permit_check", "secrets_state", "dest_check", "dest_get",
                        "work_list", "bind_owner", "dns_asked", "config", "config_gen", "lineage", "units_state",
                        "version_drops"})
+# lo que el guardián anuncia en cada barrido de lo que escribe: se contesta y se guarda en el acto, y la vuelta no lo mira
+GUARD_WRITES = frozenset({"manifest_begin", "manifest_commit"})
+STATE_MAX = 4 * 1024 * 1024     # un estado del gate más grande no es suyo: no se lee aquí
 
 
 # lo que el gate deja para una vuelta siguiente
 WAITING = ("totp_wait", "_exit_wait", "_auth_recheck", "_adopt_unverified", "_kernel_due", "_exiting", "_auth_later",
            "_put_later", "_guard_hold", "_keep_wait", "auth_unsaved", "_unsure", "kexec_open", "crash_down")
-PARTS = ("asked", "cfg", "mounts", "units", "procs", "files", "tpm", "kdump", "fds", "user_slice", "unlike",
+PARTS = ("asked", "cfg", "mounts", "units", "procs", "files", "state", "tpm", "kdump", "fds", "user_slice", "unlike",
          "slice_writer", "known")
 
 
@@ -51,10 +56,16 @@ class Calm:
             with selfprofile.section(f"calm.{name}"):
                 pass
 
-    def note(self, op) -> None:
+    def note(self, op, pid=None) -> None:
         """Se ha pedido algo que puede cambiar lo que tiene el gate."""
-        if not isinstance(op, str) or op not in ONLY_ASKS:
-            self.asked += 1
+        if isinstance(op, str):
+            if op in ONLY_ASKS:
+                return
+            if op in GUARD_WRITES and pid is not None:
+                from arx.modules import selfprotect as sp
+                if sp.is_service(pid):
+                    return
+        self.asked += 1
 
     def start(self, keeper, procs: dict) -> bool:
         """Al empezar la vuelta, antes de mirar nada. True: en calma."""
@@ -117,13 +128,34 @@ def _to_record(k) -> bool:
 
 
 def _paths(k) -> tuple:
-    from arx import accounts, tpmseal
+    from arx import tpmseal
     from arx.modules import selfprotect as sp
     paths = [str(p) for p in (
-        *(p for key in sp.WATCHED for p in sp.watched_paths(key)), sp._totp_path(),
-        config.state_dir() / accounts.GATE_STATE, tpmseal.auth_path())]
+        *(p for key in sp.WATCHED for p in sp.watched_paths(key)), sp._totp_path(), tpmseal.auth_path())]
     # de un enlace, también aquello a lo que lleva: es lo que se lee
     return tuple(dict.fromkeys([*paths, *(os.path.realpath(p) for p in paths)]))
+
+
+def _state(k) -> tuple | None:
+    """El estado que guarda el gate (gate-auth.json): None si no está; mientras diga lo que el gate escribió, siempre lo
+    mismo, aunque lo haya vuelto a escribir. Es lo que comprueba la vuelta entera (Keeper.watch_auth_file)."""
+    from arx import accounts
+    path = config.state_dir() / accounts.GATE_STATE
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        return None
+    sig, who, mine = statsig.sig(st), (st.st_mode, st.st_uid, st.st_gid), getattr(k, "_auth_sig", None)
+    if not isinstance(mine, str) or not stat.S_ISREG(st.st_mode) or st.st_size > STATE_MAX:
+        if statsig.racy(sig):
+            raise Changed("racy")
+        return ("as it is", sig, *who)
+    seen = k.__dict__.get("_state_seen")
+    if seen is None or seen[0] != sig or statsig.racy(sig):
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+        with os.fdopen(fd, "rb") as f:
+            seen = k.__dict__["_state_seen"] = (sig, hashlib.sha256(f.read(STATE_MAX + 1)).hexdigest())
+    return ("own" if seen[1] == getattr(k, "_auth_sig", None) else seen[1], *who)
 
 
 def _sign(k, procs: dict) -> tuple:
@@ -147,12 +179,13 @@ def _sign(k, procs: dict) -> tuple:
     files = sweepwatch.files(*_paths(k))
     if statsig.racy(files):
         raise Changed("racy")
+    state = _state(k)
     kd, kdump = k.__dict__.get("kd"), None
     if k.mg is not None:                     # quién carga el kernel de volcado, y si ya está cargado
         kdump = (modguard.crash_kernel(), kdumpid.present() if kd is None else tuple(sorted(kd.exes)))
         if kd is not None and kd.stop_ev.is_set():
             raise Changed("kdump")
     tpm = tuple(sorted(tpmusers.exe_stats().items())) if getattr(k.sg, "tpm_guarded", False) else None
-    return (sweepwatch.mounts(), tuple(units), born, files, tpm, kdump, tuple(k._arx_fds()),
+    return (sweepwatch.mounts(), tuple(units), born, files, state, tpm, kdump, tuple(k._arx_fds()),
             modguard.user_slice_id(), tuple(peerid.unlike()), bool(getattr(k, "slice_who", None)),
             (k._units_ready(), getattr(k.__dict__.get("known"), "tools", None), bool(sp._PREPARED.get("half_kept"))))

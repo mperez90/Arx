@@ -3251,18 +3251,31 @@ def _children(pid: int) -> list[int]:
     """Los hijos de un proceso: /proc/<pid>/task/*/children (cada hilo los suyos); sin ese fichero (CONFIG_PROC_CHILDREN
     apagado), recorriendo los ppid de /proc."""
     try:
-        tids = os.listdir(f"/proc/{int(pid)}/task")
+        task = os.open(f"/proc/{int(pid)}/task", os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
     except OSError:
         return []
     out: list[int] = []
     supported = False
-    for t in tids:
-        try:
-            with open(f"/proc/{int(pid)}/task/{t}/children", newline="\n") as f:
-                out += [int(x) for x in f.read().split() if x.isdigit()]
-            supported = True
-        except OSError:
-            continue
+    try:                    # desde su directorio, sin recorrer /proc por cada hilo: el gate lo mira en cada vuelta
+        for t in os.listdir(task):
+            try:
+                fd = os.open(f"{t}/children", os.O_RDONLY | os.O_CLOEXEC, dir_fd=task)
+            except OSError:
+                continue
+            try:
+                raw = b""
+                while part := os.read(fd, 4096):
+                    raw += part
+                out += [int(x) for x in raw.split() if x.isdigit()]
+                supported = True
+            except OSError:
+                continue
+            finally:
+                os.close(fd)
+    except OSError:         # terminó mientras se miraba
+        pass
+    finally:
+        os.close(task)
     if supported:
         return out
     return [p for p in _all_pids() if (st := _stat(p)) and st[0] == pid and p != pid]
@@ -13372,10 +13385,10 @@ class Keeper:
                 c.sendall((json.dumps({"ok": False, "why": why}) + "\n").encode())
                 return
         try:
-            self._calm().note(req.get("op"))     # antes y después: la vuelta que coincida con ella no es la última
+            self._calm().note(req.get("op"), pid)     # antes y después: la vuelta que coincida con ella no es la última
             self._answer(c, req, pid)
         finally:
-            self._calm().note(req.get("op"))
+            self._calm().note(req.get("op"), pid)
             if slot:
                 self.bodies.release()
 

@@ -310,6 +310,15 @@ class WhatTheGateReadsAgain(unittest.TestCase):
             alive.pop(600)
             self.assertEqual((k._arx_procs(), len(walks)), ({500: 1, 501: 4}, 9))                  # terminó mientras se miraba
 
+    def test_a_link_to_nothing_or_to_a_folder_is_no_tool(self):
+        d = os.path.realpath(os.path.dirname(self.status))
+        os.makedirs(f"{d}/usr/bin/sub")
+        for name, to in (("gone", "nowhere"), ("loop", "loop"), ("folder", "sub")):
+            os.symlink(to, f"{d}/usr/bin/{name}")
+        with mock.patch.object(kshield, "TOOL_DIRS", (f"{d}/usr/bin",)), \
+                mock.patch.object(procid, "trusted_file", os.stat):
+            self.assertEqual(kshield.find_tools(("gone", "loop", "folder", "sub")), [])
+
     def test_a_tool_is_resolved_only_where_it_is(self):
         d = os.path.realpath(os.path.dirname(self.status))
         os.makedirs(f"{d}/usr/bin")
@@ -323,7 +332,7 @@ class WhatTheGateReadsAgain(unittest.TestCase):
                 mock.patch.object(procid, "trusted_file", lambda p: None if p.endswith("fsck") else os.stat(p)), \
                 mock.patch.object(kshield.os.path, "realpath", lambda p: seen.append(p) or real(p)):
             self.assertEqual(kshield.find_tools(("lvm", "swapon", "fsck", "blkid")), [f"{d}/usr/bin/lvm"])
-            self.assertEqual(seen[3:], [f"{d}/usr/bin/{n}" for n in ("lvm", "swapon", "fsck")])
+            self.assertEqual(seen[3:], [f"{d}/usr/bin/swapon"])           # solo un enlace lleva a otro sitio
             with mock.patch("arx.modules.statsig.settled", return_value=True), \
                     mock.patch.object(kshield.os, "listdir", side_effect=os.listdir) as read:
                 for change, want, n in ((None, ["lvm"], 1), (None, ["lvm"], 1), ("blkid", ["lvm", "blkid"], 2), (None, ["lvm", "blkid"], 2)):

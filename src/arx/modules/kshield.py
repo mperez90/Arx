@@ -5698,11 +5698,15 @@ def find_tools(names) -> list[str]:
         for d, there in dirs:
             if name not in there:
                 continue
+            real = os.path.join(d, name)       # `d` ya es la ruta real: solo un enlace la cambia
             try:
-                real = os.path.realpath(os.path.join(d, name))
+                mode = os.lstat(real).st_mode
+                if stat.S_ISLNK(mode):
+                    real = os.path.realpath(real)
+                    mode = os.stat(real).st_mode
             except OSError:
                 continue
-            if real in out or not os.path.isfile(real):
+            if real in out or not stat.S_ISREG(mode):
                 continue
             if procid.trusted_file(real) is not None:
                 out.append(real)

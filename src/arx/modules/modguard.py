@@ -1347,10 +1347,12 @@ class ModGuard:
 
     def seq(self) -> int:
         try:
-            raw = b._elem(b.BPF_MAP_LOOKUP_ELEM, self.seq_fd, struct.pack("<I", 0), b"\0" * 8)
+            count = self.__dict__.get("_seq")
+            if count is None or count.fd != self.seq_fd:
+                count = self._seq = b.Counter(self.seq_fd)
+            return count.read()
         except (b.BpfError, OSError):
             return self.last_seq
-        return struct.unpack("<Q", raw[:8])[0] if raw else self.last_seq
 
     def loads(self) -> list[dict]:
         """0.1.2 (H11): las cargas de programas BPF apuntadas desde la última vez (y fuera del mapa)."""

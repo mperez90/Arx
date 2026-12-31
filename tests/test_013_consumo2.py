@@ -7,7 +7,9 @@ import os
 os.environ["ARX_LANG"] = "es"
 
 import contextlib  # noqa: E402
+import hashlib  # noqa: E402
 import mmap  # noqa: E402
+import pathlib  # noqa: E402
 import shutil  # noqa: E402
 import sys  # noqa: E402
 import tempfile  # noqa: E402
@@ -18,7 +20,7 @@ from unittest import mock  # noqa: E402
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
-from arx import cgroupfs, config  # noqa: E402
+from arx import accounts, cgroupfs, config  # noqa: E402
 from arx.modules import actionlog, canaryops, dnsearly, dnstunnel, events, gatecalm, kdumpid, modguard, peerid  # noqa: E402
 from arx.modules import pkgdb, pkgstory, pkgtx, provenance, sweepcache  # noqa: E402
 from arx.modules import selfprotect, statsig, sweepwatch, tpmusers, users, vitals  # noqa: E402
@@ -1184,6 +1186,49 @@ class TheCalmOfTheGate(Tmp):
         got = [self.turn() for _ in range(int(gatecalm.CALM_S / 2))]
         self.assertEqual(got, [True] * (len(got) - 1) + [False])
 
+    def test_its_own_state_written_again_is_not_a_change(self):
+        self.patch(config, "state_dir", lambda: pathlib.Path(self.d))
+        path = pathlib.Path(self.d) / accounts.GATE_STATE
+
+        def write(text, own=True):
+            path.unlink(missing_ok=True)
+            self.put(path.name, text)
+            if own:
+                self.k._auth_sig = hashlib.sha256(text.encode()).hexdigest()
+
+        def link():
+            path.unlink()
+            path.symlink_to(self.put("other", "three"))
+        for name, change in (("content", lambda: write("three", own=False)), ("mode", lambda: path.chmod(0o604)),
+                             ("gone", path.unlink), ("link", link)):
+            with self.subTest(name):
+                write("one")
+                self.calm = gatecalm.Calm()
+                self.settle()
+                write("two")                            # aunque sea de ahora mismo
+                self.assertTrue(self.turn())
+                change()
+                self.assertFalse(self.turn())
+        write("one")
+        self.settle()
+        write("four", own=False)                        # nadie la repone: dicho una vez, y otra vez en calma
+        self.assertFalse(self.turn())
+        self.assertTrue(self.turn())
+
+    def test_what_the_guardian_announces_each_sweep_is_not_a_change(self):
+        service = mock.Mock(side_effect=lambda pid: pid == 10)
+        self.patch(selfprotect, "is_service", service)
+        self.settle()
+        for op in ("manifest_begin", "manifest_commit"):
+            self.calm.note(op, 10)
+            self.assertTrue(self.turn(), op)
+            for pid in (11, None):                       # de una orden, o sin saber de quién
+                self.calm.note(op, pid)
+                self.assertFalse(self.turn(), (op, pid))
+                self.assertTrue(self.turn())
+        self.calm.note("manifest_seed", 10)
+        self.assertFalse(self.turn())
+
     def test_each_signal_is_seen_in_that_turn(self):
         def birth():
             self.births[10] = 99
@@ -1385,7 +1430,7 @@ class TheCalmOfTheGate(Tmp):
 
     def test_every_request_is_noted_before_and_after(self):
         k, seen = mock.MagicMock(), []
-        k._calm.return_value.note.side_effect = seen.append
+        k._calm.return_value.note.side_effect = lambda op, pid=None: seen.append(op)
         k._answer.side_effect = lambda *a: seen.append("answer") or 1 / 0
         c = mock.Mock()
         c.recv.return_value = b'{"op": "unlock"}\n'
@@ -1751,8 +1796,8 @@ class TheLinksOfTheKernelCover(unittest.TestCase):
 
     def test_the_counter_is_the_one_of_its_map(self):
         import ctypes
-        from arx.modules import bpflsm, kguard, kshield
-        there = {5: 41, 6: 42, 7: 1}
+        from arx.modules import bpflsm, kguard, kshield, modguard
+        there = {5: 41, 6: 42, 7: 1, 9: 12}
 
         def sys_(cmd, attr):
             fd, key, value, flags = bpflsm._ELEM_ATTR.unpack(attr)
@@ -1771,10 +1816,42 @@ class TheLinksOfTheKernelCover(unittest.TestCase):
             self.assertEqual(kc.seq(), 42)
             there[6] = None
             self.assertEqual(kc.seq(), 3)                        # sin poder leerlo, lo último
+            mg = modguard.ModGuard.__new__(modguard.ModGuard)
+            mg.seq_fd, mg.last_seq = 9, 2
+            self.assertEqual(mg.seq(), 12)
+            there[9] = 13
+            self.assertEqual(mg.seq(), 13)
+            there[9] = None
+            self.assertEqual(mg.seq(), 2)
             self.assertEqual((lin.escapes(), items.call_count), ([], 0))
             there[7] = None
             lin.escapes()
             self.assertEqual(items.call_count, 1)                # y aquí se mira lo que haya
+
+    @unittest.skipUnless(os.path.exists("/proc/self/task"), "needs /proc")
+    def test_the_children_of_every_thread_are_found(self):
+        import subprocess
+        import threading
+        from arx.modules import selfprotect
+        kids, ready, done = [], threading.Event(), threading.Event()
+
+        def another():
+            kids.append(subprocess.Popen(["sleep", "30"]))
+            ready.set()
+            done.wait(20)                                       # el hijo es de este hilo mientras siga
+        t = threading.Thread(target=another)
+        t.start()
+        try:
+            self.assertTrue(ready.wait(10))
+            kids.append(subprocess.Popen(["sleep", "30"]))
+            self.assertLessEqual({k.pid for k in kids}, set(selfprotect._children(os.getpid())))
+        finally:
+            done.set()
+            t.join()
+            for k in kids:
+                k.kill()
+                k.wait()
+        self.assertEqual(selfprotect._children(kids[0].pid), [])
 
     def test_the_configuration_of_the_kernel_is_read_once_for_each_kernel(self):
         from arx.modules import kshield
