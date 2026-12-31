@@ -557,6 +557,38 @@ class HandSet(unittest.TestCase):
                                         state={"set": SET, "totp_wait": True})
         self.assertEqual((got["ok"], reg), (False, True))
 
+    def test_its_own_set_that_cannot_be_adopted_yet_keeps_it_registered(self):
+        got, _seen, reg = self.run_with({"ok": True}, {"ok": False, "why": "does not open the secrets"},
+                                        state={"set": SET, "totp_wait": True})
+        self.assertEqual((got["ok"], reg), (False, True))
+
+    def test_two_sets_that_guard_the_same_secrets_end_in_one(self):
+        """The gate made its own set while the earlier one still guarded the secrets: it reads them only when it is
+        registered in both, whatever the order in which the guardian offers them."""
+        for first, second in ((SET, SET2), (SET2, SET)):
+            k = _Maps()
+            fds = {SET: 31, SET2: 32}
+            gk = bpflsm.who_key(777, bpflsm.ROLE_GATE, 88)
+            k.update(fds[SET], gk, b"\1\0\0\0")         # its own, registered when it made it
+            has = {"set": SET}
+
+            def ask(req, timeout=3.0):
+                if req["op"] == "secrets_state":
+                    return {"set": has["set"], "totp_wait": has["set"] == SET}
+                if req["op"] == "secrets_probe":
+                    return {"ok": gk not in k.m.get(fds[req["path"]], {})}
+                if any(gk not in k.m.get(fd, {}) for fd in fds.values()):
+                    return {"ok": False, "why": "the kernel does not give it the secrets"}
+                has["set"] = SET2
+                return {"ok": True}
+            with mock.patch.object(selfprotect, "_stat", lambda pid: (1, 88)), \
+                    mock.patch.object(selfprotect, "set_ids", lambda path: {"who": 1}), \
+                    mock.patch.object(bpflsm, "map_update", k.update), mock.patch.object(bpflsm, "map_delete", k.delete):
+                for _ in range(2):
+                    if any(selfprotect.hand_set(p, fds[p], 777, ask=ask).get("ok") for p in (first, second)):
+                        break
+            self.assertEqual(has["set"], SET2, first)
+
     def test_lab13_the_guardian_hands_over_one_at_a_time(self):
         import threading
         import time
@@ -1253,6 +1285,29 @@ class TheGateTakesItFromTheRelay(unittest.TestCase):
             ask()
             self.assertEqual([e["why"] for e in k.events], ["foreign l_open"])
 
+    def test_what_the_earlier_gate_still_denies_is_waited_for(self):
+        """The ids of its set are hidden until its last beat expires: that time does not count as doubt, and it has an end."""
+        from arx.modules import kept
+        k, now, denies = self.keeper(), [1000.0], [True]
+        with mock.patch.object(selfprotect, "set_not_arx", lambda path, registered: f"{selfprotect.UNSURE}: l_claim"), \
+                mock.patch.object(kept, "still_denying", lambda path: denies[0]), \
+                mock.patch.object(selfprotect.time, "monotonic", lambda: now[0]):
+            def until(t):
+                while now[0] < t:
+                    now[0] += 2.0
+                    k._probe_set({"path": SET, "contract": selfprotect.RELAY_CONTRACT})
+                    lasts.append(k._doubt_lasts(SET))
+            lasts = []
+            until(1300.0)
+            denies[0] = False
+            until(1300.0 + selfprotect.UNSURE_WAIT_MAX_S - 4)
+            self.assertEqual((k.events, any(lasts)), ([], False))
+            until(1300.0 + selfprotect.UNSURE_WAIT_MAX_S + 6)
+            self.assertEqual((len(k.events) > 0, lasts[-1]), (True, True))
+            k, denies[0], start = self.keeper(), True, now[0]     # and one that never stops denying is not waited for for ever
+            until(start + kept.LINEAGE_WAIT_S + selfprotect.UNSURE_WAIT_MAX_S + 6)
+            self.assertEqual((len(k.events) > 0, lasts[-1]), (True, True))
+
     def test_the_gap_is_said_with_its_text(self):
         k = self.keeper()
         out = io.StringIO()
@@ -1635,7 +1690,7 @@ class KeeperCreating(unittest.TestCase):
         k.lock = __import__("threading").Lock()
         log = []
         k.mg = mock.Mock(hold=lambda: log.append("hold"), release=lambda: log.append("release"),
-                         protect_ids=lambda fds, extra=None, shared=(): log.append(("ids", tuple(fds))), hold_attempts=lambda: [])
+                         protect_ids=lambda fds, extra=None, shared=(): log.append(("ids", tuple(fds()))), hold_attempts=lambda: [])
         k._arx_fds = lambda: [7]
         with k.creating():
             log.append("create-a")

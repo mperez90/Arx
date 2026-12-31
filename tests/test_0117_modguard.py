@@ -275,6 +275,55 @@ class ProtectIdsCost(unittest.TestCase):
             self.mg.protect_ids([3, 4], now=1000.0)
         self.assertEqual(seen, [("told", [103, 104]), "kept", "kept"])
 
+    def marks(self):
+        table = {}
+        p = mock.patch.object(self.b, "map_update", lambda _fd, k, v: table.__setitem__(k, v))
+        q = mock.patch.object(self.b, "map_delete", lambda _fd, k: table.pop(k, None))
+        r = mock.patch.object(modguard, "_with_progs", lambda fds: {modguard.obj_id(fd) for fd in fds})
+        for x in (p, q, r):
+            x.start()
+            self.addCleanup(x.stop)
+        return lambda: {modguard.struct.unpack("<II", k)[1] - 100: modguard.struct.unpack("<I", v)[0] for k, v in table.items()}
+
+    def test_the_mark_of_the_set_follows_the_last_list(self):
+        marks = self.marks()
+        self.mg.protect_ids([3, 4, 5], now=1000.0, shared=[4])          # taken while the set was being made
+        self.mg.protect_ids([3, 4, 5], now=1002.0, shared=[4, 5])
+        self.assertEqual(marks(), {3: 1, 4: modguard.ID_OF_SET, 5: modguard.ID_OF_SET})
+        self.mg.protect_ids([3, 4, 5], now=1004.0, shared=[5])
+        self.assertEqual(marks(), {3: 1, 4: 1, 5: modguard.ID_OF_SET})
+
+    def test_two_threads_at_once_end_with_every_mark(self):
+        """One takes its list while the set is being made and writes between the other's last write and its end."""
+        marks, half, go, done = self.marks(), threading.Event(), threading.Event(), threading.Event()
+        full, wrote, put = [3, 4, 5, 6], [], self.b.map_update
+
+        def slow(fd, k, v):
+            who = threading.current_thread()
+            if who is a and not half.is_set():
+                half.set()
+                go.wait(0.3)
+            put(fd, k, v)
+            if who is c:
+                wrote.append(k)
+                if len(wrote) == len(full):
+                    go.set()
+                    done.wait(0.3)
+
+        def early():
+            self.mg.protect_ids(full, now=1000.0, shared=[4])
+            done.set()
+        a = threading.Thread(target=early)
+        c = threading.Thread(target=lambda: self.mg.protect_ids(full, now=1000.0, shared=full))
+        with mock.patch.object(self.b, "map_update", slow):
+            a.start()
+            self.assertTrue(half.wait(5))
+            c.start()
+            a.join(5)
+            c.join(5)
+            self.mg.protect_ids(full, now=1002.0, shared=full)
+        self.assertEqual(marks(), dict.fromkeys(full, modguard.ID_OF_SET))
+
     def test_another_descriptor_reads_them_again(self):
         self.mg.protect_ids([3, 4], now=1000.0)
         self.mg.protect_ids([3, 4, 6], now=1002.0)

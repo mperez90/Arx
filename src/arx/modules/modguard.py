@@ -36,6 +36,7 @@ import os
 import re
 import struct
 import subprocess
+import threading
 import time
 
 from arx import config, fswalk, runcmd
@@ -1434,6 +1435,7 @@ class ModGuard:
         """Quién puede pedir por su id los objetos de Arx: {(tgid, comienzo en ticks)} (selfprotect.arx_identity)."""
         self.procs = b.sync_ident(self.procs_fd, procs, self.procs)
 
+    _ids_lock = threading.RLock()     # protect_ids, de uno en uno (class-level: a guard made without __init__ has it too)
     tell = None      # a quién se dicen los ids de los programas que se van a guardar (selfprotect._publish_ids)
 
     def protect_ids(self, fds, now: float | None = None, extra=None, shared=()) -> None:
@@ -1442,7 +1444,14 @@ class ModGuard:
         sigue abierto: se relee si cambian los descriptores, si este proceso creó otro objeto BPF (un número
         reutilizado) o cada IDS_REFRESH_S. `extra`: función que da los (clase, id) de los objetos del guardián; se mira
         cada EXTRA_REFRESH_S o si cambia quién es Arx. `shared`: descriptores que el gate siguiente pide por su id antes de
-        estar registrado (ID_OF_SET)."""
+        estar registrado (ID_OF_SET). `fds` y `shared` pueden ser funciones: se llaman ya con el turno cogido, `shared` la
+        última, para que lo último que se escribe salga de la lista más nueva. Lo piden varios hilos (el repaso y cada
+        creación); lo que se compara es el valor escrito de cada id, no la lista de la vez anterior."""
+        with self._ids_lock:
+            self._protect_ids_locked(fds() if callable(fds) else fds, now, extra,
+                                     shared() if callable(shared) else shared)
+
+    def _protect_ids_locked(self, fds, now: float | None, extra, shared) -> None:
         now = time.monotonic() if now is None else now
         who = frozenset(getattr(self, "procs", ()) or ())
         if extra is not None and (who != getattr(self, "_extra_who", None) or
@@ -1462,10 +1471,15 @@ class ModGuard:
         if self.tell is not None:
             self.tell({i for cls, i in want if cls == OBJ_PROG})     # antes de guardarlos: quien la lee no los pide
         of_set = _with_progs(shared)
-        for cls, i in (want - self.ids) | (want & (of_set ^ getattr(self, "_of_set", frozenset()))):
-            b.map_update(self.ids_fd, struct.pack("<II", cls, i), struct.pack("<I", ID_OF_SET if (cls, i) in of_set else 1))
-            self.ids = self.ids | {(cls, i)}     # uno a uno: si falla a medias, lo ya puesto se sabe y se puede quitar
-        self._of_set = of_set
+        put = {k: v for k, v in getattr(self, "_ids_put", {}).items() if k in self.ids}
+        self._ids_put = put
+        for k in want:
+            value = ID_OF_SET if k in of_set else 1
+            if k in self.ids and put.get(k) == value:
+                continue
+            b.map_update(self.ids_fd, struct.pack("<II", *k), struct.pack("<I", value))
+            put[k] = value
+            self.ids = self.ids | {k}     # uno a uno: si falla a medias, lo ya puesto se sabe y se puede quitar
         self.ids = want
         self._ids_key, self._ids_at = key, now
 

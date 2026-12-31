@@ -7457,7 +7457,21 @@ class Keeper:
         if isinstance(seen, set):
             seen.add(path)
         now = time.monotonic()
-        return now - since.setdefault(path, now) > UNSURE_WAIT_MAX_S
+        return self._doubt_for(path, since.setdefault(path, now), now) > UNSURE_WAIT_MAX_S
+
+    def _doubt_for(self, path: str, since: float, now: float) -> float:
+        """Los segundos de duda que cuentan de un conjunto. No los que pasan mientras lo que dejó fijado el gate anterior
+        sigue negando: ese tiempo tiene fin (kept.LINEAGE_WAIT_S como mucho), y hasta entonces no poder mirarlo es lo
+        esperado."""
+        from arx.modules import kept
+        held = self.__dict__.setdefault("_doubt_held", {})
+        first, last = held.get(path, (now, since))
+        if now - first <= kept.LINEAGE_WAIT_S and kept.still_denying(path):
+            held[path] = (first, now)
+            while len(held) > 16:
+                held.pop(next(iter(held)))
+            return 0.0
+        return now - max(since, last)
 
     def _prev_for_wait(self) -> dict | None:
         """El anotado antes que el de ahora por un gate de este arranque (set_prev), como _record_for_wait."""
@@ -7519,7 +7533,7 @@ class Keeper:
         doubt[path] = (first, now)
         while len(doubt) > 16:
             doubt.pop(next(iter(doubt)))
-        if now - first <= UNSURE_WAIT_MAX_S:
+        if self._doubt_for(path, first, now) <= UNSURE_WAIT_MAX_S:
             return None
         return f"could not be checked for {UNSURE_WAIT_MAX_S:.0f} s ({why})"
 
@@ -12324,10 +12338,8 @@ class Keeper:
                     self.mg.known_tools(known.tools)
             with section("modules.procs"):
                 self.mg.protect(self._mine(ids))
-            with section("modules.fds"):
-                fds = self._arx_fds()
             with section("modules.ids"):
-                self.mg.protect_ids(fds, extra=self._guardian_objects, shared=_shared_fds(self))
+                self.mg.protect_ids(self._arx_fds, extra=self._guardian_objects, shared=lambda: _shared_fds(self))
             with section("modules.publish"):
                 _publish_ids(self.mg.prog_ids)     # solo los de programas: check_bpf enumera programas
             self.mg_ready = self.mg
@@ -12676,7 +12688,7 @@ class Keeper:
                 before, self.mg = getattr(self, "mg", None), mg
                 try:
                     mg.protect(arx)
-                    mg.protect_ids(self._arx_fds(), extra=self._guardian_objects, shared=_shared_fds(self))
+                    mg.protect_ids(self._arx_fds, extra=self._guardian_objects, shared=lambda: _shared_fds(self))
                     if getattr(self, "_holds", 0):
                         mg.hold()                 # una creación en curso (Keeper.creating) sigue guardada
                 except (OSError, ValueError):
@@ -12740,7 +12752,8 @@ class Keeper:
             with lock:
                 if getattr(self, "mg", None) is not None:
                     try:
-                        self.mg.protect_ids(self._arx_fds(), extra=self._guardian_objects, shared=_shared_fds(self))
+                        self.mg.protect_ids(self._arx_fds, extra=self._guardian_objects,
+                                            shared=lambda: _shared_fds(self))
                     except Exception as _err:  # noqa: BLE001
                         vitals.swallowed("selfprotect.Keeper.creating", _err)
                 self._holds -= 1
@@ -13631,11 +13644,14 @@ class Keeper:
                     if self.sec is not None:
                         if self.sec.path == self._handover_path(req) and not self.totp_wait:
                             return {"ok": True, "state": self.sec_state, "contract": RELAY_CONTRACT}
-                        if self.sec.path == self._handover_path(req) and self._handover_proof(req) is None:
+                        proof = self._handover_proof(req) if self.sec.path == self._handover_path(req) else None
+                        if self.sec.path == self._handover_path(req) and proof is None:
                             # el suyo, otra vez registrado (lo habían quitado de «who»): vuelve a leer los secretos
                             self._load_held()
                             self._probe_ok = set(getattr(self, "_probe_ok", ()) or ()) | self._probe_ok_from(req)
                             return {"ok": not self.totp_wait, "state": self.sec_state, "contract": RELAY_CONTRACT}
+                        if proof is not None:       # el suyo, y otro conjunto le cierra aún los secretos (secrets_wait)
+                            return {"ok": False, "why": proof, "contract": RELAY_CONTRACT}
                         self._event("self_handover_refused", peer=pid, path=str(req.get("path") or "")[:120],
                                     why="has a set")
                         return {"ok": False, "why": "has a set", "contract": RELAY_CONTRACT}
@@ -24954,8 +24970,10 @@ def hand_set(path: str, who_fd: int, gate: int, ask=None, extra: dict | None = N
     got = ask({"op": "secrets_handover", "path": path, "ids": ids, "contract": RELAY_CONTRACT, **(extra or {})},
               timeout=10.0)
     if not got or (not got.get("ok") and got.get("why")):
-        with contextlib.suppress(OSError):
-            bpflsm.map_delete(who_fd, key)
+        # el suyo se le deja: con dos conjuntos que guardan los secretos, el otro solo lo toma registrado en los dos
+        if held.get("set") != path:
+            with contextlib.suppress(OSError):
+                bpflsm.map_delete(who_fd, key)
         return got or {"ok": False, "why": "no answer"}
     return got
 
