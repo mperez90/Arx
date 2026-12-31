@@ -834,8 +834,12 @@ class WithTheKernel(unittest.TestCase):
         self.assertGreaterEqual(self.burst.late() - late, r.MISSES)
         g.disp.stop()                                          # y sin nadie detrás, ni eso
         self.burst.turn(False)
-        out = self.child("t=time.monotonic()\nfor i in range(8): open(f'{d}/{i}.pdf','wb').write(b'x')\nprint(time.monotonic()-t)")
-        self.assertLess(float(out), r.WAIT_MS / 1000)
+        late, took = self.burst.late(), []
+        for _ in range(3):                                     # el reloj de una máquina cargada: la mejor de tres
+            took.append(float(self.child(
+                "t=time.monotonic()\nfor i in range(8): open(f'{d}/{i}.pdf','wb').write(b'x')\nprint(time.monotonic()-t)")))
+        self.assertEqual(self.burst.late(), late)              # ningún plazo agotado
+        self.assertLess(min(took), r.WAIT_MS / 1000)
 
     def test_who_is_ended_does_not_wait_it_out(self):
         """Ni gasta un plazo ni llega a abrir. Con la máquina cargada el final puede llegar tarde: vale una de tres."""
