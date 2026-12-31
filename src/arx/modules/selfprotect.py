@@ -13879,7 +13879,7 @@ class Keeper:
                      "dnsearly": bool(getattr(self, "dns_watch", False)),
                      "own_sockets": getattr(self, "own_sockets", None),
                      "unlocked_until": self.unlocked_until if self.unlocked_until > time.time() else 0,
-                     "last_window": self.last_window, "word": word_print(self.word),
+                     "last_window": self.last_window, "off_at": self.off_at(), "word": word_print(self.word),
                      # None: aún comprueba lo que tiene avalado (la foto provisional)
                      "off_vouched": None if "config" in (getattr(self, "_strict_files", None) or {}) else self.off_vouched(),
                      # gate-vuelve: la ventana de un gate anterior se sabe al tener su conjunto (_window_from_set)
@@ -16814,6 +16814,24 @@ class Keeper:
         return bool((getattr(self, "accts", None) or {}).get("accounts")) and isinstance(held, dict) \
             and not _unknown(held) and "config" not in (getattr(self, "_strict_files", None) or {}) \
             and not settings(held)["enabled"]
+
+    def off_at(self) -> float:
+        """Cuándo se vio por última vez apagada por una cuenta: ahora, o al arrancar si así lo dejó sellado el gate anterior
+        (0.0: nunca). Encenderla no pide cuenta, así que puede encenderla el fichero; los drop-ins que faltan entonces los
+        quitó esa cuenta."""
+        if "config" in (getattr(self, "_strict_files", None) or {}):
+            return 0.0                       # la foto provisional: aún no sabe qué avaló nadie
+        if self.off_vouched():
+            self._off_at = time.time()
+        elif getattr(self, "_off_at", None) is None:
+            sealed = getattr(self, "sealed", None) or {}
+            held = {} if sealed.get("reseal") or sealed.get("verdict") in STRICT_AT_START else \
+                (sealed.get("photos") or {}).get("config")
+            off = bool(held) and isinstance(held, dict) and not _unknown(held) and not settings(held)["enabled"]
+            if not sealed:
+                return 0.0                   # aún sin leer lo sellado
+            self._off_at = float(self.started) if off else 0.0
+        return self._off_at
 
     def _config_reply(self, op: str, pid, has_accounts: bool) -> dict:
         """Lo que este gate tiene avalado de config.json y su generación (la huella), para los demás procesos de Arx:
@@ -27029,7 +27047,7 @@ def _keep_dropin(cfg_at_start: dict | None, st: dict | None = None, wait: bool |
         return []
     removed = float(_dropin_doubt.get("at") or time.time())
     _dropin_doubt.clear()
-    last = max(float(st.get("last_window") or 0), _seen_window["at"])
+    last = max(float(st.get("last_window") or 0), float(st.get("off_at") or 0), _seen_window["at"])
     if last and 0 <= removed - last < 3600:   # C2-3: con la pared atrás, se dice
         return []   # lo quitó tu ventana (arx protect unlock), que ya se cerró: vuelve sin aviso
     return [{"sev": "high", "kind": "self_tamper",

@@ -4,6 +4,7 @@ Corre con:  python3 scripts/run_tests.py
 import os
 import sys
 import tempfile
+import time
 
 os.environ["ARX_LANG"] = "es"
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
@@ -128,6 +129,52 @@ class WithoutTheGate(_Case):
     def test_with_what_the_gate_vouched_it_is_told_at_once(self):
         selfprotect._in_force_cache["cfg"] = self.ON
         self.assertEqual(self.keep(None, OFF), ["dropin"])
+
+
+class TurnedOnByTheFile(unittest.TestCase):
+    """Una cuenta la apagó y después la enciende el fichero, que no pide cuenta: los drop-ins faltan por aquella orden."""
+
+    def keeper(self, photo=None, verdict="ok", **more):
+        k = selfprotect.Keeper({})
+        k.accts = {"accounts": {"ana": {}}}
+        k.files = {"config": {"protect": {"enabled": True}}}
+        k.sealed = {"verdict": verdict, "photos": {} if photo is None else {"config": photo}, **more}
+        return k
+
+    def test_while_it_runs(self):
+        k = self.keeper()
+        self.assertEqual(k.off_at(), 0.0)
+        k.files = {"config": dict(OFF)}
+        at = k.off_at()
+        self.assertAlmostEqual(at, time.time(), delta=5)
+        k.files = {"config": {"protect": {"enabled": True}}}
+        self.assertEqual(k.off_at(), at)
+
+    def test_with_the_gate_stopped(self):
+        k = self.keeper(dict(OFF))
+        self.assertEqual(k.off_at(), k.started)
+
+    def test_what_is_not_vouched_does_not_count(self):
+        for k in (self.keeper({"protect": {"enabled": True}}), self.keeper(), self.keeper(selfprotect.UNKNOWN),
+                  self.keeper(dict(OFF), reseal=True), *(self.keeper(dict(OFF), v) for v in selfprotect.STRICT_AT_START)):
+            with self.subTest(k.sealed):
+                self.assertEqual(k.off_at(), 0.0)
+        k = self.keeper(dict(OFF))
+        k._strict_files = {"config": {}}
+        self.assertEqual(k.off_at(), 0.0)
+        k._strict_files = {}                                   # comprobado ya: ahora sí
+        self.assertEqual(k.off_at(), k.started)
+
+    def test_the_sweep_says_nothing_and_puts_them_back(self):
+        put, now = [], time.time()
+        with mock.patch.object(selfprotect, "_dropins_wanted", lambda: {"/nonexistent/arx-dropin": ""}), \
+                mock.patch.object(selfprotect, "write_dropin", lambda: put.append(1) or True), \
+                mock.patch.dict(selfprotect._dropin_doubt, {}, clear=True), \
+                mock.patch.dict(selfprotect._seen_window, {"at": 0.0}):
+            said = {off: selfprotect._keep_dropin({"protect": {"enabled": True}}, st={
+                "window_known": True, "off_vouched": False, "last_window": 0, "off_at": off}) for off in (now - 60, now - 7200, 0)}
+        self.assertEqual([len(x) for x in said.values()], [0, 1, 1])
+        self.assertEqual(len(put), 3)
 
 
 class TakenAwayDuringTheSweep(unittest.TestCase):
