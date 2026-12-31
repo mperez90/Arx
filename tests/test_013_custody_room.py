@@ -440,7 +440,44 @@ class Cliente(unittest.TestCase):
         self.as_before()
 
 
+class Aviso(unittest.TestCase):
+    def test_lo_que_se_pide_al_nucleo(self):
+        """The kernel refuses the whole call for a flag it does not take there, and their numbers change with the
+        architecture: only the ones this Python knows."""
+        libc = mock.Mock()
+        libc.fanotify_init.return_value = -1
+        with mock.patch("ctypes.CDLL", return_value=libc), self.assertRaises(OSError):
+            room.listen("/")
+        flags = libc.fanotify_init.call_args[0][1]
+        self.assertEqual(flags & ~(getattr(os, "O_LARGEFILE", 0) | os.O_CLOEXEC), os.O_RDONLY)
+
+    @unittest.skipUnless(sys.platform.startswith("linux") and hasattr(os, "geteuid") and os.geteuid() == 0, "root, Linux")
+    def test_el_nucleo_lo_acepta(self):
+        with tempfile.TemporaryDirectory() as d:
+            fd = room.listen(d)
+            try:
+                with open(os.path.join(d, "a"), "w", encoding="ascii", newline="\n"):
+                    pass
+                self.assertTrue(select.select([fd], [], [], 5)[0])
+            finally:
+                os.close(fd)
+
+
 class Ordenes(unittest.TestCase):
+    def test_los_roles_por_defecto(self):
+        asked = []
+        args = mock.Mock(path="/srv/p", roles="", accounts="")
+        photo = {"status": "active", "role": "superadmin"}
+        accts = {"sara": photo, "ana": {**photo, "role": "admin"}, "opi": {**photo, "role": "operator"}}
+        with mock.patch.object(custody_cli, "_accounts", return_value=accts), \
+                mock.patch.object(custody_cli, "_pass", side_effect=lambda perm, act: asked.append(act)), \
+                mock.patch("builtins.print"):
+            for roles, names, want in (("", "", (["operator", "subadmin"], [])), ("admin", "", (["admin"], [])),
+                                       ("", "opi", ([], ["opi"]))):
+                args.roles, args.accounts = roles, names
+                self.assertEqual(custody_cli._add(args), 1)
+                self.assertEqual(asked.pop(), custody.action("add", "/srv/p", *want))
+
     def test_la_ruta_que_toca(self):
         roots = [{"id": 1, "path": "/a"}, {"id": 2, "path": "/b/c"}]
         self.assertEqual(custody_cli._which("/b/c/d", roots), "/b/c")

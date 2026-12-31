@@ -2210,7 +2210,7 @@ sudo arx custody log                                    # qué se ha hecho con e
 ```
 
 **Ponerla en custodia.** Hace falta una cuenta con `configure` y su segundo factor. `--roles` y `--accounts` dicen quién
-puede trabajar en ella (por defecto, todos los roles). Arx comprueba antes que:
+puede trabajar en ella (por defecto, los roles que tienen dos personas por encima para firmar). Arx comprueba antes que:
 
 - la autoprotección está encendida y el núcleo tiene lo que la custodia necesita; si falta algo, dice qué;
 - hay al menos dos personas que pueden firmar lo que pidan los roles que trabajan ahí; si no, dice cómo nombrarlas;

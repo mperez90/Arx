@@ -637,7 +637,9 @@ def listen(root: str) -> int:
     import ctypes
     libc = ctypes.CDLL(None, use_errno=True)
     libc.fanotify_mark.argtypes = [ctypes.c_int, ctypes.c_uint, ctypes.c_uint64, ctypes.c_int, ctypes.c_char_p]
-    fd = libc.fanotify_init(FAN_CLASS_NOTIF | FAN_CLOEXEC | FAN_NONBLOCK, os.O_RDONLY | os.O_CLOEXEC | 0o100000)
+    # The number of O_LARGEFILE is not the same on every architecture: the one of this Python, never a written one.
+    fd = libc.fanotify_init(FAN_CLASS_NOTIF | FAN_CLOEXEC | FAN_NONBLOCK,
+                            os.O_RDONLY | getattr(os, "O_LARGEFILE", 0) | os.O_CLOEXEC)
     if fd < 0:
         n = ctypes.get_errno()
         raise OSError(n, os.strerror(n), "fanotify_init")

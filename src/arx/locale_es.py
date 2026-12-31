@@ -19187,8 +19187,13 @@ ES = {
         "carpetas y ficheros que se pueden usar y no sacar: custodia",
     "put a folder or a file in custody":
         "poner una carpeta o un fichero en custodia",
-    "the roles that can work in it, comma-separated (all by default)":
-        "los roles que pueden trabajar en ello, separados por comas (todos si no se dice)",
+    "the roles that can work in it, comma-separated (by default, those with two people above them to sign)":
+        "los roles que pueden trabajar en ello, separados por comas (si no se dice, los que tienen dos personas por encima "
+        "para firmar)",
+    "These roles will be able to work in it: {roles}. The others do not have two people above them to sign; choose with "
+    "--roles or --accounts.":
+        "Podrán trabajar en ello estos roles: {roles}. Los demás no tienen dos personas por encima para firmar; elige con "
+        "--roles o --accounts.",
     "accounts that can also work in it, comma-separated":
         "cuentas que también pueden trabajar en ello, separadas por comas",
     "open a room to work in it":

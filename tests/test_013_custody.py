@@ -253,6 +253,16 @@ class Poner(Base):
         self.assertEqual((got["roots"][0]["path"], got["armed"], got["trusted"]), (self.path, True, True))
         self.assertEqual(got["roots"][0]["roles"], list(custody.ROLES))
 
+    def test_los_roles_que_ya_tienen_quien_firme(self):
+        sara, ana, eva = _photo("superadmin"), _photo("admin"), _photo("admin")
+        opi, cus = _photo("operator"), _photo("operator", True)
+        for photos, roles in (({"sara": sara, "ana": ana, "opi": opi, "cus": cus}, ["operator", "subadmin", "admin"]),
+                              ({"sara": sara, "ana": ana, "eva": eva, "opi": opi}, ["operator", "subadmin"]),
+                              ({"sara": sara, "cus": cus, "cos": _photo("subadmin", True)}, list(custody.ROLES)),
+                              ({"sara": sara}, list(custody.ROLES)), ({}, list(custody.ROLES))):
+            with self.subTest(photos=list(photos)):
+                self.assertEqual(custody.able(photos), roles)
+
     def test_un_pase_que_no_es_para_eso(self):
         roles, names = custody.who_list([], [])
         for act, perm, full in ((custody.action("add", "/otra", roles, names), "configure", True),

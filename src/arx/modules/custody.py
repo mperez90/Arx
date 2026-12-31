@@ -161,6 +161,12 @@ def lacking(photos: dict, roles, names) -> dict | None:
     return None
 
 
+def able(photos: dict) -> list[str]:
+    """The roles that already have two people above them to sign, for a folder added without saying who works in it.
+    With none, every role: the refusal then says what is lacking."""
+    return [r for r in ROLES if (lacking(photos, [r], []) or {}).get("role") != r] or list(ROLES)
+
+
 # ── time and budget ──────────────────────────────────────────────────────────
 def passed(mark, now: tuple) -> float | None:
     """Seconds observed since that mark; None if it is of another epoch (the gate's own time was lost)."""

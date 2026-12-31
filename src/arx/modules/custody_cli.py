@@ -26,7 +26,7 @@ def register(sub) -> None:
     s = p.add_subparsers(dest="custody_cmd", metavar="…")
     a = s.add_parser("add", help=tr("put a folder or a file in custody"))
     a.add_argument("path")
-    a.add_argument("--roles", default="", help=tr("the roles that can work in it, comma-separated (all by default)"))
+    a.add_argument("--roles", default="", help=tr("the roles that can work in it, comma-separated (by default, those with two people above them to sign)"))
     a.add_argument("--accounts", default="", help=tr("accounts that can also work in it, comma-separated"))
     w = s.add_parser("work", help=tr("open a room to work in it"))
     w.add_argument("path", nargs="?")
@@ -100,6 +100,11 @@ def _add(args) -> int:
         print(tr("There is no role {name}. The roles: {all}", name=printable(odd[0]), all=", ".join(custody.ROLES)))
         return 1
     roles, names = custody.who_list(asked, _split(args.accounts))
+    if not asked and not names:
+        roles = custody.able(_accounts())
+        if len(roles) < len(custody.ROLES):
+            print(tr("These roles will be able to work in it: {roles}. The others do not have two people above them to sign; "
+                     "choose with --roles or --accounts.", roles=", ".join(roles)))
     print(tr("From now on {path} will only open inside a room of Arx (arx custody work), for root too. A service that reads "
              "it has to be declared after this (arx custody reader add SERVICE {path}), and until then it will not be able "
              "to. Taking a file out, or ending the custody, needs two other people to sign.", path=printable(path)))
@@ -118,6 +123,16 @@ def _add(args) -> int:
     if (plain := unencrypted(path)) is not None:
         print("  " + plain)
     return 0
+
+
+def _accounts() -> dict:
+    """The accounts as they are written; none if they cannot be read (the gate decides with its own)."""
+    from arx import accounts
+    try:
+        got = accounts.load().get("accounts")
+    except (OSError, ValueError):      # the gate checks it all again: here it only chooses what to ask
+        return {}
+    return got if isinstance(got, dict) else {}
 
 
 def unencrypted(path: str) -> str | None:

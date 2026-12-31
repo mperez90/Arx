@@ -185,6 +185,7 @@ test_013_corevouch_root.AnInstallationAfterTheWeek.test_nothing_of_it_is_refused
 test_013_corevouch_root.WhoReadsTheMemory.test_a_program_of_a_package_in_the_first_week  # corre en el trabajo root, en la VM Debian 13 (núcleo de Debian al día)
 test_013_corevouch_root.WhoReadsTheMemory.test_the_script_of_a_service  # corre en el trabajo root, en la VM Debian 13 (núcleo de Debian al día)
 test_013_corevouch_root.WhoReadsTheMemory.test_what_a_package_manager_runs  # corre en el trabajo root, en la VM Debian 13 (núcleo de Debian al día)
+test_013_custody_room.Aviso.test_el_nucleo_lo_acepta  # corre en el trabajo root
 test_013_decisiones_nucleo_root.OnThisKernel.test_what_decides_is_seen_with_its_function_and_its_owner  # corre en el trabajo root, en la VM Debian 13 (núcleo de Debian al día)
 test_013_destinos_root.TheRulesThatCopy.test_with_the_cgroup  # corre en el trabajo root, en la VM Debian 13 (núcleo de Debian al día)
 test_013_destinos_root.TheRulesThatCopy.test_with_the_inner_header  # corre en el trabajo root, en la VM Debian 13 (núcleo de Debian al día)

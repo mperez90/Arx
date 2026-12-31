@@ -2194,7 +2194,7 @@ sudo arx custody log                                    # what was done with it
 ```
 
 **Putting a folder in.** It takes an account with `configure`, with its second factor. `--roles` and `--accounts` say
-who can work in it (all the roles by default). Arx checks first that:
+who can work in it (by default, the roles that have two people above them to sign). Arx checks first that:
 
 - self-protection is on and the kernel has what custody needs; if something is missing, it says what;
 - there are at least two people who can sign what the roles that work there ask for; if not, it says how to appoint them;
