@@ -212,6 +212,14 @@ refuse() {
   rm -f /run/arx/package-transaction /run/arx/planned-stop
   exit 1
 }
+# what this script stopped starts again here, before refusing
+arx_back() {
+  if [ "\$guard_left" = 1 ]; then
+    systemctl start arx-gate.service 2>/dev/null || true
+    systemctl start arx.service 2>/dev/null && rm -f "\$MARK"
+  fi
+  refuse "\${1:-arx: the files of Arx cannot be replaced yet (the reason is above)}"
+}
 if [ -d /run/systemd/system ] && { [ "\$1" -ge 2 ] || [ -f /etc/systemd/system/arx.service ]; }; then
   # 0.1.2 (gatefix): un arx-gate anterior a 0.1.2 podía quedarse colgado al pararlo (D en fsnotify_destroy_group) si
   # alguien esperaba su respuesta a una apertura: desde esas versiones lo para packaging/gate-rescue.py (en base64), como
@@ -249,6 +257,7 @@ if [ -d /run/systemd/system ] && { [ "\$1" -ge 2 ] || [ -f /etc/systemd/system/a
     fi
   fi
   if { [ "\$guard_left" = 1 ] && arx_gate_waits "\${OLD:-}"; } || { [ -n "\$arx_pending" ] && arx_gate_has_set; }; then
+    arx_tree_opens || arx_back
     : > "\$ARX_GATE_FOLLOWS"     # lo releva el %%post, con el guardián nuevo ya en marcha
     exit 0
   fi
@@ -264,12 +273,9 @@ ARXRESCUE
   fi
   if ! arx_unit_gone arx-gate.service; then
     # el gate sigue (negó su parada): nada se sustituye, y el guardián que se paró aquí vuelve a arrancar aquí
-    if [ "\$guard_left" = 1 ]; then
-      systemctl start arx-gate.service 2>/dev/null || true
-      systemctl start arx.service 2>/dev/null && rm -f "\$MARK"
-    fi
-    refuse "arx: Arx's gate did not stop for this upgrade and keeps running: nothing was replaced"
+    arx_back "arx: Arx's gate did not stop for this upgrade and keeps running: nothing was replaced"
   fi
+  arx_tree_opens || arx_back
 fi
 exit 0
 

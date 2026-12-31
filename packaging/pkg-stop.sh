@@ -92,6 +92,24 @@ arx_gate_has_set() {
   done
   return 1
 }
+# arx_tree_opens: 0 once the files of the installed Arx can be replaced from this transaction. The package manager moves
+# them one by one: with the first one refused, the package would be left half unpacked. It opens one of them for writing,
+# without changing it, and waits a while for an upgrade that is still handing over
+arx_tree_opens() {
+  arx_n=0
+  while :; do
+    arx_shut=""
+    for arx_f in /usr/lib/arx/arx.pyz /usr/lib/arx/keys/maintainers; do
+      [ ! -f "$arx_f" ] || ( : >> "$arx_f" ) 2>/dev/null || arx_shut="$arx_f"
+    done
+    [ -n "$arx_shut" ] || return 0
+    arx_n=$((arx_n + 1))
+    [ "$arx_n" -lt 5 ] || break
+    if [ "$arx_n" = 1 ]; then sleep 2; else sleep 10; fi
+  done
+  echo "arx: $arx_shut cannot be replaced yet: nothing was changed. If Arx was upgraded a moment ago, repeat this in five minutes; if it goes on, restart the server and repeat it" >&2
+  return 1
+}
 # arx_gate_waits VERSION: 0 if the gate that runs is one of those (any version after 0.1.2) and there is a set to pass on
 arx_gate_waits() {
   case "$1" in ""|0.0.*|0.1.0*|0.1.1*|0.1.2*) return 1 ;; esac

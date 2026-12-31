@@ -216,6 +216,8 @@ if [ "$1" = "upgrade" ] && [ -d /run/systemd/system ]; then
     fi
   fi
   if { [ "$guard_left" = 1 ] && arx_gate_waits "$2"; } || { [ -n "$arx_pending" ] && arx_gate_has_set; }; then
+    # a refusal here leaves the package as it was, and the postrm (abort-upgrade) starts what this stopped
+    arx_tree_opens || { rm -f /run/arx/package-transaction; exit 1; }
     : > "$ARX_GATE_FOLLOWS"     # lo releva el postinst, con el guardián nuevo ya en marcha
     exit 0
   fi
@@ -235,6 +237,7 @@ ARXRESCUE
     rm -f /run/arx/package-transaction
     exit 1
   fi
+  arx_tree_opens || { rm -f /run/arx/package-transaction; exit 1; }
 fi
 exit 0
 EOF

@@ -658,6 +658,39 @@ class ElGateDeAntesEspera(_Scripts):
                 self.assertFalse(self.exists(self.FOLLOWS))
                 self.assertNotIn("the version before", r.stderr)
 
+    @unittest.skipIf(os.geteuid() == 0, "root abre un fichero de solo lectura")
+    def test_con_los_ficheros_de_arx_aun_cerrados_no_se_cambia_nada(self):
+        """Antes de que el gestor de paquetes mueva el primero: si no, el paquete quedaría a medias."""
+        pyz = os.path.join(self.d, "usr/lib/arx/arx.pyz")
+        self.PATHS = (*self.PATHS, "/usr/lib/arx/arx.pyz")
+        os.makedirs(os.path.dirname(pyz), exist_ok=True)
+        for kind, old in (("deb", "0.1.3~rc1"), ("rpm", "0.1.3-0.rc1.1"), ("deb", "0.1.2"), ("rpm", "0.1.2-1")):
+            with self.subTest(old):
+                with open(pyz, "w", encoding="utf-8") as f:
+                    f.write("x")
+                os.chmod(pyz, 0o444)
+                self.put("arx.service.state", "active")
+                self.put("arx-gate.service.state", self.gate)
+                self.put("old", old)
+                text, args = (deb_script("preinst"), ("upgrade", old)) if kind == "deb" else (rpm_scriptlet("pre", "post"), ("2",))
+                r, calls = self.run_script(text, *args)
+                self.assertEqual(r.returncode, 1, r.stderr)
+                self.assertIn("cannot be replaced yet", r.stderr)
+                self.assertEqual([c for c in calls if c in ("sleep 2", "sleep 10")][-4:], ["sleep 2"] + ["sleep 10"] * 3, calls)
+                self.assertEqual((self.exists(self.FOLLOWS), self.exists("run/arx/package-transaction")), (False, False))
+                if kind == "deb":
+                    r, calls = self.run_script(deb_script("postrm"), "abort-upgrade", old)
+                    self.assertEqual(r.returncode, 0, r.stderr)
+                self.assertEqual((self.state("arx.service"), self.state("arx-gate.service"), self.exists(self.MARK)),
+                                 ("active", "active", False))
+                os.chmod(pyz, 0o644)
+                self.before(kind, old)
+                with open(pyz, encoding="utf-8") as f:
+                    self.assertEqual(f.read(), "x")
+                for f in (self.FOLLOWS, self.MARK):
+                    if self.exists(f):
+                        os.unlink(os.path.join(self.d, f))
+
     def test_su_conjunto_con_el_nombre_que_le_ponia_esa_version(self):
         os.rmdir(os.path.join(self.d, "sys/fs/bpf/arx-sec-1"))
         os.makedirs(os.path.join(self.d, "sys/fs/bpf/progs/who"))
