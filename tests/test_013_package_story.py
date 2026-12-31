@@ -846,6 +846,105 @@ STRONG = "password\trequisite\t\t\tpam_pwquality.so retry=3\n" \
          "password\t[success=1 default=ignore]\tpam_unix.so obscure use_authtok try_first_pass yescrypt"
 
 
+class WhereNamesAreLookedUp(StoryBase):
+    """/etc/nsswitch.conf y los servicios de nombres que trae un paquete."""
+
+    BEFORE = "# comentario\npasswd:  files systemd\nhosts:   files dns\nnetgroup: nis\n"
+    AFTER = BEFORE.replace("files dns", "files mdns4_minimal [NOTFOUND=return] dns")
+
+    def setUp(self):
+        super().setUp()
+        from arx.modules import baseline, integrity, nssorder
+        root = os.path.realpath(self.tmp.name)
+        self.libs = root + "/lib"
+        os.makedirs(self.libs)
+        self.file = root + "/nsswitch.conf"
+        self.patch(nssorder, "PATH", self.file)
+        self.patch(nssorder, "FOLDERS", (self.libs,))
+        self.patch(pkgstory, "SETTLE_S", 0)
+        self.quit = set()
+        self.patch(pkgstory, "_installed", lambda n: n not in self.quit)
+        self.patch(baseline, "adopt_integrity_files", lambda new, drop=(): None)
+        Path(self.file).write_text(self.BEFORE)
+        self.known = lambda: self.base.setdefault("integrity_files", {}).update(
+            {self.file: integrity.state(self.file, "nss")})
+        self.known()
+        now = time.time()
+        self.one = {"libnss-mdns": [{"t0": now - 60, "t1": now - 50, "ver": "0.15.1", "kind": "install"}]}
+
+    def library(self, service, package):
+        path = f"{self.libs}/libnss_{service}.so.2"
+        Path(path).write_text("x")
+        self.owner[path] = package
+        return path
+
+    def change(self, text):
+        Path(self.file).write_text(text)
+        return [f for f in self.sweep({"kind": "integrity", "sev": "high", "detail": "línea nueva",
+                                       "target": {"file": "nss", "path": self.file}}) if not f.get("postponed")]
+
+    def test_the_service_of_a_package_is_part_of_its_installation(self):
+        self.library("mdns4_minimal", "libnss-mdns")
+        self.windows = self.one
+        out = self.change(self.AFTER)
+        self.assertEqual([(f["kind"], f["sev"]) for f in out], [("package_installed", "low")])
+        self.assertIn(f"su servicio en dónde se buscan los nombres ({self.file})", out[0]["detail"])
+        self.assertIn("mdns4_minimal", " ".join(self.base["integrity_files"][self.file]["canon"]))
+
+    def test_a_line_that_was_not_there_looks_in_the_files(self):
+        self.library("sss", "libnss-mdns")
+        self.windows = self.one
+        self.assertEqual([f["kind"] for f in self.change(self.BEFORE + "sudoers: files sss\n")], ["package_installed"])
+
+    def test_anything_else_in_it_is_told(self):
+        self.library("mdns4_minimal", "libnss-mdns")
+        self.library("other", "another")
+        self.windows = self.one
+        for text in (self.AFTER.replace("files systemd", "systemd files"), self.AFTER.replace("files systemd", "files"),
+                     self.AFTER.replace("files systemd", "files other"), self.AFTER.replace("files systemd", "files none"),
+                     self.BEFORE.replace("files dns", "mdns4_minimal files dns"),
+                     self.BEFORE.replace("files dns", "files mdns4_minimal [SUCCESS=return] dns"),
+                     self.BEFORE.replace("files dns", "files mdns4_minimal"),
+                     self.AFTER.replace("nis", "nis [NOTFOUND=return]"), self.AFTER + "hosts: dns\n", self.AFTER + "x y\n",
+                     self.BEFORE + "sudoers: sss files\n", self.AFTER.replace("netgroup: nis\n", "")):
+            out = self.change(text)
+            self.assertEqual([f["kind"] for f in out], ["integrity"], text)
+
+    def test_only_with_every_library_signed_and_from_the_package(self):
+        path = self.library("mdns4_minimal", "libnss-mdns")
+        self.windows = self.one
+        self.strict[path] = "no"
+        self.assertEqual([f["kind"] for f in self.change(self.AFTER)], ["integrity"])
+        self.strict[path] = "ok"
+        self.owner[path] = "another"
+        self.assertEqual([f["kind"] for f in self.change(self.AFTER)], ["integrity"])
+        self.owner.pop(path)
+        self.assertEqual([f["kind"] for f in self.change(self.AFTER)], ["integrity"])
+
+    def test_without_a_transaction_it_is_told(self):
+        self.library("mdns4_minimal", "libnss-mdns")
+        self.assertEqual([f["kind"] for f in self.change(self.AFTER)], ["integrity"])
+
+    def test_it_goes_away_with_its_package(self):
+        from arx.modules import pkgdb
+        path = self.library("mdns4_minimal", "libnss-mdns")
+        self.patch(pkgdb, "owners", lambda paths: {p: self.owner[p] for p in paths if p in self.owner})
+        self.patch(pkgdb, "generation", lambda: "g1")
+        Path(self.file).write_text(self.AFTER)
+        self.known()
+        self.sweep()
+        self.assertEqual(pkgstory._load()["own"].get(path), "libnss-mdns")
+        now = time.time()
+        self.windows = {"libnss-mdns": [{"t0": now - 60, "t1": now - 50, "ver": "0.15.1", "kind": "remove"}]}
+        self.quit = {"libnss-mdns"}
+        self.assertEqual([f["kind"] for f in self.change(self.BEFORE)], ["integrity"], "la biblioteca sigue ahí")
+        os.unlink(path)
+        out = self.change(self.BEFORE)
+        self.assertEqual([(f["kind"], f["sev"]) for f in out], [("package_removed", "low")])
+        self.assertIn(self.file, out[0]["detail"])
+        self.assertNotIn("mdns", " ".join(self.base["integrity_files"][self.file]["canon"]))
+
+
 class SignIn(StoryBase):
     """Los `common-*` de PAM que un paquete hace rehacer: se aceptan si dicen justo lo que toca."""
 

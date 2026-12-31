@@ -786,7 +786,7 @@ def _finding(run: dict, story: dict) -> dict:
     if local:
         left.append(tr("local port {names}", names=_join([_port_text(p) for p in local])))
     if story.get("logins"):
-        left.append(tr("its module in how accounts sign in ({names})", names=_join(sorted(story["logins"]))))
+        left += _signs_in(story["logins"])
     detail = said + (": " + ", ".join(left) if left else "")
     if out:
         detail = tr("port {names} is now open to the network", names=_join([_port_text(p) for p in out])) + " · " + detail
@@ -879,9 +879,13 @@ def _barred(run: dict, blocked: dict) -> bool:
 def _note_owners(base: dict, now: float) -> None:
     """De qué paquete es cada fichero vigilado, apuntado mientras está: cuando se quita el paquete ya no se puede
     preguntar. Un enlace es de quien trae el fichero al que lleva. Solo cuando cambian los paquetes o lo vigilado."""
-    from arx.modules import pkgdb, pkgtx, provenance
+    from arx.modules import nssorder, pkgdb, pkgtx, provenance
     d = _load()
-    paths = sorted(p for p in base.get("integrity_files") or {} if isinstance(p, str) and p.startswith("/"))
+    files = base.get("integrity_files") or {}
+    libs = {f"libnss_{s}.so.2": s for s in nssorder.names((files.get(nssorder.PATH) or {}).get("canon") or ())}
+    paths = sorted({p for p in files if isinstance(p, str) and p.startswith("/")} |
+                   {p for s in libs.values() for p in nssorder.libraries(s)} |
+                   {p for p in d["own"] if os.path.basename(p) in libs})
     gen = pkgdb.generation() if paths else None
     if gen is None or pkgtx.open_now(now):
         return
@@ -930,17 +934,27 @@ def _went(f: dict, gone, blocked: dict, base: dict) -> str | None:
     return "ok"
 
 
+def _signs_in(paths: list[str]) -> list[str]:
+    """Con qué palabras se cuenta lo que un paquete cambió en cómo entran o se buscan las cuentas."""
+    from arx.modules import nssorder
+    pam = sorted(p for p in paths if p != nssorder.PATH)
+    return [tr("its module in how accounts sign in ({names})", names=_join(pam))] * bool(pam) + \
+        [tr("its service in where names are looked up ({path})", path=nssorder.PATH)] * (nssorder.PATH in paths)
+
+
 def _logins(f: dict, runs, gone, blocked: dict, base: dict) -> str | None:
     """Un `/etc/pam.d/common-*` que un paquete hizo rehacer con su perfil: «ok» si dice justo lo que pam-auth-update
     escribe con los perfiles instalados y estos vienen firmados e intactos (y la base pasa a estar así); «pending»
-    mientras la transacción no cierre; None si no es uno de esos ficheros; «no» si dice otra cosa."""
-    from arx.modules import baseline, burst, guard, integrity, pamgen, provenance
+    mientras la transacción no cierre; None si no es uno de esos ficheros; «no» si dice otra cosa. Igual con
+    /etc/nsswitch.conf y los servicios de nombres que trae el paquete."""
+    from arx.modules import baseline, burst, guard, integrity, nssorder, pamgen, provenance
     path = str((f.get("target") or {}).get("path") or "")
-    if pamgen.kind_of(path) is None or not (runs or gone):
+    lookup = path == nssorder.PATH
+    if not lookup and pamgen.kind_of(path) is None or not (runs or gone):
         return None
     asked = [r for r in (*runs, *gone) if not _barred(r, blocked)]
     before = (base.get("integrity_files") or {}).get(path)
-    now = integrity.state(path, "pam")
+    now = integrity.state(path, "nss" if lookup else "pam")
     if now is None:
         return None
     if not asked or f.get("postponed") or "|perm:" in str(f.get("fp_key") or "") or not before or not before.get("ok") or \
@@ -954,11 +968,13 @@ def _logins(f: dict, runs, gone, blocked: dict, base: dict) -> str | None:
         return (provenance.package_of(profile) or "").partition(":")[0] or None
     touched = {p for r in asked for p in r["packages"]}
     d = _load()
+    was, text = list(before.get("canon") or ()), data.decode("utf-8", errors="replace")
+    quit_ = {p for r in gone if r in asked for p in r["packages"]}
     try:
-        found = pamgen.explain(path, list(before.get("canon") or ()), data.decode("utf-8", errors="replace"), owner,
-                               touched, {p for r in gone if r in asked for p in r["packages"]},
-                               {os.path.basename(m): pkg for m, pkg in d["own"].items()
-                                if pkg in touched and os.path.basename(os.path.dirname(m)) == "security"})
+        found = nssorder.explain(was, text, owner, touched, quit_, d["own"]) if lookup else \
+            pamgen.explain(path, was, text, owner, touched, quit_,
+                           {os.path.basename(m): pkg for m, pkg in d["own"].items()
+                            if pkg in touched and os.path.basename(os.path.dirname(m)) == "security"})
     except provenance.NoAnswer:         # el gestor de paquetes no contestó: en el barrido siguiente
         return "pending"
     if found is None:
@@ -1038,7 +1054,7 @@ def _finding_gone(run: dict, story: dict, guards: list[str]) -> dict:
     if story.get("files"):
         left.append(tr("{n} watched files", n=len(story["files"])) if len(story["files"]) > 1 else story["files"][0])
     if story.get("logins"):
-        left.append(tr("its module in how accounts sign in ({names})", names=_join(sorted(story["logins"]))))
+        left += _signs_in(story["logins"])
     why = tr("only what belonged to the package went with it; anything else that is missing has its own alert")
     if guards:
         why = tr("{names} protects or logs this server: check that somebody here wanted to remove it",

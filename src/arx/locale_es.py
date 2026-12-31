@@ -17008,6 +17008,7 @@ ES = {
     "service {names}":
         'servicio {names}',
     "its module in how accounts sign in ({names})": "su módulo en cómo entran las cuentas ({names})",
+    "its service in where names are looked up ({path})": "su servicio en dónde se buscan los nombres ({path})",
     "local port {names}":
         'puerto local {names}',
     "port {names} is now open to the network":
