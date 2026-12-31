@@ -51,6 +51,8 @@ OWN_MAPS = ("tries", "occupied", "knobs")
 WAIT_S, WAIT_MAX_S = 2.0, 300.0   # tras un fallo, la espera hasta volver a probar (se dobla)
 JUDGE_EVERY_S = 60.0              # mientras un programa de los que ya había cambie lo que se escribe, cada cuánto se mira
 JUDGE_TRIES = 3
+UNKNOWN = 1                       # en KNOB_NEW_VALUE mientras se averigua: ninguna llamada lleva ese número (caería dentro de
+#                                   __bpf_call_base, desde donde se cuentan)
 
 
 def _imm64(dst: int, value: int) -> bytes:
@@ -306,6 +308,102 @@ def offsets(btf_path: str | None = None) -> dict:
 
 
 # ── el del gate ──────────────────────────────────────────────────────────────
+# ── qué hacen los programas de sysctl de otros (sec_prog_program) ──
+def _set_knob(fds: dict, knob: int, value: int) -> None:
+    b.map_update(fds["knobs"], struct.pack("<I", knob), struct.pack("<IIQ", value, 0, 0))
+
+
+def read_knob(fds: dict, knob: int) -> int:
+    """El primer número de esa casilla de `knobs`; 0 si no está."""
+    try:
+        return struct.unpack_from("<I", b._elem(b.BPF_MAP_LOOKUP_ELEM, fds["knobs"], struct.pack("<I", knob), b"\0" * 16))[0]
+    except OSError as e:
+        if e.errno != errno.ENOENT:
+            raise
+        return 0
+
+
+def judge(fds: dict, fd: int) -> tuple[int, bool] | None:
+    """Qué hace ese programa, que se acaba de pedir con `fd` (sec_prog_program lo dejó en `judged`): (su última llamada,
+    ¿cambia lo que escriben los demás?). None si no se miró: no es de sysctl."""
+    try:
+        raw = b._elem(b.BPF_MAP_LOOKUP_ELEM, fds["judged"], struct.pack("<I", 0), b"\0" * 16)
+    except OSError as e:
+        vitals.swallowed("sysctlguard.judge", e)
+        return None
+    first, does, pid = struct.unpack_from("<III", raw)
+    return (first, bool(does)) if pid == describe(fd)["id"] else None
+
+
+def changes(fds: dict, prog_id: int) -> bool:
+    """¿Cambia ese programa lo que escriben los demás? Uno que ya no está, no; uno de sysctl que no se pudo mirar, sí."""
+    for _ in range(JUDGE_TRIES):         # `judged` guarda solo el último: otro hilo del gate pudo pedir uno entre medias
+        try:
+            fd = prog_fd(prog_id)
+        except OSError as e:
+            if e.errno != errno.ENOENT:
+                vitals.swallowed("sysctlguard.changes", e)
+            return e.errno != errno.ENOENT
+        try:
+            if (got := judge(fds, fd)) is not None:
+                return got[1]
+            kind = describe(fd)["type"]
+            if kind not in (PROG_TYPE, b.PROG_TYPE_EXT):
+                return False
+        finally:
+            b._close_quiet(fd)
+    return kind == PROG_TYPE             # uno que sustituye a otro y no se miró: el otro no es de sysctl
+
+
+def new_value_number(fds: dict) -> int:
+    """El número que lleva bpf_sysctl_set_new_value en este núcleo: el de la llamada de `reference`, que se carga para eso
+    (quien llama, dentro de selfprotect.creating_bpf)."""
+    fd = b.prog_load(reference(), 0, b"arx_reference", prog_type=PROG_TYPE, attach_type=b.BPF_CGROUP_SYSCTL)[0]
+    try:
+        got, tries = judge(fds, fd), JUDGE_TRIES
+        while got is None and (tries := tries - 1):         # entre medias, alguien pidió otro: el suyo, otra vez
+            b._close_quiet(prog_fd(describe(fd)["id"]))
+            got = judge(fds, fd)
+    finally:
+        b._close_quiet(fd)
+    if got is None or not got[0]:
+        raise b.BpfError(errno.ENODATA, "l_prog")
+    return got[0]
+
+
+def expect(fds: dict) -> bool:
+    """Antes de enganchar l_prog en un conjunto que aún no sabe ese número: con UNKNOWN, los programas que solo miran se
+    cargan mientras tanto (el de systemd-networkd, al arrancar); lo que se cargue entonces lo repasa `prime`. True si hay
+    que llamarla."""
+    try:
+        if fds.get("knobs") is None or fds.get("judged") is None or read_knob(fds, b.KNOB_NEW_VALUE) not in (0, UNKNOWN):
+            return False
+        _set_knob(fds, b.KNOB_NEW_VALUE, UNKNOWN)
+        return True
+    except OSError as e:
+        vitals.swallowed("sysctlguard.expect", e)
+        return False
+
+
+def prime(fds: dict) -> None:
+    """Con l_prog recién enganchado y ANTES que l_bpf: apunta el número y, si ninguno de los programas que hay cambia lo que
+    escriben los demás, deja que cualquiera con permiso ponga uno. Así el conjunto nunca niega al que solo mira. Si algo
+    falla, sin número (todos cuentan) hasta que lo averigüe el gate (SysctlGuard._open_to_all)."""
+    try:
+        if fds.get("l_prog") is not None:
+            _set_knob(fds, b.KNOB_NEW_VALUE, new_value_number(fds))
+            if not any(changes(fds, i) for i in all_progs()):       # después del número: los de antes de él salen aquí
+                _set_knob(fds, b.KNOB_OPEN_TO_ALL, 1)
+            return
+    except OSError as e:
+        vitals.swallowed("sysctlguard.prime", e)
+    try:
+        if read_knob(fds, b.KNOB_NEW_VALUE) == UNKNOWN:
+            b.map_delete(fds["knobs"], struct.pack("<I", b.KNOB_NEW_VALUE))
+    except OSError as e:
+        vitals.swallowed("sysctlguard.prime", e)
+
+
 class SysctlGuard:
     """`state`: «on» (el suyo, enganchado y el último), «held» (el de un conjunto que otro proceso de Arx sujeta aún),
     «none» (este servidor no tiene cgroup2), «error» (`why`) u «off» (la autoprotección está apagada)."""
@@ -539,7 +637,8 @@ class SysctlGuard:
         was = self.sec
         self.sec = sec
         try:
-            self._knob(b.KNOB_OPEN_TO_ALL, 0)      # pudo estar vacante: antes de dejar poner otros se mira lo que hay
+            if not self._still_open():
+                self._knob(b.KNOB_OPEN_TO_ALL, 0)
             self._start_base()
             self._write_knob()
             self._put(cg)
@@ -549,6 +648,21 @@ class SysctlGuard:
         self._drain()
         self._drop_maps()
         self._judge_next = 0.0
+
+    def _still_open(self) -> bool:
+        """¿Se queda abierto a los programas de otros este conjunto, que ya lo estaba (prime, o el gate anterior)? Pudo estar
+        vacante: solo si, mirados ahora con el número que lleva, ninguno de los que hay cambia lo que escriben los demás."""
+        try:
+            if not self._judges() or read_knob(self.sec.fds, b.KNOB_NEW_VALUE) in (0, UNKNOWN):
+                return False
+            self._known = self.sec
+            if not read_knob(self.sec.fds, b.KNOB_OPEN_TO_ALL) or any(self._changes(i) for i in all_progs()):
+                return False
+        except OSError as e:
+            vitals.swallowed("sysctlguard.SysctlGuard._still_open", e)
+            return False
+        self._opened = self.sec
+        return True
 
     # kernel.sysrq
     def _start_base(self) -> None:
@@ -578,15 +692,7 @@ class SysctlGuard:
 
     # los de otros
     def _judge(self, fd: int) -> tuple[int, bool] | None:
-        """Qué hace ese programa, que se acaba de pedir con `fd` (sec_prog_program lo dejó en `judged`): (su última llamada,
-        ¿cambia lo que escriben los demás?). None si no se miró: no es de sysctl."""
-        try:
-            raw = b._elem(b.BPF_MAP_LOOKUP_ELEM, self.sec.fds["judged"], struct.pack("<I", 0), b"\0" * 16)
-        except OSError as e:
-            vitals.swallowed("sysctlguard.SysctlGuard._judge", e)
-            return None
-        first, changes, pid = struct.unpack_from("<III", raw)
-        return (first, bool(changes)) if pid == describe(fd)["id"] else None
+        return judge(self.sec.fds, fd)
 
     def _judges(self) -> bool:
         """¿Está l_prog en el conjunto? Entonces se sabe qué hace cada programa."""
@@ -602,18 +708,8 @@ class SysctlGuard:
         try:
             if self._known is not self.sec:
                 with self.creating():
-                    fd = b.prog_load(reference(), 0, b"arx_reference", prog_type=PROG_TYPE,
-                                     attach_type=b.BPF_CGROUP_SYSCTL)[0]
-                try:
-                    got, tries = self._judge(fd), JUDGE_TRIES
-                    while got is None and (tries := tries - 1):         # entre medias, alguien pidió otro: el suyo, otra vez
-                        b._close_quiet(prog_fd(describe(fd)["id"]))
-                        got = self._judge(fd)
-                finally:
-                    b._close_quiet(fd)
-                if got is None or not got[0]:
-                    raise b.BpfError(errno.ENODATA, "l_prog")
-                self._knob(b.KNOB_NEW_VALUE, got[0])
+                    number = new_value_number(self.sec.fds)
+                self._knob(b.KNOB_NEW_VALUE, number)
                 self._known = self.sec
             if not any(self._changes(i) for i in all_progs()):
                 self._knob(b.KNOB_OPEN_TO_ALL, 1)
@@ -622,26 +718,10 @@ class SysctlGuard:
             vitals.swallowed("sysctlguard.SysctlGuard._open_to_all", e)
 
     def _knob(self, knob: int, value: int) -> None:
-        b.map_update(self.sec.fds["knobs"], struct.pack("<I", knob), struct.pack("<IIQ", value, 0, 0))
+        _set_knob(self.sec.fds, knob, value)
 
     def _changes(self, prog_id: int) -> bool:
-        """¿Cambia ese programa lo que escriben los demás? Uno que ya no está, no; uno de sysctl que no se pudo mirar, sí."""
-        for _ in range(JUDGE_TRIES):         # `judged` guarda solo el último: otro hilo del gate pudo pedir uno entre medias
-            try:
-                fd = prog_fd(prog_id)
-            except OSError as e:
-                if e.errno != errno.ENOENT:
-                    vitals.swallowed("sysctlguard.SysctlGuard._changes", e)
-                return e.errno != errno.ENOENT
-            try:
-                if (got := self._judge(fd)) is not None:
-                    return got[1]
-                kind = describe(fd)["type"]
-                if kind not in (PROG_TYPE, b.PROG_TYPE_EXT):
-                    return False
-            finally:
-                b._close_quiet(fd)
-        return kind == PROG_TYPE             # uno que sustituye a otro y no se miró: el otro no es de sysctl
+        return changes(self.sec.fds, prog_id)
 
     def _look(self, cg, ids: list[int]) -> None:
         """Los ajenos de la raíz. Los de Arx de antes, fuera. De los demás, el que cambia lo que escriben otros se quita y se

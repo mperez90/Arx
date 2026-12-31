@@ -44,11 +44,14 @@ WHERE_THE_GATE_STARTS = {"modules/gate.py", "modules/gaterelay.py"}
 BY_THE_CALLER = {("modules/ownmark.py", "start"), ("modules/ownmark.py", "Grants"), ("modules/smbprobe.py", "_attach"),
                  ("modules/bpflsm.py", "set_shape_why"),         # pinroot: selfprotect._set_shape_why, dentro
                  ("modules/smbprobe.py", "_hook_ptrace"), ("modules/smbprobe.py", "_hook_task_free"),
+                 ("modules/sysctlguard.py", "new_value_number"),  # prime y _open_to_all, dentro
+                 ("modules/sysctlguard.py", "prime"),            # de SecretGuard, al crear el conjunto o arreglarlo
                  ("modules/bpflsm.py", "Cg2Watch"), ("modules/bpfring.py", "Ring"), ("modules/bpfring.py", "urgent"),
                  *(("modules/origin.py", n) for n in ("_raw", "_iter_link", "_load_exec", "_load_fork", "_load_files",
                                                       "_load_closed", "_fentry_resets", "_kprobe_resets", "_load_listen",
                                                       "_listen_ring"))}
-THROUGH = {("modules/ownmark.py", "start"), ("modules/bpfring.py", "urgent"),     # no crean ellas: lo que llaman
+THROUGH = {("modules/sysctlguard.py", "prime"),
+           ("modules/ownmark.py", "start"), ("modules/bpfring.py", "urgent"),     # no crean ellas: lo que llaman
            ("modules/origin.py", "_load_listen"), ("modules/origin.py", "_listen_ring"),
            ("modules/tpmlock.py", "_leave_read")}
 # las órdenes de bpf(2) que no crean nada; cualquier otra cuenta como creación

@@ -5560,6 +5560,11 @@ def half_take_fd(fd: int, expired_at: float | None = None) -> tuple[float, bytes
     return until, bytes(raw[8:HALF_VALUE])
 
 
+def _prog_first(row: tuple) -> bool:
+    """El orden en que se enganchan los de SEC_PROGRAMS: l_prog delante (sysctlguard.prime) y los demás como están."""
+    return row[1] != "l_prog"
+
+
 class SecretGuard:
     """Los secretos TOTP del gate en el núcleo: un conjunto fijado en bpffs que sobrevive a la parada del gate."""
     on_files = None                          # a quién se le dice que los ficheros guardados cambiaron (Keeper)
@@ -5608,7 +5613,12 @@ class SecretGuard:
             map_update(fds["who"], who_key(me[0], ROLE_GATE, me[1]), struct.pack("<I", 1))
             map_update(fds["lead"], struct.pack("<I", LEAD_GATE), who_key(me[0], ROLE_GATE, me[1]))
             seed_tries(fds["tries"])
-            for hook, link, build, kname in SEC_PROGRAMS:
+            from arx.modules import sysctlguard
+            learn = sysctlguard.expect(fds)
+            for hook, link, build, kname in sorted(SEC_PROGRAMS, key=_prog_first):
+                if learn and link != "l_prog":
+                    learn = False
+                    sysctlguard.prime(fds)     # con l_prog puesto y antes de l_bpf: el que solo mira no se niega nunca
                 if off.get(hook) is None and hook in SEC_OPTIONAL_HOOKS:
                     continue
                 if not _fits(hook, fds):
@@ -6266,7 +6276,7 @@ class SecretGuard:
         """El gate registrado pone el programa de ahora en esos enlaces fijados (los de `hold_links` que no lo llevan):
         primero se enganchan todos (mientras conviven, niegan los dos), después cada uno se fija con un nombre temporal y
         se renombra encima del que había, que se suelta. Si algo falla, lo nuevo se suelta y lanza (se reintenta)."""
-        want = [p for p in SEC_PROGRAMS if p[1] in set(links)]
+        want = sorted((p for p in SEC_PROGRAMS if p[1] in set(links)), key=_prog_first)
         if not want or not self.path:
             return
         off = sec_offsets(kernel_btf(btf_path))
@@ -6274,8 +6284,13 @@ class SecretGuard:
             raise BpfError(0, tr("this kernel's BTF lacks what self-protection needs"))
         new: dict[str, tuple[int, int]] = {}
         skipped = []
+        from arx.modules import sysctlguard
+        learn = want[0][1] == "l_prog" and sysctlguard.expect(self.fds)       # como en create
         try:
             for hook, link, build, kname in want:
+                if learn and link != "l_prog":
+                    learn = False
+                    sysctlguard.prime({**self.fds, "l_prog": new["l_prog"][1]} if "l_prog" in new else self.fds)
                 if off.get(hook) is None and hook in SEC_OPTIONAL_HOOKS or not _fits(hook, self.fds):
                     skipped.append(link)      # este núcleo no lo tiene: el conjunto sigue sin él, como al crearlo
                     continue
@@ -6291,9 +6306,14 @@ class SecretGuard:
                 except BaseException:
                     os.close(pfd)
                     raise
+            if learn:                            # solo se ponía ese
+                learn = False
+                sysctlguard.prime({**self.fds, "l_prog": new["l_prog"][1]} if "l_prog" in new else self.fds)
             for link, (_pfd, lfd) in new.items():
                 replace_pin(lfd, os.path.join(self.path, link))
         except BaseException:
+            if learn:
+                sysctlguard.prime({**self.fds, "l_prog": None})
             for pfd, lfd in new.values():
                 for fd in (lfd, pfd):
                     try:

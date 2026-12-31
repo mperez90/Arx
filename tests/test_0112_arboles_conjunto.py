@@ -589,8 +589,9 @@ class TheMapsOfTheTreesInTheSet(_Maps, unittest.TestCase):
             self.made.append(kname)
             return 500 + len(self.made)
 
-        def load(code, btf, kname):
-            loaded.append(kname)
+        def load(code, btf, kname, **kw):
+            if not kw:                                         # con ellos, el de sysctlguard.reference
+                loaded.append(kname)
             return 7, ""
 
         off = {k: 1 + i for i, k in enumerate(("group_leader", "start", "f_inode", "i_ino", "i_sb", "s_dev",
@@ -748,7 +749,7 @@ class RegisteredBeforeItHooks(unittest.TestCase):
                 mock.patch.object(bpflsm, "seed_tries", lambda fd: None), \
                 mock.patch.object(bpflsm, "SEC_PROGRAMS", programs), \
                 mock.patch.object(bpflsm, "map_update", lambda fd, k, v, *a: order.append((fd, k, v))), \
-                mock.patch.object(bpflsm, "prog_load", lambda *a: order.append("load") or (7, "")), \
+                mock.patch.object(bpflsm, "prog_load", lambda *a, **kw: order.append("load") or (7, "")), \
                 mock.patch.object(bpflsm, "attach", lambda pfd: order.append("attach") or 8):
             bpflsm.SecretGuard.create((1, 2), pin=False)
         first = order.index("load")

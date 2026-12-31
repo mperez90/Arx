@@ -1072,6 +1072,103 @@ class TheSet(Fake):
             self.assertIsNone(bpflsm.sec_offsets(Btf()), name)
 
 
+class FirstLook(Fake):
+    """Un conjunto nuevo averigua qué hacen los programas de sysctl de otros antes de poder negar ninguno."""
+
+    def new(self):
+        """Los mapas de un conjunto sin estrenar, con l_prog ya enganchado."""
+        s = self.set_()
+        s.fds["ids"] = self.k.fd()
+        self.k.maps[s.fds["ids"]] = {}
+        return s
+
+    def test_the_number_and_the_door_are_there_before_the_gate_uses_it(self):
+        s = self.new()
+        self.k.prog("sysctl_monitor")
+        self.assertTrue(sysctlguard.expect(s.fds))
+        self.assertEqual(self.says(s, bpflsm.KNOB_NEW_VALUE), sysctlguard.UNKNOWN)
+        i = self.k.prog("sysctl_monitor")                     # uno que solo mira, cargado mientras tanto
+        self.k.judge(i)
+        self.assertEqual(struct.unpack("<IIII", self.k.maps[s.fds["judged"]][bytes(4)])[1], 0)
+        sysctlguard.prime(s.fds)
+        self.assertEqual((self.says(s, bpflsm.KNOB_NEW_VALUE), self.says(s, bpflsm.KNOB_OPEN_TO_ALL)), (self.k.NUMBER, 1))
+        self.assertFalse(sysctlguard.expect(s.fds), "ya lo sabe")
+        self.g.round(True, s)
+        self.assertEqual((self.says(s, bpflsm.KNOB_NEW_VALUE), self.says(s, bpflsm.KNOB_OPEN_TO_ALL)), (self.k.NUMBER, 1))
+
+    def test_one_that_changes_what_is_written_keeps_it_closed(self):
+        s = self.new()
+        sysctlguard.expect(s.fds)
+        self.k.prog("otro", changes=True)                     # también si entró mientras tanto
+        sysctlguard.prime(s.fds)
+        self.assertEqual(self.says(s, bpflsm.KNOB_NEW_VALUE), self.k.NUMBER)
+        self.assertNotIn(knob(bpflsm.KNOB_OPEN_TO_ALL), self.k.maps[s.fds["knobs"]])
+
+    def test_without_the_number_every_one_counts_until_the_gate_finds_out(self):
+        for why in ("reference", "l_prog"):
+            with self.subTest(why=why):
+                s = self.new()
+                self.assertTrue(sysctlguard.expect(s.fds))
+                self.k.deny = {"reference": errno.EPERM} if why == "reference" else {}
+                sysctlguard.prime({**s.fds, "l_prog": None} if why == "l_prog" else s.fds)
+                self.k.deny = {}
+                self.assertEqual(self.k.maps[s.fds["knobs"]], {})
+
+    def test_a_set_without_those_maps_has_nothing_to_find_out(self):
+        s = self.new()
+        for gone in ("knobs", "judged"):
+            self.assertFalse(sysctlguard.expect({k: v for k, v in s.fds.items() if k != gone}))
+        self.assertEqual(self.k.maps[s.fds["knobs"]], {})
+
+    def test_the_gate_closes_one_left_open_if_something_changes_what_is_written(self):
+        s = self.new()
+        sysctlguard.expect(s.fds)
+        sysctlguard.prime(s.fds)
+        self.k.prog("otro", changes=True)
+        self.g.round(True, s)
+        self.assertEqual(self.says(s, bpflsm.KNOB_OPEN_TO_ALL), 0)
+
+    def repair(self, links, fail=None):
+        """`mend` con esos enlaces: en qué orden se cargan, y lo que había en `knobs` al cargar cada uno."""
+        s, seen = self.new(), []
+        g = bpflsm.SecretGuard("/sys/fs/bpf/arx-sec-9", s.fds, {}, False)
+        real, off = self.k.prog_load, dict.fromkeys((*bpflsm.SEC_HOOKS, "bpf", "prog"), 1)
+
+        def load(code, btf_id, name, **kw):
+            if kw:
+                return real(code, btf_id, name, **kw)
+            seen.append((name.decode(), self.k.maps[s.fds["knobs"]].get(knob(bpflsm.KNOB_NEW_VALUE), b"")[:4]))
+            if len(seen) == fail:
+                raise bpflsm.BpfError(errno.ENOMEM, "load")
+            return self.k.fd(), ""
+        rows = [(h, link, lambda off, m: b"", k) for h, link, _b, k in bpflsm.SEC_PROGRAMS]
+        with mock.patch.object(bpflsm, "SEC_PROGRAMS", rows), mock.patch.object(bpflsm, "sec_offsets", lambda btf: off), \
+                mock.patch.object(bpflsm, "kernel_btf", lambda p: None), mock.patch.object(bpflsm, "prog_load", load), \
+                mock.patch.object(bpflsm, "SEC_OPTIONAL_HOOKS", ()), mock.patch.object(bpflsm, "_fits", lambda h, f: True), \
+                mock.patch.object(bpflsm, "attach", lambda fd: self.k.fd()), \
+                mock.patch.object(bpflsm, "replace_pin", lambda fd, p: None), mock.patch.object(bpflsm.os, "close"):
+            if fail:
+                with self.assertRaises(OSError):
+                    g.mend(links)
+            else:
+                g.mend(links)
+        return s, seen
+
+    def test_repairing_the_set_looks_first_too(self):
+        number, unknown = struct.pack("<I", self.k.NUMBER), struct.pack("<I", sysctlguard.UNKNOWN)
+        names = {link: k.decode() for _h, link, _b, k in bpflsm.SEC_PROGRAMS}
+        s, seen = self.repair(list(names))
+        self.assertEqual(seen[0], (names["l_prog"], unknown))
+        self.assertEqual({n for _k, n in seen[1:]}, {number})
+        self.assertEqual({k for k, _n in seen}, set(names.values()))
+        s, seen = self.repair(["l_prog"])
+        self.assertEqual((seen, self.says(s, bpflsm.KNOB_NEW_VALUE)), ([(names["l_prog"], unknown)], self.k.NUMBER))
+        s, seen = self.repair(["l_bpf"])                      # sin tocar l_prog, nada que averiguar aquí
+        self.assertEqual((seen, self.k.maps[s.fds["knobs"]]), ([(names["l_bpf"], b"")], {}))
+        s, seen = self.repair(["l_prog", "l_bpf"], fail=1)
+        self.assertEqual(self.k.maps[s.fds["knobs"]], {}, "sin l_prog, como antes")
+
+
 class Calls(unittest.TestCase):
     """Los bpf_attr que recibe el núcleo."""
 

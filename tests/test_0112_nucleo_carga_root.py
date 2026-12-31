@@ -68,7 +68,7 @@ COVERED = {
     ("modules/dnsasked.py", "Asked"): "test_dns_asked",
     ("modules/readerlog.py", "ReaderLog"): "test_reader_log",
     ("modules/ownmark.py", "Grants"): "test_own_mark",
-    ("modules/sysctlguard.py", "SysctlGuard"): "test_sysctl_guard",
+    ("modules/sysctlguard.py", "new_value_number"): "test_sysctl_guard",
     ("modules/webopen.py", "start"): "test_web_open",
     ("modules/piprun.py", "start"): "test_pip_run",
     ("modules/origin.py", "_raw"): "test_origin",
@@ -713,9 +713,12 @@ class EveryProgram(unittest.TestCase):
         with open(bpflsm.BTF_PATH, "rb") as f:
             off = bpflsm.sec_offsets(bpflsm.BTF(f.read()))
         # keepguard.LAZY se carga con la primera raíz de btrfs, donde el núcleo tiene btrfs; los demás, siempre
-        with self.every(*(k.decode() for h, _l, _b, k in bpflsm.SEC_PROGRAMS if h != keepguard.LAZY or off.get(h) is not None)):
+        with self.every("arx_reference", *(k.decode() for h, _l, _b, k in bpflsm.SEC_PROGRAMS
+                                           if h != keepguard.LAZY or off.get(h) is not None)) as w:
             guard = self.closing(bpflsm.SecretGuard.create(me, pin=False))
             guard.set_keep([(256, 1, 256)])
+            for a in w.asked:                # el de referencia solo se carga: con él se aprende el número (sysctlguard.prime)
+                a.attached |= a.name == "arx_reference"
 
     def test_lineage_and_cover(self):
         clear = kshield.PinStore(base=PINS, create=False).clear
@@ -925,12 +928,13 @@ class EveryProgram(unittest.TestCase):
         sec = self.closing(bpflsm.SecretGuard.create((os.getpid(), kshield.start_ticks(os.getpid())), pin=False))
         g = sysctlguard.SysctlGuard(root=lambda: root)
         self.addCleanup(g.leave)
-        with self.every("arx_sysctl", "arx_sysctl", "arx_reference") as w:
+        # el número lo dice un programa LSM: sin «bpf» entre los LSM del arranque se carga y no corre, y no se sabe. Donde
+        # corre, el conjunto ya lo aprendió al crearse
+        judged = hookmode.decides()
+        with self.every("arx_sysctl", "arx_sysctl", *([] if judged else ["arx_reference"])) as w:
             g.round()
             self.assertEqual((g.state, g.why), ("on", None))
             g.round(True, sec)
-            # el número lo dice un programa LSM: sin «bpf» entre los LSM del arranque se carga y no corre, y no se sabe
-            judged = hookmode.decides()
             self.assertEqual((g.state, g.why, g.sec is sec, g._known is sec), ("on", None, True, judged))
             for a in w.asked:                # el de referencia solo se carga: se mira cómo queda
                 a.attached |= a.name == "arx_reference"

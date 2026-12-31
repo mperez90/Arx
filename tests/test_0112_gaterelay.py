@@ -2710,7 +2710,7 @@ class RevGatepin8(unittest.TestCase):
                 mock.patch("builtins.open", mock.mock_open(read_data=b"")), \
                 mock.patch.object(bpflsm, "BTF", lambda data: None), \
                 mock.patch.object(bpflsm, "sec_offsets", lambda btf: {h: 1 for h in bpflsm.SEC_HOOKS}), \
-                mock.patch.object(bpflsm, "prog_load", lambda insns, btf_id, name: (100, "")), \
+                mock.patch.object(bpflsm, "prog_load", lambda insns, btf_id, name, **kw: (100, "")), \
                 mock.patch.object(bpflsm, "attach", lambda pfd: (order.append("attach"), 200)[1]), \
                 mock.patch.object(bpflsm, "obj_pin", lambda fd, path: pinned.append(path)), \
                 mock.patch.object(bpflsm.os, "unlink", lambda p: None), \
