@@ -98,6 +98,16 @@ class Detectors(Base):
         self.assertEqual(guard._detector_name(lambda: guard._integrity_drift({}, False)), "guard._integrity_drift")
         self.assertEqual(guard._detector_name(response.restore_kernel_blocks), "response.restore_kernel_blocks")
 
+    def test_one_whose_events_can_be_read_again_is_named_by_what_it_runs(self):
+        from arx.modules import gatebreak
+        swept = eval("lambda cfg: lambda: _or_again(lambda: profile.sweep(cfg=cfg), filewatch)", vars(guard).copy())
+        self.assertEqual(guard._detector_name(swept({})), "profile.sweep")
+        names = []
+        with mock.patch.object(guard, "_quietly", lambda fn, default: names.append(guard._detector_name(fn)) or []), \
+                mock.patch.object(gatebreak, "answer"):
+            guard._gate_findings()
+        self.assertEqual(names, ["gate.read_events", "gate.findings", "gate.health_findings", "ftguard.local_findings"])
+
     def test_a_full_disk_is_not_a_broken_detector(self):
         def writes():
             raise OSError(errno.ENOSPC, "No space left on device")

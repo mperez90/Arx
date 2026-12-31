@@ -20,6 +20,7 @@ con el análisis del motor si lo hubo. Nada se repite cada barrido.
 from __future__ import annotations
 
 import collections
+import contextlib
 import copy
 import errno
 import functools
@@ -905,11 +906,21 @@ def _detector_name(fn) -> str:
         # 05-B R4: response es un paquete; sus detectores se siguen llamando «response.…» (el nombre va en la huella)
         mod = "response" if mod.startswith("arx.modules.response.") else mod.rsplit(".", 1)[-1]
         return f"{mod}.{name}" if mod and mod not in ("guard", "builtins") else name
+    known = dict(getattr(f, "__globals__", {}))
     names = list(code.co_names)
+    if names and known.get(names[0]) is _or_again:   # the detector is what it runs: the lambda inside
+        for name, cell in zip(code.co_freevars, getattr(f, "__closure__", None) or ()):
+            with contextlib.suppress(ValueError):    # a cell still empty
+                known[name] = cell.cell_contents
+        inner = next((c for c in code.co_consts if isinstance(c, type(code))), None)
+        if inner is not None:
+            code = inner
+            # a module of the enclosing function is read from a cell: in order of use it goes before its attributes
+            names = [*(n for n in inner.co_freevars if isinstance(known.get(n), type(sys))), *inner.co_names]
     if not names:
         return f"guard.py:{code.co_firstlineno}"
     first = names[0]
-    target = getattr(f, "__globals__", {}).get(first)
+    target = known.get(first)
     if isinstance(target, type(sys)) and len(names) > 1:
         return f"{first}.{names[1]}"
     return first

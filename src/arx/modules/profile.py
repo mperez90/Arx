@@ -964,6 +964,11 @@ def running_services() -> list[str]:
     return sorted(p for p in _live_cgroups().values() if p.endswith(".service") and _wanted(p))
 
 
+def _bare(pkg: str) -> str:
+    """A package's name without its architecture."""
+    return pkg.partition(":")[0]
+
+
 def _package_version(unit: str) -> tuple[str | None, str | None]:
     from arx.modules import provenance
     frag, _ = provenance._unit_files(unit)
@@ -1130,7 +1135,7 @@ def _like_its_kin(path: str, new: dict | None, kin: list[str], subjects: dict) -
             any(best.get(k) and not common[k] for k in _SHARED_OPEN):
         return new
     s = json.loads(json.dumps(best))
-    for k in ("ids", "enforced", "updates", "recheck", "recheck_libs", "held", "libs", "libs_probe", "doc_pending", "alive"):
+    for k in ("ids", "enforced", "updates", "recheck", "recheck_libs", "held", "libs", "libs_probe", "doc_pending", "alive", "gone"):
         s.pop(k, None)   # lo que es de cada una: sus cgroups, lo cargado, lo pendiente
     s["unit"] = path.rsplit("/", 1)[-1]
     return s
@@ -1509,7 +1514,9 @@ def _updates(subjects: dict, cfg: dict, now: datetime, check_versions: bool = Tr
             incomplete.append("unit owners")
             return findings
     probed = 0
-    for path, s in subjects.items():
+
+    def look(path: str, s: dict) -> None:
+        nonlocal probed
         if not s.get("package"):
             # Visto sin paquete (una unit suelta, o justo mientras se instalaba o desinstalaba): si dpkg cambió,
             # puede que ahora lo sea. Sin esto, un servicio instalado después nunca tenía vigiladas sus
@@ -1519,15 +1526,34 @@ def _updates(subjects: dict, cfg: dict, now: datetime, check_versions: bool = Tr
                     pkg, version = _package_version(s["unit"])
                 except NoAnswer:
                     incomplete.append(s["unit"])
-                    continue
+                    return
                 if pkg:
                     s["package"], s["version"] = pkg, version
-            continue
+            return
         try:
             pkg, version = (s["package"], s.get("version")) if not check_versions else _package_version(s["unit"])
         except NoAnswer:
             incomplete.append(s["unit"])
-            continue
+            return
+        if check_versions:
+            if pkg and version:
+                s.pop("gone", None)
+            else:   # its package was removed: what it had stays on record, in case it comes back with another version
+                s.setdefault("gone", _iso(now))
+        if s.get("gone"):
+            pkg = version = None
+            if not _cgroup_pids(path):   # nothing of it runs: there is nothing to check
+                since = _parse(s["gone"])
+                if not since or (now - since).total_seconds() > RECHECK_S:   # if it returns, it is learnt again
+                    for k in ("libs", "libs_probe", "recheck", "recheck_libs"):
+                        s.pop(k, None)
+                return
+        if check_versions and pkg and _bare(pkg) != _bare(s["package"]):   # the service is now another package's
+            old, new = f"{s['package']} {s.get('version')}", f"{pkg} {version}"
+            s.setdefault("updates", []).append({"at": _iso(now), "from": old, "to": new})
+            s["package"], s["version"], s["recheck"] = pkg, version, _iso(now)
+            _investigate_later(pkg, tr("service {unit} was updated from {old} to {new}", unit=s["unit"],
+                                       old=old, new=new), cfg, version=version)
         if check_versions and version and s.get("version") and version != s["version"]:
             s.setdefault("updates", []).append({"at": _iso(now), "from": s["version"], "to": version})
             old, s["version"] = s["version"], version
@@ -1562,19 +1588,21 @@ def _updates(subjects: dict, cfg: dict, now: datetime, check_versions: bool = Tr
                 s["libs"] = {**known, **_library_packages(s["unit"], pkg, installed)}
             except NoAnswer:
                 s["libs"] = {**s["libs"], **known}
+            if s.get("recheck_libs"):   # one that is no longer installed has nothing left to check
+                s["recheck_libs"] = [lib for lib in s["recheck_libs"] if lib in installed]
         since = _parse(s.get("recheck"))
         if not since:
-            if path in confined:
+            if path in confined and pkg:
                 _lift_settled(path, s, pkg, version)
-            continue
+            return
         if (now - since).total_seconds() > RECHECK_S:
             s.pop("recheck", None)
             s.pop("recheck_libs", None)
         held = s.setdefault("held", {})
         alert_only = _alert_only(s["unit"])
-        for p in [pkg, *(s.get("recheck_libs") or [])]:
+        for p in [*([pkg] if pkg else []), *(s.get("recheck_libs") or [])]:
             users = radius.setdefault(p, [x for x in subjects.values()
-                                          if x.get("package") == p or p in (x.get("libs") or {})])
+                                          if (x.get("package") == p and not x.get("gone")) or p in (x.get("libs") or {})])
             # radio amplio (libc6, libssl): un corte preventivo sería una caída de medio host
             wide = len(users) > PREVENTIVE_MAX or any(_critical(x["unit"]) for x in users)
             t = trust.assess_async(p, deep=True, urgent=wide)  # en un hilo: el barrido no espera
@@ -1640,6 +1668,16 @@ def _updates(subjects: dict, cfg: dict, now: datetime, check_versions: bool = Tr
             # queda sin actuar porque el freno se gastó en cosas menos seguras
             sure = any(c.get("result") == "fail" for c in t.get("checks") or [])
             findings.append({**base, "fp_key": f"{key}|verdict", "detail": detail, **({"sev": "crit"} if sure else {})})
+
+    broken = None
+    for path, s in subjects.items():
+        try:
+            look(path, s)
+        except Exception as e:   # one service's record never leaves the others unwatched
+            broken = e
+            incomplete.append(s.get("unit") or path)
+            vitals.swallowed("profile._updates", e)
+    vitals.detector_result("profile:updates", "profile._updates", broken)
     return findings
 
 
