@@ -1296,7 +1296,9 @@ class Runtimes(unittest.TestCase):
                 self.assertEqual(self.look(), (False, False))
             self.assertEqual(read.call_count, 1)
             self.assertEqual(self.look(packaged=(self.runc,)), (True, True), "su paquete se pregunta igual")
-            self.write(b"tres")
+            before = os.stat(self.runc).st_ctime_ns
+            while os.stat(self.runc).st_ctime_ns == before:      # con el margen a 0, dos escrituras en el mismo pulso son una
+                self.write(b"tres")
             self.assertEqual((self.look(), read.call_count), ((False, False), 2))
         with mock.patch.object(kshield, "runtime_mark", side_effect=kshield.runtime_mark) as read:
             self.shield._rt_marks = {}
