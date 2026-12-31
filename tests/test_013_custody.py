@@ -352,6 +352,9 @@ class Reinicio(Base):
         self.desk = self.new_desk()
         self.desk.start()
         self.assertFalse(self.desk.armed)
+        self.assertEqual(self.k.said("unarmed"), [])           # just started: the gate has not taken its own set yet
+        self.desk._calm_until = self.desk._next_arm = 0
+        self.desk.tick()
         self.assertEqual(len(self.k.said("unarmed")), 1)
         self.no(self.ask("opi", "custody_open", "window", custody.action("work", self.path), path=self.path), "unarmed")
         self.desk._next_arm = 0
@@ -360,6 +363,21 @@ class Reinicio(Base):
         self.book.why, self.desk._next_arm = None, 0
         self.desk.tick()
         self.assertTrue(self.desk.armed)
+
+    def test_what_closes_a_moment_after_starting_is_not_told(self):
+        self.ok(self.add())
+        self.book = FakeBook()
+        self.book.why = "not yet"
+        self.desk = self.new_desk()
+        self.desk.start()
+        self.assertLessEqual(self.desk._next_arm - time.monotonic(), custody.ARM_AGAIN_S)
+        self.book.why, self.desk._next_arm = None, 0
+        self.desk.tick()
+        self.assertTrue(self.desk.armed)
+        self.assertEqual(self.k.said("unarmed"), [])
+        self.book.why = "later"                                # well after starting: at once
+        self.desk._arm()
+        self.assertEqual(len(self.k.said("unarmed")), 1)
 
     def test_un_add_sin_terminar_no_queda(self):
         self.ok(self.add())
@@ -651,6 +669,27 @@ class Salas(Base):
         self.ok(r)
         self.desk._room_said(self.desk.links[rid], {"ready": 1})
         return rid, r, b
+
+    def test_the_units_it_asked_for_are_known_also_after_they_end(self):
+        rid, _r, _b = self.opened()
+        (row,) = self.k.auth["custody"]["ran"]
+        self.assertEqual((row["unit"], row["what"], row["auid"], row["pid"]), (unit_of(rid), "room", SES["opi"][0], 900))
+        first = row["joined"] = row["joined"] - 100
+        self.join(rid)                                         # the same process, connecting again
+        self.assertEqual(row["joined"], first)
+        self.assertEqual(self.ok(self.desk.answer("custody_list", {}, PID["ana"]))["ran"], [row])
+        self.assertEqual(custody.from_disk(self.k.auth["custody"], True)["ran"], [row])
+        self.assertFalse((custody.from_disk(self.k.auth["custody"], False) or {}).get("ran"))
+
+    def test_only_so_many_are_remembered_and_never_without_the_live_ones(self):
+        rid, _r, _b = self.opened()
+        for i in range(custody.RAN_MAX + 9):
+            self.desk._ran(f"arx-custody-old{i}.service", "room", 1001)
+        rows = [x["unit"] for x in self.k.auth["custody"]["ran"]]
+        self.assertIn(unit_of(rid), rows)
+        self.assertNotIn("arx-custody-old0.service", rows)
+        self.assertIn(f"arx-custody-old{custody.RAN_MAX + 8}.service", rows)
+        self.assertLessEqual(len(rows), custody.RAN_MAX + 2)
 
     def test_quien_entra(self):
         self.no(self.open("ana"), "not_yours")

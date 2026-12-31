@@ -11,7 +11,7 @@ other people sign it.
    (`sudo arx protect status`).
 2. Appoint who signs. Admins and the superadmin sign for operators and subadmins; for what the superadmin asks, two
    custodians: `sudo arx account custodian NAME on`. An account signs 72 hours after its last change of role, mark or
-   factors, so do this first.
+   factors, so do this first. Whoever asks never signs: with the superadmin, that makes three people at least.
 3. Close what has the folder open and put it in: `sudo arx custody add /srv/payroll`. If anything is missing, the command
    says what and how to solve it.
 4. If a service reads the folder (the application, your backup, an antivirus that checks files as they are opened),
@@ -41,13 +41,12 @@ other people sign it.
   of the screen is never kept.
 - **To loosen it.** With something in custody, turning protection off, removing Arx or installing an older version takes
   two signatures as well. To have a folder open again, take it out with `arx custody remove`.
-- **If the gate is stopped by force.** What is in custody stays closed, and the gate governs it again when it starts. What
-  a gate that no longer runs left closed opens when the server restarts: `arx custody status` says so, and
-  `arx custody remove` too.
+- **If the gate is stopped by force.** What is in custody stays closed, and the gate governs it again when it starts.
+  `arx custody status` says how each folder is.
 - **If somebody moves the folder.** It stays closed where it is now, and you get a notice with its new path. Rooms and
   deliveries wait until it is back in its place.
 
-On the disk of a folder in custody, the tools that open files by their number instead of by their path (`xfsdump`, for
-example) can no longer do it.
+Back up the disk of a folder in custody with a tool that reads files by their path, not by their number as `xfsdump` does,
+declared as a reader if the copy has to include the folder.
 
 The whole description is in the [manual, 7.15](manual.md#715-arx-custody-files-people-can-work-with-and-not-take-out-since-013).

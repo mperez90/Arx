@@ -108,8 +108,7 @@ def _add(args) -> int:
     print(tr("From now on {path} will only open inside a room of Arx (arx custody work), for root too. A service that reads "
              "it has to be declared after this (arx custody reader add SERVICE {path}), and until then it will not be able "
              "to. Taking a file out, or ending the custody, needs two other people to sign.", path=printable(path)))
-    print(tr("On that disk, the tools that open files by their number instead of by their path (xfsdump, for example) can no "
-             "longer do it."))
+    print(tr("Back up that disk with a tool that reads files by their path, not by their number as xfsdump does."))
     gate = _pass("configure", custody.action("add", path, roles, names))
     if gate is None:
         return 1

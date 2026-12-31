@@ -438,7 +438,8 @@ class Commands(unittest.TestCase):
     def test_add_says_what_changes_on_that_disk(self):
         with open(custody_cli.__file__, encoding="utf-8") as f:
             src = re.sub(r'"\s+"', "", f.read())
-        self.assertIn("(xfsdump, for example) can no longer do it.", src[src.index("def _add("):src.index("_pass(\"configure\"")])
+        self.assertIn("a tool that reads files by their path, not by their number as xfsdump does.",
+                      src[src.index("def _add("):src.index("_pass(\"configure\"")])
 
 
 class AccountsThatSign(hooks._Custody):

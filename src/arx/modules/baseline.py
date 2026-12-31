@@ -288,7 +288,10 @@ def _service_name(name: str) -> str:
 
 
 def _services() -> list[str]:
-    return list(dict.fromkeys(map(_service_name, recon.collect_services() or [])))
+    from arx.modules import custody
+    names = recon.collect_services() or []
+    own = custody.own_units(names)               # a room is opened and closed many times a day
+    return list(dict.fromkeys(_service_name(n) for n in names if n not in own))
 
 
 def snapshot() -> dict:

@@ -18938,10 +18938,9 @@ ES = {
     "your team did it: arx account list":
         "se quitó la cuenta {who} y hay ficheros en custodia: ya no puede firmar. Si no lo hizo nadie de tu "
         "equipo: arx account list",
-    "On that disk, the tools that open files by their number instead of by their path (xfsdump, for "
-    "example) can no longer do it.":
-        "En ese disco, las herramientas que abren ficheros por su número en vez de por su ruta (por ejemplo "
-        "xfsdump) dejan de poder hacerlo.",
+    "Back up that disk with a tool that reads files by their path, not by their number as xfsdump does.":
+        "Haz las copias de ese disco con una herramienta que lea los ficheros por su ruta, no por su número como "
+        "hace xfsdump.",
     "The fingerprint of the file is still being calculated: repeat this in a moment.":
         "Aún se calcula la huella del fichero: repite esto en un momento.",
     "The gate is taking long to answer. This is how the request is now:":

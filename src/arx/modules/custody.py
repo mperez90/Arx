@@ -48,6 +48,10 @@ REASON_MIN, REASON_MAX = 8, 200
 SEEN_MAX = 200                # programs and files kept of each room
 LINE_MAX = 64 << 10           # one line of a room
 PATROL_S = 30.0
+ARM_CALM_S, ARM_AGAIN_S = 30.0, 2.0   # at start: tried again this often for this long before saying it cannot be closed
+RAN_MAX = 64                  # units of rooms and jobs remembered after they end
+SHELL_S = 30                  # between a room presenting itself and its shell being opened
+UNIT_FRESH_S = 120.0          # what a unit that was just asked for has to present itself
 TRIES = 3
 ROLES = ("operator", "subadmin", "admin", "superadmin")
 WINDOWED = ("protect-off", "gate-off", "uninstall", "downgrade")   # approved, then the same command again
@@ -493,6 +497,8 @@ class Desk:
         self._ticks = 0
         self._looked = None
         self._next_arm = 0.0
+        self._calm_until = float("-inf")     # starting: what cannot be closed yet is not said until then
+        self._unsaid = False
         self._said: dict = {}
         self.ahead: dict[str, tuple[float, int]] = {}   # account → (gate's time, bytes written down as shown and not yet)
         self._asks: list = []                # rooms waiting for the next time it can be written down
@@ -645,6 +651,7 @@ class Desk:
                 st["roots"] = left
                 self._save()
         self._hint()                              # also if it cannot be closed now: the rest of Arx leaves it alone
+        self._calm_until = time.monotonic() + ARM_CALM_S      # the gate takes its own set just after this
         self._arm()
         self._run()
 
@@ -662,10 +669,14 @@ class Desk:
             why = getattr(e, "why", None) or str(e)
         if why is not None:
             self.armed = False
-            if why != self.why:
-                self.why = why
+            again, self.why = why == self.why, why
+            if time.monotonic() < self._calm_until:
+                self._unsaid, self._next_arm = True, time.monotonic() + ARM_AGAIN_S
+            elif self._unsaid or not again:
+                self._unsaid = False
                 self._note("unarmed", why=str(why)[:300])
             return False
+        self._unsaid, self._calm_until = False, float("-inf")
         return True
 
     def _readers(self) -> None:
@@ -922,6 +933,7 @@ class Desk:
                     "reqs": [self._view(r) for r in st.get("reqs") or []],
                     "rooms": [{k: r.get(k) for k in ("id", "root", "account", "wall", "state", "seen", "programs",
                                                      "files")} for r in st.get("rooms") or []],
+                    "ran": [dict(x) for x in st.get("ran") or [] if isinstance(x, dict)],
                     "signers": [{"name": n, "role": a.get("role"), "custodian": bool(a.get("custodian")),
                                  "wait": int(self.wait_of(n))} for n, a in photos.items()
                                 if isinstance(a, dict) and a.get("status") == "active" and
@@ -1247,11 +1259,30 @@ class Desk:
         self._readers()
 
     # ── jobs: the fingerprint of a file and its copy ─────────────────────────
+    def _ran(self, unit: str, what: str, auid) -> None:
+        """A unit this gate is about to ask systemd for: the rest of Arx knows by this which ones are its own. The last
+        ones stay after they end, because what they did may be read later. Whoever calls saves it."""
+        st = self.st(True)
+        rows = [x for x in st.get("ran") or [] if isinstance(x, dict) and x.get("unit") != unit]
+        live = {r.get("unit") for r in st.get("rooms") or []} | \
+            {(r.get("job") or {}).get("unit") for r in st.get("reqs") or [] if r.get("state") in ("hashing", "copying")}
+        past = [x["unit"] for x in rows if x["unit"] not in live]
+        gone = set(past[:max(0, len(past) - RAN_MAX)])
+        st["ran"] = [x for x in rows if x["unit"] not in gone] + \
+            [{"unit": unit, "what": what, "auid": auid, "wall": int(time.time())}]
+
+    def _came(self, unit: str, pid: int) -> None:
+        """The main process of that unit presented itself. The first time counts: later it only connects again."""
+        for x in self.st().get("ran") or []:
+            if x.get("unit") == unit and x.get("pid") != pid:
+                x.update(pid=pid, joined=int(time.time()))
+
     def _job(self, r: dict, mode: str) -> bool:
         from arx.modules import custodyroom
         unit = custodyroom.unit_name(mode, r["id"])
         with self.lock:
             r["job"] = {"unit": unit, "mode": mode, "at": list(self._now())}
+            self._ran(unit, mode, r.get("auid"))
             self._save()
         ok = self.bus.start(unit, custodyroom.job_props(r["id"], mode, r["by"]))
         self._run()
@@ -1314,6 +1345,7 @@ class Desk:
                     "auid": ident[0], "ses": ident[1], "at": list(self._now()), "wall": int(time.time()),
                     "state": "opening", "cli": [pid, start], "seen": 0, "programs": [], "files": []}
             rooms.append(room)
+            self._ran(room["unit"], "room", ident[0])
             self._save()
         if not self.bus.start(room["unit"], custodyroom.room_props(rid, root["path"], bool(root.get("dir", True)), name)):
             self._room_over(rid, "start")
@@ -1344,6 +1376,7 @@ class Desk:
                 if root is None or not (again or room["state"] == "opening"):
                     raise No("none")
                 room["pid"] = pid
+                self._came(unit, pid)
                 self._save()
                 reply = {"root": root["path"], "dev": root["dev"], "ino": root["ino"], "dir": bool(root.get("dir", True)),
                          "uid": room["auid"], "cli": room["cli"], "account": room["account"], "again": again}
@@ -1357,6 +1390,8 @@ class Desk:
                     raise No("none")
                 again = False
                 self.jobs[main[1]] = root["id"]
+                self._came(unit, pid)
+                self._save()
                 reply = {"root": root["path"], "dev": root["dev"], "ino": root["ino"], "path": r["detail"]["path"],
                          "dir": bool(root.get("dir", True)), "uid": r["auid"], "max": COPY_MAX,
                          "sha256": r["detail"].get("sha256"), "size": r["detail"].get("size")}
@@ -1792,6 +1827,68 @@ def roots_now() -> list[str]:
             _known["roots"] = [x[k] for x in r.get("roots") or [] if isinstance(x, dict)
                                for k in ("path", "moved") if x.get(k)]
     return _known["roots"]
+
+
+UNIT_PREFIX = "arx-custody-"
+_units: dict = {"silent": float("-inf"), "since": {}}      # when the gate did not answer; unit → first time not decided
+
+
+def ran_now() -> list[dict] | None:
+    """The units of rooms and jobs the gate asked for, as it says it now; None if it does not answer."""
+    if time.monotonic() - _units["silent"] < KNOWN_AGAIN_S:
+        return None
+    from arx.modules import selfprotect
+    r = selfprotect.ask_gate({"op": "custody_list"}, limit=1 << 20)
+    if not isinstance(r, dict) or not r.get("ok"):
+        _units["silent"] = time.monotonic()
+        return None
+    return [x for x in r.get("ran") or [] if isinstance(x, dict)]
+
+
+def own_units(names) -> set[str]:
+    """Which of those services are rooms or jobs of custody. The name says nothing: the gate has to have asked for that
+    unit, and its main process has to be the one that presented itself. What cannot be known yet waits a moment."""
+    names = {n for n in names if str(n).startswith(UNIT_PREFIX)}
+    since = _units["since"]
+    for n in set(since) - names:
+        del since[n]
+    if not names:
+        return set()
+    from arx import sdbus
+    rows, own = ran_now(), set()
+    by = {x.get("unit"): x for x in rows or []}
+    for n in names:
+        ours: bool | None = None
+        if rows is not None:
+            row = by.get(n)
+            if row is None:
+                ours = False
+            else:
+                d = sdbus.show(n, ("MainPID",))
+                pid = str((d or {}).get("MainPID") or "") if d is not None else None
+                if pid is None:
+                    ours = None
+                elif pid in ("", "0"):
+                    ours = True                      # it has just ended
+                elif row.get("pid"):
+                    ours = pid == str(row["pid"])
+                else:                                # asked for, and it did not present itself yet
+                    ours = None
+        if ours is None:
+            ours = time.monotonic() - since.setdefault(n, time.monotonic()) < UNIT_FRESH_S
+        else:
+            since.pop(n, None)
+        if ours:
+            own.add(n)
+    return own
+
+
+def room_of(rows: list[dict], main, auid, at) -> str | None:
+    """The room whose main process is that one and that was opening its shell for that person at that moment (epoch)."""
+    if not main or auid is None or at is None:
+        return None
+    return next((str(x["unit"]) for x in rows if x.get("what") == "room" and x.get("pid") == main and
+                 x.get("auid") == auid and x.get("joined") and x["joined"] - 2 <= at <= x["joined"] + SHELL_S), None)
 
 
 def covers(path, real: bool = False) -> bool:

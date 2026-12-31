@@ -33,6 +33,7 @@ import os
 import platform
 import re
 import struct
+import sys
 import threading
 import time
 
@@ -743,6 +744,27 @@ def _opened_by_pid1(pid: int, ppid: int | None, old: int | None, new: int | None
     return None if silent else False
 
 
+def _custody_shell(f: dict, sc: dict, exe: str, old, new, at, asked: dict) -> bool | None:
+    """¿Es la shell de una sala de custodia? La abre un proceso del propio Arx, hijo del principal de una unidad que pidió
+    el gate, con la cuenta de la persona que la abrió y en ese momento: una sola vez por sala. None: el gate no contesta."""
+    ppid = _int(sc.get("ppid")) if _int(sc.get("pid")) == _int(f.get("pid")) else None
+    if old not in (None, UNSET_AUID) or str(f.get("uid")) != "0" or not ppid or not exe or \
+            exe != os.path.realpath(sys.executable or "/usr/bin/python3"):
+        return False
+    from arx.modules import custody
+    if "rows" not in asked:                      # una pregunta por barrido, posterior a todo lo que se mira en él
+        asked["rows"] = custody.ran_now()
+    rows = asked["rows"]
+    if rows is None:
+        return None
+    seen = _state["custody_shells"] = set(_state.get("custody_shells") or ()) & {x.get("unit") for x in rows}
+    unit = custody.room_of([x for x in rows if x.get("unit") not in seen], ppid, new, at)
+    if unit is None:
+        return False
+    seen.add(unit)
+    return True
+
+
 def _run0_finding(who: dict, pid: int, exe: str, old, new: int) -> dict:
     """Una sesión abierta con run0: informativa si la pidió una cuenta que administra (o que aún no se sabe si administra); si
     no, o sin saber quién fue, media como cualquier otro cambio de la sesión de inicio."""
@@ -786,6 +808,7 @@ def login_records(events=None, starts=None) -> list[dict]:
     # el arranque de lo que systemd reconoció antes de que se leyera su registro: ya valió por él
     owed = [o for o in _state.get("login_owed") or [] if 0 <= now - o[2] < LOGIN_WAIT_S and not _take_start(starts, *o[:2])]
     used: list = []
+    asked: dict = {}
     answers = True               # si systemd no contesta a uno, los demás esperan sin preguntarle otra vez
     for ev, since in [*waiting, *((ev, now) for ev in events)]:
         line = ev[0] if ev else ""
@@ -822,6 +845,12 @@ def login_records(events=None, starts=None) -> list[dict]:
             if opened is None and 0 <= now - since < LOGIN_WAIT_S:
                 _state.setdefault("login_wait", []).append((ev, since))
                 continue
+        room = _custody_shell(f, sc, exe, old, new, _audit_time(ev), asked)
+        if room:
+            continue
+        if room is None and 0 <= now - since < LOGIN_WAIT_S:
+            _state.setdefault("login_wait", []).append((ev, since))
+            continue
         olds = "-" if old in (None, UNSET_AUID) else old
         if not exe:
             out.append({"kind": "self_tamper", "sev": "low",
