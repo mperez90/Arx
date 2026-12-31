@@ -74,12 +74,18 @@ def cmd_learn(args: argparse.Namespace) -> int:
     from arx.modules import service
     units = getattr(args, "auto", False) and service.needs_account()
     sealed = bool(((baseline.load() or {}).get("meta") or {}).get("sealed"))
-    if not args.status and (sealed or (not units and stateseal.governs())) \
+    if units:   # escribe unidades de Arx: configure. Ese pase cubre también lo que se apunta
+        from arx import accounts
+        who = _account_ok("configure", "learn --auto")
+        if not who:
+            return 1
+        if sealed and accounts.governed() and "decide" not in accounts.perms_of(accounts.load()["accounts"].get(who)):
+            print(tr("⛔ {name} has no «{perm}» permission for this", name=who, perm="decide"))
+            return 1
+    elif not args.status and (sealed or stateseal.governs()) \
             and not _account_ok("decide", "learn on a sealed baseline" if sealed else "learn"):
         return 1
     if getattr(args, "auto", False):
-        if units and not _account_ok("configure", "learn --auto"):   # escribe unidades de Arx
-            return 1
         return baseline.auto_start(days=args.days)
     return baseline.run(samples=args.samples, interval=args.interval,
                         seal=args.seal, status=args.status,

@@ -102,6 +102,27 @@ class Wiring(unittest.TestCase):
             self.assertEqual(cli.cmd_learn(args), 0)
         self.assertFalse(baseline.cobred_learning(baseline.load()))
 
+    def test_learning_on_its_own_over_a_sealed_baseline_asks_once(self):
+        import argparse
+        from unittest import mock
+
+        from arx import accounts, cli
+        from arx.modules import contain, service
+        self._base(sealed=True, upgraded_days=1)
+        args = argparse.Namespace(auto=True, auto_tick=False, cancel=False, status=False, days=3)
+        for role, code in ({"role": "admin"}, 0), ({"role": "subadmin", "perms": ["configure"]}, 1), \
+                ({"role": "subadmin", "perms": ["configure", "decide"]}, 0):
+            asked, started = [], []
+            with mock.patch.object(accounts, "governed", lambda: True), \
+                    mock.patch.object(accounts, "load", lambda r=role: {"accounts": {"ana": {**r, "status": "active"}}}), \
+                    mock.patch.object(accounts, "authorize", lambda perm, action, **k: asked.append(perm) or "ana"), \
+                    mock.patch.object(contain, "bind", lambda who: None), \
+                    mock.patch.object(service, "needs_account", lambda: True), \
+                    mock.patch.object(baseline, "auto_start", lambda days=None: started.append(days) or 0):
+                self.assertEqual(cli.cmd_learn(args), code, role)
+            self.assertEqual(asked, ["configure"], role)
+            self.assertEqual(started, [] if code else [3], role)
+
     def test_credentials_asked_from_a_session_are_never_learned_in_silence(self):
         base = self._base(sealed=True, maturing=True)
         real = netcover._imds_cgroups
