@@ -45,7 +45,7 @@ class FakeBook:
 
     def __init__(self):
         self.roots, self.readers, self.open, self.held, self.polled = [], {}, {}, [], []
-        self.log, self.why, self.refuse_room, self.away = [], None, None, {}
+        self.log, self.why, self.refuse_room, self.away, self.dev = [], None, None, {}, {}
 
     def ready(self):
         return self.why
@@ -58,6 +58,9 @@ class FakeBook:
 
     def absent(self):
         return self.away
+
+    def device(self, i):
+        return self.dev.get(i)
 
     def look(self):
         return dict(self.absent()), *(dict(getattr(self, what, dict)()) for what in ("moved", "notes"))
@@ -835,6 +838,16 @@ class Sacar(Salas):
         self.no(self.sign("ana", rid), "state")                         # nothing to sign until the content is known
         self.said(rid, "hash", unit_of(rid, "hash"), {"sha256": SHA, "size": 10})
         return rid
+
+    def test_the_job_is_told_the_disk_number_of_now(self):
+        root = self.k.auth["custody"]["roots"][0]
+        for now, told in ((root["dev"] + 2, root["dev"] + 2), (None, root["dev"])):
+            with self.subTest(now=now):
+                self.book.dev = {root["id"]: now}
+                rid = self.ok(self.release())["id"]
+                self.bus.units.setdefault(unit_of(rid, "hash"), {})["pid"] = 901
+                r, _b = self.join(rid, "hash", 901)
+                self.assertEqual(self.ok(r)["dev"], told)
 
     def test_de_punta_a_punta(self):
         rid = self.hashed()

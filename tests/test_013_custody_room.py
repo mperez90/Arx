@@ -350,7 +350,9 @@ class Copia(unittest.TestCase):
             with self.subTest(p):
                 self.assertEqual(room.fingerprint({**self.job, "path": self.root + p}), {"error": "open"})
         self.assertEqual(room.fingerprint({**self.job, "path": "/etc/hosts"}), {"error": "open"})
-        self.assertEqual(room.fingerprint({**self.job, "ino": 1}), {"error": "open"})
+        for other in ({"ino": 1}, {"dev": self.job["dev"] + 1}):
+            self.assertEqual(room.fingerprint({**self.job, **other}), {"error": "away"})
+            self.assertEqual(room.copy_out({**self.job, "sha256": "0" * 64, "size": 4000, **other}, self.out), {"error": "away"})
         self.assertEqual(room.fingerprint({**self.job, "max": 10}), {"error": "open"})
 
 

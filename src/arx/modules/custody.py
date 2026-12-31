@@ -1537,6 +1537,9 @@ class Desk:
                          "sha256": r["detail"].get("sha256"), "size": r["detail"].get("size")}
         if what != "room":
             self._readers()
+        # the number of its disk is not the one it went into custody with if the disk was mounted again since
+        if (dev := self.book().device(root["id"])) is not None:
+            reply["dev"] = dev
         link = _Link(self._keep(), what, rid, pid, main[1])
         link.open = again
         with self.lock:
@@ -2271,6 +2274,7 @@ STATES = {"hashing": N_("reading the file"), "waiting": N_("waiting for signatur
           "failed": N_("failed")}
 FAILS = {"start": N_("systemd could not start it"), "job": N_("the copy ended before finishing"),
          "changed": N_("the file is no longer the one that was signed"), "open": N_("could not open it with your user"),
+         "away": N_("the folder in custody was not in its place"),
          "space": N_("there is no room in memory for the copy")}
 
 

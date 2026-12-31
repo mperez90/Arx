@@ -862,6 +862,18 @@ class AnotherNumber(WithBook):
                 self.assertEqual({k[:2] for k, v in self.keys().items() if v == ino}, {(ino, self.NEW)})
                 self.assertEqual(self.zeros(), {self.NEW})
 
+    def test_the_number_of_now_is_known_while_it_is_closed(self):
+        self.assertIsNone(self.book.device(self.top.id))
+        self.book.set_roots([self.top])
+        self.assertEqual(self.book.device(self.top.id), self.OLD)
+        self.assertIsNone(self.book.device(self.top.id + 1))
+        self.remount()
+        self.assertIsNone(self.book.device(self.top.id))              # what is there now is not closed yet
+        self.again()
+        self.assertEqual(self.book.device(self.top.id), self.NEW)
+        self.gone.add(self.top.path)
+        self.assertIsNone(self.book.device(self.top.id))
+
     def test_another_subvolume_in_its_place_is_not_it(self):
         self.book.set_roots([self.top])
         self.remount(uuid="other")

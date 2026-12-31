@@ -1437,6 +1437,22 @@ class Book:
             out[i] = " · ".join(text)
         return out
 
+    def device(self, i: int) -> int | None:
+        """The device number of a folder in custody as `stat` gives it now: it changes when the disk is mounted again and from
+        one start of the machine to the next. None if what is at its path is not what is closed."""
+        with self._lock:
+            r = self.roots.get(i)
+            if r is None or not self.maps:
+                return None
+            try:
+                fd, key, now = self._resolve(r)
+            except OSError:
+                return None
+            try:
+                return now.dev if self._keys().get(key) == i else None
+            finally:
+                b.close_fds([fd])
+
     def absent(self) -> dict[int, str]:
         """Las carpetas pedidas que ahora no se protegen, con su motivo."""
         return dict(self._view[0])

@@ -19030,6 +19030,8 @@ ES = {
         "la copia acabó antes de terminar",
     "the file is no longer the one that was signed":
         "el fichero ya no es el que se firmó",
+    "the folder in custody was not in its place":
+        "la carpeta en custodia no estaba en su sitio",
     "could not open it with your user":
         "no se pudo abrir con tu usuario",
     "there is no room in memory for the copy":

@@ -902,12 +902,16 @@ def through(fd: int, most: int, out: int | None = None) -> tuple[str, int]:
     return h.hexdigest(), n
 
 
+def _not_open(e: Exception) -> str:
+    return "away" if getattr(e, "errno", None) == errno.ESTALE else "open"
+
+
 def fingerprint(job: dict) -> dict:
     try:
         with as_user(int(job["uid"])):
             fd = open_file(job)
-    except (OSError, KeyError):
-        return {"error": "open"}
+    except (OSError, KeyError) as e:
+        return {"error": _not_open(e)}
     try:
         sha, n = through(fd, int(job["max"]))
         return {"sha256": sha, "size": n}
@@ -922,8 +926,8 @@ def copy_out(job: dict, folder: str) -> dict:
     try:
         with as_user(int(job["uid"])):
             fd = open_file(job)
-    except (OSError, KeyError):
-        return {"error": "open"}
+    except (OSError, KeyError) as e:
+        return {"error": _not_open(e)}
     dest = os.path.join(folder, os.path.basename(job["path"]))
     good = False
     try:
