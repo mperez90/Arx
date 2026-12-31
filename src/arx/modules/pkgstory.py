@@ -785,6 +785,8 @@ def _finding(run: dict, story: dict) -> dict:
         left.append(tr("service {names}", names=_join([s.removesuffix(".service") for s in story["services"]])))
     if local:
         left.append(tr("local port {names}", names=_join([_port_text(p) for p in local])))
+    if story.get("logins"):
+        left.append(tr("its module in how accounts sign in ({names})", names=_join(sorted(story["logins"]))))
     detail = said + (": " + ", ".join(left) if left else "")
     if out:
         detail = tr("port {names} is now open to the network", names=_join([_port_text(p) for p in out])) + " · " + detail
@@ -799,7 +801,7 @@ def _finding(run: dict, story: dict) -> dict:
     return {"sev": sev, "kind": KIND, "detail": detail[:400], "why": why,
             "target": {"packages": {p: packages[p] for p in names[:40]}, "accounts": story.get("accounts", []),
                        "services": story.get("services", []), "ports": story.get("ports", []),
-                       "programs": story.get("programs", [])[:40], "by": by},
+                       "programs": story.get("programs", [])[:40], "logins": story.get("logins", []), "by": by},
             "fp_key": f"{KIND}|{run['key']}"}
 
 
@@ -818,7 +820,7 @@ def _still(name: str, made: dict) -> bool:
 def _again(run: dict, story: dict, f: dict, now: float) -> dict | None:
     """El incidente, si dice algo que no se había dicho. Una pieza más pone al día la misma entrada sin volver a
     notificar; solo se notifica otra vez si sube la gravedad."""
-    parts = {f"{k}|{x}" for k in (*PIECES[:3], "files") for x in story.get(k, [])} | \
+    parts = {f"{k}|{x}" for k in (*PIECES[:3], "files", "logins") for x in story.get(k, [])} | \
         {f"p|{p}|{v}" for p, v in run["packages"].items()}
     n = int(story.get("n") or 0) + 1
     rises = n > 1 and SEVS.index(f["sev"]) > SEVS.index(story.get("sev", "low"))
@@ -859,7 +861,7 @@ def _tell(run: dict, runs: list[dict], now: float) -> dict | None:
         if shells := {n: sh for n, m in mine.items() if (sh := pkgaccounts.shell_of(m["line"]))}:
             kept.setdefault("shells", {}).update(shells)
     story = _load()["runs"].get(run["key"])
-    if not story or not any(story.get(k) for k in PIECES):
+    if not story or not any(story.get(k) for k in (*PIECES, "logins")):
         return None
     if not any(_exposed(p) for p in story.get("ports", [])) and now - run["quiet"] < SETTLE_S:
         return None
@@ -928,6 +930,58 @@ def _went(f: dict, gone, blocked: dict, base: dict) -> str | None:
     return "ok"
 
 
+def _logins(f: dict, runs, gone, blocked: dict, base: dict) -> str | None:
+    """Un `/etc/pam.d/common-*` que un paquete hizo rehacer con su perfil: «ok» si dice justo lo que pam-auth-update
+    escribe con los perfiles instalados y estos vienen firmados e intactos (y la base pasa a estar así); «pending»
+    mientras la transacción no cierre; None si no es uno de esos ficheros; «no» si dice otra cosa."""
+    from arx.modules import baseline, burst, guard, integrity, pamgen, provenance
+    path = str((f.get("target") or {}).get("path") or "")
+    if pamgen.kind_of(path) is None or not (runs or gone):
+        return None
+    asked = [r for r in (*runs, *gone) if not _barred(r, blocked)]
+    before = (base.get("integrity_files") or {}).get(path)
+    now = integrity.state(path, "pam")
+    if now is None:
+        return None
+    if not asked or f.get("postponed") or "|perm:" in str(f.get("fp_key") or "") or not before or not before.get("ok") or \
+            not now.get("ok") or any(before.get(k) != now.get(k) for k in ("mode", "uid", "gid")):
+        return "no"
+    _meta, data = integrity._read_safely(path)
+    if data is None or hashlib.sha256(data).hexdigest() != now["sha"]:
+        return "pending"            # cambió entre las dos lecturas: en el barrido siguiente
+
+    def owner(profile: str) -> str | None:
+        return (provenance.package_of(profile) or "").partition(":")[0] or None
+    touched = {p for r in asked for p in r["packages"]}
+    d = _load()
+    try:
+        found = pamgen.explain(path, list(before.get("canon") or ()), data.decode("utf-8", errors="replace"), owner,
+                               touched, {p for r in gone if r in asked for p in r["packages"]},
+                               {os.path.basename(m): pkg for m, pkg in d["own"].items()
+                                if pkg in touched and os.path.basename(os.path.dirname(m)) == "security"})
+    except provenance.NoAnswer:         # el gestor de paquetes no contestó: en el barrido siguiente
+        return "pending"
+    if found is None:
+        return "no"
+    signed, packages = found
+    run = next((r for r in reversed(asked) if packages & set(r["packages"])), None)
+    if run is None:                 # ningún paquete de estas transacciones cambió nada en él
+        return "no"
+    if any(r["t1"] is None for r in asked):
+        return "pending"
+    verdicts = {guard._pkg_file_strict(p) for p in signed}
+    if verdicts - {"ok"}:
+        return "no" if "no" in verdicts else "pending"
+    state = {**now, "by_package": True}
+    baseline.adopt_integrity_files({path: state})
+    base["integrity_files"][path] = state
+    burst.forget(path)
+    have = d["runs"].setdefault(run["key"], {}).setdefault("logins", [])
+    if path not in have:
+        have.append(path)
+    return "ok"
+
+
 def _no_unit(unit: str) -> bool:
     from arx.modules import guard
     frag = guard._unit_files(unit)[0]
@@ -950,7 +1004,7 @@ def _tell_gone(run: dict, runs: list[dict], now: float) -> dict | None:
     story = d["runs"].get(run["key"]) or {}
     lost = [n for n, m in pkgaccounts.gone().items() if _run_of(m, runs) is run]
     if not guards and not ports and not lost and \
-            not any(story.get(k) for k in ("accounts", "services", "ports", "files")):
+            not any(story.get(k) for k in ("accounts", "services", "ports", "files", "logins")):
         return None
     story = d["runs"].setdefault(run["key"], story)
     story["ports"] = story.get("ports", []) + [p for p in ports if p not in story.get("ports", [])]
@@ -983,6 +1037,8 @@ def _finding_gone(run: dict, story: dict, guards: list[str]) -> dict:
         left.append(tr("port {names}", names=_join([_port_text(p) for p in story["ports"]])))
     if story.get("files"):
         left.append(tr("{n} watched files", n=len(story["files"])) if len(story["files"]) > 1 else story["files"][0])
+    if story.get("logins"):
+        left.append(tr("its module in how accounts sign in ({names})", names=_join(sorted(story["logins"]))))
     why = tr("only what belonged to the package went with it; anything else that is missing has its own alert")
     if guards:
         why = tr("{names} protects or logs this server: check that somebody here wanted to remove it",
@@ -990,7 +1046,7 @@ def _finding_gone(run: dict, story: dict, guards: list[str]) -> dict:
     return {"sev": "med" if guards else "low", "kind": KIND_GONE,
             "detail": (said + (": " + tr("with it went {names}", names=", ".join(left)) if left else ""))[:400], "why": why,
             "target": {"packages": {p: packages[p] for p in names[:40]}, "services": story.get("services", []),
-                       "ports": story.get("ports", []), "files": story.get("files", [])[:40],
+                       "ports": story.get("ports", []), "files": story.get("files", [])[:40], "logins": story.get("logins", []),
                        "accounts": story.get("accounts", []), "by": by},
             "fp_key": f"{KIND_GONE}|{run['key']}"}
 
@@ -1062,6 +1118,8 @@ def _place(f: dict, runs: list[dict], blocked: dict, now: float, base: dict, gon
     from arx.modules import pkgaccounts
     kind = f.get("kind")
     if kind == "integrity" and (v := _went(f, gone, blocked, base)) is not None:
+        return v
+    if kind == "integrity" and (v := _logins(f, runs, gone, blocked, base)) is not None:
         return v
     if gone and not runs and not f.get("postponed") and kind == "integrity" and \
             (f.get("target") or {}).get("path") == "/etc/passwd":

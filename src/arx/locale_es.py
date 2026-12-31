@@ -17007,6 +17007,7 @@ ES = {
         'cualquiera puede publicar un snap; si este servidor lo necesita, acéptalo una vez y sus revisiones siguientes también se conocen',
     "service {names}":
         'servicio {names}',
+    "its module in how accounts sign in ({names})": "su módulo en cómo entran las cuentas ({names})",
     "local port {names}":
         'puerto local {names}',
     "port {names} is now open to the network":

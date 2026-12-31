@@ -803,6 +803,266 @@ class Runs(StoryBase):
         self.assertEqual(pkgstory._unit("redis-server.service", {"redis-server": "1"}), "pending")
 
 
+UNIX = """Name: Unix authentication
+Default: yes
+Priority: 256
+Password-Type: Primary
+Password:
+\t[success=end default=ignore]\tpam_unix.so obscure use_authtok try_first_pass yescrypt
+Password-Initial:
+\t[success=end default=ignore]\tpam_unix.so obscure yescrypt
+Session-Type: Additional
+Session:
+\trequired\tpam_unix.so
+"""
+QUALITY = """Name: Pwquality password strength checking
+Default: yes
+Priority: 1024
+Conflicts: cracklib
+Password-Type: Primary
+Password:
+\trequisite\t\t\tpam_pwquality.so retry=3
+"""
+HOMES = """Name: Create home directory on login
+Default: no
+Priority: 0
+Session-Type: Additional
+Session-Interactive-Only: yes
+Session:
+\toptional\t\t\tpam_mkhomedir.so
+"""
+COMMON = """# /etc/pam.d/common-{kind}
+# here are the per-package modules (the "Primary" block)
+{primary}
+# here's the fallback if no module succeeds
+{kind}\trequisite\t\t\tpam_deny.so
+{kind}\trequired\t\t\tpam_permit.so
+# and here are more per-package modules (the "Additional" block)
+{more}
+# end of pam-auth-update config
+"""
+PLAIN = "password\t[success=1 default=ignore]\tpam_unix.so obscure yescrypt"
+STRONG = "password\trequisite\t\t\tpam_pwquality.so retry=3\n" \
+         "password\t[success=1 default=ignore]\tpam_unix.so obscure use_authtok try_first_pass yescrypt"
+
+
+class SignIn(StoryBase):
+    """Los `common-*` de PAM que un paquete hace rehacer: se aceptan si dicen justo lo que toca."""
+
+    def setUp(self):
+        super().setUp()
+        from arx.modules import baseline, pamgen
+        root = os.path.realpath(self.tmp.name)
+        for name in ("pam.d", "pam-configs", "pam"):
+            os.makedirs(os.path.join(root, name))
+        self.patch(pamgen, "PAMD", root + "/pam.d")
+        self.patch(pamgen, "PROFILES", root + "/pam-configs")
+        self.patch(pamgen, "TEMPLATES", root + "/pam")
+        self.patch(pkgstory, "SETTLE_S", 0)
+        self.patch(pkgstory, "_installed", lambda n: n not in self.quit)
+        self.adopted, self.quit = {}, set()
+        self.patch(baseline, "adopt_integrity_files", lambda new, drop=(): self.adopted.update(new))
+        self.file = root + "/pam.d/common-password"
+        self.profile("unix", UNIX, "libpam-runtime")
+        for kind in ("password", "session"):
+            Path(f"{root}/pam/common-{kind}").write_text(COMMON.format(kind=kind, primary="$x", more="$y"))
+        self.module = "/usr/lib/aarch64-linux-gnu/security/pam_pwquality.so"
+        now = time.time()
+        self.one = {"libpam-pwquality": [{"t0": now - 60, "t1": now - 50, "ver": "1.4.5", "kind": "install"}]}
+
+    def profile(self, name, text, package):
+        from arx.modules import pamgen
+        path = f"{pamgen.PROFILES}/{name}"
+        Path(path).write_text(text)
+        self.owner[path] = package
+        return path
+
+    def write(self, primary, more="", path=None, **extra):
+        text = COMMON.format(kind=os.path.basename(path or self.file).removeprefix("common-"), primary=primary, more=more)
+        for a, b in extra.items():
+            text = text.replace(a, b)
+        Path(path or self.file).write_text(text)
+
+    def known(self, path=None):
+        from arx.modules import integrity
+        path = path or self.file
+        self.base.setdefault("integrity_files", {})[path] = integrity.state(path, "pam")
+
+    def change(self, path=None, **more):
+        return {"kind": "integrity", "sev": "med", "detail": "cambió", "target": {"file": "pam", "path": path or self.file},
+                **more}
+
+    def quality(self):
+        self.profile("pwquality", QUALITY, "libpam-pwquality")
+        self.windows = self.one
+
+    def kinds(self, *findings):
+        return [f["kind"] for f in self.sweep(*(findings or (self.change(),))) if not f.get("postponed")]
+
+    def test_installing_a_module_is_part_of_its_installation(self):
+        self.write(PLAIN)
+        self.known()
+        self.quality()
+        self.write(STRONG)
+        out = self.sweep(self.change())
+        self.assertEqual([(f["kind"], f["sev"]) for f in out], [("package_installed", "low")])
+        self.assertIn("su módulo en cómo entran las cuentas", out[0]["detail"])
+        self.assertIn(self.file, self.adopted)
+        self.assertEqual(self.base["integrity_files"][self.file]["canon"], self.adopted[self.file]["canon"])
+
+    def test_one_more_line_is_told(self):
+        self.write(PLAIN)
+        self.known()
+        self.quality()
+        for extra in ("password\tsufficient\tpam_permit.so\n" + STRONG, STRONG + "\npassword\toptional\tpam_exec.so /x",
+                      STRONG.replace("retry=3", "retry=3 debug"), STRONG.replace("success=1", "success=2"),
+                      STRONG.splitlines()[1] + "\n" + STRONG.splitlines()[0]):
+            self.write(extra)
+            self.assertEqual(self.kinds(), ["integrity"], extra)
+        self.write(STRONG, **{"password\trequisite\t\t\tpam_deny.so": "password\trequired\tpam_permit.so"})
+        self.assertEqual(self.kinds(), ["integrity"])
+        self.write(STRONG, more="password\toptional\tpam_gnome_keyring.so")
+        self.assertEqual(self.kinds(), ["integrity"])
+        self.assertEqual(self.adopted, {})
+
+    def test_the_mode_of_the_file_is_not_the_package_s(self):
+        self.write(PLAIN)
+        self.known()
+        self.quality()
+        self.write(STRONG)
+        os.chmod(self.file, 0o666)
+        self.assertEqual(self.kinds(), ["integrity"])
+
+    def test_the_profile_has_to_be_the_package_s(self):
+        self.write(PLAIN)
+        self.known()
+        self.quality()
+        self.write(STRONG)
+        path = self.profile("pwquality", QUALITY, "libpam-pwquality")
+        self.strict[path] = "no"
+        self.assertEqual(self.kinds(), ["integrity"])
+        self.strict[path] = "pending"
+        self.assertEqual(self.kinds(), [])
+        self.owner[path] = "otro"
+        self.strict[path] = "ok"
+        self.assertEqual(self.kinds(), ["integrity"])
+
+    def test_it_waits_for_the_transaction(self):
+        self.write(PLAIN)
+        self.known()
+        self.quality()
+        self.write(STRONG)
+        self.one["libpam-pwquality"][0].update(t1=None)
+        from arx.modules.response import policy
+        self.patch(policy, "_package_manager_running", lambda *a: True)
+        self.patch(pkgtx, "_running", {**pkgtx._running, "at": -1e9})
+        self.assertEqual(self.kinds(), [])
+        self.assertEqual(self.adopted, {})
+        self.write("password\tsufficient\tpam_permit.so")
+        self.assertEqual(self.kinds(), ["integrity"])
+
+    def test_it_waits_for_the_package_manager_to_answer(self):
+        from arx.modules import pamgen, provenance
+        self.write(PLAIN)
+        self.known()
+        self.quality()
+        self.write(STRONG)
+        explain = pamgen.explain
+
+        def silent(*a):
+            raise provenance.NoAnswer("dpkg-query")
+        self.patch(pamgen, "explain", silent)
+        self.assertEqual(self.kinds(), [])
+        self.assertEqual(self.adopted, {})
+        self.patch(pamgen, "explain", explain)
+        self.assertEqual(self.kinds(), ["package_installed"])
+
+    def test_the_options_of_the_administrator_stay(self):
+        mine = PLAIN.replace("obscure ", "") + " minlen=12"
+        self.write(mine)
+        self.known()
+        self.quality()
+        self.write(STRONG.replace("obscure ", "") + " minlen=12")
+        self.assertEqual(self.kinds(), ["package_installed"])
+
+    def test_losing_an_option_is_told(self):
+        self.write(PLAIN + " minlen=12")
+        self.known()
+        self.quality()
+        self.write(STRONG)
+        self.assertEqual(self.kinds(), ["integrity"])
+
+    def test_a_profile_that_is_off_by_default(self):
+        from arx.modules import pamgen
+        path = pamgen.PAMD + "/common-session"
+        self.profile("mkhomedir", HOMES, "libpam-modules-extra")
+        line, unix = "session\toptional\t\t\tpam_mkhomedir.so", "session\trequired\tpam_unix.so"
+        only = "session\t[default=1]\t\t\tpam_permit.so"
+        self.write(only, unix, path)
+        self.known(path)
+        now = time.time()
+        self.windows = {"libpam-modules-extra": [{"t0": now - 60, "t1": now - 50, "ver": "1", "kind": "install"}]}
+        self.write(only, unix + "\n" + line, path)
+        self.assertEqual(self.kinds(self.change(path)), ["integrity"])
+
+    def test_no_main_module_left_is_always_told(self):
+        self.write(PLAIN)
+        self.known()
+        now = time.time()
+        self.windows = {"libpam-runtime": [{"t0": now - 60, "t1": now - 50, "ver": "<none>", "kind": "remove"}]}
+        self.quit = {"libpam-runtime"}
+        self.write("password\t[default=1]\t\t\tpam_permit.so")
+        self.assertIn("integrity", self.kinds())
+
+    def quitting(self):
+        now = time.time()
+        self.quality()
+        self.write(STRONG)
+        self.known()
+        pkgstory._load()["own"][self.module] = "libpam-pwquality"
+        os.unlink(f"{os.path.dirname(os.path.dirname(self.file))}/pam-configs/pwquality")
+        self.quit = {"libpam-pwquality"}
+        self.windows = {"libpam-pwquality": [{"t0": now - 60, "t1": now - 50, "ver": "<none>", "kind": "remove"}]}
+
+    def test_removing_the_module_takes_its_line(self):
+        self.quitting()
+        self.write(PLAIN)
+        out = self.sweep(self.change())
+        self.assertEqual([(f["kind"], f["sev"]) for f in out], [("package_removed", "low")])
+        self.assertIn("su módulo en cómo entran las cuentas", out[0]["detail"])
+        self.assertIn(self.file, self.adopted)
+
+    def test_a_line_of_somebody_else_does_not_go_with_it(self):
+        self.quitting()
+        self.write("password\trequired\tpam_faillock.so\n" + STRONG)
+        self.known()
+        self.write(PLAIN)
+        self.assertEqual(self.kinds(), ["integrity"])
+
+    def test_an_installation_does_not_turn_a_module_off(self):
+        self.quality()
+        self.write(STRONG)
+        self.known()
+        self.write(PLAIN)
+        self.assertEqual(self.kinds(), ["integrity"])
+
+    def test_a_new_version_of_the_profile(self):
+        self.write(PLAIN.replace("yescrypt", "sha512"))
+        self.known()
+        now = time.time()
+        self.windows = {"libpam-runtime": [{"t0": now - 60, "t1": now - 50, "ver": "2", "kind": "upgrade"}]}
+        self.write(PLAIN)
+        self.assertEqual(self.kinds(), ["package_installed"])
+
+    def test_the_account_with_an_open_story(self):
+        self.write(PLAIN)
+        self.known()
+        self.quality()
+        self.write(STRONG)
+        self.patch(pkgstory, "_barred", lambda run, blocked: True)
+        self.assertEqual(self.kinds(), ["integrity"])
+
+
 class Removed(Story):
     """Quitar un paquete: una entrada con lo que se fue con él."""
 
