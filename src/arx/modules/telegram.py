@@ -515,7 +515,8 @@ def _m7_day() -> str:
         mt = baseline.maturity(base)
         meta = base.get("meta", {})
         if meta.get("sealed_immature"):
-            out.append(tr("⚠ Baseline sealed immature ({pct} %): keep learning or arx learn --auto", pct=mt["pct"]))
+            out.append(tr("⚠ Baseline sealed immature ({pct} %): run arx learn at different hours and then arx learn --seal",
+                          pct=mt["pct"]))
         elif not meta.get("sealed"):
             out.append(tr("Baseline maturity: {pct} %", pct=mt["pct"]))
     if base and base.get("meta", {}).get("integrity_pending"):  # grupos de integridad pendientes de aceptar

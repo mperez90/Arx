@@ -1035,7 +1035,8 @@ sudo arx learn --close-upgrade-window   # after upgrading to 0.1.2: end the 7-da
 
 The baseline is **mature** when its samples span at least 24 hours, cover every part of the day (four
 6-hour bands, UTC) and the last three added nothing new. Then, and not before the minimum days,
-Arx seals it and tells you. From then on the guard also reports what is new on this server.
+Arx seals it and tells you. From then on the guard also reports what is new on this server. Once the baseline is sealed,
+`arx learn --auto` starts nothing: to add what the server does now, run `arx learn` and then `arx learn --seal`.
 
 **By hand:**
 

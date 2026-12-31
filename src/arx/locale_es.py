@@ -2722,8 +2722,15 @@ ES = {
         'Ataques desde internet que Arx bloqueó solo: {n}, desde {ips} dirección(es).',
     'Today: {groups} grouped incident(s); adopted {mat} while maturing, {pkg} by package update.':
         'Hoy: {groups} incidente(s) agrupado(s); adoptados {mat} durante la maduración, {pkg} por actualización.',
-    '⚠ Baseline sealed immature ({pct} %): keep learning or arx learn --auto':
-        '⚠ Base sellada inmadura ({pct} %): sigue aprendiendo o arx learn --auto',
+    '⚠ Baseline sealed immature ({pct} %): run arx learn at different hours and then arx learn --seal':
+        '⚠ Base sellada inmadura ({pct} %): ejecuta arx learn a distintas horas y después arx learn --seal',
+    'The baseline is already sealed: Arx compares with it, and automatic learning has nothing left to do. To add what this server does now:  sudo arx learn   and then   sudo arx learn --seal':
+        'La base ya está sellada: Arx compara con ella y al aprendizaje automático no le queda nada por hacer. Para añadir lo que este servidor hace ahora:  sudo arx learn   y después   sudo arx learn --seal',
+    '  ⚠ could not remove {what}': '  ⚠ no se pudo quitar {what}',
+    '⚠ Auto-learn is stopped, but this could not be removed:':
+        '⚠ El aprendizaje automático está parado, pero esto no se ha podido quitar:',
+    'Auto-learn cancelled (the baseline was already sealed and stays that way).':
+        'Aprendizaje automático cancelado (la base ya estaba sellada y sigue igual).',
     'Baseline maturity: {pct} %': 'Madurez de la base: {pct} %',
     'Health: auditd {auditd} · process watch {pw} · valid verdicts {rate}':
         'Salud: auditd {auditd} · vigilancia de procesos {pw} · veredictos válidos {rate}',

@@ -1282,7 +1282,12 @@ def auto_start(days: int | None = None) -> int:
     return 0
 
 
-def auto_cancel() -> int:
+def is_sealed(base: dict | None) -> bool:
+    return bool(((base or {}).get("meta") or {}).get("sealed"))
+
+
+def _auto_retire() -> list[str]:
+    """Quita el temporizador y el estado del aprendizaje automático. Devuelve lo que no se pudo quitar."""
     from arx.modules import service
     left: list[str] = []
     service.remove_auto_timer(left)
@@ -1290,17 +1295,42 @@ def auto_cancel() -> int:
         config.remove_state(_auto_path())
     except OSError as e:
         left.append(f"{_auto_path()} ({e.strerror or type(e).__name__})")
+    return left
+
+
+def auto_already_sealed() -> int:
+    """`arx learn --auto` con la base ya sellada: no hay nada que madurar. Ni muestras ni temporizador; si quedaba uno de
+    antes, se retira. Lo nuevo de este servidor se añade con `arx learn`, que pide su autorización."""
+    left = _auto_retire()
+    print(tr("The baseline is already sealed: Arx compares with it, and automatic learning has nothing left to do. To add "
+             "what this server does now:  sudo arx learn   and then   sudo arx learn --seal"))
+    for x in left:
+        print(tr("  ⚠ could not remove {what}", what=x))
+    return 1 if left else 0
+
+
+def auto_cancel() -> int:
+    left = _auto_retire()
+    sealed = is_sealed(load())
     if left:
-        print(tr("⚠ Auto-learn is stopped (the baseline was NOT sealed), but this could not be removed:"))
+        print(tr("⚠ Auto-learn is stopped, but this could not be removed:") if sealed else
+              tr("⚠ Auto-learn is stopped (the baseline was NOT sealed), but this could not be removed:"))
         for x in left:
             print(f"  {x}")
         return 1
-    print(tr("Auto-learn cancelled (the baseline was NOT sealed)."))
+    print(tr("Auto-learn cancelled (the baseline was already sealed and stays that way).") if sealed else
+          tr("Auto-learn cancelled (the baseline was NOT sealed)."))
     return 0
 
 
 def auto_tick() -> int:
     """Lo ejecuta el temporizador cada hora: una muestra y, si procede, sella sola y se retira."""
+    from arx import stateseal
+    if is_sealed(load()):   # la selló el guardián, o alguien a mano: el temporizador ya no tiene nada que hacer
+        _auto_retire()
+        return 0
+    if stateseal.governs():
+        return 0   # base-firmada: con un gate que firma, aprende el guardián en sus barridos (sin cuenta, root no)
     state = auto_state()
     if not state:
         return 0  # ya no está activo
@@ -1451,6 +1481,8 @@ def run(samples: int = 1, interval: int = 0, seal: bool = False, status: bool = 
                     return 1
             # sin terminal: se sella para no romper la automatización, pero queda marcado
             baseline["meta"]["sealed_immature"] = True
+        else:
+            baseline["meta"].pop("sealed_immature", None)   # vuelta a sellar, ya madura
         # las cuentas que hay son de lo que se acepta al sellar: sin esto las sellaba el primer barrido, ya con la base
         # sellada, y ninguna contaba como otra puerta en una semana. Una base ya sellada no las acepta de nuevo.
         from arx.modules import doors, vitals

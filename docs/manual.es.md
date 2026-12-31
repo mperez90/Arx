@@ -1057,7 +1057,8 @@ sudo arx learn --close-upgrade-window   # tras actualizar a 0.1.2: cerrar ya la 
 La línea base está **madura** cuando sus muestras abarcan al menos 24 horas, cubren todas las partes
 del día (cuatro franjas de 6 horas, UTC) y las tres últimas no añadieron nada nuevo. Entonces, y no
 antes de los días mínimos, Arx la sella y te lo dice. Desde entonces el guardián avisa también de lo que es nuevo
-en este servidor.
+en este servidor. Con la línea base sellada, `arx learn --auto` no empieza nada: para añadir lo que el servidor hace
+ahora, `arx learn` y después `arx learn --seal`.
 
 **A mano:**
 

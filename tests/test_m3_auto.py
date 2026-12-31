@@ -93,6 +93,54 @@ class AutoTickFlow(unittest.TestCase):
         rm.assert_called_once()                   # retiró el temporizador
         self.assertEqual(self.b.auto_state(), {})  # limpió el estado
 
+    def test_over_a_sealed_baseline_the_timer_retires_and_no_sample_is_taken(self):
+        base = _mature_base()
+        base["meta"]["sealed"] = True
+        for gate in False, True:
+            for what in self.b.auto_tick, self.b.auto_already_sealed:
+                with self.subTest(gate=gate, what=what.__name__):
+                    self.b.config.write_json(self.b._auto_path(), {"started_at": NOW.isoformat(), "days": 3})
+                    with mock.patch.object(self.b, "run") as run, mock.patch.object(self.b, "load", return_value=base), \
+                         mock.patch("arx.stateseal.governs", return_value=gate), \
+                         mock.patch("arx.modules.service.remove_auto_timer") as rm:
+                        self.assertEqual(what(), 0)
+                    run.assert_not_called()
+                    rm.assert_called_once()
+                    self.assertEqual(self.b.auto_state(), {})
+
+    def test_with_a_gate_that_signs_the_guard_takes_the_samples(self):
+        self.b.config.write_json(self.b._auto_path(), {"started_at": NOW.isoformat(), "days": 3})
+        with mock.patch.object(self.b, "run") as run, mock.patch.object(self.b, "load", return_value=_mature_base()), \
+             mock.patch("arx.stateseal.governs", return_value=True), \
+             mock.patch("arx.modules.service.remove_auto_timer") as rm:
+            self.assertEqual(self.b.auto_tick(), 0)
+        run.assert_not_called()
+        rm.assert_not_called()
+        self.assertTrue(self.b.auto_state())
+
+    def test_sealing_again_once_mature_is_no_longer_immature(self):
+        for mature in False, True:
+            base = _mature_base()
+            base["meta"].update(sealed=True, sealed_immature=True)
+            if not mature:
+                base["meta"]["sample_log"] = base["meta"]["sample_log"][:1]
+            saved = []
+            with mock.patch.object(self.b, "load", return_value=base), \
+                 mock.patch.object(self.b, "save", side_effect=lambda b: saved.append("sealed_immature" in b["meta"])), \
+                 mock.patch.object(self.b, "_door_seals"), mock.patch.object(self.b, "integrity_paths", return_value=[]), \
+                 mock.patch.object(self.b.recon, "collect_users", return_value={}), \
+                 mock.patch.object(self.b.recon, "last_sgid", return_value=None), \
+                 mock.patch.object(self.b.recon, "file_caps", return_value=None), \
+                 mock.patch("arx.modules.rootpast.leave_out", return_value=[]), \
+                 mock.patch("arx.modules.integrity.existing", return_value=[]), \
+                 mock.patch("arx.modules.response.backup_critical", return_value=0), \
+                 mock.patch("arx.modules.response.ensure_nft_tracking", return_value=False), \
+                 mock.patch("arx.modules.sensors.kernel_modules", return_value={}), \
+                 mock.patch("arx.modules.service.start_if_pending", return_value=""), \
+                 mock.patch("arx.modules.report.after_seal"), mock.patch("sys.stdin.isatty", return_value=False):
+                self.assertEqual(self.b.run(seal=True), 0)
+            self.assertEqual(saved[0], not mature)
+
     def test_cancel_removes_without_sealing(self):
         self.b.config.write_json(self.b._auto_path(), {"started_at": NOW.isoformat(), "days": 3})
         with mock.patch("arx.modules.service.remove_auto_timer") as rm, \
