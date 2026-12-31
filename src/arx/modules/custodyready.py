@@ -3,12 +3,17 @@
 systemd makes a new control group each time a service starts, and the gate has to know it before the service opens its
 first file. A drop-in of Arx in the unit asks the gate for it and waits for the answer: `ExecCondition=` runs before every
 other command of the unit and inside its control group. It never keeps the service from starting: without an answer the
-service starts and the folder stays closed to it."""
+service starts and the folder stays closed to it.
+
+What it uses counts against the limits of that service, so the wait loads nothing else of Arx (arx.launch)."""
 from __future__ import annotations
 
 import contextlib
 import glob
+import json
 import os
+import socket
+import struct
 import sys
 import time
 
@@ -16,6 +21,8 @@ NAME = "90-arx-custody.conf"
 DIR = "/etc/systemd/system"
 WAIT_S = 20.0
 AGAIN_S = 0.25
+GATE_SOCK = "/run/arx/gate.sock"
+REPLY_S = 5.0
 HEAD = "# Arx: this service reads a folder in custody. Before it starts, Arx notes its control group.\n"
 
 
@@ -114,6 +121,30 @@ def release_all() -> list[str]:
     return left
 
 
+def ask(unit: str, path: str = GATE_SOCK, timeout: float = REPLY_S) -> dict | None:
+    """The answer of the gate, or None. Only root writes in the folder of its socket, and all that the answer decides is how
+    long to wait: who answers has to be root, and that is enough."""
+    until = time.monotonic() + timeout
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+            s.settimeout(timeout)
+            s.connect(path)
+            if struct.unpack("3i", s.getsockopt(socket.SOL_SOCKET, getattr(socket, "SO_PEERCRED", 17), 12))[1] != 0:
+                return None
+            s.sendall(json.dumps({"op": "custody_ready", "unit": unit}).encode() + b"\n")
+            got = b""
+            while not got.endswith(b"\n") and len(got) < 65536:
+                s.settimeout(max(until - time.monotonic(), 0.001))
+                chunk = s.recv(4096)
+                if not chunk:
+                    break
+                got += chunk
+        reply = json.loads(got)
+    except (OSError, ValueError):
+        return None
+    return reply if isinstance(reply, dict) else None
+
+
 def closed() -> bool:
     """Is the kernel keeping a folder closed, whether or not the gate answers?"""
     return bool(glob.glob("/sys/fs/bpf/arx-sec-*/cu_*"))
@@ -131,13 +162,10 @@ def _most(unit: str) -> float:
 
 def ready(unit: str) -> int:
     """Asked by the unit itself, before it starts: waits until the gate has noted its control group. Always 0."""
-    from arx.modules import selfprotect
     start, most = time.monotonic(), None
     while True:
-        got = selfprotect.ask_gate({"op": "custody_ready", "unit": unit})
-        if isinstance(got, dict) and got.get("ok") and (got.get("armed") or not got.get("active")):
-            return 0
-        if isinstance(got, dict) and got.get("why") == "unit":
+        got = ask(unit) or {}
+        if (got.get("ok") and (got.get("armed") or not got.get("active"))) or got.get("why") == "unit":
             return 0
         if not closed():
             return 0

@@ -107,7 +107,8 @@ class Run(unittest.TestCase):
 
     def test_anything_else_goes_to_the_command_line(self):
         from arx import cli
-        for argv in ([], ["status"], [*pkgstep.ORDER, "--to", "1"], pkgstep.ORDER[:1]):
+        for argv in ([], ["status"], [*pkgstep.ORDER, "--to", "1"], pkgstep.ORDER[:1], ["custody", "status"],
+                     launch.CUSTODY_READY):
             with mock.patch.object(sys, "argv", ["arx", *argv]), mock.patch.object(cli, "entry") as entry, \
                     mock.patch.object(pkgstep, "run", lambda: self.fail(argv)):
                 launch.entry()
@@ -142,6 +143,10 @@ class WhatItLoads(unittest.TestCase):
         self.assertIn("'arx.modules.tpmlock'", got)
         for m in ("cli", "accounts", "modules.selfprotect", "modules.guard"):
             self.assertNotIn(f"'arx.{m}'", got)
+
+    def test_the_start_of_a_service_loads_little(self):
+        got = self.loaded([*launch.CUSTODY_READY, "copia.service"])
+        self.assertEqual(got, "['arx', 'arx.launch', 'arx.modules', 'arx.modules.custodyready', 'arx.pkgstep'] 1")
 
 
 if __name__ == "__main__":

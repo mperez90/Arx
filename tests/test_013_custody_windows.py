@@ -1,6 +1,8 @@
 """With files in custody: the windows of self-protection take two signatures, and what reads below the files (the disk they
 are on, the swap, the kernel's memory) is what there was, or what is accepted inside one of those windows."""
+import json
 import os
+import socket
 import sys
 import tempfile
 import threading
@@ -12,7 +14,7 @@ from unittest import mock
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 os.environ.setdefault("ARX_LANG", "es")
 
-from arx import accounts, config, i18n  # noqa: E402
+from arx import accounts, config, i18n, launch  # noqa: E402
 from arx.modules import coreguard, custody, custody_cli, custodyready, kshield, selfprotect  # noqa: E402
 
 try:
@@ -257,7 +259,7 @@ class Ready(unittest.TestCase):
 
     def waits(self, answers, closed=True):
         said, slept = iter(answers), []
-        with mock.patch.object(selfprotect, "ask_gate", lambda _r, **_k: next(said)), \
+        with mock.patch.object(custodyready, "ask", lambda _u: next(said)), \
                 mock.patch.object(custodyready, "closed", lambda: closed), \
                 mock.patch.object(custodyready, "_most", lambda _u: 5.0), \
                 mock.patch.object(custodyready.time, "monotonic", lambda: float(len(slept))), \
@@ -274,6 +276,38 @@ class Ready(unittest.TestCase):
         self.assertEqual(self.waits([{"ok": False, "why": "unit"}]), 0)
         self.assertEqual(self.waits([None], closed=False), 0)
         self.assertEqual(self.waits([no] * 9), 5)            # and then the service starts anyway
+
+    def test_pregunta_al_gate(self):
+        path = os.path.join(self.dir, "s")
+        self.assertIsNone(custodyready.ask(self.UNIT, path))
+        said = []
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as srv:
+            srv.bind(path)
+            srv.listen(4)
+
+            def serve(replies):
+                for reply in replies:
+                    c, _ = srv.accept()
+                    with c:
+                        said.append(c.recv(4096))
+                        for part in reply:
+                            c.sendall(part)
+            replies = [(b'{"ok": true, ', b'"armed": true}\n'), (b"[1]\n",), (b"no\n",), ()]
+            t = threading.Thread(target=serve, args=(replies,), daemon=True)
+            t.start()
+            with mock.patch.object(custodyready.struct, "unpack", lambda *_a: (1, 0, 0)), \
+                    mock.patch.object(custodyready.socket.socket, "getsockopt", lambda *_a: b""):
+                got = [custodyready.ask(self.UNIT, path) for _ in replies]
+            t.join(10)
+            self.assertEqual(got, [{"ok": True, "armed": True}, None, None, None])
+            self.assertEqual(json.loads(said[0]), {"op": "custody_ready", "unit": self.UNIT})
+            with mock.patch.object(custodyready.struct, "unpack", lambda *_a: (1, 501, 0)), \
+                    mock.patch.object(custodyready.socket.socket, "getsockopt", lambda *_a: b""):
+                self.assertIsNone(custodyready.ask(self.UNIT, path))      # who answers is not root
+
+    def test_el_mismo_socket_y_la_misma_orden(self):
+        self.assertEqual(custodyready.GATE_SOCK, os.path.join(selfprotect.SOCK_DIR, "gate.sock"))
+        self.assertIn(" " + " ".join([*launch.CUSTODY_READY, "%n"]) + "\n", custodyready.text())
 
 
 class Start(Base):
