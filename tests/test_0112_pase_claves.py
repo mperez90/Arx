@@ -282,7 +282,10 @@ class AListWithAHandMadeItem(_Told):
 AUTH = {"authorize": 1, "authorize_creds": 1, "official_save": 1}
 # acciones que se arman en tiempo de ejecución, con lo fijo que tienen (como una f-string)
 DYNAMIC = {"modules/selfprotect.py:limits_cmd": "protect limits",
-           "modules/workwin.py:run": "window open "}     # grant_action: «window open <huella de lo pedido>»
+           "modules/workwin.py:run": "window open ",     # grant_action: «window open <huella de lo pedido>»
+           # custody.action / sign_action: «custody <qué> <huella de lo pedido>»
+           **{f"modules/custody_cli.py:_{w}": f"custody {w} " for w in ("add", "remove", "reader", "budget", "release", "work")},
+           "modules/custody_cli.py:_sign": "custody "}
 
 
 def _slug(a: str) -> str:

@@ -490,7 +490,7 @@ class InTheGate(unittest.TestCase):
         turns = []
 
         class Keeper:
-            taken_by = None
+            taken_by = desk = None
 
             def __init__(self, cfg, watch_path=None):
                 pass

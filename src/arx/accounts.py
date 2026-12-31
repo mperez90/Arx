@@ -1538,8 +1538,14 @@ def remove(actor_name: str, name: str) -> tuple[bool, str]:
     _notify(tr("👤 Arx: {actor} removed the account {name}.", actor=actor_name, name=name))
     if kept:
         return True, tr("account {name} removed, but its remote devices were not ({ids}):  sudo arx remote remove <id>",
-                        name=name, ids=", ".join(kept))
-    return True, tr("account {name} removed", name=name)
+                        name=name, ids=", ".join(kept)) + _custody_short(d)
+    return True, tr("account {name} removed", name=name) + _custody_short(d)
+
+
+def _custody_short(d: dict) -> str:
+    """What is in custody and is left without two people who can sign, in lines of its own (nothing otherwise)."""
+    from arx.modules import custody
+    return "".join("\n⚠ " + x for x in custody.left_short(d["accounts"]))
 
 
 def set_perms(actor_name: str, name: str, perms) -> tuple[bool, str]:
@@ -1559,6 +1565,42 @@ def set_perms(actor_name: str, name: str, perms) -> tuple[bool, str]:
                                         old=",".join(old) or "—", new=",".join(perms) or "—", actor=actor_name),
             account=name, by=actor_name)
     return True, tr("permissions of {name}: {p}", name=name, p=", ".join(perms) or "—")
+
+
+def set_custodian(actor_name: str, name: str, on: bool) -> tuple[bool, str]:
+    """The custodian mark (arx custody): that account can sign what comes out of custody. It gives no other permission.
+    Only the superadmin puts it or takes it away."""
+    with config.locked("accounts"):
+        d = load()
+        actor, target = d["accounts"].get(actor_name), d["accounts"].get(name)
+        if not target:
+            return False, _no_account(name)
+        if not actor or actor.get("role") != "superadmin" or name == actor_name:
+            return False, tr("only the superadmin says who is a custodian, and never of their own account")
+        if bool(target.get("custodian")) == bool(on):
+            return True, tr("{name} already was a custodian", name=name) if on else \
+                tr("{name} was not a custodian", name=name)
+        if on:
+            target["custodian"] = True
+        else:
+            target.pop("custodian", None)
+        _save(d)
+        if (bad := _took([name])):
+            return bad
+    _record("account_custodian", "med", tr("{name} is now a custodian (by {actor})", name=name, actor=actor_name) if on
+            else tr("{name} is no longer a custodian (by {actor})", name=name, actor=actor_name),
+            account=name, by=actor_name)
+    if on and target.get("status") != "active":
+        _notify(tr("👤 Arx: {actor} made {name} a custodian: it can sign what comes out of custody 72 hours after that "
+                   "account is active.", actor=actor_name, name=name))
+        return True, tr("{name} is now a custodian: it can sign what comes out of custody 72 hours after that account is "
+                        "active", name=name)
+    if on:
+        _notify(tr("👤 Arx: {actor} made {name} a custodian: it can sign what comes out of custody 72 hours from now.",
+                   actor=actor_name, name=name))
+        return True, tr("{name} is now a custodian: it can sign what comes out of custody 72 hours from now", name=name)
+    _notify(tr("👤 Arx: {actor} took the custodian mark from {name}.", actor=actor_name, name=name))
+    return True, tr("{name} is no longer a custodian", name=name) + _custody_short(d)
 
 
 def _drop_devices_of(name: str) -> list[str]:
@@ -2337,7 +2379,7 @@ def _tell_held(key: str, reply: dict | None) -> None:
     por clave y proceso, con cómo aceptarlo o quitarlo. Solo a una persona (con su pase), no al guardián."""
     extra = (reply or {}).get("extra") if isinstance((reply or {}).get("extra"), dict) else {}
     held = [str(k) for k in ((reply or {}).get("held") or []) if str(k) not in _TOLD_HELD and str(k) not in extra]
-    if key != "config" or not _GATE.get("grant"):
+    if key != "config" or not _GATE.get("grant") or (reply or {}).get("custody"):     # eso lo dice la orden
         return
     for k, items in extra.items():
         # una lista que esta orden cambió y que en el disco tiene además lo que nadie avaló: la orden no se toma
@@ -2839,7 +2881,7 @@ def second_factor(name: str, a: dict | None, pw: str, perm: str, action: str, as
 # el gate con cuentas en su foto, quien comprueba una credencial es él, con SU foto (la de su arranque, que solo cambia
 # con un cambio autenticado), SUS contadores de códigos (un código vale una vez en total, 01-L3) y SUS fallos. Lo que
 # hay aquí abajo es esa comprobación, como funciones puras sobre la foto y un estado que el gate guarda en su memoria.
-PHOTO_FIELDS = ("pw", "role", "perms", "status", "keys", "seed", "invite", "invite_until")
+PHOTO_FIELDS = ("pw", "role", "perms", "status", "keys", "seed", "invite", "invite_until", "custodian")
 DOC_FIELDS = ("channels", "transfer", "claims")
 GRANT_TTL_S = 120          # lo que vale un pase del gate: lo justo para la acción que lo pidió
 CHALLENGES_PER_ACCOUNT = 4
@@ -3282,17 +3324,20 @@ def adopt(snap: dict, disk: dict, actor: str | None, perm: str | None, state: di
         elif w is None:                                      # borrada: por quien la gestiona
             ok = manage and can_manage(me, {**o, "name": n})
         elif o is None:
-            ok = manage and can_manage(me, {**w, "name": n}) and w.get("status") in ("invited", "pending", "active")
+            ok = manage and can_manage(me, {**w, "name": n}) and w.get("status") in ("invited", "pending", "active") \
+                and (not w.get("custodian") or me.get("role") == "superadmin")
         elif n in swap and _role_only(o, w) and same_secret:
             ok = True
         elif n == actor:
             activated = same_secret and {**w, "status": None} == {**o, "status": None} \
                 and (o.get("status"), w.get("status")) == ("pending", "active")
-            ok = w.get("role") == o.get("role") and w.get("perms") == o.get("perms") and (
+            ok = w.get("role") == o.get("role") and w.get("perms") == o.get("perms") \
+                and w.get("custodian") == o.get("custodian") and (
                 (perm == "accounts" and full) or perm == "self" or activated
                 or (same_secret and {**w, "pw": None} == {**o, "pw": None} and w.get("pw") == proposed.get(n)))
         else:
-            ok = manage and can_manage(me, {**o, "name": n}) and can_manage(me, {**w, "name": n})
+            ok = manage and can_manage(me, {**o, "name": n}) and can_manage(me, {**w, "name": n}) \
+                and (w.get("custodian") == o.get("custodian") or me.get("role") == "superadmin")
         if ok and w is None:
             continue
         if ok:

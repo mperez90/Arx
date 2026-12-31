@@ -412,8 +412,8 @@ class First:
             raise
 
     def _save_now(self, fd: int, st, path: str, pid: int, s: dict, efd: int | None, until: float, attrs) -> None:
-        from arx.modules import ransomware, recovery
-        if path.startswith(str(config.state_dir()) + "/"):
+        from arx.modules import custody, ransomware, recovery
+        if path.startswith(str(config.state_dir()) + "/") or custody.covers(path, real=True):
             return
         key = (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)
         if key in self.saved and os.path.lexists(self.saved[key]):

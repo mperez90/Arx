@@ -36,6 +36,7 @@ DIRECT = {
     "modules/bootimg.py": {"subprocess.Popen"},               # zstd y lz4 en flujo: un initrd no cabe entero en memoria
     "modules/trust.py": {"maintenance.Popen"},                # dpkg-deb en flujo, sin cargar el paquete en memoria
     "modules/landlock.py": {"os.fork", "os.execv"},           # el lanzador que se confina antes de ejecutar
+    "modules/custodyroom.py": {"os.fork", "os.execve"},       # el shell de la sala y quien mira lo que abre
     "modules/coldcli.py": {"os.fork"},                        # lee el estado del testigo como su usuario, no como root
     "modules/coldsource.py": {"os.fork"},                     # el origen de la copia, que se deshace aunque quien pide se vaya
     "modules/upgrade_permit.py": {"os.fork"},                 # el aviso en segundo plano

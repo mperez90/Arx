@@ -91,6 +91,22 @@ def _set(**values) -> dict:
     return cfg
 
 
+def _off_waits() -> str:
+    """Turns the gate off in the configuration. With files in custody the gate asks for two signatures first: the file
+    goes back to what it was, and this is what to tell; otherwise, nothing."""
+    from arx import accounts
+    before = config.load_config_disk() or {}
+    accounts.last_announced("config", forget=True)
+    _set(mode="off")
+    waits = (accounts.last_announced("config") or {}).get("custody")
+    if not waits:
+        return ""
+    from arx.modules import custody
+    with accounts.unannounced():
+        config.save_config(before)
+    return custody.hold_text(waits)
+
+
 def _events(n: int = 2000) -> list[dict]:
     from arx.modules import gate
     try:
@@ -238,7 +254,9 @@ def run(args: argparse.Namespace) -> int:
             return 1
         if cmd == "off":
             # el bloqueo previo se apaga; el proceso sigue (quién abre los ficheros sensibles): al reiniciar, sin zonas
-            _set(mode="off")
+            if (why := _off_waits()):
+                print("⚠ " + why)
+                return 1
             gate.systemctl("restart", "arx-gate.service")
             print(tr("✓ Exec prevention off (arx-gate keeps watching who opens the sensitive files)."))
         else:

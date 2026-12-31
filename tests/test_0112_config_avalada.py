@@ -36,6 +36,7 @@ DISK_READERS = {
     "modules.config_cli:tree_budget": "arx config tree-budget: edita config.json",
     "modules.config_cli:official_save": "el fichero de antes, que se vuelve a poner si el gate no toma el cambio",
     "modules.gate:accept_habit": "edita config.json", "modules.gate_cli:_set": "arx gate: edita config.json",
+    "modules.gate_cli:_off_waits": "arx gate off: repone el fichero si el gate pide antes dos firmas",
     "modules.intel_cli:_set": "edita config.json", "modules.intel_cli:_crowdsec": "edita config.json",
     "modules.ownecho:save_zone": "arx canaries own-zone: edita config.json",
     "modules.peers:cli": "edita config.json", "modules.ransomcanary:set_enabled": "edita config.json",

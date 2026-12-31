@@ -146,6 +146,9 @@ def issue(what: str, to: str | None, creds: tuple, cfg: dict | None = None, now:
                                   "to": to if what == "downgrade" else None,
                                   **({"pw": creds[1]} if back and len(creds) > 1 and creds[1] else {})},
                                  timeout=15) or {}
+        if r.get("why") == "custody":       # hay ficheros en custodia: faltan las dos firmas, y ya se pidieron
+            from arx.modules import custody
+            return False, custody.hold_text(r)
         if not r.get("ok"):
             return False, tr("the gate did not take the permit ({why}): nothing was allowed", why=r.get("why") or "?")
         if what == "remove":

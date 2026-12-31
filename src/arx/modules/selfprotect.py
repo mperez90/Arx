@@ -1291,6 +1291,8 @@ NO_CONFIG_OPS = frozenset({
     "witness-audit-",
     # 0.1.3: contener, revertir, lo vencido del registro y las ventanas de trabajo: cada una hace lo suyo, nada de config
     "users-contain-", "users-revert-", "users-expired-", "window-open-", "window-accept-", "window-confirm-",
+    # 0.1.3: los ficheros en custodia: todo va al estado sellado del gate
+    "custody-",
     # preinst (egress_accept): al estado sellado del gate
     "accept-egress-seen", "accept-egress-",
     # si este servidor hiberna sin ventana: a la base sellada del gate
@@ -6147,6 +6149,8 @@ class Keeper:
         self.bt = None                          # rc11: quién hizo bind a cada puerto (bindtrace, B93)
         self.bt_why: str | None = None
         self.da = None                          # 0.1.3: quién pide cada nombre a un resolutor local (dnsasked)
+        from arx.modules import custody
+        self.desk = custody.Desk(self)          # 0.1.3: los ficheros en custodia (custody)
         self.da_why: str | None = None
         self.da_over = 0                        # consultas al DNS que pasaron del límite del guardián
         self.kc = None                          # 0.1.2 · cobertura-kernel: setuid, memoria, discos, agentes (kguard)
@@ -12965,6 +12969,11 @@ class Keeper:
         """Los intentos nuevos, como eventos del gate (con el nombre de quien lo intentó, leído ahora)."""
         from arx.modules import bpflsm, coreguard, secretreads
         out, tried = [], []
+        if (desk := getattr(self, "desk", None)) is not None:
+            try:
+                desk.tick()
+            except Exception as err:  # noqa: BLE001 - la custodia no deja sin contar lo demás
+                vitals.swallowed("selfprotect.Keeper.poll", err)
         if self.sg is not None:
             try:
                 got = self.sg.attempts()
@@ -13791,6 +13800,8 @@ class Keeper:
             reply = self._egress_seed()
         elif op == "egress_accept":
             reply = self._egress_accept(req, pid)
+        elif isinstance(op, str) and op.startswith("custody_") and getattr(self, "desk", None) is not None:
+            reply = self.desk.answer(op, req, pid)      # sin el cerrojo del estado: puede esperar a systemd
         elif op == "package_permitted":
             # B1: ¿hay una bajada o una retirada con el permiso de una cuenta, usado por un gestor de paquetes que sigue?
             # Lo pregunta el vigía del DNS al recibir el SIGTERM de esa transacción (él no puede leer el paquete)
@@ -14323,6 +14334,9 @@ class Keeper:
             self.auth["totp_prints"] = [p for p in d["totp_prints"] if isinstance(p, dict)][-2:]
         if not unverifiable and isinstance(d.get("unit_limits"), dict):
             self._take_unit_limits(d["unit_limits"])   # arx protect limits
+        from arx.modules import custody
+        if kept := custody.from_disk(d.get("custody"), not unverifiable):
+            self.auth["custody"] = kept      # lo que está en custodia sigue cerrado aunque el estado no se compruebe aún
         if not unverifiable and (step := _activated_kept(d)):
             self.auth["activated"] = step
         if not unverifiable and isinstance(d.get("kdump"), dict):
@@ -14667,6 +14681,9 @@ class Keeper:
                 self.auth["tpm_origins"] = d["tpm_origins"]
             if isinstance(d.get("unit_limits"), dict) and not self.auth.get("unit_limits"):
                 self._take_unit_limits(d["unit_limits"])   # los topes aceptados, comprobados ahora
+            from arx.modules import custody
+            if kept := custody.from_disk(d.get("custody"), True):
+                self.auth["custody"] = kept             # entero: firmas, lectores y plazos, comprobados ahora
             if not self.auth.get("activated") and (step := _activated_kept(d)):
                 self.auth["activated"] = step
             if isinstance(d.get("kdump"), dict) and not self.auth.get("kdump"):
@@ -14908,7 +14925,8 @@ class Keeper:
             if not self._persist_auth():
                 self._auth_sig = now      # sin poder escribirlo ahora: dicho una vez; el siguiente cambio, otra
         elif time.monotonic() - self.__dict__.setdefault("_saved_at", time.monotonic()) >= CLOCK_SAVE_S \
-                and any((self.auth.get("fails") or {}).values()):
+                and (any((self.auth.get("fails") or {}).values())
+                     or (getattr(self, "desk", None) is not None and self.desk.waiting())):
             self._saved_at = time.monotonic()
             self._persist_auth()          # con fallos anotados, el tiempo observado hasta aquí no se pierde al reiniciar
         self._watch_unsaved_mark()
@@ -15357,6 +15375,7 @@ class Keeper:
                    else {}),
                 **({"totp_v": 2} if self.auth.get("totp_v") == 2 else {}),
                 **({"unit_limits": self.auth["unit_limits"]} if self.auth.get("unit_limits") else {}),
+                **({"custody": self.auth["custody"]} if self.auth.get("custody") else {}),
                 **({"activated": self.auth["activated"]} if self.auth.get("activated") else {}),
                 **{k: self.auth[k] for k in ("loose", "guard") if isinstance(self.auth.get(k), dict)},
                 **({"kdump": self.auth["kdump"]} if self.auth.get("kdump") else {}),
@@ -15799,9 +15818,14 @@ class Keeper:
                 return {"ok": False, "why": "changed"}
             cur = _project_raw(key, raw)
         said = {"cur": cur, "service": bool(service), "g": dict(g) if g else None, "change": req.get("change")}
+        off, unsigned = self._custody_off(self.files.get(key), cur, g, pid) if key == "config" else ([], {})
+        if unsigned:
+            said["custody"] = sorted(k for k, _kind in off)
         now_good, ok, held, extra = self._on_top(key, self.files.get(key), said)
         if ok or now_good is not self.files.get(key):
             self.files[key] = now_good
+            for _k, kind in off if not unsigned else ():
+                self.desk.spend(kind, (g or {}).get("account"))      # hecho: esas firmas no sirven otra vez
         reply = (ok, held, extra)
         if key in (getattr(self, "_strict_files", None) or {}):
             reply = self._said_waiting(key, said)
@@ -15814,8 +15838,22 @@ class Keeper:
         # lo que se quedó fuera (cada clave sola: lo demás se tomó), para que la orden lo diga
         ok, held, extra = reply
         return {"ok": ok, **({} if ok else {"why": "grant", **({"held": list(held)[:32]} if held else {}),
+                                            **({"custody": unsigned} if unsigned else {}),
                                             **({"extra": {k: v[:8] for k, v in list(extra.items())[:16] if v}}
                                                if any(extra.values()) else {})})}
+
+    def _custody_off(self, base, cur, g: dict | None, pid) -> tuple:
+        """Con algo en custodia, apagar la protección o el gate pide dos firmas: (las claves que eso apaga y su
+        petición, lo que falta por firmar). Sin nada en custodia, nada."""
+        from arx.modules import custody
+        desk = getattr(self, "desk", None)
+        if desk is None or not desk.active():
+            return [], {}
+        off = custody.turned_off(base, cur)
+        for _key, kind in off:
+            if no := desk.need(kind, (g or {}).get("account"), pid):
+                return off, {k: no[k] for k in ("id", "detail", "signs") if k in no}
+        return off, {}
 
     def _on_top(self, key: str, base, said: dict) -> tuple:
         """Lo que queda avalado al poner sobre `base` lo que anunció una orden o el guardián: (lo que queda, si se tomó
@@ -15826,6 +15864,7 @@ class Keeper:
             # K4: el guardián no gobierna la configuración: de lo que anuncia solo se adopta lo que no pide cuenta (lo que
             # endurece y la contabilidad); un cambio a mano que viaje con su escritura sigue sin adoptarse
             held = [k for k in config_suspicious(base, cur) if not _channel_keeps(g, k, base, cur)]
+            held = sorted({*held, *(said.get("custody") or ())})
             ok = not held
         elif said["service"] and key == "remote":
             ok = cur == base or _remote_hardens(base, cur)
@@ -15834,10 +15873,12 @@ class Keeper:
             # lista, lo avalado ± lo que la orden dijo que cambia). La firma de «config set lang» no atestigua
             # channels.loosen = code
             extra = config_outside_extra(g["op"], base, cur, said["change"])
-            held = sorted(extra)
+            held = sorted({*extra, *(said.get("custody") or ())})     # y lo que espera a dos firmas
             ok = not held
         if ok:
             return cur, True, held, extra
+        if not isinstance(cur, dict):
+            return base, False, held, extra
         if held and key == "config" and isinstance(base, dict) and not _unknown(base):
             # cada clave sola: lo que el pase cubre y lo que endurece se toman; lo que no, se queda como estaba
             return with_vouched(base, cur, held), False, held, extra
@@ -16906,6 +16947,11 @@ class Keeper:
         want = "authorize-upgrade --remove" if what == "remove" else f"authorize-upgrade --to {req.get('to') or ''}"
         if g["op"] != accounts._slug(want):
             return {"ok": False, "why": "grant"}
+        if (desk := getattr(self, "desk", None)) is not None:      # con algo en custodia, además dos firmas
+            kind, detail = ("uninstall", {}) if what == "remove" else ("downgrade", {"to": str(req.get("to") or "")[:48]})
+            if no := desk.need(kind, g["account"], pid, detail):
+                return no
+            desk.spend(kind, g["account"], detail)
         until = time.time() + PERMIT_TTL_S
         self.permits[what] = {"what": what, "to": str(req.get("to") or "")[:48] or None, "by": g["account"],
                               "until": until, "used_at": None, "gate": True,
@@ -17401,6 +17447,9 @@ class Keeper:
                             account=(g or {}).get("account"), channel="local", why="grant", perm="maintain")
                 return {"ok": False, "why": "grant"}
             name = g["account"]
+            if g.get("op") == "protect-off" and (desk := getattr(self, "desk", None)) is not None \
+                    and (no := desk.need("protect-off", name, pid)):
+                return no                          # con algo en custodia: antes de abrir nada, las dos firmas
         else:
             why, name = self._inline(req, pid, "maintain")
             if why:
@@ -17621,6 +17670,8 @@ class Keeper:
         """Lo que queda de un Keeper que no llegó a servir porque otro gate de Arx tiene el socket (serve: taken_by):
         se va sin escribir su estado ni tocar el conjunto de los secretos, que siguen siendo del otro."""
         self._follow_stop.set()
+        if getattr(self, "desk", None) is not None:
+            self.desk.stop()
         if self._server is not None:
             with contextlib.suppress(OSError):
                 self._server.close()
@@ -18365,7 +18416,9 @@ RELAY_OPS = ("auth_begin", "authorize", "code", "unlock", "lock", "permit", "per
 # lo que un gate que se va ya no atiende (Keeper._going): lo que gasta un código o cambia lo que guarda de las cuentas. Se
 # le deja sin respuesta, como un gate parado, y la orden de la terminal se lo repite al siguiente
 GOING_CLOSED = ("auth_begin", "authorize", "code", "recover_set", "unlock", "lock", "permit", "trust", "wrote", "refresh",
-                "adopt_accounts", "tree_accept", "hibernate", "reopen", "dest_wrote")
+                "adopt_accounts", "tree_accept", "hibernate", "reopen", "dest_wrote",
+                "custody_add", "custody_remove", "custody_reader", "custody_budget", "custody_open", "custody_ask",
+                "custody_sign")
 RELAY_SERVED = RELAY_OPS + ("relay_proof",)   # lo que atiende el socket del relevo (relay_proof: el reto, R2)
 
 
@@ -21887,6 +21940,9 @@ def findings(events: list[dict]) -> list[dict]:
                                       account=e.get("account") or "?")),
                         "why": tr("an Arx account with decide accepted it (arx accept)"),
                         "fp_key": f"self_unlocked|egress|{host}|{int(float(e.get('at') or 0))}"})
+        elif str(a).startswith("custody_"):     # los ficheros en custodia: lo dice su módulo
+            from arx.modules import custody
+            out += custody.event_findings(e)
         elif a == "self_unit_limits":   # arx protect limits: una cuenta cambió los topes de una unidad de Arx
             lim = e.get("limits") if isinstance(e.get("limits"), dict) else {}
             out.append({"sev": "med", "kind": "self_unlocked",
@@ -23834,6 +23890,10 @@ def run(args) -> int:
     req = {"op": "unlock", "minutes": minutes if cmd == "unlock" else 10}
     req.update(creds.gate)   # 0.1.2: el pase del gate, la palabra (sin cuentas) o lo escrito
     r = ask_relaying(req)
+    if r is not None and r.get("why") == "custody":       # faltan las dos firmas, y ya se pidieron
+        from arx.modules import custody
+        print("⚠ " + custody.hold_text(r))
+        return 1
     if r is not None and not r.get("ok"):   # el gate decide con la palabra de su arranque
         print(tr("Arx's self-protection still holds the word from when it started: use the previous word once and it "
                  "takes the new one. Nothing changed.") if r.get("why") == "stale_word"

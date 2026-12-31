@@ -1,0 +1,53 @@
+# Files in custody
+
+Custody is for the folders that people must work with and that must not leave the server on one person's word: payroll,
+contracts, client data, designs. The files open only inside a room of Arx, for root too, and a copy leaves only when two
+other people sign it.
+
+## Set it up
+
+1. Everyone who works with the files, or signs, needs an Arx account with its second factor
+   ([manual, 7.12](manual.md#712-arx-account-who-governs-arx-on-this-server)) and self-protection has to be on
+   (`sudo arx protect status`).
+2. Appoint who signs. Admins and the superadmin sign for operators and subadmins; for what the superadmin asks, two
+   custodians: `sudo arx account custodian NAME on`. An account signs 72 hours after its last change of role, mark or
+   factors, so do this first.
+3. Close what has the folder open and put it in: `sudo arx custody add /srv/payroll`. If anything is missing, the command
+   says what and how to solve it.
+4. If a service reads the folder (the application, your backup, an antivirus that checks files as they are opened),
+   declare it: `sudo arx custody reader add SERVICE /srv/payroll`. Two people sign.
+5. Look at it: `sudo arx custody status` and `sudo arx doctor`.
+
+## Every day
+
+| You want to | Command |
+|---|---|
+| Work with the files | `sudo arx custody work`, and `exit` to close the room |
+| Take a file out | `sudo arx custody release FILE --reason "…"`, then two other people sign |
+| Sign or deny a request | `sudo arx custody approve ID` / `sudo arx custody deny ID` |
+| See who did what | `sudo arx custody log` |
+| End the custody of a folder | `sudo arx custody remove FOLDER`, then two other people sign |
+
+## What Arx does
+
+- **In the kernel.** Opening a file in custody from anywhere but a room or a declared service gives «Operation not
+  permitted». Arx says who tried and with which program.
+- **In the room.** Your own user, the folder with reading and writing, the rest of the system read-only, no network, and a
+  `/tmp` that goes with the room. A person's terminals show up to 1 MiB per hour and 4 MiB per day
+  (`arx custody budget`).
+- **On the way out.** The request fixes the content by its sha256. Whoever signs sees the file, its size, who asks and
+  why, and signs with a second factor from their own session. The copy is in memory for 15 minutes, for whoever asked.
+- **In the log.** Every room, request, signature and delivery goes to the sealed log and to your alert channels. The text
+  of the screen is never kept.
+- **To loosen it.** With something in custody, turning protection off, removing Arx or installing an older version takes
+  two signatures as well. To have a folder open again, take it out with `arx custody remove`.
+- **If the gate is stopped by force.** What is in custody stays closed, and the gate governs it again when it starts. What
+  a gate that no longer runs left closed opens when the server restarts: `arx custody status` says so, and
+  `arx custody remove` too.
+- **If somebody moves the folder.** It stays closed where it is now, and you get a notice with its new path. Rooms and
+  deliveries wait until it is back in its place.
+
+On the disk of a folder in custody, the tools that open files by their number instead of by their path (`xfsdump`, for
+example) can no longer do it.
+
+The whole description is in the [manual, 7.15](manual.md#715-arx-custody-files-people-can-work-with-and-not-take-out-since-013).

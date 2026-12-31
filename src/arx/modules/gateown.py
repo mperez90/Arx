@@ -51,7 +51,11 @@ class Own:
         después de que el bucle los viera: entonces, nada (están apartados, para la vuelta siguiente)."""
         with self.lock:
             fd = self.gate.fd
-            return fanfd.read(fd) if fd >= 0 and select.select([fd], [], [], 0)[0] else (b"", False)
+            while fd >= 0 and select.select([fd], [], [], 0)[0]:
+                data, emptied = fanfd.read(fd)
+                if data or emptied:                    # si no, uno de un fichero que no se puede abrir: detrás puede haber más
+                    return data, emptied
+            return b"", False
 
     def settle(self, tracker) -> None:
         """Fin de un lote: el rastreador sigue ocupado si mientras tanto se apartó algo."""

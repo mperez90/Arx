@@ -51,7 +51,8 @@ IDS = ["version", "service", "kernel_hooks", "gate_pin", "gate_secrets",
        "samba",                    # S4 (cuarta revisión de detección): los rechazos de Samba, dentro de smbd
        "logins",                   # 0.1.3: cada acceso por SSH, entre sshd, el núcleo y libcrypt
        "yara",                     # rev-cierre (yara): con qué motor juzga arx scan las reglas importadas
-       "dnf5"]                     # con qué lee Arx los paquetes antes de que dnf5 los instale
+       "dnf5",                     # con qué lee Arx los paquetes antes de que dnf5 los instale
+       "custody"]                  # lo que está en custodia: cerrado, y con quién firme
 
 
 def _isolate(test):

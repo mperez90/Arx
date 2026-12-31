@@ -245,11 +245,13 @@ def _unknown(path: str, reason: str) -> dict:
 
 
 def _analyze(path: str, with_yara: bool = False) -> dict:
-    from arx.modules import fusefence
+    from arx.modules import custody, fusefence
     if fusefence.risky(path) is not None:
         # 0.1.2 · límites (L4-7): lo sirve el FUSE de un usuario: abrirlo es preguntarle (puede no contestar nunca) y lo
         # que conteste lo elige él. Ni se lee ni se declara limpio
         return _unknown(path, tr("served by a user's FUSE filesystem: not read"))
+    if custody.covers(path):
+        return _unknown(path, tr("in custody: not read"))
     # Revisión L4 (A1): el fichero lo elige el atacante (también por un enlace hacia su FUSE): se lee en el trabajador
     # desechable con plazo, nunca en un hilo de Arx, y dentro sin llegar al demonio de un FUSE de usuario. Solo un
     # fichero regular (un FIFO o un dispositivo no se abren); cabeza, cola y el sha256 del fichero ENTERO

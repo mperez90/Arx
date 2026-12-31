@@ -1142,6 +1142,7 @@ def drift(sealed: dict[str, dict], now: dict[str, dict], own: dict[str, str] | N
     revisión de un snap de fiar: se adopta (None: ya no está, y así se queda)."""
     own = own or {}
     skip = set(skip)
+    from arx.modules import custody
     findings, adopt = [], {}
 
     def by_snap(path, b, a) -> bool:
@@ -1157,6 +1158,8 @@ def drift(sealed: dict[str, dict], now: dict[str, dict], own: dict[str, str] | N
             continue
         b, a = sealed.get(path), now.get(path)
         if b and a and all(b.get(k) == a.get(k) for k in ("sha", "link", "mode", "uid", "gid", "special", "size")):
+            continue
+        if a and custody.covers(path, real=True):     # en custodia nadie lo escribe ni Arx lo lee: la base sigue siendo la suya
             continue
         group = (a or b)["g"]
         if path in own:

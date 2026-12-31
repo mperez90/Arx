@@ -1164,6 +1164,13 @@ def start_unit(unit: str, mode: str = "replace", path: str = PRIVATE) -> bool:
     return isinstance(_call(*MANAGER, "StartUnit", "ss", [unit, mode], "o", path=path), str)
 
 
+def start_transient(unit: str, props, mode: str = "fail", path: str = PRIVATE) -> bool:
+    """A unit that exists only while it runs (StartTransientUnit), without launching any process. `props`: pairs
+    (property, (signature, value)). True if systemd took the job."""
+    return isinstance(_call(*MANAGER, "StartTransientUnit", "ssa(sv)a(sa(sv))",
+                            [unit, mode, [(k, v) for k, v in props], []], "o", path=path), str)
+
+
 def restart_unit(unit: str, mode: str = "replace", path: str = PRIVATE) -> bool:
     """Reinicia una unidad (RestartUnit), sin lanzar ningún proceso. True si systemd aceptó el trabajo."""
     return isinstance(_call(*MANAGER, "RestartUnit", "ss", [unit, mode], "o", path=path), str)

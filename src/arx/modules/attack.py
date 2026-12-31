@@ -209,6 +209,7 @@ BY_KIND: dict[str, tuple[str, ...]] = {
     "self_life_back": ("T1685",),
     "log_tamper": ("T1685.006",),
     "pkg_script_changed": ("T1546.016",),
+    "custody_denied": ("T1005",),   # files in custody, tried from outside its rooms
     "canary": ("T1005",),
     "sensitive_read": ("T1552",),
     "sensitive_denied": ("T1552",),

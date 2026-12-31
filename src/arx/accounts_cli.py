@@ -6,6 +6,7 @@
     arx account enroll <nombre>         la persona invitada completa su alta (código, clave, autenticador, semilla)
     arx account remove <nombre>         borrar una cuenta por debajo
     arx account perms <nombre> <permisos>
+    arx account custodian <nombre> on|off   quién puede firmar lo que sale de custodia (solo el superadmin)
     arx account passwd                  cambiar tu clave
     arx account transfer <admin>        ofrecer el puesto de superadmin; quien lo recibe: arx account accept
     arx account claim | veto            sucesión de emergencia (dos admins, 72 h) y su veto
@@ -60,6 +61,9 @@ def register(sub) -> None:
     pe = s.add_parser("perms", help=tr("change a subadmin's permissions"))
     pe.add_argument("name")
     pe.add_argument("perms", help=tr("comma-separated: read, operate, decide, maintain, configure"))
+    cu = s.add_parser("custodian", help=tr("say who can sign what comes out of custody (only the superadmin)"))
+    cu.add_argument("name")
+    cu.add_argument("state", choices=["on", "off"])
     s.add_parser("passwd", help=tr("change your security key"))
     t = s.add_parser("transfer", help=tr("offer the superadmin role to an admin"))
     t.add_argument("name")
@@ -282,7 +286,8 @@ def run(args: argparse.Namespace) -> int:
         for n, a in sorted(d["accounts"].items(), key=lambda kv: accounts.ROLES.index(kv[1].get("role", "subadmin"))):
             perms = "all" if a.get("role") in ("superadmin", "admin") else \
                 ",".join(sorted(accounts.perms_of(a))) or "—"
-            print(f"  {n:<20} {a.get('role'):<11} {a.get('status'):<9} {perms:<36} {a.get('display', '')}")
+            mark = "  " + tr("· custodian") if a.get("custodian") else ""
+            print(f"  {n:<20} {a.get('role'):<11} {a.get('status'):<9} {perms:<36} {a.get('display', '')}{mark}")
         if (w := accounts.warning()):
             print("\n" + w)
         if d.get("claims"):
@@ -426,6 +431,8 @@ def run(args: argparse.Namespace) -> int:
         ok, msg = accounts.remove(actor, args.name)
     elif cmd == "perms":
         ok, msg = accounts.set_perms(actor, args.name, [p.strip() for p in args.perms.split(",")])
+    elif cmd == "custodian":
+        ok, msg = accounts.set_custodian(actor, args.name, args.state == "on")
     elif cmd == "passwd":
         key = _new_key(actor)
         if not key:
@@ -449,6 +456,6 @@ def run(args: argparse.Namespace) -> int:
     else:
         return 1
     print(("✓ " if ok else "⚠ ") + msg)
-    if ok and cmd in ("remove", "perms", "passwd", "transfer", "key"):
+    if ok and cmd in ("remove", "perms", "custodian", "passwd", "transfer", "key"):
         _refresh_gate()
     return 0 if ok else 1

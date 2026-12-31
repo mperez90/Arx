@@ -917,6 +917,23 @@ class Judged(Case):
         self.w._load(job)
         return self.w.explain(30)
 
+    def test_an_event_the_kernel_did_not_give_does_not_stop_the_reader(self):
+        r, w = os.pipe()
+        self.addCleanup(os.close, w)
+        os.write(w, b"x")
+        watch = kd.Watch(self.gate)
+        watch.fd, seen = r, []
+        meta = kd._META.pack(kd._META.size, 3, 0, kd._META.size, kd.FAN_OPEN_PERM, 9, 4321)
+
+        def event(mask, efd, pid):
+            seen.append((efd, pid))
+            watch.stop_ev.set()
+        got = [(b"", False), (meta, True)]
+        with mock.patch.object(kd.fanfd, "read", lambda fd: got.pop(0)), mock.patch.object(watch, "_event", event), \
+                mock.patch.object(watch, "_overdue", lambda now: None):
+            watch._read_loop()
+        self.assertEqual((seen, bool(watch.why)), ([(9, 4321)], False))
+
     def test_what_the_kernel_is_told(self):
         self.patch(m, "crash_kernel", lambda: (True, True))
         got = self.load()

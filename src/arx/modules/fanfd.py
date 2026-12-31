@@ -58,20 +58,22 @@ def room(now: float | None = None, fds: int = 1, size: int = EVENT_BYTES, events
 
 def read(fd: int, fds: int = 1, size: int = EVENT_BYTES, events: int | None = None,
          least: int = 0) -> tuple[bytes, bool]:
-    """(los avisos que hay, si con ellos quedó vacía la cola). Lanza el OSError de la lectura. `least`: los bytes que
-    pide como poco, donde un aviso puede ocupar más que `size` (los que traen un nombre)."""
+    """(los avisos que hay, si con ellos quedó vacía la cola). Lanza el OSError de la lectura, salvo el
+    EPERM, que da (b"", False): el núcleo quitó ese aviso y detrás puede haber más. `least`: los bytes que pide como poco, donde un aviso puede ocupar más que `size` (los que traen un nombre)."""
     with _lock:
         want = max(least, room(None, fds, size, events))
         taking = want // size * fds
         _free["taking"] += taking
-    data = b""
+    data, denied = b"", False
     try:
         data = os.read(fd, want)      # sin el cerrojo: un grupo que espera no detiene a los demás lectores
+    except PermissionError:
+        denied = True                 # el aviso de un fichero que no se puede abrir: el núcleo ya lo quitó de la cola
     finally:
         with _lock:
             _free["taking"] -= taking
             _free["n"] -= -(-len(data) // size) * fds
-    return data, len(data) <= want - min(SLACK, want // 2)
+    return data, not denied and len(data) <= want - min(SLACK, want // 2)
 
 
 def retire(fd: int) -> None:

@@ -295,6 +295,8 @@ setup  →  recon  →  learn  →  guard
 
 [docs/runbook.md](docs/runbook.md): what each alert means, what Arx already did and what you decide.
 
+[docs/custody.md](docs/custody.md): folders people can work with and only take out with two signatures.
+
 ## Removing it
 
 ```bash

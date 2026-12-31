@@ -107,9 +107,24 @@ class WhatTheConsolePaints(ScreenBase):
         self.assertEqual((h["windows"][0]["proposed"], h["windows"][0]["dangerous"], h["windows"][0]["attack"]),
                          (2, 0, 0))
 
+    def test_what_is_in_custody_is_only_shown(self):
+        aid = self.pair()
+        self.w.agents[aid]["console_state"] = {"custody": {
+            "closed": True, "roots": [{"path": "/srv/motor", "by": "ana", "since": 100}, "x"],
+            "readers": [{"unit": "app.service", "path": "/srv/motor", "on": 1}],
+            "rooms": [{"id": "ab", "account": "opi", "path": "/srv/motor", "since": 5, "kib": -4}],
+            "requests": [{"id": "cd", "by": "opi", "what": "w" * 900, "signs": True, "left": 60}]}}
+        self.login()
+        held = json.loads(self.req("GET", f"/api/host?id={aid}")[1])["custody"]
+        self.assertEqual(held["roots"], [{"path": "/srv/motor", "by": "ana", "since": 100}])
+        self.assertEqual((held["readers"][0]["on"], held["rooms"][0]["kib"], held["requests"][0]["signs"],
+                          len(held["requests"][0]["what"])), (True, 0, 0, 300))
+        self.w.agents[aid]["console_state"] = {}
+        self.assertIsNone(json.loads(self.req("GET", f"/api/host?id={aid}")[1])["custody"])
+
     def test_the_screen_has_the_two_views(self):
         _r, raw = self.req("GET", "/static/app.js")
-        for name in (b"function usersView", b"function windowsView", b"\"contain\"", b"\"work_close\""):
+        for name in (b"function usersView", b"function windowsView", b"function custodyView", b"\"contain\"", b"\"work_close\""):
             self.assertIn(name, raw)
 
 

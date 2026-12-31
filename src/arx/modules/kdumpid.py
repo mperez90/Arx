@@ -579,11 +579,13 @@ class Watch:
                 if not got:
                     continue
                 try:
-                    buf, _emptied = fanfd.read(fd)
+                    buf, emptied = fanfd.read(fd)
                 except BlockingIOError:
                     continue
                 if not buf:
-                    break
+                    if emptied:
+                        break
+                    continue          # un aviso que el núcleo no dio: detrás puede haber más
                 off = 0
                 while off + _META.size <= len(buf):
                     n, _v, _r, _ml, mask, efd, pid = _META.unpack_from(buf, off)

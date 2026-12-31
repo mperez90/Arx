@@ -36,7 +36,7 @@ sys.path[:0] = [os.path.join(HERE, "..", "src"), HERE]
 
 import test_0112_crear_en_el_nucleo as made  # noqa: E402
 from arx import cgroupfs, config  # noqa: E402
-from arx.modules import (bindtrace, bpflsm, bpfring, cryptprobe, dnsasked, kbrake, keepguard, kguard, kshield, landtrace, modguard, origin,  # noqa: E402
+from arx.modules import (bindtrace, bpflsm, bpfring, cryptprobe, custodybook, dnsasked, kbrake, keepguard, kguard, kshield, landtrace, modguard, origin,  # noqa: E402
                          hookmode, ownmark, piprun, procguard, readerlog, resumeguard, rushguard, smbprobe, sysctlguard, tpmlock,
                          unitchain, webopen)
 
@@ -80,6 +80,7 @@ COVERED = {
     ("modules/smbprobe.py", "_hook_task_free"): "test_smb_probe",
     ("modules/tpmlock.py", "_guard"): "test_tpm_once",
     ("modules/cryptprobe.py", "_load"): "test_crypt_probe",
+    ("modules/custodybook.py", "Book"): "test_custody_book",
 }
 # programa → (el núcleo que lo trae seguro, por qué uno más viejo no lo tiene o no toma su primera variante)
 SINCE = {
@@ -1007,6 +1008,27 @@ class EveryProgram(unittest.TestCase):
                 self.assertIsNotNone(cryptprobe._load())
             for a in w.asked:                    # se engancha por perf, no por un enlace de BPF
                 a.attached = True
+
+    def test_custody_book(self):
+        """Con una carpeta y un lector: los programas entran, deciden sobre lo suyo y al soltarla se abre como antes."""
+        there = tempfile.mkdtemp(prefix="arx-load-", dir="/srv")          # /run y /tmp no pueden ir a custodia
+        self.addCleanup(shutil.rmtree, there, True)
+        one = os.path.join(there, "uno")
+        pathlib.Path(one).write_text("a", encoding="utf-8")
+        cg = tempfile.mkdtemp(prefix="arx-load-", dir=CGROUP2)
+        self.addCleanup(os.rmdir, cg)
+        st = os.stat(there)
+        book = custodybook.Book()
+        self.addCleanup(book.release)
+        with self.every(*("arx_c_" + h[-9:] for h in (*custodybook.HOOKS, custodybook.ENTER_HOOK))):
+            self.assertIsNone(book.ready())
+            book.set_roots([custodybook.Root(1, st.st_dev, st.st_ino, there)])
+            book.set_readers({os.stat(cg).st_ino: {1}})
+        self.assertEqual((book.active(), book.absent()), (True, {}))
+        with self.assertRaises(PermissionError):
+            open(one, "rb")
+        book.release()
+        self.assertEqual((book.active(), pathlib.Path(one).read_text(encoding="utf-8")), (False, "a"))
 
 
 if __name__ == "__main__":

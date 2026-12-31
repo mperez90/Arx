@@ -990,6 +990,8 @@ def copy_version(b: dict, name: str, cfg: dict | None = None) -> tuple[str | Non
     new_bytes, wrote, seen, files, skipped, failed, over = 0, 0, 0, 0, 0, 0, False
     miss: dict[bool, int] = {}       # lo menos que necesitaba lo que no cupo: de los datos y de los repositorios de copias
     unreadable = _Count()            # carpetas que no se pudieron listar: la copia no se queda a medias sin decirlo
+    from arx.modules import custody
+    held = custody.within(root)      # lo que está en custodia no se copia: el núcleo tampoco lo dejaría leer
     to, was = f"{tmp}/data/", f"{base / before[-1]}/data/" if before else ""
     unmarked = prev is not None and prev.meta.get("marked") != 1      # la hizo un Arx que no ponía el bit de keepguard
     made = None                      # la última carpeta hecha: los ficheros de una vienen seguidos
@@ -1004,6 +1006,9 @@ def copy_version(b: dict, name: str, cfg: dict | None = None) -> tuple[str | Non
                 over = True          # una carpeta que no deja de llenarse tampoco deja la copia sin terminar
                 break
             if st is None:
+                continue
+            if held and f"{p}/".startswith(held):
+                index.out(rel, st)
                 continue
             files += 1
             if st.st_size > FILE_MAX:

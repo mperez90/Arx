@@ -70,6 +70,7 @@ NO_TECHNIQUE: dict[str, str] = {k: why for why, names in (
         "sensor_hung sensor_loss valuable_btrfs_blind valuable_budget_fixed "
         "valuable_budget_sealed valuable_learning_peak valuable_live_unanswered valuable_tree_unresolved"),
     (_ACCOUNT, "account_contained account_lock_orphan account_locked account_reverted ai_pending block_decisions confirm "
+        "custody_alert custody_changed custody_released custody_request custody_room "
         "hot_stop log_rekey remote_breakglass self_accounts self_authorized self_config_off_refused self_permit "
         "self_refused self_unlock_refused self_unlock_stale self_unlocked silence_ended "
         "valuable_tree_released valuable_window_used "

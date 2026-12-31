@@ -160,7 +160,7 @@ lists what has waited hours for a person and what the AI decided about it (it ma
 evidence, accept; it never unlocks, lifts or shares), with
 .BR show ", " undo ", " choose " and " run .
 .TP
-.BR "account " [ list | init | invite | enroll | remove | perms | passwd | transfer | accept | claim | veto | recover | reopen | key | channel | bind ]
+.BR "account " [ list | init | invite | enroll | remove | perms | passwd | transfer | accept | claim | veto | recover | reopen | key | channel | bind | custodian ]
 Who governs Arx on this server: one superadmin, admins, subadmins with permission groups (read, operate, decide,
 maintain, configure, window) and system operators (read and window). Each account has its own security key, a mandatory authenticator code (TOTP) and 12 recovery
 words (BIP\-39), shown once; with them and root on the server,
@@ -184,6 +184,8 @@ removes one of yours.
 .B "accounts.require_key true"
 (arx config; it hardens) makes a key mandatory for what is critical, for every account; it is on in a new
 install, and the first key of each account goes in with its 6-digit code.
+.BR "custodian \fIname\fP on" | off
+says who can sign what comes out of custody (only the superadmin).
 Succession: a handover accepted by the receiving admin, or an emergency claim by two admins that passes after
 72 h unless vetoed.
 .B "channel telegram|console"
@@ -335,6 +337,18 @@ The work window of a system operator (role operator: read and window, nothing el
 session that opens it, with its own account and second factor, a reason and 5 minutes to 8 hours. Arx keeps
 watching as always; what is dangerous is said at once to whoever looks after security, and the rest is summed up
 when the window closes. Containing the account closes it.
+.TP
+.BR "custody " [ add " \fIpath\fP | " work " [\fIpath\fP] | " release " \fIfile\fP " \-\-reason " \fItext\fP | " approve " \fIid\fP | " deny " \fIid\fP | " reader " add|remove \fIservice path\fP | " remove " \fIpath\fP | " budget " | " status " | " log ]
+Files people can work with and not take out. What is in custody opens only inside a room of Arx
+.RB ( work :
+your own user, no network, the rest of the system read\-only), for root too, and in the services declared with
+.BR reader .
+.B release
+asks for a copy of a file: two other people above whoever asks sign it within 30 minutes, each with its account, and
+the copy is there for 15 minutes. Removing the custody, declaring a service, raising the
+.B budget
+of what a terminal shows and, with something in custody, protect off, gate off, removing Arx and installing an older
+version need two signatures too.
 .TP
 .BR "gate " [ status | on | prevent | observe | off | allow | immutable | deny-hash | backend | log ]
 Prevention before exec: a separate process (arx-gate.service) that the kernel asks before each exec in writable

@@ -17,6 +17,7 @@ os.environ["ARX_LANG"] = "es"
 
 import select
 import sys
+import types  # noqa: E402
 import unittest
 from unittest import mock
 
@@ -202,6 +203,46 @@ class ReadTests(unittest.TestCase):
             with mock.patch.object(fanfd, "room", lambda *_a: fanfd.READ_MAX), \
                     mock.patch.object(os, "read", lambda fd, size, left=left: b"x" * (size - left)):
                 self.assertEqual(fanfd.read(7)[1], emptied, left)
+
+    def test_an_event_the_kernel_did_not_give_says_nothing_of_the_queue(self):
+        with mock.patch.object(os, "read", side_effect=PermissionError(1, "x")):
+            self.assertEqual(fanfd.read(7), (b"", False))
+        with mock.patch.object(os, "read", side_effect=BlockingIOError(11, "x")), self.assertRaises(BlockingIOError):
+            fanfd.read(7)
+
+    def test_whoever_drains_the_queue_goes_on_past_it(self):
+        from arx.modules import gate
+        r, w = os.pipe()
+        self.addCleanup(_quietly_close, r, w)
+        got = [(b"", False), (b"x", False), (b"", True), (b"x", True)]
+        with mock.patch.object(fanfd, "read", lambda fd: got.pop(0)), mock.patch.object(gate, "parse", lambda data: []):
+            gate.allow_pending(r)
+        self.assertEqual(len(got), 1)
+
+    def test_each_other_reader_goes_on_past_it_too(self):
+        from arx.modules import authorwatch, gateown, weblog
+        r, w = os.pipe()                                   # con algo dentro: `select` dice que hay
+        self.addCleanup(_quietly_close, r, w)
+        os.write(w, b"x")
+        own = gateown.Own(types.SimpleNamespace(fd=r), None, 0)
+        readers = (("author", lambda: authorwatch._read(9)), ("web", weblog.drain), ("own", own.read))
+        for mod in (authorwatch, weblog):
+            p = mock.patch.dict(mod._state, fd=r)
+            p.start()
+            self.addCleanup(p.stop)
+        for name, call in readers:
+            got = [(b"", False), (b"", False), (b"ab", True), (b"", True)]
+            with self.subTest(name), mock.patch.object(fanfd, "read", lambda *_a, got=got, **_kw: got.pop(0)), \
+                    mock.patch.object(authorwatch, "parse", lambda data: []), mock.patch.object(weblog, "refresh_trusted"):
+                call()
+                self.assertEqual(len(got), 1 if name == "own" else 0)
+
+    def test_the_author_reader_stops_at_its_limit_also_with_what_was_not_given(self):
+        from arx.modules import authorwatch
+        read = mock.Mock(return_value=(b"", False))
+        with mock.patch.object(fanfd, "read", read):
+            self.assertEqual(authorwatch._read(5), 5)
+        self.assertEqual(read.call_count, 5)
 
     def test_each_reader_says_what_an_event_brings(self):
         self.limit, self.used = 1024, 1024 - 128 - 9

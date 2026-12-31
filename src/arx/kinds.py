@@ -511,6 +511,20 @@ _PLANS: dict[str, tuple[int, str, bool, str]] = {
                            N_("Arx keeps watching as always; if it is not that person, contain the account")),
     "work_window_closed": (0, N_("log and alert"), True,
                            N_("what the session did is in the action log; what was not accepted stays open")),
+    # 0.1.3: files in custody: what was put in or taken out, who asks for a signature, the rooms, and what was refused
+    "custody_changed": (0, N_("log and alert"), True,
+                        N_("what is in custody and who can work in it: arx custody status")),
+    "custody_request": (0, N_("log and alert"), True,
+                        N_("two people above whoever asks sign it or deny it (arx custody approve / deny), and only if "
+                           "they know the reason")),
+    "custody_released": (0, N_("log and alert"), True,
+                         N_("who asked, who signed and the fingerprint of the copy are in the log (arx custody log)")),
+    "custody_denied": (0, N_("already stopped by the kernel: alert"), True,
+                       N_("look at who ran that program; a service that needs those files is declared with two signatures")),
+    "custody_room": (0, N_("log and alert"), True,
+                     N_("what each room showed, opened and ran is in the log (arx custody log)")),
+    "custody_alert": (0, N_("log and alert"), True,
+                      N_("what is missing, and what to do, is in arx custody status")),
 }
 
 # la clase del freno de cada tipo que puede llevar una acción automática
@@ -621,6 +635,7 @@ EVENT_KINDS: frozenset[str] = frozenset({
     "action", "actions_anchor", "actions_chain_cont", "actions_chain_start", "actions_compacted", "actions_expired",
     "actions_gap", "actions_lost", "actions_removed", "actions_retention", "actions_size_warning",
     "adopted_while_maturing", "ai_action", "ai_budget_exhausted", "arx_uninstalled",
+    "account_custodian",   # 0.1.3: an account is marked as a custodian, or is not one any more
     "account_released",   # 0.1.3 (F3): a containment undone
     "account_signals_accepted",   # 0.1.3 (F5): a person said the signals of an account are legitimate
     "account_revert_undone",   # 0.1.3 (F4): a revert undone

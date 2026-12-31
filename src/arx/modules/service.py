@@ -2792,7 +2792,7 @@ def _uninstall() -> int:
 UNIT_PATTERNS = ("arx.service", "arx-firewall.service", "arx-down.service", "arx-revive.service", "arx-revive.timer",
                  "arx-txwatch.service", "arx-txwatch.timer", "arx-codes-scrub.service",
                  "arx-dnsearly.service", "arx-tpm-lock.service", "arxhold.service", "arx-maint-*.scope",
-                 "arxconfine-*.scope")
+                 "arx-custody-*.service", "arxconfine-*.scope")
 ARX_SLICES = ("arx-maintenance.slice", "arxconfine.slice", "arx.slice")   # de dentro afuera
 CGROUP_FS = "/sys/fs/cgroup"
 

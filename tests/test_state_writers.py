@@ -28,6 +28,9 @@ APPROVED = {
     "modules/safepath:_put": "el escritor donde el directorio puede ser de otro",
     "modules/safepath:create": "como put, para lo que solo se crea: O_EXCL, y se borra si queda a medias",
     "textio:kernel_set": "un fichero del núcleo: una sola escritura, sin crearlo",
+    # custodia
+    "modules/custody:Desk._hint": "un indicador vacío en /run/arx: está o no está",
+    "modules/custodyroom:copy_out": "la copia firmada, en el /run de su trabajo: O_EXCL, y se borra si no es la firmada",
     # cerrojos
     "config:locked": LOCK, "config:released": LOCK, "ai/pendings:_RunLock.__enter__": LOCK, "ai/usage:_try_slot": LOCK,
     "console/auth:Auth._locked": LOCK, "modules/doctor:_dpkg_busy": LOCK, "modules/response/decide:_reserve_fp": LOCK,

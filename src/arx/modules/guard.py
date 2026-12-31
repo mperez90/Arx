@@ -130,10 +130,13 @@ LEARNING_KINDS = frozenset({
     "account_new_powerful", "account_new", "account_level_changed",
     "package_removed", "package_installed",   # las cuentas y los puertos que trajo un paquete firmado, en un solo incidente
     # an account with signals that do not fit, and the work windows: they do not depend on what is normal here either
-    "account_suspicious", "account_unusual", "work_window_opened", "work_window_closed"})
+    "account_suspicious", "account_unusual", "work_window_opened", "work_window_closed",
+    # files in custody: what people ask for and what the kernel refused
+    "custody_changed", "custody_request", "custody_released", "custody_denied", "custody_room", "custody_alert"})
 # 0.1.3 (F1, §9-5): de las cuentas, a los canales va lo de nivel 2 o más (medio); lo de nivel 0-1 queda en el resumen
 ACCOUNT_PUSH_KINDS = frozenset({"account_new_powerful", "account_new", "account_level_changed", "work_window_opened",
-                                "work_window_closed"})
+                                "work_window_closed", "custody_changed", "custody_request", "custody_released",
+                                "custody_denied", "custody_room", "custody_alert"})
 _last_signals: list = [None]   # lo que vio el último barrido, también lo que no se avisa al aprender (la historia)
 
 

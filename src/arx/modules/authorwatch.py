@@ -325,9 +325,12 @@ def _read(most: int) -> int:
     while seen < most:
         before = origin.dates_now()                        # lo que cambie después de esto no lleva una fecha anterior
         try:
-            data, _empty = fanfd.read(_state["fd"], size=EVENT_MIN, events=READ_BYTES // EVENT_MIN, least=READ_LEAST)
+            data, empty = fanfd.read(_state["fd"], size=EVENT_MIN, events=READ_BYTES // EVENT_MIN, least=READ_LEAST)
         except BlockingIOError:
-            data = b""
+            data, empty = b"", True
+        if not data and not empty:                         # uno de un fichero que no se puede abrir: detrás puede haber más
+            seen += 1
+            continue
         if not data:
             _state.update(drained=before, offset=origin.dates_offset())
             break

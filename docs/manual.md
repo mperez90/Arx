@@ -2179,6 +2179,83 @@ sudo arx protect lock                    # close the window when you are done (o
 - If Arx stopped your deployment, the alert says so in one line: `sudo arx accept <id>` with your account gives the
   service back, and from then on that service may run scripts that way.
 
+### 7.15 `arx custody`: files people can work with and not take out (since 0.1.3)
+
+A folder **in custody** opens only inside a room of Arx, for root too. People work in it with their own user, in a
+normal terminal; taking a file out needs two other people to sign.
+
+```bash
+sudo arx custody add /srv/payroll                       # put a folder (or one file) in custody
+sudo arx custody work                                   # open a room to work in it
+sudo arx custody release /srv/payroll/may.csv --reason "for the auditor"
+sudo arx custody approve <id>                           # another person signs (or: deny <id>)
+sudo arx custody status                                 # what is in custody, rooms, requests, who can sign
+sudo arx custody log                                    # what was done with it
+```
+
+**Putting a folder in.** It takes an account with `configure`, with its second factor. `--roles` and `--accounts` say
+who can work in it (all the roles by default). Arx checks first that:
+
+- self-protection is on and the kernel has what custody needs; if something is missing, it says what;
+- there are at least two people who can sign what the roles that work there ask for; if not, it says how to appoint them;
+- no process has the folder open, and no file in it has another name (a hard link) outside. It lists them.
+
+From then on the kernel refuses to open those files outside a room, with «Operation not permitted». Names and sizes can
+still be listed. After a restart the gate closes them before it says it is ready. Use an encrypted disk for them:
+`arx doctor` checks it.
+
+**Who signs.** Two different accounts above whoever asks, each with its second factor, from their own session:
+
+| Who asks | Who can sign |
+|---|---|
+| operator, subadmin | admins, the superadmin and custodians |
+| admin | the superadmin and custodians |
+| superadmin | custodians |
+
+A **custodian** is an account with a mark that only lets it sign what comes out of custody. Only the superadmin sets it:
+
+```bash
+sudo arx account custodian ana on
+```
+
+An account signs once it has gone 72 hours without a change in its role, its mark or its factors, a recovery included.
+Every such change is told on the channels. Appoint custodians before you need them.
+
+**The room.** `arx custody work` opens a terminal with your user. In it the folder reads and writes as usual, the rest
+of the system is read-only, there is no network, and `/tmp` is empty and goes when you close the room (`exit`). If your
+SSH session drops, the room closes. Arx counts how much of the folder's work your terminals show: 1 MiB per hour and
+4 MiB per day for each person. It tells you at 80 %; at 100 % the terminal waits until the next hour, and what you were
+doing goes on. `arx custody budget --hour N --day N` changes it, in MiB; raising it needs two signatures. The log keeps
+which programs ran, which files were opened and how many bytes were shown, never the text of the screen.
+
+**Taking a file out.** `release` fixes the content at that moment (its sha256) and shows it to whoever signs, with the
+name, the size, who asks and the reason. Two signatures within 30 minutes put a copy in memory that only your user can
+read, for 15 minutes; the command says where. Up to 256 MiB each time, and half of the memory free in `/run` at most. The request, each signature and the delivery go
+to the log and to your channels. A signature is given in the terminal of the server; the chat only tells.
+
+**Services that need it.** An application or your own backup reads a folder in custody once it is declared, with two
+signatures:
+
+```bash
+sudo arx custody reader add backup.service /srv/payroll
+sudo arx custody reader remove backup.service /srv/payroll
+```
+
+It can only read, and only while its unit is the one that was signed: if its definition changes, it stops reading until
+it is signed again.
+
+**Ending it, and what loosens.** `arx custody remove PATH` needs two signatures; then the files open as before. While
+something is in custody, `arx protect off`, `arx gate off`, removing Arx and installing an older version also need two:
+the command says the number of the request, two people sign it with `arx custody approve`, and whoever asked repeats the
+command within 15 minutes. Updating to a newer version asks for nothing more. With nothing in custody, none of these
+commands changes.
+
+Custody does not expire. If the gate stops, the files stay closed and no room opens until it is back. If the superadmin
+loses their factors, `arx account recover` works as always, and the account signs again after 72 hours.
+
+Arx follows the same rule: it does not copy, scan or send to the model what is in custody. Keep your own backup with a
+declared service.
+
 ## 8. When an alert arrives
 
 Every alert names a finding id. The full guide is [docs/runbook.md](runbook.md). In short:
@@ -5098,10 +5175,11 @@ admin can remove and re-invite you, or two admins can claim the superadmin role.
 | `arx report` | `[--format text\|md\|json\|pdf] [-o <file>] [--no-ai]` | what Arx finds on this server, in plain words, and what is clean (section 5.1.2) |
 | `arx users` | `[--all] [--json]`, `explain <account> [--no-ai] [--json]`, `actions [<account>] [--days N] [--verify] [--json]`, `retention [--days N]`, `expired [delete\|export\|mail] [--to <address>] [-o <file>]`, `contain <account> [--apply] [--items id,…] [--accept-lockout] [--yes] [--undo] [--json]`, `revert <account> [--apply] [--items id,…] [--since YYYY-MM-DD] [--yes] [--undo] [--json]` | who can log in or act, their danger level and their signals (section 5.1.3); what each account did and its retention (section 5.1.4); containing an account (section 5.1.5); reverting what it did (section 5.1.6) |
 | `arx ai` | `status`, `level <sev>=<0-3>…`, `shadow on\|off`, `history [-n N]`, `label <id> tp\|fp\|unsure`, `decisions [--forget F]`, `spend`, `learned [add <fp>] [--forget F]`, `pending [list\|run\|show [<id>]\|undo <id>\|choose <id> <n>]`, `key set\|remove\|test <provider> [--model M] [--stdin] [--no-test]` | the AI operator and what it decides about pending items (section 7.9) |
-| `arx account` | `list`, `init <name>`, `invite <name> --role admin\|subadmin\|operator [--perms …]`, `enroll <name>`, `remove <name>`, `perms <name> <perms>`, `passwd`, `transfer <admin>`, `accept`, `claim`, `veto`, `recover <name>`, `reopen <name> [channel]`, `key [list\|add\|remove]`, `channel telegram\|console [<name>]`, `bind` | the Arx accounts: superadmin, admins, subadmins and system operators (section 7.12) |
+| `arx account` | `list`, `init <name>`, `invite <name> --role admin\|subadmin\|operator [--perms …]`, `enroll <name>`, `remove <name>`, `perms <name> <perms>`, `passwd`, `transfer <admin>`, `accept`, `claim`, `veto`, `recover <name>`, `reopen <name> [channel]`, `key [list\|add\|remove]`, `channel telegram\|console [<name>]`, `bind`, `custodian <name> on\|off` | the Arx accounts: superadmin, admins, subadmins and system operators (section 7.12) |
 | `arx config` | `show [--all]`, `keys`, `get <key>`, `set <key> <value>`, `unset <key>`, `tree-budget <tree> <n\|auto>`, `--json` | every setting from the console (section 7.11) |
 | `arx remote` | `status`, `init`, `add <name> --key\|--key-file … [--trusted] [--breakglass]`, `remove <id>`, `enable <id>`, `cancel <id>`, `queue`, `log`, `off` | manage Arx from another terminal over SSH (section 11.19) |
 | `arx verify-disk` | `[<device>] [--manifest F] [--make-manifest F] [--view] [--json]` | check the disk from outside the server (section 11.18) |
+| `arx custody` | `add <path> [--roles …] [--accounts …]`, `work [<path>]`, `release <file> --reason "…" [--no-wait]`, `approve <id>`, `deny <id>`, `reader add\|remove <service> <path>`, `remove <path>`, `budget [--hour N] [--day N]`, `status [--json]`, `log` | files people can work with and not take out (section 7.15) |
 | `arx canaries` | `plant [--in <dir>]…`, `list`, `check`, `echo`, `rotate [--new-key]`, `trust <AS\|CIDR>`, `known-reader <path>`, `own-zone [<zone>\|off]`, `baits [place\|remove]` | decoys (with external echo); ransomware baits |
 | `arx scan` | `<path>` | static analysis, never runs the file |
 | `arx forensics` | `--since <iso>`, `--verify <path>`, `--indicators` | sealed report |

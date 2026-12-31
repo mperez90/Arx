@@ -1184,10 +1184,10 @@ def allow_pending(fd: int, limit: int = 100000, budget_s: float = 2.0) -> int:
     done, until = 0, time.monotonic() + budget_s
     while done < limit and time.monotonic() < until:
         try:
-            data, _emptied = fanfd.read(fd)
+            data, emptied = fanfd.read(fd)
         except OSError:
             break   # EAGAIN: nada más en cola
-        if not data:
+        if not data and emptied:
             break
         for mask, efd, _pid in parse(data):
             if efd < 0:
@@ -4239,9 +4239,15 @@ def _gate_bpf_fds(g) -> list[int]:
     brake, burst = g.brake, getattr(g, "burst_own", None)
     return [*(getattr(brake, "fds", None) or []), *(getattr(brake, "links", None) or {}).values(), *_still_fds(g),
             *(burst.own_fds() if burst is not None else []), *bpfring.own_fds(),
+            *_custody_fds(getattr(g, "keeper", None)),
             *(fd for fd in (getattr(g.bpf, k, None) for k in ("protect_fd", "denied_fd", "zones_fd", "prog_fd",
                                                               "link_fd", "hb_fd"))
               if isinstance(fd, int) and fd >= 0)]
+
+
+def _custody_fds(keeper) -> list[int]:
+    book = getattr(keeper, "custody", None)
+    return book.own_fds() if book is not None else []
 
 
 def _still_now(g) -> dict:
@@ -4863,6 +4869,7 @@ def _verifier_only(cfg: dict | None, fg=None, opens: str = "off") -> int:
     from arx.modules import gatesign
     keeper.signer = gatesign.Signer(keeper, starting=True)   # 0.1.2: las llaves que firman (tras el primer repaso)
     keeper.opens = lambda: {"mode": opens}
+    keeper.extra_fds = lambda: _custody_fds(keeper)
     if not keeper.serve() and getattr(keeper, "taken_by", None) is not None:
         keeper.signer.close()
         keeper.abandon()
@@ -4874,9 +4881,12 @@ def _verifier_only(cfg: dict | None, fg=None, opens: str = "off") -> int:
     try:
         keeper.start_follow()
         keeper.sync()
+        _open_custody(keeper)
         keeper.signer.note_held()
         _limits_watch(keeper, limits_stop)
         _drop_stale_gate_pins(keeper)    # gatepin: sin bloqueo previo, nada del gate anterior sigue negando
+        if (desk := getattr(keeper, "desk", None)) is not None:
+            desk.start()                # lo que está en custodia, cerrado antes de decir que está listo
         _sd_notify("READY=1")
         tpmseal.set_budget(LOOP_TPM_BUDGET_S, everywhere=True)   # ya en marcha: el TPM, menos que el watchdog
         print(tr("▸ Arx gate: only the account checks and self-protection (the rest is off or unavailable here)"),
@@ -4936,8 +4946,26 @@ def _why_it_goes(keeper) -> str | None:
         return None
 
 
+def _open_custody(keeper) -> None:
+    """Lo que dejó en custodia el gate anterior, que sigue decidiendo, pasa a este. Sin nada, no carga nada."""
+    from arx.modules import custodybook
+    try:
+        keeper.custody = custodybook.Book(keeper)
+    except Exception as _err:  # noqa: BLE001 - el gate sigue con lo demás, y lo fijado sigue decidiendo
+        vitals.swallowed("gate._open_custody", _err)
+
+
 def _leave_kept(keeper, reason: str | None) -> None:
-    """Lo fijado, aún registrado en el conjunto: sigue hasta que el gate vuelva, o fuera todo si se va con permiso."""
+    """Lo fijado, aún registrado en el conjunto: sigue hasta que el gate vuelva, o fuera todo si se va con permiso. Lo que
+    está en custodia sigue cerrado para el gate siguiente, salvo al quitar Arx (o volver a una versión anterior) con las dos
+    firmas: lo sabe el escritorio (custody.Desk.leave), y va antes que el libro."""
+    desk, book = getattr(keeper, "desk", None), getattr(keeper, "custody", None)
+    for leave in (desk is not None and (lambda: desk.leave(reason in ("off", "remove"))), book is not None and book.handover):
+        try:
+            if leave:
+                leave()
+        except Exception as _err:  # noqa: BLE001 - lo demás se suelta igual
+            vitals.swallowed("gate._leave_kept", _err)
     stays = getattr(keeper, "kept", None)
     if stays is None:
         return
@@ -5509,8 +5537,11 @@ def _run_service(cfg: dict | None = None) -> int:
         keeper.sync()
         if _take_stop_signal(g):
             return 0
+        _open_custody(keeper)
         keeper.signer.note_held()
         _limits_watch(keeper, g.stop)   # los topes y el OOM de su unidad, también si alguien los bajó
+        if (desk := getattr(keeper, "desk", None)) is not None:
+            desk.start()                # lo que está en custodia, cerrado antes de decir que está listo
         # la semana de los servicios de otros slices, al disco en cuanto empieza: un gate que acabe pronto no la empieza otra vez
         g.take_loose(keeper)
         g.mode = effective_mode(cfg, g.said)

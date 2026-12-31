@@ -51,6 +51,7 @@ on:
       - src/arx/modules/rushguard.py
       - src/arx/modules/sealedcopy.py
       - src/arx/modules/cryptprobe.py
+      - src/arx/modules/custodybook.py
       - src/arx/modules/smbprobe.py
       - src/arx/modules/rootcheck.py
       - src/arx/modules/sysctlguard.py

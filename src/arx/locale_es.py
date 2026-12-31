@@ -18778,6 +18778,524 @@ ES = {
         "sigue fijado: {names}",
     "this kernel does not give the gate the maps for it":
         "este núcleo no le da al gate los mapas para ello",
+    # ── 0.1.3 · ficheros en custodia ──
+    "👤 Arx: {actor} took the custodian mark from {name}.":
+        "👤 Arx: {actor} quitó a {name} la marca de custodio.",
+    "{name} is no longer a custodian":
+        "{name} ya no es custodio",
+    "{name} is now a custodian (by {actor})":
+        "{name} ya es custodio (por {actor})",
+    "{name} is no longer a custodian (by {actor})":
+        "{name} ya no es custodio (por {actor})",
+    "👤 Arx: {actor} made {name} a custodian: it can sign what comes out of custody 72 hours from now.":
+        "👤 Arx: {actor} hizo custodio a {name}: puede firmar lo que sale de custodia dentro de 72 horas.",
+    "{name} is now a custodian: it can sign what comes out of custody 72 hours from now":
+        "{name} ya es custodio: puede firmar lo que sale de custodia dentro de 72 horas",
+    "only the superadmin says who is a custodian, and never of their own account":
+        "solo el superadmin dice quién es custodio, y nunca de su propia cuenta",
+    "{name} already was a custodian":
+        "{name} ya era custodio",
+    "{name} was not a custodian":
+        "{name} no era custodio",
+    "say who can sign what comes out of custody (only the superadmin)":
+        "decir quién puede firmar lo que sale de custodia (solo el superadmin)",
+    "· custodian":
+        "· custodio",
+    "what is in custody and who can work in it: arx custody status":
+        "qué está en custodia y quién puede trabajar en ello: arx custody status",
+    "two people above whoever asks sign it or deny it (arx custody approve / deny), and only if they know the "
+    "reason":
+        "dos personas por encima de quien lo pide lo firman o lo niegan (arx custody approve / deny), y solo si "
+        "conocen el motivo",
+    "who asked, who signed and the fingerprint of the copy are in the log (arx custody log)":
+        "quién lo pidió, quién firmó y la huella de la copia están en el registro (arx custody log)",
+    "already stopped by the kernel: alert":
+        "ya lo impidió el núcleo: aviso",
+    "look at who ran that program; a service that needs those files is declared with two signatures":
+        "mira quién ejecutó ese programa; un servicio que necesita esos ficheros se declara con dos firmas",
+    "what each room showed, opened and ran is in the log (arx custody log)":
+        "lo que cada sala mostró, abrió y ejecutó está en el registro (arx custody log)",
+    "what is missing, and what to do, is in arx custody status":
+        "qué falta, y qué hacer, está en arx custody status",
+    "take the file {path} out":
+        "sacar el fichero {path}",
+    "take {path} out of custody":
+        "sacar {path} de custodia",
+    "let the service {unit} read {path}":
+        "dejar que el servicio {unit} lea {path}",
+    "stop the service {unit} from reading {path}":
+        "que el servicio {unit} deje de leer {path}",
+    "raise what a terminal may show to {hour} MiB per hour and {day} MiB per day":
+        "subir lo que puede mostrar una terminal a {hour} MiB por hora y {day} MiB por día",
+    "turn self-protection off (arx protect off)":
+        "apagar la autoprotección (arx protect off)",
+    "turn the gate off (arx gate off)":
+        "apagar el gate (arx gate off)",
+    "uninstall Arx":
+        "desinstalar Arx",
+    "go back to an older version of Arx ({to})":
+        "volver a una versión anterior de Arx ({to})",
+    "new account":
+        "cuenta nueva",
+    "role":
+        "rol",
+    "custodian mark":
+        "marca de custodio",
+    "status":
+        "estado",
+    "security keys":
+        "llaves de seguridad",
+    "recovery words":
+        "palabras de recuperación",
+    "authenticator":
+        "autenticador",
+    "removed":
+        "retirada",
+    "the gate's clock restarted":
+        "el reloj del gate empezó de nuevo",
+    "there are files in custody, so this needs the signature of two other people: use your Arx account, from a "
+    "login session of the server":
+        "hay ficheros en custodia, así que esto necesita la firma de otras dos personas: usa tu cuenta de Arx, "
+        "desde una sesión iniciada en el servidor",
+    "{who} could work in it, and two people above it are needed to sign what comes out; now there is: {have}. "
+    "Mark accounts as custodians (arx account custodian NAME on), or leave that role out with --roles.":
+        "{who} podría trabajar en ello, y hacen falta dos personas por encima para firmar lo que sale; ahora hay: "
+        "{have}. Marca cuentas como custodios (arx account custodian NOMBRE on), o deja fuera ese rol con --roles.",
+    "your account was not confirmed for this (it needs its password and its second factor)":
+        "tu cuenta no se confirmó para esto (necesita su contraseña y su segundo factor)",
+    "this has to be asked from a login session of the server (SSH or console)":
+        "esto se pide desde una sesión iniciada en el servidor (SSH o consola)",
+    "the gate has not been able to check its own record yet: try again in a moment":
+        "el gate aún no ha podido comprobar su propio registro: inténtalo otra vez en un momento",
+    "that is not a folder or a file that can be opened by its whole path":
+        "eso no es una carpeta ni un fichero que se pueda abrir por su ruta completa",
+    "that path goes through a link; use the real one: {path}":
+        "esa ruta pasa por un enlace; usa la verdadera: {path}",
+    "that cannot be in custody: {detail}":
+        "eso no puede estar en custodia: {detail}",
+    "this server cannot keep files in custody now: {detail}":
+        "este servidor no puede tener ficheros en custodia ahora: {detail}",
+    "the kernel part of custody did not accept it: {detail}":
+        "la parte del núcleo de la custodia no lo aceptó: {detail}",
+    "what is in custody is not ready now: {detail}":
+        "lo que está en custodia no está listo ahora: {detail}",
+    "it is already in custody, or inside or around something that is: {path}":
+        "ya está en custodia, o está dentro o alrededor de algo que lo está: {path}",
+    "that is not in custody (arx custody status)":
+        "eso no está en custodia (arx custody status)",
+    "your account cannot work with what is there (arx custody status says who can)":
+        "tu cuenta no puede trabajar con lo que hay ahí (arx custody status dice quién puede)",
+    "{path} has more than a million files: put its folders in custody one by one":
+        "{path} tiene más de un millón de ficheros: pon sus carpetas en custodia una a una",
+    "there are more than 48 levels of folders: {path}":
+        "hay más de 48 niveles de carpetas: {path}",
+    "another file system is mounted inside: {path}. Put it in custody on its own":
+        "dentro hay montado otro sistema de ficheros: {path}. Ponlo en custodia por su lado",
+    "{path} has another name (a hard link) outside: remove that name first (find / -samefile …)":
+        "{path} tiene otro nombre (un enlace duro) fuera: quita antes ese nombre (find / -samefile …)",
+    "there are too many now":
+        "ahora hay demasiados",
+    "another change of what is in custody is being made: try again in a moment":
+        "se está haciendo otro cambio de lo que está en custodia: inténtalo otra vez en un momento",
+    "there is no account called {account}":
+        "no hay ninguna cuenta que se llame {account}",
+    "say why, in 8 to 200 characters (--reason)":
+        "di el motivo, en 8 a 200 caracteres (--reason)",
+    "only files can be taken out, one by one":
+        "solo se pueden sacar ficheros, uno a uno",
+    "it is bigger than what can be taken out at once now ({max} MiB)":
+        "es mayor de lo que se puede sacar de una vez ahora ({max} MiB)",
+    "👤 Arx: {actor} made {name} a custodian: it can sign what comes out of custody 72 hours after that "
+    "account is active.":
+        "👤 Arx: {actor} hizo custodio a {name}: puede firmar lo que sale de custodia 72 horas después de que "
+        "esa cuenta esté activa.",
+    "{name} is now a custodian: it can sign what comes out of custody 72 hours after that account is active":
+        "{name} ya es custodio: puede firmar lo que sale de custodia 72 horas después de que esa cuenta esté "
+        "activa",
+    "there are files in custody, so this needs the signature of two other people, and there are too many "
+    "requests now: wait for one to end or deny one (arx custody status, arx custody deny ID)":
+        "hay ficheros en custodia, así que esto necesita la firma de otras dos personas, y ahora hay "
+        "demasiadas peticiones: espera a que termine una o deniega una (arx custody status, arx custody deny "
+        "ID)",
+    "{path} is not in custody. If it is closed, it is what a gate that no longer runs left closed: it opens when the "
+    "server restarts":
+        "{path} no está en custodia. Si está cerrada, la dejó así un gate que ya no funciona: se abre cuando se reinicie "
+        "el servidor",
+    "a gate that no longer runs left folders closed, also for the rooms and services that should read them: they open "
+    "when the server restarts":
+        "un gate que ya no funciona dejó carpetas cerradas, también para las salas y los servicios que deben leerlas: "
+        "se abren cuando se reinicie el servidor",
+    "it is at {path} now; put it back in its place":
+        "ahora está en {path}; devuélvela a su sitio",
+    "that is {path}, in custody, which was moved to {at}; put it back in its place":
+        "eso es {path}, en custodia, que se movió a {at}; devuélvela a su sitio",
+    "{path} is in custody: {why}":
+        "{path} está en custodia: {why}",
+    "In {path}, which is in custody: {why}":
+        "En {path}, que está en custodia: {why}",
+    "the account {who} was removed and there are files in custody: it can no longer sign. If nobody of "
+    "your team did it: arx account list":
+        "se quitó la cuenta {who} y hay ficheros en custodia: ya no puede firmar. Si no lo hizo nadie de tu "
+        "equipo: arx account list",
+    "On that disk, the tools that open files by their number instead of by their path (xfsdump, for "
+    "example) can no longer do it.":
+        "En ese disco, las herramientas que abren ficheros por su número en vez de por su ruta (por ejemplo "
+        "xfsdump) dejan de poder hacerlo.",
+    "The fingerprint of the file is still being calculated: repeat this in a moment.":
+        "Aún se calcula la huella del fichero: repite esto en un momento.",
+    "The gate is taking long to answer. This is how the request is now:":
+        "El gate está tardando en responder. Así está ahora la petición:",
+    "you came in as root directly: come in as your own user and use sudo":
+        "entraste directamente como root: entra con tu propio usuario y usa sudo",
+    "that is not a service that can be a reader (it is not a .service, or it runs what others tell it to)":
+        "ese no es un servicio que pueda ser lector (no es un .service, o ejecuta lo que otros le dicen)",
+    "systemd does not know that service":
+        "systemd no conoce ese servicio",
+    "that service is not a reader of it":
+        "ese servicio no es lector de ello",
+    "that service can already read it":
+        "ese servicio ya puede leerlo",
+    "per hour from 1 to 1024 MiB, and per day at least that much and up to 8192 MiB":
+        "por hora, de 1 a 1024 MiB; por día, al menos eso mismo y hasta 8192 MiB",
+    "there is no such request (arx custody status)":
+        "no hay ninguna petición así (arx custody status)",
+    "that request is no longer waiting for signatures ({state})":
+        "esa petición ya no espera firmas ({state})",
+    "it is your own request: two other people have to sign it":
+        "la petición es tuya: la firman otras dos personas",
+    "your account cannot sign this request: it takes someone above whoever asks, or a custodian":
+        "tu cuenta no puede firmar esta petición: hace falta alguien por encima de quien pide, o un custodio",
+    "the request was made from this same session: sign it from your own":
+        "la petición se hizo desde esta misma sesión: fírmala desde la tuya",
+    "you had already signed it":
+        "ya la habías firmado",
+    "your role, your mark or a factor of your account changed less than 72 hours ago: you can sign in {left}":
+        "tu rol, tu marca o un factor de tu cuenta cambió hace menos de 72 horas: puedes firmar dentro de {left}",
+    "the request is not the one you were shown: look at it again":
+        "la petición no es la que se te mostró: vuelve a mirarla",
+    "there are too many rooms open":
+        "hay demasiadas salas abiertas",
+    "systemd could not start it (journalctl -u 'arx-custody-*')":
+        "systemd no pudo arrancarla (journalctl -u 'arx-custody-*')",
+    "this gate does not know custody yet: restart it (systemctl restart arx-gate)":
+        "este gate aún no conoce la custodia: reinícialo (systemctl restart arx-gate)",
+    "reading the file":
+        "leyendo el fichero",
+    "waiting for signatures":
+        "espera firmas",
+    "signed":
+        "firmada",
+    "copying":
+        "copiando",
+    "denied":
+        "negada",
+    "out of time":
+        "sin tiempo",
+    "systemd could not start it":
+        "systemd no pudo arrancarlo",
+    "the copy ended before finishing":
+        "la copia acabó antes de terminar",
+    "the file is no longer the one that was signed":
+        "el fichero ya no es el que se firmó",
+    "could not open it with your user":
+        "no se pudo abrir con tu usuario",
+    "there is no room in memory for the copy":
+        "no hay sitio en memoria para la copia",
+    "open":
+        "abrir",
+    "change":
+        "cambiar",
+    "rename, link or delete":
+        "renombrar, enlazar o borrar",
+    "change the permissions of":
+        "cambiar los permisos de",
+    "mount over":
+        "montar encima de",
+    "look into a program that works with":
+        "mirar dentro de un programa que trabaja con",
+    "write outside from a room of":
+        "escribir fuera desde una sala de",
+    "speak from inside to outside about":
+        "hablar de dentro afuera sobre",
+    "there are files in custody, so this needs the signature of two other people. The request is {id}: each of "
+    "them runs  arx custody approve {id}  in their own session (30 minutes), and then you repeat this command "
+    "(15 minutes).":
+        "hay ficheros en custodia, así que esto necesita la firma de otras dos personas. La petición es {id}: cada "
+        "una ejecuta  arx custody approve {id}  en su propia sesión (30 minutos), y después repites esta orden (15 "
+        "minutos).",
+    "there are files in custody and the gate has not been able to check its record yet: wait for it (arx protect "
+    "status)":
+        "hay ficheros en custodia y el gate aún no ha podido comprobar su registro: espéralo (arx protect status)",
+    "there are files in custody, so this needs the signature of two other people: ask for it from a login "
+    "session of the server (SSH or console)":
+        "hay ficheros en custodia, así que esto necesita la firma de otras dos personas: pídelo desde una sesión "
+        "iniciada en el servidor (SSH o consola)",
+    "{h} h {m} min":
+        "{h} h {m} min",
+    "{m} min":
+        "{m} min",
+    "nobody who can configure Arx would have two other people above them to sign, so it could never be taken out "
+    "of custody. Mark two accounts as custodians:  arx account custodian NAME on":
+        "nadie que pueda configurar Arx tendría a otras dos personas por encima para firmar, así que nunca se "
+        "podría sacar de custodia. Marca dos cuentas como custodios:  arx account custodian NOMBRE on",
+    "nobody":
+        "nadie",
+    "the role {role}":
+        "el rol {role}",
+    "the gate does not answer (systemctl status arx-gate)":
+        "el gate no contesta (systemctl status arx-gate)",
+    "custody needs systemd 248 or later":
+        "la custodia necesita systemd 248 o posterior",
+    "this Arx does not have the kernel part of custody":
+        "este Arx no tiene la parte del núcleo de la custodia",
+    "the service {unit} can now read {path}, which is in custody: {who} asked for it and it was signed by {names}":
+        "el servicio {unit} ya puede leer {path}, que está en custodia: lo pidió {who} y lo firmaron {names}",
+    "the service {unit} can no longer read {path}: {who} asked for it and it was signed by {names}":
+        "el servicio {unit} ya no puede leer {path}: lo pidió {who} y lo firmaron {names}",
+    " ({size} bytes, sha256 {sha}). Reason: {reason}":
+        " ({size} bytes, sha256 {sha}). Motivo: {reason}",
+    "{who} has seen all that a terminal may show for now of what is in custody: their rooms wait for the next "
+    "hour":
+        "{who} ya vio todo lo que una terminal puede mostrar por ahora de lo que está en custodia: sus salas "
+        "esperan a la hora siguiente",
+    "{who} has seen 80 % of what a terminal may show of what is in custody":
+        "{who} ya vio el 80 % de lo que una terminal puede mostrar de lo que está en custodia",
+    "some processes have it open now; close them and try again:":
+        "hay procesos que lo tienen abierto ahora; ciérralos e inténtalo otra vez:",
+    "{who} put {path} in custody: it can only be used from a room of Arx (arx custody work), and a file only "
+    "comes out with two signatures":
+        "{who} puso {path} en custodia: solo se usa desde una sala de Arx (arx custody work), y un fichero solo "
+        "sale con dos firmas",
+    "{path} is no longer in custody: {who} asked for it and it was signed by {names}. Whoever has permission "
+    "over those files can read them again":
+        "{path} ya no está en custodia: lo pidió {who} y lo firmaron {names}. Quien tenga permiso sobre esos "
+        "ficheros puede volver a leerlos",
+    "a terminal may now show {hour} MiB per hour and {day} MiB per day of what is in custody ({who})":
+        "una terminal puede mostrar ahora {hour} MiB por hora y {day} MiB por día de lo que está en custodia "
+        "({who})",
+    "{name} signed the request {id} of {who} to {what} ({n} of 2)":
+        "{name} firmó la petición {id} de {who} para {what} ({n} de 2)",
+    "{name} denied the request {id} of {who} to {what}":
+        "{name} negó la petición {id} de {who} para {what}",
+    "the request {id} of {who} to {what} ran out of time":
+        "la petición {id} de {who} para {what} se quedó sin tiempo",
+    "the request {id} of {who} to {what} was not done: {why}":
+        "la petición {id} de {who} para {what} no se hizo: {why}",
+    "{who} used the two signatures of the request {id} to {what}":
+        "{who} usó las dos firmas de la petición {id} para {what}",
+    "a copy of {path} was given to {who} (sha256 {sha}), signed by {names}. Reason: {reason}":
+        "se entregó una copia de {path} a {who} (sha256 {sha}), firmada por {names}. Motivo: {reason}",
+    "the program {comm} (uid {uid}) tried to {op} {path}, which is in custody, and the kernel refused it ({n}). "
+    "If it is a service that needs it: arx custody reader add SERVICE PATH. If not, look at who ran it":
+        "el programa {comm} (uid {uid}) intentó {op} {path}, que está en custodia, y el núcleo lo impidió ({n}). "
+        "Si es un servicio que lo necesita: arx custody reader add SERVICIO RUTA. Si no, mira quién lo ejecutó",
+    "{who} opened a room to work in {path}":
+        "{who} abrió una sala para trabajar en {path}",
+    "the room of {who} in {path} closed: {seen} KiB shown, {files} files opened, programs: {programs}":
+        "la sala de {who} en {path} se cerró: {seen} KiB mostrados, {files} ficheros abiertos, programas: "
+        "{programs}",
+    "the room {who} asked for did not open":
+        "la sala que pidió {who} no se abrió",
+    "the account {who} changed ({change}) and there are files in custody: it cannot sign for 72 hours. If nobody "
+    "of your team did it: arx account list":
+        "la cuenta {who} cambió ({change}) y hay ficheros en custodia: no puede firmar durante 72 horas. Si no lo "
+        "hizo nadie de tu equipo: arx account list",
+    "the service {unit} is not defined as when it was signed: it no longer reads {path}. If the change is yours, "
+    "declare it again: arx custody reader add {unit} {path}":
+        "el servicio {unit} no está definido como cuando se firmó: ya no lee {path}. Si el cambio es tuyo, "
+        "decláralo otra vez: arx custody reader add {unit} {path}",
+    "{path} is in custody and it is not in its place: {why}. Once it is back there it is closed there":
+        "{path} está en custodia y no está en su sitio: {why}. Cuando vuelva allí, allí queda cerrado",
+    "{path} is in its place again, and closed":
+        "{path} está otra vez en su sitio, y cerrado",
+    "there are files in custody and this gate could not close them: {why}. It tries again every 30 seconds; no "
+    "room opens until then":
+        "hay ficheros en custodia y este gate no pudo cerrarlos: {why}. Lo intenta otra vez cada 30 segundos; "
+        "hasta entonces no se abre ninguna sala",
+    "Whoever can sign it: arx custody approve {id}  (or  arx custody deny {id}), in the terminal of the server, "
+    "within 30 minutes":
+        "Quien puede firmarla: arx custody approve {id}  (o  arx custody deny {id}), en la terminal del servidor, "
+        "en 30 minutos",
+    "the room has no cgroup of its own":
+        "la sala no tiene un cgroup propio",
+    "{who} asks for two signatures to {what}":
+        "{who} pide dos firmas para {what}",
+    "use":
+        "usar",
+    "The disk of {path} is not encrypted: whoever takes the disk, or starts the server from another one, reads "
+    "what it holds. Encrypt it with LUKS.":
+        "El disco de {path} no está cifrado: quien se lleve el disco, o arranque el servidor desde otro, lee lo "
+        "que contiene. Cífralo con LUKS.",
+    "The terminals of a person may show {hour} MiB per hour and {day} MiB per day.":
+        "Las terminales de una persona pueden mostrar {hour} MiB por hora y {day} MiB por día.",
+    "80 % of what your terminals may show for now has been shown":
+        "ya se mostró el 80 % de lo que pueden mostrar tus terminales por ahora",
+    "your terminals have shown all they may for now: this one goes on in {left}. What you type still arrives":
+        "tus terminales ya mostraron todo lo que pueden por ahora: esta sigue dentro de {left}. Lo que escribes "
+        "sigue llegando",
+    "the gate is not there now: this room waits for it for a minute":
+        "el gate no está ahora: esta sala lo espera un minuto",
+    "the gate is back":
+        "el gate ha vuelto",
+    "the room was closed: this is no longer in custody":
+        "la sala se cerró: esto ya no está en custodia",
+    "the room was closed: the gate did not come back":
+        "la sala se cerró: el gate no volvió",
+    "the room was stopped":
+        "la sala se detuvo",
+    "the room did not open: {detail}":
+        "la sala no se abrió: {detail}",
+    "From now on {path} will only open inside a room of Arx (arx custody work), for root too. A service that "
+    "reads it has to be declared after this (arx custody reader add SERVICE {path}), and until then it will not "
+    "be able to. Taking a file out, or ending the custody, needs two other people to sign.":
+        "Desde ahora {path} solo se abrirá dentro de una sala de Arx (arx custody work), también para root. Un "
+        "servicio que lo lea se declara después de esto (arx custody reader add SERVICIO {path}), y hasta entonces "
+        "no podrá. Sacar un fichero, o acabar la custodia, necesita la firma de otras dos personas.",
+    "✓ {path} is in custody. To work in it:  sudo arx custody work {path}":
+        "✓ {path} está en custodia. Para trabajar en ello:  sudo arx custody work {path}",
+    "✓ request {id}. Two other people sign it within 30 minutes, each in their own session:  sudo arx custody "
+    "approve {id}. Then the gate does it at once.":
+        "✓ petición {id}. La firman otras dos personas en 30 minutos, cada una en su propia sesión:  sudo arx "
+        "custody approve {id}. Después el gate lo hace al momento.",
+    "✓ request {id}. It needs two signatures within 30 minutes:  sudo arx custody approve {id}":
+        "✓ petición {id}. Necesita dos firmas en 30 minutos:  sudo arx custody approve {id}",
+    "  Waiting here (Ctrl-C leaves it waiting; it is also in  sudo arx custody status).":
+        "  Esperando aquí (Ctrl-C la deja en espera; también está en  sudo arx custody status).",
+    "the copy is in {path}, only for your user, for {left}. Take it from outside the room:  cp {path} .":
+        "la copia está en {path}, solo para tu usuario, durante {left}. Cógela desde fuera de la sala:  cp {path} .",
+    "denied by {name}":
+        "la negó {name}",
+    "it was not done: {why}":
+        "no se hizo: {why}",
+    "signed: whoever asked repeats the command now ({left} left)":
+        "firmada: quien la pidió repite ahora la orden (quedan {left})",
+    "Request {id} of {who}: {what}":
+        "Petición {id} de {who}: {what}",
+    "  {who}: {hour} KiB this hour, {day} KiB today":
+        "  {who}: {hour} KiB esta hora, {day} KiB hoy",
+    "Arx does not read or copy what is in custody either: no backups, vault copies or file scans of it.":
+        "Arx tampoco lee ni copia lo que está en custodia: ni copias de seguridad, ni copias del vault, ni "
+        "análisis de esos ficheros.",
+    "room {id}: what you write stays here, /tmp goes when you close it (exit), and there is no network. It may "
+    "show {hour} MiB per hour.":
+        "sala {id}: lo que escribes se queda aquí, /tmp desaparece al cerrarla (exit) y no hay red. Puede mostrar "
+        "{hour} MiB por hora.",
+    "Room closed.":
+        "Sala cerrada.",
+    "folders and files that can be used and not taken out: custody":
+        "carpetas y ficheros que se pueden usar y no sacar: custodia",
+    "put a folder or a file in custody":
+        "poner una carpeta o un fichero en custodia",
+    "the roles that can work in it, comma-separated (all by default)":
+        "los roles que pueden trabajar en ello, separados por comas (todos si no se dice)",
+    "accounts that can also work in it, comma-separated":
+        "cuentas que también pueden trabajar en ello, separadas por comas",
+    "open a room to work in it":
+        "abrir una sala para trabajar en ello",
+    "ask for a file to be taken out (two other people sign it)":
+        "pedir que salga un fichero (lo firman otras dos personas)",
+    "do not wait here for the signatures":
+        "no esperar aquí las firmas",
+    "sign a request":
+        "firmar una petición",
+    "deny a request":
+        "negar una petición",
+    "services that can read what is in custody (two signatures)":
+        "servicios que pueden leer lo que está en custodia (dos firmas)",
+    "let a service read it":
+        "dejar que un servicio lo lea",
+    "stop a service from reading it":
+        "que un servicio deje de leerlo",
+    "how much of it the terminals of a person may show (raising it: two signatures)":
+        "cuánto pueden mostrar de ello las terminales de una persona (subirlo: dos firmas)",
+    "MiB per hour":
+        "MiB por hora",
+    "MiB per day":
+        "MiB por día",
+    "what is in custody, and its rooms and requests":
+        "qué está en custodia, y sus salas y peticiones",
+    "what was done with it: rooms, requests, signatures and copies":
+        "qué se hizo con ello: salas, peticiones, firmas y copias",
+    "Custody needs Arx accounts: create the first with  sudo arx account init <name>":
+        "La custodia necesita cuentas de Arx: crea la primera con  sudo arx account init <nombre>",
+    "This needs root:  sudo arx custody …":
+        "Esto necesita root:  sudo arx custody …",
+    "There is no role {name}. The roles: {all}":
+        "No hay ningún rol {name}. Los roles: {all}",
+    "  Nothing can be signed yet: the accounts that sign need 72 hours without changes in their role, their mark "
+    "or their factors. The first two will be ready in {left}.":
+        "  Aún no se puede firmar nada: las cuentas que firman necesitan 72 horas sin cambios en su rol, su marca "
+        "o sus factores. Las dos primeras estarán listas dentro de {left}.",
+    "  How it goes:  sudo arx custody status":
+        "  Cómo va:  sudo arx custody status",
+    "signatures: {n} of 2 ({left} left)":
+        "firmas: {n} de 2 (quedan {left})",
+    "✓ request {id} denied":
+        "✓ petición {id} negada",
+    "  reason:  {reason}":
+        "  motivo:  {reason}",
+    "Nothing is in custody. To put a folder in:  sudo arx custody add FOLDER":
+        "No hay nada en custodia. Para poner una carpeta:  sudo arx custody add CARPETA",
+    "⚠ in custody, and NOT closed yet since this start: {why}":
+        "⚠ en custodia, y AÚN SIN CERRAR en este arranque: {why}",
+    "  {path}  · works in it: {who} · by {by}, {when} UTC":
+        "  {path}  · trabaja en ello: {who} · por {by}, {when} UTC",
+    "Services that read it:":
+        "Servicios que lo leen:",
+    "Rooms open:":
+        "Salas abiertas:",
+    "Requests:":
+        "Peticiones:",
+    "Who can sign:":
+        "Quién puede firmar:",
+    "Nothing yet.":
+        "Nada todavía.",
+    "A room needs a terminal.":
+        "Una sala necesita una terminal.",
+    "the room did not open (journalctl -u arx-custody-{id})":
+        "la sala no se abrió (journalctl -u arx-custody-{id})",
+    "The room was closed.":
+        "La sala se cerró.",
+    "✓ signed. Another person is still needed.":
+        "✓ firmada. Falta otra persona.",
+    "  size:    {n} bytes":
+        "  tamaño:  {n} bytes",
+    "✓ in custody and closed:":
+        "✓ en custodia y cerrado:",
+    "✓ in custody and closed; the gate is still checking its record, and signs and opens nothing until then:":
+        "✓ en custodia y cerrado; el gate aún comprueba su registro, y hasta entonces ni firma ni abre nada:",
+    "changed since it was signed: it does not read":
+        "cambió desde que se firmó: no lee",
+    "  {id}  {account} in {path}, since {when} UTC · {seen} KiB shown · {n} files":
+        "  {id}  {account} en {path}, desde {when} UTC · {seen} KiB mostrados · {n} ficheros",
+    "Say which one:":
+        "Di cuál:",
+    "take it out of custody (two signatures)":
+        "sacarlo de custodia (dos firmas)",
+    "✓ signed by two people: {state}":
+        "✓ firmada por dos personas: {state}",
+    "not in its place: {why}":
+        "no está en su sitio: {why}",
+    "signed, and it could not be done: {why}":
+        "firmada, y no se pudo hacer: {why}",
+    "custodian":
+        "custodio",
+    "in {left}":
+        "dentro de {left}",
+    "{n} folder(s) in custody, closed":
+        "{n} carpeta(s) en custodia, cerradas",
+    "there are folders in custody and the gate does not answer: they stay closed, and no room can be opened":
+        "hay carpetas en custodia y el gate no contesta: siguen cerradas, y no se puede abrir ninguna sala",
+    "no folder is in custody":
+        "no hay ninguna carpeta en custodia",
+    "what is in custody is NOT closed yet since this start: {why}":
+        "lo que está en custodia AÚN NO está cerrado en este arranque: {why}",
+    "{path} is in custody and is not in its place: {why}":
+        "{path} está en custodia y no está en su sitio: {why}",
+    "move the folder to an encrypted volume":
+        "lleva la carpeta a un volumen cifrado",
+    "in custody: not read":
+        "en custodia: no se lee",
     "the self-protection set is not pinned":
         "el conjunto de autoprotección no está fijado",
     "the gate is still loading them":
@@ -18792,4 +19310,68 @@ ES = {
         "sigue fijado en el núcleo: {names}; se quita al reiniciar el servidor",
     "{n} of Arx's own kernel objects do not fit in its list":
         "{n} objetos de Arx en el núcleo no caben en su lista",
+    "{p}: the kernel let Arx read it, so it is not closed":
+        "{p}: el núcleo dejó a Arx leerla, así que no está cerrada",
+    "⚠ custody: {what}":
+        "⚠ custodia: {what}",
+    "{p} is at {q} now, and it is protected there":
+        "{p} está ahora en {q}, y allí está protegida",
+    "{p} stays in custody, but the server needs it now: {why}":
+        "{p} sigue en custodia, pero el servidor ahora la necesita: {why}",
+    "{p} seems to be at {q} now, and it is not protected there: {why}":
+        "{p} parece estar ahora en {q}, y allí no está protegida: {why}",
+    "the disk of {p} is not mounted":
+        "el disco de {p} no está montado",
+    "{p} is somewhere else on its disk, still closed, and was not found":
+        "{p} está en otro sitio de su disco, sigue cerrada y no se ha encontrado",
+    "{p} is somewhere else on its disk, still closed; it is being looked for":
+        "{p} está en otro sitio de su disco y sigue cerrada; se está buscando",
+    "{p} is not there and was not found anywhere else on its disk: it is not protected":
+        "{p} no está en su sitio y no aparece en ningún otro de su disco: no está protegida",
+    "{p} cannot go into custody: {why}":
+        "{p} no puede ir a custodia: {why}",
+    "the server needs {n} to start or to let people in":
+        "el servidor necesita {n} para arrancar o para dejar entrar",
+    "it is inside {n}, which the server needs":
+        "está dentro de {n}, que el servidor necesita",
+    "it cannot be checked that it is on the same disk":
+        "no se puede comprobar que esté en el mismo disco",
+    "{p} is on another disk than the one that went into custody; what is there now is protected":
+        "{p} está en otro disco que el que entró en custodia; se protege lo que hay ahora",
+    "custody does not work on {fs}: it has other ways to the same file ({ok} do work)":
+        "la custodia no funciona en {fs}: tiene otros caminos al mismo fichero (sí funcionan {ok})",
+    "this server has no cgroup v2":
+        "este servidor no tiene cgroup v2",
+    "the room creates processes before it opens":
+        "la sala crea procesos antes de abrirse",
+    "custody needs Arx's self-protection, and it is not deciding in the kernel now":
+        "la custodia necesita la autoprotección de Arx, y ahora no decide en el núcleo",
+    "the kernel does not take custody's programs: {e}":
+        "el núcleo no acepta los programas de la custodia: {e}",
+    "this kernel lacks what custody needs: {w}":
+        "a este núcleo le falta lo que necesita la custodia: {w}",
+    "{p}: could not check that it is closed: {e}":
+        "{p}: no se pudo comprobar que está cerrada: {e}",
+    "too many reader services":
+        "demasiados servicios lectores",
+    "systemd has no cgroup of its own here: a reader service cannot be told apart":
+        "systemd no tiene aquí un cgroup propio: no se puede distinguir un servicio lector",
+    "{p} is not there: {e}":
+        "{p} no está: {e}",
+    "what is at {p} now is not what went into custody":
+        "lo que hay ahora en {p} no es lo que se puso en custodia",
+    "nothing is in custody":
+        "no hay nada en custodia",
+    "the room has no processes":
+        "la sala no tiene procesos",
+    "that folder is not in custody":
+        "esa carpeta no está en custodia",
+    "that room is already open":
+        "esa sala ya está abierta",
+    "too many rooms open":
+        "demasiadas salas abiertas",
+    "a process of the room has several threads before it opens":
+        "un proceso de la sala tiene varios hilos antes de abrirse",
+    "the temporary folder of the room could not be opened":
+        "la carpeta temporal de la sala no se puede abrir",
 }

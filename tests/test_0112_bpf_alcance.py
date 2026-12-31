@@ -20,8 +20,8 @@ from unittest import mock  # noqa: E402
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 sys.path.insert(0, os.path.dirname(__file__))
 
-from arx.modules import (bindtrace, bpfgrant, bpflsm, bpflsm_hist, coreguard, cryptprobe, dnsasked, doctor, execscript,  # noqa: E402
-                         hookmode, kbrake, keepguard, kguard, kshield, landtrace, modguard, origin, ownmark, piprun, procguard, readerlog, resumeguard,
+from arx.modules import (bindtrace, bpfgrant, bpflsm, bpflsm_hist, coreguard, cryptprobe, custodybook, dnsasked,  # noqa: E402
+                         doctor, execscript, hookmode, kbrake, keepguard, kguard, kshield, landtrace, modguard, origin, ownmark, piprun, procguard, readerlog, resumeguard,
                          rushguard, sealedcopy, selfprotect, smbprobe, sysctlguard, tpmlock, unitchain, unithome, unitpowers,
                          webopen)
 from test_0112_lim_kernel import OFF  # noqa: E402
@@ -316,6 +316,10 @@ def _sweep(check, extra: dict | None = None) -> tuple[list, list]:
             for hook, _link, build, _name in bpflsm.SEC_PROGRAMS:
                 if hook in coreguard.HOOKS:
                     run(f"{build.__name__} sin {lost}", lambda b_=build, o=core: b_(o, m))
+    for hook in (*custodybook.HOOKS, custodybook.ENTER_HOOK):
+        for in_mode in (True, False):
+            run(f"custodybook {hook} event_in_mode={in_mode}", lambda h=hook, e=in_mode: custodybook.program(
+                h, AnyOff({**extra, "event_in_mode": e}), AnyFds()))
     # kbrake (cada gancho tiene que ensamblarse: un fallo cuenta), modguard, bindtrace
     koff = AnyOff({"hooks": AnyOff(), "arg": AnyOff(), **extra})
     for hook in kbrake.HOOKS:

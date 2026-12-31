@@ -16,6 +16,8 @@ SRC = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "src")
 
 # (módulo, función, llamada, origen) -> por qué su origen no es un temporal de treeops
 RENAMES = {
+    ("arx/modules/custodybook.py", "carry", "os.rename", "os.path.join(old, n)"):
+        "traslado de pines en bpffs, de un conjunto del gate a otro: el mismo objeto con otro sitio, no el reemplazo de un fichero",
     ("arx/stateseal.py", "_keep_good", "os.replace", "tmp"): "el temporal de config._temp_path (treeops.temp_for)",
     ("arx/stateseal.py", "_put", "os.replace", "tmp"): "el temporal de config._whole_temp (treeops.temp_for)",
     ("arx/config.py", "writing", "os.replace", "tmp"): "el temporal de _temp_path (treeops.temp_for)",

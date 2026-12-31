@@ -356,10 +356,12 @@ def _vault_state(path: str, meta: dict, bak) -> str:
     Revisión de la pista: un enlace de root que sigue siendo el que era (authselect: /etc/pam.d/system-auth, las
     unidades habilitadas en *.wants) es «intacto» aunque no sea un fichero: restaurar el grupo entero lo convertía en
     una copia y rompía authselect."""
-    from arx.modules import integrity, safepath
+    from arx.modules import custody, integrity, safepath
     cur, _data = integrity._read_safely(path)
     if cur is None:
         return "absent"
+    if custody.covers(path, real=True):
+        return "intact"          # nadie lo escribe mientras está en custodia, y Arx tampoco
     try:
         good_size = os.path.getsize(bak)
     except OSError:

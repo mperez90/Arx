@@ -145,6 +145,30 @@ def _windows() -> list[dict]:
     return out
 
 
+def _custody() -> dict | None:
+    """0.1.3: what is in custody, who is working in it and what waits for a signature. It is only shown: nothing is
+    signed, opened or taken out from the console. None with nothing in custody."""
+    try:
+        from arx.modules import custody, selfprotect
+        if not custody.roots_now():
+            return None
+        r = selfprotect.ask_gate({"op": "custody_list"}, limit=1 << 20) or {}
+        path = {x["id"]: x["path"] for x in r.get("roots") or []}
+        return {"closed": bool(r.get("armed")),
+                "roots": [{"path": _txt(x.get("path"), 200), "by": _txt(x.get("by"), 32), "since": int(x.get("wall") or 0)}
+                          for x in (r.get("roots") or [])[:20]],
+                "readers": [{"unit": _txt(x.get("unit"), 80), "path": _txt(path.get(x.get("root")), 200),
+                             "on": bool(x.get("running"))} for x in (r.get("readers") or [])[:20]],
+                "rooms": [{"id": _txt(x.get("id"), 12), "account": _txt(x.get("account"), 32),
+                           "path": _txt(path.get(x.get("root")), 200), "since": int(x.get("wall") or 0),
+                           "kib": int(x.get("seen") or 0) // 1024} for x in (r.get("rooms") or [])[:20]],
+                "requests": [{"id": _txt(q.get("id"), 12), "by": _txt(q.get("by"), 32), "what": _said(custody.what_text(q.get("kind"), q.get("detail") or {}), 300),
+                              "signs": len(q.get("signs") or []), "left": int(q.get("left") or 0)}
+                             for q in (r.get("reqs") or []) if q.get("state") == "waiting"][:20]}
+    except Exception:  # noqa: BLE001
+        return None
+
+
 def summary(url: str, cfg: dict | None = None) -> dict:
     """El resumen para esa consola. Nunca lanza: lo que no se pueda leer, falta."""
     from arx import __version__
@@ -176,6 +200,8 @@ def summary(url: str, cfg: dict | None = None) -> dict:
     s["sensors"] = _sensors()
     s["users"] = _users()
     s["windows"] = _windows()
+    if (held := _custody()) is not None:
+        s["custody"] = held
     try:   # 0.1.2 (01-M2): lo que espera una confirmación (lo pedido por otro canal se confirma desde aquí)
         from arx.modules import confirm
         s["loosen"] = "confirm" if confirm.needed(cfg) else "code"

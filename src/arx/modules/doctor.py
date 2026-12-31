@@ -2080,6 +2080,44 @@ def check_dnf5(c: dict) -> dict:
     return _check("dnf5", OK, tr("dnf5 asks Arx before it installs an Arx package"))
 
 
+def check_custody(c: dict) -> dict:
+    """What is in custody is closed since this start, in its place and on an encrypted disk."""
+    from arx.modules import custody, custody_cli, selfprotect
+    from arx.redact import printable
+    r = selfprotect.ask_gate({"op": "custody_list"}, limit=1 << 20) if os.path.exists(selfprotect.SOCK) else None
+    if not isinstance(r, dict) or not r.get("ok"):
+        if not custody.roots_now():
+            return _check("custody", OK, tr("no folder is in custody"))
+        return _check("custody", WARN, tr("there are folders in custody and the gate does not answer: they stay closed, and "
+                                          "no room can be opened"), "sudo arx gate status")
+    roots = r.get("roots") or []
+    left = _check("custody", WARN, custody.left_text(), "sudo arx custody status") if r.get("orphaned") else None
+    if not roots and left is not None:
+        return left
+    if not roots:
+        return _check("custody", OK, tr("no folder is in custody"))
+    if not r.get("armed"):
+        return _check("custody", WARN, tr("what is in custody is NOT closed yet since this start: {why}",
+                                          why=printable(str(r.get("why_not") or "?"))), "sudo arx custody status")
+    for x in roots:
+        if x.get("absent"):
+            return _check("custody", WARN, tr("{path} is in custody and is not in its place: {why}", path=printable(x["path"]),
+                                              why=printable(str(x["absent"]))), "sudo arx custody status")
+    if left is not None:
+        return left
+    for x in roots:
+        if x.get("note"):
+            return _check("custody", WARN, printable(str(x["note"])), "sudo arx custody status")
+    for x in roots:
+        if x.get("lacking"):
+            return _check("custody", WARN, f"{printable(x['path'])}: {custody.lacking_text(x['lacking'])}",
+                          "sudo arx custody status")
+    for x in roots:
+        if (plain := custody_cli.unencrypted(x["path"])) is not None:
+            return _check("custody", WARN, plain, tr("move the folder to an encrypted volume"))
+    return _check("custody", OK, tr("{n} folder(s) in custody, closed", n=len(roots)))
+
+
 CHECKS = (("version", check_version), ("service", check_service), ("kernel_hooks", check_kernel_hooks), ("gate_pin", check_gate_pin),
           ("gate_secrets", check_gate_secrets),
           ("dest_keys", check_dest_keys), ("peer_identity", check_peer_identity), ("exec_watch", check_exec_watch),
@@ -2095,7 +2133,7 @@ CHECKS = (("version", check_version), ("service", check_service), ("kernel_hooks
            ("kshield", check_kshield),
            ("privileged", check_privileged), ("valuable", check_valuable), ("own_sockets", check_own_sockets),
            ("dns_boot", check_dns_boot), ("samba", check_samba), ("logins", check_logins), ("yara", check_yara),
-           ("dnf5", check_dnf5))
+           ("dnf5", check_dnf5), ("custody", check_custody))
 
 
 # ── ejecución y salida ───────────────────────────────────────────────────────

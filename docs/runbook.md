@@ -53,6 +53,8 @@ sudo arx forensics --indicators    # just the indicators (IPs, hashes) to share 
 | A planted cron job, SUID bit, second root account, changed critical file | Alerted and asked for your word | `sudo arx authorize <id>` to restore or remove; `sudo arx accept <id>` if it was you |
 | Arx stopped, or its unit or files changed | Told you through your channels | If it wasn't you, assume someone with root is trying to blind it: work from another machine |
 | "The kernel stopped … when it tried to … Arx", or "someone tried to stop Arx without the authorization word" | Kept guarding (self-protection) | Someone with root is trying to blind Arx: the alert names the program and the account. To stop Arx yourself: `sudo arx protect unlock` |
+| "The program … tried to … , which is in custody" | The kernel refused it: nothing was read | Look at who ran that program. A service that needs those files: `sudo arx custody reader add <service> <path>`, with two signatures |
+| Someone asks to take a file out of custody, or to loosen the custody | Told whoever can sign, and waits 30 minutes | You know the reason and the person: `sudo arx custody approve <id>`. Otherwise `sudo arx custody deny <id>`, and ask them |
 | The witness: a server went silent, its guard stopped, or its log chain broke | Alerted from the other host | Silence without a declared pause, or a broken chain, means someone may be hiding: check the server from outside, and `sudo arx log verify` on it |
 
 ## Lifting a containment

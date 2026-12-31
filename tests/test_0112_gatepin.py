@@ -19,7 +19,7 @@ from unittest import mock  # noqa: E402
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
-from arx.modules import bpflsm, gate  # noqa: E402
+from arx.modules import bpflsm, custodybook, gate  # noqa: E402
 
 
 class AnyFds(dict):
@@ -538,6 +538,9 @@ class GateUsesTheSet(unittest.TestCase):
         self.assertEqual(backend, 7)
         own = len(set(bpflsm.SEC_MAPS + bpflsm.SEC_OPTIONAL + bpflsm.KEPT_IDS))
         self.assertLessEqual(own + 2 * backend, bpflsm.MAX_IDS)
+        # y con lo que sigue en el núcleo sin gate (lo de ahora y lo que se releva) y algo en custodia
+        kept_maps = 2 * len(gate.kept.MAP_NAMES) + len(custodybook.MAPS)
+        self.assertLessEqual(own + 2 * backend + kept_maps, bpflsm.MAX_IDS)
 
     def test_a_failed_guard_is_undone_and_retried(self):
         e = self.backend(1)

@@ -1436,6 +1436,7 @@ def cmd_telemetry(args: argparse.Namespace) -> int:
 # los módulos que añaden sus propios comandos, y cuáles. Cargarlos todos cuesta más que muchos comandos: una orden que ya
 # dice cuál quiere carga solo el suyo (test_core_cli comprueba esta tabla)
 COMMANDS_OF = {"arx.ai.cli": ("ai",), "arx.modules.workwin": ("window",), "arx.modules.config_cli": ("config",),
+               "arx.modules.custody_cli": ("custody",),
                "arx.modules.remote": ("remote",), "arx.accounts_cli": ("account",),
                "arx.modules.witness_cli": ("witness", "log"), "arx.modules.gate_cli": ("gate",),
                "arx.modules.selfprotect": ("protect",), "arx.modules.vulns": ("vulns",), "arx.export.cli": ("export",),
@@ -1510,7 +1511,8 @@ def build_parser(only: str | None = None) -> argparse.ArgumentParser:
     p_auth.add_argument("pending_id", nargs="?", help=tr("id to authorize (no id: list pending)"))
     p_auth.add_argument("--accept-lockout", action="store_true",
                         help=tr("lock the account even if it could be the last one that can get in"))
-    add("arx.ai.cli", "arx.modules.workwin", "arx.modules.config_cli", "arx.modules.remote", "arx.accounts_cli")
+    add("arx.ai.cli", "arx.modules.workwin", "arx.modules.custody_cli", "arx.modules.config_cli", "arx.modules.remote",
+        "arx.accounts_cli")
     p_pause = sub.add_parser("pause", help=tr("a maintenance pause, 5 min to 4 h: Arx keeps watching and still contains "
                                               "the unequivocal, does not act on what is only new, and resumes on "
                                               "its own"))
@@ -1879,7 +1881,8 @@ def main(argv: list[str] | None = None) -> int:
                 "network": cmd_network, "proposals": cmd_proposals,
                 "canaries": cmd_canaries, "scan": cmd_scan, "forensics": cmd_forensics,
                 "service": cmd_service, "fleet": cmd_fleet, "license": cmd_license,
-                "window": lambda a: __import__("arx.modules.workwin", fromlist=["run"]).run(a), "accept": cmd_accept, "notify": cmd_notify, "shell": cmd_shell,
+                "window": lambda a: __import__("arx.modules.workwin", fromlist=["run"]).run(a),
+                "custody": lambda a: __import__("arx.modules.custody_cli", fromlist=["run"]).run(a), "accept": cmd_accept, "notify": cmd_notify, "shell": cmd_shell,
                 "telemetry": cmd_telemetry, "explain": cmd_explain, "ai": cmd_ai,
                 "witness": cmd_witness, "log": cmd_log, "gate": cmd_gate, "protect": cmd_protect, "vulns": cmd_vulns, "export": cmd_export, "intel": cmd_intel, "sigma": cmd_sigma, "yara": cmd_yara,
                 "console": cmd_console, "config": cmd_config, "remote": cmd_remote,

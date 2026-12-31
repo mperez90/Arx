@@ -58,6 +58,11 @@ const TX = {
   more: ["Older", "Anteriores"], minSev: ["Minimum severity", "Gravedad mínima"], kind: ["Kind", "Tipo"],
   why: ["Why", "Por qué"], action: ["Response", "Respuesta"], sensors: ["Sensors", "Sensores"],
   person: ["{p}", "{p}"], users: ["Accounts", "Usuarios"], windows: ["Work windows", "Ventanas"], contain: ["Contain", "Contener"],
+  custody: ["In custody", "En custodia"], cFolder: ["Folder", "Carpeta"], cReader: ["Service", "Servicio"],
+  cRoom: ["Room open", "Sala abierta"], cAsk: ["Waiting for signatures", "Espera firmas"], cOn: ["running", "en marcha"],
+  cOff: ["stopped", "parado"], cNot: ["Not closed yet since this start", "Aún sin cerrar en este arranque"],
+  cWhere: ["It is signed in the terminal of the server: arx custody approve ID",
+    "Se firma en la terminal del servidor: arx custody approve ID"],
   notMine: ["It is not mine (it is not an account I use on that server)", "No es mía (no es una cuenta que yo use en ese servidor)"],
   work_close: ["Close", "Cerrar"], signals: ["Signals", "Señales"], until: ["Until", "Hasta"],
   reason: ["Reason", "Motivo"], proposed: ["Proposed", "Propuesto"], dangerous: ["Said at once", "Avisado al momento"],
@@ -294,6 +299,7 @@ async function host(aid) {
   tab("users", t("users") + " (" + (h.users || []).length + ")", (b) => usersView(b, h));
   tab("windows", t("windows") + " (" + (h.windows || []).filter((w) => !w.closed_by && w.until * 1000 > Date.now()).length + ")",
       (b) => windowsView(b, h));
+  if (h.custody) tab("custody", t("custody") + " (" + h.custody.roots.length + ")", (b) => custodyView(b, h.custody));
   tab("results", t("results"), (b) => resultsView(b, h));
   const tools = el("div", { class: "row" },
     el("button", { class: "btn", disabled: !h.actions, on: { click: () => askAction(h, "mute", null) } }, t("mute")),
@@ -404,6 +410,21 @@ function windowsView(box, h) {
         on: { click: () => askAction(h, "work_close", w.id) } }, t("work_close")) : null));
   });
   box.append(el("div", { class: "card" }, rows.length ? el("table", {}, el("tbody", {}, rows)) : el("p", { class: "muted" }, t("none"))));
+}
+
+// 0.1.3: what is in custody there. Only to look at: it is signed in the terminal of that server
+function custodyView(box, c) {
+  const at = (s) => new Date(s * 1000).toISOString().slice(0, 16).replace("T", " ") + " UTC";
+  const row = (kind, text, more, cls) => el("tr", {}, el("td", { class: "muted" }, kind),
+    el("td", {}, el("div", { class: "detail" }, text), more ? el("div", { class: cls || "muted" }, more) : null));
+  const rows = [
+    ...c.roots.map((r) => row(t("cFolder"), r.path, r.by + " · " + at(r.since))),
+    ...c.readers.map((r) => row(t("cReader"), r.unit, r.path + " · " + t(r.on ? "cOn" : "cOff"))),
+    ...c.rooms.map((r) => row(t("cRoom"), r.account + " — " + r.path, at(r.since) + " · " + r.kib + " KiB")),
+    ...c.requests.map((r) => row(t("cAsk"), r.id + " · " + r.by + " — " + r.what,
+      r.signs + "/2 · " + Math.ceil(r.left / 60) + " min", "warn"))];
+  box.append(el("div", { class: "card" }, c.closed ? null : el("div", { class: "warn" }, "⚠ " + t("cNot")),
+    el("table", {}, el("tbody", {}, rows)), el("p", { class: "muted" }, t("cWhere"))));
 }
 
 function resultsView(box, h) {

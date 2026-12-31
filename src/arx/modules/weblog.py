@@ -586,11 +586,13 @@ def drain(now: float | None = None) -> int:
     batch: list[tuple] = []
     while True:
         try:
-            data, _emptied = fanfd.read(fd, events=fanfd.NOTICES, **fanfd.PIDFD_EVENT)   # sin pidfd, caben de sobra
+            data, emptied = fanfd.read(fd, events=fanfd.NOTICES, **fanfd.PIDFD_EVENT)   # sin pidfd, caben de sobra
         except BlockingIOError:
             break
         except OSError:
             break
+        if not data and not emptied:                 # uno de un fichero que no se puede abrir: detrás puede haber más
+            continue
         if not data:
             break
         off = 0

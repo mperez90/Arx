@@ -2195,6 +2195,85 @@ sudo arx protect lock                    # cierra la ventana al terminar (o deja
 - Si Arx paró tu despliegue, el aviso lo dice en una línea: `sudo arx accept <id>` con tu cuenta le devuelve el
   servicio, y desde entonces ese servicio puede ejecutar scripts así.
 
+### 7.15 `arx custody`: ficheros con los que se trabaja y que no se sacan (desde 0.1.3)
+
+Una carpeta **en custodia** solo se abre dentro de una sala de Arx, también para root. Cada persona trabaja en ella con
+su propio usuario, en una terminal normal; para sacar un fichero tienen que firmar otras dos personas.
+
+```bash
+sudo arx custody add /srv/nominas                       # poner una carpeta (o un fichero) en custodia
+sudo arx custody work                                   # abrir una sala para trabajar en ella
+sudo arx custody release /srv/nominas/mayo.csv --reason "para el auditor"
+sudo arx custody approve <id>                           # firma otra persona (o: deny <id>)
+sudo arx custody status                                 # qué hay en custodia, salas, peticiones y quién puede firmar
+sudo arx custody log                                    # qué se ha hecho con ello
+```
+
+**Ponerla en custodia.** Hace falta una cuenta con `configure` y su segundo factor. `--roles` y `--accounts` dicen quién
+puede trabajar en ella (por defecto, todos los roles). Arx comprueba antes que:
+
+- la autoprotección está encendida y el núcleo tiene lo que la custodia necesita; si falta algo, dice qué;
+- hay al menos dos personas que pueden firmar lo que pidan los roles que trabajan ahí; si no, dice cómo nombrarlas;
+- ningún proceso tiene la carpeta abierta y ningún fichero suyo tiene otro nombre (un enlace duro) fuera. Los enumera.
+
+Desde ese momento el núcleo se niega a abrir esos ficheros fuera de una sala, con «Operación no permitida». Los nombres y
+los tamaños se pueden seguir listando. Tras un reinicio, el gate los cierra antes de decir que está listo. Tenlos en un
+disco cifrado: `arx doctor` lo comprueba.
+
+**Quién firma.** Dos cuentas distintas por encima de quien pide, cada una con su segundo factor y desde su propia sesión:
+
+| Quién pide | Quién puede firmar |
+|---|---|
+| operador, subadmin | admins, el superadmin y custodios |
+| admin | el superadmin y custodios |
+| superadmin | custodios |
+
+Un **custodio** es una cuenta con una marca que solo le deja firmar lo que sale de la custodia. La pone el
+superadmin y nadie más:
+
+```bash
+sudo arx account custodian ana on
+```
+
+Una cuenta firma cuando lleva 72 horas sin cambios en su rol, su marca ni sus factores, incluida una recuperación. Cada
+uno de esos cambios se avisa por los canales. Nombra a los custodios antes de necesitarlos.
+
+**La sala.** `arx custody work` abre una terminal con tu usuario. En ella la carpeta se lee y se escribe como siempre, el
+resto del sistema es de solo lectura, no hay red, y `/tmp` está vacío y desaparece al cerrar la sala (`exit`). Si se corta
+tu sesión SSH, la sala se cierra. Arx cuenta cuánto enseñan tus terminales: 1 MiB por hora y 4 MiB al día por persona. Al
+80 % te avisa; al 100 % la terminal espera hasta la hora siguiente y lo que estabas haciendo continúa.
+`arx custody budget --hour N --day N` lo cambia, en MiB; subirlo pide dos firmas. El registro guarda qué programas
+corrieron, qué ficheros se abrieron y cuántos bytes se enseñaron, nunca el texto de la pantalla.
+
+**Sacar un fichero.** `release` fija el contenido de ese momento (su sha256) y se lo enseña a quien firma, con el nombre,
+el tamaño, quién lo pide y el motivo. Con dos firmas en 30 minutos queda una copia en memoria que solo puede leer tu
+usuario, durante 15 minutos; la orden dice dónde. Hasta 256 MiB cada vez, y como mucho la mitad de la memoria libre en `/run`. La petición, cada firma y la entrega van al
+registro y a tus canales. La firma se da en la terminal del servidor; el chat solo avisa.
+
+**Los servicios que la necesitan.** Una aplicación o tu copia de seguridad leen una carpeta en custodia cuando se declaran,
+con dos firmas:
+
+```bash
+sudo arx custody reader add backup.service /srv/nominas
+sudo arx custody reader remove backup.service /srv/nominas
+```
+
+Solo pueden leer, y solo mientras su unidad sea la que se firmó: si cambia su definición, dejan de leer hasta que se firme
+otra vez.
+
+**Terminarla, y lo que afloja.** `arx custody remove RUTA` pide dos firmas; después los ficheros se abren como antes.
+Mientras haya algo en custodia, `arx protect off`, `arx gate off`, quitar Arx e instalar una versión anterior también
+piden dos: la orden dice el número de la petición, dos personas la firman con `arx custody approve` y quien la pidió
+repite la orden en 15 minutos. Actualizar a una versión nueva no pide nada más. Sin nada en custodia, ninguna de esas
+órdenes cambia.
+
+La custodia no caduca. Si el gate se para, los ficheros siguen cerrados y no se abre ninguna sala hasta que vuelva. Si el
+superadmin pierde sus factores, `arx account recover` funciona como siempre, y la cuenta vuelve a firmar a las 72
+horas.
+
+Arx cumple la misma regla: no copia, no analiza ni manda al modelo lo que está en custodia. Haz tu propia copia con un
+servicio declarado.
+
 ## 8. Cuando llega una alerta
 
 Cada alerta lleva el id de un hallazgo. La guía completa está en [docs/runbook.md](runbook.md). En
@@ -5178,10 +5257,11 @@ superadmin. En un servidor todavía sin cuentas, `sudo arx setup` pone una palab
 | `arx report` | `[--format text\|md\|json\|pdf] [-o <fichero>] [--no-ai]` | lo que Arx encuentra en este servidor, en llano, y lo que está limpio (sección 5.1.2) |
 | `arx users` | `[--all] [--json]`, `explain <cuenta> [--no-ai] [--json]`, `actions [<cuenta>] [--days N] [--verify] [--json]`, `retention [--days N]`, `expired [delete\|export\|mail] [--to <dirección>] [-o <fichero>]`, `contain <cuenta> [--apply] [--items id,…] [--accept-lockout] [--yes] [--undo] [--json]`, `revert <cuenta> [--apply] [--items id,…] [--since AAAA-MM-DD] [--yes] [--undo] [--json]` | quién puede entrar o actuar, su nivel de peligro y sus señales (sección 5.1.3); lo que hizo cada cuenta y su plazo (sección 5.1.4); contener una cuenta (sección 5.1.5); revertir lo que hizo (sección 5.1.6) |
 | `arx ai` | `status`, `level <sev>=<0-3>…`, `shadow on\|off`, `history [-n N]`, `label <id> tp\|fp\|unsure`, `decisions [--forget F]`, `spend`, `learned [add <fp>] [--forget F]`, `pending [list\|run\|show [<id>]\|undo <id>\|choose <id> <n>]`, `key set\|remove\|test <provider> [--model M] [--stdin] [--no-test]` | el operador IA y lo que decide sobre los pendientes (sección 7.9) |
-| `arx account` | `list`, `init <nombre>`, `invite <nombre> --role admin\|subadmin\|operator [--perms …]`, `enroll <nombre>`, `remove <nombre>`, `perms <nombre> <permisos>`, `passwd`, `transfer <admin>`, `accept`, `claim`, `veto`, `recover <nombre>`, `reopen <nombre> [canal]`, `key [list\|add\|remove]`, `channel telegram\|console [<nombre>]`, `bind` | las cuentas de Arx: superadmin, admins, subadmins y operadores de sistemas (sección 7.12) |
+| `arx account` | `list`, `init <nombre>`, `invite <nombre> --role admin\|subadmin\|operator [--perms …]`, `enroll <nombre>`, `remove <nombre>`, `perms <nombre> <permisos>`, `passwd`, `transfer <admin>`, `accept`, `claim`, `veto`, `recover <nombre>`, `reopen <nombre> [canal]`, `key [list\|add\|remove]`, `channel telegram\|console [<nombre>]`, `bind`, `custodian <nombre> on\|off` | las cuentas de Arx: superadmin, admins, subadmins y operadores de sistemas (sección 7.12) |
 | `arx config` | `show [--all]`, `keys`, `get <clave>`, `set <clave> <valor>`, `unset <clave>`, `tree-budget <árbol> <n\|auto>`, `--json` | toda la configuración por consola (sección 7.11) |
 | `arx remote` | `status`, `init`, `add <nombre> --key\|--key-file … [--trusted] [--breakglass]`, `remove <id>`, `enable <id>`, `cancel <id>`, `queue`, `log`, `off` | administrar Arx desde otra terminal por SSH (sección 11.19) |
 | `arx verify-disk` | `[<disco>] [--manifest F] [--make-manifest F] [--view] [--json]` | el disco comprobado desde fuera del servidor (sección 11.18) |
+| `arx custody` | `add <ruta> [--roles …] [--accounts …]`, `work [<ruta>]`, `release <fichero> --reason "…" [--no-wait]`, `approve <id>`, `deny <id>`, `reader add\|remove <servicio> <ruta>`, `remove <ruta>`, `budget [--hour N] [--day N]`, `status [--json]`, `log` | ficheros con los que se trabaja y que no se sacan (sección 7.15) |
 | `arx canaries` | `plant [--in <dir>]…`, `list`, `check`, `echo`, `rotate [--new-key]`, `trust <AS\|CIDR>`, `known-reader <path>`, `own-zone [<zona>\|off]`, `baits [place\|remove]` | señuelos (con eco externo); cebos contra ransomware |
 | `arx scan` | `<ruta>` | análisis estático, nunca ejecuta el fichero |
 | `arx forensics` | `--since <iso>`, `--verify <ruta>`, `--indicators` | informe sellado |

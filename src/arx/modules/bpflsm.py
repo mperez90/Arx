@@ -87,6 +87,7 @@ GATE_PINS = ("g_link",)
 BY_MAP = b"arx_denied_by"  # lo negado, por (cgroup, cuenta). El de un gate anterior a la 0.1.2 no lo tiene: no se sabe la cuenta
 GATE_DENIED = ("g_denied", "g_denied_by")
 KEPT_MAPS = "k_m_"         # los de kept.py: los pone y los quita quien los tiene
+CUSTODY_PIN, CUSTODY_MAPS = "cu_", "cu_m_"      # lo de custodybook.py: sigue aunque su conjunto se descarte
 KEPT_IDS = ("intents",)    # mapas fijados fuera del conjunto que siguen en «ids» de un gate a otro (keep_pinned)
 IDS_ANY_FD = 2             # valor en «ids»: ningún descriptor (ni para leer) a quien no esté registrado
 
@@ -4873,7 +4874,7 @@ def open_episodes(root: str | None = None) -> dict:
 
 def _kept_id(name: str) -> bool:
     """¿Es de los que siguen en «ids» aunque cambie el backend del gate?"""
-    return name in SEC_MAPS + SEC_OPTIONAL + KEPT_IDS or name.startswith(KEPT_MAPS)
+    return name in SEC_MAPS + SEC_OPTIONAL + KEPT_IDS or name.startswith((KEPT_MAPS, CUSTODY_MAPS))
 
 
 def who_key(tgid: int, role: int, ticks: int) -> bytes:
@@ -5199,13 +5200,18 @@ def make_vacant(occ_fd: int) -> None:
 
 def discard_set(path: str) -> None:
     """Quita un conjunto fijado (los ficheros y el directorio). Solo lo deja el núcleo si está vacante o si quien lo
-    pide es el gate registrado en él; si no, BpfError/OSError (EPERM). Antes, su programa de sysctl deja el cgroup."""
+    pide es el gate registrado en él; si no, BpfError/OSError (EPERM). Antes, su programa de sysctl deja el cgroup.
+    Con algo en custodia fijado en él quedan eso y `occupied`, que lo dice vacante: lo recoge custodybook.carry."""
     from arx.modules import sysctlguard
     sysctlguard.release_pinned(os.path.join(path, SEC_SYSCTL))
     # `occupied`, el último: quien pare a medias deja uno que todavía dice que está vacante, y el gate siguiente acaba
-    for n in sorted(os.listdir(path), key=lambda n: n == "occupied"):
-        os.unlink(os.path.join(path, n))
-    os.rmdir(path)
+    names = os.listdir(path)
+    kept = any(n.startswith(CUSTODY_PIN) for n in names)
+    for n in sorted(names, key=lambda n: n == "occupied"):
+        if not kept or not n.startswith(CUSTODY_PIN) and n != "occupied":
+            os.unlink(os.path.join(path, n))
+    if not kept:
+        os.rmdir(path)
 
 
 def link_program(lfd: int) -> tuple[int, bytes, bytes]:
@@ -6369,9 +6375,26 @@ class SecretGuard:
         if old is not None and old[1] != key:
             map_delete(self.fds["pins"], old[1])
 
+    def _note_custody(self) -> None:
+        """Los mapas de custodia fijados en el conjunto que este gate aún no ha recogido también son suyos."""
+        try:
+            path = getattr(self, "path", None)
+            names = [n for n in os.listdir(path) if n.startswith(CUSTODY_MAPS)] if path else []
+            for n in names:
+                if n not in self.ids:
+                    fd = obj_get(os.path.join(path, n))
+                    try:
+                        self.guard_ids({n: map_info(fd)["id"]})
+                    finally:
+                        os.close(fd)
+        except OSError as e:
+            from arx.modules import vitals
+            vitals.swallowed("bpflsm.SecretGuard._note_custody", e)
+
     def prune_ids(self, keep=()) -> int:
         """Revisión de gatepin (G2): fuera de «ids» todo lo que no es del conjunto ni está en `keep` (lo del backend
         de ahora): los de backends anteriores, de este gate o de otro, no se acumulan hasta llenarlo. Cuántos quitó."""
+        self._note_custody()
         own = {int(v) for k, v in self.ids.items() if _kept_id(k)}
         want = own | {int(x) for x in keep}
         gone = 0

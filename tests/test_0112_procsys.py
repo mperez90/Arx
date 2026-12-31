@@ -216,6 +216,8 @@ class Detached(unittest.TestCase):
         typed |= {(os.path.join("modules", "coldfs.py"), kind) for kind in ("fs", "extra")}
         # una versión de recuperación de ZFS: una instantánea que ya existe, siempre de solo lectura
         typed |= {(os.path.join("modules", "snapkeep.py"), b"zfs")}
+        # las terminales propias de una sala, en su espacio de montajes
+        typed |= {(os.path.join("modules", "custodyroom.py"), b"devpts")}
         bad = []
         for path in glob.glob(os.path.join(SRC, "**", "*.py"), recursive=True):
             rel = os.path.relpath(path, SRC)

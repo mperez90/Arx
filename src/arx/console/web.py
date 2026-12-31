@@ -239,7 +239,24 @@ class Console:
                          **{k: w.get(k) if isinstance(w.get(k), int) and 0 <= w[k] < 10000 else 0
                             for k in ("proposed", "dangerous", "attack")}}
                         for w in _l(cs.get("windows"))[:20] if isinstance(w, dict)],
+            "custody": self._custody(cs.get("custody")),
         }
+
+    @staticmethod
+    def _custody(d) -> dict | None:
+        """0.1.3: what that server has in custody, to be looked at."""
+        if not isinstance(d, dict):
+            return None
+
+        def rows(key: str, text: dict, nums: tuple) -> list[dict]:
+            return [{**{k: _txt(x.get(k), n) for k, n in text.items()},
+                     **{k: x.get(k) if type(x.get(k)) is int and 0 <= x[k] < 1 << 40 else 0 for k in nums},
+                     **({"on": bool(x.get("on"))} if key == "readers" else {})}
+                    for x in _l(d.get(key))[:20] if isinstance(x, dict)]
+        return {"closed": bool(d.get("closed")), "roots": rows("roots", {"path": 200, "by": 32}, ("since",)),
+                "readers": rows("readers", {"unit": 80, "path": 200}, ()),
+                "rooms": rows("rooms", {"id": 12, "account": 32, "path": 200}, ("since", "kib")),
+                "requests": rows("requests", {"id": 12, "by": 32, "what": 300}, ("signs", "left"))}
 
     def incidents(self, aid: str, before: int | None, sev: str | None, kind: str | None) -> dict | None:
         with self.w.lock:

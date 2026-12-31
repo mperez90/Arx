@@ -1393,6 +1393,8 @@ class WhoTouchesTheTreeByItsPath(unittest.TestCase):
         ("modules/gaterelay.py", "Hold.guard_cgroup"): COPY,
         ("modules/guard.py", "_gate_admins_compute"): COPY,
         ("modules/kept.py", "newest_cgroup"): COPY,
+        ("modules/custody.py", "Desk._watched"): WATCH,
+        ("modules/custodyroom.py", "own_cgroup"): NAME,
         ("modules/kbrake.py", "_cg_has_procs"): COPY,
         ("modules/kcover.py", "_units_matching"): COPY,
         ("modules/kguard.py", "<module>"): WATCH,

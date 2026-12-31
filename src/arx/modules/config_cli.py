@@ -516,6 +516,9 @@ def _taken(cur: dict, new: dict) -> tuple[bool, str]:
         if r is None:
             return False, tr("Arx's gate stopped answering before taking the change: nothing was changed. Fix it and "
                              "repeat the command:  {cmd}", cmd=accounts.gate_fix())
+        if r.get("custody"):           # hay ficheros en custodia: faltan las dos firmas, y ya se pidieron
+            from arx.modules import custody
+            return False, custody.hold_text(r["custody"])
         return False, tr("Arx's gate did not take the change ({why}): nothing was changed", why=r.get("why") or "?")
     return True, ""
 
