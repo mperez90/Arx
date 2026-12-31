@@ -1095,7 +1095,7 @@ class WhatTheRelayCgroupGets(unittest.TestCase):
         with mock.patch.object(selfprotect, "_main_pid", lambda u, now=None: None), \
                 mock.patch.object(selfprotect, "_exe", lambda pid: "/usr/lib/systemd/systemd"), \
                 mock.patch.object(selfprotect, "_exe_ident", lambda pid, exe: None):
-            got = [e for e in k.poll() if e["action"] == "self_denied"]
+            got = [e for e in k.poll() if e["action"] in ("self_denied", selfprotect.USUAL_ACTION)]
         return got[0]
 
     def test_on_its_cgroup_it_is_the_cgroup(self):

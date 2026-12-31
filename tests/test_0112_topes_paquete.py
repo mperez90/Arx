@@ -55,7 +55,7 @@ class TheVouchedTransactionOfThePackage(unittest.TestCase):
                 mock.patch.object(selfprotect, "_tries_full", lambda s: []), \
                 mock.patch.object(selfprotect, "_exe", lambda pid: "/usr/lib/systemd/systemd"):
             k.sec.tries = [self.limit_denial(sender)]
-            return [e for e in k.poll() if e.get("action") == "self_denied"]
+            return [e for e in k.poll() if e.get("action") in ("self_denied", selfprotect.USUAL_ACTION)]
 
     def test_the_gate_that_vouches_notes_the_manager_in_its_set(self):
         k = self.keeper()

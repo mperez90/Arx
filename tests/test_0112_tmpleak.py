@@ -952,6 +952,22 @@ class CountersThatCannotBeSaved(_AccountsGate):
         self.assertIn("vuelven a guardarse", out.getvalue())
         self.assertEqual(selfprotect.gate_health_findings(self.ask({"op": "status"})), [])
 
+    def test_what_only_waits_for_the_tpm_is_said_after_a_while(self):
+        from arx import tpmseal
+        self.start()
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.k._auth_unsaved(tpmseal.SealUnavailable("the TPM is not answering now"))
+        self.assertEqual(selfprotect.gate_health_findings(self.ask({"op": "status"})), [])
+        self.assertEqual(len(self.marks()), 2)                 # la marca, desde el primer momento
+        self.k._unsaved_mono -= selfprotect.TPM_START_S
+        f = selfprotect.gate_health_findings(self.ask({"op": "status"}))
+        self.assertEqual([(x["kind"], x["sev"]) for x in f], [("self_state_unsaved", "high")])
+        self.assertIn("arx doctor", f[0]["why"])
+        # un gate que no dice cuánto lleva, y otra causa: como siempre
+        u = {"since": 1.0, "why": "SealUnavailable"}
+        self.assertEqual(len(selfprotect.gate_health_findings({"auth_unsaved": u})), 1)
+        self.assertEqual(len(selfprotect.gate_health_findings({"auth_unsaved": {**u, "why": "EPERM", "held": 1}})), 1)
+
     def test_in_the_rest_of_a_shutdown_it_is_not_an_episode(self):
         self.start()
         with mock.patch.object(config, "disk_resting", lambda: True), contextlib.redirect_stdout(io.StringIO()):

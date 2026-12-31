@@ -543,6 +543,67 @@ class ComingFromAnotherVersion(_Base):
         self.assertIn("learn --seal", f[0]["why"])
 
 
+class ComingBackFromAPermittedDowngrade(_Base):
+    """Lo que escribió la versión anterior, instalada con permiso: se repone lo de antes y se dice una vez, junto."""
+
+    def setUp(self):
+        super().setUp()
+        self.seeded()
+        self.other = config.state_dir() / "exfil.json"
+        config.write_json(self.other, {"hosts": {"a": 1}})
+        config.flush_overlays()
+        stateseal.findings()
+        self.left = {"what": "downgrade", "to": "0.1.1.1", "by": "ana"}
+        self.kept = {p: p.read_bytes() for p in (self.base, self.other)}
+        self.by_hand(self.base, self.a_baseline(("tcp 22 all", "tcp 80 all")))
+        self.by_hand(self.other, {"hosts": {}})
+
+    def back(self, ret=True):
+        self.restart_guard()
+        self.gate.restart()
+        k = self.gate.k
+        k._return_left = lambda: self.left if ret else {}
+        k._return_for = lambda pid: {"to": "0.1.1.1", "by": "ana"} if ret else None
+        config.read_json(self.base)
+        config.read_json(self.other)
+        config.flush_overlays()
+
+    def as_before(self):
+        return {p: json.loads(p.read_bytes()) for p in self.kept} == {p: json.loads(b) for p, b in self.kept.items()}
+
+    def test_it_is_said_once_with_the_files_and_what_was_there_is_back(self):
+        self.back()
+        (f,) = stateseal.findings()
+        self.assertEqual((f["kind"], f["sev"], f["item"]), ("self_state_signed", "info", "returned"))
+        for word in ("0.1.1.1", "ana", "baseline.json", "exfil.json"):
+            self.assertIn(word, f["detail"])
+        self.assertTrue(self.as_before())
+        self.assertTrue(stateseal.came_back())
+        self.assertEqual(stateseal.findings(), [])
+
+    def test_without_the_permit_each_one_is_critical(self):
+        self.back(ret=False)
+        self.assertEqual([(f["kind"], f["sev"]) for f in stateseal.findings()], [("self_tamper", "crit")] * 2)
+        self.assertTrue(self.as_before())
+        self.assertFalse(stateseal.came_back())
+
+    def test_what_changes_afterwards_is_critical(self):
+        self.back()
+        stateseal.findings()
+        self.by_hand(self.base, self.a_baseline(("tcp 4444 all",)))
+        config.read_json(self.base)
+        config.flush_overlays()
+        config.flush_overlays()
+        self.assertEqual([f["kind"] for f in self.crit()], ["self_tamper"])
+        self.assertTrue(self.as_before())
+
+    def test_nothing_written_by_it_nothing_said(self):
+        for path, raw in self.kept.items():
+            path.write_bytes(raw)
+        self.back()
+        self.assertEqual(stateseal.findings(), [])
+
+
 class WhatIsWorkedOutAgain(_Base):
     """Lo que Arx guarda para no calcularlo dos veces: si no casa, fuera y a calcularlo; nada se repone."""
 

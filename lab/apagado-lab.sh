@@ -1031,7 +1031,7 @@ gate_again() { local g; g=$(gate_pid); [ -n "$g" ] && [ "$g" != 0 ] && [ "$g" !=
 check "E2b: /var/lib/arx borrado: el gate vuelve a arrancar (antes, pid $G2)" within 90 gate_again
 sleep 5
 vsh "dd if=/proc/\$(systemctl show -p MainPID --value arx-gate)/mem of=/dev/null bs=1 count=1 2>/dev/null; true"
-gate_writes() { v systemctl is-active -q arx-gate && vsh "grep -q '\"self_denied\"' /var/lib/arx/gate_events.jsonl"; }
+gate_writes() { v systemctl is-active -q arx-gate && vsh "grep -qE '\"self_(denied|usual)\"' /var/lib/arx/gate_events.jsonl"; }
 check "E2b: y lo que anota el gate llega al directorio vuelto a crear" within 60 gate_writes
 vsh "mv /srv/arxlab/arxlib.img.away /srv/arxlab/arxlib.img && \
   sed -i 's#^/srv/arxlab/arxlib.img /var/lib/arx ext4 loop,nofail 0 0#/srv/arxlab/arxlib.img /var/lib/arx ext4 loop 0 0#' /etc/fstab"
@@ -1112,7 +1112,7 @@ latecancel() {   # $1: d9 | d10 | d10n | d11 | d12; $2: hasta qué destino se es
   limactl shell "$VM" sudo tee "/var/lib/arxlab-$1.sh" >/dev/null <<SH
 #!/bin/sh
 count() { n=\$(grep -c "\$1" /var/lib/arx/gate_events.jsonl 2>/dev/null); echo "\${n:-0}"; }   # una sola cifra, también 0
-denied() { count '"self_denied"'; }
+denied() { count '"self_\(denied\|usual\)"'; }
 rootside() { mkdir -p /mnt/arxlab-root && mount --bind / /mnt/arxlab-root && \
   { find /mnt/arxlab-root/var/lib/arx -newer /var/lib/arxlab-$1.start -printf '%TT %p\\n' >> /var/lib/arxlab-$1.root; \
     find /mnt/arxlab-root/var/lib/arx -newer /var/lib/arxlab-$1.start | wc -l; umount /mnt/arxlab-root; }; }

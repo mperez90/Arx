@@ -4886,6 +4886,8 @@ ES = {
         '▸ gate: los contadores de códigos usados y los fallos vuelven a guardarse',
     "⚠ gate: the gate before could not save the counters of used codes and keys; this one refuses the codes of the window in progress, makes remote channels and those with failed attempts wait and asks each security key for the account's code the first time it is used":
         '⚠ gate: el gate anterior no pudo guardar los contadores de códigos usados ni de las llaves; este rechaza los códigos de la ventana en curso, hace esperar a los canales remotos y a los que tienen intentos fallidos, y pide a cada llave de seguridad el código de la cuenta la primera vez que se use',
+    "the TPM does not answer: see it in arx doctor. Meanwhile, if the gate restarts it refuses the codes of the window in progress (the next code works)":
+        "el TPM no contesta: míralo en arx doctor. Mientras, si el gate se reinicia rechaza los códigos de la ventana en curso (el código siguiente vale)",
     "Arx's gate could not save the counters of used codes and the failed attempts ({why}) since {at}: they hold in its memory, but a restart of the gate would forget them":
         'el gate de Arx no puede guardar los contadores de códigos usados ni los intentos fallidos ({why}) desde {at}: siguen valiendo en su memoria, pero un reinicio del gate los olvidaría',
     'free space where Arx keeps its state (/var/lib/arx). Meanwhile, if the gate restarts it refuses the codes of the window in progress (the next code works)':
@@ -18667,6 +18669,8 @@ ES = {
     "kept by Arx's gate": "la guarda el gate de Arx",
     "the bot token is kept by Arx's gate, which is not giving it now":
         "el token del bot lo guarda el gate de Arx, que ahora no lo entrega",
+    "Arx {to}, installed with {by}'s permit, wrote its own version of {n} files of Arx's state: this Arx keeps the ones from before ({files})":
+        'Arx {to}, instalado con el permiso de {by}, escribió su propia versión de {n} ficheros del estado de Arx: este Arx conserva los de antes ({files})',
     'Arx sealed what it learned and accepted as it is now ({n} files): from now on a change made without an Arx account is not used, and it is said':
         'Arx selló lo que aprendió y aceptó tal como está ahora ({n} ficheros): desde ahora, un cambio hecho sin una cuenta de Arx no se usa, y se dice',
     '{file} was changed without an Arx account ({what}): Arx did not use it and already put back the last good one':

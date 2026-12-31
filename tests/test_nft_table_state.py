@@ -681,6 +681,18 @@ class When(Tables):
         self.assertEqual(tablestate.findings(), [])
         self.assertEqual(tablestate._state()["tag"], tablestate._tag())
 
+    def test_after_a_permitted_return_the_table_is_the_one_the_older_version_wrote(self):
+        """El estado sellado dice que la tabla era de esta versión, y quien la escribió la última fue la anterior."""
+        for back in (True, False):
+            with self.subTest(back=back):
+                self.whole()
+                tablestate._known[0] = None
+                self.do("insert rule inet arx output meta mark 0x1 accept")
+                with mock.patch.object(tablestate.stateseal, "came_back", lambda back=back: back):
+                    said = self.put()
+                self.assertEqual(said is None, back)
+                tablestate.findings()
+
     def test_the_rules_of_another_version_that_cannot_be_changed_are_told_as_any_other(self):
         self.do("add rule inet arx forward ip saddr @block_ipv4 counter drop")
         load = nftrules._load

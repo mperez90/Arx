@@ -535,7 +535,7 @@ fi
 # el prerm empezó (el gate ya fuera), terminado aunque se cortara a mitad
 if [ "$1" = "upgrade" ] && [ -n "$2" ] && [ -d /run/systemd/system ] && \
    dpkg --compare-versions "$2" lt "@ARX_DEB_VERSION@" 2>/dev/null; then
-  arx_finish_downgrade || true
+  arx_finish_downgrade "$2" || true
 fi
 # 0.1.2: el Arx que se paró para la actualización, otra vez en marcha (los drop-ins de la autoprotección no se quitan)
 if [ "$1" = "abort-upgrade" ] && [ -f /run/arx/package-upgrade-active ] && [ -d /run/systemd/system ]; then

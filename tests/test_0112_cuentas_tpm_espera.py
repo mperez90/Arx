@@ -116,6 +116,22 @@ class TheGateWaitingForTheTPM(_Waiting):
         self.k._recheck_auth()                           # en la vuelta siguiente, sin esperar
         self.assertEqual(self.k.auth_seal, "ok")
 
+    def test_a_permitted_return_counts_the_same_when_the_tpm_answers_later(self):
+        self.start()
+        self.k._reseal = {"what": "downgrade", "at": time.time(), "program": selfprotect._program_id(),
+                          "left": {"what": "downgrade", "to": "0.1.1.1", "by": "mperez"}}
+        self.assertTrue(self.k._persist_auth())
+        self.k.close()
+        T._keys.clear()
+        self.net.down = True
+        self.start()
+        self.assertEqual(self.k.auth_seal, "unavailable")
+        self.assertEqual(self.k._return_left(), {})              # sin comprobar no cuenta
+        self._back()
+        self.assertEqual(self.k.auth_seal, "ok")
+        self.assertEqual(self.k._return_left().get("to"), "0.1.1.1")
+        self.assertEqual(((self.k.sealed.get("returned") or {}).get("left") or {}).get("by"), "mperez")
+
     def test_meanwhile_the_disk_counts_only_for_what_does_not_loosen(self):
         disk = config.load_config_disk()
         self._restart_silent()
@@ -279,10 +295,14 @@ class TheGateWaitingForTheTPM(_Waiting):
 
     def test_what_an_account_vouched_for_meanwhile_stays(self):
         self._restart_silent()
-        vouched = {**self.k.files["config"], "note": "vouched"}
-        self.k.files["config"] = vouched
+        vouched = {**json.loads(config.config_path().read_text()), "gate": {"mode": "observe"}}
+        config.config_path().write_text(json.dumps(vouched))
+        g = {"account": "ana", "perm": "configure", "op": "gate-observe", "full": True}
+        with mock.patch.object(self.k, "_grant", lambda token, pid: g):
+            self.assertTrue(self.k._wrote({"file": "config", "grant": "t", "content": vouched}, 4242)["ok"])
         self._back()
         self.assertEqual(self.k.files["config"], vouched)
+        self.assertEqual(self._said("self_state_tampered"), [])
 
     def test_what_only_hardens_since_the_seal_is_taken_from_the_disk(self):
         self.start()

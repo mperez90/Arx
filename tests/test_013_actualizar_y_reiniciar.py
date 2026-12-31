@@ -471,7 +471,7 @@ class LoQueSeNegoYYaNoEsta(unittest.TestCase):
         got = SimpleNamespace(attempts=lambda: [{"n": 2, "uid": 0, "comm": "x", **tried}], anchors=lambda: {},
                               tpm_strict=True, lost=0, seen={})
         self.k.sg, self.k.sec = (got, None) if where == "sg" else (None, got)
-        events = [e for e in self.k.poll() if e["action"] == "self_denied"]
+        events = [e for e in self.k.poll() if e["action"] in ("self_denied", selfprotect.USUAL_ACTION)]
         return [f["sev"] for f in selfprotect.findings(events)]
 
     def test_los_topes_de_una_unidad_que_ya_se_fue(self):

@@ -222,6 +222,21 @@ class SystemdThawingTheSliceIsNotAnAttack(unittest.TestCase):
                 self.assertEqual(selfprotect._thaw_noted({**a, "sender": 77}), {})
                 self.assertEqual(selfprotect._thaw_noted({**a, "sig": 9}), {})
 
+    def test_what_is_known_to_be_usual_has_an_action_of_its_own(self):
+        base = {"at": 1797781388.0, "action": "self_denied", "sender": 1, "comm": "systemd", "uid": 0, "sig": 254, "n": 1,
+                "target": self.ino + 99999}
+        for more in ({"thaw": "arx.slice"}, {"relay_cg": True}, {"limit": "pids.max"}, {"shutdown": True}):
+            with self.subTest(more):
+                ev = selfprotect._usual_named({**base, **more})
+                self.assertEqual(ev["action"], selfprotect.USUAL_ACTION)
+                self.assertEqual([f["sev"] for f in selfprotect.findings([ev])], ["info"])
+                self.assertEqual(selfprotect.findings([ev]), selfprotect.findings([{**base, **more}]))
+                other = {**base, **more, "sender": 77}        # from anyone else, it is what it was
+                self.assertEqual(selfprotect._usual_named(other), other)
+        self.assertEqual(selfprotect._usual_named(base), base)
+        self.assertEqual(selfprotect._usual_named({**base, "sender": 80, "watch_state": True})["action"],
+                         selfprotect.USUAL_ACTION)
+
     def test_the_one_where_the_version_before_lived_too(self):
         own = os.path.join(self.d, "arx.slice")
         os.makedirs(own)

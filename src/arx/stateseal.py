@@ -83,7 +83,7 @@ class Unreadable(OSError):
 _lock = threading.RLock()
 _starting = threading.RLock()   # uno cada vez compara el disco con el manifiesto (_sync); se toma antes que LOCK
 _st: dict = {"mode": None, "at": -1e18, "since": None, "cli": None, "grant": None, "spent": set(),
-             "removing": False}
+             "removing": False, "compared": False}
 _mem: dict = {}       # nombre → {"sha": huella o None (no existe), "v": versión del gate}
 _done: dict = {}      # nombre → huella ya en el disco, por confirmar
 _staged: dict = {}    # ruta → (bytes, firma del fichero al dejarlo en memoria, desde cuándo)
@@ -93,6 +93,7 @@ _base: dict = {}      # ruta (lo que se pliega, MERGES) → lo que había en el 
 _blind: dict = {}     # nombre → desde cuándo no se deja leer
 _waited: dict = {}    # nombre → (huella por juzgar, desde cuándo falta el cerrojo)
 _said: list = []      # hallazgos para el barrido siguiente
+_back: dict = {}      # al volver de una bajada con permiso: {"to", "by", "files"}, lo que se compara en ese arranque
 _spare: list = [None]  # un descriptor guardado: con todos gastados, el que se cede para leer lo que decide
 _spare_lock = threading.Lock()
 _seen: dict = {}      # (una orden) ruta → huella de lo que leyó
@@ -299,6 +300,25 @@ def _start(r: dict) -> bool:
     seed: dict = {}
     raws: dict = {}
     settle: dict = {}
+    back = r.get("returned")
+    if isinstance(back, dict) and not _st["compared"]:      # solo en la primera comparación de este proceso
+        _back.update(to=str(back.get("to")), by=str(back.get("by")), files=[])
+    try:
+        return _compare(files, pending, seed, raws, settle)
+    finally:
+        if _back.get("files"):
+            _said.append(_returned_finding(_back["to"], _back["by"], _back["files"]))
+        if _back:
+            _back["files"] = None
+        _st["compared"] = True
+
+
+def came_back() -> bool:
+    """¿Este guardián arrancó a la vuelta de una versión anterior instalada con permiso?"""
+    return bool(_back)
+
+
+def _compare(files: dict, pending: dict, seed: dict, raws: dict, settle: dict) -> bool:
     for name in sorted(names()):
         path = config.state_dir() / name
         e = files.get(name)
@@ -410,6 +430,14 @@ def _signed_finding(which: list, lost: bool) -> dict:
             "detail": tr("Arx sealed what it learned and accepted as it is now ({n} files): from now on a change made "
                          "without an Arx account is not used, and it is said", n=len(which)),
             "fp_key": "self_state_signed|manifest"}
+
+
+def _returned_finding(to: str, by: str, which: list) -> dict:
+    return {"sev": "info", "kind": "self_state_signed", "item": "returned",
+            "detail": tr("Arx {to}, installed with {by}'s permit, wrote its own version of {n} files of Arx's state: "
+                         "this Arx keeps the ones from before ({files})", to=to, by=by, n=len(which),
+                         files=", ".join(sorted(which))),
+            "fp_key": f"self_state_signed|returned|{to}"}
 
 
 def read(path) -> bytes | object | None:
@@ -660,7 +688,10 @@ def _put_back(name: str, path: Path, raw, d, at_start: bool, pending, locked: bo
         _bad.pop(name, None)
     else:
         _bad[name] = (d, good)
-    _said.append(_tamper_finding(name, path, good, raw, restored, want is None, at_start))
+    if at_start and restored and _back.get("files") is not None:
+        _back["files"].append(name)     # lo escribió la versión anterior, y ya está puesto lo de antes: se dice junto
+    else:
+        _said.append(_tamper_finding(name, path, good, raw, restored, want is None, at_start))
     return DEFAULT if good is None else good
 
 
@@ -1417,11 +1448,13 @@ def hardens(name: str, new) -> bool:
 
 def _reset_for_tests() -> None:
     with _lock:
-        _st.update(mode=None, at=-1e18, since=None, cli=None, grant=None, spent=set(), removing=False)
+        _st.update(mode=None, at=-1e18, since=None, cli=None, grant=None, spent=set(), removing=False,
+                   compared=False)
         _hold[0] = None
         for d in (_mem, _done, _staged, _bad, _seen, _going, _base, _blind, _waited):
             d.clear()
         _said.clear()
+        _back.clear()
     with _spare_lock:
         if _spare[0] is not None:
             os.close(_spare[0])

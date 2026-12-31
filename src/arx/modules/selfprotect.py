@@ -537,6 +537,7 @@ SEALED_GOOD = ("ok", "plain", "unsealed")   # un estado del gate que se puede cr
 KEYS_LOOSE = ("lc", "witnesses", "pause")   # gatesign: lo del estado de las llaves que afloja (solo si se comprueba)
 LOOSE_OVER = {"apart": {"over": True}}       # sin un estado que se pueda comprobar, lo que el gate mira sin parar ya acabó
 NO_REFERENCE = ("forged", "gone", "previous", "reinstalled")   # W5: sin referencia: del disco, solo lo que no afloja
+STRICT_SAID_MAX = 256      # anuncios que se guardan por fichero mientras el estado no se puede comprobar
 STRICT_AT_START = NO_REFERENCE + ("unavailable",)   # al arrancar, del disco solo lo que no afloja
 STATE_SEALED_KIND = "gate_state_sealed"      # W5: en el registro encadenado, el primer sellado del estado del gate
 
@@ -8087,7 +8088,9 @@ class Keeper:
             pass
         except OSError:
             return
-        names = sorted({n for p in prints for n in p} & set(self.accts.get("accounts") or {}))
+        names = {n for p in prints for n in p} & set(self.accts.get("accounts") or {})
+        # las que el gate devolvió a secrets.json para la versión anterior, con permiso, y siguen valiendo ahí
+        names = sorted(names - (set(self._return_left().get("totp") or []) & set(self.accts.get("secrets") or {})))
         if not names:
             return
         ev = {"at": time.time(), "action": "self_secrets_missing", "file": TOTP_FILE, "accounts": names[:12]}
@@ -12935,13 +12938,13 @@ class Keeper:
                 if a["sig"] in secretreads.MARKS:
                     tried.append(a)
                     continue
-                out.append({"at": time.time(), "action": "self_denied", "sender": a["sender"],
+                out.append(_usual_named({"at": time.time(), "action": "self_denied", "sender": a["sender"],
                             "comm": a.get("comm") or _comm(a["sender"]), "exe": _exe(a["sender"]), "uid": a.get("uid"),
                             "sig": a["sig"], "n": a["n"], "target": a["target"], **_more(a),
                             **({"limit": limit} if limit else _thaw_noted(a)),
                             **({"soft": True} if a["sig"] == bpflsm_dev_mark() and soft else {}),
                             **({"shutdown": True} if a["sender"] == 1 and a["sig"] == bpflsm.CG_MARK
-                               and self._in_shutdown() else {}), **_procguard_extra(self.sg, a)})
+                               and self._in_shutdown() else {}), **_procguard_extra(self.sg, a)}))
             out += _tries_full(self.sg)
         if (cg := _sysctl_guard(self)) is not None:      # los de antes de tener conjunto
             out += [{"at": time.time(), "action": "self_denied", "sender": a["sender"],
@@ -13004,14 +13007,14 @@ class Keeper:
                 if a["sig"] == coreguard.CORE_MARK and not self._core_told(a, guard):
                     continue
                 exe = _exe(a["sender"])
-                out.append({"at": time.time(), "action": "self_denied", "sender": a["sender"],
+                out.append(_usual_named({"at": time.time(), "action": "self_denied", "sender": a["sender"],
                             "comm": a.get("comm") or _comm(a["sender"]), "exe": exe, "uid": a.get("uid"),
                             "sig": a["sig"], "n": a["n"], "target": a["target"], **_more(a),
                             **({"limit": limit} if limit else _thaw_noted(a)),
                             **({"watch_state": True} if self._watch_kept(a) else {}),
                             **({"relay_cg": True} if a.get("relay_cg") else {}),
                             **({"exe_id": _exe_ident(a["sender"], exe)} if a["sig"] == bpflsm.SECRET_MARK else {}),
-                            **({**_whose_login(a["sender"]), **coreguard.known(a)} if a["sig"] == coreguard.CORE_MARK else {})})
+                            **({**_whose_login(a["sender"]), **coreguard.known(a)} if a["sig"] == coreguard.CORE_MARK else {})}))
             self._core_seen = self.mg is not None
             out += _tries_full(self.sec)
         out += self._who_tried(tried)
@@ -14224,16 +14227,7 @@ class Keeper:
             for k in SEALED_PARTS:
                 if isinstance(d.get(k), dict):
                     self.sealed[k] = d.get(k)
-            if d.get("reseal") and _reseal_valid(d.get("reseal")):
-                self.sealed["reseal"] = d.get("reseal")
-                if isinstance(d["reseal"].get("left"), dict):
-                    # punto 4: la vuelta con permiso se dice hasta que el guardián la ve, aunque el gate vuelva a arrancar
-                    # antes (la marca se gasta al sellar)
-                    epoch, seen = self._seen_now()
-                    self.sealed["returned"] = {**d["reseal"], "until": [epoch, round(seen + RETURNED_TTL_S, 3)]}
-            elif self._return_alive(d.get("returned")):
-                self.sealed["returned"] = d.get("returned")
-            elif d.get("reseal"):
+            if not self._take_reseal(d) and d.get("reseal"):
                 # Y3: el permiso se consultó, pero el programa instalado es el mismo: no hubo otra versión. La marca no
                 # vale (se compara con lo sellado, como siempre), se quita y se dice
                 self._reseal_dropped = True
@@ -14721,8 +14715,48 @@ class Keeper:
         for k in SEALED_PARTS:
             if isinstance(mark.get(k), dict):
                 self.sealed[k] = mark[k]
-        if mark.get("reseal") and _reseal_valid(mark["reseal"]):
-            self.sealed["reseal"] = mark["reseal"]
+        self._take_reseal(mark)
+
+    def _take_reseal(self, d: dict) -> bool:
+        """La marca de «tomar el disco al arrancar» de un estado comprobado, y la vuelta con permiso que cuenta. La misma
+        regla al arrancar, con la marca que explica un disco atrasado y cuando el TPM contesta más tarde."""
+        if d.get("reseal") and _reseal_valid(d["reseal"]):
+            self.sealed["reseal"] = d["reseal"]
+            if isinstance(d["reseal"].get("left"), dict):
+                # la vuelta con permiso se dice hasta que el guardián la ve, aunque el gate vuelva a arrancar antes (la
+                # marca se gasta al sellar)
+                epoch, seen = self._seen_now()
+                self.sealed["returned"] = {**d["reseal"], "until": [epoch, round(seen + RETURNED_TTL_S, 3)]}
+        elif self._return_alive(d.get("returned")):
+            self.sealed["returned"] = d["returned"]
+        else:
+            return False
+        ret = self.sealed.get("returned")
+        # aparte de «returned», que se quita al decir la vuelta: quien compara el estado puede preguntar después
+        self._returned_from = ret if isinstance(ret, dict) and not ret.get("compared") else None
+        return True
+
+    def _return_left(self) -> dict:
+        """Lo que se selló al irse por la bajada con permiso de la que se vuelve, mientras cuente; si no, {}."""
+        ret = getattr(self, "_returned_from", None)
+        left = ret.get("left") if isinstance(ret, dict) and self._return_alive(ret) else None
+        return left if isinstance(left, dict) and left.get("what") == "downgrade" else {}
+
+    def _return_for(self, pid: int) -> dict | None:
+        """La vuelta de una bajada con permiso, para el guardián que compara el estado al volver: solo el primero."""
+        left, born = self._return_left(), _start_time(pid)
+        if not left or born is None:
+            return None
+        with self.state_lock:
+            ret = self._returned_from
+            if not isinstance(ret, dict):
+                return None
+            if ret.get("compared") is None:
+                ret["compared"] = [pid, born]
+                self._persist_auth()        # con otro arranque del gate, tampoco otro guardián
+            if ret["compared"] != [pid, born]:
+                return None
+        return {"to": str(left.get("to") or "?")[:64], "by": str(left.get("by") or "?")[:64]}
 
     def _after_waiting(self, verdict: str, d: dict, now: float) -> None:
         """El estado que no se pudo comprobar al arrancar ya se comprobó y es bueno: lo que se tomó del disco sin aflojar
@@ -14737,27 +14771,41 @@ class Keeper:
                     sealed[k] = d.get(k)
             if getattr(self, "manifest", None) is None:
                 self.manifest = _manifest_of(sealed.get("manifest"))
-            if d.get("reseal") and _reseal_valid(d.get("reseal")):
-                sealed["reseal"] = d.get("reseal")
+            self._take_reseal(d)
             photos = {} if sealed.get("reseal") else (sealed.get("photos") or {})
             held, self._strict_files = dict(getattr(self, "_strict_files", None) or {}), {}
             out = []
-            for key, strict in held.items():
-                if self.files.get(key) != strict:
-                    continue
+            calls, self._strict_said = getattr(self, "_strict_said", None) or {}, {}
+            late = self._relay_alive()
+            for key in held:
                 try:
                     cur = read_watched(key)
                 except Exception:  # noqa: BLE001
                     cur = None
-                if key in photos and cur != photos[key] and not (not _unreadable(cur)
-                                                                 and self._hardens_from(key, photos[key], cur)):
-                    self.files[key] = photos[key]
-                    if not _unreadable(cur):
-                        self.watch[key] = {"sig": None, "since": 0.0, "told": _cur_digest(cur)}
-                        what = config_suspicious(photos.get(key), cur) if key == "config" else \
-                            _remote_differ(photos.get(key), cur) if key == "remote" else []
-                        out.append({"at": now, "action": "self_state_tampered", "file": key,
-                                    "what": [str(x)[:60] for x in what[:12]], "by": None, "while_stopped": True})
+                said = calls.get(key) or []
+                # lo avalado: lo sellado y, encima, lo que se anunció mientras tanto con su pase, en su orden. Lo
+                # provisional no cuenta: de él no queda nada
+                if key in photos:
+                    good = photos[key]
+                    for one in said:
+                        good = self._on_top(key, good, one)[0]
+                else:
+                    good = self._strict_disk.get(key) if said else cur
+                if cur != good and not (not _unreadable(cur) and self._hardens_from(key, good, cur)):
+                    self.files[key] = UNKNOWN if _unreadable(good) else good
+                    if _unreadable(cur):
+                        continue
+                    if said or late:
+                        # una orden puede estar a medias (su fichero y su anuncio no llegan a la vez): si no cuadran en
+                        # START_GRACE_S, el aviso lo da el vigilante
+                        self.watch[key] = {"sig": None, "since": time.monotonic(), "told": None,
+                                           "grace": START_GRACE_S, **({} if said else {"stopped": True})}
+                        continue
+                    self.watch[key] = {"sig": None, "since": 0.0, "told": _cur_digest(cur)}
+                    what = config_suspicious(good, cur) if key == "config" else \
+                        _remote_differ(good, cur) if key == "remote" else []
+                    out.append({"at": now, "action": "self_state_tampered", "file": key,
+                                "what": [str(x)[:60] for x in what[:12]], "by": None, "while_stopped": True})
                     continue
                 self.files[key] = UNKNOWN if _unreadable(cur) else cur
                 self.watch[key] = {"sig": None, "since": 0.0, "told": None}
@@ -14941,6 +14989,7 @@ class Keeper:
         if getattr(self, "auth_unsaved", None) is None:
             code = _errno.errorcode.get(getattr(err, "errno", None) or 0) or type(err).__name__
             self.auth_unsaved = {"since": time.time(), "why": code}
+            self._unsaved_mono = time.monotonic()
             print(tr("⚠ gate: the counters of used codes and the failures could not be saved ({e}); if it restarted "
                      "now it would refuse the codes of the window in progress", e=code), flush=True)
             # U5 (rev-integra3): solo de verdad una primera vez (el contador aún no existe y este gate no ha leído ni
@@ -15039,7 +15088,8 @@ class Keeper:
         from arx.modules import turns
         out: dict = {"threads": turns.status()}
         if getattr(self, "auth_unsaved", None) is not None:
-            out["auth_unsaved"] = dict(self.auth_unsaved)
+            out["auth_unsaved"] = {**self.auth_unsaved,
+                                   "held": round(time.monotonic() - getattr(self, "_unsaved_mono", -1e9), 1)}
         closed = getattr(self, "auth_closed", None)
         if closed is not None and 0 <= time.time() - float(closed.get("at") or 0) < AUTH_CLOSED_TOLD_S:
             out["auth_closed"] = dict(closed)
@@ -15708,38 +15758,61 @@ class Keeper:
             if not isinstance(req.get("sha256"), str) or req["sha256"] != _raw_sha(raw):
                 return {"ok": False, "why": "changed"}
             cur = _project_raw(key, raw)
-        ok, held = True, None
-        if service and key == "config":
-            # K4: el guardián no gobierna la configuración: de lo que anuncia solo se adopta lo que no pide cuenta (lo que
-            # endurece y la contabilidad); un cambio a mano que viaje con su escritura sigue sin adoptarse
-            held = [k for k in config_suspicious(self.files.get("config"), cur)
-                    if not _channel_keeps(g, k, self.files.get("config"), cur)]
-            ok = not held
-        elif service and key == "remote":
-            ok = cur == self.files.get("remote") or _remote_hardens(self.files.get("remote"), cur)
-        extra = {}
-        if not service and key == "config":
-            # verificación S5/C7: el pase vale para lo que nombra su acción (la suborden y sus claves exactas; en una
-            # lista, lo avalado ± lo que la orden dijo que cambia). La firma de «config set lang» no atestigua
-            # channels.loosen = code
-            extra = config_outside_extra(g["op"], self.files.get("config"), cur, req.get("change"))
-            held = sorted(extra)
-            ok = not held
-        if not ok and held and key == "config" and isinstance(self.files.get(key), dict) and \
-                not _unknown(self.files.get(key)):
-            # cada clave sola: lo que el pase cubre y lo que endurece se toman; lo que no, se queda como estaba
-            self.files[key] = with_vouched(self.files[key], cur, held)
+        said = {"cur": cur, "service": bool(service), "g": dict(g) if g else None, "change": req.get("change")}
+        now_good, ok, held, extra = self._on_top(key, self.files.get(key), said)
+        if ok or now_good is not self.files.get(key):
+            self.files[key] = now_good
+        reply = (ok, held, extra)
+        if key in (getattr(self, "_strict_files", None) or {}):
+            reply = self._said_waiting(key, said)
         if ok:
-            self.files[key] = cur
             w.update(sig=(sig,) if sig is not None else None, since=0.0, told=None)
             _announced(w)
             if key in SERVICE_ONLY and isinstance(cur, dict):   # la huella anunciada antes, ya usada: no vale más
                 ((getattr(self, "expect", None) or {}).get(key) or {}).pop(cur.get("sha256"), None)
                 self._service_file_adopted(key, cur)
         # lo que se quedó fuera (cada clave sola: lo demás se tomó), para que la orden lo diga
+        ok, held, extra = reply
         return {"ok": ok, **({} if ok else {"why": "grant", **({"held": list(held)[:32]} if held else {}),
                                             **({"extra": {k: v[:8] for k, v in list(extra.items())[:16] if v}}
                                                if any(extra.values()) else {})})}
+
+    def _on_top(self, key: str, base, said: dict) -> tuple:
+        """Lo que queda avalado al poner sobre `base` lo que anunció una orden o el guardián: (lo que queda, si se tomó
+        entero, lo que se quedó fuera, lo que sobra de cada clave)."""
+        cur, g = said["cur"], said["g"]
+        ok, held, extra = True, None, {}
+        if said["service"] and key == "config":
+            # K4: el guardián no gobierna la configuración: de lo que anuncia solo se adopta lo que no pide cuenta (lo que
+            # endurece y la contabilidad); un cambio a mano que viaje con su escritura sigue sin adoptarse
+            held = [k for k in config_suspicious(base, cur) if not _channel_keeps(g, k, base, cur)]
+            ok = not held
+        elif said["service"] and key == "remote":
+            ok = cur == base or _remote_hardens(base, cur)
+        if not said["service"] and key == "config":
+            # verificación S5/C7: el pase vale para lo que nombra su acción (la suborden y sus claves exactas; en una
+            # lista, lo avalado ± lo que la orden dijo que cambia). La firma de «config set lang» no atestigua
+            # channels.loosen = code
+            extra = config_outside_extra(g["op"], base, cur, said["change"])
+            held = sorted(extra)
+            ok = not held
+        if ok:
+            return cur, True, held, extra
+        if held and key == "config" and isinstance(base, dict) and not _unknown(base):
+            # cada clave sola: lo que el pase cubre y lo que endurece se toman; lo que no, se queda como estaba
+            return with_vouched(base, cur, held), False, held, extra
+        return base, False, held, extra
+
+    def _said_waiting(self, key: str, said: dict) -> tuple:
+        """Lo anunciado con el estado aún sin comprobar se guarda, para ponerlo sobre lo sellado cuando se compruebe. Lo
+        que se quedó fuera se cuenta desde lo que había en el disco al arrancar: lo provisional no es de nadie."""
+        calls = self.__dict__.setdefault("_strict_said", {}).setdefault(key, [])
+        if not calls or calls[-1] != said:
+            calls.append(said)
+            del calls[:-STRICT_SAID_MAX]
+        disk = self.__dict__.setdefault("_strict_disk", {})
+        disk[key], ok, held, extra = self._on_top(key, disk.get(key), said)
+        return ok, held, extra
 
     # ── base-firmada: el manifiesto de lo que decide ────────────────────────────────────────────────────────────────
     def _manifest_state(self) -> str:
@@ -15822,6 +15895,10 @@ class Keeper:
             (getattr(self, "sealed", None) or {}).pop("manifest", None)
         if op == "manifest":
             out = self._manifest_reply(names, st)
+            if st == "sealed" and names is None and self._return_left() and is_service(pid):
+                back = self._return_for(pid)
+                if back:
+                    out["returned"] = back
             if req.get("grant"):      # una orden larga pregunta si su pase aún vale antes de escribir
                 out["granted"] = self._manifest_pass(req, pid)
             return out
@@ -16526,6 +16603,7 @@ class Keeper:
         waiting = sealed.get("verdict") == "unavailable"   # el TPM no deja comprobar el estado todavía
         self._strict_files = {}
         self._strict_disk = {}
+        self._strict_said = {}
         stopped = []
         for key in [k for k in WATCHED if k != "accounts"]:
             try:
@@ -20945,7 +21023,8 @@ class GateStopPolicy(StopPolicy):
             # lo que el Arx instalado necesita para el preinst de la versión anterior, ya sin gate (upgrade_permit):
             # para qué, hasta cuándo, de quién y la transacción (su gestor de paquetes, por pid y nacimiento)
             mark["left"] = {"what": p.get("what"), "to": p.get("to"), "at": time.time(), "until": p.get("until"),
-                            "by": p.get("by"), "via": [by.get("via_pid"), by.get("via_born")]}
+                            "by": p.get("by"), "via": [by.get("via_pid"), by.get("via_born")],
+                            "totp": [n for n in p.get("totp_names") or [] if isinstance(n, str)]}
             try:
                 k._persist_auth(now=True)
             except Exception as _err:  # noqa: BLE001 - sin sellarlo, a la vuelta se compara con lo sellado (como antes)
@@ -21318,6 +21397,9 @@ def _cgroup_inodes(files) -> set:
     return {int(e[1]) for e in files if len(e) >= 2 and int(e[0]) == dev}
 
 
+USUAL_ACTION = "self_usual"   # lo negado que se sabe corriente (`_usual_named`)
+
+
 def _thaw_noted(a: dict) -> dict:
     """Lo que el gate apunta de una escritura de pid 1 en el cgroup.freeze de un slice de encima, al leerla: el nombre del
     slice que systemd descongelaba. Los números de inodo de /sys/fs/cgroup son de cada arranque: el guardián que juzga el
@@ -21327,6 +21409,15 @@ def _thaw_noted(a: dict) -> dict:
         return {}
     name = _slice_thaw(a.get("target"))
     return {"thaw": name} if name else {}
+
+
+def _usual_named(e: dict) -> dict:
+    """El suceso, con la acción que le toca: lo que se sabe de antemano que es corriente (systemd descongelando un slice, con
+    los límites de una unidad o cerrando el equipo, el cgroup del relevo, la vigilancia de DNS que se va) lleva la suya. Quien lee gate_events.jsonl
+    sin conocerla (una versión anterior, tras una bajada autorizada) no lo toma por un intento de parar a Arx."""
+    usual = e.get("watch_state") or (e.get("sender") == 1 and any(e.get(k) for k in ("thaw", "relay_cg", "limit",
+                                                                                     "shutdown")))
+    return {**e, "action": USUAL_ACTION} if usual else e
 
 
 def _thawed(e: dict) -> str | None:
@@ -21481,6 +21572,8 @@ def findings(events: list[dict]) -> list[dict]:
     out, secret_reads = [], []
     for e in _by_program(events):
         a = e.get("action")
+        if a == USUAL_ACTION:   # lo que apuntó un gate de antes de este nombre llega como self_denied
+            a = "self_denied"
         if a == "self_denied" and e.get("soft"):
             # T1: el TPM abierto por alguien que no es Arx ni un usuario legítimo conocido (sin protect.tpm_strict, se
             # avisa y no se niega: negarlo rompía usos legítimos)
@@ -26202,6 +26295,16 @@ def _at(t) -> str:
         return "?"
 
 
+TPM_START_S = 90.0   # lo que un gate recién arrancado espera al TPM antes de que se avise de lo que aún no guardó
+
+
+def _tpm_starting(u: dict) -> bool:
+    """Lo que no se guardó solo espera al TPM, y desde hace menos de TPM_START_S (reloj monótono del gate). Sin ese dato
+    (un gate anterior), no: se avisa."""
+    held = u.get("held")
+    return u.get("why") == "SealUnavailable" and isinstance(held, (int, float)) and 0 <= held < TPM_START_S
+
+
 def gate_health_findings(st: dict | None) -> list[dict]:
     """En cada barrido del guardián, del estado que el gate da por su socket (llega aunque el disco no admita nada):
       · P5: no pudo guardar los contadores de códigos usados y los fallos (alto, una vez por episodio), o arrancó sin
@@ -26212,13 +26315,16 @@ def gate_health_findings(st: dict | None) -> list[dict]:
         return []
     out = []
     u = st.get("auth_unsaved")
-    if isinstance(u, dict):
+    if isinstance(u, dict) and not _tpm_starting(u):
         out.append({"sev": "high", "kind": "self_state_unsaved",
                     "detail": tr("Arx's gate could not save the counters of used codes and the failed attempts ({why}) "
                                  "since {at}: they hold in its memory, but a restart of the gate would forget them",
                                  why=str(u.get("why"))[:20], at=_at(u.get("since"))),
-                    "why": tr("free space where Arx keeps its state (/var/lib/arx). Meanwhile, if the gate restarts it "
-                              "refuses the codes of the window in progress (the next code works)"),
+                    "why": tr("the TPM does not answer: see it in arx doctor. Meanwhile, if the gate restarts it refuses "
+                              "the codes of the window in progress (the next code works)")
+                    if u.get("why") == "SealUnavailable" else
+                    tr("free space where Arx keeps its state (/var/lib/arx). Meanwhile, if the gate restarts it "
+                       "refuses the codes of the window in progress (the next code works)"),
                     "fp_key": f"self_state_unsaved|{int(float(u.get('since') or 0))}"})
     c = st.get("auth_closed")
     if isinstance(c, dict):

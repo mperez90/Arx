@@ -168,6 +168,57 @@ class TheReturn(_RoundTrip):
         self.assertEqual([x["sev"] for x in f], ["info"])
 
 
+class WhoComparesTheStateOnTheWayBack(_RoundTrip):
+    """El gate le dice al primer guardián de la vuelta que hubo una versión anterior con permiso, y solo a ese."""
+
+    def setUp(self):
+        super().setUp()
+        self.born = {501: 11, 502: 22}
+        p = mock.patch.object(selfprotect, "_start_time", lambda pid: self.born.get(pid))
+        p.start()
+        self.addCleanup(p.stop)
+
+    def again(self):
+        self.k.close()
+        self.start()
+
+    def test_the_first_guardian_and_no_other(self):
+        self.go_down()
+        self.come_back()
+        self.assertEqual(self.k._return_for(501), {"to": "0.1.1.1", "by": "mperez"})
+        self.assertEqual(self.k._return_for(501), {"to": "0.1.1.1", "by": "mperez"})     # el mismo, si pregunta otra vez
+        self.assertIsNone(self.k._return_for(502))
+        self.born[501] = 33                                                               # el mismo número, otro proceso
+        self.assertIsNone(self.k._return_for(501))
+        self.again()                                                                      # y el gate siguiente lo recuerda
+        self.assertIsNone(self.k._return_for(502))
+
+    def test_without_the_permit_there_is_no_return(self):
+        self.go_down(permit=False, protect=False)
+        self.come_back()
+        self.assertIsNone(self.k._return_for(501))
+
+    def test_not_past_its_time(self):
+        self.go_down()
+        self.come_back()
+        epoch, seen = self.k._seen_now()
+        with mock.patch.object(self.k, "_seen_now", lambda: (epoch, seen + selfprotect.RETURNED_TTL_S + 60)):
+            self.assertIsNone(self.k._return_for(501))
+
+    def test_a_process_that_is_gone_is_nobody(self):
+        self.go_down()
+        self.come_back()
+        self.assertIsNone(self.k._return_for(777))
+        self.assertIsNotNone(self.k._return_for(501))
+
+    def test_a_removal_is_not_a_downgrade(self):
+        self.go_down()
+        self.come_back()
+        self.k._returned_from["left"]["what"] = "remove"
+        self.assertEqual(self.k._return_left(), {})
+        self.assertIsNone(self.k._return_for(501))
+
+
 class WithoutThePermitNothingChanges(_RoundTrip):
     def test_other_accounts_after_a_restart_stay_critical(self):
         self.go_down(permit=False, leave=False)

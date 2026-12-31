@@ -3624,7 +3624,7 @@ jurados sean diversos, el relevo (un Worker de Cloudflare) guarda el proveedor d
 con llave de su rango /16, nunca la dirección entera. Oposición y retirada: el contacto de `SECURITY.md`.
 
 **Nodo verificado.** Lo que un host dice de sí mismo no prueba nada: quien monta una red ficticia es root en esas
-máquinas y Arx es código abierto. Una firma de un tercero, sí. En Google Cloud, AWS, Azure, Oracle Cloud y Alibaba Cloud
+máquinas y el código de Arx es público. Una firma de un tercero, sí. En Google Cloud, AWS, Azure, Oracle Cloud y Alibaba Cloud
 el proveedor firma la identidad de cada instancia (Google: un token de identidad para el destinatario
 `arx-network:<red>:<llave del nodo>`, válido una hora; AWS: el documento de identidad de la instancia y su firma RSA,
 comprobada con el certificado de AWS de su región; Azure y Alibaba: un documento firmado que lleva un número sacado de

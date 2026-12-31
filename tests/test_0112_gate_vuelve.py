@@ -27,7 +27,7 @@ class WhatSystemdDoesInAShutdown(unittest.TestCase):
         keeper.sec = None
         with mock.patch.object(selfprotect, "_tries_full", lambda sg: []), \
                 mock.patch.object(selfprotect, "_exe", lambda pid: "/usr/lib/systemd/systemd"):
-            return [e for e in keeper.poll() if e["action"] == "self_denied"]
+            return [e for e in keeper.poll() if e["action"] in ("self_denied", selfprotect.USUAL_ACTION)]
 
     def test_in_a_shutdown_or_just_after_one_that_was_cancelled_it_is_information(self):
         k = selfprotect.Keeper({})

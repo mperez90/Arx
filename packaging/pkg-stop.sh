@@ -215,7 +215,7 @@ arx_leave_for_downgrade() {
     arx_refuse_downgrade "arx: Arx's gate did not leave for the downgrade to $arx_to_v: nothing was replaced. The permit for that version may have expired or was not used by this package manager:  sudo arx authorize-upgrade --to $arx_to_v"
     return 1
   fi
-  arx_finish_downgrade || { arx_refuse_downgrade "arx: nothing was replaced"; return 1; }
+  arx_finish_downgrade "${1:-}" || { arx_refuse_downgrade "arx: nothing was replaced"; return 1; }
 }
 arx_downgrade_units="/etc/systemd/system/arx-dnsearly.service /etc/systemd/system/arx.slice /etc/systemd/system/arx-txwatch.timer /etc/systemd/system/arx-txwatch.service /etc/systemd/system/arx-codes-scrub.service /etc/systemd/system/arx-tpm-lock.service"
 # the kernel map where Arx writes down what it is about to contain when no file takes it: an older Arx never opens it
@@ -262,7 +262,51 @@ if had.pop("tag", None) is not None:
     os.replace(t, p)
 ' 2>/dev/null || true
 }
-# arx_finish_downgrade: what follows the gate leaving; idempotent, so the old postrm («upgrade <older>») finishes it when
+# arx_trim_groups VERSION: the baseline without what that older version does not watch (the groups of files added after it,
+# and the units and drop-ins this script took out): it would report each of those files as deleted. This version, when it
+# comes back, uses the baseline it sealed before leaving, which is whole
+arx_trim_groups() {
+  arx_py=$(command -v python3 || true)
+  [ -n "$arx_py" ] && [ -n "${1:-}" ] && [ -f /var/lib/arx/baseline.json ] || return 0
+  # shellcheck disable=SC2086
+  "$arx_py" -I -S -c '
+import json, os, re, sys
+p = "/var/lib/arx/baseline.json"
+added = {
+    (0, 1, 0): "systemd_user motd pam pam_modules udev kmod_conf at_jobs anacron sshd_config nss initramfs "
+               "user_shell_init hosts rpm_repos rpm_keys dnf_conf dnf_plugins cron_spool rc_local_rhel "
+               "shell_init_rhel audit_conf",
+    (0, 1, 2): "sshrc python_startup logrotate net_hooks pam_env polkit boot boot_menu fstab gitconfig "
+               "net_ifupdown sysctl_conf unit_files",
+    (0, 1, 3): "pam_modules_local",
+}
+to = sys.argv[1].rsplit(":", 1)[-1]
+m = re.match(r"\d+(?:\.\d+)*", to)
+if not m:
+    sys.exit()
+nums, early = tuple(map(int, m.group().split("."))), to[m.end():].startswith("~")
+out = {g for since, names in added.items() if nums < since or (nums == since and early) for g in names.split()}
+with open(p, encoding="utf-8") as f:
+    base, st = json.load(f), os.fstat(f.fileno())
+files, meta, gone = base.get("integrity_files"), base.get("meta"), set(sys.argv[2:])
+if not isinstance(files, dict) or not isinstance(meta, dict):
+    sys.exit()
+keep = {k: v for k, v in files.items() if k not in gone and not (isinstance(v, dict) and v.get("g") in out)}
+known = meta.get("integrity_groups")
+left = [g for g in known if g not in out] if isinstance(known, list) else known
+if len(keep) != len(files) or left != known:
+    base["integrity_files"] = keep
+    if left is not None:
+        meta["integrity_groups"] = left
+    t = p + ".left"
+    with os.fdopen(os.open(t, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, st.st_mode & 0o777), "w") as f:
+        json.dump(base, f)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(t, p)
+' "$1" $arx_downgrade_dropins $arx_downgrade_units 2>/dev/null || true
+}
+# arx_finish_downgrade VERSION: what follows the gate leaving; idempotent, so the old postrm («upgrade <older>») finishes it when
 # the prerm was cut halfway. With the gate still running nothing is touched (its drop-in stays while it lives).
 arx_finish_downgrade() {
   arx_unit_gone arx-gate.service || return 0
@@ -293,6 +337,7 @@ arx_finish_downgrade() {
   rm -f "$arx_intents_map" $arx_early_pins 2>/dev/null || true
   arx_unseal_units
   arx_forget_table
+  arx_trim_groups "${1:-}"
   for arx_d in /etc/systemd/system/arx-dnsearly.service.d /etc/systemd/system/arx-gate.service.d \
       /etc/systemd/system/arx.service.d /etc/systemd/system/arx.slice.d; do
     rmdir "$arx_d" 2>/dev/null || true

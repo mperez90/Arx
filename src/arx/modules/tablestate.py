@@ -31,7 +31,7 @@ import threading
 import time
 from typing import NamedTuple
 
-from arx import config, runcmd
+from arx import config, runcmd, stateseal
 from arx.modules import cutchain, nftrules, vitals
 from arx.textio import textlines
 
@@ -257,7 +257,7 @@ def _view() -> _View | None | bool:
         found += [Defect("passes", chain, str(r.handle)) for chain, r, first in _reached(t.rules) if _lets_go(r, first) and
                   (chain, r.does) not in mine and not (blind and SOCKET in r.does) and
                   not _of_before(r.does, [d for c, d in mine if c == chain])]
-    if st.get("tag") != _tag():                # la escribió otra versión de Arx, u otro nft: sus reglas de entonces sobran
+    if _foreign(st):                           # la escribió otra versión de Arx, u otro nft: sus reglas de entonces sobran
         gone = {d.which for d in found if d.what == "passes"}
         found += [Defect("stale", chain, str(r.handle)) for chain, r in _old(v, mine) if str(r.handle) not in gone]
     return v._replace(found=tuple(dict.fromkeys(found)))
@@ -560,7 +560,7 @@ def check(who=(), pause=None) -> dict | None:
                 return None
             if found == before:
                 break
-        news = _state().get("tag") == _tag()
+        news = not _foreign(_state())
         if (sig := nftrules.signature()) != _sig[0]:      # nft se actualizó: las reglas eran del de antes
             _sig[0], _seen["at"], news = sig, None, False
         t0 = time.monotonic()
@@ -591,6 +591,12 @@ def check(who=(), pause=None) -> dict | None:
         return event
     finally:
         _lock.release()
+
+
+def _foreign(st: dict) -> bool:
+    """¿La tabla puede ser de otra versión de Arx o de otro nft? Lo apuntado no casa con esto, o este guardián acaba de
+    volver de una versión anterior instalada con permiso y aún no ha visto la tabla entera."""
+    return st.get("tag") != _tag() or (_known[0] is None and stateseal.came_back())
 
 
 def _remember() -> None:

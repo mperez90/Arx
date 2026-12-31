@@ -121,6 +121,15 @@ class AFileThatIsGone(unittest.TestCase):
         k = _keeper(prints=[selfprotect._totp_prints({"ana": A})])
         k._totp_missing()
         self.assertEqual([(e["action"], e["accounts"]) for e in k.events], [("self_secrets_missing", ["ana"])])
+
+    def test_those_handed_back_for_the_older_version_are_not_missing(self):
+        for held, handed, said in (({"ana": A}, ["ana"], []), ({}, ["ana"], ["ana"]), ({"ana": A}, [], ["ana"])):
+            with self.subTest(held=list(held), handed=handed):
+                k = _keeper(prints=[selfprotect._totp_prints({"ana": A})])
+                k.accts["secrets"] = held
+                k._return_left = lambda handed=handed: {"what": "downgrade", "to": "0.1.1.1", "totp": handed}
+                k._totp_missing()
+                self.assertEqual([n for e in k.events for n in e["accounts"]], said)
         self.assertEqual(selfprotect.findings([dict(k.events[0], at=1.0)])[0]["sev"], "crit")
 
     def test_there_or_without_prints_or_without_a_verdict_nothing(self):

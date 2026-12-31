@@ -358,6 +358,65 @@ class TheReferenceIsWhatAnAccountVouched(_WithTpm):
         self.assertEqual(self.k.files["config"], strict)
         self.assertEqual([e["what"] for e in self.tampered() if e["file"] == "gate-auth.json"], [["rolled_back"]])
 
+    def announce(self, conf, op):
+        """Lo que anuncia una orden con el pase completo de su cuenta."""
+        g = {"account": "ana", "perm": "configure", "op": op, "full": True}
+        with mock.patch.object(self.k, "_grant", lambda token, pid: g):
+            return self.k._wrote({"file": "config", "grant": "t", "content": conf}, 4242)
+
+    def later(self):
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.k.watch_files(now=time.monotonic())
+            self.k.watch_files(now=time.monotonic() + selfprotect.START_GRACE_S + 1)
+
+    def test_an_order_given_meanwhile_goes_on_top_of_what_was_vouched(self):
+        self.start_late()
+        new = {**self.LOOSE, "gate": {"mode": "observe"}}
+        self.put(new)
+        self.assertEqual(self.announce(new, "gate-observe"), {"ok": True})
+        self.later()
+        self.assertEqual(self.said(), [])
+        self.checked()
+        self.assertEqual(self.k.files["config"], new)
+        self.later()
+        self.assertEqual(self.said(), [])
+        self.assertEqual(self.photo(self.k), new)
+        self.restart()
+        self.assertEqual((self.k.files["config"], self.said()), (new, []))
+
+    def test_the_order_may_be_announced_before_its_file_is_there(self):
+        self.start_late()
+        new = {**self.LOOSE, "gate": {"mode": "observe"}}
+        self.announce(new, "gate-observe")
+        self.checked()
+        self.assertEqual(self.k.files["config"], new)
+        self.k.watch_files(now=time.monotonic())
+        self.put(new)
+        self.later()
+        self.assertEqual(self.said(), [])
+
+    def test_what_the_order_did_not_say_is_still_told(self):
+        self.start_late()
+        new = {**self.LOOSE, "gate": {"mode": "observe"}}
+        both = {**new, "channels": {"loosen": "code"}}
+        self.put(both)
+        r = self.announce(both, "gate-observe")
+        self.assertEqual((r["ok"], r["held"]), (False, ["channels.loosen"]))
+        self.checked()
+        self.assertEqual(self.k.files["config"], new)
+        self.later()
+        self.assertEqual([e["what"] for e in self.tampered()], [["channels.loosen"]])
+
+    def test_what_only_hardens_meanwhile_does_not_leave_the_provisional_one(self):
+        self.start_late()
+        new = {**self.LOOSE, "accounts": {"require_key": True}, "protect": {"enabled": False, "tpm_strict": True}}
+        self.put(new)
+        strict = self.k.files["config"]
+        self.k.files["config"] = {**strict, "lang": "es", "telemetry": {"consent": "no"}}       # lo tomó el vigilante
+        self.checked()
+        self.assertEqual(self.k.files["config"], new)
+        self.assertEqual(self.said(), [])
+
     def test_a_lost_key_takes_the_disk_only_if_an_account_prepared_it(self):
         for prepared in (True, False):
             with self.subTest(prepared=prepared):

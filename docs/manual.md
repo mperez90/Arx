@@ -3582,8 +3582,8 @@ processed on the basis of legitimate interest in network security (Recital 49). 
 (a Cloudflare Worker) keeps your host's network provider, country and a keyed hash of its /16 range, never the full
 address. Objections and removals: the contact in `SECURITY.md`.
 
-**Verified node.** A host's own word proves nothing: whoever builds a fake network is root on those machines and Arx is
-open source. A signature from a third party does. On Google Cloud, AWS, Azure, Oracle Cloud and Alibaba Cloud the
+**Verified node.** A host's own word proves nothing: whoever builds a fake network is root on those machines and Arx's
+source is public. A signature from a third party does. On Google Cloud, AWS, Azure, Oracle Cloud and Alibaba Cloud the
 provider signs the identity of each instance (Google: an identity token for the audience `arx-network:<net>:<node key>`,
 valid for one hour; AWS: the instance identity document and its RSA signature, checked against AWS's certificate for its
 region; Azure and Alibaba: a signed document that carries a number derived from this node and this beat; Oracle: the
