@@ -167,10 +167,19 @@ class Review(unittest.TestCase):
         pth = {path: dict(now[path], g="python_startup", canon=["import importlib; __import__('x')"])}
         found, _ = integrity.drift({}, pth, package_content=lambda p: "user")
         self.assertEqual([f["sev"] for f in found], ["low"])
-        # en un grupo de antes, no (allí decide la autoría de auditd)
+        # en un grupo de antes decide la autoría de auditd; el contenido, solo si auditd no apuntó a nadie
         old = {path: dict(now[path], g="cron", canon=["* * * * * root /tmp/x"])}
         found, adopt = integrity.drift({}, old, package_content=lambda p: True)
+        self.assertEqual((found, list(adopt)), ([], [path]))
+        by = [{"exe": "/usr/bin/bash", "comm": "bash", "pid": 1, "uid": 0}]
+        found, adopt = integrity.drift({}, old, writers=lambda p, since: by, package_content=lambda p: True)
         self.assertEqual((len(found), adopt), (1, {}))
+        sevs = set()
+        for said in ("user", None, False):
+            found, adopt = integrity.drift({}, old, package_content=lambda p: said)
+            self.assertEqual((len(found), adopt), (1, {}), said)
+            sevs.add(found[0]["sev"])
+        self.assertEqual(len(sevs), 1)      # «user» no rebaja nada aquí
 
     def test_a_pam_module_its_package_updated_is_adopted_and_any_other_change_is_critical(self):
         path = os.path.join(self.tmp, "pam_x.so")

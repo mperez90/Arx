@@ -306,6 +306,62 @@ def _package_content(path: str):
     return None
 
 
+# Programas que dan por sí mismos los permisos con los que corren: ejecutan lo que se les diga, o leen y escriben donde se
+# les diga. Un SUID, un SGID o una capacidad en ellos se avisa siempre, venga del paquete que venga.
+_RUNS_ANYTHING = re.compile(
+    r"^(?:(?:ba|da|z|k|mk|pdk|c|tc|fi|a|r|ya)?sh|busybox|toybox|python|pypy|perl|ruby|node|nodejs|php|lua|luajit|tclsh|wish|"
+    r"rscript|julia|pwsh|deno|bun|guile|[gmn]?awk|expect|java|jshell|env|find|xargs|nice|ionice|timeout|setsid|nohup|stdbuf|"
+    r"time|watch|script|unshare|nsenter|chroot|setarch|taskset|capsh|gdb|strace|ltrace|perf|vi|vim|vim\.[a-z]+|nvim|view|"
+    r"rvim|rview|vimdiff|ex|ed|emacs|nano|pico|joe|micro|less|more|most|man|sed|tar|cpio|zip|unzip|7z[ar]?|rsync|scp|sftp|"
+    r"ssh|cp|mv|dd|install|tee|cat|head|tail|ln|chmod|chown|setfacl|setcap|nmap|nc|ncat|netcat|socat|curl|wget|git|make|"
+    r"gcc|cc|ld|docker|podman|runc|crun|systemctl|systemd-run|journalctl|openssl|sqlite3?|mysql|psql|tcpdump|apt|apt-get|dpkg|"
+    r"rpm|dnf|yum|pip|npm|gem|openvpn|tmux|rlwrap|start-stop-daemon|ld-linux.*|ld\.so.*)[-0-9.]*$", re.I)
+PRIVILEGED_SETTLE_S = 120.0   # lo recién puesto espera a la pasada siguiente: antes habla el sensor en vivo de auditd
+
+
+def _package_privileged(path: str, bits: bool = True):
+    """¿El SUID, el SGID (`bits`) o las capacidades de `path` los puso su paquete, de un repositorio firmado, al instalarse?
+    (paquete, True) si se puede afirmar, (paquete, False) si es demasiado reciente y se mira en la pasada siguiente, None si
+    no: se avisa como siempre. Tiene que ser el programa del paquete, tal cual, y haber quedado así dentro de una
+    transacción suya. En rpm los permisos los dice la cabecera firmada; dpkg no los registra (muchos los pone su postinst),
+    así que allí solo cuenta una instalación nueva, no una actualización de lo que ya estaba."""
+    try:
+        if _RUNS_ANYTHING.match(os.path.basename(os.path.realpath(path))):
+            return None
+        pkg = pkgtx.verified_owner(path)
+        if not pkg or provenance.intact(path, pkg) is not True:
+            return None
+        born = os.lstat(path).st_ctime
+        window = pkgtx.transaction(pkg, born)
+        if window is None:
+            return None
+        if not (bits and pkgdb.backend() == "rpm"):
+            if window.get("kind") not in ("install", "installed"):
+                return None
+        else:
+            from arx.modules import rpmtrust
+            if rpmtrust.mode_shipped(path, pkg, provenance._variants) is not True:
+                return None
+        age = time.time() - born
+        return None if age < 0 else (pkg, age >= PRIVILEGED_SETTLE_S)
+    except Exception as _err:  # noqa: BLE001 - ante cualquier duda, se avisa
+        vitals.swallowed("guard._package_privileged", _err)
+        return None
+
+
+def _packaged_notice(credited: list[tuple[str, str]]) -> list[dict]:
+    """Un solo aviso, bajo, con los programas con permisos especiales que trajeron los paquetes instalados: [(ruta, paquete)]."""
+    if not credited:
+        return []
+    pairs = sorted(set(credited))
+    shown = ", ".join(f"{p} ({pkg})" for p, pkg in pairs[:10]) + (", …" if len(pairs) > 10 else "")
+    return [{"sev": "low", "kind": "privileged_files",
+             "detail": tr("programs with special permissions installed by signed packages: {files}", files=shown),
+             "why": tr("each one is its package's own file, unchanged, and got its permissions while that package was "
+                       "being installed: from now on it is known"),
+             "target": {}, "fp_key": "privileged|package|" + ",".join(p for p, _ in pairs)}]
+
+
 SKEL = "/etc/skel"
 
 
@@ -604,7 +660,14 @@ def _integrity_drift(base: dict, include_suid: bool) -> list[dict]:
         now_suid = baseline.suid_fingerprint()
         if now_suid and now_suid != sealed["suid_set"]:
             if known_suid is not None:
-                findings += _new_suid(known_suid)
+                fresh, credited = _by_package(_new_suid(known_suid))
+                if credited:
+                    meta = base.get("meta") or {}
+                    baseline.adopt_suid_scope(list(meta.get("suid_scope") or ["/"]), [p for p, _ in credited])
+                    for p, _ in credited:
+                        known_suid[p] = 1
+                    sealed["suid_set"] = baseline._h("\n".join(sorted(known_suid)))
+                findings += fresh + _packaged_notice(credited)
             else:  # base antigua, sin la lista: al menos el aviso genérico
                 findings.append(_integrity_finding("suid_set", tr("{k} changed since the baseline was sealed",
                                                                   k="suid_set"),
@@ -641,10 +704,24 @@ def _suid_scope_grew(base: dict, known: dict) -> tuple[list[dict], dict]:
              "fp_key": f"suid_scope|{','.join(added)}"}], known
 
 
+def _by_package(found: list[dict]) -> tuple[list[dict], list[tuple[str, str]]]:
+    """(lo que se avisa, [(ruta, paquete)] de lo que puso el paquete). Lo de un paquete pero recién puesto no sale en
+    ninguna de las dos: se mira en la pasada siguiente."""
+    said, credited = [], []
+    for f in found:
+        path = f["target"]["path"]
+        got = _package_privileged(path, bits=f["kind"] != "file_caps_new")
+        if got is None:
+            said.append(f)
+        elif got[1]:
+            credited.append((path, got[0]))
+    return said, credited
+
+
 def _new_privileged(sets: dict) -> list[dict]:
     """W6: SGID y capacidades de fichero nuevos desde el sellado. Una base anterior (sin esos conjuntos) adopta lo de
     ahora una vez, con un aviso: son del sistema que ya había."""
-    out, adopted = [], []
+    out, adopted, packaged = [], [], []
     recon.suid_scan()  # el mismo recorrido que el SUID (en caché si ya se hizo en este barrido)
     sgid, caps = recon.last_sgid(), recon.file_caps()
     now = {"sgid_binaries": sgid, "file_caps": None if caps is None else [f"{p}|{c}" for p, c in caps.items()]}
@@ -656,23 +733,33 @@ def _new_privileged(sets: dict) -> list[dict]:
             baseline.adopt_items(key, items)
             adopted.append(f"{key}: {len(items)}")
             continue
+        found = []
         for it in items:
             if it in known:
                 continue
             if key == "sgid_binaries":
-                out.append({"sev": "high", "kind": "sgid_new", "detail": tr("new SGID binary: {p}", p=it),
-                            "why": tr("whoever runs it gets its group's permissions (shadow, docker, disk…)"),
-                            "target": {"path": it}, "set": key, "item": it, "fp_key": f"sgid_new|{it}"})
+                found.append({"sev": "high", "kind": "sgid_new", "detail": tr("new SGID binary: {p}", p=it),
+                              "why": tr("whoever runs it gets its group's permissions (shadow, docker, disk…)"),
+                              "target": {"path": it}, "set": key, "item": it, "fp_key": f"sgid_new|{it}"})
             else:
                 path, _, names = it.partition("|")
                 bad = sorted(set(names.split(",")) & recon.DANGEROUS_CAPS)
-                out.append({"sev": "crit" if bad else "high", "kind": "file_caps_new",
-                            "detail": tr("new file capabilities on {p}: {caps}", p=path, caps=names),
-                            "why": (tr("{caps} on a program gives root powers to whoever runs it, with no SUID bit "
-                                       "to notice", caps=", ".join(bad)) if bad else
-                                    tr("capabilities give part of root's powers to whoever runs it")),
-                            "target": {"path": path, "caps": names}, "set": key, "item": it,
-                            "fp_key": f"file_caps_new|{it}"})
+                found.append({"sev": "crit" if bad else "high", "kind": "file_caps_new",
+                              "detail": tr("new file capabilities on {p}: {caps}", p=path, caps=names),
+                              "why": (tr("{caps} on a program gives root powers to whoever runs it, with no SUID bit "
+                                         "to notice", caps=", ".join(bad)) if bad else
+                                      tr("capabilities give part of root's powers to whoever runs it")),
+                              "target": {"path": path, "caps": names}, "set": key, "item": it,
+                              "fp_key": f"file_caps_new|{it}"})
+        fresh, credited = _by_package(found)
+        out += fresh
+        packaged += credited
+        mine = {p for p, _ in credited}
+        if items_known := [f["item"] for f in found if f["target"]["path"] in mine]:
+            baseline.update_items(key, add=items_known)
+            for it in items_known:
+                known[it] = 1
+    out += _packaged_notice(packaged)
     if adopted:
         out.append({"sev": "info", "kind": "privileged_files",
                     "detail": tr("SGID binaries and file capabilities adopted into the baseline on upgrade ({what})",

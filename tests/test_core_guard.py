@@ -214,6 +214,18 @@ class SuidDiffTests(unittest.TestCase):
                                  ["/usr/bin/sudo", "/srv/app/helper", "/srv/app/planted"])
         self.assertEqual([f["target"]["path"] for f in later if f["kind"] == "suid_new"], ["/srv/app/planted"])
 
+    def test_a_suid_from_a_signed_package_is_adopted_and_any_other_is_told(self):
+        base = self._sealed(["/usr/bin/sudo"], ["/"])
+        with mock.patch.object(self.g, "_package_privileged",
+                               lambda p, bits=True: ("at", True) if p == "/usr/bin/at" else None):
+            out = self._drift_scan(base, ["/"], ["/usr/bin/sudo", "/usr/bin/at", "/usr/bin/evil"])
+        self.assertEqual([(f["kind"], f["sev"]) for f in out], [("suid_new", "crit"), ("privileged_files", "low")])
+        self.assertEqual(out[0]["target"]["path"], "/usr/bin/evil")
+        sealed = self.b.load()
+        self.assertEqual(sorted(sealed["sets"]["suid_binaries"]), ["/usr/bin/at", "/usr/bin/sudo"])
+        self.assertEqual(sealed["integrity"]["suid_set"], base["integrity"]["suid_set"])
+        self.assertEqual(self._drift_scan(self.b.load(), ["/"], ["/usr/bin/sudo", "/usr/bin/at"]), [])
+
     def test_a_watched_filesystem_without_suid_cannot_launder_one_planted_later(self):
         """La huella no cambia si el montaje nuevo no tiene SUID: el alcance se registra igualmente."""
         base = self._sealed(["/usr/bin/sudo"])

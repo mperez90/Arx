@@ -8,8 +8,11 @@ import os
 
 os.environ["ARX_LANG"] = "es"
 
+import shutil  # noqa: E402
 import struct  # noqa: E402
 import sys  # noqa: E402
+import tempfile  # noqa: E402
+import time  # noqa: E402
 import unittest  # noqa: E402
 from unittest import mock  # noqa: E402
 
@@ -87,6 +90,101 @@ class Compare(unittest.TestCase):
         out, adopt = self.run_({"sgid_binaries": {}}, None, None)
         self.assertEqual(out, [])
         adopt.assert_not_called()
+
+
+class FromAPackage(unittest.TestCase):
+    """Lo que un paquete firmado instala con permisos especiales se dice una vez, en bajo, y pasa a conocido."""
+
+    def setUp(self):
+        self.tmp = os.path.realpath(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.path = self.file("crontab")
+        self.kind, self.owner, self.whole, self.backend, self.later = "install", "cron", True, "dpkg", 600.0
+        self.updated = mock.Mock()
+        real = time.time
+        for target, name, value in (
+                (guard.pkgtx, "verified_owner", lambda p: self.owner),
+                (guard.pkgtx, "transaction", lambda pkg, ts, pids=None: self.kind and {"kind": self.kind}),
+                (guard.provenance, "intact", lambda p, pkg: self.whole),
+                (guard.pkgdb, "backend", lambda: self.backend),
+                (guard.time, "time", lambda: real() + self.later),
+                (baseline, "update_items", self.updated)):
+            p = mock.patch.object(target, name, value)
+            p.start()
+            self.addCleanup(p.stop)
+
+    def file(self, name):
+        path = os.path.join(self.tmp, name)
+        with open(path, "wb") as f:
+            f.write(b"x")
+        return path
+
+    def scan(self, sgid=(), caps=None, sets=None):
+        sets = sets if sets is not None else {"sgid_binaries": {}, "file_caps": {}}
+        with mock.patch.object(recon, "suid_scan", lambda: (["/"], [])), \
+                mock.patch.object(recon, "last_sgid", lambda: list(sgid)), \
+                mock.patch.object(recon, "file_caps", lambda: caps or {}):
+            return guard._new_privileged(sets)
+
+    def test_a_new_install_is_said_low_once_and_becomes_known(self):
+        sets = {"sgid_binaries": {}, "file_caps": {}}
+        other = self.file("dumpcap")
+        out = self.scan([self.path], {other: "cap_net_raw"}, sets)
+        self.assertEqual([(f["sev"], f["kind"]) for f in out], [("low", "privileged_files")])
+        self.assertIn(self.path, out[0]["detail"])
+        self.assertIn(other, out[0]["detail"])
+        self.assertEqual([c.args[0] for c in self.updated.call_args_list], ["sgid_binaries", "file_caps"])
+        self.assertEqual(self.scan([self.path], {other: "cap_net_raw"}, sets), [])
+
+    def test_what_was_just_put_there_waits_for_the_next_pass(self):
+        self.later = 5.0
+        self.assertEqual(self.scan([self.path]), [])
+        self.updated.assert_not_called()
+        self.later = 600.0
+        self.assertEqual([f["sev"] for f in self.scan([self.path])], ["low"])
+
+    def test_anything_else_is_told_as_before(self):
+        for change in ({"owner": None}, {"whole": False}, {"whole": None}, {"kind": None}, {"kind": "upgrade"},
+                       {"kind": "reinstall"}, {"later": -600.0}):
+            with self.subTest(change):
+                with mock.patch.multiple(self, **change):
+                    self.assertEqual([f["kind"] for f in self.scan([self.path])], ["sgid_new"])
+        self.updated.assert_not_called()
+
+    def test_a_program_that_runs_anything_is_always_told(self):
+        for name in ("bash", "dash", "python3.13", "perl", "find", "vim.basic", "busybox", "env", "gawk", "systemctl"):
+            path = self.file(name)
+            with self.subTest(name):
+                self.assertEqual([f["kind"] for f in self.scan([path])], ["sgid_new"])
+        for name in ("sudo", "su", "passwd", "crontab", "ssh-keysign", "ssh-agent", "pkexec", "mount", "ping", "at"):
+            self.assertIsNone(guard._RUNS_ANYTHING.match(name), name)
+
+    def test_with_rpm_the_signed_header_says_the_mode(self):
+        self.backend, self.kind = "rpm", "upgrade"
+        for shipped, want in ((True, ["privileged_files"]), (False, ["sgid_new"]), (None, ["sgid_new"])):
+            with self.subTest(shipped), mock.patch("arx.modules.rpmtrust.mode_shipped", lambda *a: shipped):
+                self.assertEqual([f["kind"] for f in self.scan([self.path])], want)
+        self.assertEqual([f["kind"] for f in self.scan(caps={self.path: "cap_setuid"})], ["file_caps_new"])
+
+
+class TheModeOfTheSignedHeader(unittest.TestCase):
+    def test_it_is_compared_with_the_file(self):
+        from arx.modules import rpmdb, rpmtrust
+        with tempfile.NamedTemporaryFile() as f:
+            os.chmod(f.name, 0o4755)
+
+            def ask(mode, verified="key", path=f.name):
+                header = mock.Mock()
+                header.files.return_value = [rpmdb.FileEntry(path, 0o100000 | mode, 1, 0, "d1", "")]
+                with mock.patch.object(rpmtrust, "_headers", lambda pkg: [header]), \
+                        mock.patch.object(rpmtrust, "header_verified", lambda h: verified):
+                    return rpmtrust.mode_shipped(f.name, "at")
+            self.assertIs(ask(0o4755), True)
+            self.assertIs(ask(0o755), False)
+            self.assertIs(ask(0o2755), False)
+            self.assertIsNone(ask(0o4755, verified=None))
+            self.assertIsNone(ask(0o4755, path="/usr/bin/other"))
+        self.assertIsNone(rpmtrust.mode_shipped("/nonexistent/zz", "at"))
 
 
 class Respond(unittest.TestCase):

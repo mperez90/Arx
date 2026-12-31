@@ -581,6 +581,20 @@ def intact(path: str, pkg: str, variants=None) -> bool | None:
     return None
 
 
+def mode_shipped(path: str, pkg: str, variants=None) -> bool | None:
+    """¿Los permisos del fichero, con sus bits SUID y SGID, son los de la cabecera firmada de su paquete? None si no se sabe."""
+    wanted = set(variants(path) if variants else [path])
+    try:
+        now = os.lstat(path).st_mode & 0o7777
+        for h in _headers(pkg):
+            for f in h.files():
+                if f.path in wanted and f.digest:
+                    return None if header_verified(h) is None else (f.mode & 0o7777) == now
+    except (rpmdb.HeaderError, OSError):
+        return None
+    return None
+
+
 def expected_digests(path: str, pkg: str, variants=None) -> set[tuple[str, str]] | None:
     """{(algoritmo, resumen)} que las cabeceras firmadas instaladas dicen de ese fichero; None si ninguna lo dice o su
     firma no se comprobó (como `intact`, sin leer el fichero)."""

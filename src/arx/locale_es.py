@@ -3409,6 +3409,12 @@ ES = {
         'quitar sus capacidades (setcap -r); el fichero queda como evidencia',
     'it may come from a package (ping, mtr) → needs your word':
         'puede venir de un paquete (ping, mtr) → necesita tu palabra',
+    'programs with special permissions installed by signed packages: {files}':
+        'programas con permisos especiales instalados por paquetes firmados: {files}',
+    "each one is its package's own file, unchanged, and got its permissions while that package was being installed: "
+    "from now on it is known":
+        'cada uno es el fichero de su paquete, sin cambios, y recibió sus permisos mientras ese paquete se instalaba: '
+        'desde ahora es conocido',
     'SGID binaries and file capabilities adopted into the baseline on upgrade ({what})':
         'binarios SGID y capacidades de fichero adoptados en la línea base al actualizar ({what})',
     'the baseline predates this check: what is there now is taken as normal once':

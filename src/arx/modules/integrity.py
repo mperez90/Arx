@@ -152,7 +152,7 @@ GROUPS_0_1_3 = ("pam_modules_local",)
 PAM_MODULES = ("pam_modules", *GROUPS_0_1_3)
 # Donde lo que instaló un paquete, tal cual y dentro de su transacción, se adopta sin autoría de auditd. Los complementos de
 # dnf (los trae dnf-plugins-core, o el propio .rpm de Arx) y los módulos de PAM solo así; lo que no se pueda decir de ellos
-# conserva su gravedad.
+# conserva su gravedad. En los demás grupos decide la autoría de auditd, y el contenido solo cuando auditd no apuntó a nadie.
 BY_CONTENT = (*GROUPS_0_1_2, "dnf_plugins", *PAM_MODULES)
 GROUP_NAMES = ("authorized_keys_root", "authorized_keys_users", "sudoers", "sudoers_d", "passwd", "ld_preload",
                "cron", "systemd", "apt_sources", "apt_conf", "apt_keys", "rc_local", "shell_init", "ld_conf", "ssh_ca",
@@ -1129,7 +1129,8 @@ def drift(sealed: dict[str, dict], now: dict[str, dict], own: dict[str, str] | N
     Revisión O5: en los grupos de BY_CONTENT (sin autoría de auditd en muchos hosts), `package_content(path)` dice si el
     contenido es el que registró el paquete (md5sums, conffiles, rpm -V) o pip (RECORD): True se adopta; «user» (el
     RECORD de un virtualenv de otra cuenta) se dice en bajo. No un complemento de dnf, que corre como root en cada dnf,
-    ni un módulo de PAM: sin una transacción de su paquete conservan su gravedad.
+    ni un módulo de PAM: sin una transacción de su paquete conservan su gravedad. En los demás grupos se pregunta solo si
+    auditd no apuntó quién lo escribió, y solo cuenta un True.
     Un módulo de PAM que se compiló aquí y que pam.d ya no nombra no se ha eliminado mientras siga en disco: se guarda
     lo sellado, y si se vuelve a nombrar se compara con ello.
     `expected(path, group, before, after, added, removed) -> bool` dice si el cambio es exactamente el que dejó una
@@ -1219,7 +1220,7 @@ def drift(sealed: dict[str, dict], now: dict[str, dict], own: dict[str, str] | N
             adopt[path] = {**a, "by_package": True}  # una actualización de paquete firmada y verificada
             continue
         pc = None
-        if package_content is not None and a is not None and group in BY_CONTENT:
+        if package_content is not None and a is not None and (group in BY_CONTENT or not ws):
             try:
                 pc = package_content(path)
             except Exception:  # noqa: BLE001 - sin respuesta, no se adopta
@@ -1227,7 +1228,7 @@ def drift(sealed: dict[str, dict], now: dict[str, dict], own: dict[str, str] | N
             if pc is True:
                 adopt[path] = {**a, "by_package": True}   # lo que instaló apt, dnf o pip, tal cual
                 continue
-            if group in ("dnf_plugins", *PAM_MODULES):
+            if group in ("dnf_plugins", *PAM_MODULES) or group not in BY_CONTENT:
                 pc = None
         if b is None and a is not None and group == "user_shell_init" and account_template is not None:
             try:
