@@ -3619,7 +3619,7 @@ class ValuableBrake:
             return
         with self._live_lock():
             slots, want = self.__dict__.get("_ctr_slots") or {}, {}
-            by_id = {i: slots[cg] for cg, i in (self.__dict__.get("_ctr_ids") or {}).items() if cg in slots}
+            by_id = {i: slots[cg] for cg, i in list((self.__dict__.get("_ctr_ids") or {}).items()) if cg in slots}
             for (t, acct), n in (getattr(self, "live_budgets", None) or {}).items():
                 if acct >= VT_ID_CTR:
                     if acct not in by_id:
@@ -6546,13 +6546,13 @@ class ShieldMaps:
         mountinfo = kguard.own_mountinfo() if mountinfo is None else mountinfo      # una vez para todos los ficheros
         comms = _comms()
         paths = exempt_paths(learned, comms)
-        keys = {}
-        self.paths_keys = {}
+        keys, paths_keys = {}, {}
         for p, bits in paths.items():
             k = exe_key_of(p, mountinfo)
             if k is not None:
                 keys[k] = keys.get(k, 0) | bits
-                self.paths_keys[p] = k
+                paths_keys[p] = k
+        self.paths_keys = paths_keys      # entera y de una vez: la lee también el hilo de los registros
         # revisión de L1 (punto 5d): el runc de un Docker dentro de un contenedor, por su inodo y solo si es el de su
         # imagen; nunca por su contenido (antes su resumen entraba en `hashes`, que vale en todo el host)
         inner = inner_runtime_verdicts(comms=comms)
@@ -6575,8 +6575,8 @@ class ShieldMaps:
         if sig != getattr(self, "_rt_sig", None) or not self._rt_good[1]:
             hashes = self.as_first_seen(sig)
         for p in runtimes:
-            if p not in self._rt_good[0] and p not in self.unlooked and p in self.paths_keys:  # sigue vigilado, sin su excepción
-                keys[self.paths_keys[p]] = keys.get(self.paths_keys[p], 0) & ~X_RUNTIME
+            if p not in self._rt_good[0] and p not in self.unlooked and p in paths_keys:  # sigue vigilado, sin su excepción
+                keys[paths_keys[p]] = keys.get(paths_keys[p], 0) & ~X_RUNTIME
                 paths[p] &= ~X_RUNTIME
         self.set_exempt({k: v for k, v in keys.items() if v})
         if hashes is not None and (sig != getattr(self, "_rt_sig", None) or not hashes <= self.hashes):

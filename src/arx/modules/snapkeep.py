@@ -559,7 +559,7 @@ class Held:
         componerse de otros volúmenes, o que otro dispositivo sea la misma versión. Crecer, moverse de disco o pasar a RAID
         cambian lo de debajo, no qué volúmenes son. Solo se dice, una vez mientras dure."""
         with self.lock:
-            mine = [(self.specs[k], dev) for k, (_fd, dev) in self.have.items() if dev is not None and k in self.specs]
+            mine = [(self.specs[k], dev) for k, (_fd, dev) in list(self.have.items()) if dev is not None and k in self.specs]
         found: dict[tuple, dict] = {}
         pools: dict[str, tuple] = {}
         for uuid in {spec["pool"] for spec, _dev in mine}:

@@ -48,7 +48,7 @@ import time
 from arx import memo, runcmd
 from arx.i18n import tr
 from arx.modules import bpflsm as b
-from arx.modules import bpfasks, hookmode, kept, lastknown, proctrace, rareasks, sealedcopy, statsig, unitpowers
+from arx.modules import bpfasks, hookmode, kept, lastknown, proctrace, rareasks, sealedcopy, statsig, unitpowers, vitals
 from arx.textio import textlines
 
 HOOKS = {"setuid": "bpf_lsm_task_fix_setuid", "ptrace": "bpf_lsm_ptrace_access_check", "blk": "bpf_lsm_file_open",
@@ -1390,7 +1390,7 @@ class KernelCover:
             self._arm_credforge()
             if not self.loaded:
                 raise b.BpfError(0, tr("no kernel-cover program could load: {why}",
-                                       why="; ".join(f"{k}: {v[:80]}" for k, v in self.why.items()) or "?"))
+                                       why="; ".join(f"{k}: {v[:80]}" for k, v in list(self.why.items())) or "?"))
             for name in VICTIMS:
                 b.map_update(self.victims_fd, name.encode()[:15].ljust(16, b"\0"), struct.pack("<I", 1))
             self.keep_answering()
@@ -1480,7 +1480,7 @@ class KernelCover:
         """Lo que este núcleo tiene pero no cargó, con su porqué (revisión de L1, #7). Lo que el núcleo no trae
         (userns_create antes de 6.1) no cuenta como degradado."""
         absent = getattr(self, "absent", set())
-        return {h: why for h, why in (self.why or {}).items() if h not in self.loaded and h not in absent}
+        return {h: why for h, why in list((self.why or {}).items()) if h not in self.loaded and h not in absent}
 
     def _load_shield(self, hook: str, fds: dict) -> None:
         """Un programa de kshield: dormible donde sirve (el núcleo tiene bpf_ima_file_hash, 5.18+) y, si no, o si no lo
@@ -1956,26 +1956,33 @@ class KernelCover:
                 if fd == self.userns_fd:
                     ev["pid"] = ev["b"]   # la clave es la cuenta; el último proceso va en b; n, cuántos
                 ev["mode"] = self.modes.get(SUB_HOOK.get(ev["hook"], ev["hook"]), "full")
-                if ev["hook"] == "suidmap" and self.shield is not None:   # revisión de L1 (#9): para aceptar el par
-                    lk = self.shield.lib_key(ev["pid"])
-                    if lk:
-                        ev["lib_key"] = lk
-                if ev["hook"] == "anonscript" and self.shield is not None:
-                    ev["unit"] = self.shield.unit_name(ev["cg2"])
-                if ev["hook"] in rareasks.VALUED and self.shield is not None:
-                    rareasks.describe(ev, self.shield)
-                elif ev["hook"] == bpfasks.NAME and self.shield is not None:
-                    bpfasks.describe(ev, self.shield)
-                elif ev["hook"] in unitpowers.POWERS and self.shield is not None:
-                    ev["unit"] = self.shield.unit_name(ev["cg2"])
-                    ev["exe_known"] = self.shield.exe_of(ev["b"], ev["unit"] or "")
-                if ev["hook"] == "memdev":   # la razón de lockdown por su nombre (el número cambia con el núcleo)
-                    names = {v: k for k, v in (self.off.get("lockdown") or {}).items()}
-                    ev["reason"] = names.get(ev["a"], str(ev["a"]))
-                    if ev["denied"] and self.lock_put is not None and self.lock_put[0]:
-                        ev["locked"] = True          # con la autoprotección puesta: lo que pide la ventana
+                try:
+                    self._describe(ev)
+                except Exception as err:  # noqa: BLE001 - ya no está en el mapa: se dice como vino, y los demás también
+                    vitals.swallowed("kguard.KernelCover.drain", err)
                 out.append(ev)
         return out
+
+    def _describe(self, ev: dict) -> None:
+        """Lo que del registro solo se sabe mirando el servidor: la unidad, el programa, la razón por su nombre."""
+        if ev["hook"] == "suidmap" and self.shield is not None:   # revisión de L1 (#9): para aceptar el par
+            lk = self.shield.lib_key(ev["pid"])
+            if lk:
+                ev["lib_key"] = lk
+        if ev["hook"] == "anonscript" and self.shield is not None:
+            ev["unit"] = self.shield.unit_name(ev["cg2"])
+        if ev["hook"] in rareasks.VALUED and self.shield is not None:
+            rareasks.describe(ev, self.shield)
+        elif ev["hook"] == bpfasks.NAME and self.shield is not None:
+            bpfasks.describe(ev, self.shield)
+        elif ev["hook"] in unitpowers.POWERS and self.shield is not None:
+            ev["unit"] = self.shield.unit_name(ev["cg2"])
+            ev["exe_known"] = self.shield.exe_of(ev["b"], ev["unit"] or "")
+        if ev["hook"] == "memdev":   # la razón de lockdown por su nombre (el número cambia con el núcleo)
+            names = {v: k for k, v in (self.off.get("lockdown") or {}).items()}
+            ev["reason"] = names.get(ev["a"], str(ev["a"]))
+            if ev["denied"] and self.lock_put is not None and self.lock_put[0]:
+                ev["locked"] = True          # con la autoprotección puesta: lo que pide la ventana
 
     def close(self) -> None:
         if getattr(self, "valuable", None) is not None:

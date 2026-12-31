@@ -186,7 +186,7 @@ class LinkHold:
 
     def fds(self) -> list[int]:
         with self._lock:
-            return [fd for fds in self.held.values() for fd in fds]
+            return [fd for fds in list(self.held.values()) for fd in fds]
 
     def take(self, ids, cgroup_dir: str, theirs) -> bool:
         """Los enlaces `ids` (los del guardián: `theirs`, los que tiene abiertos) en lugar de los de antes. Primero se

@@ -50,6 +50,35 @@ class Counting(Isolated):
         self.assertIn("KeyError", st["where"]["response.x"]["error"])
         self.assertNotIn("sensors.z", st["where"])
 
+    def test_it_says_where_in_the_code_of_arx(self):
+        try:
+            vitals.silenced_status("x")
+        except TypeError as err:
+            vitals.swallowed("guard.y", err)
+        self.assertRegex(vitals.silenced_status()["where"]["guard.y"]["error"], r"^TypeError: .* \(vitals:\d+\)$")
+
+    def test_a_record_that_cannot_be_described_does_not_lose_the_others(self):
+        from arx.modules import kguard
+        c = object.__new__(kguard.KernelCover)
+        c.log_fd, c.userns_fd, c.modes, c.off, c.lock_put, c.shield = 1, 2, {}, {}, None, mock.Mock()
+        c.shield.unit_name.side_effect = [RuntimeError("changed size"), "a.service"]
+        c.shield.exe_of.return_value = "/x"
+        hook = next(iter(kguard.unitpowers.POWERS))
+        rec = {"hook": hook, "cg2": 1, "a": 0, "b": 0, "pid": 1, "denied": False}
+        with mock.patch.object(kguard.b, "map_items", lambda fd, *_a, **_k: {b"1": b"", b"2": b""} if fd == 1 else {}), \
+                mock.patch.object(kguard.b, "map_delete"), mock.patch.object(kguard, "decode", lambda *_a: dict(rec)):
+            got = c.drain()
+        self.assertEqual([e.get("unit") for e in got], [None, "a.service"])
+        self.assertIn("kguard.KernelCover.drain", vitals.silenced_status()["where"])
+
+    def test_the_table_of_programs_is_replaced_whole(self):
+        """La lee también el hilo de los registros: nunca a medio llenar."""
+        with open(os.path.join(MODULES, "kshield.py"), encoding="utf-8") as f:
+            tree = ast.parse(f.read())
+        filled = [n.lineno for n in ast.walk(tree) if isinstance(n, ast.Subscript) and isinstance(n.ctx, (ast.Store, ast.Del))
+                  and isinstance(n.value, ast.Attribute) and n.value.attr == "paths_keys"]
+        self.assertEqual(filled, [])
+
     def test_the_sites_remembered_are_bounded(self):
         for i in range(vitals.SILENCED_MAX + 50):
             vitals.swallowed(f"m.f{i}", ValueError(i))

@@ -5941,7 +5941,7 @@ def _shared_fds(keeper) -> list[int]:
     """De los objetos del gate, los que el siguiente vuelve a usar tal cual (el conjunto fijado y la guarda de sysctl): lo
     que este deje en el núcleo no se los niega."""
     cg, sec = _sysctl_guard(keeper), getattr(keeper, "sec", None)
-    return [fd for fd in (getattr(sec, "fds", None) or {}).values() if isinstance(fd, int) and fd >= 0] + \
+    return [fd for fd in list((getattr(sec, "fds", None) or {}).values()) if isinstance(fd, int) and fd >= 0] + \
         (list(cg.own_fds()) if cg is not None else [])
 
 
@@ -10908,7 +10908,7 @@ class Keeper:
             if self.lin.reused and getattr(getattr(self, "fg", None), "found_off", False):
                 self.lin.continuous = False   # no se sabe si sus rastreadores lo siguieron todo: credforge empieza de nuevo
             self.retry["lineage"].ok()
-            self.lin_why = "; ".join(f"{k}: {v[:120]}" for k, v in self.lin.why.items()) or None
+            self.lin_why = "; ".join(f"{k}: {v[:120]}" for k, v in list(self.lin.why.items())) or None
             self._lin_at = {"prune": time.monotonic()}
             self._announce(tr("▸ gate: process lineage in the kernel: {parts}", parts=", ".join(sorted(self.lin.loaded))))
             if self.lin.reused:
@@ -11271,7 +11271,7 @@ class Keeper:
         if not self._vt_resume:
             return
         now_ns = time.monotonic_ns() if now_ns is None else now_ns
-        due = [(k, u) for k, u in self._vt_resume.items() if u <= now_ns]
+        due = [(k, u) for k, u in list(self._vt_resume.items()) if u <= now_ns]
         if not due:
             return
         for (pid, birth), _u in due:
@@ -11589,7 +11589,7 @@ class Keeper:
             else:
                 old_kc.close()
                 self._shield_refresh()
-                self.kc_why = "; ".join(f"{k}: {v[:120]}" for k, v in self.kc.why.items()) or None
+                self.kc_why = "; ".join(f"{k}: {v[:120]}" for k, v in list(self.kc.why.items())) or None
                 at = getattr(self, "_kc_at", None)
                 if isinstance(at, dict):
                     at["mounted"] = -1e9
@@ -11617,9 +11617,9 @@ class Keeper:
                 self.kc_failed = False
                 self.retry["kcover"].ok()
                 self._shield_refresh()
-                self.kc_why = "; ".join(f"{k}: {v[:120]}" for k, v in self.kc.why.items()) or None
+                self.kc_why = "; ".join(f"{k}: {v[:120]}" for k, v in list(self.kc.why.items())) or None
                 self._announce(tr("▸ gate: kernel cover (bpf-lsm): {hooks}", hooks=", ".join(sorted(self.kc.loaded))))
-                nolu = sorted(h for h, m in self.kc.modes.items() if m == "nolu")
+                nolu = sorted(h for h, m in list(self.kc.modes.items()) if m == "nolu")
                 if nolu:   # bloque 10: sin loginuid, esos ganchos solo apuntan; que se sepa
                     print(tr("⚠ gate: the kernel cover runs without the login session on this kernel ({hooks}): it "
                              "only records, it refuses nothing", hooks=", ".join(nolu)), flush=True)
@@ -11854,7 +11854,7 @@ class Keeper:
                     if self.kc is not None:
                         self.kc.keep_answering()
                     if self.kc is not None and self.kc.retry_pin_guard():
-                        self.kc_why = "; ".join(f"{k}: {v[:120]}" for k, v in self.kc.why.items()) or None
+                        self.kc_why = "; ".join(f"{k}: {v[:120]}" for k, v in list(self.kc.why.items())) or None
                 at, maps, kc = self._kc_at, self.maps, self.kc
                 if maps is not None and now - at["accounts"] >= 1.0 and self._second_due(watch, now):
                     at["accounts"] = now
@@ -12710,7 +12710,7 @@ class Keeper:
             (self.lin.own_fds() if getattr(self, "lin", None) is not None else []) + \
             (self.rl.own_fds() if getattr(self, "rl", None) is not None else []) + \
             (list(self.maps.fds) if getattr(self, "maps", None) is not None else []) + \
-            ([fd for fd in self.sec.fds.values() if isinstance(fd, int) and fd >= 0]
+            ([fd for fd in list(self.sec.fds.values()) if isinstance(fd, int) and fd >= 0]
              if getattr(self, "sec", None) is not None else []) + self.own_links().fds() + \
             (cg.own_fds() if (cg := _sysctl_guard(self)) is not None else [])
         from arx.modules import kept
@@ -16264,7 +16264,7 @@ class Keeper:
 
     def _dest_vouched(self) -> dict:
         """{entrada: secreto} de los que guarda y valen."""
-        return {e: v for e, v in (self.__dict__.get("dest_box") or {}).items() if self._dest_ok(e, v)}
+        return {e: v for e, v in list((self.__dict__.get("dest_box") or {}).items()) if self._dest_ok(e, v)}
 
     def _dest_aside(self) -> dict:
         """{entrada: huella} de los que guarda y ninguna cuenta avaló."""
@@ -16333,7 +16333,7 @@ class Keeper:
             disk = dest_entries(read_capped(config.secrets_path()))
         except (TooLarge, ValueError, RecursionError, OSError):
             return
-        back = [e for e, v in self.dest_box.items() if disk.get(e) == v or self._dest_ok(e, disk.get(e))]
+        back = [e for e, v in list(self.dest_box.items()) if disk.get(e) == v or self._dest_ok(e, disk.get(e))]
         for e in back:
             self.dest_box.pop(e)
         if back:

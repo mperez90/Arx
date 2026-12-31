@@ -250,6 +250,18 @@ def counted(where: str, error: BaseException) -> None:
     _count_silenced(where, error)
 
 
+def _place(error: BaseException) -> str:
+    """« (kshield:6445 < kguard:1971)»: dónde saltó, en el código de Arx, y quién lo llamó. Sin eso, el error de un hilo
+    con cien pasos no dice cuál era."""
+    at, tb = [], error.__traceback__
+    while tb is not None:
+        code = tb.tb_frame.f_code
+        if f"{os.sep}arx{os.sep}" in code.co_filename:
+            at.append(f"{os.path.basename(code.co_filename).removesuffix('.py')}:{tb.tb_lineno}")
+        tb = tb.tb_next
+    return f" ({' < '.join(at[:-4:-1])})" if at else ""
+
+
 def _count_silenced(where: str, error: BaseException) -> None:
     try:
         rec = _silenced.get(where)
@@ -258,7 +270,7 @@ def _count_silenced(where: str, error: BaseException) -> None:
                 return
             rec = _silenced[where] = [0, "", 0.0]
         rec[0] += 1
-        rec[1] = f"{type(error).__name__}: {error}"[:160]
+        rec[1] = f"{type(error).__name__}: {error}"[:160] + _place(error)
         rec[2] = time.time()
     except Exception:  # noqa: BLE001 - contar nunca puede ser lo que falle
         pass

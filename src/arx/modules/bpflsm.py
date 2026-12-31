@@ -5885,7 +5885,7 @@ class SecretGuard:
         """Cuántos de «ids» no son de este conjunto ni de lo que este gate puso (guard_ids): lo que prune_ids puede
         quitar. Con 0 y sin sitio para lo que falta, ese conjunto no lo va a tener nunca."""
         listed = {struct.unpack("<I", k)[0] for k in map_items(self.fds["ids"], 4, 4, MAX_IDS)}
-        return len(listed - {int(v) for v in self.ids.values()})
+        return len(listed - {int(v) for v in list(self.ids.values())})
 
     def window_until(self, ktime_ns: int | None) -> bool:
         """Hasta cuándo está abierta la ventana de una cuenta, en el reloj de bpf_ktime_get_ns (CLOCK_MONOTONIC); None o 0:
@@ -6395,7 +6395,7 @@ class SecretGuard:
         """Revisión de gatepin (G2): fuera de «ids» todo lo que no es del conjunto ni está en `keep` (lo del backend
         de ahora): los de backends anteriores, de este gate o de otro, no se acumulan hasta llenarlo. Cuántos quitó."""
         self._note_custody()
-        own = {int(v) for k, v in self.ids.items() if _kept_id(k)}
+        own = {int(v) for k, v in list(self.ids.items()) if _kept_id(k)}
         want = own | {int(x) for x in keep}
         gone = 0
         for k in list(map_items(self.fds["ids"], 4, 4, MAX_IDS)):
@@ -6403,7 +6403,7 @@ class SecretGuard:
             if mid not in want:
                 map_delete(self.fds["ids"], k)
                 gone += 1
-        for name in [n for n, v in self.ids.items() if not _kept_id(n) and
+        for name in [n for n, v in list(self.ids.items()) if not _kept_id(n) and
                      int(v) not in want]:
             self.ids.pop(name, None)
         return gone
