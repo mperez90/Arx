@@ -645,15 +645,15 @@ class Others(Clean):
         g.own = gate.gateown.Own(g, gate.parse, gate.PERM_EVENTS)
         asked, now, err = [], [100.0], [OSError(errno.EMFILE, "x")]
 
-        def ready(r, w, x, t):
+        def ready(r, w=(), t=None):
             asked.append(list(r))
-            return [f for f in r if f == 91], [], []
+            return [f for f in r if f == 91], []
 
         def read(fd):
             if err[0]:
                 raise err[0]
             return b"", True
-        with mock.patch.object(gate.select, "select", ready), mock.patch.object(gate.fanfd, "read", read), \
+        with mock.patch.object(gate.fdwait, "wait", ready), mock.patch.object(gate.fanfd, "read", read), \
                 mock.patch.object(gate.time, "monotonic", lambda: now[0]):
             g.loop_once()
             self.assertIs(g.bait_error, err[0])

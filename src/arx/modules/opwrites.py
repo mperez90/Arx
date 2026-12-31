@@ -32,11 +32,11 @@ import fcntl
 import hashlib
 import os
 import re
-import select
 import stat as statmod
 import threading
 import time
 
+from arx import fdwait
 from arx.modules import opener
 
 KEEP_S = 900 + 60       # lo confirmado cuenta lo que dura «recién escrito» (execwatch.FRESH_SCRIPT_S) y un margen
@@ -613,7 +613,7 @@ class Tracker:
         """¿Todo lo que el núcleo encoló hasta ahora está leído y atendido? La cola vacía y, después, ningún lote a
         medias (el bucle marca `busy` antes de leer y lo quita al acabar el lote)."""
         try:
-            pending_events = self.fd >= 0 and bool(select.select([self.fd], [], [], 0)[0])
+            pending_events = self.fd >= 0 and fdwait.readable(self.fd)
         except (OSError, ValueError):
             pending_events = False
         return not pending_events and not self.busy

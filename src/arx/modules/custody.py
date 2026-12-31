@@ -20,13 +20,13 @@ import math
 import os
 import re
 import secrets
-import select
 import socket
 import stat
 import struct
 import threading
 import time
 
+from arx import fdwait
 from arx.i18n import N_, tr
 from arx.redact import printable
 
@@ -1646,7 +1646,7 @@ class Desk:
         """Attends to whoever speaks. True if a cgroup was created where a reader's lives."""
         eye = watch.fd if watch is not None else -1
         fds = [self._pipe[0], *([eye] if eye >= 0 else []), *[x for x in links if x.fileno() >= 0]]
-        got = select.select(fds, [], [], timeout)[0]
+        got = fdwait.wait(fds, (), timeout)[0]
         if self._pipe[0] in got:
             with contextlib.suppress(OSError):
                 os.read(self._pipe[0], 4096)

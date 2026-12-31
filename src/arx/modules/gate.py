@@ -61,7 +61,7 @@ import threading
 import time
 import types
 
-from arx import cgroupfs, config, fswalk, obstime, runcmd, stateseal, tpmseal
+from arx import cgroupfs, config, fdwait, fswalk, obstime, runcmd, stateseal, tpmseal
 from arx.i18n import tr
 from arx.modules import actorkey, evcursor, fanfd, fusefence, gatebreak, gateown, kept, lastknown, procid, statsig, turns, unitpath, \
     vitals, zonewalk
@@ -3199,7 +3199,7 @@ class Gate:
         due = first.due() if first is not None else None      # lo que espera a que se guarde un fichero
         late = self.own.enter()        # lo que se leyó con el bucle ocupado va antes que lo que quede en la cola
         try:
-            r = select.select(fds, [], [], 0 if late else POLL_MS / 1000 if due is None else min(due, POLL_MS / 1000))[0]
+            r = fdwait.wait(fds, (), 0 if late else POLL_MS / 1000 if due is None else min(due, POLL_MS / 1000))[0]
         finally:
             self.own.leave()
         if told >= 0 and told in r:    # el primer repaso, o zonas nuevas: lo recoge run_service
@@ -3275,7 +3275,7 @@ class Gate:
         if self.authorship is not None and self.authorship.candidates and not self.own.late:
             # B101: lo cerrado se confirma cuando la cola está leída hasta después de cerrarse (vacía ahora, o vaciada
             # por una lectura posterior a ese cierre)
-            if not select.select([self.fd], [], [], 0)[0]:
+            if not fdwait.readable(self.fd):
                 self.authorship.drained()
             elif drained_at is not None:
                 self.authorship.drained(before=drained_at)
@@ -4919,7 +4919,7 @@ def _verifier_only(cfg: dict | None, fg=None, opens: str = "off") -> int:
 def _rest(g, s: float) -> bool:
     """Esperar `s`, o hasta la señal de parar. True si hay que parar."""
     if g.wake_fd >= 0:
-        select.select([g.wake_fd], [], [], s)
+        fdwait.readable(g.wake_fd, s)
     else:
         time.sleep(s)
     return _take_stop_signal(g)

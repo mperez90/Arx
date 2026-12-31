@@ -5,12 +5,12 @@ from __future__ import annotations
 import contextlib
 import json
 import os
-import select
 import signal
 import socket
 import sys
 import time
 
+from arx import fdwait
 from arx.i18n import N_, tr
 from arx.modules import custody
 from arx.modules.custody import MIB, error_text, hours, state_text, what_text
@@ -506,7 +506,7 @@ def attach(s: socket.socket, stdin: int, stdout: int) -> int:
     try:
         while end is None and not wire.gone:
             reads = [wire, wake] + ([stdin] if entered and typing and len(wire.out) < 1 << 16 else [])
-            r, w, _ = select.select(reads, [wire] if wire.out else [], [], 5)
+            r, w = fdwait.wait(reads, [wire] if wire.out else (), 5)
             if wake in r:
                 os.read(wake, 512)
                 if entered:
@@ -567,4 +567,4 @@ def _write(fd: int, data: bytes) -> None:
         try:
             data = data[os.write(fd, data):]
         except (BlockingIOError, InterruptedError):
-            select.select([], [fd], [], 1)
+            fdwait.wait((), [fd], 1)

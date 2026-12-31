@@ -17,7 +17,6 @@ import hashlib
 import json
 import os
 import re
-import select
 import signal
 import socket
 import stat
@@ -26,7 +25,7 @@ import sys
 import termios
 import time
 
-from arx import textio
+from arx import fdwait, textio
 from arx.modules.custody import LEASE, LINE_MAX, OPENING_S, ORPHAN_S, USE_S
 
 SUB = "room"                  # the cgroup of the shell, below the one of the unit
@@ -174,7 +173,7 @@ class Gate:
         """The next line; None if it does not come in time."""
         until = time.monotonic() + timeout
         while (left := until - time.monotonic()) > 0:
-            if not select.select([self.sock], [], [], left)[0]:
+            if not fdwait.readable(self.sock, left):
                 return None
             got = self.lines()
             if got is None:
@@ -252,7 +251,7 @@ class Wire:
     def drain(self, timeout: float) -> None:
         until = time.monotonic() + timeout
         while self.out and not self.gone and (left := until - time.monotonic()) > 0:
-            select.select([], [self.sock], [], left)
+            fdwait.wait((), [self.sock], left)
             self.flush()
 
     def frames(self) -> list[tuple[bytes, bytes]]:
@@ -474,7 +473,7 @@ class Session:
             writes.append(self.master)
         ended = self.code is not None
         wait = 0.0 if ended and can_show else min(1.0, max(0.05, self.meter.until - now)) if now < self.meter.until else 1.0
-        r, w, _ = select.select(reads, writes, [], wait)
+        r, w = fdwait.wait(reads, writes, wait)
         if self.wake in r:
             with contextlib.suppress(OSError):
                 if b"T" in os.read(self.wake, 512):
@@ -518,7 +517,7 @@ class Session:
         """The last things for the gate and for the terminal."""
         if self.watch >= 0:
             with contextlib.suppress(OSError):
-                while select.select([self.watch], [], [], 0)[0]:
+                while fdwait.readable(self.watch):
                     data = os.read(self.watch, 65536)
                     if not data:
                         break
@@ -680,7 +679,7 @@ def _tell_opened(fan: int, w: int, root: str) -> None:
     said: set = set()
     inside = root.rstrip("/") + "/"
     while True:
-        select.select([fan], [], [])
+        fdwait.readable(fan, None)
         try:
             data = os.read(fan, 8192)
         except (BlockingIOError, InterruptedError, PermissionError, FileNotFoundError):
@@ -754,7 +753,7 @@ def first(wire: Wire, timeout: float = 10.0) -> dict:
     """The first frame of the terminal, that sends nothing else until the room is open."""
     until = time.monotonic() + timeout
     while not wire.gone and (left := until - time.monotonic()) > 0:
-        if select.select([wire], [], [], left)[0]:
+        if fdwait.readable(wire, left):
             for kind, data in wire.frames():
                 if kind == b"H":
                     return hello(data)

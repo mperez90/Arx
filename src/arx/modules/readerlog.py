@@ -20,9 +20,9 @@ from __future__ import annotations
 import ctypes
 import mmap
 import os
-import select
 import struct
 
+from arx import fdwait
 from arx.i18n import tr
 from arx.modules import bpflsm as b
 from arx.modules import execscript
@@ -207,13 +207,13 @@ class ReaderLog:
         """Espera a que el núcleo apunte algo; ¿apuntó algo? Lo del anillo solo avisa: se da por leído."""
         if self._ring is None or self.ring_fd is None:
             return False
-        ready, _, _ = select.select([self.ring_fd], [], [], timeout)
+        ready = fdwait.readable(self.ring_fd, timeout)
         if ready:
             mine, theirs = self._ring
             pos = ctypes.c_uint64.from_buffer(mine)
             pos.value = struct.unpack_from("<Q", theirs, 0)[0]
             del pos                       # sin esto, el mapa de memoria no se podría cerrar
-        return bool(ready)
+        return ready
 
     def peek(self) -> dict[bytes, dict]:
         """Lo apuntado, sin sacarlo: {clave: record}."""

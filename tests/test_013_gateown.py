@@ -111,10 +111,10 @@ class WhileTheLoopIsElsewhere(_Queue):
 
     def test_what_the_thread_took_after_the_loop_saw_it_does_not_hold_the_loop(self):
         one = self.event(OTHER)
-        real = gate.select.select
+        real = gate.fdwait.wait
 
-        def seen(fds, w, x, t):           # el bucle ve el aviso, y el hilo se lo lleva antes de que lo lea
-            got = real(fds, w, x, t)
+        def seen(fds, w, t):           # el bucle ve el aviso, y el hilo se lo lleva antes de que lo lea
+            got = real(fds, w, t)
             if got[0] and not took:
                 took.append(1)
                 self.away(9)
@@ -122,7 +122,7 @@ class WhileTheLoopIsElsewhere(_Queue):
                 self.g.own.away = None
             return got
         took = []
-        with mock.patch.object(gate, "select", types.SimpleNamespace(select=seen)):
+        with mock.patch.object(gate.fdwait, "wait", seen):
             self.g.loop_once()            # la tubería, como el grupo, espera a quien la lee vacía
         self.assertEqual((took, self.handled), ([1], []))
         self.assertTrue(self.tracker.busy)

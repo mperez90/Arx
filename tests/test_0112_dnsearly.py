@@ -161,7 +161,7 @@ class Listening(unittest.TestCase):
                 (dnsearly, "_subscribe", lambda group=dnsearly.GROUP: self.sock), (dnsearly, "_changes_socket", lambda: self.changes),
                 (dnsearly, "rule_identity", lambda: self.ident[0]), (dnsearly, "tcp_cookies", lambda: self.cookies),
                 (dnsearly, "network_up", lambda proc="/proc": self.net[0]), (dnsearly, "uptime", lambda proc="/proc": 4.5),
-                (dnsearly.select, "select", lambda r, w, x, t=None: (r, [], []))):
+                (dnsearly.fdwait, "wait", lambda r, w=(), t=None: (r, []))):
             p = mock.patch.object(obj, name, value)
             p.start()
             self.addCleanup(p.stop)
@@ -773,7 +773,7 @@ class NoProcesses(unittest.TestCase):
             dnsearly.rule_identity = lambda: (1, (2, 3))
             dnsearly.tcp_cookies = lambda: {5}
             dnsearly.network_up = lambda proc="/proc": False
-            dnsearly.select.select = lambda r, w, x, t=None: (r, [], [])
+            dnsearly.fdwait.wait = lambda r, w=(), t=None: (r, [])
             dnsearly._dbus_call = lambda *a, **k: None
             selfprotect.ask_gate = lambda req, **k: {}
             w = dnsearly.Watch()

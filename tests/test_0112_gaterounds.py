@@ -353,7 +353,7 @@ class AStepThatDoesNotComeBack(_Rounds):
     def test_one_that_cannot_wait_for_work_stops_going_round(self):
         self.r.start("files")
         self.assertTrue(self.r.first.wait(5) and until(lambda: self.r.piece is None and not self.r.asked))
-        with mock.patch.object(gaterounds.select, "select", side_effect=ValueError("x")):
+        with mock.patch.object(gaterounds.fdwait, "wait", side_effect=ValueError("x")):
             self.r._poke(self.r.wake_w)
             self.assertTrue(until(lambda: turns.status()["rounds"].get("fails", 0) >= 2))
             self.assertEqual(turns.status()["rounds"]["error"], "ValueError")

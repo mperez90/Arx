@@ -18,12 +18,12 @@ import ctypes
 import fcntl
 import mmap
 import os
-import select
 import stat
 import struct
 import threading
 import time
 
+from arx import fdwait
 from arx.modules import bpflsm as b
 from arx.modules import fusefence, hookmode, vitals
 
@@ -180,7 +180,7 @@ class Answers:
             while not self._stop.is_set():
                 try:
                     self.beat()
-                    select.select([self.ring_fd, self._wake[0]], [], [], BEAT_S)
+                    fdwait.wait([self.ring_fd, self._wake[0]], (), BEAT_S)
                     self.answer()
                     self._expire(time.monotonic_ns())
                 except Exception as err:  # noqa: BLE001 - se cuenta, y sigue contestando

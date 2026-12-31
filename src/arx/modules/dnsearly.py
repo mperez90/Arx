@@ -22,7 +22,6 @@ import collections
 import contextlib
 import errno
 import os
-import select
 import signal
 import socket
 import struct
@@ -30,7 +29,7 @@ import sys
 import threading
 import time
 
-from arx import config, statefile
+from arx import config, fdwait, statefile
 from arx.i18n import tr
 from arx.modules import vitals
 from arx.textio import textread
@@ -856,7 +855,7 @@ class Watch:
         if self.pending:
             wait = min(wait, max(0.0, self.checked + CHECK_MIN_S - self.now()))
         try:
-            select.select(socks, [], [], wait)
+            fdwait.wait(socks, (), wait)
         except (OSError, ValueError):
             pass
         t0 = self.now()

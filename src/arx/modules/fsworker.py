@@ -25,13 +25,14 @@ import itertools
 import json
 import os
 import re
-import select
 import signal
 import struct
 import subprocess
 import sys
 import threading
 import time
+
+from arx import fdwait
 
 DEADLINE_S = 10.0      # lo más que se espera SIN que el trabajador dé señales (un latido por segundo mientras lee)
 MAX_TOTAL_S = 120.0    # lo más que se espera aunque dé señales: lento, no colgado (se tira, sin marcar nada)
@@ -656,7 +657,7 @@ class _Reply:
 
     def _more(self, deadline: float) -> bool:
         left = deadline - time.monotonic()
-        if left <= 0 or not select.select([self.fd], [], [], left)[0]:
+        if left <= 0 or not fdwait.readable(self.fd, left):
             return False
         chunk = os.read(self.fd, 1 << 16)
         self.buf += chunk

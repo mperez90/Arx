@@ -990,9 +990,9 @@ class WhatWakesIt(unittest.TestCase):
         (self.dir / "no").write_text("")
         self.w.watch(self.files(self.dir / "no"))
         self.assertTrue(self.w.deaf)
-        with mock.patch.object(cv.select, "select", return_value=([], [], [])) as wait:
+        with mock.patch.object(cv.fdwait, "wait", return_value=([], [])) as wait:
             self.assertFalse(self.w.wait(cv.IDLE_S))
-        wait.assert_called_once_with([self.w.ends[0]], [], [], cv.TICK_S)
+        wait.assert_called_once_with([self.w.ends[0]], (), cv.TICK_S)
         self.w.watch({})
         self.assertFalse(self.w.deaf)
 

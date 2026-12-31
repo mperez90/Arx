@@ -13,10 +13,10 @@ entra en los discos de la máquina, y lo dice; en cuanto vuelve uno, otra vez to
 from __future__ import annotations
 
 import os
-import select
 import threading
 import time
 
+from arx import fdwait
 from arx.i18n import tr
 from arx.modules import turns, vitals
 
@@ -219,7 +219,7 @@ class Rounds:
             self._reach()
             fds = [f for f in (self.wake_r, g.dirwatch_fd) if f >= 0]
             try:
-                ready = select.select(fds, [], [], 0.0 if self.asked else 0.5 if g.rewalk_due else IDLE_S)[0]
+                ready = fdwait.wait(fds, (), 0.0 if self.asked else 0.5 if g.rewalk_due else IDLE_S)[0]
             except (OSError, ValueError) as e:   # el gate suelta sus grupos; si no es eso, deja de dar vueltas y se dice
                 if g.stop.wait(0.2):
                     return

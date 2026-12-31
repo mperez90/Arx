@@ -42,6 +42,8 @@ import threading
 import time
 import weakref
 
+from arx import fdwait
+
 SO_COOKIE = 57
 SO_PEERPIDFD = 77
 SYS_PIDFD_SEND_SIGNAL, SYS_PIDFD_OPEN, SYS_PIDFD_GETFD = 424, 434, 438     # los mismos en todas las arquitecturas
@@ -785,7 +787,7 @@ def _queue_empty(srv) -> bool:
     until = time.monotonic() + QUEUE_WAIT_S
     while True:
         try:
-            ready, _w, _x = select.select([srv], [], [], 0)
+            ready = fdwait.readable(srv)
         except (OSError, ValueError):
             return False
         if not ready:

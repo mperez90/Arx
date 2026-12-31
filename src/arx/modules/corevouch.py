@@ -17,13 +17,12 @@ from __future__ import annotations
 import contextlib
 import os
 import re
-import select
 import shlex
 import struct
 import threading
 import time
 
-from arx import fswalk
+from arx import fdwait, fswalk
 from arx.modules import coreguard as cg, vitals
 from arx.pkgstep import ASKED_S
 
@@ -983,7 +982,7 @@ class Wake:
             time.sleep(min(seconds, TICK_S))
             return False
         short = self.deaf or seconds <= TICK_S
-        got = select.select([self.ends[0], *(() if short else (self.fd,))], [], [], min(seconds, TICK_S) if short else seconds)[0]
+        got = fdwait.wait([self.ends[0], *(() if short else (self.fd,))], (), min(seconds, TICK_S) if short else seconds)[0]
         for fd in got:
             try:
                 while os.read(fd, 65536):

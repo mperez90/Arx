@@ -34,7 +34,6 @@ import json
 import os
 import re
 import secrets
-import select
 import signal
 import socket
 import stat
@@ -45,7 +44,7 @@ import threading
 import time
 from pathlib import Path
 
-from arx import config, i18n, memo, obstime, runcmd
+from arx import config, fdwait, i18n, memo, obstime, runcmd
 from arx.i18n import tr
 from arx.modules import arxprog, bootclock, earlyunits, statsig, unitcheck, vitals
 from arx.textio import textlines, textread
@@ -13219,7 +13218,6 @@ class Keeper:
         """Un hilo por cliente (revisión 0.1.2, O5): antes se atendía de uno en uno, y cada comprobación con scrypt 2^17
         tarda 0,2-0,5 s; nueve órdenes a la vez dejaban sin respuesta a la consulta de estado más de 2 s y a varias
         con «conexión rechazada». scrypt va además con un semáforo de heavy_max() (128 MiB cada uno)."""
-        import select as _select
         from arx.modules import peerid, turns
         server = self._server
         if server is not None:
@@ -13229,7 +13227,7 @@ class Keeper:
             try:
                 # V1 (peerid): lo aceptado se apunta como abierto en el mismo paso que el accept (bajo el cerrojo con que
                 # holds_by_name las cuenta): con la cola vacía, toda conexión al gate está entre las apuntadas
-                _select.select([server], [], [])
+                fdwait.readable(server, None)
                 with peerid.accepting():
                     server.setblocking(False)
                     try:
@@ -20704,7 +20702,7 @@ class StopPolicy:
             time.sleep(timeout)
         else:
             try:
-                ready = bool(select.select([w[0]], [], [], timeout)[0])
+                ready = fdwait.readable(w[0], timeout)
             except (OSError, ValueError):
                 time.sleep(timeout)
         return ready or self._pending or self._closed

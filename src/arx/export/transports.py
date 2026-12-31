@@ -16,7 +16,6 @@ import hmac
 import http.client
 import ipaddress
 import os
-import select
 import socket
 import ssl
 import stat
@@ -24,7 +23,7 @@ import time
 import urllib.parse
 import urllib.request
 
-from arx import redact
+from arx import fdwait, redact
 from arx.i18n import tr
 from arx import __version__
 from arx.modules import safepath
@@ -234,10 +233,9 @@ class Syslog:
         """¿Cerró el receptor la conexión? Un receptor syslog nunca escribe: si el socket se puede leer, es su cierre (o
         una alerta TLS). Escribir en ella «saldría bien» y se perdería: el kernel aún no sabe que está muerta."""
         try:
-            readable, _w, _x = select.select([self.sock], [], [], 0)
+            return fdwait.readable(self.sock)
         except (OSError, ValueError):
             return True
-        return bool(readable)
 
     def send(self, messages: list[bytes]) -> None:
         if self.sock is not None and self.transport != "udp" and self._peer_closed():

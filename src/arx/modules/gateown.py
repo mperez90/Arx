@@ -14,10 +14,10 @@ from __future__ import annotations
 
 import errno
 import os
-import select
 import threading
 import time
 
+from arx import fdwait
 from arx.modules import fanfd, vitals
 
 LOOK_S = 0.1
@@ -51,7 +51,7 @@ class Own:
         después de que el bucle los viera: entonces, nada (están apartados, para la vuelta siguiente)."""
         with self.lock:
             fd = self.gate.fd
-            while fd >= 0 and select.select([fd], [], [], 0)[0]:
+            while fd >= 0 and fdwait.readable(fd):
                 data, emptied = fanfd.read(fd)
                 if data or emptied:                    # si no, uno de un fichero que no se puede abrir: detrás puede haber más
                     return data, emptied
@@ -123,7 +123,7 @@ class Own:
             fd, away = self.gate.fd, self.away
             if fd < 0 or away is None or time.monotonic() - away < (STUCK_S if self._suspect() else AWAY_S) or len(self.late) >= LATE_MAX:
                 return 0
-            if not select.select([fd], [], [], 0)[0]:
+            if not fdwait.readable(fd):
                 return 0
             tracker = self.gate.authorship
             busy = tracker is not None and tracker.busy

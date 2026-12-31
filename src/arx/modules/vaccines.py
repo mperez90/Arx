@@ -32,7 +32,7 @@ import urllib.error
 import urllib.request
 from datetime import datetime, timedelta, timezone
 
-from arx import __version__, config, consensus, runcmd
+from arx import __version__, config, consensus, fdwait, runcmd
 from arx.i18n import tr
 from arx.modules import recon, response, sandbox, sensors, statsig
 from arx.redact import printable
@@ -393,7 +393,6 @@ def _match_watched(patterns, texts, cpu_s, re_s, dfa_s, run: RuleRun) -> RuleRun
     """Revisión L4 (M2), Python 3.10: `re` no atiende señales a mitad de una búsqueda, así que el presupuesto de cada
     regla lo vigila el padre: el hijo dice «S i» al empezar cada regla; si no acaba en su plazo, el padre lo mata y
     lanza otro desde esa regla, que va por el autómata. El autómata solo corre para las lentas."""
-    import select
     head = json.dumps({"rules": list(patterns), "sizes": [len(t) for t in texts]}).encode()
     body = b"".join(texts)
     force: set[int] = set()
@@ -422,7 +421,7 @@ def _match_watched(patterns, texts, cpu_s, re_s, dfa_s, run: RuleRun) -> RuleRun
         while True:
             now = time.monotonic()
             limit = min(t_end, deadline) if deadline else t_end
-            ready = select.select([fd], [], [], max(0.0, limit - now))[0]
+            ready = fdwait.readable(fd, limit - now)
             if not ready:
                 if current is not None and time.monotonic() < t_end and current not in force:
                     force.add(current)        # `re` no acabó a tiempo: esta regla, por el autómata

@@ -16,13 +16,13 @@ from __future__ import annotations
 
 import ctypes
 import os
-import select
 import struct
 import sys
 import threading
 import time
 from typing import Callable
 
+from arx import fdwait
 from arx.modules import vitals
 
 LATENCY_BUDGET_S = 5.0   # de un cambio a la acción, como mucho (plan maestro §2)
@@ -363,7 +363,7 @@ class _Watcher:
             fds = [self.rpipe] + ([self.fd] if self.fd is not None else [])
             timeout = None if due is None else max(0.0, due - time.monotonic())
             try:
-                ready, _, _ = select.select(fds, [], [], timeout)
+                ready = fdwait.wait(fds, (), timeout)[0]
             except (OSError, ValueError):
                 break
             if self.rpipe in ready:
