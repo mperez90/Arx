@@ -126,6 +126,54 @@ class Disks:
                     out.add(dev)
         return out
 
+    def held(self, seeds) -> str:
+        """The image file or the network disk that one of those devices is made of, looking through every layer. "": they
+        are disks all the way down."""
+        seen, todo = set(), list(seeds)
+        while todo and len(seen) < MAX_NODES:
+            dev = todo.pop()
+            if dev in seen:
+                continue
+            seen.add(dev)
+            whole = self.whole(dev)
+            if whole is not None:
+                todo.append(whole)
+                continue
+            name = os.path.basename(os.path.realpath(self.base(dev)))
+            behind = kguard._read(f"{self.base(dev)}/loop/backing_file").rstrip("\n")
+            if behind:
+                if (under := kguard._rdev(self.dev + behind)) is None or not behind.startswith("/dev/"):
+                    return behind
+                todo.append(under)
+            elif name.startswith("nbd"):
+                return f"/dev/{name}"
+            todo += self.beside(dev, "slaves")
+        return ""
+
+    def under(self, path: str) -> list[tuple[int, int]]:
+        """The devices of the file system that file or folder is on, and of no other."""
+        from arx import cgroupfs
+        from arx.modules import fusefence
+        try:
+            fd = os.open(path, getattr(os, "O_PATH", os.O_RDONLY) | os.O_CLOEXEC | os.O_NOFOLLOW)
+        except OSError:
+            return []
+        try:
+            st, kind = os.fstat(fd), cgroupfs.fstype(fd)
+            source = str((fusefence.mount_of_fd(fd) or {}).get("source") or "") if kind == BTRFS_MAGIC else ""
+        finally:
+            os.close(fd)
+        if os.major(st.st_dev):
+            return [(os.major(st.st_dev), os.minor(st.st_dev))]
+        first = kguard._rdev(self.dev + source) if source.startswith("/") else None
+        if first is None:
+            return []
+        for group in kguard._btrfs_groups(self.sys):
+            found = [rd for p in group if (rd := kguard._rdev(self.dev + p)) is not None]
+            if first in found:
+                return found
+        return [first]
+
     def names(self) -> list[str]:
         try:
             return sorted(os.listdir(f"{self.sys}/block"))

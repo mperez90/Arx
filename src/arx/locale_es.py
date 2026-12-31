@@ -18919,6 +18919,8 @@ ES = {
         "hay más de 48 niveles de carpetas: {path}",
     "another file system is mounted inside: {path}. Put it in custody on its own":
         "dentro hay montado otro sistema de ficheros: {path}. Ponlo en custodia por su lado",
+    "the disk of {path} is {held}, and whoever reads that reads the folder: put the folder on a partition or a volume of this server":
+        "el disco de {path} es {held}, y quien lee eso lee la carpeta: pon la carpeta en una partición o un volumen de este servidor",
     "{path} has another name (a hard link) outside: remove that name first (find / -samefile …)":
         "{path} tiene otro nombre (un enlace duro) fuera: quita antes ese nombre (find / -samefile …)",
     "there are too many now":

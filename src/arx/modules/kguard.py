@@ -2124,12 +2124,17 @@ def _rdev(path: str) -> tuple[int, int] | None:
 
 def _btrfs_devices(sys_root: str) -> list[str]:
     """Todos los discos de cada btrfs montado (uno multidispositivo solo enseña uno en mountinfo)."""
+    return [d for group in _btrfs_groups(sys_root) for d in group]
+
+
+def _btrfs_groups(sys_root: str) -> list[list[str]]:
+    """Los discos de cada btrfs montado, cada uno por su lado."""
     out = []
     base = f"{sys_root}/fs/btrfs"
     try:
         for fsid in os.listdir(base):
             try:
-                out += [f"/dev/{d}" for d in os.listdir(f"{base}/{fsid}/devices")]
+                out.append([f"/dev/{d}" for d in os.listdir(f"{base}/{fsid}/devices")])
             except OSError:
                 continue
     except OSError:

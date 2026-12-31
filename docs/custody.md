@@ -13,7 +13,8 @@ other people sign it.
    custodians: `sudo arx account custodian NAME on`. An account signs 72 hours after its last change of role, mark or
    factors, so do this first. Whoever asks never signs: with the superadmin, that makes three people at least.
 3. Close what has the folder open and put it in: `sudo arx custody add /srv/payroll`. If anything is missing, the command
-   says what and how to solve it.
+   says what and how to solve it. The folder has to be on a partition or a volume of the server, not inside a mounted
+   disk image or on a network disk.
 4. If a service reads the folder (the application, your backup, an antivirus that checks files as they are opened),
    declare it: `sudo arx custody reader add SERVICE /srv/payroll`. Two people sign.
 5. Look at it: `sudo arx custody status` and `sudo arx doctor`.

@@ -239,6 +239,42 @@ class WhichOnes(Tree):
             self.put(f"block/loop{i}/loop/backing_file", behind + "\n")
         self.assertEqual(self.names("sda1"), ["loop0", "loop0p1", "sda", "sda1"])
 
+    def test_what_a_disk_is_made_of(self):
+        self.disk("sda", (8, 0), parts=(("sda1", (8, 1)),))
+        self.disk("nbd0", (43, 0), parts=(("nbd0p1", (43, 1)),))
+        for i, behind in enumerate(("/dev/sda1", "/srv/a disk.img", "/dev/shm/x.img", "/srv/gone.img (deleted)", "/dev/loop1")):
+            self.disk(f"loop{i}", (7, i), parts=((f"loop{i}p1", (259, i)),))
+            self.put(f"block/loop{i}/loop/backing_file", behind + "\n")
+        self.disk("dm-0", (253, 0), "CRYPT-LUKS2-x", over=("loop1",))
+        self.disk("dm-1", (253, 1), "LVM-x", over=("sda", "dm-0"))
+        self.disk("dm-2", (253, 2), "CRYPT-LUKS2-y", over=("sda",))
+        held = lambda *names: self.disks.held([self.numbers[f"/dev/{n}"] for n in names])  # noqa: E731
+        for name, want in (("sda1", ""), ("loop0p1", ""), ("dm-2", ""), ("loop1p1", "/srv/a disk.img"),
+                           ("loop2", "/dev/shm/x.img"), ("loop3", "/srv/gone.img (deleted)"), ("loop4", "/srv/a disk.img"),
+                           ("dm-0", "/srv/a disk.img"), ("dm-1", "/srv/a disk.img"), ("nbd0p1", "/dev/nbd0")):
+            self.assertEqual(held(name), want, name)
+        self.assertEqual(held("sda", "loop2"), "/dev/shm/x.img")
+        self.assertEqual(held(), "")
+        self.assertEqual(self.disks.held([(99, 1)]), "")
+
+    def test_the_devices_of_one_file_system(self):
+        from arx import cgroupfs
+        from arx.modules import fusefence
+        for i, name in enumerate(("sda", "sdb", "sdc", "sdd")):
+            self.numbers[f"/dev/{name}"] = (8, 16 * i)
+        for d in ("one/devices/sda", "one/devices/sdb", "two/devices/sdc"):
+            os.makedirs(f"{self.sys}/fs/btrfs/{d}")
+        for number, magic, source, want in (
+                (os.makedev(8, 1), 0xEF53, "", [(8, 1)]), (os.makedev(0, 40), 0x01021994, "tmpfs", []),
+                (os.makedev(0, 40), rawdisk.BTRFS_MAGIC, "/dev/sdb", [(8, 0), (8, 16)]),
+                (os.makedev(0, 40), rawdisk.BTRFS_MAGIC, "/dev/sdc", [(8, 32)]),
+                (os.makedev(0, 40), rawdisk.BTRFS_MAGIC, "/dev/sdd", [(8, 48)])):
+            with mock.patch.object(rawdisk.os, "fstat", lambda fd, n=number: types.SimpleNamespace(st_dev=n)), \
+                    mock.patch.object(cgroupfs, "fstype", lambda fd, m=magic: m), \
+                    mock.patch.object(fusefence, "mount_of_fd", lambda fd, s=source: {"source": s}):
+                self.assertEqual(sorted(self.disks.under(self.dir)), want, source)
+        self.assertEqual(self.disks.under(f"{self.dir}/nada"), [])
+
     def test_a_circle_and_a_limit(self):
         self.disk("a", (253, 0), "x")
         self.disk("b", (253, 1), "x", over=("a",))

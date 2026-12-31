@@ -382,6 +382,13 @@ def _refused(path: str) -> str | None:
     return custodybook.refused(path)
 
 
+def _held(path: str) -> str:
+    """The image file (or network disk) the file system of that path is in. "": a disk or a volume."""
+    from arx.modules import rawdisk
+    disks = rawdisk.Disks()
+    return disks.held(disks.under(path))
+
+
 def _root_of(r: dict):
     try:
         from arx.modules.custodybook import Root
@@ -1079,6 +1086,8 @@ class Desk:
         is_dir = stat.S_ISDIR(st.st_mode)
         if (why := _refused(path)) is not None:
             raise No("place", detail=why)
+        if held := _held(path):
+            raise No("image", path=path, held=held)
         if not is_dir and st.st_nlink > 1:
             raise No("links", path=path)
         unknown = [n for n in names if n not in self._photos()]
@@ -2213,6 +2222,9 @@ def error_text(r: dict | None) -> str:
         return tr("there are more than 48 levels of folders: {path}", path=path)
     if why == "mount":
         return tr("another file system is mounted inside: {path}. Put it in custody on its own", path=path)
+    if why == "image":
+        return tr("the disk of {path} is {held}, and whoever reads that reads the folder: put the folder on a partition or "
+                  "a volume of this server", path=path, held=printable(str(r.get("held"))))
     if why == "links":
         return tr("{path} has another name (a hard link) outside: remove that name first (find / -samefile …)",
                   path=path)

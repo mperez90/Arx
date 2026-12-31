@@ -302,6 +302,10 @@ class Poner(Base):
         self.no(self.add(), "links")
         self.no(self.add(path=self.path + "/a.c"), "links")
         os.unlink(self.dir + "/fuera.c")
+        with mock.patch.object(custody, "_held", lambda path: "/srv/disco.img"):
+            got = self.add()
+            self.no(got, "image")
+            self.assertIn("/srv/disco.img", custody.error_text(got))
         self.no(self.add(names=["nadie"]), "who")
         self.book.why = "falta x"
         self.assertIn("falta x", custody.error_text(self.no(self.add(), "ready")))
