@@ -876,9 +876,10 @@ def _barred(run: dict, blocked: dict) -> bool:
     return blocked[run["key"]]
 
 
-def _note_owners(base: dict, now: float) -> None:
+def _note_owners(base: dict, now: float, gone=()) -> None:
     """De qué paquete es cada fichero vigilado, apuntado mientras está: cuando se quita el paquete ya no se puede
-    preguntar. Un enlace es de quien trae el fichero al que lleva. Solo cuando cambian los paquetes o lo vigilado."""
+    preguntar. Un enlace es de quien trae el fichero al que lleva. Solo cuando cambian los paquetes o lo vigilado.
+    Lo que se llevó una retirada reciente sigue apuntado aunque ya no se vigile: queda por juzgar lo que nombraba."""
     from arx.modules import nssorder, pkgdb, pkgtx, provenance
     d = _load()
     files = base.get("integrity_files") or {}
@@ -897,7 +898,9 @@ def _note_owners(base: dict, now: float) -> None:
         owners = pkgdb.owners(sorted(set(real.values())))
     except provenance.NoAnswer:
         return
-    own = {p: d["own"][p] for p in paths if p not in real and p in d["own"]}
+    leaving, watched = {n for r in gone for n in r["packages"]}, set(paths)
+    own = {p: pkg for p, pkg in d["own"].items()
+           if p not in real and (p in watched or pkg in leaving and not os.path.lexists(p))}
     own.update({p: pkg.partition(":")[0] for p, r in real.items() if (pkg := owners.get(r)) and pkg != "?"})
     d.update(own=own, own_sig=sig)
 
@@ -1079,7 +1082,7 @@ def absorb(findings: list[dict], base: dict) -> list[dict]:
     candidates = findings + [{**h["f"], "_held": h["at"]} for h in held]
     try:
         runs, gone = installs(now), removals(now)
-        _note_owners(base, now)
+        _note_owners(base, now, gone)
         _note_movers(base, now)
         blocked: dict[str, bool] = {}
         out: list[dict] = []

@@ -10,7 +10,7 @@ from unittest import mock
 
 os.environ["ARX_LANG"] = "es"
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
-from arx.modules import guard, intrusion, pkgaccounts, pkgstory, pkgtx, procring, users  # noqa: E402
+from arx.modules import guard, intrusion, pkgaccounts, pkgdb, pkgstory, pkgtx, procring, provenance, users  # noqa: E402
 
 PASSWD = "root:x:0:0:root:/root:/bin/bash\nmpz:x:1000:1000::/home/mpz:/bin/bash\nwww-data:x:33:33::/var/www:/usr/sbin/nologin\n"
 GROUP = "root:x:0:\nsudo:x:27:mpz\nadm:x:4:\nssl-cert:x:110:\nwww-data:x:33:\nmpz:x:1000:\n"
@@ -320,9 +320,9 @@ class StoryBase(World):
         now = time.time()
         self.windows = {"redis-server": [{"t0": now - 60, "t1": now - 50, "ver": "5:7.0.15-1", "kind": "install"}]}
         self.accepted = []
-        self.owner = {"/usr/bin/redis-server": "redis-server", "/usr/bin/dash": "dash", "/usr/bin/other": "other"}
+        self.owner = {"/usr/bin/no-host-redis": "redis-server", "/usr/bin/dash": "dash", "/usr/bin/other": "other"}
         self.strict = {}
-        self.port = ("ok", {"exes": ["/usr/bin/redis-server"], "units": ["redis-server.service"]})
+        self.port = ("ok", {"exes": ["/usr/bin/no-host-redis"], "units": ["redis-server.service"]})
         self.patch(baseline, "accept", lambda k, i: self.accepted.append((k, i)) or True)
         self.patch(baseline, "in_maturation", lambda b: False)
         self.patch(burst, "forget", lambda p: None)
@@ -330,7 +330,7 @@ class StoryBase(World):
         self.patch(guard, "_pkg_file_strict", lambda p: self.strict.get(p, "ok"))
         self.patch(guard, "_unit_files", lambda u: ("/usr/lib/systemd/system/" + u, []))
         self.owner["/usr/lib/systemd/system/redis-server.service"] = "redis-server"
-        self.patch(guard, "_exec_entries", lambda u: [("/usr/bin/redis-server", [])])
+        self.patch(guard, "_exec_entries", lambda u: [("/usr/bin/no-host-redis", [])])
         self.patch(guard, "_unit_env_files", lambda u: [])
         self.patch(pkgstory, "_port", lambda t, p: self.port)
         self.patch(pkgstory, "_harm", lambda e, f: False)
@@ -387,7 +387,7 @@ class Story(StoryBase):
         self.assertEqual(b["burst"]["phase"], "escalated")
 
     def test_what_does_not_match_alerts_on_its_own(self):
-        for name, change in {"fichero cambiado": lambda: self.strict.update({"/usr/bin/redis-server": "no"}),
+        for name, change in {"fichero cambiado": lambda: self.strict.update({"/usr/bin/no-host-redis": "no"}),
                              "unidad de otro": lambda: self.owner.update(
                                  {"/usr/lib/systemd/system/redis-server.service": "other"}),
                              "sin dueño": lambda: self.owner.clear(),
@@ -452,7 +452,7 @@ class Story(StoryBase):
         self.assertFalse(pkgstory._half_placed(path, {**run, "t0": now + 60}, now))   # ya estaba
 
     def test_undecided_waits(self):
-        self.strict["/usr/bin/redis-server"] = "pending"
+        self.strict["/usr/bin/no-host-redis"] = "pending"
         self.assertTrue(self.sweep(self.service())[0]["postponed"])
 
     def test_open_story_joins_nothing(self):
@@ -534,7 +534,7 @@ class Story(StoryBase):
         a = self.sweep(self.service())[0]
         now = time.time()
         self.windows["mosquitto"] = [{"t0": now - 20, "t1": now - 19, "ver": "2", "kind": "install"}]
-        self.owner["/usr/lib/systemd/system/mosquitto.service"] = self.owner["/usr/bin/redis-server"] = "mosquitto"
+        self.owner["/usr/lib/systemd/system/mosquitto.service"] = self.owner["/usr/bin/no-host-redis"] = "mosquitto"
         self.patch(pkgstory, "RUN_GAP_S", 10)
         self.patch(pkgstory, "SETTLE_S", 5)
         b = self.sweep(self.service("mosquitto.service"))
@@ -965,7 +965,7 @@ class SignIn(StoryBase):
         self.profile("unix", UNIX, "libpam-runtime")
         for kind in ("password", "session"):
             Path(f"{root}/pam/common-{kind}").write_text(COMMON.format(kind=kind, primary="$x", more="$y"))
-        self.module = "/usr/lib/aarch64-linux-gnu/security/pam_pwquality.so"
+        self.module = "/usr/lib/no-host-has-this/security/pam_pwquality.so"
         now = time.time()
         self.one = {"libpam-pwquality": [{"t0": now - 60, "t1": now - 50, "ver": "1.4.5", "kind": "install"}]}
 
@@ -1119,6 +1119,8 @@ class SignIn(StoryBase):
         self.write(STRONG)
         self.known()
         pkgstory._load()["own"][self.module] = "libpam-pwquality"
+        self.patch(pkgdb, "generation", lambda *_a: "g1")       # con gestor de paquetes, los dueños se rehacen
+        self.patch(pkgdb, "owners", lambda _paths: {})
         os.unlink(f"{os.path.dirname(os.path.dirname(self.file))}/pam-configs/pwquality")
         self.quit = {"libpam-pwquality"}
         self.windows = {"libpam-pwquality": [{"t0": now - 60, "t1": now - 50, "ver": "<none>", "kind": "remove"}]}
@@ -1130,6 +1132,28 @@ class SignIn(StoryBase):
         self.assertEqual([(f["kind"], f["sev"]) for f in out], [("package_removed", "low")])
         self.assertIn("su módulo en cómo entran las cuentas", out[0]["detail"])
         self.assertIn(self.file, self.adopted)
+
+    def test_whose_module_it_was_is_kept_until_its_line_is_judged(self):
+        """Con un gestor de paquetes que contesta, los dueños se rehacen; y el fichero común se puede juzgar un barrido
+        después que el módulo, cuando este ya no se vigila."""
+        self.quitting()
+        self.write(PLAIN)
+        gone = {"kind": "integrity", "sev": "high", "fp_key": f"integrity|{self.module}", "detail": "falta",
+                "target": {"file": "pam", "path": self.module}}
+        self.base["integrity_files"][self.module] = "h"
+        with mock.patch.object(provenance, "package_of", side_effect=provenance.NoAnswer("ocupado")):
+            self.assertEqual([f.get("postponed") for f in self.sweep(gone, self.change())
+                              if f["kind"] == "integrity"], [True])
+        self.assertNotIn(self.module, self.base["integrity_files"])
+        self.assertEqual(self.kinds(), ["package_removed"])
+
+    def test_whose_module_it_was_is_forgotten_after_the_removal(self):
+        self.quitting()
+        pkgstory._note_owners(self.base, time.time(), pkgstory.removals(time.time()))
+        self.assertIn(self.module, pkgstory._load()["own"])
+        self.patch(pkgdb, "generation", lambda *_a: "g2")
+        pkgstory._note_owners(self.base, time.time(), [])
+        self.assertNotIn(self.module, pkgstory._load()["own"])
 
     def test_a_line_of_somebody_else_does_not_go_with_it(self):
         self.quitting()
@@ -1490,7 +1514,7 @@ class AliasLink(Base):
         unit, link = os.path.join(lib, "redis-server.service"), os.path.join(etc, sub, name)
         os.makedirs(lib, exist_ok=True)
         os.makedirs(os.path.dirname(link), exist_ok=True)
-        Path(unit).write_text(f"[Service]\nExecStart=/usr/bin/redis-server\n[Install]\nAlias={alias}\n")
+        Path(unit).write_text(f"[Service]\nExecStart=/usr/bin/no-host-redis\n[Install]\nAlias={alias}\n")
         if not os.path.lexists(link):
             os.symlink(unit, link)
         from arx.modules import provenance
