@@ -34,6 +34,7 @@ ROUND_S = 10                    # cada cuánto se miran los procesos de los serv
 LIST_S = 600                    # cada cuánto se rehace la lista de ejecutables
 AGAIN_S = 60                    # lo que aún no se sabía de un fichero, cuándo se vuelve a mirar
 SPEND_S = 0.1                   # en cada vuelta, el tiempo que se dedica a comprobar ficheros
+FIRST_S = 0.5                   # y mientras no se ha mirado la lista entera: tras un arranque los servicios empiezan enseguida
 MAX_PROGRAMS = 2048
 MAX_EXTRA = MAX_STEPS = 256
 REST_S = 3                      # sin gestor ni cerrojo este tiempo: la instalación acabó
@@ -289,7 +290,7 @@ class Programs:
                 self.todo.append(p)
                 self.ask.append(p)
         self.owners()
-        until = time.monotonic() + SPEND_S
+        until = time.monotonic() + (SPEND_S if self.done else FIRST_S)
         while self.todo and time.monotonic() < until:
             p = self.todo.pop(0)
             self.known[p] = self.check(p, now)
@@ -1027,12 +1028,12 @@ class Vouch:
             self.answer(None)
             return IDLE_S
         self.installs.find()
-        if now - self.ticked >= TICK_S:
+        if now - self.ticked >= TICK_S or self.first():
             self.ticked = now
             self.tick(now)
         self.give()
         self.answer({*self.installs.now, *self.installs.later})
-        if self.installs.busy or now < self.soon:
+        if self.installs.busy or now < self.soon or self.first():
             return FAST_S
         return TICK_S if self.pending() else IDLE_S
 
@@ -1056,11 +1057,19 @@ class Vouch:
             self.met = met
             self.turn.notify_all()
 
+    def first(self) -> bool:
+        """¿Queda por comprobar parte de la primera lista? Sin pausas, y cada vuelta da a los mapas lo que lleve."""
+        return self.core.left() > 0 and self.programs.fresh and not self.programs.done
+
+    def unseen(self) -> bool:
+        """¿Falta por comprobar algún ejecutable, o por mirar por primera vez los procesos de los servicios?"""
+        return not self.programs.done or bool(self.programs.todo) or self.rounded == float("-inf")
+
     def pending(self) -> bool:
         """¿Hay una instalación en marcha o algo sin comprobar?"""
         i = self.installs
-        return bool(i.now or i.asked or i.adopted or i.later or i.manager or self.during) or self.core.left() > 0 and (
-            not self.programs.done or bool(self.programs.todo))
+        return bool(i.now or i.asked or i.adopted or i.later or i.manager or self.during) or \
+            self.core.left() > 0 and self.unseen()
 
     def tick(self, now: float) -> None:
         self.installs.look(now)
@@ -1068,7 +1077,8 @@ class Vouch:
         live = bool(self.installs.now) or self.installs.busy
         self.carry(now, live)
         if self.core.left():
-            if now - self.rounded >= ROUND_S:
+            # Los procesos, con la lista ya comprobada: mirarlos lleva más que comprobarla entera.
+            if self.programs.listed > float("-inf") and not self.programs.todo and now - self.rounded >= ROUND_S:
                 self.rounded = now
                 if new := self.scripts.look() - self.programs.running:
                     self.programs.running |= new
@@ -1097,7 +1107,7 @@ class Vouch:
         week = self.core.left() > 0
         vouched = self.programs.keys() if week else {}
         if self.have is not None:
-            if week and not self.programs.done:
+            if week and self.unseen():
                 vouched = {**self.have, **vouched}
             else:
                 self.have = None

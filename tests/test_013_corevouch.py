@@ -689,6 +689,60 @@ class WhatAnInstallationChanges(Tree):
         self.assertEqual(self.look(cv.CARRY_S + 1, live=False), {})
 
 
+class TheFirstTurns(Tree):
+    """Tras un arranque los mapas están vacíos y los servicios empiezan enseguida: primero, la lista de los paquetes."""
+
+    def setUp(self):
+        super().setUp()
+        self.core = cg.CoreGuard()
+        self.core.base = {"week": 0, "services": [], "modules": []}
+        self.core.sec = object()
+        self.core.have = {"coreok": {b"viejo": struct.pack("<I", cg.VOUCHED | 2)}, "corepid": {}, "swaps": {}, "core": {}}
+        self.patch(tpmusers, "verdict", lambda p: True)
+        self.patch(cg, "file_ids", lambda ps: {p: os.path.basename(p).encode() for p in ps if os.path.exists(p)})
+        self.order = []
+        keeper = types.SimpleNamespace(_event=lambda *a, **k: None, _core_window=lambda: self.order.append(
+            sorted(k.decode() for k in self.core.vouched)))
+        self.v = cv.Vouch(keeper, self.core, str(self.proc))
+        self.addCleanup(self.v.wake.close)
+        self.v.installs.locks = ()
+        self.files = [self.file("a"), self.file("b")]
+        self.patch(self.v.programs, "paths", lambda: [*self.files, *sorted(self.v.programs.running)])
+        self.running = set()
+        self.patch(self.v.scripts, "look", lambda: self.order.append("procesos") or set(self.running))
+        self.assertGreater(self.core.left(), 0)
+
+    def test_the_list_goes_before_the_processes(self):
+        self.running = {self.file("c")}
+        self.assertEqual(self.v.step(0), cv.TICK_S)             # queda mirar los procesos: no duerme lo de reposo
+        self.assertEqual(self.order, [["a", "b", "viejo"]])
+        self.v.step(cv.TICK_S)
+        self.assertEqual(self.order[1:], ["procesos", ["a", "b", "c"]])     # lo heredado, hasta mirar también los de ellos
+        self.assertEqual(self.v.step(2 * cv.TICK_S), cv.IDLE_S)
+
+    def test_a_long_list_has_no_pauses_and_each_turn_gives_what_it_has(self):
+        self.patch(cv, "FIRST_S", 0.05)
+        do = self.v.programs.check
+        self.patch(self.v.programs, "check", lambda p, now: (time.sleep(0.06), do(p, now))[1])
+        self.assertEqual(self.v.step(0), cv.FAST_S)
+        self.assertEqual(self.order, [["a", "viejo"]])
+        self.assertEqual(self.v.step(cv.FAST_S), cv.TICK_S)
+        self.assertEqual(self.order[1:], [["a", "b", "viejo"]])
+
+    def test_afterwards_each_turn_spends_little(self):
+        self.v.step(0)
+        self.patch(cv, "SPEND_S", -1)
+        self.v.programs.todo = ["x"]
+        self.v.programs.look(1)
+        self.assertEqual(self.v.programs.todo, ["x"])
+
+    def test_without_an_answer_from_the_packages_it_does_not_spin(self):
+        self.patch(self.v.programs, "paths", mock.Mock(side_effect=pkgdb.NoAnswer("dpkg")))
+        self.assertEqual(self.v.step(0), cv.TICK_S)
+        self.assertEqual(self.v.step(cv.TICK_S), cv.TICK_S)
+        self.assertIn("procesos", self.order)
+
+
 class TheThread(Tree):
     def setUp(self):
         super().setUp()
@@ -704,6 +758,7 @@ class TheThread(Tree):
         self.addCleanup(self.v.wake.close)
         self.v.installs.locks = ()
         self.v.programs.relist = self.v.programs.look = lambda *a: None
+        self.v.programs.listed = 0
         self.v.scripts.look = set
 
     def test_a_manager_that_tells_waits_until_it_is_looked_at(self):
