@@ -6,6 +6,7 @@ import os
 
 os.environ["ARX_LANG"] = "es"
 
+import argparse  # noqa: E402
 import contextlib  # noqa: E402
 import errno  # noqa: E402
 import io  # noqa: E402
@@ -394,6 +395,22 @@ class ItsDisks(unittest.TestCase):
                 self.assertIs(custody_cli._encrypted(d, d + "/nada", d + "/btrfs"), False)
                 for where in ({"fstype": "btrfs", "source": "/dev/dm-9"}, {"fstype": "tmpfs", "source": "dm-0"}, None):
                     self.assertIsNone(custody_cli._encrypted(d, d + "/nada", d + "/btrfs"))
+
+    def test_the_services_that_read_its_tables_are_named(self):
+        with tempfile.TemporaryDirectory() as d:
+            for name in ("snapperd.service", "otra.service"):
+                with open(f"{d}/{name}", "w", encoding="ascii", newline="\n") as f:
+                    f.write("[Service]\n")
+            for kind, want in (("btrfs", ["snapperd.service"]), ("ext4", [])):
+                with mock.patch.object(fusefence, "mount_of_fd", side_effect=lambda fd, kind=kind: {"fstype": kind}):
+                    self.assertEqual(custody_cli.table_readers(d, (d + "/nada", d)), want)
+            self.assertEqual(custody_cli.table_readers(d + "/no", (d,)), [])
+            args = argparse.Namespace(path=d, roles="admin", accounts="")
+            out = io.StringIO()
+            with mock.patch.object(custody_cli, "table_readers", return_value=["snapperd.service"]), \
+                    mock.patch.object(custody_cli, "_pass", return_value=None), contextlib.redirect_stdout(out):
+                self.assertEqual(custody_cli._add(args), 1)
+            self.assertIn(f"  sudo arx custody reader add snapperd.service {d}\n", out.getvalue())
 
 
 # ── las órdenes que se miran ─────────────────────────────────────────────────

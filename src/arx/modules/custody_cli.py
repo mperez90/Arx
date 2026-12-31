@@ -19,6 +19,10 @@ from arx.redact import printable
 ADD_S = 300                   # a big folder is looked at whole
 ROOM_S = 20                   # for the room to be ready to be entered
 STEP_S = 2.0                  # between two looks at a request
+# they keep snapshots or check the disk, and to do it they read the tables of the whole btrfs
+TABLE_READERS = ("snapperd.service", "btrbk.service", "btrfs-scrub.service")
+UNIT_DIRS = ("/etc/systemd/system", "/run/systemd/system", "/usr/local/lib/systemd/system", "/usr/lib/systemd/system",
+             "/lib/systemd/system")
 
 
 def register(sub) -> None:
@@ -113,6 +117,11 @@ def _add(args) -> int:
              "it has to be declared after this (arx custody reader add SERVICE {path}), and until then it will not be able "
              "to. Taking a file out, or ending the custody, needs two other people to sign.", path=printable(path)))
     print(tr("Back up that disk with a tool that reads files by their path, not by their number as xfsdump does."))
+    if units := table_readers(path):
+        print(tr("On this btrfs, {units} can go on listing and deleting snapshots, or checking the disk, once declared as a "
+                 "reader of every folder in custody on it. After this:", units=", ".join(units)))
+        for unit in units:
+            print(f"  sudo arx custody reader add {unit} {printable(path)}")
     gate = _pass("configure", custody.action("add", path, roles, names))
     if gate is None:
         return 1
@@ -149,8 +158,8 @@ def unencrypted(path: str) -> str | None:
               "it holds. Encrypt it with LUKS.", path=printable(path))
 
 
-def _btrfs_disks(path: str, sys_btrfs: str) -> list[str]:
-    """The disks of the btrfs that holds it; none if it is not one. It opens nothing: the path may be in custody."""
+def _btrfs_at(path: str) -> dict | None:
+    """The mount of the btrfs that holds it; None if it is not one. It opens nothing: the path may be in custody."""
     from arx.modules import fusefence
     try:
         fd = os.open(path, getattr(os, "O_PATH", os.O_RDONLY) | os.O_CLOEXEC)
@@ -158,8 +167,24 @@ def _btrfs_disks(path: str, sys_btrfs: str) -> list[str]:
             at = fusefence.mount_of_fd(fd) or {}
         finally:
             os.close(fd)
-        if at.get("fstype") != "btrfs":
-            return []
+    except OSError:
+        return None
+    return at if at.get("fstype") == "btrfs" else None
+
+
+def table_readers(path: str, dirs: tuple = UNIT_DIRS) -> list[str]:
+    """The services of this server that read the tables of a btrfs, if the path is on one."""
+    if _btrfs_at(path) is None:
+        return []
+    return [u for u in TABLE_READERS if any(os.path.isfile(f"{d}/{u}") for d in dirs)]
+
+
+def _btrfs_disks(path: str, sys_btrfs: str) -> list[str]:
+    """The disks of the btrfs that holds it; none if it is not one."""
+    at = _btrfs_at(path)
+    if at is None:
+        return []
+    try:
         name = os.path.basename(os.path.realpath(at.get("source") or ""))
         for one in os.listdir(sys_btrfs):
             base = f"{sys_btrfs}/{one}/devices"

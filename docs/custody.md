@@ -65,6 +65,11 @@ Custody works on btrfs as on ext4 and XFS, and takes its subvolumes and snapshot
   stats`, `btrfs filesystem show`, `btrfs send`) run from a service that is a reader of every folder in custody on that
   disk. For a monthly scrub, declare its service: `sudo arx custody reader add btrfs-scrub.service /srv/payroll`. `df`,
   `usage`, `balance` and making a snapshot work from any terminal; `usage` may leave out the detail of each device.
+- **Snapper** lists, compares and deletes its snapshots through one service, also when its timers or `snapper` in a
+  terminal do it: `sudo arx custody reader add snapperd.service /srv/payroll`, for each folder in custody on that disk.
+  Restart it once the folder is declared. `arx custody add` shows the command when it finds the service.
+- **Timeshift** and other tools started by cron need a service of their own to be declared as a reader: a unit whose
+  `ExecStart=` is that command, and a timer instead of the line in cron.
 - **If `add` says that a folder cannot be told apart from another one,** it is the top of a subvolume created at the same
   time as others, as installers do. Put a folder inside it in custody, or create it again.
 

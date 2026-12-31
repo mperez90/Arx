@@ -2256,7 +2256,7 @@ commands changes.
 subvolumes inside it go with it. A subvolume that holds a folder in custody can be renamed where it is; to move it, delete
 it or restore the system from a snapshot, take the folder out first. The commands that read the tables of the whole disk
 (`btrfs subvolume list`, `btrfs scrub`, `btrfs send`) run from a service that is a reader of every folder in custody on
-that disk. The details are in [custody.md](custody.md#on-btrfs).
+that disk; for Snapper, that service is `snapperd.service`. The details are in [custody.md](custody.md#on-btrfs).
 
 The disk the files are on, the swap and the kernel's memory are only read raw by the programs that already did on this
 server when the first folder went in. A new one is accepted inside a change window.

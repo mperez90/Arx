@@ -18967,6 +18967,10 @@ ES = {
     "your team did it: arx account list":
         "se quitó la cuenta {who} y hay ficheros en custodia: ya no puede firmar. Si no lo hizo nadie de tu "
         "equipo: arx account list",
+    "On this btrfs, {units} can go on listing and deleting snapshots, or checking the disk, once declared as a reader of "
+    "every folder in custody on it. After this:":
+        "En este btrfs, {units} puede seguir listando y borrando instantáneas, o revisando el disco, cuando se declara "
+        "lector de todas las carpetas en custodia que hay en él. Después de esto:",
     "Back up that disk with a tool that reads files by their path, not by their number as xfsdump does.":
         "Haz las copias de ese disco con una herramienta que lea los ficheros por su ruta, no por su número como "
         "hace xfsdump.",

@@ -2273,7 +2273,8 @@ repite la orden en 15 minutos. Actualizar a una versión nueva no pide nada más
 los subvolúmenes que tiene dentro van con ella. Un subvolumen que contiene una carpeta en custodia se puede renombrar donde
 está; para moverlo, borrarlo o restaurar el sistema desde una instantánea, saca antes la carpeta. Las órdenes que leen las
 tablas de todo el disco (`btrfs subvolume list`, `btrfs scrub`, `btrfs send`) se usan desde un servicio que sea lector de
-todas las carpetas en custodia de ese disco. Los detalles están en [custody.md](custody.md#on-btrfs).
+todas las carpetas en custodia de ese disco; para Snapper, ese servicio es `snapperd.service`. Los detalles están en
+[custody.md](custody.md#on-btrfs).
 
 El disco donde están los ficheros, la swap y la memoria del núcleo solo los leen en crudo los programas que ya lo hacían en
 este servidor cuando entró la primera carpeta. Uno nuevo se acepta dentro de una ventana de cambios.
