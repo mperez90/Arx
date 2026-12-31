@@ -392,7 +392,7 @@ def signature(secret: bytes, body: bytes, ts: int | None = None) -> str:
 
 
 def verify_signature(secret: bytes, body: bytes, header: str, tolerance_s: int = 300, now: float | None = None) -> bool:
-    """Lo que hace el receptor (documentado en el manual; lo usan las pruebas y `arx export verify`)."""
+    """Lo que hace el receptor (documentado en el manual; lo usan las pruebas)."""
     try:
         parts = dict(p.split("=", 1) for p in str(header).split(","))
         ts = int(parts["t"])

@@ -373,7 +373,7 @@ def _waiting_packs(items: list, dropped: int, room: int = 3600) -> list[tuple[st
     if out:
         head = tr("These alerts could not go out until now:")
         if dropped:
-            head += " " + tr("({n} more did not fit; they are in  sudo arx history)", n=dropped)
+            head += " " + tr("({n} more did not fit; they are in  sudo arx log)", n=dropped)
         out[0] = (head + "\n\n" + out[0][0], *out[0][1:])
     return out
 

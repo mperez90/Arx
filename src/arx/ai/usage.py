@@ -24,7 +24,7 @@ La cuenta vive en `ai_usage.json` (compartida entre procesos, bajo su cerrojo) y
 mira lo mayor de las dos.
 
 Reserva ENTRE PROCESOS (0.1.2 · límites, L4-2). La reserva de la segunda vuelta era atómica dentro de un proceso (un
-contador en memoria bajo un `threading.Lock`): el guardián y la CLI (`arx ai chat`, `arx ai test`) no se veían las
+contador en memoria bajo un `threading.Lock`): el guardián y la CLI (`arx guard --chat`, `arx ai key test`) no se veían las
 consultas en vuelo y entre los dos podía pasar una de más; una consulta cuyo proceso moría antes de apuntarla no se
 contaba nunca. Ahora una consulta en vuelo es dos cosas a la vez, ambas bajo el cerrojo de `ai_usage.json`:
   · una ranura `.ai_slot.N.lock` con un `flock` que el proceso mantiene mientras la consulta está en el aire. El núcleo
@@ -171,7 +171,7 @@ def record(prov: str, model: str, inp: int, out: int, role: str | None = None, c
     # contaba la llamada dos veces (la memoria y la entrada aún en vuelo) y el tope negaba una que cabía (CI, 3.10:
     # con tope 10 salían 9). Si el cerrojo o la escritura fallan, cuenta igual (por arriba: falla cerrado).
     try:
-        with config.locked("ai_usage"):   # 02-H1: el guardián y la CLI (`arx ai chat`) gastan de la misma cuenta
+        with config.locked("ai_usage"):   # 02-H1: el guardián y la CLI (`arx guard --chat`) gastan de la misma cuenta
             try:
                 _record_in_file(prov, model, inp, out, role, cached, usd, today, res)
             finally:

@@ -1917,7 +1917,7 @@ you sign in to that version, and from there you enroll the other accounts again.
 The gate keeps the **keys and tokens of the destinations** too (the AI providers', the Telegram bot's, the exports', the
 threat lists'), in that same file. With self-protection on, its programs in the kernel and an Arx account, it takes the ones an
 account set and Arx removes them from `/etc/arx/secrets.json` once the gate has them on disk; you do nothing. The gate
-gives them to Arx's guardian and to an order that uses them (`arx guard --chat`, `arx ai test`, `arx notify test`, `arx export
+gives them to Arx's guardian and to an order that uses them (`arx guard --chat`, `arx ai key test`, `arx notify test`, `arx export
 test`…) after asking for your Arx account. You set or change one with the usual commands (`arx ai key set`, `arx setup`,
 `arx export add`); one written into the file by hand is not used until you accept it (`sudo arx protect adopt`), and Arx
 goes on with the one it had. If the gate stops, the guardian goes on with what it has in memory; if the guardian starts

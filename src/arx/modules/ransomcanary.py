@@ -11,7 +11,7 @@ para leer (un grep, una copia de seguridad, un cliente de Samba) se permite y es
 fichero destruido o cifrado basta para congelarlo (ransomware.bait).
 
 Los cebos son de Arx: se registran (dispositivo, inodo, huella), nunca se aprenden ni se avisan como ficheros nuevos, y
-`arx service uninstall` (o `arx ransomware canaries remove`) los quita todos.
+`arx service uninstall` (o `arx canaries baits remove`) los quita todos.
 """
 from __future__ import annotations
 

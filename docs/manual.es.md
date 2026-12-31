@@ -1934,7 +1934,7 @@ El gate guarda también las **claves y los tokens de los destinos** (los de los 
 los de las exportaciones y los de las listas de amenazas), en ese mismo fichero. Con la autoprotección puesta, sus programas
 en el núcleo y una cuenta de Arx, toma los que puso una cuenta, y Arx los quita de `/etc/arx/secrets.json` cuando el gate ya los
 tiene en el disco; tú no haces nada. El gate se los da al guardián de Arx y a una orden que los use (`arx guard --chat`, `arx ai
-test`, `arx notify test`, `arx export test`…) después de pedirte tu cuenta de Arx. Los pones o cambias con las órdenes de
+key test`, `arx notify test`, `arx export test`…) después de pedirte tu cuenta de Arx. Los pones o cambias con las órdenes de
 siempre (`arx ai key set`, `arx setup`, `arx export add`); uno escrito a mano en el fichero no se usa hasta que lo aceptes
 (`sudo arx protect adopt`), y Arx sigue con el que tenía. Si el gate se para, el guardián sigue con lo que tiene en
 memoria; si el guardián arranca sin él, los avisos esperan y salen en cuanto el gate vuelve; el aviso de que el guardián cayó hace lo mismo. Con un permiso para volver a

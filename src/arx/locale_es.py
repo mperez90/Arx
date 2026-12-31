@@ -18654,8 +18654,8 @@ ES = {
     # 0.1.3 (secretos de destino): los guarda el gate
     "These alerts could not go out until now:":
         "Estos avisos no pudieron salir hasta ahora:",
-    "({n} more did not fit; they are in  sudo arx history)":
-        "({n} más no cupieron; están en  sudo arx history)",
+    "({n} more did not fit; they are in  sudo arx log)":
+        "({n} más no cupieron; están en  sudo arx log)",
     "{entry} is kept by Arx's gate, which is not giving it now: what is pending for {n} waits":
         "{entry} lo guarda el gate de Arx, que ahora no lo entrega: lo pendiente para {n} espera",
     "⚠ {entry} is kept by Arx's gate and the gate is not answering: what needs it waits and is sent when it is back. Arx tries again every few seconds":
