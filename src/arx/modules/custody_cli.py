@@ -120,6 +120,9 @@ def _add(args) -> int:
     if not (r or {}).get("ok"):
         return _no(r)
     print(tr("✓ {path} is in custody. To work in it:  sudo arx custody work {path}", path=printable(path)))
+    if r.get("copies"):
+        print(tr("  It is also in {n} btrfs snapshots, and there it is closed too: {where}", n=r.get("ncopies", 0),
+                 where=", ".join(printable(str(x)) for x in r["copies"])))
     if r.get("wait"):
         print(tr("  Nothing can be signed yet: the accounts that sign need 72 hours without changes in their role, their "
                  "mark or their factors. The first two will be ready in {left}.", left=hours(r["wait"])))
@@ -146,14 +149,37 @@ def unencrypted(path: str) -> str | None:
               "it holds. Encrypt it with LUKS.", path=printable(path))
 
 
-def _encrypted(path: str, sys_dev: str = "/sys/dev/block") -> bool | None:
+def _btrfs_disks(path: str, sys_btrfs: str) -> list[str]:
+    """The disks of the btrfs that holds it; none if it is not one. It opens nothing: the path may be in custody."""
+    from arx.modules import fusefence
+    try:
+        fd = os.open(path, getattr(os, "O_PATH", os.O_RDONLY) | os.O_CLOEXEC)
+        try:
+            at = fusefence.mount_of_fd(fd) or {}
+        finally:
+            os.close(fd)
+        if at.get("fstype") != "btrfs":
+            return []
+        name = os.path.basename(os.path.realpath(at.get("source") or ""))
+        for one in os.listdir(sys_btrfs):
+            base = f"{sys_btrfs}/{one}/devices"
+            if os.path.lexists(f"{base}/{name}") and name:
+                return [os.path.realpath(f"{base}/{n}") for n in os.listdir(base)]
+    except OSError:
+        pass
+    return []
+
+
+def _encrypted(path: str, sys_dev: str = "/sys/dev/block", sys_btrfs: str = "/sys/fs/btrfs") -> bool | None:
     try:
         dev = os.stat(path).st_dev
     except OSError:
         return None
     todo = [os.path.realpath(f"{sys_dev}/{os.major(dev)}:{os.minor(dev)}")]
     if not os.path.isdir(todo[0]):
-        return None                            # it is not on a disk of its own (tmpfs, btrfs)
+        todo = _btrfs_disks(path, sys_btrfs)   # a btrfs has several, and a number of its own
+    if not todo:
+        return None                            # it is not on a disk (tmpfs)
     seen: set = set()
     plain = False
     while todo and len(seen) < 64:

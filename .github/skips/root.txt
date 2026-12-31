@@ -7,6 +7,7 @@ test_0112_cgvista4_root.OnTheRealKernel.test_a_container_with_its_cgroup_namespa
 test_0112_cgvista4_root.OnTheRealKernel.test_a_read_only_superblock_is_made_writable  # con un fichero de cgroup2 abierto para escribir el núcleo no deja poner el árbol en solo lectura; corre en kernels.yml, en las imágenes donde nada lo tiene abierto
 test_040_vault_selinux.RealSelinux.test_replace_file_sets_the_label_it_was_given  # corre en kernels.yml, en las imágenes con SELinux en enforcing (Fedora y Rocky)
 test_040_vault_selinux.RealSelinux.test_the_policy_default_for_etc_shadow  # corre en kernels.yml, en las imágenes con SELinux en enforcing (Fedora y Rocky)
+test_0112_nucleo_carga_root.EveryProgram.test_custody_book_on_btrfs  # en las imágenes de kernels.yml cuyo núcleo no trae btrfs (Rocky); corre en la de Debian 13
 test_0112_nucleo_carga_root.TheEarlyGuardWithoutTheLsm.test_it_loads_and_denies  # en la vuelta con bpf en lsm=; corre en la otra (scripts/ci-root-vm.sh)
 test_0112_copia_sellada_root.AsThisKernelDoes.test_a_stop_someone_else_sends_holds  # en la vuelta con bpf en lsm=; corre en la otra (scripts/ci-root-vm.sh)
 test_013_parada_ajena_root.TheStopOfSomeoneElse.test_how_many_are_kept  # en la vuelta con bpf en lsm=; corre en la otra (scripts/ci-root-vm.sh)

@@ -234,6 +234,7 @@ def copy_max(where: str = "/run") -> int:
 
 
 # ── the tree before taking it ────────────────────────────────────────────────
+SUBVOLUME_INO = 256                    # the top folder of a btrfs subvolume always has this number
 MOUNTS = ("/proc/self/mountinfo", "/proc/1/mountinfo")     # as this process sees them, and as the server does
 
 
@@ -251,13 +252,28 @@ def mounted_below(path: str, tables: tuple = MOUNTS) -> str | None:
     return None
 
 
+def _same_mount(a: str, b: str) -> bool:
+    """Is that folder of the same mount? A btrfs subvolume has another device number, with nothing mounted on it."""
+    from arx import textio
+    try:
+        with contextlib.ExitStack() as done:
+            ids = []
+            for p in (a, b):
+                fd = os.open(p, getattr(os, "O_PATH", os.O_RDONLY) | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+                done.callback(os.close, fd)
+                ids.append(textio.fd_mnt_id(fd))
+    except OSError:
+        return False
+    return ids[0] is not None and ids[0] == ids[1]
+
+
 def survey(path: str, dev: int, entries: int = ENTRIES_MAX, pause: float = 0.001) -> tuple[str, str] | None:
     """Can the whole folder be taken? (code, path) of the first thing that prevents it: too deep, another file system
     mounted inside, or a file with a hard link outside. It lets go of the processor now and then."""
-    links: dict[int, list] = {}
-    left, todo = entries, [(path, 0)]
+    links: dict[tuple, list] = {}
+    left, todo = entries, [(path, 0, dev)]
     while todo:
-        at, depth = todo.pop()
+        at, depth, dev = todo.pop()
         try:
             it = os.scandir(at)
         except FileNotFoundError:
@@ -275,16 +291,16 @@ def survey(path: str, dev: int, entries: int = ENTRIES_MAX, pause: float = 0.001
                     st = e.stat(follow_symlinks=False)
                 except FileNotFoundError:
                     continue
-                if st.st_dev != dev:
+                is_dir = stat.S_ISDIR(st.st_mode)
+                if (st.st_dev != dev or (is_dir and os.path.ismount(e.path))) and not (
+                        is_dir and st.st_ino == SUBVOLUME_INO and _same_mount(at, e.path)):
                     return "mount", e.path
                 if depth + 1 > DEPTH_MAX:
                     return "deep", e.path
-                if stat.S_ISDIR(st.st_mode):
-                    if os.path.ismount(e.path):
-                        return "mount", e.path
-                    todo.append((e.path, depth + 1))
+                if is_dir:
+                    todo.append((e.path, depth + 1, st.st_dev))
                 elif st.st_nlink > 1:
-                    seen = links.setdefault(st.st_ino, [st.st_nlink, 0, e.path])
+                    seen = links.setdefault((st.st_dev, st.st_ino), [st.st_nlink, 0, e.path])
                     seen[1] += 1
     for want, got, where in links.values():
         if want > got:
@@ -1118,6 +1134,7 @@ class Desk:
                 self._save()
             try:
                 self._no_mounts(path)
+                copies = self._copies(path, st.st_ino, is_dir)
                 self._apply()                     # closed first: nothing new opens it while it is looked at
                 if (why := self._away().get(rid)) is not None:       # the kernel could not take it, or did not close it
                     raise No("place", detail=str(why)[:400])
@@ -1139,7 +1156,18 @@ class Desk:
         self._note("add", path=path, account=name, id=rid)
         self._run()
         waits = sorted(self.wait_of(n) for n in signers(self._photos(), None, "operator"))
-        return {"id": rid, "wait": int(waits[1]) if len(waits) > 1 else 0}
+        return {"id": rid, "wait": int(waits[1]) if len(waits) > 1 else 0,
+                **({"copies": [str(x)[:400] for x in copies[:20]], "ncopies": len(copies)} if copies else {})}
+
+    def _copies(self, path: str, ino: int, is_dir: bool) -> list[str]:
+        """The btrfs snapshots that already hold that folder: they close with it."""
+        tell = getattr(self.book(), "copies_of", None)
+        if tell is None:
+            return []
+        try:
+            return tell(path, ino, is_dir)
+        except OSError as e:
+            raise No("place", detail=str(e)[:400]) from e
 
     @staticmethod
     def _no_mounts(path: str) -> None:

@@ -19370,8 +19370,28 @@ ES = {
         "está dentro de {n}, que el servidor necesita",
     "it cannot be checked that it is on the same disk":
         "no se puede comprobar que esté en el mismo disco",
+    "{p} is closed, but the subvolumes of its disk could not be read, and it will be tried again: {e}":
+        "{p} está cerrada, pero no se han podido leer los subvolúmenes de su disco, y se probará otra vez: {e}",
+    "{n} of the services that read {p} cannot use the commands that read its whole disk: there are too many reader services":
+        "{n} de los servicios que leen {p} no pueden usar las órdenes que leen su disco entero: hay demasiados servicios lectores",
+    "{n} btrfs subvolumes inside {p} are closed there, but their snapshots are not: {where}":
+        "{n} subvolúmenes de btrfs que hay dentro de {p} están cerrados ahí, pero sus instantáneas no: {where}",
+    "{p} has {n} btrfs subvolumes inside that do not fit in custody with the folders already there":
+        "{p} tiene dentro {n} subvolúmenes de btrfs que no caben en custodia con las carpetas que ya hay",
     "{p} is on another disk than the one that went into custody; what is there now is protected":
         "{p} está en otro disco que el que entró en custodia; se protege lo que hay ahora",
+    "{p} has {n} btrfs subvolumes inside, and custody takes up to {max}":
+        "{p} tiene dentro {n} subvolúmenes de btrfs, y la custodia admite hasta {max}",
+    "{p} cannot be told apart from another file of its disk (in the subvolume {q}); create it again, move what it holds "
+    "there and put the new one in custody":
+        "{p} no se distingue de otro fichero de su disco (en el subvolumen {q}); créala de nuevo, mueve allí lo que tiene y "
+        "pon la nueva en custodia",
+    "{p} is a copy of what is in use in the subvolume {q}, and custody would close both; put that one in custody instead":
+        "{p} es una copia de lo que está en uso en el subvolumen {q}, y la custodia cerraría las dos; pon aquella en custodia",
+    "the subvolumes of the disk of {p} could not be read: {e}":
+        "no se han podido leer los subvolúmenes del disco de {p}: {e}",
+    "  It is also in {n} btrfs snapshots, and there it is closed too: {where}":
+        "  También está en {n} instantáneas de btrfs, y allí queda igual de cerrada: {where}",
     "custody does not work on {fs}: it has other ways to the same file ({ok} do work)":
         "la custodia no funciona en {fs}: tiene otros caminos al mismo fichero (sí funcionan {ok})",
     "this server has no cgroup v2":

@@ -140,7 +140,7 @@ class WithKernel(unittest.TestCase):
         self.patch(b, "discard_set", self._discard)
         self.creating = cb.Book._creating
         self.patch(cb.Book, "_creating", staticmethod(contextlib.nullcontext))
-        self.patch(cb.Book, "_offsets", staticmethod(lambda: {"hooks": dict.fromkeys((*cb.HOOKS, cb.ENTER_HOOK), 1)}))
+        self.patch(cb.Book, "_offsets", staticmethod(lambda: {"hooks": dict.fromkeys((*cb.HOOKS, cb.ENTER_HOOK, *cb.DISK_HOOKS), 1)}))
         self.patch(cb.Book, "_sign", lambda s: None)
         self.patch(cb.Book, "_set_ns", lambda s: s._set_state(ns=1, init=2))
         self.patch(cb.Book, "_resolve", staticmethod(self._resolve))
@@ -150,7 +150,7 @@ class WithKernel(unittest.TestCase):
         self.unmounted: set = set()            # los UUID de los discos que no están montados
         self.patch(cb, "_disk_gone", lambda r: r.fs in self.unmounted)
         self.patch(cb, "_beside", lambda r: list(self.beside))
-        self.patch(cb, "_search", lambda r, stop: None)
+        self.patch(cb, "_search", lambda r, stop, _sub=None: None)
         self.patch(cb.Book, "_dup", staticmethod(lambda fd: k.new(k.fd[fd])))
         # lo que en marcha hace el hilo del libro, aquí en el momento; con el hilo de verdad, TheThread
         self.work_soon = cb.Book._work_soon
@@ -1040,7 +1040,7 @@ class ThePutFolders(WithKernel):
         self._set([ONE, TWO])
         turns = []
 
-        def search(r, stop):
+        def search(r, stop, _sub=None):
             if r.id == 1:
                 self.gone.discard("/srv/b")                     # la otra vuelve mientras se busca esta
                 self.book._retry_at = 0.0
@@ -1145,6 +1145,12 @@ class WhereItIsNow(unittest.TestCase):
                     mock.patch.object(cb, "_disk_id", lambda dev, i=ids: i.get(f"{os.major(dev)}:{os.minor(dev)}", "")):
                 self.assertEqual(cb._disk_gone(root), want)
                 self.assertFalse(cb._disk_gone(root._replace(fs="")))
+        rows += [("/w", "9:6", "/", "btrfs"), ("/w", "9:9", "/", "ext4")]                         # tapado: no puede decir el suyo
+        with mock.patch.object(cb, "_mounts", lambda who: rows), \
+                mock.patch.object(cb, "_disk_id", lambda dev: {9: "otro", 8: "otro más"}.get(os.minor(dev), "")):
+            self.assertTrue(cb._disk_gone(root))
+            rows.append(("/v", "9:6", "/", "btrfs"))                                              # a la vista en otro sitio
+            self.assertFalse(cb._disk_gone(root))
         for rows in ([], OSError):
             with mock.patch.object(cb, "_mounts", side_effect=[rows] if rows == [] else rows):
                 self.assertFalse(cb._disk_gone(root))
@@ -1224,7 +1230,7 @@ class ThePrograms(unittest.TestCase):
         for event in (False, True):
             for dentry in (0, 1):
                 off = {**OFF, "event_in_mode": event, "setattr_dentry": dentry}
-                for hook in (*cb.HOOKS, cb.ENTER_HOOK):
+                for hook in (*cb.HOOKS, cb.ENTER_HOOK, *cb.DISK_HOOKS):
                     for mode in ("lsm", "fmodret"):
                         from arx.modules import hookmode
                         with mock.patch.object(hookmode, "mode", lambda m=mode: m):
@@ -1237,7 +1243,7 @@ class ThePrograms(unittest.TestCase):
             with self.subTest(who):
                 self.assertEqual(cfg_problems(code), [])
                 self.assertLess(len(code) // 8, 4096)
-        self.assertEqual(n, 2 * 2 * 2 * 20)
+        self.assertEqual(n, 2 * 2 * 2 * 22)
 
     def test_the_stack_fits(self):
         """Ningún acceso con r10 pasa de los 512 bytes de la pila."""

@@ -333,6 +333,16 @@ class Poner(Base):
         self.assertFalse(self.desk.active())
         self.assertEqual(self.book.log[-1], "release")
 
+    def test_en_btrfs_se_pregunta_antes_de_cerrarla(self):
+        self.book.copies_of = mock.Mock(side_effect=OSError(17, "es la copia de otra"))
+        r = self.no(self.add(), "place")
+        self.assertIn("es la copia de otra", custody.error_text(r))
+        self.assertFalse(self.desk.active())
+        self.assertEqual([x for x in self.book.log if x != "release"], [])
+        self.book.copies_of = mock.Mock(return_value=[f"copias/{n}" for n in range(30)])
+        r = self.ok(self.add())
+        self.assertEqual((len(r["copies"]), r["ncopies"]), (20, 30))
+
     def test_sin_comprobar_el_estado_no_se_pone_ni_se_firma(self):
         self.k._auth_recheck = object()
         self.no(self.add(), "unverified")

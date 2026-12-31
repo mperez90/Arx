@@ -51,6 +51,23 @@ other people sign it.
 - **If somebody moves the folder.** It stays closed where it is now, and you get a notice with its new path. Rooms and
   deliveries wait until it is back in its place.
 
+## On btrfs
+
+Custody works on btrfs as on ext4 and XFS, and takes its subvolumes and snapshots into account:
+
+- **Snapshots.** The folder is closed in every snapshot that has it, the ones made before and the ones made later.
+  `arx custody add` says in which ones it already is. `btrfs subvolume snapshot` keeps making them.
+- **Subvolumes inside the folder** go into custody with it.
+- **A subvolume that holds a folder in custody** can be renamed where it is. To move it to another folder, delete it or
+  restore the whole system from a snapshot, take the folder out of custody first. The subvolumes next to it, in the same
+  folder, are not deleted meanwhile either; keep the snapshots in a folder of their own.
+- **Commands that read the tables of the whole disk** (`btrfs subvolume list` and `show`, `btrfs scrub`, `btrfs device
+  stats`, `btrfs filesystem show`, `btrfs send`) run from a service that is a reader of every folder in custody on that
+  disk. For a monthly scrub, declare its service: `sudo arx custody reader add btrfs-scrub.service /srv/payroll`. `df`,
+  `usage`, `balance` and making a snapshot work from any terminal; `usage` may leave out the detail of each device.
+- **If `add` says that a folder cannot be told apart from another one,** it is the top of a subvolume created at the same
+  time as others, as installers do. Put a folder inside it in custody, or create it again.
+
 Back up the disk of a folder in custody with a tool that reads files by their path, not by their number as `xfsdump` does,
 declared as a reader if the copy has to include the folder.
 

@@ -501,6 +501,10 @@ class TheHandover(unittest.TestCase):
                 g.unpin()
 
 
+# Además de la que tiene cada uno: los de custodybook que solo se ponen con algo en un btrfs.
+BESIDES = {"test_custody_book_of_a_btrfs_disk", "test_custody_book_on_btrfs"}
+
+
 class TheList(unittest.TestCase):
     """Todo lo que carga programas en el código está en COVERED, y cada uno con una prueba que existe."""
 
@@ -520,7 +524,7 @@ class TheList(unittest.TestCase):
     def test_each_has_its_test(self):
         for name in set(COVERED.values()):
             self.assertTrue(callable(getattr(EveryProgram, name, None)), name)
-        self.assertEqual({n for n in dir(EveryProgram) if n.startswith("test_")}, set(COVERED.values()))
+        self.assertEqual({n for n in dir(EveryProgram) if n.startswith("test_")}, set(COVERED.values()) | BESIDES)
 
 
 class TheCi(unittest.TestCase):
@@ -1015,7 +1019,7 @@ class EveryProgram(unittest.TestCase):
         self.addCleanup(shutil.rmtree, there, True)
         fd = os.open(there, os.O_PATH)
         self.addCleanup(os.close, fd)
-        if custodybook._fs_of(fd) is None:        # /srv on a file system that cannot go into custody (btrfs)
+        if custodybook._fs_of(fd) is None or custodybook._on_btrfs(fd):      # en un btrfs, test_custody_book_on_btrfs
             subprocess.run(["mount", "-t", "tmpfs", "tmpfs", there], check=True, capture_output=True)
             self.addCleanup(subprocess.run, ["umount", there], capture_output=True)
         one = os.path.join(there, "uno")
@@ -1034,6 +1038,63 @@ class EveryProgram(unittest.TestCase):
             open(one, "rb")
         book.release()
         self.assertEqual((book.active(), pathlib.Path(one).read_text(encoding="utf-8")), (False, "a"))
+
+    def test_custody_book_of_a_btrfs_disk(self):
+        """Los programas que solo se ponen con algo en un btrfs: entran en este núcleo, tenga o no ese sistema de ficheros."""
+        there = tempfile.mkdtemp(prefix="arx-load-", dir="/srv")
+        self.addCleanup(shutil.rmtree, there, True)
+        subprocess.run(["mount", "-t", "tmpfs", "tmpfs", there], check=True, capture_output=True)
+        self.addCleanup(subprocess.run, ["umount", there], capture_output=True)
+        st = os.stat(there)
+        book = custodybook.Book()
+        self.addCleanup(book.release)
+        book.set_roots([custodybook.Root(1, st.st_dev, st.st_ino, there)])
+        has = book._offsets()["hooks"]
+        hooks = [h for h in custodybook.DISK_HOOKS if has[h] is not None]
+        self.assertIn("file_ioctl", hooks)
+        with self.every(*("arx_c_" + h[-9:] for h in hooks)):
+            book._engage(tuple(hooks))
+        self.assertTrue(set(hooks) <= set(book.links))
+
+    @unittest.skipUnless(shutil.which("mkfs.btrfs") and os.path.exists("/dev/loop-control"), "pide btrfs-progs y un bucle")
+    def test_custody_book_on_btrfs(self):
+        """Una carpeta de un subvolumen y su instantánea: cerradas las dos, y el resto del disco como estaba."""
+        tmp = tempfile.mkdtemp(prefix="arx-load-", dir="/var/tmp")
+        self.addCleanup(shutil.rmtree, tmp, True)
+        img, at = os.path.join(tmp, "img"), os.path.join(tmp, "mnt")
+        os.mkdir(at)
+        with open(img, "wb") as f:
+            f.truncate(256 << 20)
+
+        def sh(*argv):
+            subprocess.run(argv, check=True, capture_output=True, timeout=60)
+        sh("mkfs.btrfs", "-q", img)
+        try:
+            sh("mount", "-o", "loop", img, at)
+        except subprocess.CalledProcessError as e:
+            self.skipTest(f"este núcleo no monta btrfs: {e.stderr!r}")
+        self.addCleanup(subprocess.run, ["umount", at], capture_output=True)
+        sh("btrfs", "subvolume", "create", at + "/a")
+        os.mkdir(at + "/a/c")
+        for name in ("a/c/uno", "a/dos"):
+            pathlib.Path(at, name).write_text("a", encoding="utf-8")
+        sh("btrfs", "subvolume", "snapshot", "-r", at + "/a", at + "/s")
+        st = os.stat(at + "/a/c")
+        book = custodybook.Book()
+        self.addCleanup(book.release)
+        book.set_roots([custodybook.Root(1, st.st_dev, st.st_ino, at + "/a/c")])
+        self.assertEqual((book.active(), book.absent()), (True, {}))
+        for name in ("a/c/uno", "s/c/uno"):
+            with self.assertRaises(PermissionError):
+                open(os.path.join(at, name), "rb")
+        for name in ("a/dos", "s/dos"):
+            self.assertEqual(pathlib.Path(at, name).read_text(encoding="utf-8"), "a")
+        with self.assertRaises(subprocess.CalledProcessError):
+            sh("btrfs", "subvolume", "list", at)
+        sh("btrfs", "filesystem", "df", at)
+        book.release()
+        self.assertEqual(pathlib.Path(at, "s/c/uno").read_text(encoding="utf-8"), "a")
+        sh("btrfs", "subvolume", "list", at)
 
 
 if __name__ == "__main__":

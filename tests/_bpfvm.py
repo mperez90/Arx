@@ -75,6 +75,8 @@ class VM:
                 self.put(r[d] + off, ((int.from_bytes(self.get(r[d] + off, 8), "little") + r[s]) & M64).to_bytes(8, "little"))
             elif op & 7 == 7:
                 r[d] = self._alu(op, r[d], r[s], imm)
+            elif op & 7 == 4:                                # lo mismo con la mitad baja, y la alta queda a cero
+                r[d] = self._alu(op | 3, r[d] & 0xFFFFFFFF, r[s] & 0xFFFFFFFF, imm & 0xFFFFFFFF) & 0xFFFFFFFF
             elif op == 0x05:
                 pc += off
             elif op == 0x95:

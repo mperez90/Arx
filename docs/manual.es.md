@@ -2269,6 +2269,12 @@ ventana de cambios (`arx protect unlock`, `arx protect modules unlock`, `arx pro
 repite la orden en 15 minutos. Actualizar a una versión nueva no pide nada más. Sin nada en custodia, ninguna de esas
 órdenes cambia.
 
+**Sistemas de ficheros.** ext4, XFS, F2FS, tmpfs y btrfs. En btrfs, la carpeta también queda cerrada en sus instantáneas, y
+los subvolúmenes que tiene dentro van con ella. Un subvolumen que contiene una carpeta en custodia se puede renombrar donde
+está; para moverlo, borrarlo o restaurar el sistema desde una instantánea, saca antes la carpeta. Las órdenes que leen las
+tablas de todo el disco (`btrfs subvolume list`, `btrfs scrub`, `btrfs send`) se usan desde un servicio que sea lector de
+todas las carpetas en custodia de ese disco. Los detalles están en [custody.md](custody.md#on-btrfs).
+
 El disco donde están los ficheros, la swap y la memoria del núcleo solo los leen en crudo los programas que ya lo hacían en
 este servidor cuando entró la primera carpeta. Uno nuevo se acepta dentro de una ventana de cambios.
 

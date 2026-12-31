@@ -27,7 +27,7 @@ import time
 from typing import NamedTuple
 
 from arx.modules import bpflsm as b
-from arx.modules import fusefence, hookmode, vitals
+from arx.modules import btrfstree, fusefence, hookmode, vitals
 from arx import fswalk, textio
 from arx.i18n import tr
 
@@ -36,7 +36,7 @@ LOOP = MAX_DEPTH + 2
 MAX_ROOTS, MAX_ROOMS, MAX_READERS = 256, 256, 1024
 TMP_BIT = 0x80000000               # en el id de una carpeta: es la temporal propia de una sala
 PIN, PIN_MAP = b.CUSTODY_PIN, b.CUSTODY_MAPS
-FS_OK = ("ext2", "ext3", "ext4", "xfs", "f2fs", "tmpfs")      # las que no enseñan un mismo fichero por otro árbol
+FS_OK = ("ext2", "ext3", "ext4", "xfs", "f2fs", "btrfs", "tmpfs")     # aquellas en que se sabe por dónde se llega a un fichero
 TMP_DIRS = ("tmp", "var/tmp", "dev/shm")
 
 # las marcas de lo negado (en el sitio de la señal de `tries`): libres por debajo de las de bpflsm
@@ -62,10 +62,25 @@ HUNT_S = 600.0                     # lo que trabaja como mucho una búsqueda por
 PROBE_DIRS, PROBE_FILES = 256, 8   # lo que se mira para comprobar que una carpeta está cerrada
 SWEEP_TURNS = 20
 
+# claves de `roots` con valor 0, que no son de ninguna carpeta en custodia. En un btrfs con algo en custodia: que lo es, la
+# carpeta de la que cuelga cada subvolumen que lo encierra, y la raíz de esos subvolúmenes
+IS_BTRFS = 1                       # en el sitio de la generación, con el inodo a 0
+HOLDS, AROUND = 1 << 63, 1 << 62   # en el inodo
+WHOLE_DISK = 1                     # en una clave de `readers`: el número es el del disco, y no el de una carpeta
+MAX_SUBVOLS = 256                  # los que puede tener dentro una carpeta
+
 HOOKS = ("task_alloc", "file_open", "file_receive", "inode_unlink", "inode_rmdir", "inode_rename", "inode_link",
          "inode_setattr", "inode_create", "inode_mkdir", "inode_mknod", "inode_symlink", "sb_mount", "move_mount",
          "ptrace_access_check", "ptrace_traceme", "task_kill", "unix_stream_connect", "unix_may_send")
 ENTER_HOOK = "inode_permission"            # el más llamado del núcleo: solo con alguna sala o algún lector
+DISK_HOOKS = ("file_ioctl", "file_ioctl_compat")       # solo con algo en custodia en un btrfs; el segundo, si el núcleo lo tiene
+
+# las órdenes de un btrfs que se miran, sin el tamaño de sus argumentos (con el de un proceso de 32 bits cambia)
+IOC_MASK, IOC_BTRFS = 0xC000FFFF, 0x9400
+IOC_TREE = 0xC0009411                      # buscar en sus tablas, donde va lo que ocupa un fichero pequeño
+IOC_SEND = 0x40009426                      # el contenido de un subvolumen entero
+IOC_MAKE = (0x40009401, 0x4000940E, 0x40009417, 0x40009418)        # un subvolumen o una instantánea en esa carpeta
+IOC_DESTROY, IOC_DESTROY_ID = 0x4000940F, 0x4000943F               # quitarlo de ella; con el segundo, también por su número
 
 # el estado: salas (abiertas o vaciándose), filtros de inodos y discos, lectores, el espacio de montajes y el cgroup de
 # PID 1, y desde cuándo están puestas las listas
@@ -127,6 +142,7 @@ def offsets(btf: b.BTF) -> dict:
     out["setattr_dentry"] = names.index("dentry") if "dentry" in names else None
     out["hooks"] = {h: btf.find(btf.KIND_FUNC, "bpf_lsm_" + h) for h in (*HOOKS, ENTER_HOOK)}
     out["missing"] = [k for k, v in out.items() if v is None] + [h for h, v in out["hooks"].items() if v is None]
+    out["hooks"].update({h: btf.find(btf.KIND_FUNC, "bpf_lsm_" + h) for h in DISK_HOOKS})
     return out
 
 
@@ -221,9 +237,11 @@ def _mine(slot: int, yes: str) -> list:
             ("jeq_reg", 1, 2, yes)]
 
 
-def _reader(m: dict, yes: str, no: str) -> list:
-    """¿Es quien llama un lector de la carpeta ROOT_A? Su cgroup, o uno de los que lo contienen."""
-    out = [*_if_zero(S_READERS, no), b.ldx_dw(1, 10, ROOT_A), b.stx_w(10, 1, RDK + 8), b.st_w(10, RDK + 12, 0)]
+def _reader(m: dict, yes: str, no: str, disk: bool = False) -> list:
+    """¿Es quien llama un lector de la carpeta ROOT_A? Su cgroup, o uno de los que lo contienen. `disk`: de todas las que hay
+    en custodia en el disco de la clave de `roots`."""
+    of = [b.ldx_w(1, 10, RK + 8)] if disk else [b.ldx_dw(1, 10, ROOT_A)]
+    out = [*_if_zero(S_READERS, no), *of, b.stx_w(10, 1, RDK + 8), b.st_w(10, RDK + 12, WHOLE_DISK if disk else 0)]
     for level in range(7):
         out += [b.call(b.HELPER_CGROUP_ID)] if not level else [b.mov_imm(1, level), b.call(b.HELPER_ANCESTOR_CGROUP)]
         out += [("jeq_imm", 0, 0, no), b.stx_dw(10, 0, RDK), *_lookup(m["readers"], RDK), ("jne_imm", 0, 0, yes)]
@@ -275,6 +293,13 @@ def _asm(parts: list) -> bytes:
 
 
 # ── los programas ────────────────────────────────────────────────────────────
+def _gate(off: dict, m: dict, yes: str, no: str) -> list:
+    """¿Es el gate quien llama? Gasta r0-r5."""
+    return [b.call(b.HELPER_CURRENT_TASK_BTF), b.ldx_dw(2, 0, off["group_leader"]), ("jeq_imm", 2, 0, no),
+            b.ld_map_fd(1, m["gates"]), b.mov_imm(3, 0), b.mov_imm(4, 0), b.call(HELPER_TASK_STORAGE_GET),
+            ("jne_imm", 0, 0, yes)]
+
+
 def _event(off: dict, yes: str, no: str) -> list:
     """¿El fichero de r7 es el descriptor de un aviso de fanotify? El núcleo lo dice en f_flags (que quien abre no puede
     poner) y, desde 6.14, en f_mode, donde los dos bits juntos o solo el otro son de un fichero corriente."""
@@ -296,9 +321,7 @@ def open_program(off: dict, m: dict, receive: bool = False) -> bytes:
     # un servicio lector. A los demás no les llega ese aviso, y su lectura sigue con el siguiente
     event = [] if receive else [
         *file, *_event(off, "event", "plain"), "event",
-        b.call(b.HELPER_CURRENT_TASK_BTF), b.ldx_dw(2, 0, off["group_leader"]), ("jeq_imm", 2, 0, "drop"),
-        b.ld_map_fd(1, m["gates"]), b.mov_imm(3, 0), b.mov_imm(4, 0), b.call(HELPER_TASK_STORAGE_GET),
-        ("jne_imm", 0, 0, "allow"), *_reader(m, "allow", "drop"),
+        *_gate(off, m, "allow", "drop"), *_reader(m, "allow", "drop"),
         "drop", b.mov_imm(0, -EOPENSTALE), b.exit_(),
         "plain"]
     return _asm([
@@ -365,7 +388,8 @@ def move_program(off: dict, m: dict, link: bool = False) -> bytes:
         if swap is not None:
             both += [*swap, *is_dir(new, "allow"), *same, ("jne_reg", 1, 2, "xdev"), *deep, ("jgt_reg", 1, 2, "xdev")]
     return _asm([
-        *_begin(m), b.ldx_dw(8, 6, old), *_walk(off, m, ROOT_A, DEPTH_A, "a"),
+        *_begin(m), *([] if link else _keeps_subvolumes(off, m, old, new)),
+        b.ldx_dw(8, 6, old), *_walk(off, m, ROOT_A, DEPTH_A, "a"),
         b.ldx_dw(8, 6, new), *_walk(off, m, ROOT_B, DEPTH_B, "b"),
         b.ldx_dw(1, 10, ROOT_A), ("jne_imm", 1, 0, "in"), b.ldx_dw(1, 10, ROOT_B), ("jne_imm", 1, 0, "into"), *_outside(m),
         "into", b.stx_dw(10, 1, ROOT_A), ("ja", "no"),                            # de fuera hacia dentro
@@ -374,6 +398,41 @@ def move_program(off: dict, m: dict, link: bool = False) -> bytes:
         "two", *both, ("ja", "allow"),
         *([] if link else ["xdev", b.mov_imm(0, -errno_exdev()), b.exit_()]),
         *_end(m, _deny(m, b.mov_imm(7, NAMES_MARK), "no"), _leave(m))])
+
+
+def _keeps_subvolumes(off: dict, m: dict, old: int, new: int) -> list:
+    """Un subvolumen con algo en custodia no pasa a otra carpeta: la que lo tiene es la que no lo deja quitar. Con otro nombre
+    en la misma, sí."""
+    out = [b.ldx_dw(1, 6, 0), b.ldx_dw(2, 6, 16), ("jeq_reg", 1, 2, "stays")]
+    for at in (old, new):
+        skip = f"stays_{at}"
+        out += [b.ldx_dw(8, 6, at), ("jeq_imm", 8, 0, skip), b.ldx_dw(7, 8, off["d_inode"]), ("jeq_imm", 7, 0, skip),
+                b.ldx_dw(1, 7, off["i_ino"]), ("jne_imm", 1, btrfstree.ROOT_INO, skip), *_near(off, 8, skip),
+                b.ldx_w(1, 7, off["i_gen"]), b.stx_w(10, 1, RK + 12), b.ld_imm64(1, btrfstree.ROOT_INO | AROUND),
+                b.stx_dw(10, 1, RK), *_lookup(m["roots"], RK), ("jne_imm", 0, 0, "no"), skip]
+    return [*out, "stays"]
+
+
+def disk_program(off: dict, m: dict) -> bytes:
+    """file_ioctl, solo las órdenes de un btrfs que llegan a un fichero sin abrirlo, o que ponen y quitan subvolúmenes. Las que
+    leen sus tablas o un subvolumen entero: el gate, y quien es lector de todo lo que hay en custodia en ese disco."""
+    order = [b.ldx_dw(2, 6, 8), b.insn(0x54, 2, 0, 0, IOC_MASK - (1 << 32))]                  # and de 32 bits
+    here = [b.ldx_dw(7, 6, 0), ("jeq_imm", 7, 0, "allow"), b.ldx_dw(8, 7, off["f_dentry"]), ("jeq_imm", 8, 0, "allow")]
+    return _asm([
+        b.ldx_dw(2, 1, 8), b.and_imm(2, 0xFF00), ("jne_imm", 2, IOC_BTRFS, "allow"),
+        *_begin(m), *order, *(("jeq32_imm", 2, c, "disk") for c in (IOC_TREE, IOC_SEND, IOC_DESTROY_ID)),
+        *(("jeq32_imm", 2, c, "folder") for c in (*IOC_MAKE, IOC_DESTROY)), ("ja", "allow"),
+        "disk", *here, *_near(off, 8, "allow"), b.st_dw(10, RK, 0), b.st_w(10, RK + 12, IS_BTRFS),
+        *_lookup(m["roots"], RK), ("jeq_imm", 0, 0, "allow"),
+        *_gate(off, m, "allow", "other"), "other", *_whoami(m), b.ldx_dw(1, 10, MYCG), ("jne_imm", 1, 0, "leave"),
+        *order, ("jeq32_imm", 2, IOC_DESTROY_ID, "no"), *_reader(m, "allow", "no_read", disk=True), ("ja", "no_read"),
+        "folder", *here, *_walk(off, m, ROOT_A, DEPTH_A, "a"), b.ldx_dw(1, 10, ROOT_A), ("jne_imm", 1, 0, "no"),
+        *order, ("jne32_imm", 2, IOC_DESTROY, "out"), *here, b.ldx_dw(7, 8, off["d_inode"]), ("jeq_imm", 7, 0, "out"),
+        *_near(off, 8, "out"), b.ldx_w(1, 7, off["i_gen"]), b.stx_w(10, 1, RK + 12),
+        b.ldx_dw(1, 7, off["i_ino"]), b.ld_imm64(2, HOLDS), b.or_reg(1, 2), b.stx_dw(10, 1, RK),
+        *_lookup(m["roots"], RK), ("jne_imm", 0, 0, "no"),
+        "out", *_outside(m),
+        *_end(m, _deny(m, b.mov_imm(7, READ_MARK), "no_read", None), _deny(m, b.mov_imm(7, NAMES_MARK), "no"), _leave(m))])
 
 
 def errno_exdev() -> int:
@@ -515,6 +574,8 @@ def program(hook: str, off: dict, m: dict) -> bytes:
         return trace_program(off, m, hook == "ptrace_traceme")
     if hook in ("unix_stream_connect", "unix_may_send"):
         return socket_program(off, m, hook == "unix_may_send")
+    if hook in DISK_HOOKS:
+        return disk_program(off, m)
     one = {"inode_setattr": attr_program, "task_kill": signal_program, "task_alloc": fork_program, ENTER_HOOK: cgroup_program}
     if hook in one:
         return one[hook](off, m)
@@ -597,7 +658,8 @@ def _reason(path: str) -> str | None:
     return None
 
 
-FS_MAGIC = {0xEF53: "ext4", 0x58465342: "xfs", 0xF2F52010: "f2fs", 0x01021994: "tmpfs"}      # el de ext4 es el de ext2 y ext3
+BTRFS_FID = 0x4D                   # el tipo de sus identificadores de fichero: inodo, subvolumen y generación
+FS_MAGIC = {0xEF53: "ext4", 0x58465342: "xfs", 0xF2F52010: "f2fs", b.BTRFS_MAGIC: "btrfs", 0x01021994: "tmpfs"}
 
 
 def _fs_of(fd: int) -> str | None:
@@ -613,7 +675,9 @@ def _fs_of(fd: int) -> str | None:
 
 def _disk_id(dev: int) -> str:
     """El UUID del sistema de ficheros del disco `dev`, que no cambia al arrancar como su número. "": no se sabe (tmpfs no
-    tiene, y no pasa de un arranque a otro)."""
+    tiene, y no pasa de un arranque a otro). `dev` es el del montaje, que en btrfs no es el de `stat`."""
+    if not os.major(dev):
+        return _btrfs_id(dev)
     try:
         with open(f"/run/udev/data/b{os.major(dev)}:{os.minor(dev)}", encoding="ascii", errors="replace", newline="\n") as f:
             return next((row[13:].strip() for row in f if row.startswith("E:ID_FS_UUID=")), "")
@@ -621,8 +685,25 @@ def _disk_id(dev: int) -> str:
         return ""
 
 
-def _generation(fd: int, kind: str, ino: int) -> int:
-    """inode->i_generation de lo abierto en `fd` (vale con O_PATH), de su identificador de fichero."""
+def _btrfs_id(dev: int) -> str:
+    """El UUID del btrfs montado con ese número, preguntado en cualquiera de sus montajes. "": no es un btrfs, o no contesta."""
+    top = {at: (disk, kind) for at, disk, _top, kind in _mounts("self")}       # the last one of each place, the one on top
+    for at, seen in top.items():
+        if seen != (f"{os.major(dev)}:{os.minor(dev)}", "btrfs"):
+            continue
+        with contextlib.suppress(OSError):
+            fd = os.open(at, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+            try:
+                got = b.super_dev_of(fd)
+                if got is None or _mount_dev(got) == dev:      # not what is mounted over a folder above it
+                    return btrfstree.fsid(fd)
+            finally:
+                os.close(fd)
+    return ""
+
+
+def _handle(fd: int) -> tuple[int, bytes]:
+    """El identificador de fichero de lo abierto en `fd` (vale con O_PATH): su tipo y sus datos."""
     import ctypes
     libc = ctypes.CDLL(None, use_errno=True)
     buf, mount = ctypes.create_string_buffer(struct.pack("<Ii", 128, 0), 136), ctypes.c_int()
@@ -630,7 +711,13 @@ def _generation(fd: int, kind: str, ino: int) -> int:
         code = ctypes.get_errno()
         raise OSError(code, os.strerror(code))
     size, shape = struct.unpack_from("<Ii", buf.raw)
-    raw = buf.raw[8:8 + size]
+    return shape, buf.raw[8:8 + size]
+
+
+def _generation(fd: int, kind: str, ino: int) -> int:
+    """inode->i_generation de lo abierto en `fd`, de su identificador de fichero."""
+    shape, raw = _handle(fd)
+    size = len(raw)
     if kind == "tmpfs" and size >= 12:
         gen, low, high = struct.unpack_from("<III", raw)
         got = low | high << 32
@@ -638,6 +725,8 @@ def _generation(fd: int, kind: str, ino: int) -> int:
         got, gen = struct.unpack_from("<II", raw)
     elif shape == 0x81 and size >= 12:                                                         # el de 64 bits de xfs
         got, gen = struct.unpack_from("<QI", raw)
+    elif shape == BTRFS_FID and size >= 20:
+        got, _sub, gen = struct.unpack_from("<QQI", raw)
     else:
         raise OSError(errno.EOPNOTSUPP, "unknown file handle")
     if got != ino:
@@ -656,13 +745,142 @@ def _key(fd: int) -> bytes:
     return ROOT_KEY.pack(st.st_ino, b.kernel_dev_of(fd, st.st_dev) & 0xFFFFFFFF, _generation(fd, kind, st.st_ino))
 
 
+def _subvolume(fd: int) -> int:
+    """El id del subvolumen de lo abierto en `fd`, que es de un btrfs."""
+    shape, raw = _handle(fd)
+    if shape != BTRFS_FID or len(raw) < 20:
+        raise OSError(errno.EOPNOTSUPP, "unknown file handle")
+    return struct.unpack_from("<Q", raw, 8)[0]
+
+
+def _on_btrfs(fd: int) -> bool:
+    try:
+        return _fs_of(fd) == "btrfs"
+    except OSError:
+        return False
+
+
+def _mount_dev(dev: int) -> int:
+    """A disk number of the kernel, as `stat` and the list of mounts give it."""
+    return os.makedev(dev >> 20, dev & 0xFFFFF)
+
+
+def _disk_of(key: bytes, now: Root) -> int:
+    """El número del montaje de una carpeta: el de `stat`, o el que ve el núcleo si aquel es el de un subvolumen."""
+    return now.dev if os.major(now.dev) else _mount_dev(ROOT_KEY.unpack(key)[1])
+
+
+def _mounted(dev: int) -> bool:
+    return any(disk == f"{os.major(dev)}:{os.minor(dev)}" for _at, disk, _top, _kind in _mounts("self"))
+
+
+class Tree(NamedTuple):
+    """Lo de una carpeta de un btrfs: su subvolumen, los de dentro (de cada uno, la clave de su raíz) y las claves de valor 0.
+    `names`: the path of every subvolume inside, also of those that get no key."""
+    sub: int
+    inside: dict[int, bytes]
+    marks: dict[bytes, int]
+    names: dict[int, str] | None = None
+
+    def without(self, have) -> list[str]:
+        """The subvolumes inside whose key is not among those: closed by their path, and their snapshots are not."""
+        names = self.names or {}
+        return [names.get(x, str(x)) for x in {**self.inside, **names} if self.inside.get(x) not in have]
+
+
+def _tree(fd: int, key: bytes, r: Root, ask: bool = False) -> tuple[Tree, list[str]]:
+    """(lo que hay que saber de esa carpeta en su btrfs, dónde más está: los subvolúmenes que son copias suyas). Refused, si
+    otro fichero ajeno tiene su mismo inodo y generación: su clave lo cerraría también. `ask` es al ponerla en custodia: Refused
+    también si está en uso en otro subvolumen, y con todo ya escrito en el disco, porque la generación solo crece y después no
+    puede aparecer otro igual."""
+    ino, dev, _gen = ROOT_KEY.unpack(key)
+    sub = _subvolume(fd)
+    at = os.open(f"/proc/self/fd/{fd}" if r.is_dir else os.path.dirname(r.path), os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+    try:
+        if ask:
+            _sync(at)
+        subs, refs = btrfstree.subvolumes(at), btrfstree.places(at)
+        inside = btrfstree.under(at, refs, sub, ino) if r.is_dir else []
+        if ask and len(inside) > MAX_SUBVOLS:
+            raise Refused(tr("{p} has {n} btrfs subvolumes inside, and custody takes up to {max}", p=r.path, n=len(inside),
+                             max=MAX_SUBVOLS), errno.E2BIG)
+        live = _live_subvolumes(dev) if ask else set()
+        copies, keys = [], {}
+        names = {x: _subvolume_path(at, refs, x) for x in inside}
+        for tree, number in ((sub, ino), *((x, btrfstree.ROOT_INO) for x in inside[:MAX_SUBVOLS])):
+            same, other = btrfstree.twins(at, subs, tree, number)
+            other = [x for x in other if x not in inside]                  # lo de dentro se cierra igual
+            name = names.get(tree, r.path)
+            if other and not ask and tree != sub:      # por su ruta está cerrado; sin su clave, sus instantáneas no
+                continue
+            if other:
+                raise Refused(tr("{p} cannot be told apart from another file of its disk (in the subvolume {q}); create it again, "
+                                 "move what it holds there and put the new one in custody", p=name,
+                                 q=_subvolume_path(at, refs, other[0])), errno.EEXIST)
+            for x in same:
+                if x in inside:
+                    continue
+                where = _subvolume_path(at, refs, x)
+                if ask and not btrfstree.descends(subs, x, tree) and (x in live or not (sub in live or subs[x].fixed)):
+                    raise Refused(tr("{p} is a copy of what is in use in the subvolume {q}, and custody would close both; put that "
+                                     "one in custody instead", p=name, q=where), errno.EEXIST)
+                if where not in copies:
+                    copies.append(where)
+            if tree != sub:
+                keys[tree] = ROOT_KEY.pack(btrfstree.ROOT_INO, dev, _gen_in(at, tree, btrfstree.ROOT_INO))
+        marks = {ROOT_KEY.pack(0, dev, IS_BTRFS): 0}
+        for tree, ref in btrfstree.around(refs, sub):
+            marks[ROOT_KEY.pack(btrfstree.ROOT_INO | AROUND, dev, _gen_in(at, tree, btrfstree.ROOT_INO))] = 0
+            marks[ROOT_KEY.pack(ref.dirid | HOLDS, dev, _gen_in(at, ref.parent, ref.dirid))] = 0
+        return Tree(sub, keys, marks, names), copies
+    finally:
+        os.close(at)
+
+
+def _gen_in(fd: int, tree: int, ino: int) -> int:
+    got = btrfstree.inode(fd, tree, ino)
+    if got is None:
+        raise OSError(errno.ESTALE, "the inode is not in its subvolume")
+    return got.gen & 0xFFFFFFFF
+
+
+def _subvolume_path(fd: int, refs: dict, tree: int) -> str:
+    """El nombre de un subvolumen desde el de arriba, como lo da `btrfs subvolume list`."""
+    parts: list[bytes] = []
+    for _sub, ref in btrfstree.around(refs, tree):
+        parts.insert(0, (btrfstree.path_in(fd, ref.parent, ref.dirid) or b"") + ref.name)
+    return os.fsdecode(b"/".join(parts)) or "/"
+
+
+def _live_subvolumes(dev: int) -> set[int]:
+    """Los subvolúmenes montados por su cuenta de ese disco (con el número que ve el núcleo)."""
+    out: set[int] = set()
+    want = f"{dev >> 20}:{dev & 0xFFFFF}"
+    for table in ("self", "1"):
+        with contextlib.suppress(OSError), open(f"/proc/{table}/mountinfo", encoding="utf-8", errors="surrogateescape",
+                                                newline="\n") as f:
+            for ln in f.read().split("\n"):
+                row = ln.split(" ")
+                if len(row) > 6 and row[2] == want:
+                    out |= {int(x[9:]) for x in row[-1].split(",") if x.startswith("subvolid=") and x[9:].isdigit()}
+    return out
+
+
+def _sync(fd: int) -> None:
+    import ctypes
+    libc = ctypes.CDLL(None, use_errno=True)
+    if libc.syncfs(int(fd)) != 0:
+        code = ctypes.get_errno()
+        raise OSError(code, os.strerror(code))
+
+
 def _bits(keys) -> tuple[int, int]:
     """Los filtros de inodos y de discos de esas claves."""
     inos = devs = 0
     for k in keys:
         ino, dev, _gen = ROOT_KEY.unpack(k)
         devs |= 1 << ((dev + (dev >> 20)) & 63)
-        if ino:
+        if ino and not ino & (HOLDS | AROUND):
             inos |= 1 << (ino & 63)
     return inos, devs
 
@@ -731,7 +949,9 @@ def _own_tmp(pid: int) -> list[int]:
     out = []
     for name in TMP_DIRS:
         dev, top, kind = mine.get("/" + name, ("", "", ""))
-        if kind == "tmpfs" and top == "/" and dev not in host or "/systemd-private-" in top and top.endswith("/tmp"):
+        # la de un btrfs no se usa: una instantánea hecha mientras tanto guardaría lo que haya en ella
+        if kind == "tmpfs" and top == "/" and dev not in host or \
+                "/systemd-private-" in top and top.endswith("/tmp") and kind != "btrfs":
             fd = _open_tmp(pid, name)
             if fd is None:
                 b.close_fds(out)
@@ -840,7 +1060,7 @@ def _beside(r: Root) -> list[str]:
         try:
             with os.scandir(top) as it:
                 near = [e.name for _n, e in zip(range(NEAR), it) if e.name != parts[i]
-                        and (e.is_dir(follow_symlinks=False) if rest else e.inode() == r.ino)]
+                        and (e.is_dir(follow_symlinks=False) if rest or r.ino == btrfstree.ROOT_INO else e.inode() == r.ino)]
         except OSError:
             continue
         for name in near:
@@ -850,7 +1070,7 @@ def _beside(r: Root) -> list[str]:
             at = os.path.join(at, rest) if rest else at
             try:
                 st = os.lstat(at)
-                if st.st_ino == r.ino and (rest or st.st_dev == os.stat(top).st_dev):
+                if st.st_ino == r.ino and (rest or r.ino == btrfstree.ROOT_INO or st.st_dev == os.stat(top).st_dev):
                     out.append(at)
             except OSError:
                 continue
@@ -858,12 +1078,16 @@ def _beside(r: Root) -> list[str]:
 
 
 def _disk_gone(r: Root) -> bool:
-    """¿Se sabe que su disco no está montado? Solo si se sabe cuál es y todos los que hay dicen el suyo."""
+    """¿Se sabe que su disco no está montado? Solo si se sabe cuál es y todos los que hay dicen el suyo; uno
+    que tapa del todo otro montaje no puede decirlo, y no cuenta."""
     if not r.fs:
         return False
     try:
-        here = {_disk_id(os.makedev(*map(int, d.split(":")))) for _w, d, _t, kind in _mounts("self")
-                if kind in FS_OK and kind != "tmpfs"}
+        rows = _mounts("self")
+        seen = set({at: disk for at, disk, _top, _kind in rows}.values())
+        ids = {d: _disk_id(os.makedev(*map(int, d.split(":"))))
+               for d in {d for _at, d, _top, kind in rows if kind in FS_OK and kind != "tmpfs"}}
+        here = {i for d, i in ids.items() if i or d in seen}
     except (OSError, ValueError):
         return False
     return bool(here) and "" not in here and r.fs not in here
@@ -883,13 +1107,30 @@ def _disks(r: Root) -> tuple[list[str], set[str]]:
     tops = []
     same = [dev for dev in set(disks.values()) if _disk_id(dev) == r.fs] if r.fs else []
     for dev in dict.fromkeys(same or (r.dev, got[0] if got else r.dev)):
-        at = [(len(top), len(where), where) for where, _d, top, _kind in rows if disks.get(where) == dev]
-        if at:
-            tops.append(min(at)[2])
+        at = sorted((len(top), len(where), where, top, kind) for where, _d, top, kind in rows if disks.get(where) == dev)
+        seen: list[str] = []                           # en btrfs cada montaje puede enseñar otra parte del disco
+        for _n, _m, where, top, _kind in at if at and at[0][4] == "btrfs" else at[:1]:
+            if not any(top == x or top.startswith(x.rstrip("/") + "/") for x in seen):
+                seen.append(top)
+                tops.append(where)
     return tops, {where for where, _d, _t, _k in rows}
 
 
-def _search(r: Root, stop) -> str | None:
+def _is_it(path: str, r: Root, sub: int | None) -> bool:
+    """¿Lo de esa ruta es la carpeta, y no otra raíz de subvolumen ni la copia que guarda una instantánea? `sub`: el subvolumen
+    en que se la vio; None: no se sabe, o no es de un btrfs."""
+    if os.lstat(path).st_ino != r.ino:
+        return False
+    if sub is None:
+        return True
+    fd = os.open(path, os.O_PATH | os.O_NOFOLLOW | os.O_CLOEXEC)
+    try:
+        return _on_btrfs(fd) and _subvolume(fd) == sub
+    finally:
+        os.close(fd)
+
+
+def _search(r: Root, stop, sub: int | None = None) -> str | None:
     """Su ruta de ahora, buscada por todo su disco: con su nombre, su inodo y su clase. Gasta como mucho una cuarta parte de
     un núcleo durante HUNT_S; `stop()`, si ya no hace falta. None: no aparece."""
     name = os.path.basename(r.path)
@@ -910,7 +1151,8 @@ def _search(r: Root, stop) -> str | None:
                 with os.scandir(here) as it:
                     for e in it:
                         is_dir = e.is_dir(follow_symlinks=False)
-                        if e.name == name and is_dir == bool(r.is_dir) and e.inode() == r.ino:
+                        if e.name == name and is_dir == bool(r.is_dir) and \
+                                (e.inode() == r.ino or r.ino == btrfstree.ROOT_INO) and _is_it(e.path, r, sub):
                             return e.path
                         if is_dir and e.path not in mounts:
                             todo.append(e.path)
@@ -1003,6 +1245,14 @@ class Book:
         self._view: tuple[dict, dict, dict] = ({}, {}, {})   # lo de `look`: se sustituye entero
         self._new: tuple[dict, ...] = ()               # lo que se está cargando
         self._told: set[str] = set()
+        self._subs: dict[int, int] = {}                # en qué subvolumen se vio cada una de las que están en un btrfs
+        self._trees: dict[int, tuple[bytes, Tree]] = {}      # what was read from the tables of its disk, and with which key
+        # the ones that cannot be told apart: key, reason, when the tables are read again, and the wait
+        self._refused: dict[int, tuple[bytes, str, float, float]] = {}
+        self._uuid: dict[int, str] = {}                # the file system behind each disk number that has no device
+        self._was: dict[int, set[tuple[int, int]]] = {}      # inode and generation of what has been closed of each
+        self._cut: dict[int, int] = {}                 # how many readers of each got no key for its whole disk: no room
+        self._left: dict[int, list[str]] = {}          # the subvolumes inside each one that have no key of their own
         self._lost: dict[int, tuple[float, float]] = {}      # las que no están: cuándo se buscan por el disco, y la espera
         self._readers: dict[int, set[int]] = {}
         self._tmp: dict[int, list[int]] = {}           # temporal → sus carpetas abiertas: mientras, su inodo no se reutiliza
@@ -1046,7 +1296,7 @@ class Book:
         if not names:
             return
         maps, links = {}, {}
-        for hook in (*HOOKS, ENTER_HOOK):
+        for hook in (*HOOKS, ENTER_HOOK, *DISK_HOOKS):
             if PIN + hook in names:
                 try:
                     links[hook] = b.obj_get(os.path.join(path, PIN + hook))
@@ -1167,7 +1417,25 @@ class Book:
 
     def look(self) -> tuple[dict[int, str], dict[int, str], dict[int, str]]:
         """(absent, moved, notes) del mismo momento, sin esperar a nadie."""
-        return self._view
+        away, moved, notes = self._view
+        cut = {i: text for i, text in self._unlisted().items() if i not in away}
+        return away, moved, {**notes, **{i: " · ".join(x for x in (notes.get(i), text) if x) for i, text in cut.items()}}
+
+    def _unlisted(self) -> dict[int, str]:
+        """What did not get all its keys: the folders with readers that cannot use the commands that read a whole disk, and
+        those with subvolumes inside that are only closed by their path. And what is said of each."""
+        roots, cut, left = self.roots, self._cut, self._left
+        out: dict[int, str] = {}
+        for i in sorted({*cut, *left} & set(roots)):
+            text = []
+            if i in cut:
+                text.append(tr("{n} of the services that read {p} cannot use the commands that read its whole disk: there are too "
+                               "many reader services", n=cut[i], p=roots[i].path))
+            if i in left:
+                text.append(tr("{n} btrfs subvolumes inside {p} are closed there, but their snapshots are not: {where}",
+                               n=len(left[i]), p=roots[i].path, where=", ".join(left[i][:5]) + (", ..." if left[i][5:] else "")))
+            out[i] = " · ".join(text)
+        return out
 
     def absent(self) -> dict[int, str]:
         """Las carpetas pedidas que ahora no se protegen, con su motivo."""
@@ -1180,7 +1448,7 @@ class Book:
     def notes(self) -> dict[int, str]:
         """Las que se protegen con algo que el administrador debe saber: han cambiado de sitio o de disco, o el servidor las
         necesita."""
-        return dict(self._view[2])
+        return dict(self.look()[2])
 
     def disks(self) -> dict[int, str]:
         """El UUID del sistema de ficheros de cada una, para guardarlo con ella: el `fs` de su Root en el siguiente arranque."""
@@ -1338,6 +1606,20 @@ class Book:
 
     # ── las carpetas ──────────────────────────────────────────────────────
     @staticmethod
+    def copies_of(path: str, ino: int, is_dir: bool) -> list[str]:
+        """Al poner una carpeta en custodia, antes de cerrarla: en qué otros subvolúmenes de su btrfs está ya, por ser
+        instantáneas, que quedan cerradas con ella. Refused, si no se puede poner. En los demás sistemas de ficheros, nada."""
+        fd, key, now = Book._resolve(Root(0, 0, ino, path, is_dir))
+        try:
+            return _tree(fd, key, now, ask=True)[1] if _on_btrfs(fd) else []
+        except Refused:
+            raise
+        except OSError as e:
+            raise Refused(tr("the subvolumes of the disk of {p} could not be read: {e}", p=path, e=e.strerror or e), e.errno) from e
+        finally:
+            os.close(fd)
+
+    @staticmethod
     def _resolve(r: Root) -> tuple[int, bytes, Root]:
         """(descriptor O_PATH, clave, como está ahora) de una carpeta. El número de su disco puede cambiar de un arranque a
         otro: vale con que en su ruta esté su inodo. Si el servidor la necesita se decidió al ponerla; aquí ya está dentro."""
@@ -1359,21 +1641,29 @@ class Book:
         las claves que ya decide el núcleo, que en este arranque dicen con certeza si es la misma. Sin ellas, fuera de su ruta
         solo vale en su mismo disco."""
         try:
-            return self._resolve(r)
+            fd, key, now = self._resolve(r)
+            if r.ino != btrfstree.ROOT_INO or not (r.id in known or r.id in self._was) or not _on_btrfs(fd) or \
+                    self._same(fd, key, r, now, known):
+                return fd, key, now
+            b.close_fds([fd])                          # la raíz de otro subvolumen, que siempre tiene el mismo inodo
+            raise Refused(tr("what is at {p} now is not what went into custody", p=r.path), errno.ESTALE)
         except Refused as e:
             if e.errno not in (errno.ENOENT, errno.ESTALE):
                 raise
             gone = e
         last = self._at.get(r.id)
-        for at in dict.fromkeys((*([last] if last else ()), *_beside(r))):
+        near = _beside(r)
+        if len(near) > 1 and r.id in self._subs:       # antes que la copia que guarde una instantánea
+            near.sort(key=lambda at: not self._same_subvolume(at, r))
+        for at in dict.fromkeys((*([last] if last else ()), *near)):
             try:
                 fd, key, now = self._resolve(r._replace(path=at))
             except OSError:
                 continue
-            if key in known.get(r.id, ()):
+            if self._same(fd, key, r, now, known):
                 return fd, key, now
-            disk = _disk_id(now.dev)
-            other = bool(known.get(r.id)) or bool(r.fs and disk and disk != r.fs)
+            disk = _disk_id(_disk_of(key, now))
+            other = r.id in known or r.id in self._was or bool(r.fs and disk and disk != r.fs)
             why = None if other else _reason(at) or \
                 (None if r.fs and disk else tr("it cannot be checked that it is on the same disk"))
             if not other and not why:
@@ -1383,6 +1673,23 @@ class Book:
                 gone = Refused(tr("{p} seems to be at {q} now, and it is not protected there: {why}", p=r.path, q=at, why=why),
                                errno.EPERM)
         raise gone
+
+    def _same(self, fd: int, key: bytes, r: Root, now: Root, known: dict[int, set[bytes]]) -> bool:
+        """Is it what was closed of that folder? By its key; on a btrfs, which can get another number when it is mounted again,
+        by its inode and generation in the same file system."""
+        if key in known.get(r.id, ()):
+            return True
+        ino, _dev, gen = ROOT_KEY.unpack(key)
+        try:
+            return bool(r.fs) and (ino, gen) in self._was.get(r.id, ()) and _on_btrfs(fd) and _disk_id(_disk_of(key, now)) == r.fs
+        except OSError:
+            return False
+
+    def _same_subvolume(self, path: str, r: Root) -> bool:
+        try:
+            return _is_it(path, r, self._subs[r.id])
+        except OSError:
+            return False
 
     def set_roots(self, roots: list[Root]) -> None:
         """Las carpetas en custodia. Una que ahora no está (un disco sin montar) queda en `absent` y se busca de nuevo en
@@ -1399,6 +1706,8 @@ class Book:
                 if self.links or self.maps or self.roots or self._pinned():
                     raise ValueError("an empty list does not release custody")
                 return
+            self._refused = {}
+            self._trees = {}                           # somebody asks for it: everything is read again
             self._apply(roots)
 
     def _pinned(self) -> bool:
@@ -1412,10 +1721,19 @@ class Book:
         away: dict[int, str] = {}
         lost: set[int] = set()
         found: dict[int, tuple[int, bytes, Root]] = {}
+        roots = [r._replace(fs=old.fs) if not r.fs and (old := self.roots.get(r.id)) and (old.path, old.ino) == (r.path, r.ino)
+                 else r for r in roots]
         try:
+            keys = self._keys() if self.maps else {}
+            reused, now_of = self._reused(keys)
             known: dict[int, set[bytes]] = {}
-            for key, i in (self._keys() if self.maps else {}).items():
-                known.setdefault(i, set()).add(key)
+            was = {r.id: set(self._was.get(r.id, ())) for r in roots}
+            for key, i in keys.items():
+                if i and not i & TMP_BIT:
+                    was.setdefault(i, set()).add(ROOT_KEY.unpack(key)[::2])
+                    if key not in reused:
+                        known.setdefault(i, set()).add(key)
+            self._was = {i: x for i, x in was.items() if x}
             for r in roots:
                 try:
                     found[r.id] = self._locate(r, known)
@@ -1423,27 +1741,120 @@ class Book:
                     away[r.id] = str(e)
                     if e.errno in (errno.ENOENT, errno.ESTALE):
                         lost.add(r.id)
-            want = {key: i for i, (_fd, key, _r) in found.items()}
-            if len(want) != len(found):
-                raise ValueError("two custody ids for one folder")
-            if found or self.maps:
-                self._put(want, {r.id for r in roots})
-                for i, (fd, _key_, r) in found.items():
-                    why = self._check(fd, r)
-                    if why:
-                        away[i] = why
-            disks = {i: _disk_id(now.dev) for i, (_fd, _k, now) in found.items()}
-            notes = self._say(roots, found, away, disks)
+            trees: dict[int, Tree] = {}
+            unread = {i for i, (fd, _key_, _r) in found.items() if _on_btrfs(fd)}
+            disks_of = {ROOT_KEY.pack(0, ROOT_KEY.unpack(found[i][1])[1], IS_BTRFS): 0 for i in unread}
+            refused: dict[int, tuple[bytes, str, float, float]] = {}
+            error: dict[int, str] = {}
+            disks = {i: _disk_id(_disk_of(key, now)) for i, (_fd, key, now) in found.items()}
+            why = None
+            # dos vueltas: las tablas de un disco no se leen mientras decida lo de otro gate, y con la primera ya decide este
+            for last in (False, True):
+                for i in sorted(unread):
+                    fd, key, now = found[i]
+                    try:
+                        trees[i] = self._tree_of(i, fd, key, now, refused)
+                        unread.discard(i)
+                    except Refused as e:
+                        away[i] = str(e)
+                        unread.discard(i)
+                        b.close_fds([found.pop(i)[0]])
+                    except OSError as e:               # se queda lo que ya hubiera de ella
+                        error[i] = e.strerror or str(e)
+                        if last:
+                            vitals.swallowed("custodybook.tree", e)
+                want = {key: i for i, (_fd, key, _r) in found.items()}
+                if len(want) != len(found):
+                    raise ValueError("two custody ids for one folder")
+                for tree in trees.values():
+                    want = {**tree.marks, **want}
+                want = {**disks_of, **want}
+                if found or self.maps:
+                    why = self._put(want, {r.id for r in roots}, not unread and len(found) == len(roots),
+                                    lambda have: reused | self._moved_disk(have, found, disks),
+                                    [(key, i) for i, tree in sorted(trees.items()) for key in tree.inside.values()])
+                # only now: until its old keys are gone, the number is still the one they were made for
+                self._uuid.update({**now_of, **{ROOT_KEY.unpack(key)[1]: disks[i] for i, (_fd, key, _r) in found.items() if disks[i]}})
+                if not unread:
+                    break
+            have = self._keys() if any(t.inside for t in trees.values()) else {}
+            left = {i: names for i, t in trees.items() if (names := t.without(have))}
+            for i in left:
+                if self.roots and i not in self.roots:         # being put in custody now: whole, or not at all
+                    away[i] = tr("{p} has {n} btrfs subvolumes inside that do not fit in custody with the folders already there",
+                                 p=found[i][2].path, n=len(left[i]))
+            if why:                                    # as it is at the end, not after the first round
+                away.update({i: why for i, (_fd, key, _r) in found.items()
+                             if ROOT_KEY.pack(0, ROOT_KEY.unpack(key)[1], IS_BTRFS) in disks_of})
+            self._unread, self._refused = bool(unread), refused
+            self._trees = {i: (found[i][1], t) for i, t in trees.items()}
+            for i, (fd, _key_, r) in found.items():
+                why = self._check(fd, r)
+                if why:
+                    away[i] = why
+            self._subs = {**self._subs, **{i: t.sub for i, t in trees.items()}}
+            notes = self._say(roots, found, away, disks, {i: error[i] for i in unread})
             self.roots = {r.id: found[r.id][2]._replace(path=r.path, fs=r.fs or disks[r.id]) if r.id in found else r
                           for r in roots}
+            self._left = {**{i: x for i, x in self._left.items() if i in unread}, **left}
+            self._tell({i: text for i, text in self._unlisted().items() if i not in away})
             self._lost = {i: self._lost.get(i, (0.0, self.HUNT_AGAIN_S)) for i in lost}
             for i in lost:
-                away[i] = self._where_is(self.roots[i], bool(known.get(i)), bool(self._lost[i][0])) or away[i]
+                away[i] = self._where_is(self.roots[i], self._kept(self.roots[i], known.get(i, ())), bool(self._lost[i][0])) or away[i]
             self._away, self._retry_at = away, time.monotonic() + self.RETRY_S
             self._view = away, {r.id: self._at[r.id] for r in roots
                                 if r.id not in away and self._at[r.id] != r.path}, notes
         finally:
             b.close_fds([fd for fd, _k, _r in found.values()])
+
+    def _reused(self, keys: dict[bytes, int]) -> tuple[set[bytes], dict[int, str]]:
+        """(the keys of a number that belongs to another file system now, which one it is for each of those numbers). Only the
+        numbers without a device, as those of btrfs, change hands, and what these keys would close now is not what they were
+        made for."""
+        gone: dict[int, str] = {}
+        for dev in {ROOT_KEY.unpack(k)[1] for k, i in keys.items() if not i & TMP_BIT}:
+            now = "" if dev >> 20 else _disk_id(_mount_dev(dev))
+            if now and self._uuid.setdefault(dev, now) != now:
+                gone[dev] = now
+        return {k for k, i in keys.items() if not i & TMP_BIT and ROOT_KEY.unpack(k)[1] in gone}, gone
+
+    def _moved_disk(self, keys: dict[bytes, int], found: dict, disks: dict[int, str]) -> set[bytes]:
+        """The old keys of the folders that are there: their disk was mounted again, with another number. A disk has one number
+        at a time, so for a folder that is on the disk it went into custody with, any other number is an old one."""
+        out = set()
+        for k, i in keys.items():
+            dev = ROOT_KEY.unpack(k)[1]
+            if i in found and not dev >> 20 and dev != ROOT_KEY.unpack(found[i][1])[1] and disks[i] and \
+                    disks[i] in (self._uuid.get(dev), found[i][2].fs):
+                out.add(k)
+        return out
+
+    def _tree_of(self, i: int, fd: int, key: bytes, now: Root, refused: dict) -> Tree:
+        """What its btrfs has about that folder. The tables are not read again while its key is the same; for one that could not
+        be told apart from another, less and less often."""
+        have = self._trees.get(i)
+        if have and have[0] == key:
+            return have[1]
+        old = self._refused.get(i)
+        if old and old[0] == key and time.monotonic() < old[2]:
+            refused[i] = old
+            raise Refused(old[1], errno.EEXIST)
+        try:
+            return _tree(fd, key, now)[0]
+        except Refused as e:
+            gap = min(old[3] * 2, self.HUNT_AGAIN_S) if old and old[0] == key else self.RETRY_S * 2
+            refused[i] = key, str(e), time.monotonic() + gap, gap
+            raise
+
+    @staticmethod
+    def _kept(r: Root, keys) -> bool:
+        """Does one of those keys close the folder wherever it is on its disk? Only while the disk has that number."""
+        for dev in {_mount_dev(d) for ino, d, _gen in map(ROOT_KEY.unpack, keys) if ino == r.ino}:
+            with contextlib.suppress(OSError):
+                now = _disk_id(dev)
+                if now == r.fs if r.fs and (now or not os.major(dev)) else _mounted(dev):
+                    return True
+        return False
 
     @staticmethod
     def _where_is(r: Root, kept: bool, searched: bool) -> str:
@@ -1456,7 +1867,7 @@ class Book:
         return tr("{p} is not there and was not found anywhere else on its disk: it is not protected", p=r.path) \
             if searched else ""
 
-    def _say(self, roots: list[Root], found: dict, away: dict, disks: dict[int, str]) -> dict[int, str]:
+    def _say(self, roots: list[Root], found: dict, away: dict, disks: dict[int, str], error: dict[int, str]) -> dict[int, str]:
         """Lo que hay que saber de las que se protegen; en el registro, una vez."""
         notes: dict[int, str] = {}
         for r in roots:
@@ -1469,19 +1880,45 @@ class Book:
             why = _reason(at)
             if why:
                 text.append(tr("{p} stays in custody, but the server needs it now: {why}", p=at, why=why))
+            if r.id in error:
+                text.append(tr("{p} is closed, but the subvolumes of its disk could not be read, and it will be tried again: {e}",
+                               p=at, e=error[r.id]))
             if text:
                 notes[r.id] = " · ".join(text)
         self._at = {**self._at, **{i: r.path for i, (_fd, _k, r) in found.items()}}
+        self._tell(notes)
+        return notes
+
+    def _tell(self, notes: dict[int, str]) -> None:
         for text in notes.values():
             if text not in self._told:
                 self._told.add(text)
                 with contextlib.suppress(OSError, ValueError):
                     print(tr("⚠ custody: {what}", what=text), flush=True)
-        return notes
 
-    def _put(self, want: dict[bytes, int], ids: set[int]) -> None:
+    def _fitting(self, inside: list[tuple[bytes, int]], base: dict[bytes, int]) -> dict[bytes, int]:
+        """The keys of the subvolumes inside that fit next to `base`, the ones that are put anyway: half of the map is for the
+        folders of the rooms, and the whole of it has to hold what is there now too, that is removed after."""
+        size, now, base = MAPS["roots"][3], self._keys(), dict(base)
+        for k in [*base, *(k for k, _i in inside)]:
+            base.setdefault(ROOT_KEY.pack(0, ROOT_KEY.unpack(k)[1], 0), 0)
+        half, free = size // 2 - sum(not v & TMP_BIT for v in base.values()), size - len({*base, *now})
+        out: dict[bytes, int] = {}
+        for k, i in inside:
+            if k not in base and k not in out:
+                if half <= 0 or k not in now and free <= 0:
+                    continue
+                half, free = half - 1, free - (k not in now)
+            out[k] = i
+        return out
+
+    def _put(self, want: dict[bytes, int], ids: set[int], sure: bool = True, old=None,
+             inside: list[tuple[bytes, int]] | tuple = ()) -> str | None:
         """Las claves en el núcleo y los programas de este proceso decidiendo, o lo que había y el error. Lo que ya se decidía
-        de las de `ids` se queda: otra cosa puesta en su ruta no suelta lo que entró en custodia."""
+        de las de `ids` se queda: otra cosa puesta en su ruta no suelta lo que entró en custodia. `sure`: están todas a la
+        vista; si no, también se quedan las claves de valor 0, que no dicen de cuál son, de los discos con alguna carpeta.
+        `old`: of the keys that are there, the ones of no folder any more. `inside`: the ones that are put if they fit, with their
+        folder. Devuelve el motivo, si lo que hay en un btrfs no se cierra del todo."""
         first = not self.maps
         had = first and self._pinned()                 # fijado y sin recoger: sigue decidiendo si esto falla
         try:
@@ -1493,19 +1930,32 @@ class Book:
                 self._sign()
                 self._set_ns()
             self._settle()
-            keep = {k: v for k, v in self._keys().items() if v & TMP_BIT or v in ids}
-            self._put_keys({**keep, **want})
-            if not self._fresh:
+            have = self._real_keys()
+            gone = old(have) if old else frozenset()
+            keep = {k: v for k, v in have.items() if v & TMP_BIT or k not in gone and (v in ids or not v and not sure)}
+            want = {**keep, **want}
+            disks = {ROOT_KEY.unpack(k)[1] for k, v in want.items() if v and not v & TMP_BIT}
+            want = {k: v for k, v in want.items() if v or ROOT_KEY.unpack(k)[1] in disks}
+            for _ in range(2):                         # the second one, in the room that the removed ones leave
+                fit = self._fitting(inside, want) if inside else {}
+                self._put_keys({**fit, **want})
+                if all(k in fit for k, _i in inside):
+                    break
+            fresh = self._fresh
+            if not fresh:
                 self._engage((*HOOKS, ENTER_HOOK) if self._entering() else HOOKS)
                 self._fresh = True
+            guarded = self._guarding()
+            why = self._guard_disks(not fresh)
             if self._stale:
                 self._unhook(tuple(self._stale))
                 self._settle()
             if not self._state()[6]:
                 self._set_state(since=time.clock_gettime(time.CLOCK_BOOTTIME))
-            if self._readers and not self._state()[3]:
+            if self._readers and (guarded or self._guarding() or not self._state()[3]):
                 with contextlib.suppress(OSError):         # quien los da los vuelve a dar después, y ahí se sabe el motivo
                     self._put_readers(self._readers)
+            return why
         except BaseException:
             if first and not self.links and (self._stale or had):      # sigue decidiendo lo de antes, con sus mapas
                 b.close_fds(self.maps.values())
@@ -1565,12 +2015,14 @@ class Book:
     def holders(self, root: Root) -> list[Holder]:
         """Los procesos que ya tienen abierto o proyectado algún fichero de esa carpeta, menos este."""
         st = os.stat(root.path, follow_symlinks=False)
-        dev, inos = st.st_dev, set()
+        files: set[tuple[int, int]] = set()
         if stat.S_ISDIR(st.st_mode):
             stack = [root.path]
             while stack:
                 try:
-                    it = os.scandir(stack.pop())
+                    here = stack.pop()
+                    dev = os.stat(here, follow_symlinks=False).st_dev      # el de cada carpeta: un subvolumen tiene el suyo
+                    it = os.scandir(here)
                 except (FileNotFoundError, NotADirectoryError):    # la quitaron mientras se miraba
                     continue
                 with it:
@@ -1578,31 +2030,44 @@ class Book:
                         if e.is_dir(follow_symlinks=False):
                             stack.append(e.path)
                         elif not e.is_symlink():
-                            inos.add(e.inode())
+                            files.add((dev, e.inode()))
         else:
-            inos.add(st.st_ino)
+            files.add((st.st_dev, st.st_ino))
         out = []
         for pid in _pids():
-            if pid != os.getpid() and (self._maps_any(pid, dev, inos) or self._opens_any(pid, dev, inos)):
+            if pid != os.getpid() and (self._maps_any(pid, files) or self._opens_any(pid, files)):
                 with contextlib.suppress(OSError):
                     out.append(Holder(pid, _comm(pid), os.stat(f"/proc/{pid}").st_uid))
         return out
 
     @staticmethod
-    def _maps_any(pid: int, dev: int, inos: set) -> bool:
-        disk = f"{os.major(dev):02x}:{os.minor(dev):02x}"
+    def _maps_any(pid: int, files: set) -> bool:
+        disks = {f"{os.major(dev):02x}:{os.minor(dev):02x}": dev for dev in {dev for dev, _ino in files}}
+        own = {ino for dev, ino in files if not os.major(dev)}         # aquí un btrfs no dice el subvolumen: se mira cada una
         try:
             with open(f"/proc/{pid}/maps", encoding="utf-8", errors="replace", newline="\n") as f:
                 for ln in f:
                     p = ln.split(None, 5)
-                    if len(p) >= 5 and p[3] == disk and p[4] != "0" and int(p[4]) in inos:
+                    if len(p) < 5 or p[4] == "0":
+                        continue
+                    if p[3] in disks and (disks[p[3]], int(p[4])) in files:
                         return True
+                    if p[3].startswith("00:") and int(p[4]) in own:
+                        ends = "-".join(f"{int(x, 16):x}" for x in p[0].split("-"))
+                        try:
+                            st = fusefence.proc_stat(f"/proc/{pid}/map_files/{ends}")
+                        except FileNotFoundError:      # la soltó mientras se miraba
+                            continue
+                        except OSError:
+                            return True
+                        if (st.st_dev, st.st_ino) in files:
+                            return True
         except (OSError, ValueError):
             pass
         return False
 
     @staticmethod
-    def _opens_any(pid: int, dev: int, inos: set) -> bool:
+    def _opens_any(pid: int, files: set) -> bool:
         try:
             tids = os.listdir(f"/proc/{pid}/task")
         except OSError:
@@ -1620,7 +2085,7 @@ class Book:
                     st = fusefence.proc_stat(at)
                 except OSError:
                     continue
-                if st.st_dev == dev and st.st_ino in inos:
+                if (st.st_dev, st.st_ino) in files:
                     return True
         return False
 
@@ -1636,6 +2101,36 @@ class Book:
         elif not state[0] and not state[3] and self._entering():
             self._unhook((ENTER_HOOK,))
 
+    def _guarding(self) -> bool:
+        return any(h in self.links for h in DISK_HOOKS)
+
+    def _on_disks(self) -> dict[int, set[int]]:
+        """Cada btrfs con algo en custodia → las carpetas que hay en él."""
+        keys = [(ROOT_KEY.unpack(k), v) for k, v in self._keys().items()]
+        return {dev: {v for (_i, d, _g), v in keys if d == dev and v and not v & TMP_BIT}
+                for (ino, dev, gen), _v in keys if (ino, gen) == (0, IS_BTRFS)}
+
+    def _guard_disks(self, renew: bool) -> str | None:
+        """El programa que mira las órdenes de un btrfs, solo mientras hay algo suyo en custodia. `renew`: los que hubiera son de
+        otro gate. El motivo, si no se pudo poner: lo demás sigue cerrado, y se prueba otra vez cada RETRY_S."""
+        if not self._on_disks():
+            if self._guarding():
+                self._unhook(DISK_HOOKS)
+            return None
+        if self._guarding() and not renew:
+            return None
+        try:
+            has = self._offsets()["hooks"]
+            hooks = tuple(h for h in DISK_HOOKS if has.get(h) is not None)
+            if DISK_HOOKS[0] not in hooks:
+                raise Refused(tr("this kernel lacks what custody needs: {w}", w=DISK_HOOKS[0]), errno.EOPNOTSUPP)
+            self._engage(hooks)
+        except Refused as e:
+            return str(e)
+        except OSError as e:
+            return tr("the kernel does not take custody's programs: {e}", e=e.strerror or e)
+        return None
+
     def set_readers(self, readers: dict[int, set[int]]) -> None:
         """cgroup → las carpetas que puede leer. El cgroup de un servicio cambia cada vez que arranca: se da el de ahora."""
         readers = {int(cg): {int(i) for i in ids} for cg, ids in readers.items() if ids}
@@ -1648,6 +2143,13 @@ class Book:
 
     def _put_readers(self, readers: dict[int, set[int]]) -> None:
         want = {READER_KEY.pack(cg, i, 0) for cg, ids in readers.items() for i in (0, *ids)}
+        disks = self._on_disks()
+        whole = [(cg, dev) for dev, there in disks.items() if there for cg, ids in readers.items() if there <= ids]
+        room = max(0, MAX_READERS - len(want))
+        want.update(READER_KEY.pack(cg, dev, WHOLE_DISK) for cg, dev in whole[:room])
+        left = [i for _cg, dev in whole[room:] for i in disks[dev]]
+        self._cut = {i: left.count(i) for i in set(left)}
+        self._tell(self._unlisted())
         have = set(b.map_items(self.maps["readers"], READER_KEY.size, 4, MAX_READERS, whole=True))
         for k in have - want:
             b.map_delete(self.maps["readers"], k)
@@ -1696,7 +2198,7 @@ class Book:
 
     def _real_keys(self) -> dict[bytes, int]:
         """Las claves de `roots` sin las de cada disco, que _put_keys pone."""
-        return {k: v for k, v in self._keys().items() if v}
+        return {k: v for k, v in self._keys().items() if v or any(ROOT_KEY.unpack(k)[::2])}
 
     def _mark(self, at: str, cgid: int) -> None:
         """La marca de la sala a todos los de su cgroup. Lo que un marcado cree ya nace con ella; se repite hasta que una
@@ -1791,7 +2293,7 @@ class Book:
             self._retry_at = time.monotonic() + self.RETRY_S
             away, roots, at = self._away, list(self.roots.values()), self._at
             have = self._keys() if self.maps else {}
-        if not away and not self._shifted(roots, at, have):
+        if not away and not self._unread and not self._shifted(roots, at, have):
             return
         with self._lock:
             if self._over:
@@ -1835,7 +2337,7 @@ class Book:
             if r is None or time.monotonic() < when or _disk_gone(r):
                 continue                               # sin su disco no hay dónde: se busca en cuanto se monte
             try:
-                at = _search(r, stop)
+                at = _search(r, stop, self._subs.get(i))
             except (OSError, ValueError) as e:
                 vitals.swallowed("custodybook.hunt", e)
                 at = None
@@ -1846,7 +2348,7 @@ class Book:
                     continue
                 self._lost = {**self._lost, i: (time.monotonic() + gap, min(gap * 2, self.HUNT_MAX_S))}
                 if at is None:
-                    kept = bool(self.maps) and i in self._keys().values()
+                    kept = self._kept(r, [k for k, v in self._keys().items() if v == i] if self.maps else ())
                     self._away = {**self._away, i: self._where_is(r, kept, True)}
                     self._view = self._away, *self._view[1:]
                 else:
@@ -2089,7 +2591,8 @@ class Book:
                 threading.Thread(target=vitals.keep, args=(self._clean, fds), name="arx-custody-end", daemon=True).start()
             self._over, self._again = True, None
             self._wake.set()
-            self.roots, self._away, self._readers, self._lost, self._at = {}, {}, {}, {}, {}
+            self.roots, self._away, self._readers, self._lost, self._at, self._subs = {}, {}, {}, {}, {}, {}
+            self._trees, self._refused, self._was, self._cut, self._left = {}, {}, {}, {}, {}
             self._view = {}, {}, {}
             self._drop_vacant()
 

@@ -316,7 +316,7 @@ def _sweep(check, extra: dict | None = None) -> tuple[list, list]:
             for hook, _link, build, _name in bpflsm.SEC_PROGRAMS:
                 if hook in coreguard.HOOKS:
                     run(f"{build.__name__} sin {lost}", lambda b_=build, o=core: b_(o, m))
-    for hook in (*custodybook.HOOKS, custodybook.ENTER_HOOK):
+    for hook in (*custodybook.HOOKS, custodybook.ENTER_HOOK, *custodybook.DISK_HOOKS):
         for in_mode in (True, False):
             run(f"custodybook {hook} event_in_mode={in_mode}", lambda h=hook, e=in_mode: custodybook.program(
                 h, AnyOff({**extra, "event_in_mode": e}), AnyFds()))
