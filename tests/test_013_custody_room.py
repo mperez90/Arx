@@ -159,15 +159,17 @@ class Terminal(Shell):
         self.assertIsNone(self.end)
 
     def test_el_tamano_de_la_ventana(self):
-        self.open("trap 'stty size' WINCH; stty size; while :; do sleep 0.1; done", size=(30, 100))
+        # «ready» is said once the trap is over: a shell may drop the same signal arriving while its trap runs
+        self.open("trap 'stty size; t=1' WINCH; stty size; while :; do sleep 0.1; "
+                  "[ -z \"$t\" ] || { t=; echo ready; }; done", size=(30, 100))
         self.until(lambda: b"30 100" in self.shown)
         self.person.put(b"W", b"[41, 133]")
-        self.until(lambda: b"41 133" in self.shown)                 # the program is told, and sees the new one
+        self.until(lambda: b"41 133" in self.shown and b"ready" in self.shown)    # it is told, and sees the new one
         for bad in (b"[0, 5]", b"[1]", b"{", b"[99999, 1]", b"null"):       # nothing of this moves it
             self.person.put(b"W", bad)
         self.person.put(b"W", b"[42, 134]")
         self.until(lambda: b"42 134" in self.shown)
-        self.assertEqual(self.shown.split(), b"30 100 41 133 42 134".split())
+        self.assertEqual([w for w in self.shown.split() if w != b"ready"], b"30 100 41 133 42 134".split())
 
     def test_se_corta_la_conexion(self):
         """SSH is closed: the shell gets its SIGHUP and the room ends."""
