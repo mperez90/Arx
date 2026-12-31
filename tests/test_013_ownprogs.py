@@ -141,6 +141,12 @@ class Programs(unittest.TestCase):
             ownprogs.known()
         self.assertEqual(sorted(self.asked), [101, 102, 103])
 
+    def test_zero_is_not_a_program(self):
+        with mock.patch.object(ownprogs, "identity", lambda fd: (0, 0)), ownprogs.loading() as seen:
+            seen(3)
+        self.assertEqual(bpflsm.loaded, set())
+        self.assertFalse((config.state_dir() / ownprogs.FILE).exists())
+
     def test_the_gate_publishes_its_own(self):
         with mock.patch.object(pkgdb, "NO_PROCESSES", True):
             self.arx()

@@ -14,7 +14,7 @@ from unittest import mock
 os.environ["ARX_LANG"] = "es"
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
-from arx.modules import gate, modguard, selfprotect  # noqa: E402
+from arx.modules import bpflsm, gate, modguard, selfprotect  # noqa: E402
 
 
 def _cg(root, rel, procs=(), descendants=None):
@@ -56,9 +56,11 @@ class ArxProcs(unittest.TestCase):
 class PublishedIds(unittest.TestCase):
     def setUp(self):
         self.writes = []
-        p = mock.patch.object(selfprotect.config, "write_json", lambda path, data, **k: self.writes.append(data))
-        p.start()
-        self.addCleanup(p.stop)
+        for obj, name, new in ((selfprotect.config, "write_json", lambda path, data, **k: self.writes.append(data)),
+                               (bpflsm, "loaded", set())):
+            p = mock.patch.object(obj, name, new)
+            p.start()
+            self.addCleanup(p.stop)
         selfprotect._published.update(ids=None, at=0.0, before=None)
 
     def test_the_same_ids_are_not_written_every_two_seconds(self):

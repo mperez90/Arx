@@ -93,6 +93,8 @@ def loading():
     def seen(fd: int) -> None:
         with contextlib.suppress(OSError, AttributeError, struct.error):
             prog, when = identity(fd)
+            if prog <= 0:                        # the kernel numbers programs from 1
+                return
             bpflsm.loaded.add(prog)
             if not pkgdb.NO_PROCESSES:
                 _write(prog, when)
