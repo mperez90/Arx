@@ -31,7 +31,7 @@ from pathlib import Path
 
 from arx import config, memo, redact, runcmd
 from arx.i18n import tr
-from arx.modules import authaudit, authlogs, nftnl, recon, setid, statsig, vitals
+from arx.modules import authaudit, authlogs, nftnl, recon, sameinode, setid, statsig, vitals
 from arx.textio import textlines, textread
 from arx.statelock import serialized
 from arx.modules import treeops
@@ -1192,11 +1192,13 @@ def _audit_mark(path: str) -> tuple | None:
     return (path, st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, cur.st_dev, cur.st_ino, cur.st_size, cur.st_mtime_ns)
 
 
-def _audit_save(dev: int, ino: int, off: int) -> None:
+def _audit_save(dev: int, ino: int, off: int, handle: dict | None = None, tail: str | None = None) -> None:
     """Revisión 0.1.2, 04-B8: con un `.tmp` de nombre fijo, dos escritores a la vez se pisaban el temporal, y sin fsync
     un corte podía dejar un fichero vacío (y releer el log de auditd desde el principio). Como el resto del estado."""
     try:
-        config.write_json(config.state_dir() / AUDIT_TAIL_STATE, {"dev": dev, "ino": ino, "off": off}, soft=True)
+        config.write_json(config.state_dir() / AUDIT_TAIL_STATE, {"dev": dev, "ino": ino, "off": off,
+                                                                   **({"handle": handle} if handle else {}),
+                                                                   **({"tail": tail} if tail else {})}, soft=True)
     except OSError:
         pass
 
@@ -1227,21 +1229,22 @@ def _audit_read(path: str, now: float) -> float | None | bool:
     except OSError:
         return False
     try:
-        saved = json.loads(textread((config.state_dir() / AUDIT_TAIL_STATE)))
-        saved = (int(saved["dev"]), int(saved["ino"]), int(saved["off"]))
+        cur = json.loads(textread((config.state_dir() / AUDIT_TAIL_STATE)))
+        cur = {"dev": int(cur["dev"]), "ino": int(cur["ino"]), "off": int(cur["off"]), "handle": cur.get("handle"),
+               "tail": cur.get("tail")}
     except (OSError, ValueError, TypeError, KeyError):
         for old in config.state_dir().glob("ausearch-*.ckpt"):  # los checkpoints de ausearch ya no se usan
             treeops.remove(old)
-        _audit_save(st.st_dev, st.st_ino, st.st_size)
+        _audit_save(st.st_dev, st.st_ino, st.st_size, sameinode.handle(path), sameinode.tail(path, st.st_size))
         return False
-    dev, ino, off = saved
+    saved, off = tuple(cur.values()), cur["off"]
     segments = []  # (ruta, desde, ¿es el fichero vivo?)
-    if (dev, ino) == (st.st_dev, st.st_ino):
+    if sameinode.same_log(path, st, cur):
         segments.append((path, off if off <= st.st_size else 0, True))  # más corto: lo truncaron, desde el principio
     else:  # rotado: lo que faltaba por leer sigue en el fichero anterior
         try:
             old = os.stat(path + ".1")
-            if (old.st_dev, old.st_ino) == (dev, ino):
+            if sameinode.same_log(path + ".1", old, cur):
                 segments.append((path + ".1", min(off, old.st_size), False))
         except OSError:
             pass
@@ -1252,7 +1255,8 @@ def _audit_read(path: str, now: float) -> float | None | bool:
             with open(seg_path, "rb") as f:
                 f.seek(start)
                 data = f.read(budget)
-                fst = os.fstat(f.fileno())
+                fst, handle = os.fstat(f.fileno()), sameinode.handle(f.fileno())
+                older = sameinode.before(f.fileno(), start)
         except OSError:
             left = False   # este queda por leer: en la llamada siguiente
             break
@@ -1274,7 +1278,7 @@ def _audit_read(path: str, now: float) -> float | None | bool:
                 end = seg_lines[first][0]
                 seg_lines = seg_lines[:first]
         lines += [text for _, text in seg_lines]
-        state = (fst.st_dev, fst.st_ino, end)
+        state = (fst.st_dev, fst.st_ino, end, handle, sameinode.brief(older + data[:end - start]))
         if not at_end or budget <= 0:
             left = False
             break

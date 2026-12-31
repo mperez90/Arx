@@ -533,7 +533,7 @@ def sealed_config() -> dict | None:
 
 
 SEALED_GOOD = ("ok", "plain", "unsealed")   # un estado del gate que se puede creer (con o sin TPM)
-KEYS_LOOSE = ("lc", "witnesses", "pause")   # gatesign: lo del estado de las llaves que afloja (solo si se comprueba)
+KEYS_LOOSE = ("lc", "lcg", "witnesses", "pause")   # gatesign: lo del estado de las llaves que afloja (solo si se comprueba)
 LOOSE_OVER = {"apart": {"over": True}}       # sin un estado que se pueda comprobar, lo que el gate mira sin parar ya acabó
 NO_REFERENCE = ("forged", "gone", "previous", "reinstalled")   # W5: sin referencia: del disco, solo lo que no afloja
 STRICT_SAID_MAX = 256      # anuncios que se guardan por fichero mientras el estado no se puede comprobar

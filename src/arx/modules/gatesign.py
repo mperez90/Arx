@@ -39,7 +39,7 @@ import threading
 import time
 
 from arx import config, ed25519
-from arx.modules import keyfiles
+from arx.modules import keyfiles, sameinode
 from arx.modules import treeops
 
 WITNESS, NODE, X25519 = "witness", "node", "x25519"
@@ -1230,6 +1230,28 @@ class Signer:
             return None
         return [st.st_dev, st.st_ino]
 
+    def _lc_handle(self) -> dict | None:
+        return sameinode.handle(str(config.state_dir() / LOG_FILES[0]))
+
+    def _lc_kept(self, rec: dict) -> bool:
+        """Is the log key there the one the sealed state names? The disk number changes from boot to boot: its handle
+        (`lcg`) decides. Once recognised, both are kept as they are now: a release that only looks at `lc` still
+        finds it there."""
+        lc, live = rec.get("lc"), self._lc_handle()
+        try:
+            st = os.stat(config.state_dir() / LOG_FILES[0], follow_symlinks=False)
+        except OSError:
+            return False
+        if not (isinstance(lc, list) and len(lc) == 2) or \
+                not sameinode.same(st, lc[0], lc[1], rec.get("lcg"), lambda: live):
+            return False
+        now = [st.st_dev, st.st_ino]
+        if now != lc or (live and live != rec.get("lcg")):
+            self.keeper.auth["keys"] = {**rec, "lc": now, **({"lcg": live} if live else {})}
+            with contextlib.suppress(Exception):   # en memoria vale; se escribe con el cambio siguiente
+                self.keeper._persist_auth()
+        return True
+
     def _lc_own(self) -> bool:
         """The log key this gate just made (genesis or rekey): its sealed state keeps which file, the one the gate wrote
         (M1b: its own identity, not whatever is at the path afterwards), and only if the path still is that file; if
@@ -1244,7 +1266,7 @@ class Signer:
                 k._event("self_key_replaced", key=LOG_FILES[0], created=False)
             return False
         rec = k.auth.get("keys") if isinstance(k.auth.get("keys"), dict) else {}
-        k.auth["keys"] = {**rec, "held": True, "lc": list(wrote)}
+        k.auth["keys"] = {**rec, "held": True, "lc": list(wrote), "lcg": self._lc_handle()}
         try:
             k._persist_auth()
         except Exception:  # noqa: BLE001 - en memoria vale; se escribe con el cambio siguiente
@@ -1264,7 +1286,7 @@ class Signer:
             return tuple(ident) != tuple(self.log_ident.get(LOG_FILES[0]) or ())
         rec = k.auth.get("keys") if isinstance(getattr(k, "auth", None), dict) and \
             isinstance(k.auth.get("keys"), dict) else {}
-        return rec.get("lc") != ident
+        return not self._lc_kept(rec)
 
     def _anchor_witness(self, pin: str, wkey: str) -> None:
         k = self.keeper

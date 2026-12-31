@@ -59,7 +59,7 @@ from pathlib import Path
 
 from arx import config, memo, obstime, statefile
 from arx.i18n import N_, tr
-from arx.modules import logchain, treeops, vitals
+from arx.modules import logchain, sameinode, treeops, vitals
 
 FIELD = logchain.FIELD
 LIVE = "actions.jsonl"
@@ -408,7 +408,7 @@ def _problem(fd: int, fst: os.stat_result, st: dict) -> dict | None:
     size = fst.st_size
     expected = int(st.get("size") or 0)
     found = {"size": size, "expected": expected}
-    if st.get("ino") is not None and (st.get("ino"), st.get("dev")) != (fst.st_ino, fst.st_dev):
+    if st.get("ino") is not None and st.get("ino") != fst.st_ino:   # not the disk number: it changes from boot to boot
         return {"what": "replaced", **found}
     if size < expected:
         return {"what": "cut", **found}
@@ -580,7 +580,7 @@ def _matches_live(st: dict) -> bool:
         s = os.lstat(live_path())
     except OSError:
         return False
-    return (s.st_ino, s.st_dev, s.st_size) == (st.get("ino"), st.get("dev"), st.get("size"))
+    return (s.st_ino, s.st_size) == (st.get("ino"), st.get("size"))
 
 
 # ── reading ──────────────────────────────────────────────────────────────────
@@ -1490,21 +1490,26 @@ READ_MAX = 4 << 20
 _DPKG_LINE = re.compile(r"^(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d) (install|upgrade|remove|purge) (\S+) (\S+) (\S+)$")
 
 
+def _cursor(st: os.stat_result, off: int, handle: dict | None, tail: str | None) -> dict:
+    return {"dev": st.st_dev, "ino": st.st_ino, "off": off, **({"handle": handle} if handle else {}),
+            **({"tail": tail} if tail else {})}
+
+
 def _tail(path: str, cur: dict | None) -> tuple[list[str], dict | None]:
-    """New complete lines since `cur` ({dev, ino, off}); after a rotation, the rest of the old file first."""
+    """New complete lines since `cur` ({dev, ino, off, handle, tail}); after a rotation, the rest of the old file first."""
     try:
         s = os.stat(path)
     except OSError:
         return [], cur
     if not cur:
-        return [], {"dev": s.st_dev, "ino": s.st_ino, "off": s.st_size}
+        return [], _cursor(s, s.st_size, sameinode.handle(path), sameinode.tail(path, s.st_size))
     parts = []
-    if (cur.get("dev"), cur.get("ino")) == (s.st_dev, s.st_ino):
+    if sameinode.same_log(path, s, cur):
         parts.append((path, cur.get("off", 0) if cur.get("off", 0) <= s.st_size else 0))
     else:
         try:
             o = os.stat(path + ".1")
-            if (o.st_dev, o.st_ino) == (cur.get("dev"), cur.get("ino")):
+            if sameinode.same_log(path + ".1", o, cur):
                 parts.append((path + ".1", min(cur.get("off", 0), o.st_size)))
         except OSError:
             pass
@@ -1517,14 +1522,15 @@ def _tail(path: str, cur: dict | None) -> tuple[list[str], dict | None]:
             with open(p, "rb") as f:
                 f.seek(off)
                 data = f.read(budget)
-                fs = os.fstat(f.fileno())
+                fs, handle = os.fstat(f.fileno()), sameinode.handle(f.fileno())
+                live = p == path
+                used = data.rfind(b"\n") + 1 if live or off + len(data) < fs.st_size else len(data)
+                tail = sameinode.tail(f.fileno(), off + used)
         except OSError:
             break
         budget -= len(data)
-        live = p == path
-        used = data.rfind(b"\n") + 1 if live or off + len(data) < fs.st_size else len(data)
         lines += [ln.decode("utf-8", "replace") for ln in data[:used].split(b"\n") if ln]
-        new = {"dev": fs.st_dev, "ino": fs.st_ino, "off": off + used}
+        new = _cursor(fs, off + used, handle, tail)
         if budget <= 0:
             break
     return lines, new

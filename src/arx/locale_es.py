@@ -9800,6 +9800,20 @@ ES = {
         'copia guardada en cuarentena: {q}; el fichero no se pudo quitar de {path}',
     'the copy limit of this containment was reached':
         'se llegó al cupo de copias de esta contención',
+    'Arx cannot be sure that {path} is still the file it set aside: it was left as it is. If it is, put it back by hand: {dest}, mode {mode}, owner {uid}:{gid}':
+        'Arx no puede asegurar que {path} siga siendo el fichero que apartó: se ha dejado como está. Si lo es, devuélvelo a mano: {dest}, modo {mode}, dueño {uid}:{gid}',
+    'Arx cannot be sure it is the same file':
+        'Arx no puede asegurar que sea el mismo fichero',
+    'Arx has not been able to identify the volume at {root} for a day, so it is making no recovery versions of it':
+        'Arx lleva un día sin poder identificar el volumen de {root}, así que no está haciendo versiones de recuperación de él',
+    'the system gives an error when Arx asks it which file system that is. Look at the state of the disk (dmesg, smartctl). The versions it already has stay where they are, and Arx goes on by itself as soon as the volume can be identified':
+        'el sistema da un error cuando Arx le pregunta qué sistema de ficheros es ese. Mira el estado del disco (dmesg, smartctl). Las versiones que ya tiene se quedan donde están, y Arx sigue solo en cuanto se pueda identificar el volumen',
+    '; {n} file(s) were not brought back because the volume at {roots} could not be identified this time: its versions have not been looked at. Run this again in a few minutes':
+        '; {n} fichero(s) sin devolver porque esta vez no se pudo identificar el volumen de {roots}: sus versiones no se han mirado. Repite esto dentro de unos minutos',
+    'nothing was brought back yet':
+        'todavía no se ha devuelto nada',
+    'the volume at {root} could not be identified this time: its versions stay as they are until it can be':
+        'esta vez no se pudo identificar el volumen de {root}: sus versiones se quedan como están hasta que se pueda',
     '{dest} is no longer the file Arx neutralized: nothing to give back':
         '{dest} ya no es el fichero que Arx neutralizó: no hay nada que devolver',
     'rotated out of the vault to make room for something that had to be removed':

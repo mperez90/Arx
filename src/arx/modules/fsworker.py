@@ -446,6 +446,9 @@ def _do(req: dict) -> tuple[dict | None, bytes]:
     if op == "stat":
         st = fusefence.safe_stat(path, follow=follow)
         return (_st(st) if st else None), b""
+    if op == "handle":
+        from arx.modules import sameinode
+        return {"handle": sameinode.handle(path) if fusefence.safe_stat(path, follow=False) else None}, b""
     if op == "realpath":   # la ruta real de lo que hay ahí, por su descriptor O_PATH (sin `realpath`, que hace lstat)
         real = _real(path, follow)
         return ({"path": real} if real else None), b""
@@ -840,6 +843,12 @@ def realpath(path: str, follow: bool = True) -> str | None:
 def stat(path: str, follow: bool = True) -> dict | None:
     got = call({"op": "stat", "path": path, "follow": follow})
     return got[0] if got else None
+
+
+def handle(path: str) -> dict | None:
+    """El identificador que da el sistema de ficheros a lo que hay en `path` (sameinode), sin seguir el enlace final."""
+    got = call({"op": "handle", "path": path, "follow": False})
+    return (got[0] or {}).get("handle") if got and got[0] else None
 
 
 def chain(path: str) -> list | None:

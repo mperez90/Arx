@@ -3570,6 +3570,12 @@ def _spawn(target, name: str, *args) -> None:
     _quietly(lambda: threading.Thread(target=target, args=args, name=name, daemon=True).start(), None)
 
 
+def _vault_start() -> None:
+    """Lo apartado, al arrancar. Mirar los ficheros que apartó otra versión va en su hilo: un disco lento no retrasa la vigilancia."""
+    _spawn(vitals.keep, "vault-handles", response.note_vault_handles)
+    _quietly(response.reapply_overmounts, None)   # revisión L4 ronda 3: lo tapado vuelve a taparse al arrancar
+
+
 _base_seen: dict = {"sig": None, "at": 0.0}
 BASE_RELOAD_MAX_S = 600   # aunque la firma no cambie, se relee de vez en cuando
 
@@ -4151,7 +4157,7 @@ def run(once: bool = False, interval: int = 30, chat: bool = False, enforce: boo
         if hangguard.in_service():   # L4-8: quien vigila a los hilos (y saca al que se queda en el núcleo); solo
             _quietly(hangguard.start, None)   # en el servicio de systemd, como root en Linux
             _quietly(lambda: _memwatch_start(cfg), False)   # su memoria, antes del tope
-            _quietly(response.reapply_overmounts, None)   # revisión L4 ronda 3: lo tapado vuelve a taparse al arrancar
+            _vault_start()
         _quietly(persist_watch_status, None)
         _quietly(_canary_ops_start, None)   # 0.1.2 · canarios (X1): lo de la CLI con los cebos, aquí; su pid, apuntado
         from arx.modules import tpmlock

@@ -1718,7 +1718,7 @@ def _append(path: Path, entry: dict | None, now: float | None, more: list | tupl
             else:
                 found = {"size": size, "ino": fst.st_ino}
                 expected = upto = int(st.get("size") or 0)
-                if (st.get("ino"), st.get("dev")) != (fst.st_ino, fst.st_dev):
+                if st.get("ino") != fst.st_ino:     # el número de disco no: cambia de un arranque a otro
                     tampers.append(_tamper(tr("the incident log was replaced or deleted (another file at its "
                                               "path)"), st, found))
                 elif size < expected:
@@ -3157,8 +3157,8 @@ def _finish_rotation(st: dict, fst: os.stat_result, path: Path) -> dict:
     rot = st.get("rotating") or {}
     st = dict(st)
     st.pop("rotating", None)
-    if (rot.get("ino"), rot.get("dev")) == (fst.st_ino, fst.st_dev) and fst.st_size >= int(rot.get("size") or 0):
-        st.update(seq=rot["seq"], head=rot["head"], size=rot["size"], ino=rot["ino"], dev=rot["dev"],
+    if rot.get("ino") == fst.st_ino and fst.st_size >= int(rot.get("size") or 0):
+        st.update(seq=rot["seq"], head=rot["head"], size=rot["size"], ino=rot["ino"], dev=fst.st_dev,
                   month=time.strftime("%Y-%m", time.gmtime()),
                   **{k2: rot[k2] for k2 in ("keep", "keep_seq", "keep_start", "hot_seq", "fs_tree", "aside")
                      if k2 in rot})

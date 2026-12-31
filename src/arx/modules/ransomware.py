@@ -1882,8 +1882,9 @@ class Watch:
         ids = set()
         for c in ransomcanary.load():
             try:
-                if libc.fanotify_mark(self.fd, FAN_MARK_ADD, FAN_OPEN, AT_FDCWD, os.fsencode(c["path"])) == 0:
-                    ids.add((int(c["dev"]), int(c["ino"])))
+                key = ransomcanary.identity(c)   # sus números de ahora: con los que llega su apertura
+                if key and libc.fanotify_mark(self.fd, FAN_MARK_ADD, FAN_OPEN, AT_FDCWD, os.fsencode(c["path"])) == 0:
+                    ids.add(key)
             except (KeyError, TypeError, ValueError):
                 continue
         self.canary_ids = ids

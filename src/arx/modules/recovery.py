@@ -72,6 +72,7 @@ THIN_FULL = 80.0                # % ocupado: ni una instantánea más en un pool
 THIN_TIGHT = 95.0              # y aquí se van también las del último día, menos la última; en ZFS, hasta aquí se hacen
 CMD_TIMEOUT_S = 120
 OWN_FSID = ("btrfs", "zfs", "ext4", "ext3")      # sistemas cuyo f_fsid va escrito en el disco
+XFS_IOC_FSGEOMETRY_V1 = 0x80705864               # _IOR('X', 100, struct xfs_fsop_geom_v1): el UUID, en [64:80]
 AWAY_S = 86400                  # lo que se espera a un volumen que no está montado, si en su carpeta aparecen ficheros
 TICK_LOCK_S = 60.0              # lo que espera una vuelta a que otro proceso suelte las versiones
 DROP_LOCK_S = 5.0               # y lo que espera una petición de quitarlas
@@ -389,7 +390,8 @@ def existing(b: dict):
 
 def fs_id(b: dict) -> str:
     """La identidad del sistema de ficheros de la raíz: si cambia (se rehízo, se montó otro), sus versiones no valen. El número
-    que él mismo guarda, donde lo tiene: el del dispositivo cambia de un arranque a otro."""
+    que él mismo guarda, donde lo tiene: el del dispositivo cambia de un arranque a otro. El de xfs va aparte (`_fs_uuid`):
+    esto lo lee también una versión anterior."""
     head = f"{b.get('kind')}|{b.get('source')}|"
     try:
         if b.get("fstype") in OWN_FSID:
@@ -401,6 +403,23 @@ def fs_id(b: dict) -> str:
         return f"{head}?"
 
 
+def _fs_uuid(b: dict) -> str | None:
+    """El que un xfs guarda en su cabecera (su `f_fsid` es el número del dispositivo). "" si no es xfs o no lo tiene; None si
+    esta vez no se pudo leer."""
+    if b.get("fstype") != "xfs":
+        return "" if b.get("fstype") else None
+    try:
+        fd = os.open(b["root"], os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+        try:
+            buf = bytearray(112)
+            fcntl.ioctl(fd, XFS_IOC_FSGEOMETRY_V1, buf)
+        finally:
+            os.close(fd)
+    except OSError as e:
+        return "" if e.errno == errno.ENOTTY else None
+    return buf[64:80].hex() if any(buf[64:80]) else ""
+
+
 def _old_fs_id(b: dict) -> str:
     """Como se apuntaba antes de guardar el número propio."""
     try:
@@ -409,13 +428,26 @@ def _old_fs_id(b: dict) -> str:
         return ""
 
 
-def _same_fs(was: str | None, b: dict) -> bool:
+def _same_fs(was: str | None, b: dict, uuid=None) -> bool | None:
     """¿Es el sistema de ficheros que se apuntó? El número que él guarda basta: el nombre del dispositivo cambia al arrancar
-    con otro disco, y con `lvrename`."""
+    con otro disco, y con `lvrename`. De uno apuntado solo con el del dispositivo, que cambia de un arranque a otro, vale el
+    nombre del volumen (el de /dev/mapper es fijo). `uuid`: [el del xfs, el `fs` con el que se apuntó]; decide mientras `fs`
+    siga siendo ese (una versión anterior no lo lleva al día). None: esta vez no se puede saber."""
     ident = fs_id(b)
+    if was and isinstance(uuid, list) and len(uuid) == 2 and uuid[0] and uuid[1] == was:
+        now = _fs_uuid(b)
+        if now is None:
+            return True if was == ident else None
+        if now or b.get("fstype") != "xfs":
+            return now == uuid[0] and was.partition("|")[0] == ident.partition("|")[0]
+        # un xfs que ya no da el suyo (el núcleo no lo dice, o está a ceros): por `fs`, como el que nunca lo dio
+    if was and was != ident and ident.endswith("|?"):
+        return None
     if not was or was in (ident, _old_fs_id(b)):
         return bool(was)
     num = was.rpartition("|")[2]
+    if num.isdigit() and str(b.get("source")).startswith("/dev/mapper/"):
+        return was.rpartition("|")[0] == ident.rpartition("|")[0]
     return num.startswith("=") and num == ident.rpartition("|")[2] and was.partition("|")[0] == ident.partition("|")[0]
 
 
@@ -1349,6 +1381,30 @@ def _is_away(r: dict, b: dict, now: float) -> bool:
         return True
 
 
+def _long_unread(r: dict, b: dict, now: float) -> list[dict]:
+    """Un volumen que lleva AWAY_S sin poder identificarse: mientras, no se hacen versiones de él. Se dice una vez."""
+    since = r.get("unread")
+    if isinstance(since, bool) or not isinstance(since, (int, float)) or since > now:
+        since = r["unread"] = now
+    if now - since < AWAY_S or r.get("unread_said"):
+        return []
+    r["unread_said"] = True
+    root = b["root"]
+    return [{"sev": "med", "kind": "recovery",
+             "detail": tr("Arx has not been able to identify the volume at {root} for a day, so it is making no recovery versions "
+                          "of it", root=root),
+             "why": tr("the system gives an error when Arx asks it which file system that is. Look at the state of the disk "
+                       "(dmesg, smartctl). The versions it already has stay where they are, and Arx goes on by itself as soon "
+                       "as the volume can be identified"),
+             "target": {"root": root, "backend": b.get("kind")}, "fp_key": f"recovery|unread|{root}|{int(since)}"}]
+
+
+def _known_again(r: dict) -> bool:
+    """Ya no está sin identificar. Devuelve si lo estaba."""
+    r.pop("unread_said", None)
+    return r.pop("unread", None) is not None
+
+
 def tick(roots: list[str], cfg: dict | None = None, now: float | None = None) -> list[dict]:
     """Una versión por raíz cada EVERY_S y la poda. Devuelve avisos (una vez al día por raíz y causa)."""
     if not settings(cfg)["enabled"]:
@@ -1391,6 +1447,7 @@ def _tick(roots: list[str], cfg: dict | None, now: float) -> list[dict]:
         b = backs[root]
         if _is_away(r, b, now):
             r["error"] = tr("the volume that was at {m} is not mounted: its versions wait for it", m=r["back"]["mount"])
+            _known_again(r)
             continue
         if r.pop("away", None):
             r["error"] = None
@@ -1399,7 +1456,15 @@ def _tick(roots: list[str], cfg: dict | None, now: float) -> list[dict]:
         if b.get("kind") == "copies":
             b = {**b, "peers": [p for p in copied if p != root]}
         ident = fs_id(b)
-        if _same_fs(r.get("fs"), b):
+        known = _same_fs(r.get("fs"), b, r.get("fs_uuid"))
+        if known is None:   # ni es otro ni se sabe que sea el mismo: lo apuntado se queda como está hasta la vuelta siguiente
+            r["error"] = tr("the volume at {root} could not be identified this time: its versions stay as they are until it "
+                            "can be", root=root)
+            out += _long_unread(r, b, now)
+            continue
+        if _known_again(r):
+            r["error"] = None
+        if known:
             r["fs"] = ident
         if r.get("fs") != ident:   # otro sistema de ficheros (o el primero): lo de antes no es de este
             has, left = _of_another(r, b, there_in(b))
@@ -1412,6 +1477,10 @@ def _tick(roots: list[str], cfg: dict | None, now: float) -> list[dict]:
                             "target": {"root": root, "backend": b.get("kind")}, "fp_key": f"recovery|moved|{root}|{day}"})
             r.update(versions=has, fs=ident, last_try=0)
             r.pop("dropping", None)
+        if uuid := _fs_uuid(b):
+            r["fs_uuid"] = [uuid, ident]
+        elif not known or (r.get("fs_uuid") or [None])[-1] != ident or (uuid == "" and b.get("fstype") != "xfs"):
+            r.pop("fs_uuid", None)   # el de un xfs que esta vez no lo da vale para cuando lo vuelva a dar
         r["back"] = {k: b[k] for k in _BACK if b.get(k) is not None}
         had = bool(r.get("versions"))
         there = there_in(b) if had else set()
@@ -1832,7 +1901,8 @@ def _put_back(got: tuple[str, dict | None], path: str, dest: str, evidence: str,
 def recover(fp: str, target: dict, cfg: dict | None = None, roots: list[str] | None = None) -> dict:
     """Devuelve lo que tocó el cifrador de la incidencia `fp`. {ok, restored, missing, evidence, versions, attrs, why, hourly
     (lo que salió de una versión periódica y de cuándo es: lo cambiado después no está; `hourly_n` son todos y `hourly_at` sus
-    horas), no_version y bare (los que se fueron sin copia y no están en la lista)}."""
+    horas), no_version, bare (los que se fueron sin copia y no están en la lista) y unread (las raíces cuyo volumen no se pudo
+    identificar esta vez, con `unread_n` ficheros sin devolver: sus versiones no se han mirado)}."""
     from arx.modules import ransomware
     if _alive(target):
         return {"ok": False, "why": tr("the encryptor is still running: contain it first (arx authorize) or stop it")}
@@ -1846,7 +1916,7 @@ def recover(fp: str, target: dict, cfg: dict | None = None, roots: list[str] | N
         return {"ok": False, "why": tr("this incident has no list of files to bring back")}
     roots = roots or ransomware.data_roots(cfg)
     restored, missing, evidence_dirs, used, checked, backs, unput = [], [], set(), {}, {}, {}, {}
-    hourly, without = [], []
+    hourly, without, unread, unread_n = [], [], set(), 0
     table, first, noted = mounts(), firstcopy.rows(), _load()["roots"]
     for path in dict.fromkeys(paths):
         root = next((r for r in sorted(roots, key=len, reverse=True) if path == r or path.startswith(r + "/")), None)
@@ -1863,7 +1933,9 @@ def recover(fp: str, target: dict, cfg: dict | None = None, roots: list[str] | N
             without.append(path)
             continue
         if root not in checked:   # solo las que siguen ahí y son de este sistema de ficheros
-            ok = _same_fs((noted.get(root) or {}).get("fs"), b)
+            ok = _same_fs((noted.get(root) or {}).get("fs"), b, (noted.get(root) or {}).get("fs_uuid"))
+            if ok is None:
+                unread.add(root)
             there = existing(b) if ok else set()
             if there is None:   # sin poder listar: lo anotado (si falta de verdad, la vista fallará y se dirá)
                 there = {v["name"] for v in versions(root)}
@@ -1875,7 +1947,10 @@ def recover(fp: str, target: dict, cfg: dict | None = None, roots: list[str] | N
                      if (m := firstcopy.pick(rows, v["at"] if v else 0.0, since))), None)
         if v is None and near is None:
             missing.append(path)
-            without.append(path)
+            if root in unread:
+                unread_n += 1
+            else:
+                without.append(path)
             continue
         mnt = evidence_base(b)
         evidence = evidence_dir(mnt, fp)
@@ -1904,10 +1979,12 @@ def recover(fp: str, target: dict, cfg: dict | None = None, roots: list[str] | N
             used.setdefault(root, set()).add(label)
         else:
             missing.append(path)
+            unread_n += root in unread
     return {"ok": bool(restored), "restored": len(restored), "missing": len(missing), "missing_paths": missing[:20],
             "evidence": sorted(evidence_dirs), "versions": {r: ", ".join(sorted(v)) for r, v in used.items()},
             "attrs": unput, "hourly": hourly[:20], "no_version": without[:20], "hourly_n": len(hourly),
-            "hourly_at": sorted({h["at"] for h in hourly}), "bare": touched.get("bare") or 0}
+            "hourly_at": sorted({h["at"] for h in hourly}), "bare": touched.get("bare") or 0,
+            "unread": sorted(unread) if unread_n else [], "unread_n": unread_n}
 
 
 def find_incident(ref: str, tail_bytes: int = 8 << 20) -> tuple[str, dict] | None:
@@ -1941,19 +2018,25 @@ def recoverable(target: dict) -> bool:
 
 def summary_text(res: dict) -> str:
     bare = tr("; {n} more went without a copy and are not in the list", n=res["bare"]) if res.get("bare") else ""
+    waits, none = res.get("unread_n") or 0, res.get("missing", 0) - (res.get("unread_n") or 0)
+    again = tr("; {n} file(s) were not brought back because the volume at {roots} could not be identified this time: its "
+               "versions have not been looked at. Run this again in a few minutes", n=waits,
+               roots=", ".join(res["unread"])) if waits else ""
     if not res.get("ok"):
+        if waits and not none:
+            return tr("nothing was brought back yet") + again + bare
         return res.get("why") or tr("nothing could be brought back ({m} file(s) without a version from before the "
-                                    "attack)", m=res.get("missing", 0)) + bare
+                                    "attack)", m=none) + again + bare
     out = tr("{n} file(s) brought back from the version {v}", n=res["restored"],
              v=", ".join(sorted(set((res.get("versions") or {}).values()))) or "?")
     if res.get("hourly_n"):
         at = [time.strftime("%Y-%m-%d %H:%M", time.gmtime(t)) for t in res.get("hourly_at") or []]
         out += tr("; {n} of them as they were at {at} UTC, without what was written after", n=res["hourly_n"],
                   at=", ".join(at if len(at) < 5 else [*at[:2], "…", at[-1]]))
-    if res.get("missing"):
+    if none:
         out += tr("; {m} without a version from before the attack (written within the last hour, or out of "
-                  "budget)", m=res["missing"])
-    out += bare
+                  "budget)", m=none)
+    out += again + bare
     if res.get("evidence"):
         out += tr("; what was encrypted is kept, out of sight, in {d}", d=", ".join(res["evidence"]))
     if res.get("attrs"):

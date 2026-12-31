@@ -25,7 +25,7 @@ import time
 import zipfile
 
 from arx import config, stateseal
-from arx.modules import safepath
+from arx.modules import safepath, sameinode
 
 MAX_DIRS = 500             # directorios con cebo, como mucho (los que más ficheros tienen primero; ~20 MB)
 MAX_DEPTH = 6
@@ -297,14 +297,15 @@ def place(roots: list[str], cfg: dict | None = None, now: float | None = None, r
     for p, c in items.items():
         by_dir.setdefault(os.path.dirname(p), c)
     sbs: dict[int, dict | None] = {}
-    placed = kept = first = 0
+    placed = kept = first = again = 0
     wanted = set()
     for d, _n in candidate_dirs(roots, s["max_dirs"], skip=web_roots()):
         if rest is not None:
             rest()
-        have = by_dir.get(d)
-        if have and _intact(have):
+        have, adopted = by_dir.get(d), False
+        if have and (_intact(have) or (adopted := _adopt(have))):
             wanted.add(have["path"])
+            again += adopted or _renumber(have)
             kept += 1
             first += bool(have.get("first"))
             continue
@@ -332,6 +333,7 @@ def place(roots: list[str], cfg: dict | None = None, now: float | None = None, r
                 f.write(data)
                 f.flush()
                 st = os.fstat(f.fileno())
+                fh = sameinode.handle(f.fileno())
             top = _first_in_listing(dfd, name)
         except OSError:
             continue
@@ -339,7 +341,7 @@ def place(roots: list[str], cfg: dict | None = None, now: float | None = None, r
             os.close(dfd)
         items[path] = {"path": path, "dev": st.st_dev, "ino": st.st_ino, "size": st.st_size,
                        "sha256": hashlib.sha256(data).hexdigest(), "at": now, "first": top,
-                       "by_hash": by_hash}
+                       "by_hash": by_hash, **({"handle": fh} if fh else {})}
         by_dir[d] = items[path]
         wanted.add(path)
         placed += 1
@@ -347,9 +349,28 @@ def place(roots: list[str], cfg: dict | None = None, now: float | None = None, r
     for p in [p for p in items if p not in wanted]:   # un directorio que ya no lo merece: el cebo se va
         _remove_one(items.pop(p))
     _save(list(items.values()))
-    if placed:
+    if placed or again:
         stateseal.now()
     return {"placed": placed, "kept": kept, "first": first, "total": len(items)}
+
+
+def _as_left(c: dict, st: os.stat_result) -> bool:
+    # también sus permisos (0644) y un solo nombre: un cebo con más permisos o enlazado en otro sitio por su dueño sería
+    # una trampa para otro usuario (revisión de seguridad de rc8): se repone
+    return stat.S_ISREG(st.st_mode) and st.st_ino == c.get("ino") and st.st_size == c.get("size") \
+        and stat.S_IMODE(st.st_mode) == BAIT_MODE and st.st_nlink == 1
+
+
+def identity(c: dict) -> tuple[int, int] | None:
+    """(dispositivo, inodo) que tiene AHORA el cebo apuntado, o None si en su ruta ya no está él. Sin abrirlo: lo preguntan
+    el gate y el vigía, que oyen las aperturas."""
+    try:
+        st = os.lstat(c["path"])
+    except OSError:
+        return None
+    known = sameinode.same(st, c.get("dev"), c.get("ino"), c.get("handle"), lambda: sameinode.handle(c["path"]),
+                           lambda: not c.get("handle") and _as_left(c, st))   # en otro subvolumen de btrfs: `_adopt`
+    return (st.st_dev, st.st_ino) if known else None
 
 
 def _intact(c: dict) -> bool:
@@ -357,10 +378,37 @@ def _intact(c: dict) -> bool:
         st = os.lstat(c["path"])
     except OSError:
         return False
-    # también sus permisos (0644) y un solo nombre: un cebo con más permisos o enlazado en otro sitio por su dueño sería
-    # una trampa para otro usuario (revisión de seguridad de rc8): se repone
-    return stat.S_ISREG(st.st_mode) and st.st_ino == c.get("ino") and st.st_size == c.get("size") \
-        and stat.S_IMODE(st.st_mode) == BAIT_MODE and st.st_nlink == 1
+    return _as_left(c, st) and identity(c) == (st.st_dev, st.st_ino)
+
+
+def _renumber(c: dict) -> bool:
+    """El número de disco de un cebo que sigue puesto, y su identificador si no se apuntó: los de ahora. True si cambió."""
+    now, fh = identity(c), c.get("handle") or sameinode.handle(c["path"])
+    if now is None or (now[0] == c.get("dev") and fh == c.get("handle")):
+        return False
+    c.update({"dev": now[0], **({"handle": fh} if fh else {})})
+    return True
+
+
+def _adopt(c: dict) -> bool:
+    """El cebo apuntado, en otro subvolumen de btrfs (se volvió a una instantánea): si tiene su contenido, es suyo y se
+    apuntan sus números de ahora. Se lee aquí, y no en `identity`: aún no lo oye nadie."""
+    try:
+        st = os.lstat(c["path"])
+        if not _as_left(c, st) or not sameinode.other_subvolume(c.get("handle"), sameinode.handle(c["path"])):
+            return False
+        fd = os.open(c["path"], os.O_RDONLY | safepath.NOFOLLOW | os.O_NONBLOCK)
+        try:
+            now, fh = os.fstat(fd), sameinode.handle(fd)
+            if (now.st_dev, now.st_ino) != (st.st_dev, st.st_ino) or \
+                    hashlib.sha256(os.read(fd, 1 << 21)).hexdigest() != c.get("sha256"):
+                return False
+        finally:
+            os.close(fd)
+    except OSError:
+        return False
+    c.update(dev=now.st_dev, handle=fh)
+    return True
 
 
 def _remove_one(c: dict) -> bool:
@@ -402,11 +450,6 @@ def remove_all() -> int:
     n = sum(_remove_one(c) for c in load())
     _save([])
     return n
-
-
-def identities() -> set[tuple[int, int]]:
-    """(dispositivo, inodo) de cada cebo: lo que el gate marca y reconoce."""
-    return {(int(c["dev"]), int(c["ino"])) for c in load() if "dev" in c and "ino" in c}
 
 
 def is_canary(path: str) -> bool:

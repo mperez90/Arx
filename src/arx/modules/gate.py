@@ -1751,15 +1751,12 @@ class Gate:
         for c in ransomcanary.load():
             with self._each(c.get("path")):
                 self._step(c["path"])
-                try:
-                    st = os.lstat(c["path"])
-                except OSError:
-                    continue
-                if (st.st_dev, st.st_ino) != (c.get("dev"), c.get("ino")):
+                key = ransomcanary.identity(c)
+                if key is None:
                     continue   # ya no es el cebo (reemplazado): el guardián lo repone
                 if self.libc.fanotify_mark(self.fd, FAN_MARK_ADD, FAN_OPEN_PERM, AT_FDCWD, os.fsencode(c["path"])) == 0:
-                    marked.add((st.st_dev, st.st_ino))
-                    handles[(st.st_dev, st.st_ino)] = _file_handle(self.libc, AT_FDCWD, c["path"])
+                    marked.add(key)
+                    handles[key] = _file_handle(self.libc, AT_FDCWD, c["path"])
         self.canary_handles = handles
         self.canaries = marked
         return len(marked)

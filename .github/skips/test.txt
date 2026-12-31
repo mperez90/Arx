@@ -194,6 +194,7 @@ test_013_destinos_root.TheRulesThatCopy.test_with_the_inner_header  # corre en e
 test_013_destinos_root.TheRulesThatCopy.test_with_the_inner_header_and_the_cgroup  # corre en el trabajo root, en la VM Debian 13 (núcleo de Debian al día)
 test_013_destinos_root.TheRulesThatCopy.test_without_any  # corre en el trabajo root, en la VM Debian 13 (núcleo de Debian al día)
 test_013_destinos_root.WhoKeepsIt.test_by_its_shape  # corre en el trabajo root, en la VM Debian 13 (núcleo de Debian al día)
+test_013_disco_guardado.Quarantine.test_a_file_gets_its_name_back_by_its_handle  # corre en el trabajo root
 test_013_escucha_root.TheFilterOfASocket.test_asked_to_the_socket_of_another_process  # corre en el trabajo root, en la VM Debian 13 (núcleo de Debian al día)
 test_013_escucha_root.TheFilterOfASocket.test_from_the_dump  # corre en el trabajo root, en la VM Debian 13 (núcleo de Debian al día)
 test_013_escucha_root.TheRulesThatCount.test_the_calls_of_a_witness  # corre en el trabajo root, en la VM Debian 13 (núcleo de Debian al día)

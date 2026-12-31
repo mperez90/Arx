@@ -18,7 +18,7 @@ from arx.modules import procsig
 from arx.redact import printable
 from arx.modules.response import _base, actuators, confinement, ending, policy, vault
 from arx.statelock import serialized
-from arx.modules import treeops
+from arx.modules import sameinode, treeops
 
 
 _ZEROS = bytes(1 << 20)
@@ -559,25 +559,102 @@ def _ficlone_into(src_fd: int, vdir: int, name: str) -> tuple[int, int] | None:
         os.close(out)
 
 
-def _handle_of(dirfd: int, name: str) -> dict | None:
-    """Revisión L4 (punto 9 de L4-6): el file handle del inodo apartado (name_to_handle_at): con él, `arx restore` lo
-    encuentra aunque su nombre en la carpeta de root haya desaparecido. None fuera de Linux o si el sistema de ficheros
-    no los da."""
-    if not sys.platform.startswith("linux"):
-        return None
-    import ctypes
+def _arx_only(dirfd: int, st: os.stat_result) -> bool:
+    """¿Es `st` algo que Arx dejó en esa carpeta suya? Del mismo disco que ella, y en ella no escribe nadie más."""
+    top = os.fstat(dirfd)
+    return top.st_dev == st.st_dev and top.st_uid in _own_uids() and not top.st_mode & 0o022
+
+
+def _own_uids() -> tuple[int, ...]:
+    return (0, os.geteuid()) if hasattr(os, "geteuid") else (0,)
+
+
+def _is_shut(st: os.stat_result, meta: dict) -> bool:
+    """Como lo dejó Arx al apartarlo: un fichero suyo, sin permisos y del tamaño anotado."""
+    return stat.S_ISREG(st.st_mode) and st.st_uid in _own_uids() and stat.S_IMODE(st.st_mode) == 0 \
+        and st.st_size == meta.get("size")
+
+
+@contextlib.contextmanager
+def _pinned(path: str):
+    """(directorio, nombre, stat, descriptor o None) de lo que hay en `path`, sin seguir enlaces, o None. Mientras dura, su
+    inodo no puede pasar a otro fichero (el descriptor, O_PATH, no lo abre)."""
+    from arx.modules import safepath
+    hit = safepath.open_parent(path)
+    if hit is None:
+        yield None
+        return
+    dfd, name = hit
+    fd = None
     try:
-        libc = ctypes.CDLL(None, use_errno=True)
-        buf = ctypes.create_string_buffer(8 + 128)
-        ctypes.memmove(buf, (128).to_bytes(4, sys.byteorder), 4)
-        mnt = ctypes.c_int()
-        if libc.name_to_handle_at(dirfd, os.fsencode(name), buf, ctypes.byref(mnt), 0) != 0:
-            return None
-        size = int.from_bytes(buf.raw[:4], sys.byteorder)
-        htype = int.from_bytes(buf.raw[4:8], sys.byteorder, signed=True)
-        return {"type": htype, "bytes": buf.raw[8:8 + size].hex()}
-    except (OSError, AttributeError, ValueError):
+        try:
+            if safepath.O_PATH:
+                fd = os.open(name, safepath.O_PATH | safepath.NOFOLLOW | safepath.CLOEXEC, dir_fd=dfd)
+            st = os.fstat(fd) if fd is not None else os.stat(name, dir_fd=dfd, follow_symlinks=False)
+        except OSError:
+            st = None
+        yield (dfd, name, st, fd) if st is not None else None
+    finally:
+        if fd is not None:
+            os.close(fd)
+        os.close(dfd)
+
+
+def _handle_of(held) -> dict | None:
+    dfd, name, _st, fd = held
+    return sameinode.handle(fd) if fd is not None else sameinode.handle(dfd, name)
+
+
+def _content_is(dfd: int, name: str, st: os.stat_result, digest, most: int | None = None) -> bool:
+    """¿Tiene ESE fichero (o sus primeros `most` octetos) el sha256 anotado? Sin uno anotado, no se sabe: no."""
+    if not digest:
+        return False
+    try:
+        fd = os.open(name, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0), dir_fd=dfd)
+    except OSError:
+        return False
+    try:
+        now = os.fstat(fd)
+        if (now.st_dev, now.st_ino) != (st.st_dev, st.st_ino):
+            return False
+        h, left = hashlib.sha256(), most
+        while left != 0 and (chunk := os.read(fd, 1 << 20 if left is None else min(left, 1 << 20))):
+            h.update(chunk)
+            left = None if left is None else left - len(chunk)
+        return h.hexdigest() == digest
+    except OSError:
+        return False
+    finally:
+        os.close(fd)
+
+
+def _as_noted(dfd: int, name: str, st: os.stat_result, meta: dict) -> bool:
+    """¿Tiene lo que Arx apartó el contenido anotado entonces? El entero; si no cupo en su presupuesto, el primer MiB. De
+    uno sin ninguno, basta lo demás que se comprueba."""
+    if meta.get("sha256"):
+        return _content_is(dfd, name, st, meta["sha256"])
+    return not meta.get("head_sha256") or _content_is(dfd, name, st, meta["head_sha256"], 1 << 20)
+
+
+def _hashed(meta: dict) -> bool:
+    return bool(meta.get("sha256") or meta.get("head_sha256"))
+
+
+def _not_sure(path: str, dest: str, meta: dict) -> str:
+    return tr("Arx cannot be sure that {path} is still the file it set aside: it was left as it is. If it is, put it back by "
+              "hand: {dest}, mode {mode}, owner {uid}:{gid}", path=printable(path), dest=printable(dest),
+              mode=f"{int(meta.get('mode', 0o600)):04o}", uid=int(meta.get("uid", 0)), gid=int(meta.get("gid", 0)))
+
+
+def _neutralized_here(held, meta: dict) -> tuple[int, int] | None:
+    """(dev, ino) de ahora si lo que hay en `held` es lo que Arx neutralizó; si no, None."""
+    if held is None:
         return None
+    dfd, name, st, _fd = held
+    known = sameinode.same(st, meta.get("dev"), meta.get("ino"), meta.get("handle"),
+                           lambda: _handle_of(held),
+                           lambda: _is_shut(st, meta) and _content_is(dfd, name, st, meta.get("sha256")))
+    return (st.st_dev, st.st_ino) if known else None
 
 
 def _open_by_handle(mount_fd: int, handle: dict) -> int | None:
@@ -595,20 +672,22 @@ def _open_by_handle(mount_fd: int, handle: dict) -> int | None:
         return None
 
 
-def _relink_by_handle(dirfd: int, name: str, handle: dict, expect: tuple[int, int]) -> bool:
-    """Le vuelve a dar `name` (en `dirfd`) al inodo del handle, si es `expect` (linkat con AT_EMPTY_PATH)."""
+def _relink_by_handle(dirfd: int, name: str, handle: dict, ino: int) -> tuple[int, int] | None:
+    """Le vuelve a dar `name` (en `dirfd`) al fichero de ese handle, si es el inodo `ino` (linkat con AT_EMPTY_PATH): su
+    (dev, ino) de ahora, o None. El disco lo pone el directorio y la generación va en el handle."""
     fd = _open_by_handle(dirfd, handle)
     if fd is None:
-        return False
+        return None
     try:
         st = os.fstat(fd)
-        if (st.st_dev, st.st_ino) != tuple(expect):
-            return False
+        if st.st_ino != ino:
+            return None
         import ctypes
         at_empty_path = 0x1000
-        return ctypes.CDLL(None, use_errno=True).linkat(fd, b"", dirfd, os.fsencode(name), at_empty_path) == 0
+        done = ctypes.CDLL(None, use_errno=True).linkat(fd, b"", dirfd, os.fsencode(name), at_empty_path) == 0
+        return (st.st_dev, st.st_ino) if done else None
     except OSError:
-        return False
+        return None
     finally:
         os.close(fd)
 
@@ -692,13 +771,101 @@ def _overmount(path: str, st: os.stat_result) -> bool:
     return _host_mount("mount", path, empty, (st.st_dev, st.st_ino))
 
 
+def _covered_is(dest: str, st: os.stat_result, meta: dict) -> bool:
+    """¿Es `st` (en `dest`) lo que Arx tapó? Su disco es de solo lectura: con otro número de disco, además del inodo tienen
+    que seguir igual su modo, dueño, tamaño y principio. Todo por el trabajador con plazo."""
+    from arx.modules import fsworker
+
+    def as_it_was() -> bool:
+        if (stat.S_IMODE(st.st_mode), st.st_uid, st.st_gid, st.st_size) != tuple(
+                meta.get(k) for k in ("mode", "uid", "gid", "size")) or not meta.get("head_sha256"):
+            return False
+        got = fsworker.read(dest, 1 << 20, follow=False)
+        return got is not None and (got[0].get("st") or {}).get("ino") == st.st_ino \
+            and hashlib.sha256(got[1]).hexdigest() == meta["head_sha256"]
+    return sameinode.same(st, meta.get("dev"), meta.get("ino"), meta.get("handle"), lambda: fsworker.handle(dest),
+                          as_it_was)
+
+
+def _by_network(path: str) -> bool:
+    """¿Pasa la ruta por un sistema de ficheros de red, o por uno que se monta al tocarlo? Por su texto, sin tocar nada."""
+    from arx.modules import fusefence
+    norm = os.path.normpath(path)
+    over = [m for m in fusefence.mounts() if fusefence.under(norm, m["point"])]
+    top = max(reversed(over), key=lambda m: len(m["point"]), default={})      # en un mismo punto, el último es el de encima
+    return top.get("fstype") == "autofs" or any(str(m.get("fstype") or "").startswith(fusefence.NETWORK_FS) for m in over)
+
+
+def _seen_as_left(meta: dict) -> tuple[str, dict] | None:
+    """(clave, identificador) de lo que movió o cerró una entrada que no lo lleva, si su disco y su inodo son los anotados y
+    está como lo dejó Arx. Antes de abrir nada lo mira el trabajador con plazo. Lo de la red no se toca: su servidor puede no
+    contestar."""
+    from arx.modules import fsworker
+    dest = str(meta.get("quarantined_from") or "")
+    if meta.get("overmounted"):   # lo apunta `reapply_overmounts`, con lo de debajo a la vista
+        return None
+    copy = "copy_" if meta.get("move") == "reflink" else ""
+    if meta.get(copy + "handle") or not (meta.get("moved") or meta.get("neutralized")):
+        return None
+    if meta.get("moved"):
+        names = [meta.get("moved_to")]
+    else:
+        names = [meta.get("renamed_to"), dest, *(meta.get("other_names") or ())]
+    for name in names:
+        if not isinstance(name, str) or not name.startswith("/") or _by_network(name):
+            continue
+        was = fsworker.stat(name, follow=False)   # None también si su montaje no es de fiar o no contesta
+        if was is None or (was["dev"], was["ino"]) != (meta.get(copy + "dev"), meta.get(copy + "ino")):
+            continue
+        with _pinned(name) as held:
+            if held is None:
+                continue
+            dfd, _base_name, st, _fd = held
+            if (st.st_dev, st.st_ino) != (meta.get(copy + "dev"), meta.get(copy + "ino")) or \
+                    not (_arx_only(dfd, st) if copy else _is_shut(st, meta)):
+                continue
+            fh = _handle_of(held)
+            return (copy + "handle", fh) if fh else None
+    return None
+
+
+def note_vault_handles() -> int:
+    """Al arrancar el servicio, en su hilo: a lo que apartó una versión anterior se le apunta el identificador que le da su
+    sistema de ficheros, mientras su disco siga con el número anotado (después ya no se sabría si es él). Lo tapado, en
+    `reapply_overmounts`. Devuelve cuántas."""
+    found = {}
+    for q, meta in (config.read_json(vault._vault_manifest_path(), {}) or {}).items():
+        if isinstance(meta, dict) and (got := _seen_as_left(meta)):
+            found[q] = (meta, *got)
+    return _note_handles(found)
+
+
+def _note_handles(found: dict[str, tuple[dict, str, dict]]) -> int:
+    """Apunta en el manifiesto {copia: (entrada que se miró, clave, identificador)}. Se mira sin el cerrojo: la entrada que
+    alguien haya devuelto o cambiado mientras tanto se deja."""
+    if not found:
+        return 0
+    n = 0
+    with config.locked():
+        manifest = config.read_json(vault._vault_manifest_path(), {}) or {}
+        for q, (meta, key, fh) in found.items():
+            if manifest.get(q) == meta:
+                manifest[q] = {**meta, key: fh}
+                n += 1
+        if n:
+            config.write_json(vault._vault_manifest_path(), manifest)
+    return n
+
+
 def reapply_overmounts() -> int:
     """Al arrancar el servicio (revisión L4 ronda 3): lo que el vault dice «tapado» y ya no lo está (un reinicio del
-    equipo deshace los montajes) se vuelve a tapar si sigue siendo ESE fichero (dev e inodo); si no, se avisa."""
+    equipo deshace los montajes) se vuelve a tapar si sigue siendo ESE fichero; si no, se avisa. A lo que tapó una versión
+    anterior se le apunta de paso su identificador: una vez tapado ya no se ve."""
     from arx.modules import fsworker, fusefence
     n = 0
+    found = {}
     fusefence.invalidate()
-    for _q, meta in (config.read_json(vault._vault_manifest_path(), {}) or {}).items():
+    for q, meta in (config.read_json(vault._vault_manifest_path(), {}) or {}).items():
         if not (isinstance(meta, dict) and meta.get("overmounted") and meta.get("quarantined_from")):
             continue
         dest = str(meta["quarantined_from"])
@@ -706,15 +873,23 @@ def reapply_overmounts() -> int:
         if m and m.get("point") == os.path.normpath(dest) and str(m.get("root", "")).endswith(_EMPTY):
             continue
         st = fsworker.stat(dest, follow=False)
-        same = st is not None and (st["dev"], st["ino"]) == (meta.get("dev"), meta.get("ino"))
-        if same and _overmount(dest, os.stat_result((st["mode"], st["ino"], st["dev"], st["nlink"], st["uid"],
-                                                     st["gid"], st["size"], 0, 0, 0))):
+        now = os.stat_result((st["mode"], st["ino"], st["dev"], st["nlink"], st["uid"], st["gid"], st["size"], 0, 0,
+                              0)) if st is not None else None
+        same = now is not None and _covered_is(dest, now, meta)
+        doubt = now is not None and not same and not meta.get("head_sha256") and sameinode.unsure(
+            now, meta.get("ino"), meta.get("handle"), lambda: fsworker.handle(dest))
+        fh = fsworker.handle(dest) if same and not meta.get("handle") and not _by_network(dest) else None
+        if same and _overmount(dest, now):
             n += 1
+            if fh:
+                found[q] = (meta, "handle", fh)
             continue
         _base.record({"kind": "evidence_overmount_lost", "sev": "high", "detail": dest,
                 "result": tr("what Arx had covered on a read-only filesystem is no longer covered and could not be "
-                             "covered again ({why}): review it", why=tr("it is no longer the same file") if not same
-                             else tr("the mount failed"))})
+                             "covered again ({why}): review it", why=tr("the mount failed") if same
+                             else tr("Arx cannot be sure it is the same file") if doubt
+                             else tr("it is no longer the same file"))})
+    _note_handles(found)
     return n
 
 
@@ -762,10 +937,11 @@ def _move_without_copy(fd: int, st: os.stat_result, path: str, meta: dict, why: 
         clone = _ficlone_into(fd, vdir, name) if how == "xdev" else None
         if how == "ok":
             entry["move"] = "rename"
-            entry["handle"] = _handle_of(vdir, name)
+            entry["handle"] = sameinode.handle(vdir, name)
         elif clone:
             entry["move"] = "reflink"
             entry["copy_dev"], entry["copy_ino"] = clone
+            entry["copy_handle"] = sameinode.handle(vdir, name)
             if not safepath.unlink(path, expect=expect):
                 entry["copy"] = True   # la copia (sin coste) queda; el original no se pudo quitar
         elif how == "xdev":
@@ -780,7 +956,7 @@ def _move_without_copy(fd: int, st: os.stat_result, path: str, meta: dict, why: 
             try:
                 if safepath.move_out(path, expect, qfd, name) != "ok":
                     return None
-                entry["handle"] = _handle_of(qfd, name)
+                entry["handle"] = sameinode.handle(qfd, name)
             finally:
                 os.close(qfd)
             entry["move"] = "mount"
@@ -819,8 +995,9 @@ def _keep_without_copy(fd: int, st: os.stat_result, path: str, meta: dict, remov
     quita ESTE nombre (unlink del mismo inodo); los otros nombres del mismo directorio quedan anotados para que
     `arx restore` lo devuelva. Uno de root con otros nombres no se toca (puede ser de otro): se avisa."""
     from arx.modules import safepath
+    known = sameinode.handle(fd) if remove else None
     entry = {**meta, **_hash_only(fd, st.st_size, hash_budget), "hash_only": True, "why": why,
-             "dev": st.st_dev, "ino": st.st_ino}
+             "dev": st.st_dev, "ino": st.st_ino, **({"handle": known} if known else {})}
     neutralized = False
     if remove and (st.st_nlink == 1 or st.st_uid != 0):
         if st.st_nlink > 1:
@@ -1116,14 +1293,15 @@ def _move_back(dest: str, meta: dict) -> str | None:
     """Devuelve a su sitio lo que `_move_without_copy` apartó (un rename si es del mismo montaje; si no, lo que hay en el
     vault se escribe en su sitio, con sus atributos, y se quita). None si se hizo; si no, el porqué.
 
-    Revisión L4 (B1): lo apartado se comprueba ANTES de moverlo (su dev e inodo, los anotados al apartarlo, no los que
-    tenga hoy), por descriptores y sin pisar nunca el destino; si su nombre en la carpeta de root ya no está, se le
-    vuelve a dar por su file handle. Al vaciarse, la carpeta de cuarentena de su montaje se quita."""
+    Revisión L4 (B1): lo apartado se comprueba ANTES de moverlo contra lo anotado al apartarlo (`sameinode`: su handle o,
+    si no consta, lo que Arx dejó en su carpeta), por descriptores y sin pisar nunca el destino; si su nombre en la
+    carpeta de root ya no está, se le vuelve a dar por su file handle. Al vaciarse, la carpeta de cuarentena de su montaje
+    se quita."""
     from arx.modules import safepath
     src = str(meta.get("moved_to") or "")
     gone = tr("{dest}: what Arx moved is no longer there: nothing to give back", dest=printable(dest))
     try:
-        expect = (int(meta["dev"]), int(meta["ino"]))
+        dev, ino = int(meta["dev"]), int(meta["ino"])
         owner, mode = (int(meta.get("uid", 0)), int(meta.get("gid", 0))), int(meta.get("mode", 0o600))
     except (KeyError, TypeError, ValueError):
         return gone
@@ -1142,9 +1320,15 @@ def _move_back(dest: str, meta: dict) -> str | None:
                 return gone
             try:
                 cst = os.fstat(cfd)
-                if meta.get("copy_ino") is not None and (cst.st_dev, cst.st_ino) != (int(meta.get("copy_dev")),
-                                                                                    int(meta["copy_ino"])):
-                    return gone
+                if meta.get("copy_ino") is not None and not sameinode.same(
+                        cst, meta.get("copy_dev"), meta["copy_ino"], meta.get("copy_handle"),
+                        lambda: sameinode.handle(cfd),
+                        lambda: _arx_only(sdir, cst) and cst.st_size == meta.get("size")
+                        and _as_noted(sdir, sname, cst, meta)):
+                    sure = _arx_only(sdir, cst) and cst.st_size == meta.get("size") and _hashed(meta)
+                    return gone if sure or not sameinode.unsure(cst, meta["copy_ino"], meta.get("copy_handle"),
+                                                                lambda: sameinode.handle(cfd)) \
+                        else _not_sure(src, dest, meta)
                 with os.fdopen(os.dup(cfd), "rb") as fh:
                     safepath.create(dest, fh, mode, owner=vault._restore_owner(dest, meta),
                                     label=vault._restore_label(dest, meta, mode), caps=_caps_bytes(meta))
@@ -1168,12 +1352,17 @@ def _move_back(dest: str, meta: dict) -> str | None:
             return None
         try:
             cur = os.stat(sname, dir_fd=sdir, follow_symlinks=False)
-            here = (cur.st_dev, cur.st_ino) == expect
+            expect = (cur.st_dev, cur.st_ino) if sameinode.same(
+                cur, dev, ino, meta.get("handle"), lambda: sameinode.handle(sdir, sname),
+                lambda: _arx_only(sdir, cur) and _is_shut(cur, meta) and _as_noted(sdir, sname, cur, meta)) else None
+            if expect is None and not (_arx_only(sdir, cur) and _is_shut(cur, meta) and _hashed(meta)) and \
+                    sameinode.unsure(cur, ino, meta.get("handle"), lambda: sameinode.handle(sdir, sname)):
+                return _not_sure(src, dest, meta)
         except FileNotFoundError:
-            here = False
-        if not here and not (meta.get("handle") and _relink_by_handle(sdir, sname, meta["handle"], expect)):
-            return gone
-        if not safepath.move_back(sdir, sname, dest, expect):
+            expect = None
+        if expect is None and meta.get("handle"):
+            expect = _relink_by_handle(sdir, sname, meta["handle"], ino)
+        if expect is None or not safepath.move_back(sdir, sname, dest, expect):
             return gone
     except OSError as e:
         return _not_restored(dest, e)
@@ -1194,25 +1383,35 @@ def _drop_empty_quarantine(src: str) -> None:
 
 
 def _unneutralize(dest: str, meta: dict) -> str | None:
-    """Devuelve su modo y su dueño a lo neutralizado, si sigue siendo ESE inodo. None si se hizo (el llamador borra la
-    entrada y lo dice); si no, el porqué."""
+    """Devuelve su modo y su dueño a lo neutralizado, si sigue siendo ESE fichero (`_neutralized_here`). None si se hizo (el
+    llamador borra la entrada y lo dice); si no, el porqué."""
     from arx.modules import safepath
+    lost = tr("{dest} is no longer the file Arx neutralized: nothing to give back", dest=printable(dest))
     try:
-        expect = (int(meta["dev"]), int(meta["ino"]))
+        int(meta["dev"]), int(meta["ino"])
         owner, mode = (int(meta.get("uid", 0)), int(meta.get("gid", 0))), int(meta.get("mode", 0o600))
     except (KeyError, TypeError, ValueError):
-        return tr("{dest} is no longer the file Arx neutralized: nothing to give back", dest=printable(dest))
+        return lost
+    names, put = [dest], None
     if meta.get("renamed_to") and not os.path.lexists(dest):
         # apartado con un nombre que su lector ignora: vuelve a su nombre (si nadie lo ha ocupado y sigue siendo él)
-        if not safepath.rename_back(str(meta["renamed_to"]), dest, expect):
-            return tr("{dest} is no longer the file Arx neutralized: nothing to give back", dest=printable(dest))
-    if meta.get("unlinked") and not os.path.lexists(dest):
+        names, put = [str(meta["renamed_to"])], safepath.rename_back
+    elif meta.get("unlinked") and not os.path.lexists(dest):
         # se quitó ese nombre (tenía otros enlaces duros): vuelve a tenerlo, desde uno de sus otros nombres
-        if not any(safepath.link_existing(str(o), dest, expect) for o in meta.get("other_names") or []):
-            return tr("{dest}: its other names are gone, so it cannot be given back", dest=printable(dest))
-    if not safepath.chmod_inode(dest, expect, mode, owner=owner, caps=_caps_bytes(meta)):
-        return tr("{dest} is no longer the file Arx neutralized: nothing to give back", dest=printable(dest))
-    return None
+        names, put = [str(o) for o in meta.get("other_names") or []], safepath.link_existing
+        lost = tr("{dest}: its other names are gone, so it cannot be given back", dest=printable(dest))
+    for name in names:
+        with _pinned(name) as held:   # sujeto hasta el final: lo comprobado es lo que se toca
+            now = _neutralized_here(held, meta)
+            if now is None and held is not None and not (meta.get("sha256") and _is_shut(held[2], meta)) and \
+                    sameinode.unsure(held[2], meta["ino"], meta.get("handle"), lambda: _handle_of(held)):
+                lost = _not_sure(name, dest, meta)
+            if now is None or (put is not None and not put(name, dest, now)):
+                continue
+            if safepath.chmod_inode(dest, now, mode, owner=owner, caps=_caps_bytes(meta)):
+                return None
+            return tr("{dest} is no longer the file Arx neutralized: nothing to give back", dest=printable(dest))
+    return lost
 
 
 def _kill_and_quarantine(finding: dict) -> str:
