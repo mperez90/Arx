@@ -1224,6 +1224,35 @@ class TheGateTakesItFromTheRelay(unittest.TestCase):
         self.assertFalse(got["ok"])
         self.assertEqual(k2.events[0]["action"], "self_set_not_arx")
 
+    def test_a_set_it_cannot_look_at_yet_is_said_only_if_it_lasts(self):
+        k, now = self.keeper(), [1000.0]
+        why = [f"{selfprotect.UNSURE}: l_open"]
+
+        def ask(path=SET):
+            return k._probe_set({"path": path, "contract": selfprotect.RELAY_CONTRACT})
+        long = selfprotect.UNSURE_WAIT_MAX_S
+        with mock.patch.object(selfprotect, "set_not_arx", lambda path, registered: why[0]), \
+                mock.patch.object(selfprotect.time, "monotonic", lambda: now[0]):
+            for _ in range(5):
+                self.assertEqual((ask()["ok"], ask(SET2)["why"]), (False, why[0]))
+                now[0] += 2.0
+            self.assertEqual(k.events, [])
+            now[0] += long + 1.0                # otra duda, mucho después: empieza de nuevo
+            ask()
+            self.assertEqual(k.events, [])
+            while now[0] < 1000.0 + 3 * long:
+                now[0] += 2.0
+                ask()
+            self.assertIn("could not be checked", k.events[0]["why"])
+            why[0], k.events = None, []
+            self.assertTrue(ask()["ok"])
+            why[0] = f"{selfprotect.UNSURE}: l_open"
+            ask()
+            self.assertEqual(k.events, [])      # se pudo mirar entre medias
+            why[0] = "foreign l_open"           # lo que sí se sabe, a la primera
+            ask()
+            self.assertEqual([e["why"] for e in k.events], ["foreign l_open"])
+
     def test_the_gap_is_said_with_its_text(self):
         k = self.keeper()
         out = io.StringIO()

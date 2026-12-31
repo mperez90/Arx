@@ -7481,10 +7481,31 @@ class Keeper:
                 return {"ok": False, "why": why, "contract": RELAY_CONTRACT}
         why = set_not_arx(path, registered=False)
         if why:
-            self._event("self_set_not_arx", path=path[:120], why=why)
+            told = self._doubt_offered(path, why)
+            if told:
+                self._event("self_set_not_arx", path=path[:120], why=told)
             return {"ok": False, "why": why, "contract": RELAY_CONTRACT}
+        self.__dict__.get("_offered_doubt", {}).pop(path, None)
         self._probed = {"path": path, "at": time.monotonic()}
         return {"ok": True, "contract": RELAY_CONTRACT}
+
+    def _doubt_offered(self, path: str, why: str) -> str | None:
+        """Lo que se dice de un conjunto ofrecido que no se toma. No haberlo podido mirar ahora no dice de quién es: lo que
+        el gate anterior dejó fijado niega sus ids unos segundos, y quien lo pasa lo vuelve a ofrecer. Se dice si dura."""
+        doubt = self.__dict__.setdefault("_offered_doubt", {})
+        if not unsure(why):
+            doubt.pop(path, None)
+            return why
+        now = time.monotonic()
+        first, last = doubt.pop(path, (now, now))
+        if now - last > UNSURE_WAIT_MAX_S:      # una duda de hace rato: es otra
+            first = now
+        doubt[path] = (first, now)
+        while len(doubt) > 16:
+            doubt.pop(next(iter(doubt)))
+        if now - first <= UNSURE_WAIT_MAX_S:
+            return None
+        return f"could not be checked for {UNSURE_WAIT_MAX_S:.0f} s ({why})"
 
     def _handover_proof(self, req: dict) -> str | None:
         """Ya registrado por quien lo pasa: lo probado hace poco (secrets_probe) y ahora el núcleo le da escribir en su
