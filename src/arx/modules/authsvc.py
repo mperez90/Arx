@@ -753,6 +753,7 @@ def scan(now: float | None = None, sources: dict | None = None, learning: bool |
         if service == "http":   # 0.1.2 · lim-red (L2-3): el núcleo dirá quién escribió este tramo de cada registro
             from arx.modules import weblog
             weblog.watch(paths)
+            weblog.acquaint()
             for p in paths:
                 weblog.note_read(p, now)
         lines, changed = _new_lines(paths, cursors, fresh_since=fresh, stamped=service == "smb")

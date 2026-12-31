@@ -45,6 +45,7 @@ FAN_EVENT_ON_CHILD = 0x08000000
 FAN_MARK_ADD, FAN_MARK_DONT_FOLLOW, FAN_MARK_ONLYDIR = 0x1, 0x4, 0x8
 FAN_REPORT_PIDFD = 0x80          # Linux 5.15+: el aviso trae un pidfd del que escribió (o que ya no existe)
 FAN_EVENT_INFO_TYPE_PIDFD = 4
+TRUSTED_MAX = 512
 TRUSTED_SEEN_S = 120             # un escritor de confianza se recuerda como mucho esto desde que se le vio vivo
 REUSE_RATE = 200_000             # pids por segundo que puede crear una cuenta, como mucho: lo que tarda en dar la vuelta
 SUSTAINED_S = 1800               # escribir en el registro ajeno tanto tiempo: el aviso sube a crítico (N1)
@@ -64,6 +65,7 @@ _foreign: dict[str, list[float]] = {}   # registro → cuándo escribió alguien
 _unattributed: dict[str, list[float]] = {}   # registro → cuándo escribió algo que no se pudo atribuir
 _pending: list[dict] = []               # los avisos que aún no ha recogido el barrido
 _trusted_pids: dict[int, dict] = {}     # pid de confianza → {"start": arranque, "alive": cuándo se le vio vivo}
+_starting: dict[int, int] = {}          # servidor web recién arrancado como root → su arranque, hasta verlo vivo
 # pid → [(«exec», {"start", "ruid", "euid", "exe", "at"}) | («exit», cuándo)] de los últimos EXEC_KEEP_S (lo apunta
 # el hilo del conector de procesos: un `nginx -s reload` o un `apache2 -k graceful` abre los registros y sale en ms)
 _execs: "collections.OrderedDict[int, list]" = collections.OrderedDict()   # el más reciente, al final
@@ -203,7 +205,7 @@ _UNIT_CG = re.compile(r"^/?(?:[^/]+\.slice/)*([A-Za-z0-9@_.:\\-]{1,200}\.service
 UNIT_MAIN_TTL_S = 60
 
 
-def _unit_main(cgroup: str | None, show=None, now: float | None = None) -> int | None:
+def _unit_main(cgroup: str | None, show=None, now: float | None = None, proc: str = "/proc") -> int | None:
     """El proceso principal (MainPID de systemd) de la unidad cuyo cgroup es `cgroup`, con caché de 60 s."""
     m = _UNIT_CG.match(cgroup or "")
     if not m:
@@ -211,7 +213,8 @@ def _unit_main(cgroup: str | None, show=None, now: float | None = None) -> int |
     unit = m.group(1)
     now = time.monotonic() if now is None else now
     hit = _state.setdefault("mains", {}).get(unit)
-    if hit and now - hit[0] < UNIT_MAIN_TTL_S:
+    # 0.1.3: solo mientras ese proceso siga siendo él: al reiniciar la unidad, el principal es otro desde ese momento
+    if hit and now - hit[0] < UNIT_MAIN_TTL_S and (hit[1] is None or _ppid_start(hit[1], proc)[1] == hit[2]):
         return hit[1]
     pid = None
     try:
@@ -225,7 +228,7 @@ def _unit_main(cgroup: str | None, show=None, now: float | None = None) -> int |
         pid = None
     if len(_state["mains"]) > 64:
         _state["mains"].clear()
-    _state["mains"][unit] = (now, pid)
+    _state["mains"][unit] = (now, pid, _ppid_start(pid, proc)[1] if pid else None)
     return pid
 
 
@@ -234,7 +237,7 @@ def _unit_family(pid: int, ppid: int | None, cgroup: str | None, proc: str, exe_
     en el mismo proceso; Caddy corre con User=caddy desde el principio). Es de fiar si ES el proceso principal de su
     unidad (el MainPID que lleva systemd, no un proceso con ese programa que alguien lanzó dentro del cgroup, aunque
     haga doble fork) o hijo directo de él, con el programa de sistema del servidor."""
-    main = _unit_main(cgroup, show)
+    main = _unit_main(cgroup, show, proc=proc)
     if not main:
         return False
     if pid == main:
@@ -340,11 +343,59 @@ def refresh_trusted(now: float | None = None, proc: str = "/proc") -> None:
     """Los escritores de confianza que siguen vivos (el mismo proceso: su arranque), con la hora en que se les vio. Lo
     llama drain, cada segundo: así, cuando un worker sale en una recarga, se sabe hasta cuándo vivió."""
     now = time.time() if now is None else now
+    with _lock:
+        starting = dict(_starting)
+        _starting.clear()
+    for pid, start in starting.items():
+        try:
+            exe = os.readlink(f"{proc}/{pid}/exe")
+        except OSError:
+            continue
+        if _named_server(exe) and _root(pid, proc) and _ppid_start(pid, proc)[1] == start:
+            _remember(pid, start, now)
     for pid, e in list(_trusted_pids.items()):
         if _ppid_start(pid, proc)[1] == e["start"]:
             e["alive"] = now
         elif now - e["alive"] > TRUSTED_SEEN_S:
             _trusted_pids.pop(pid, None)
+
+
+def _remember(pid: int, start: int, now: float) -> None:
+    with _lock:
+        _trusted_pids[pid] = {"start": start, "alive": now}
+        while len(_trusted_pids) > TRUSTED_MAX:   # sale el penúltimo en llegar: los primeros son los maestros
+            newest = reversed(_trusted_pids)
+            next(newest)
+            _trusted_pids.pop(next(newest))
+
+
+def _named_server(exe: str | None) -> bool:
+    return bool(exe) and bool(WEB_SERVERS.match(os.path.basename(exe.removesuffix(" (deleted)"))))
+
+
+def acquaint(now: float | None = None, proc: str = "/proc", pids=None, exe_link=None, exe_stat=None) -> int:
+    """0.1.3: los procesos del servidor web, conocidos antes de que escriban nada. Uno que no ha recibido ninguna visita
+    tiene el registro abierto desde que arrancó, y su primer aviso es el cierre al salir, cuando ya no se le puede
+    mirar. Lo llama la lectura de los registros en cada barrido; quién es de fiar lo decide `writer`, como con quien
+    escribe. Devuelve cuántos conoce."""
+    if _state["mode"] != "on" or not _state["marked"]:
+        return 0
+    from arx.modules import proctable
+    now = time.time() if now is None else now
+    n = 0
+    for pid in (proctable.pids() if pids is None else pids):
+        if not _named_server((exe_link or proctable.exe_link)(pid)):
+            continue
+        start = _ppid_start(pid, proc)[1]
+        if start is None:
+            continue
+        cached = (pid, start) in _state["verdicts"]
+        if writer(pid, proc, None, exe_stat)[0] == "trusted":
+            _remember(pid, start, now)
+            n += 1
+        elif not cached:
+            _state["verdicts"].pop((pid, start), None)   # quien no escribe no queda juzgado: puede estar arrancando
+    return n
 
 
 def observe_exec(pid: int, now: float | None = None, proc: str = "/proc") -> None:
@@ -367,6 +418,13 @@ def observe_exec(pid: int, now: float | None = None, proc: str = "/proc") -> Non
         del lst[:-8]
         _execs.move_to_end(pid)
         _prune_execs(now)
+        _trusted_pids.pop(pid, None)   # corre otro programa: lo que se sabía de ese proceso era del anterior
+        _state["verdicts"].pop((pid, start), None)
+        _starting.pop(pid, None)
+        if start is not None and uids is not None and tuple(uids[:2]) == (0, 0) and _named_server(exe):
+            _starting[pid] = start     # el maestro de un servidor web: refresh_trusted lo apunta si lo ve vivo
+            while len(_starting) > TRUSTED_MAX:
+                _starting.pop(next(iter(_starting)))
 
 
 def observe_exit(pid: int, now: float | None = None) -> None:
@@ -377,6 +435,7 @@ def observe_exit(pid: int, now: float | None = None) -> None:
     with _lock:
         lst = _execs.setdefault(pid, [])
         lst.append(("exit", now))
+        _starting.pop(pid, None)
         del lst[:-8]
         _execs.move_to_end(pid)
         _prune_execs(now)
@@ -387,6 +446,7 @@ def execs_lost(now: float | None = None) -> None:
     now = time.time() if now is None else now
     with _lock:
         _execs.clear()
+        _starting.clear()
         _execs_lost[0] = now
 
 
@@ -502,9 +562,7 @@ def note_event(pid: int, path: str, now: float | None = None, proc: str = "/proc
     if verdict == "trusted":
         start = _ppid_start(pid, proc)[1]
         if start is not None:
-            _trusted_pids[pid] = {"start": start, "alive": now}
-            while len(_trusted_pids) > 512:
-                _trusted_pids.pop(next(iter(_trusted_pids)))
+            _remember(pid, start, now)
     elif verdict == "unknown" and seen and now - seen["alive"] <= _reuse_ttl() and \
             _ppid_start(pid, proc)[1] != seen["start"]:
         # rev-caza-012d (W1): el worker de confianza que salió en una recarga: ese mismo proceso (su arranque) se vio

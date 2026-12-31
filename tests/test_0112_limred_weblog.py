@@ -147,7 +147,7 @@ class Writers(unittest.TestCase):
         p.add(70, 998, "/usr/bin/caddy", "/system.slice/caddy.service")
         p.add(71, 998, "/usr/bin/caddy", "/system.slice/caddy.service")                      # otro caddy, doble fork
         now = time.monotonic()
-        weblog._state["mains"] = {"lighttpd.service": (now, 60), "caddy.service": (now, 70)}
+        weblog._state["mains"] = {"lighttpd.service": (now, 60, 160), "caddy.service": (now, 70, 170)}
         v = {pid: weblog.writer(pid, p.root, exe_stat=BY_FILE)[0] for pid in (60, 61, 62, 63, 64, 70, 71)}
         self.assertEqual(v, {60: "trusted", 61: "trusted", 62: "foreign", 63: "foreign", 64: "foreign",
                              70: "trusted", 71: "foreign"})
