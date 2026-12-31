@@ -251,6 +251,17 @@ class Ready(unittest.TestCase):
         self.assertEqual((custodyready.keep(), self.reloads), ([], [1, 1]))
         self.assertFalse(os.path.exists(os.path.dirname(self.path)))
 
+    def test_con_un_gate_que_firma_la_orden_se_lo_deja_al_guardian(self):
+        import contextlib
+        import io
+        from arx.modules import custody_cli
+        self.hint()
+        for gate, put in (True, False), (False, True), (True, True):
+            out = io.StringIO()
+            with mock.patch("arx.stateseal.governs", return_value=gate), contextlib.redirect_stdout(out):
+                custody_cli._starts()
+            self.assertEqual((os.path.exists(self.path), bool(out.getvalue())), (put, not put))
+
     def test_quitar_arx(self):
         self.hint()
         custodyready.keep()

@@ -18879,6 +18879,10 @@ ES = {
     "custody, and that takes the signature of two other people. They give it by opening a change window: arx protect unlock":
         "{program} se aceptó para leer la memoria del núcleo o un disco en crudo, y no los lee: hay ficheros en custodia, "
         "y eso necesita la firma de otras dos personas. La dan al abrir una ventana de cambios: arx protect unlock",
+    "The guardian adjusts the start of that service in its next round, within a couple of minutes: wait for it before "
+    "restarting the service.":
+        "El guardián ajusta el arranque de ese servicio en su siguiente vuelta, en un par de minutos: espera a que lo haga "
+        "antes de reiniciar el servicio.",
     "a service may not be able to read from its start yet: {why}":
         "puede que un servicio aún no pueda leer desde que arranca: {why}",
     "{who} could work in it, and two people above it are needed to sign what comes out; now there is: {have}. "

@@ -322,8 +322,15 @@ def _sign(args) -> int:
 
 
 def _starts() -> None:
-    """The services that read now what is in custody are ready to read from their start. The guardian does it too."""
+    """The services that read now what is in custody are ready to read from their start. With a gate that signs, only the
+    guardian notes the pieces of Arx: it does it in its next round."""
+    from arx import stateseal
     from arx.modules import custodyready
+    if stateseal.governs():
+        if custodyready.pending():
+            print(tr("The guardian adjusts the start of that service in its next round, within a couple of minutes: wait "
+                     "for it before restarting the service."))
+        return
     for why in custodyready.keep():
         print("⚠ " + tr("a service may not be able to read from its start yet: {why}", why=why))
 

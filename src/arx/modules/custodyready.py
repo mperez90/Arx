@@ -85,28 +85,38 @@ def _reads(path: str) -> str | None:
         return None
 
 
+def _plan() -> tuple[set[str], set[str]]:
+    """The drop-ins to write and the ones to remove. Without an answer of the gate, none."""
+    from arx.modules import custody, selfprotect
+    ours = _ours()
+    if not ours and not os.path.exists(os.path.join(os.path.dirname(selfprotect.SOCK), custody.HINT)):
+        return set(), set()
+    got = selfprotect.ask_gate({"op": "custody_list"}, limit=1 << 20)
+    if not isinstance(got, dict) or not got.get("ok") or not isinstance(got.get("readers"), list):
+        return set(), set()
+    want, body = {path_of(r["unit"]) for r in got["readers"]}, text()
+    return {p for p in want if p not in ours or _reads(p) != body}, ours - want
+
+
+def pending() -> bool:
+    """Is there a drop-in to write or to remove?"""
+    return any(_plan())
+
+
 def keep() -> list[str]:
     """The drop-in in the units that read a folder in custody, and in no other. It costs nothing where there is no custody.
     Without an answer of the gate nothing changes. Returns what could not be done."""
-    from arx.modules import custody, integrity, selfprotect
-    ours = _ours()
-    if not ours and not os.path.exists(os.path.join(os.path.dirname(selfprotect.SOCK), custody.HINT)):
-        return []
-    got = selfprotect.ask_gate({"op": "custody_list"}, limit=1 << 20)
-    if not isinstance(got, dict) or not got.get("ok") or not isinstance(got.get("readers"), list):
-        return []
-    want = {path_of(r["unit"]) for r in got["readers"]}
+    from arx.modules import integrity, selfprotect
+    write, gone = _plan()
     body, left, changed = text(), [], False
-    for p in sorted(want):
-        if p in ours and _reads(p) == body:
-            continue
+    for p in sorted(write):
         try:
             os.makedirs(os.path.dirname(p), mode=0o755, exist_ok=True)
             integrity.place_own(p, body)
             changed = True
         except OSError as e:
             left.append(f"{p}: {e}")
-    if gone := ours - want:
+    if gone:
         _drop(gone, left)
         changed = True
     if changed and not selfprotect._daemon_reload():
