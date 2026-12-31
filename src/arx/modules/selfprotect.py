@@ -10237,7 +10237,13 @@ class Keeper:
             names = gate._cgroup_names()
         except OSError:
             names = {}
-        self._event("kept_refused", **kept.rows_of(got, names))
+        try:
+            own = gate.own_cgroups()
+        except OSError:
+            own = {}
+        said = kept.rows_of(got, {**names, **own}, own=own)
+        if said["denied"] or said["passed"]:
+            self._event("kept_refused", **said)
 
     def _sync_readers(self) -> None:
         """Quién abre lo guardado, apuntado por el núcleo (readerlog), delante de los programas que lo niegan: con los

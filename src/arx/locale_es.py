@@ -18761,6 +18761,8 @@ ES = {
         "módulos del núcleo",
     "BPF programs":
         "programas BPF",
+    "requests for Arx's BPF objects by their id":
+        "peticiones de los objetos BPF de Arx por su id",
     "Arx's own pinned objects":
         "lo que Arx tiene fijado",
     "what the gate protects stays in the kernel while it restarts, and this is what happened meanwhile. If you do not know who tried it, look at that service or account; why the gate stopped is in journalctl -u arx-gate":

@@ -874,7 +874,7 @@ def bpf_program(off: dict, ids_fd: int, procs_fd: int, denied_fd: int, state_fd:
         b.ld_map_fd(1, denied_fd), b.mov_reg(2, 10), b.add_imm(2, -8),
         b.mov_reg(3, 10), b.add_imm(3, -24), b.mov_imm(4, b.BPF_ANY), b.call(b.HELPER_MAP_UPDATE),
         "gone",
-        *kept.refuse([b.mov_imm(0, -ENOENT)], kept.BPF, tag="ki", quiet=lambda out: [
+        *kept.refuse([b.mov_imm(0, -ENOENT)], kept.ASKED, tag="ki", quiet=lambda out: [
             b.ld_map_fd(1, ids_fd), b.mov_reg(2, 10), b.add_imm(2, -16), b.call(b.HELPER_MAP_LOOKUP),
             ("jeq_imm", 0, 0, out), b.ldx_w(1, 0, 0), ("jeq_imm", 1, ID_OF_SET, out)]),
         *loads,

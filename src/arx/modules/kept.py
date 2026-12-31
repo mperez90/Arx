@@ -43,7 +43,7 @@ MAP_NAMES = ("hb", "log", "heir", "tgid", "cg")
 MAX_SETS = 8                        # juegos de mapas a la vez: el de siempre (k_m_hb…) y los numerados (k_m_1_hb…)
 OUT = "arx-out-"                    # carpeta de paso de lo que se suelta al irse (let_go)
 NEW = "_new"                        # el nombre de paso, hasta que toma el suyo
-FROZEN, FILES, POWER, MODULE, BPF, PINS = range(1, 7)       # qué se decidió; solo se añade al final
+FROZEN, FILES, POWER, MODULE, BPF, PINS, ASKED = range(1, 8)       # qué se decidió; solo se añade al final
 KNOWN, LISTED, WAITS = "known", "listed", "waits"
 SWEEP = (".", "system.slice", "user.slice", "machine.slice")   # dónde nacen los cgroups de los servicios y las sesiones
 SWEEP_EVERY_S = 5.0
@@ -882,10 +882,16 @@ def describe(st) -> str:
     return text + (tr(" (not up to date: {why})", why=told) if told else "")
 
 
-def rows_of(got: dict, names: dict[int, str], most: int = 12) -> dict:
-    """Lo leído (`read_left`), con el nombre de cada servicio o sesión que se conoce: lo del aviso."""
+def rows_of(got: dict, names: dict[int, str], most: int = 12, own=()) -> dict:
+    """Lo leído (`read_left`), con el nombre de cada servicio o sesión que se conoce: lo del aviso. `own`, los cgroups de
+    los servicios de Arx: que pregunten por sus propios objetos BPF (ASKED) no se cuenta; lo demás suyo, sí."""
     seen: dict[tuple, int] = {}
-    for r in got.get("rows") or ():
+    rows = list(got.get("rows") or ())
+    asked = sum(int(r["n"]) for r in rows if r["denied"] and r["what"] == ASKED and r["cgroup"] in own)
+    if asked:
+        rows = [r for r in rows if not (r["denied"] and r["what"] == ASKED and r["cgroup"] in own)]
+        got = {**got, "denied": max(0, int(got.get("denied") or 0) - asked)}
+    for r in rows:
         key = (bool(r["denied"]), int(r["what"]), names.get(r["cgroup"]) or f"uid {r['uid']}")
         seen[key] = seen.get(key, 0) + int(r["n"])
     top = sorted(seen.items(), key=lambda kv: (not kv[0][0], -kv[1]))[:most]
@@ -897,7 +903,7 @@ def finding(e: dict) -> dict:
     """Lo que el núcleo decidió mientras no había gate, en un solo hallazgo: medio si negó algo; si solo dejó pasar, informe."""
     label = {FROZEN: tr("writes of what was stopped for ransomware"), FILES: tr("changes in valuable folders"),
              POWER: tr("privileges"), MODULE: tr("kernel modules"), BPF: tr("BPF programs"),
-             PINS: tr("Arx's own pinned objects")}
+             PINS: tr("Arx's own pinned objects"), ASKED: tr("requests for Arx's BPF objects by their id")}
 
     def those(denied: bool) -> str:
         return ", ".join(f"{r.get('who')}: {label.get(r.get('what'), '?')} ×{int(r.get('n') or 0)}"

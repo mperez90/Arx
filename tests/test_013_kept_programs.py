@@ -755,6 +755,38 @@ class WhatIsTold(unittest.TestCase):
         f = kept.finding({**kept.rows_of({**self.GOT, "denied": 0, "rows": self.GOT["rows"][2:]}, {}), "at": 3})
         self.assertEqual(f["sev"], "info")
 
+    OWN = {"denied": 80, "passed": 0, "rows": [
+        {"cgroup": 5, "what": kept.ASKED, "denied": True, "uid": 0, "n": 72, "at_ns": 1},
+        {"cgroup": 5, "what": kept.BPF, "denied": True, "uid": 0, "n": 5, "at_ns": 1},
+        {"cgroup": 6, "what": kept.ASKED, "denied": True, "uid": 0, "n": 3, "at_ns": 2}]}
+
+    def test_arx_asking_for_its_own_objects_is_not_counted(self):
+        got = kept.rows_of(self.OWN, {5: "arx.service"}, own={5: "arx.service"})
+        self.assertEqual(got["denied"], 8)
+        self.assertEqual([(r["who"], r["what"], r["n"]) for r in got["rows"]],
+                         [("arx.service", kept.BPF, 5), ("uid 0", kept.ASKED, 3)])
+        self.assertEqual(kept.rows_of(self.OWN, {})["denied"], 80)
+
+    def test_the_gate_says_nothing_when_only_arx_asked(self):
+        said = []
+        keeper = mock.Mock(_event=lambda *a, **k: said.append((a, k)))
+        only = {"denied": 72, "passed": 0, "rows": self.OWN["rows"][:1]}
+        with mock.patch("arx.modules.gate._cgroup_names", return_value={}), \
+                mock.patch("arx.modules.gate.own_cgroups", return_value={5: "arx.service"}):
+            selfprotect.Keeper.kept_told(keeper, only)
+            self.assertEqual(said, [])
+            selfprotect.Keeper.kept_told(keeper, self.OWN)
+        self.assertEqual(said[0][1]["denied"], 8)
+
+    def test_the_services_of_arx_by_their_cgroup(self):
+        from arx.modules import gate
+        units = [("arx.slice/arx.service", "arx.service"), ("system.slice/cron.service", "cron.service"),
+                 ("arx.slice/arx-gate.service", "arx-gate.service"), ("system.slice/arxiv.service", "arxiv.service")]
+        ids = {"/r/" + p: mock.Mock(st_ino=n) for n, (p, _u) in enumerate(units, 1)}
+        with mock.patch.object(gate.unitpath, "running", return_value=units), \
+                mock.patch.object(selfprotect, "_cg_stat", lambda p, ns=True: ids[p]):
+            self.assertEqual(gate.own_cgroups("/r"), {1: "arx.service", 3: "arx-gate.service"})
+
     def test_the_state_says_what_stays_or_why_not(self):
         yes = kept.describe({"on": True, "why": None, "hooks": 43, "seconds": 300, "modules": ["guard", "mod"]})
         self.assertIn("43", yes)

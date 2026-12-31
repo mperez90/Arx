@@ -3348,6 +3348,18 @@ def service_cgroups(skip: set | None = None, root: str | None = None) -> dict[in
     return out
 
 
+def own_cgroups(root: str | None = None) -> dict[int, str]:
+    """{id del cgroup: unidad} de los servicios de Arx en marcha."""
+    from arx.modules import bpflsm, selfprotect
+    base = root or bpflsm.CGROUP_ROOT
+    out: dict[int, str] = {}
+    for path, unit in unitpath.running(base, bpflsm.UNIT_LEVELS):
+        if _OWN_UNIT_RE.match(unit):
+            with contextlib.suppress(OSError):   # terminó entre medias
+                out[selfprotect._cg_stat(os.path.join(base, path), ns=False).st_ino] = unit
+    return out
+
+
 def cover_lines(c: dict, marks: int = 0) -> list[str]:
     """Cómo se cubren /tmp y /var/tmp de la raíz (y las carpetas añadidas): en el núcleo por su carpeta, o por marcas
     de fanotify directorio a directorio; y, si /tmp está en la raíz sin el núcleo, la propuesta de hacerlo tmpfs."""
