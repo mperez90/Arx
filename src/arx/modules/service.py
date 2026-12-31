@@ -2556,6 +2556,25 @@ def own_dropins_scan() -> tuple[dict[str, str], list[str]]:
     return own, unjudged
 
 
+def own_links(sealed: dict) -> dict[str, str]:
+    """{enlace: «link:destino»} de los que habilitan las unidades de Arx de `sealed`, también las selladas aparte (arx-gate, el
+    temporizador de `learn --auto`)."""
+    import glob
+
+    from arx.modules import integrity
+    out = {}
+    names = {os.path.basename(p): p for p in (*_units(), *sealed) if os.path.basename(p).startswith("arx")}
+    for d in integrity._SYSTEMD_DIRS:
+        for link in glob.glob(f"{d}/*.wants/*") + glob.glob(f"{d}/*.requires/*"):
+            target = names.get(os.path.basename(link))
+            try:
+                if target and os.readlink(link) == target and target in sealed:
+                    out[link] = "link:" + target
+            except OSError:
+                continue
+    return out
+
+
 def own_dropin_text(path: str, text: str, unknown_plausible: bool = False) -> bool | None:
     """¿Ese texto (leído una vez) es lo que escribe Arx en ese drop-in? Los topes: lo que aceptó una cuenta; sin
     saberlo (el gate sin contestar ni nada recordado), None, o con `unknown_plausible` si tiene la forma exacta de Arx

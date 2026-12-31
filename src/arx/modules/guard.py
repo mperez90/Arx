@@ -239,18 +239,7 @@ def _own_artifacts() -> tuple[dict[str, str], set[str]]:
                      path=path), flush=True)
     for path in [p for p in _UNJUDGED_TOLD if p not in unjudged]:
         _UNJUDGED_TOLD.discard(path)
-    # también las unidades de Arx selladas aparte (arx-gate, el temporizador de learn --auto): Rocky 9, el enlace de
-    # `systemctl enable arx-gate` salía como integridad alta
-    names = {os.path.basename(p): p for p in (*service._units(), *self_units)
-             if os.path.basename(p).startswith("arx")}
-    for d in integrity._SYSTEMD_DIRS:
-        for link in glob.glob(f"{d}/*.wants/*") + glob.glob(f"{d}/*.requires/*"):
-            target = names.get(os.path.basename(link))
-            try:
-                if target and os.readlink(link) == target and target in self_units:
-                    own[link] = "link:" + target
-            except OSError:
-                continue
+    own.update(service.own_links(self_units))
     return own, skip
 
 

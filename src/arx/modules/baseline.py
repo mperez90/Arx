@@ -627,8 +627,26 @@ def _watched_now(fresh: bool) -> dict:
     """Los ficheros vigilados en el momento de una muestra: se guarda con ella, y al plegarla más tarde cuenta lo que
     había entonces. `fresh`: es la primera, se leen todos de nuevo."""
     from arx.modules import integrity
-    return {"at": _now(), "fp": integrity_fingerprint(), "own": integrity.own_artifacts(),
-            "files": integrity.snapshot(cached=not fresh)[0]}
+    files = integrity.snapshot(cached=not fresh)[0]
+    return {"at": _now(), "fp": integrity_fingerprint(), "own": _own_now(files), "files": files,
+            "by_file": _judged_by_file(files)}
+
+
+def _own_now(files: dict[str, dict]) -> dict[str, str]:
+    """{ruta: contenido esperado} de lo que Arx puso en este servidor: sus unidades por su sello, los enlaces que las
+    habilitan, sus drop-ins, las piezas que tiene apuntadas y los complementos de dnf de su paquete."""
+    from arx.modules import integrity, service
+    sealed = service.sealed_units()
+    return {**sealed, **service.own_links(sealed), **service.own_dropins_now(), **integrity.own_artifacts(),
+            **integrity.package_files(files)}
+
+
+def _judged_by_file(files: dict[str, dict]) -> list[str]:
+    """Los grupos de la huella antigua cuyos ficheros están todos en `files`: ahí se mira cada uno, y la huella del grupo
+    entero no dice nada más."""
+    from arx.modules import integrity
+    return sorted(g for g, paths in integrity.legacy_groups().items()
+                  if all(p in files for p in paths if os.path.isfile(p)))
 
 
 def fold(baseline: dict, snap: dict, check_integrity: bool = True, watched: dict | None = None) -> dict:
@@ -652,16 +670,20 @@ def fold(baseline: dict, snap: dict, check_integrity: bool = True, watched: dict
         g["max"] = max(g["max"], val)
         g["sum"] += val
         g["n"] += 1
+    from arx.modules import integrity
     fp = watched["fp"] if watched else integrity_fingerprint()
     if "integrity_files" not in baseline:  # B77: estado por fichero, desde la primera muestra
-        from arx.modules import integrity
         baseline["integrity_files"] = dict(watched["files"]) if watched else integrity.snapshot()[0]
         baseline["meta"]["integrity_groups"] = sorted(integrity.GROUP_NAMES)  # qué se vigilaba al aprender
     if not baseline.get("integrity"):
         baseline["integrity"] = fp
     elif check_integrity:
-        changed = [k for k in set(fp) | set(baseline["integrity"]) if fp.get(k) != baseline["integrity"].get(k)]
-        paths = _learning_file_changes(baseline.get("integrity_files") or {}, watched)
+        first = baseline.get("integrity_files") or {}
+        by_file = () if not first else watched.get("by_file", ()) if watched else \
+            _judged_by_file(integrity.snapshot(cached=True)[0])
+        changed = [k for k in set(fp) | set(baseline["integrity"])
+                   if fp.get(k) != baseline["integrity"].get(k) and k not in by_file]
+        paths = _learning_file_changes(first, watched)
         groups = {g for _p, g in paths}
         if changed or paths:
             alert = {"at": at, "changed": sorted(set(changed) | groups)}
@@ -671,23 +693,32 @@ def fold(baseline: dict, snap: dict, check_integrity: bool = True, watched: dict
     return baseline
 
 
+def _content_of(state: dict) -> str | None:
+    """Lo que hay en esa ruta: la huella del fichero, el destino del enlace o el tipo de lo que no es ninguno de los
+    dos."""
+    if "link" in state:
+        return f"link:{state['link']}"
+    return f"special:{state['special']}" if "special" in state else state.get("sha")
+
+
 def _learning_file_changes(first: dict[str, dict], watched: dict | None = None) -> list[tuple[str, str]]:
     """W0 (0.1.0): mientras se aprende, cada fichero vigilado contra la primera muestra, como hace el guardián después
     de sellar. La huella antigua por grupo solo cubre los grupos de las primeras versiones: un cambio en rc.local, el
     inicio de shell, ld.so.conf.d, un drop-in de systemd o cron.daily durante el aprendizaje pasaba sin aviso.
-    Devuelve [(ruta, grupo)] nuevas, borradas o con otro contenido; las piezas propias intactas de Arx no cuentan
+    Devuelve [(ruta, grupo)] nuevas, borradas, con otro contenido o con más permisos; las piezas propias intactas de Arx no cuentan
     (B81)."""
     from arx.modules import integrity
     if not first:
         return []
     now = watched["files"] if watched else integrity.snapshot(cached=True)[0]
-    own = watched["own"] if watched else integrity.own_artifacts()
+    own = watched["own"] if watched else _own_now(now)
     out = []
     for path in set(first) | set(now):
         before, after = first.get(path), now.get(path)
-        if before and after and before.get("sha") == after.get("sha"):
+        loosened = bool(before and after and integrity._loosened(before, after))
+        if before and after and _content_of(before) == _content_of(after) and not loosened:
             continue
-        if after and own.get(path) and own.get(path) == after.get("sha"):
+        if after and not loosened and own.get(path) and own.get(path) == _content_of(after):
             continue  # el temporizador de learn --auto y demás piezas que Arx escribió y siguen intactas
         out.append((path, (after or before or {}).get("g", "?")))
     return sorted(out)
