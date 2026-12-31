@@ -393,6 +393,15 @@ class Cli(unittest.TestCase):
             self.assertEqual(custody_cli.run(types.SimpleNamespace(custody_cmd="__ready", unit="copia.service")), 0)
         ready.assert_called_once_with("copia.service")
 
+    def test_el_motivo_se_mira_antes_de_pedir_la_llave(self):
+        asked = mock.Mock(return_value=None)
+        for reason, times in (("corto", 0), ("x" * 201, 0), ("cierre del trimestre", 1)):
+            with self.subTest(reason=reason[:20]), mock.patch.object(custody_cli, "_pass", asked), \
+                    mock.patch("builtins.print"):
+                asked.reset_mock()
+                self.assertEqual(custody_cli._release(types.SimpleNamespace(path="/srv/p/a", reason=reason, no_wait=True)), 1)
+                self.assertEqual(asked.call_count, times)
+
 
 if __name__ == "__main__":
     unittest.main()

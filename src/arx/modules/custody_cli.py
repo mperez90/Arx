@@ -271,6 +271,8 @@ def _limits(x: dict) -> str:
 def _release(args) -> int:
     path = os.path.abspath(args.path)
     reason = printable(str(args.reason)).strip()
+    if not custody.REASON_MIN <= len(reason) <= custody.REASON_MAX:     # the gate checks it too: here, before the key
+        return _no({"why": "reason"})
     gate = _pass("window", custody.action("release", path, reason))
     if gate is None:
         return 1
