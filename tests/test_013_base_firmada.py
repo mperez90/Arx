@@ -323,6 +323,114 @@ class ACutAtAnyPoint(_Base):
         self.check_after([["tcp 22 all", "tcp 7 all"]])
 
 
+class TheGateIsNotRegisteredYet(_Base):
+    """El gate que acaba de relevar a otro aún no puede guardar su estado: no toma lo que se le anuncia, no cambia nada de
+    lo suyo, y quien preguntó lo repite."""
+
+    def setUp(self):
+        super().setUp()
+        self.shut = True
+        p = mock.patch.object(selfprotect.Keeper, "_trees_shut", lambda _k: self.shut)
+        p.start()
+        self.addCleanup(p.stop)
+
+    def held(self):
+        return json.loads(json.dumps(self.gate.k.manifest))
+
+    def test_the_first_seal_waits(self):
+        self.as_guard()
+        config.write_json(self.base, self.a_baseline())
+        config.flush_overlays()
+        self.assertIsNone(self.gate.k.manifest)
+        self.shut = False
+        stateseal._st["at"] = float("-inf")      # sin manifiesto aún, pregunta cada SYNC_EVERY_S
+        config.flush_overlays()
+        config.flush_overlays()
+        self.assertIn("baseline.json", self.gate.k.manifest["files"])
+        self.assertEqual(self.crit(), [])
+
+    def test_what_the_guard_writes_waits_in_memory(self):
+        self.shut = False
+        self.seeded()
+        self.shut, was, writes, disk = True, self.held(), self.gate.writes, self.base.read_bytes()
+        config.write_json(self.base, self.a_baseline(("tcp 7 all",)))
+        config.flush_overlays()
+        self.assertEqual((self.held(), self.gate.writes, self.base.read_bytes()), (was, writes, disk))
+        self.assertEqual(config.read_json(self.base)["sets"]["listen_ports"], ["tcp 7 all"])
+        self.shut = False
+        config.flush_overlays()
+        config.flush_overlays()
+        self.assertEqual(json.loads(self.base.read_bytes())["sets"]["listen_ports"], ["tcp 7 all"])
+        self.assertEqual(self.gate.k.manifest["pending"], {})
+        self.assertEqual(self.crit(), [])
+
+    def test_a_confirmation_is_said_again(self):
+        self.shut = False
+        self.seeded()
+        config.write_json(self.base, self.a_baseline(("tcp 7 all",)))
+        config.flush_overlays()
+        self.shut, was = True, self.held()
+        self.assertTrue(was["pending"])
+        config.flush_overlays()
+        self.assertEqual(self.held(), was)
+        self.shut = False
+        config.flush_overlays()
+        self.assertEqual(self.gate.k.manifest["pending"], {})
+
+    def announced_and_never_written(self):
+        self.shut = False
+        self.seeded()
+        self.gate.k.manifest["seq"] += 1
+        self.gate.k.manifest["pending"]["baseline.json"] = [
+            {"sha": "a" * 64, "by": "service", "seq": self.gate.k.manifest["seq"]}]
+        self.shut, was = True, self.held()
+        self.restart_guard()
+        self.as_guard()
+        config.read_json(self.base)
+        stateseal.findings()
+        self.assertEqual(self.held(), was)
+
+    def test_what_never_reached_the_disk_is_forgotten_later(self):
+        self.announced_and_never_written()
+        config.flush_overlays()                  # todavía no
+        self.assertTrue(self.gate.k.manifest["pending"])
+        self.shut = False
+        config.flush_overlays()
+        self.assertEqual(self.gate.k.manifest["pending"], {})
+        calls = len(self.gate.calls)
+        config.flush_overlays()
+        self.assertEqual(len(self.gate.calls), calls)
+        self.assertEqual(self.crit(), [])
+
+    def test_what_changed_since_is_not_forgotten_by_its_old_print(self):
+        self.announced_and_never_written()
+        self.by_hand(self.base, {"meta": {}})
+        self.shut = False
+        asked = len(self.gate.asked)
+        stateseal.flush()
+        self.assertFalse([r for r in self.gate.asked[asked:] if r.get("settle")])
+
+    def test_an_order_asks_again_until_it_is_taken(self):
+        self.shut = False
+        self.seeded()
+        mute = config.state_dir() / "notify_mute.json"
+        config.write_json(mute, {"until": 1})
+        config.flush_overlays()
+        config.flush_overlays()
+        self.shut = True
+        self.as_order()
+        config._overlay.clear()
+        waits = []
+
+        def sleep(s):
+            waits.append(s)
+            self.shut = len(waits) < 3
+        with mock.patch.object(stateseal.time, "sleep", sleep):
+            config.write_json(mute, {})
+        self.assertEqual(json.loads(mute.read_bytes()), {})
+        self.assertEqual(len(waits), 3)
+
+
 class EveryPlaceACutCanFall(_Base):
     """El proceso se corta justo antes o justo después de cada cosa que hace al guardar (cada petición al gate, cada rename,
     cada borrado y cada sincronización). Al volver: ningún aviso y uno de los dos contenidos, entero."""

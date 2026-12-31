@@ -86,6 +86,7 @@ _st: dict = {"mode": None, "at": -1e18, "since": None, "cli": None, "grant": Non
              "removing": False, "compared": False}
 _mem: dict = {}       # nombre → {"sha": huella o None (no existe), "v": versión del gate}
 _done: dict = {}      # nombre → huella ya en el disco, por confirmar
+_unsettled: dict = {}  # nombre → huella del disco: lo anunciado antes que no llegó, y que el gate aún no podía olvidar
 _staged: dict = {}    # ruta → (bytes, firma del fichero al dejarlo en memoria, desde cuándo)
 _bad: dict = {}       # nombre → (huella juzgada, bytes buenos o None)
 _going: dict = {}     # nombre → huella que el volcado está poniendo en el disco ahora mismo (vale junto a la de _mem)
@@ -286,7 +287,7 @@ def _go_off() -> None:
     with _lock:
         _st["mode"] = "off"
         _st["at"] = time.monotonic()
-        for d in (_mem, _done, _bad, _going, _blind, _waited):
+        for d in (_mem, _done, _unsettled, _bad, _going, _blind, _waited):
             d.clear()
     _write_plain_staged()
 
@@ -402,13 +403,27 @@ def _adopt(name: str, raw: bytes | None, d: str | None) -> bool:
 
 def _settle(names_: dict) -> None:
     """Lo anunciado que nunca llegó al disco deja de valer: lo de un guardián de antes, siempre; lo de una orden, con el
-    cerrojo de los anuncios (nadie está a medias) y si el disco sigue igual."""
+    cerrojo de los anuncios (nadie está a medias) y si el disco sigue igual. Si el gate aún no puede guardarlo, se repite
+    en la vuelta siguiente (_settle_again)."""
     try:
         with config.locked(LOCK, timeout=2.0):
             same = {n: d for n, d in names_.items() if _still(n, d)}
-            _ask({"op": "manifest_commit", "done": {}, "settle": same, "orders": True}, timeout=5.0)
+            r = _ask({"op": "manifest_commit", "done": {}, "settle": same, "orders": True}, timeout=5.0)
     except config.LockTimeout:
-        _ask({"op": "manifest_commit", "done": {}, "settle": names_}, timeout=5.0)
+        same = names_
+        r = _ask({"op": "manifest_commit", "done": {}, "settle": names_}, timeout=5.0)
+    if _refused(r) == "later":
+        _unsettled.update(same)
+
+
+def _settle_again() -> None:
+    """Lo que el gate no pudo olvidar al arrancar, con el cerrojo de los anuncios ya cogido. Lo que cambió en el disco
+    desde entonces no se le dice: esa huella ya no es la de ahora."""
+    same = {n: d for n, d in _unsettled.items() if _still(n, d)}
+    if same and _refused(_ask({"op": "manifest_commit", "done": {}, "settle": same, "orders": True},
+                              timeout=5.0)) in ("later", "silent"):
+        return
+    _unsettled.clear()
 
 
 def _still(name: str, d: str | None) -> bool:
@@ -1052,7 +1067,7 @@ def _put_staged(n: str, path: Path, key: str, hit, data, digest: str | None, v: 
 def flush(final: bool = False) -> int:
     """El barrido del guardián (y al parar): una petición al gate con las huellas nuevas y lo que quedó por confirmar;
     con su sí, los rename. Devuelve cuántos ficheros quedaron escritos."""
-    if not config.in_service() or (not _staged and not _done):
+    if not config.in_service() or not (_staged or _done or _unsettled):
         return 0
     m = "on" if _st["mode"] == "on" else _sync()
     if m == "off":
@@ -1062,6 +1077,8 @@ def flush(final: bool = False) -> int:
     done = 0
     try:
         with config.locked(LOCK, timeout=LOCK_WAIT_S if final else 10.0):
+            if _unsettled:
+                _settle_again()
             batch = _batch()
             if _st["mode"] != "on":        # (al juzgar lo que había en el disco, el gate dijo otra cosa)
                 return _write_plain_staged() if _st["mode"] == "off" else 0
@@ -1456,7 +1473,7 @@ def _reset_for_tests() -> None:
         _st.update(mode=None, at=-1e18, since=None, cli=None, grant=None, spent=set(), removing=False,
                    compared=False)
         _hold[0] = None
-        for d in (_mem, _done, _staged, _bad, _seen, _going, _base, _blind, _waited):
+        for d in (_mem, _done, _unsettled, _staged, _bad, _seen, _going, _base, _blind, _waited):
             d.clear()
         _said.clear()
         _back.clear()

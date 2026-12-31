@@ -15999,6 +15999,10 @@ class Keeper:
             return out
         if st in ("off", "wait"):
             return {"ok": False, "manifest": True, "why": st, "state": st}
+        if self._trees_shut():
+            # aún no puede guardar su estado (_persist_later): no toma lo que no podría dejar escrito, y quien pregunta
+            # lo repite
+            return {"ok": False, "manifest": True, "why": "later", "state": st}
         service = is_service(pid)
         if op == "manifest_seed":
             if not service:
