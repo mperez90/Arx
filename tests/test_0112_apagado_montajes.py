@@ -154,6 +154,7 @@ class AnotherDirectoryOfTheSameDiskOverIt(tt._Places):
 
     def test_the_same_mount_with_another_directory_is_replaced(self):
         config.publish_places()
+        self.assertEqual(config.places_check()["swapped"], [])
         os.rename(self.s, self.s + ".viejo")
         os.mkdir(self.s)                                       # el mismo montaje, otro inodo
         got = config.places_check()

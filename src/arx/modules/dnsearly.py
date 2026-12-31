@@ -1475,7 +1475,7 @@ def heal_failed(now: float | None = None, run=None) -> bool:
 def findings(now: float | None = None) -> list[dict]:
     """Para el guardián: alguien intentó parar el vigía sin una cuenta, el vigía instalado no se mueve, o falta su
     unidad."""
-    now = time.time() if now is None else now
+    live, now = now is None, time.time() if now is None else now
     if not installed():
         return []
     from arx.modules import service
@@ -1489,6 +1489,8 @@ def findings(now: float | None = None) -> list[dict]:
                  "fp_key": f"self_tamper|dnsearly|unit|{int(now) // 3600}"}]
     heal_failed(now)
     data = store()
+    if live:
+        now = time.time()       # después de leerlo: lo que el vigía acaba de escribir no es del futuro
     out = []
     refused = data["refused"] if data and data["same_boot"] else 0
     if _told["refused"] is None:

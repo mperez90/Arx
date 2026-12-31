@@ -1585,13 +1585,8 @@ def _places_findings() -> list[dict]:
                                  "and goes on", path=path),
                     "why": tr("nothing legitimate deletes Arx's directories while it runs: look at who did it"),
                     "fp_key": f"self_tamper|place_gone|{path}|{int(time.time()) // 3600}"})
-    for path in got["replaced"]:
-        out.append({"kind": "self_tamper", "sev": "crit",
-                    "detail": tr("{path}, where Arx writes, was replaced by another directory while Arx was running; "
-                                 "Arx goes on writing there", path=path),
-                    "why": tr("nothing legitimate swaps Arx's directories while it runs (restoring a copy is done with "
-                              "Arx stopped): look at who did it and what is missing from the one before"),
-                    "fp_key": f"self_tamper|place_replaced|{path}|{int(time.time()) // 3600}"})
+    out += [selfprotect.place_finding(path) for path in got["replaced"]]
+    out += [selfprotect.place_finding(path, "guardian") for path in got["swapped"]]
     if got["gone"]:
         config.places_check()           # el que se acaba de crear es el de ahora
     return out

@@ -6134,7 +6134,10 @@ class Keeper:
         if _places_said.get("why"):            # lo que vio gate_places en lo que dejó el gate anterior en /run
             self.events.append({"at": _places_said.get("at") or time.time(), "action": "self_places_record",
                                 "why": _places_said["why"]})
-            _places_said.clear()
+        if _places_said.get("moved"):
+            self.events.append({"at": _places_said["moved_at"], "action": "self_place_moved",
+                                "paths": _places_said["moved"]})
+        _places_said.clear()
         self.lock = threading.Lock()
         if self._tidy_fails():                  # los contadores de antes, por los canales de ahora (la lista de equipos ya está)
             self._persist_auth()
@@ -9469,6 +9472,9 @@ class Keeper:
         covered = config.take_covered()
         if covered:
             self._event("self_place_covered", paths=covered)
+        moved = config.take_moved()
+        if moved:
+            self._event("self_place_moved", paths=moved, live=True)
         if (config.places_ref(), config.places_expected()) != before or self.__dict__.get("_places_due"):
             self.__dict__["_places_due"] = not republish_places(self._anchor_places)
         self._places_still_there()
@@ -19392,14 +19398,20 @@ def gate_places() -> None:
             os.unlink(SHUTDOWN_MARK)
     if mark:
         config.disk_rest(True)
+    moved: list[str] = []
     if doc is not None:
         _remember_doc(doc)
+        moved = config.take_moved()     # otro directorio en su sitio desde que lo apuntó el gate anterior: una copia restaurada
+        if moved:
+            _places_said.update(moved=moved, moved_at=time.time())
     else:
         paths = config.place_paths()
         config.remember_places(None, active_mounts(paths), [] if tampered else _quiet_to_come(paths),
                                [] if tampered else fstab_inside(paths))
     if doc is not None and verdict is None:
         config.places_keep(doc.get("digest"))        # ya está y vale: lo que cambie lo escribe el Keeper, con su ancla
+        if moved and not places_anchors(soft):
+            config.publish_places(soft)              # sin anclas nadie espera la huella de lo de antes
     elif not (verdict in ("old", "unsure") and places_anchors(soft)):
         config.publish_places(soft)
     # con anclas de antes, lo nuevo se escribe después de anclarlo (Keeper._places_to_run): un gate que cayera entre
@@ -19408,6 +19420,27 @@ def gate_places() -> None:
 
 
 _places_said: dict = {}     # lo que vio gate_places en /run: el Keeper lo dice (self_places_record)
+
+
+def place_finding(path: str, away: str | None = None, at: float | None = None) -> dict:
+    """El aviso de un directorio de Arx que es otro: con Arx en marcha (`away` None), o de antes de que arrancara quien lo
+    ve («gate» o «guardian»): entonces no se sabe cuándo, y restaurar una copia con Arx parado hace justo eso."""
+    hour = int(float(at or time.time())) // 3600
+    if away is None:
+        return {"kind": "self_tamper", "sev": "crit",
+                "detail": tr("{path}, where Arx writes, was replaced by another directory while Arx was running; "
+                             "Arx goes on writing there", path=path),
+                "why": tr("nothing legitimate swaps Arx's directories while it runs (restoring a copy is done with "
+                          "Arx stopped): look at who did it and what is missing from the one before"),
+                "fp_key": f"self_tamper|place_replaced|{path}|{hour}"}
+    detail = tr("{path}, where Arx writes, was replaced by another directory while Arx's gate was stopped; Arx goes on "
+                "writing there", path=path) if away == "gate" else \
+        tr("{path}, where Arx writes, was replaced by another directory while Arx's guardian was stopped; Arx goes on "
+           "writing there", path=path)
+    return {"kind": "self_tamper", "sev": "high", "detail": detail,
+            "why": tr("restoring a copy with Arx stopped does this: if that was you, there is nothing to do; if not, look "
+                      "at who did it and what is missing from the one before"),
+            "fp_key": f"self_tamper|place_swapped|{path}|{hour}"}
 
 
 def _places_entries(soft) -> tuple[list[dict], list[dict], list[dict]] | None:
@@ -22061,6 +22094,9 @@ def findings(events: list[dict]) -> list[dict]:
                         "why": tr("nothing legitimate mounts something over Arx's directories while it runs: look "
                                   "at who mounted it and what is in it"),
                         "fp_key": f"self_tamper|place_covered|{paths}|{int(float(e.get('at') or 0)) // 3600}"})
+        elif a == "self_place_moved":
+            for path in (e.get("paths") or []):
+                out.append(place_finding(str(path), "gate" if not e.get("live") else None, e.get("at")))
         elif a == "self_disk_away":   # 0.1.2 · apagado: los directorios de Arx tardaron en volver a montarse
             paths = ", ".join(str(x) for x in (e.get("paths") or []))
             out.append({"sev": "high", "kind": "self_tamper",

@@ -1018,7 +1018,7 @@ PLACES_FILE = "disk-places.json"
 # el gate ancla en el núcleo la huella de lo que escribió (selfprotect.places_verdict)
 PLACES_SCHEMA = 2
 _places: dict = {"ref": None, "mounts": [], "judge": None, "covered": [], "stale": [], "expected": [], "inner": [],
-                 "written": None}
+                 "written": None, "inherited": set()}
 # mounts: las unidades de montaje que los cubrían, en marcha en ese arranque; judge: quien decide, de los que ya no están
 # en su sistema de ficheros, cuáles se desmontaron de verdad (una de esas unidades ya no está en marcha) y cuáles tienen
 # otro sistema de ficheros montado encima (las unidades siguen en marcha); covered: estos últimos, para avisar
@@ -1090,6 +1090,7 @@ def remember_places(ref: dict | None = None, mounts: list | None = None, expecte
     _places["inner"] = [x for x in (fstab_line(m) for m in (inner or [])) if x is not None]
     _places["ref"] = {k: dict(v) if isinstance(v, dict) else v for k, v in ref.items()} if ref else \
         {p: _fs_id(p) for p in place_paths()}
+    _places["inherited"] = set(ref or ())      # los que apuntó otro proceso, sin comparar aún con lo de ahora
     _places["mounts"] = [str(u) for u in (mounts or [])]
     _places["expected"] = [(fstab_line(m) or {"point": str(m.get("point"))}) if isinstance(m, dict)
                            else {"point": str(m)} for m in (expected or []) if _point_of(m)]
@@ -1357,7 +1358,7 @@ def places_mounts() -> list[str]:
 
 
 def forget_places() -> None:
-    _places.update(ref=None, mounts=[], judge=None, covered=[], stale=[], expected=[], held=[])
+    _places.update(ref=None, mounts=[], judge=None, covered=[], stale=[], expected=[], held=[], inherited=set())
 
 
 def set_places_judge(judge) -> None:
@@ -1509,11 +1510,12 @@ def places_held() -> list[str]:
 
 
 def places_check() -> dict:
-    """{"away": [...], "covered": [...], "gone": [...], "replaced": [...]}: desmontados; con otro sistema de ficheros
-    encima (ya tomados como los de ahora); y, de los que siguen en su sistema de ficheros, los que ya no existen y los
-    que son otro directorio (otro inodo) desde la última vez. Lo borrado o sustituido se recuerda como está ahora: se
-    dice una vez."""
-    out: dict = {"away": places_away(), "covered": take_covered(), "gone": [], "replaced": []}
+    """{"away": [...], "covered": [...], "gone": [...], "replaced": [...], "swapped": [...]}: desmontados; con otro
+    sistema de ficheros encima (ya tomados como los de ahora); y, de los que siguen en su sistema de ficheros, los que ya
+    no existen, los que son otro directorio (otro inodo) desde la última vez y los que ya lo eran la primera vez que este
+    proceso los mira (cambiaron antes de que arrancara). Lo borrado o sustituido se recuerda como está ahora: se dice una
+    vez."""
+    out: dict = {"away": places_away(), "covered": take_covered(), "gone": [], "replaced": [], "swapped": []}
     ref = _places["ref"]
     if not ref:
         return out
@@ -1527,8 +1529,31 @@ def places_check() -> dict:
         if want.get("ino") is not None and ino is None:
             out["gone"].append(path)
         elif want.get("ino") is not None and ino != want.get("ino"):
-            out["replaced"].append(path)
+            out["swapped" if path in _places["inherited"] else "replaced"].append(path)
+        _places["inherited"].discard(path)
         want["ino"] = ino
+    return out
+
+
+def take_moved() -> list[str]:
+    """En el gate: los directorios que siguen en su sistema de ficheros y son otro (otro inodo) que el recordado. Desde
+    ahora se recuerdan como están: se dicen una vez, y lo que el gate deja en /run ya no nombra el de antes. Uno que ahora
+    no existe se queda como estaba."""
+    out = []
+    ref = _places["ref"] or {}
+    for path, want in list(ref.items()):
+        if not isinstance(want, dict) or want.get("ino") is None:
+            continue
+        try:
+            if os.stat(path).st_ino == want["ino"]:
+                continue
+        except OSError:
+            continue
+        now = _fs_id(path)
+        if not _same_place(now, want) or now.get("ino") in (None, want["ino"]):
+            continue
+        ref[path] = {**want, "ino": now["ino"]}
+        out.append(path)
     return out
 
 

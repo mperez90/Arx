@@ -539,6 +539,22 @@ class Protection(unittest.TestCase):
             self.assertTrue(selfprotect.remove_dropin())
             self.assertFalse(os.path.exists(dns) or os.path.exists(mine))
 
+    def test_what_the_watch_writes_while_the_guard_looks_is_not_silence(self):
+        unit = os.path.join(self.d, "unit")
+        open(unit, "w").close()
+        dnsearly._told["refused"] = None
+        self.addCleanup(dnsearly._told.update, {"refused": None})
+        clock = [1000.0]
+
+        def store():
+            clock[0] += 0.5                                   # el vigía escribe después de que el guardián mire la hora
+            return {"same_boot": True, "at": clock[0], "refused": 0}
+        with mock.patch.object(dnsearly, "UNIT_PATH", unit), mock.patch.object(dnsearly, "store", store), \
+                mock.patch.object(dnsearly, "heal_failed", lambda now: None), \
+                mock.patch.object(dnsearly.time, "time", lambda: clock[0]), \
+                mock.patch.object(selfprotect, "ask_gate", lambda req, **k: {}):
+            self.assertEqual(dnsearly.findings(), [])
+
     def test_the_guard_reports_refused_stops_and_a_silent_watch(self):
         unit = os.path.join(self.d, "unit")
         open(unit, "w").close()

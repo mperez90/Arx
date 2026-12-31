@@ -653,10 +653,73 @@ class ADirectoryDeletedOrReplacedInPlace(_Places):
         config.disk_rest(True)
         config.disk_rest(False)
         self.assertFalse(config.disk_resting())
-        f = guard._places_findings()
-        self.assertEqual([(x["sev"], x["kind"]) for x in f], [("crit", "self_tamper")])
-        self.assertIn("se sustituyó por otro directorio", f[0]["detail"])
+        f = guard._places_findings()                         # cambió antes de que arrancara el guardián
+        self.assertEqual([(x["sev"], x["kind"]) for x in f], [("high", "self_tamper")])
+        self.assertIn("se sustituyó por otro directorio con el guardián de Arx parado", f[0]["detail"])
         self.assertEqual(guard._places_findings(), [])       # una vez
+        self.swap()                                          # y ahora, con él en marcha
+        f = guard._places_findings()
+        self.assertEqual([x["sev"] for x in f], ["crit"])
+        self.assertIn("con Arx en marcha", f[0]["detail"])
+        self.assertEqual(guard._places_findings(), [])
+
+    def swap(self):
+        old = f"{self.s}.{len(os.listdir(self.d))}"
+        os.rename(self.s, old)
+        shutil.copytree(old, self.s)
+
+    def gate(self):
+        """Otro gate del mismo arranque: lo que deja dicho de los directorios y lo que verá el guardián que arranque."""
+        config.forget_places()
+        selfprotect.gate_places()
+        self.k = selfprotect.Keeper({"protect": {"enabled": True}})
+        ev = self.events("self_place_moved")
+        config.forget_places()
+        selfprotect.service_places()
+        return ev
+
+    def test_a_copy_restored_while_arx_was_stopped_is_said_once_by_the_gate(self):
+        selfprotect.gate_places()
+        self.assertEqual(self.gate(), [])                    # el mismo directorio: nada
+        self.swap()
+        ev = self.gate()
+        self.assertEqual([e["paths"] for e in ev], [[self.s]])
+        f, = selfprotect.findings(ev)
+        self.assertEqual((f["sev"], f["kind"]), ("high", "self_tamper"))
+        self.assertIn("con el gate de Arx parado", f["detail"])
+        self.assertEqual(guard._places_findings(), [])       # el guardián ya encuentra el de ahora
+        self.assertEqual(self.gate(), [])                    # y los que arranquen después, también
+        self.assertEqual(guard._places_findings(), [])
+
+    @mock.patch.object(selfprotect, "_soft_known", lambda: 0)
+    def test_a_directory_replaced_while_the_gate_runs_is_said_once_in_critical(self):
+        selfprotect.gate_places()
+        self.k._places_watch()
+        self.assertEqual(self.events("self_place_moved"), [])
+        self.swap()
+        guardian = selfprotect.place_finding(self.s)
+        for _ in range(3):
+            self.k._places_watch()
+        f, = selfprotect.findings(self.events("self_place_moved"))
+        self.assertEqual((f["sev"], f["detail"]), ("crit", guardian["detail"]))
+        self.assertEqual(f["fp_key"].rsplit("|", 1)[0], guardian["fp_key"].rsplit("|", 1)[0])    # el mismo aviso
+        self.assertEqual(self.gate(), [])
+        self.assertEqual(guard._places_findings(), [])
+
+    @mock.patch.object(selfprotect, "_soft_known", lambda: 0)
+    def test_with_anchors_the_new_record_waits_for_its_own(self):
+        selfprotect.gate_places()
+        before = config.places_written()
+        self.swap()
+        config.forget_places()
+        with mock.patch.object(selfprotect, "places_verdict", lambda *a, **k: None), \
+                mock.patch.object(selfprotect, "places_anchors", lambda soft: [before]):
+            selfprotect.gate_places()
+        self.assertEqual((config.places_file_digest(), config.places_written()), (before, before))
+        seen = []
+        self.assertTrue(selfprotect.republish_places(seen.append))           # lo que hace el Keeper con su conjunto
+        self.assertEqual(seen, [config.places_file_digest()])
+        self.assertNotEqual(seen, [before])
 
     def test_a_deleted_log_directory_is_created_again_and_said(self):
         log = os.path.join(self.d, "log")

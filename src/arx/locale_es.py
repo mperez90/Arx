@@ -12213,6 +12213,14 @@ ES = {
     "nothing legitimate swaps Arx's directories while it runs (restoring a copy is done with Arx stopped): look at who did it and what is missing from the one before":
         "nada legítimo cambia los directorios de Arx mientras está en marcha (una copia se restaura con Arx parado): "
         "mira quién lo hizo y qué falta del de antes",
+    "{path}, where Arx writes, was replaced by another directory while Arx's gate was stopped; Arx goes on writing there":
+        "{path}, donde escribe Arx, se sustituyó por otro directorio con el gate de Arx parado; Arx sigue escribiendo ahí",
+    "{path}, where Arx writes, was replaced by another directory while Arx's guardian was stopped; Arx goes on writing there":
+        "{path}, donde escribe Arx, se sustituyó por otro directorio con el guardián de Arx parado; Arx sigue escribiendo "
+        "ahí",
+    "restoring a copy with Arx stopped does this: if that was you, there is nothing to do; if not, look at who did it and what is missing from the one before":
+        "restaurar una copia con Arx parado hace esto: si fuiste tú, no hay nada que hacer; si no, mira quién lo hizo y qué "
+        "falta del de antes",
     "Arx's gate: {path} was deleted while it ran; it starts again":
         "gate de Arx: {path} se borró con el gate en marcha; vuelve a arrancar",
     "{path} was deleted while Arx's gate ran; the gate started again":
