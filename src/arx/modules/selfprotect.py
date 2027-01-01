@@ -13567,6 +13567,9 @@ class Keeper:
             # una parada por apagado: su línea, anclada hasta reiniciar. Quién lo pide y lo que dice el registro se miran
             # fuera del cerrojo del estado (systemd y un registro largo tardan)
             reply = self._stop_anchor(req, pid)
+        elif isinstance(op, str) and op.startswith("custody_") and getattr(self, "desk", None) is not None:
+            # fuera del cerrojo del estado: espera a systemd y al núcleo, y toma antes el de los lectores (custody)
+            reply = self.desk.answer(op, req, pid)
         else:
             if op in ("wrote", "tree_remove", "tree_replace", "version_drop", "dest_get", *MANIFEST_OPS):
                 # un guardián recién arrancado que el gate aún no reconoce: lo de systemd se relee aquí, antes del
@@ -13837,8 +13840,6 @@ class Keeper:
             reply = self._egress_seed()
         elif op == "egress_accept":
             reply = self._egress_accept(req, pid)
-        elif isinstance(op, str) and op.startswith("custody_") and getattr(self, "desk", None) is not None:
-            reply = self.desk.answer(op, req, pid)      # sin el cerrojo del estado: puede esperar a systemd
         elif op == "package_permitted":
             # B1: ¿hay una bajada o una retirada con el permiso de una cuenta, usado por un gestor de paquetes que sigue?
             # Lo pregunta el vigía del DNS al recibir el SIGTERM de esa transacción (él no puede leer el paquete)

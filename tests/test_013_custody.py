@@ -654,6 +654,38 @@ class Lectores(Base):
         self.signed(self.ok(self.reader(False))["id"])
         self.assertEqual(self.k.auth["custody"]["readers"], [])
 
+    def test_mirar_los_lectores_no_detiene_al_gate(self):
+        """A request and the patrol look at the readers at once. Neither holds the lock of the state meanwhile."""
+        from arx.modules import selfprotect
+        self.signed(self.ok(self.reader())["id"])
+        gate = types.SimpleNamespace(desk=self.desk, state_lock=self.desk.lock, _down_pid=None)
+        gate._dispatch = lambda op, req, pid: selfprotect.Keeper._dispatch(gate, op, req, pid)
+        gate.accts, looking, go_on, said, show = self.k.accts, threading.Event(), threading.Event(), [], self.bus.show
+
+        def slow(unit, props):
+            looking.set()
+            go_on.wait(10)
+            return show(unit, props)
+
+        def request():
+            selfprotect.Keeper._answer(gate, types.SimpleNamespace(sendall=lambda b: said.append(json.loads(b))),
+                                       {"op": "custody_ready", "unit": "arc.service"}, 5)
+
+        with mock.patch.object(self.bus, "show", slow):
+            patrol, asked = (threading.Thread(target=f, daemon=True) for f in (self.desk._refresh_readers, request))
+            patrol.start()
+            self.assertTrue(looking.wait(10))
+            asked.start()
+            asked.join(0.3)                       # it waits for the patrol
+            free = self.desk.lock.acquire(timeout=5)
+            if free:
+                self.desk.lock.release()
+            go_on.set()
+            patrol.join(5), asked.join(5)
+        self.assertTrue(free)
+        self.assertEqual([patrol.is_alive(), asked.is_alive()], [False, False])
+        self.assertTrue(said[0]["reader"])
+
     def test_quien_no_puede_ser(self):
         self.no(self.reader(unit="sshd.service"), "unit")
         self.no(self.reader(unit="x.socket"), "unit")

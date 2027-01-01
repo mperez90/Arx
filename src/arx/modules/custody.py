@@ -594,7 +594,7 @@ class Desk:
 
     def _photos(self) -> dict:
         got = (getattr(self.k, "accts", None) or {}).get("accounts")
-        return got if isinstance(got, dict) else {}
+        return dict(got) if isinstance(got, dict) else {}       # a copy: it is walked without the lock too
 
     def limits(self) -> dict:
         got = self.st().get("limits")
@@ -1139,7 +1139,8 @@ class Desk:
     def _pass(self, req: dict, pid, perm: str, act: str) -> tuple[str, dict, tuple]:
         """(account, its photo, its Linux session) of a full pass given for exactly that action."""
         from arx import accounts
-        g = self.k._grant(req.get("grant"), pid)
+        with self.lock:
+            g = self.k._grant(req.get("grant"), pid)
         if not g or not g.get("full") or g.get("perm") != perm or g.get("op") != accounts._slug(act):
             raise No("grant")
         photo = self._photos().get(g["account"])
@@ -1343,16 +1344,18 @@ class Desk:
     def _budget(self, req: dict, pid) -> dict:
         hour, day = req.get("hour"), req.get("day")
         name, _p, ident = self._pass(req, pid, "configure", action("budget", hour, day))
-        now = self.limits()
-        new = {"hour": now["hour"] if hour is None else hour, "day": now["day"] if day is None else day}
-        if any(type(x) is not int for x in new.values()) or not (
-                MIB <= new["hour"] <= HOUR_MAX_MIB * MIB and new["hour"] <= new["day"] <= DAY_MAX_MIB * MIB):
-            raise No("budget")
-        if self.active() and (new["hour"] > now["hour"] or new["day"] > now["day"]):
+        with self.lock:                           # compared and written at once: another one may be changing it
+            now = self.limits()
+            new = {"hour": now["hour"] if hour is None else hour, "day": now["day"] if day is None else day}
+            if any(type(x) is not int for x in new.values()) or not (
+                    MIB <= new["hour"] <= HOUR_MAX_MIB * MIB and new["hour"] <= new["day"] <= DAY_MAX_MIB * MIB):
+                raise No("budget")
+            signed = self.active() and (new["hour"] > now["hour"] or new["day"] > now["day"])
+            if not signed:
+                self.st(True)["limits"] = new
+                self._save()
+        if signed:
             return {"id": self._new_request("budget", name, ident, new)["id"]}
-        with self.lock:
-            self.st(True)["limits"] = new
-            self._save()
         self._note("budget", account=name, **new)
         return {"limits": new}
 
