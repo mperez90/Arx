@@ -421,14 +421,29 @@ def _disk(folder: str) -> dict:
 def _find(c: dict) -> str | None:
     """Dónde está ahora ese cebo, preguntado a su sistema de ficheros por el identificador que le dio: su ruta, "" si ya no
     existe, o None si su disco no está montado o no se puede saber."""
-    if not c.get("fs") or not c.get("handle"):
+    if not c.get("handle"):
         return None
+    if not c.get("fs"):          # de un disco sin nombre solo se sabe que es el de la carpeta que queda por encima, si lo es
+        m = _above(c)
+        return _ask(c, m) if m else None
     for m in sorted(config.mount_table() or (), key=lambda m: len(m["root"])):
-        if _remote(m["fstype"]) or _fs_id(m) != c["fs"]:
+        if m["fstype"] not in LOCAL_FS or m["fstype"] == "tmpfs" or _fs_id(m) != c["fs"]:
             continue
         got = _ask(c, m)
         if got is not None:
             return got
+    return None
+
+
+def _above(c: dict) -> dict | None:
+    """El montaje de la carpeta más cercana que existe por encima del cebo, si es el disco en el que se puso."""
+    path = os.path.dirname(c["path"])
+    while path != os.path.dirname(path):
+        path = os.path.dirname(path)
+        try:
+            return config.mount_at(path)[0] if os.stat(path).st_dev == c.get("dev") else None
+        except OSError:
+            continue
     return None
 
 
@@ -460,12 +475,13 @@ def _retire(c: dict) -> bool | None:
     ya no existe o no es él; None: no está a mano, y sigue apuntado."""
     if _remove_one(c):
         return True
-    if not _off(c):
-        return False
-    at = _find(c)
+    at = _find(c) if _off(c) else c["path"]
     if not at:
         return None if at is None else False
-    return _remove_one({**c, "path": at}) or None
+    there = {**c, "path": at}
+    if at != c["path"] and _remove_one(there):
+        return True
+    return None if _intact(there) else False      # still his and it could not be removed: written down for the next time
 
 
 def _away(c: dict) -> bool:
@@ -637,9 +653,9 @@ def remove_all() -> int:
         n += done is True
         if done is None:
             left.append(c)
-    # a los que no se puede preguntar por su identificador se les busca por su nombre en las carpetas de datos
-    if lost := [c for c in left if not (c.get("fs") and c.get("handle"))]:
-        gone = _sweep(lost)
+    # lo que su disco no ha dicho dónde está se busca por su nombre en las carpetas de datos
+    if left:
+        gone = _sweep(left)
         n += len(gone)
         left = [c for c in left if id(c) not in gone]
     _save(left)

@@ -329,6 +329,25 @@ class Placement(Base):
         p.start()
         self.addCleanup(p.stop)
 
+    def test_a_bait_that_was_changed_is_not_kept_as_pending(self):
+        self.dirs({"docs": 5})
+        self.pass_(now=1.0)
+        (c,) = ransomcanary.load()
+        with open(c["path"], "ab") as f:
+            f.write(b"x")
+        self.assertIs(ransomcanary._retire(c), False)
+        self.assertTrue(os.path.exists(c["path"]))               # ya no es el que puso Arx: no lo toca
+        self.assertEqual(ransomcanary.remove_all(), 0)
+        self.assertEqual(ransomcanary.load(), [])
+
+    def test_a_bait_that_cannot_be_removed_stays_written_down(self):
+        self.dirs({"docs": 5})
+        self.pass_(now=1.0)
+        with mock.patch.object(ransomcanary, "_remove_one", lambda c: False):
+            self.assertEqual(ransomcanary.remove_all(), 0)
+        self.assertEqual(len(ransomcanary.load()), 1)
+        self.assertEqual(ransomcanary.remove_all(), 1)
+
     def test_two_disks_that_take_turns_in_the_same_place(self):
         """La raíz de dos discos tiene el mismo número: la carpeta «es la misma» y el cebo de uno no está en el otro."""
         self.dirs({"disk": 5})
@@ -369,8 +388,8 @@ class Placement(Base):
         self.assertEqual([os.path.basename(os.path.dirname(c["path"])) for c in ransomcanary.load()], ["b"])
 
     def test_removal_finds_the_bait_of_a_renamed_folder(self):
-        for handle in (False, True):
-            with self.subTest(handle=handle):
+        for handle, answers in ((False, False), (True, True), (True, False)):     # el último: su disco no contesta
+            with self.subTest(handle=handle, answers=answers):
                 self.dirs({"a": 5})
                 self.pass_()
                 (c,) = ransomcanary.load()
@@ -379,7 +398,9 @@ class Placement(Base):
                 there = os.path.join(new, os.path.basename(c["path"]))
                 if handle:
                     ransomcanary._save([{**c, "fs": "A", "handle": {"type": 1, "bytes": "00"}}])
-                with mock.patch.object(ransomcanary, "_find", lambda c: there if handle else None), \
+                with mock.patch.object(ransomcanary, "_find", lambda c: there if answers else None), \
+                        mock.patch.object(ransomcanary.sameinode, "handle",
+                                          lambda *_a: {"type": 1, "bytes": "00"} if handle else None), \
                         mock.patch.object(ransomcanary, "roots", lambda cfg=None: [self.data]), \
                         mock.patch.object(ransomcanary, "web_roots", lambda: []):
                     self.assertEqual(ransomcanary.remove_all(), 1)
@@ -863,6 +884,26 @@ class DisksThatComeAndGo(unittest.TestCase):
             self.assertEqual(ransomcanary._find(c), "")
             self.assertIsNone(ransomcanary._find({"fs": "C", "handle": c["handle"]}))
             self.assertIsNone(ransomcanary._find({"fs": "B"}))
+
+    def test_a_memory_disk_is_never_asked(self):
+        table = self.real("44 30 0:60 / /srv/mem rw - tmpfs tmpfs rw", "45 30 0:61 / /srv/over rw - overlay overlay rw")
+        with mock.patch.object(ransomcanary.config, "mount_table", side_effect=lambda *a: table), \
+                mock.patch.object(ransomcanary, "_fs_id", lambda m: "B"), \
+                mock.patch.object(ransomcanary, "_ask", side_effect=AssertionError("no es un disco")):
+            self.assertIsNone(ransomcanary._find({"fs": "B", "handle": {"type": 1, "bytes": "00"}}))
+
+    def test_a_disk_without_a_name_is_asked_through_the_folder_above(self):
+        d = os.path.realpath(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, d)
+        c = {"path": os.path.join(d, "x", "y", "bait"), "dev": os.stat(d).st_dev, "handle": {"type": 1, "bytes": "00"}}
+        asked = []
+        with mock.patch.object(ransomcanary.config, "mount_at", lambda p: ({"id": 1, "point": d}, p)), \
+                mock.patch.object(ransomcanary, "_ask", lambda c, m: asked.append(m["id"]) or ""):
+            self.assertEqual(ransomcanary._find(c), "")            # carpeta borrada: el disco dice que ya no existe
+            self.assertEqual(asked, [1])
+            self.assertIsNone(ransomcanary._find({**c, "dev": c["dev"] + 1}))      # queda otro disco: no se sabe
+            self.assertIsNone(ransomcanary._find({**c, "handle": None}))
+            self.assertEqual(asked, [1])
 
     def test_what_the_disk_answers(self):
         import errno
