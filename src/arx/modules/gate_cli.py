@@ -34,8 +34,9 @@ def register(sub) -> None:
                                        "places, before it runs"))
     s = p.add_subparsers(dest="gate_cmd")
     s.add_parser("status", help=tr("requested and effective mode, zones, counts, latest decisions"))
-    s.add_parser("tpm-lock", help=argparse.SUPPRESS)   # arx-tpm-lock.service: leer y cerrar la mitad del TPM
-    s.add_parser("custody-close", help=argparse.SUPPRESS)   # arx-early-custody.service
+    # sin `help`, la ayuda no las describe (con SUPPRESS, argparse escribe «==SUPPRESS==»): las lanza systemd
+    s.add_parser("tpm-lock")   # arx-tpm-lock.service: leer y cerrar la mitad del TPM
+    s.add_parser("custody-close")   # arx-early-custody.service
     s.add_parser("on", help=tr("start observing (records what it would deny; denies nothing)"))
     pp = s.add_parser("prevent", help=tr("deny for real (asks for your word; needs guard --enforce and days of "
                                          "observation)"))
@@ -251,6 +252,9 @@ def run(args: argparse.Namespace) -> int:
                  "files from writable places (what you allowed still runs; root and administrators, always)."))
         return 0
     if cmd in ("observe", "off"):
+        if cmd == "observe" and s["mode"] == "off":
+            print(tr("The gate is off: to start observing, run  arx gate on"))
+            return 1
         if s["mode"] == "off" or (cmd == "observe" and s["mode"] == "observe"):
             print(tr("Nothing to change (the gate is {mode}).", mode=s["mode"]))
             return 0

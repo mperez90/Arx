@@ -4791,6 +4791,8 @@ ES = {
         'Solo {d} día(s) observando (hacen falta {n}): arx gate on, espera y revisa arx gate log. --force para saltártelo.',
     'In prevent mode these would be denied (allow what is legitimate first, or --force):':
         'En modo prevenir se denegaría esto (permite antes lo legítimo, o --force):',
+    'The gate is off: to start observing, run  arx gate on':
+        'El gate está apagado: para empezar a observar, ejecuta  arx gate on',
     'Nothing to change (the gate is {mode}).':
         'Nada que cambiar (el gate está en {mode}).',
     '✓ Gate off.':

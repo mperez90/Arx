@@ -1162,13 +1162,8 @@ def register(sub) -> None:
     s.add_parser("queue", help=tr("break-glass changes: scheduled, done, cancelled"))
     s.add_parser("log", help=tr("what was done over arx remote"))
     s.add_parser("off", help=tr("remove the channel: keys, sudoers, sshd block and the account"))
-    sv = s.add_parser("serve", help=argparse_suppress())
+    sv = s.add_parser("serve")
     sv.add_argument("--device", required=True)
-
-
-def argparse_suppress():
-    import argparse
-    return argparse.SUPPRESS
 
 
 def _root() -> bool:
