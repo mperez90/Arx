@@ -351,6 +351,85 @@ class Poner(Base):
         self.no(self.add(), "unverified")
 
 
+class PonerMientrasSeMira(Base):
+    """The round of the gate runs while an `add` is half way, and that `add` ends up refused."""
+
+    def setUp(self):
+        super().setUp()
+        self.other = os.path.join(self.dir, "otra")
+        os.makedirs(self.other)
+
+    def round(self):
+        if threading.current_thread() is not threading.main_thread():
+            return                                # the round itself got as far as the kernel part
+        err = []
+
+        def go():
+            try:
+                self.desk._next_arm = float("-inf")
+                self.desk.tick()
+            except BaseException as e:  # noqa: BLE001 - it is raised again in the test
+                err.append(e)
+        th = threading.Thread(target=go)
+        th.start()
+        th.join(20)
+        self.assertFalse(th.is_alive())
+        self.assertEqual(err, [])
+
+    def quiet(self):
+        self.assertEqual([e for what in ("unarmed", "absent", "moved") for e in self.k.said(what)], [])
+
+    def test_the_first_folder_is_refused_by_the_kernel(self):
+        def refuse(_roots):
+            self.round()
+            raise OSError("no space")
+        with mock.patch.object(self.book, "set_roots", refuse):
+            self.assertFalse(self.add().get("ok"))
+        self.round()
+        self.quiet()
+        self.assertEqual(self.desk.roots(), [])
+
+    def not_closed(self, which):
+        real = self.book.set_roots
+
+        def closes(roots):
+            real(roots)
+            self.book.away = {r.id: "not closed" for r in which(roots)}
+            self.round()
+        return mock.patch.object(self.book, "set_roots", closes)
+
+    def test_the_first_folder_is_not_closed(self):
+        with self.not_closed(lambda roots: roots):
+            self.no(self.add(), "place")
+        self.book.away = {}
+        self.round()
+        self.quiet()
+        self.ok(self.add())
+
+    def test_a_second_folder_is_not_closed_and_the_first_one_is_still_told(self):
+        self.ok(self.add())
+        first = self.desk.roots()[0]["id"]
+        self.k.events.clear()
+        with self.not_closed(lambda roots: roots):
+            self.no(self.add(path=self.other), "place")
+        self.assertEqual([e["path"] for e in self.k.said("absent")], [self.path])
+        self.assertEqual([r["id"] for r in self.desk.roots()], [first])
+
+    def test_nothing_is_written_once_it_left(self):
+        self.ok(self.add())
+        self.desk.leave(True)
+        log = list(self.book.log)
+        self.desk._apply()
+        self.assertEqual(self.book.log, log)
+
+    def test_this_process_is_the_gate(self):
+        self.ok(self.add())
+        custody._known.update(own=None, roots=[], at=float("-inf"))
+        self.desk.mine()
+        with mock.patch.object(selfprotect, "ask_gate", side_effect=AssertionError("it asks itself")):
+            self.assertTrue(custody.covers(self.path + "/a.c"))
+
+
 class Reinicio(Base):
     def test_el_gate_que_arranca_lo_cierra_otra_vez(self):
         self.ok(self.add())
@@ -547,6 +626,30 @@ class Firmas(Base):
             r = self.ok(self.sign("cus", rid))
         self.assertEqual((r["state"], r["detail"]), ("failed", "no se pudo"))
         self.assertTrue(self.desk.active())
+
+
+class CambioTerminado(Base):
+    def test_who_waits_for_its_turn_sees_it_done(self):
+        self.ok(self.add())
+        rid = self.ok(self.remove())["id"]
+        seen, real = [], self.desk.work
+
+        class Turn:
+            def acquire(self, *a, **k):
+                return real.acquire(*a, **k)
+
+            def release(_self):
+                seen.append(self.desk._req(rid)["state"])
+                real.release()
+
+            __enter__ = acquire
+
+            def __exit__(self, *_a):
+                self.release()
+        self.desk.work = Turn()
+        for who in ("cus", "cid"):
+            self.ok(self.sign(who, rid))
+        self.assertEqual(seen[-1:], ["done"])
 
 
 class Apagar(Base):
@@ -880,6 +983,17 @@ class Sacar(Salas):
                 self.bus.units.setdefault(unit_of(rid, "hash"), {})["pid"] = 901
                 r, _b = self.join(rid, "hash", 901)
                 self.assertEqual(self.ok(r)["dev"], told)
+
+    def test_what_is_denied_while_it_is_read_stays_denied(self):
+        rid = self.ok(self.release())["id"]
+        unit = unit_of(rid, "hash")
+        self.bus.units[unit]["pid"] = 910
+        self.ok(self.join(rid, "hash", 910)[0])
+        link = self.desk.links[rid]
+        for d in ({"sha256": SHA, "size": 10}, {"sha256": "x"}):
+            self.desk._req(rid)["state"] = "denied"
+            self.desk._job_said(link, d)
+            self.assertEqual(self.desk._req(rid)["state"], "denied")
 
     def test_de_punta_a_punta(self):
         rid = self.hashed()

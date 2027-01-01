@@ -4948,6 +4948,8 @@ def _open_custody(keeper) -> None:
     """Lo que dejó en custodia el gate anterior, que sigue decidiendo, pasa a este. Sin nada, no carga nada."""
     from arx.modules import custodybook
     try:
+        if (desk := getattr(keeper, "desk", None)) is not None:
+            desk.mine()                 # desde aquí, lo que lea este proceso no se lo pregunta a su propio socket
         keeper.custody = custodybook.Book(keeper)
     except Exception as _err:  # noqa: BLE001 - el gate sigue con lo demás, y lo fijado sigue decidiendo
         vitals.swallowed("gate._open_custody", _err)

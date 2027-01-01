@@ -533,6 +533,7 @@ class Desk:
         self.bus = bus or Bus()
         self.lock = getattr(keeper, "state_lock", None) or threading.RLock()
         self.work = threading.Lock()         # one change of what is in custody at a time
+        self._going = threading.Lock()       # once this gate leaves, it does not touch what the kernel keeps closed
         self._book = None
         self.armed = False
         self.why: str | None = None          # why what is in custody is not closed by this gate yet
@@ -705,14 +706,18 @@ class Desk:
         if book is None:
             raise OSError(tr("this Arx does not have the kernel part of custody"))
         roots = [_root_of(r) for r in self.roots()]
+        with self._going:
+            if self._left:                        # it is the next gate's now
+                return
+            if roots:
+                book.set_roots(roots)
+            else:
+                book.release()
+                self._book = None
         if roots:
-            book.set_roots(roots)
             for rid, fs in self._told("disks").items():         # which disk it is, for the next start
                 if r := self._root(rid):
                     r["fs"] = fs
-        else:
-            book.release()
-            self._book = None
         self.armed = bool(roots)
         self.why = None
         self._hint()
@@ -857,12 +862,17 @@ class Desk:
             else:
                 os.unlink(p)
 
+    def mine(self) -> None:
+        """This process is the gate: what is in custody is asked to its own record, not to its socket."""
+        with self.lock:
+            _known.update(here=_here(), own=[r["path"] for r in self.roots()])
+
     def start(self) -> None:
         """When the gate starts, before it says it is ready: what is in custody is closed again. A folder whose `add`
         did not finish is not in custody."""
         with self.lock:
             st = self.st()
-            _known.update(here=_here(), own=[r["path"] for r in self.roots()])
+            self.mine()
             if not st.get("roots"):
                 self._boot_left()
                 self._boot_list()
@@ -1095,7 +1105,8 @@ class Desk:
         self.stop()
         if self._left:
             return
-        self._left = True
+        with self._going:
+            self._left = True
         with self.lock:
             if self.ahead:
                 self._settle()
@@ -1489,14 +1500,14 @@ class Desk:
                     self.st(True)["limits"] = {"hour": d["hour"], "day": d["day"]}
                     self._save()
                 note = ("budget", {"hour": d["hour"], "day": d["day"]})
+            with self.lock:                       # before anybody who waits for `work` looks at its state
+                r["state"], r["at"] = "done", list(self._now())
+                self._save()
         except (OSError, ValueError) as e:
             self._fail(r["id"], str(getattr(e, "why", None) or e))
             return
         finally:
             self.work.release()
-        with self.lock:
-            r["state"], r["at"] = "done", list(self._now())
-            self._save()
         self._note(note[0], account=r["by"], signers=[s["by"] for s in r["signs"]], **note[1])
 
     def _take_out(self, rid: int) -> None:
@@ -1562,10 +1573,13 @@ class Desk:
             self._fail(r["id"], str(d["error"]))
         elif link.what == "hash":
             sha, size = d.get("sha256"), d.get("size")
-            if r["state"] != "hashing" or not re.fullmatch(r"[0-9a-f]{64}", str(sha)) or type(size) is not int:
-                self._fail(r["id"], "job")
-                return
+            good = re.fullmatch(r"[0-9a-f]{64}", str(sha)) and type(size) is int
             with self.lock:
+                if r["state"] != "hashing":       # denied or expired while it was read
+                    return
+                if not good:
+                    self._fail(r["id"], "job")
+                    return
                 r["detail"].update({"sha256": sha, "size": size})
                 r["sha"], r["state"], r["at"] = request_sha(r), "waiting", list(self._now())
                 self._save()
@@ -1854,8 +1868,11 @@ class Desk:
             self._boot_left()
         if not self.active():
             return
-        if not self.armed and time.monotonic() >= self._next_arm:
-            self._arm()
+        if not self.armed and time.monotonic() >= self._next_arm and self.work.acquire(blocking=False):
+            try:                                  # with a change under way, that change does it or takes it back
+                self._arm()
+            finally:
+                self.work.release()
         self._run()
         self._expire()
         if self._book is None or not self.armed:
@@ -1863,7 +1880,10 @@ class Desk:
         if self._first is None and time.monotonic() >= self._first_due and self._stands():
             self._look_first()
         self._negations(self._book.poll())
+        coming = {r["id"] for r in self.roots() if r.get("new")}
         now, moved, notes = self._book.look()
+        coming |= {r["id"] for r in self.roots() if r.get("new")}      # not in custody yet: its `add` answers for it
+        now, moved, notes = ({k: v for k, v in x.items() if k not in coming} for x in (now, moved, notes))
         for rid, why in now.items():
             if rid not in self.absent and (r := self._root(rid)):
                 self._note("absent", path=r["path"], why=str(why)[:200])
