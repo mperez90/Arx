@@ -11445,18 +11445,8 @@ class Keeper:
         if not self.windows and not self.__dict__.get("mod_window") and self.__dict__.get("_vt_open") == {} and \
                 self.__dict__.get("_vt_clear") is kc:
             return                    # ninguna ventana, y así quedó en el núcleo la vuelta anterior
+        self._sessions_over()
         now = time.time()
-        for w in list(self.windows):   # la sesión que la abrió ya acabó: lo que quede de ella no la hereda
-            if _window_record_live(w, now) and not _session_alive(w):
-                if w.get("kind") == "work":   # 0.1.3: a work window too, with its summary
-                    self._end_work(w, "session_ended", now)
-                else:
-                    self._window_session_ended(w, now)
-        mw = self.__dict__.get("mod_window")
-        if mw and self.mod_unlocked_until > now and not _session_alive(mw):   # la de módulos, igual
-            self.mod_unlocked_until = now
-            self.mod_window = self._mod_unlocked_by = None
-            self._sync_modules()
         open_ = [w for w in list(self.windows) if w.get("loginuid") is not None and w.get("ses") is not None
                  and _window_record_live(w, now) and w.get("kind") != "work"]   # a work window opens no tree
         kc.set_valuable_windows([(w["loginuid"], w["ses"], float(w["until"])) for w in open_])
@@ -11467,6 +11457,77 @@ class Keeper:
         closed = [w for k, w in was.items() if k not in cur]
         if closed:
             self._valuable_window_closed(kc, closed)
+
+    def _sessions_over(self) -> None:
+        """The windows whose session is over end with it: nobody inherits what was left. In every round of the gate, with
+        or without the programs of the valuable trees. Never waits for the state: if somebody has it, the next round."""
+        if not getattr(self, "windows", None) and not self.__dict__.get("mod_window"):
+            return
+        lock = getattr(self, "state_lock", None)
+        if lock is not None and not lock.acquire(blocking=False):
+            return
+        try:
+            now = time.time()
+            for w in list(self.windows):
+                if _window_record_live(w, now) and not _session_alive(w) and not self._removal_keeps(w):
+                    if w.get("kind") == "work":   # 0.1.3: a work window too, with its summary
+                        self._end_work(w, "session_ended", now)
+                    else:
+                        self._window_session_ended(w, now)
+            mw = self.__dict__.get("mod_window")
+            if mw and self.mod_unlocked_until > now and not _session_alive(mw):   # la de módulos, igual
+                self.mod_unlocked_until = now
+                self.mod_window = self._mod_unlocked_by = None
+                self._sync_modules()
+        finally:
+            if lock is not None:
+                lock.release()
+
+    def _removal_keeps(self, w: dict) -> bool:
+        """The session that opened this window is over, but the package manager that is removing Arx with that account's
+        permit is still at work: the window goes on for that transaction only, and ends with it. The record of the
+        session ends here; the one that goes on has no loginuid and no audit session."""
+        if w.get("kind") == "work" or "removal" in w:
+            return False
+        p = live_permitted_transaction({"remove": (getattr(self, "permits", None) or {}).get("remove")})
+        if p is None or p.get("by") != w.get("account"):
+            return False
+        from arx.modules import opwrites
+        now, nb = time.time(), opwrites.boot_now()
+        ended = {**w, "until": min(float(w.get("until") or now), now)}
+        if isinstance(w.get("b_until"), (int, float)):
+            ended["b_until"] = min(w["b_until"], nb)
+        was = self.__dict__.get("_vt_open") or {}
+        was.update({k: ended for k, x in was.items() if x is w})   # what that session used is told with its own record
+        at = next((i for i, x in enumerate(self.windows) if x is w), 0)
+        self.windows.insert(at, ended)   # in place: whoever adds a window meanwhile loses nothing
+        w["anchor"], w["removal"] = [p["used_by"]["via_pid"], p["used_by"]["via_born"]], True
+        w["since"], w["b_since"] = now, nb
+        for k in ("loginuid", "ses", "logind"):   # last: whoever reads it meanwhile finds a whole record
+            w.pop(k, None)
+        return True
+
+    def _removal_window(self, p: dict) -> None:
+        """A permit to remove Arx has just been used by a package manager: what is left of it is also the window its
+        package script needs, whichever session asked for the permit. Once per permit, tied to that transaction (it ends
+        with the manager). A window already open stays as it is if it lasts at least as long and does not end before with
+        its session, or ends with one that `_removal_keeps` would carry on."""
+        if p.get("what") != "remove" or p.get("window") or \
+                live_permitted_transaction({"remove": p}) is not p:
+            return
+        p["window"] = True
+        left = obstime.left(p.get("plazo"))
+        if left is None:
+            left = float(p.get("until") or 0) - time.time()
+        left, now = min(left, PERMIT_TTL_S), time.time()
+        rec = next((w for w in reversed(self.windows) if w.get("kind") != "work" and _window_record_live(w, now)), None)
+        if _window_left(self, "unlock") >= left - 5 and \
+                (rec is None or (rec.get("account") == p.get("by") and _session_alive(rec))):
+            return                    # the one opened with the permit itself is a moment older than it
+        if left > 0:
+            by = p["used_by"]
+            self._unlock_until(time.time() + left, by["via_pid"], "unlock", account=p.get("by"),
+                               anchor=[by["via_pid"], by["via_born"]])
 
     def _window_session_ended(self, w: dict, now: float) -> None:
         """La sesión que abrió una ventana de cuenta acabó: la ventana acaba con ella, para el freno, para opwrites (su
@@ -11485,8 +11546,13 @@ class Keeper:
                 hook()
             except Exception as _err:  # noqa: BLE001 - se cierra igual
                 vitals.swallowed("selfprotect.Keeper._window_session_ended", _err)
-        if getattr(self, "sg", None) is not None:
-            self.sg.unlock(0)
+        sg, cg = getattr(self, "sg", None), _sysctl_guard(self)
+        for close in (sg and (lambda: sg.unlock(0)), cg and (lambda: cg.window(0)), self._core_window):
+            try:   # cada guarda por su lado: el que falle no deja abiertos los demás ni calla el aviso
+                if close:
+                    close()
+            except Exception as _err:  # noqa: BLE001
+                vitals.swallowed("selfprotect.Keeper._window_session_ended", _err)
         with self.lock:
             self.events.append({"at": now, "action": "self_lock", "peer": None, "until": now,
                                 "account": w.get("account"), "why": "session"})
@@ -13004,6 +13070,10 @@ class Keeper:
         """Los intentos nuevos, como eventos del gate (con el nombre de quien lo intentó, leído ahora)."""
         from arx.modules import bpflsm, coreguard, secretreads
         out, tried = [], []
+        try:
+            self._sessions_over()
+        except Exception as err:  # noqa: BLE001 - a window that cannot be looked at does not keep the rest untold
+            vitals.swallowed("selfprotect.Keeper.poll", err)
         if (desk := getattr(self, "desk", None)) is not None:
             try:
                 desk.tick()
@@ -17082,6 +17152,7 @@ class Keeper:
         out = {"ok": True, "accounts": bool(self.accts.get("accounts")), "permit": dict(p) if p else None}
         if p and p.get("used_at") and not (p.get("used_by") or {}).get("via_pid"):
             self._permit_bind(p, pid)   # B1: usado por el guardián; su transacción, por quien pregunta desde ella
+            self._removal_window(p)
         if p and not p.get("used_at") and self._permit_counts(p, pid, out["permit"]):
             p["used_at"] = now          # quien pregunta primero lo apunta y avisa: un aviso, no cuatro
             p["used_tick"] = _boot_ticks()
@@ -17089,6 +17160,7 @@ class Keeper:
             # vigilado mientras tanto. Queda dicho, sellado: en el arranque siguiente se toma el disco y se sella de nuevo
             self._reseal = {"what": what, "at": now, "program": _program_id()}   # Y3: con el programa de ahora
             self._persist_auth()
+            self._removal_window(p)
         return out
 
     def _permit_counts(self, p: dict, pid, reply: dict) -> bool:
@@ -17703,7 +17775,9 @@ class Keeper:
                 return {"ok": True}
         return {"ok": False, "why": "none"}
 
-    def _unlock_until(self, until: float, pid, what: str, account: str | None = None) -> dict:
+    def _unlock_until(self, until: float, pid, what: str, account: str | None = None, anchor=None) -> dict:
+        """Opens the window until then (0: closes it). With `anchor` (a process, by pid and birth) it is the window of
+        that process and not of a login session: it ends when the process does."""
         self.unlocked_until = until
         self.last_window = until or time.time()
         try:
@@ -17721,8 +17795,12 @@ class Keeper:
             if isinstance(w.get("b_until"), (int, float)):
                 w["b_until"] = min(w["b_until"], nb)
         ident = _session_of(pid, self._peer_pidfd_of(pid) if hasattr(self, "_peer_pidfd_of") else None) \
-            if account and until > now else None
-        if ident:
+            if account and until > now and anchor is None else None
+        if anchor is not None and until > now:
+            self.windows = (self.windows + [{"account": account, "since": now, "until": until, "b_since": nb,
+                                             "b_until": nb + (until - now), "anchor": list(anchor),
+                                             "removal": True}])[-WINDOWS_KEPT:]
+        elif ident:
             # revisión global (B101-6): también por el reloj desde el arranque (b_*), que no salta con la hora
             self.windows = (self.windows + [{"account": account, "loginuid": ident[0], "ses": ident[1], "since": now,
                                              "until": until, "b_since": nb,
@@ -17744,7 +17822,7 @@ class Keeper:
         if (cg := _sysctl_guard(self)) is not None:
             cg.window(until_ns)
         self._core_window()
-        if what == "unlock":   # también se adopta la palabra de ahora (la cambiaste con la de antes)
+        if what == "unlock" and anchor is None:   # también se adopta la palabra de ahora (la cambiaste con la de antes)
             try:
                 self.word = (config.load_config() or {}).get("auth_word") or self.word
             except Exception as _err:  # noqa: BLE001

@@ -1129,6 +1129,8 @@ class StoppedReport(unittest.TestCase):
                                                             "n": 1, "budget": 200, "window_s": 60}])
         k = types.SimpleNamespace(kc=kc, lock=threading.Lock(), events=[], windows=[])
         k._valuable_windows = types.MethodType(selfprotect.Keeper._valuable_windows, k)
+        for name in ("_sessions_over", "_removal_keeps"):
+            setattr(k, name, types.MethodType(getattr(selfprotect.Keeper, name), k))
         k._valuable_dir_event = types.MethodType(selfprotect.Keeper._valuable_dir_event, k)
         selfprotect.Keeper._valuable_tick(k, kc)
         self.assertEqual([(e["action"], e["pid"], e["user"]) for e in k.events], [("valuable_stopped", 7, "root")])
@@ -1912,6 +1914,8 @@ class TheGateAndItsWindows(unittest.TestCase):
                                            {"account": "ana", "loginuid": 1000, "ses": 6, "until": now - 1},
                                            {"account": "bob", "loginuid": None, "ses": None, "until": now + 300}])
         k._valuable_windows = types.MethodType(selfprotect.Keeper._valuable_windows, k)
+        for name in ("_sessions_over", "_removal_keeps"):
+            setattr(k, name, types.MethodType(getattr(selfprotect.Keeper, name), k))
         k._valuable_dir_event = types.MethodType(selfprotect.Keeper._valuable_dir_event, k)
         selfprotect.Keeper._valuable_tick(k, kc)
         self.assertEqual(got, [[(1000, 7, now + 300)]])
