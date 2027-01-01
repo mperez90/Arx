@@ -37,7 +37,7 @@ import time
 import zlib
 
 from arx.i18n import tr
-from arx.modules import collect, fanfd, fusefence, statsig, vitals
+from arx.modules import collect, fanfd, fidpaths, fusefence, statsig, vitals
 from arx.modules.procring import CONTAINER_ENGINES
 from arx.textio import textlines
 from arx.statelock import serialized
@@ -586,7 +586,7 @@ DELETE_MIN = 40
 DELETE_DIRS = 3
 DELETE_WINDOW_S = 20.0
 DELETE_PATHS_MAX = 1024
-O_PATH = 0o10000000
+WRITES_READ = 24576          # lo que se lee de una vez del grupo de escrituras: unos 250 avisos, y los demás grupos no esperan
 SYSTEM_ENTROPY_MIN = 7.5
 # lo binario y denso que vive en /etc, /boot y /usr/lib/systemd por su naturaleza (además de MAGIC)
 SYSTEM_MAGIC = (b"070701", b"070702", b"\xfe\xed\xfe\xed", b"\x30\x82", b"hsqs", b"KSLPHHRH",
@@ -1369,12 +1369,6 @@ def tree_of(path: str, roots) -> str:
     return path
 
 
-def _libc_handles():
-    libc = ctypes.CDLL(None, use_errno=True)
-    libc.open_by_handle_at.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int]
-    return libc
-
-
 # ── el vigía ─────────────────────────────────────────────────────────────────
 def parse(data: bytes) -> list[tuple[int, int, int]]:
     out, off = [], 0
@@ -1850,6 +1844,7 @@ def engine_store_cleanup(info: dict, dirs: list[str]) -> bool:
 
 
 class Watch:
+    wr_fd, _held_fid, _temps, places = -1, (), (), None     # sin el grupo con identificador (antes de 5.1)
     def __init__(self, roots: list[str], wake=None, enforce=None):
         self.roots = roots
         self.wake = wake
@@ -1864,15 +1859,23 @@ class Watch:
         self._wanted: list[str] = []              # los discos que se querían marcar la última vez
         self._held: list[tuple[str, int]] = []    # los que se marcaron, y cómo
         self._temp = False                        # ¿marcados los temporales? (`mark_temp`)
+        self._temps: list[str] = []               # cuáles
+        self.wr_fd = -1                           # el grupo de escrituras con identificador: no retiene ningún montaje
+        self._held_fid: list[str] = []            # los discos marcados en él
         self.del_fd = -1                          # 0.1.2 (H7): el grupo de borrados (FAN_REPORT_FID)
         self.deletes = Deletes()
-        self._mounts: list[str] = []              # los puntos de montaje marcados (open_by_handle_at)
+        self.places = fidpaths.Places(self._rank, lambda: self.roots + system_roots())   # de un identificador a su ruta
         self._inside: collections.OrderedDict = collections.OrderedDict()   # directorio → ¿en las raíces?
         self._dir_paths: collections.OrderedDict = collections.OrderedDict()
         self._system_hits: dict[int, collections.deque] = {}
         self._dir_shared: set[bytes] = set()      # de esos, los que su grupo puede escribir
         self._dir_owners: dict[bytes, int] = {}   # el dueño de cada directorio de _dir_paths, visto al resolverlo
         self._stores: collections.OrderedDict = collections.OrderedDict()   # almacén de capas → (cuándo, de quién)
+
+    def _rank(self, path: str) -> int:
+        """Entre las rutas de un mismo fichero montado en varios sitios: la del sistema, que se juzga con menos, y si no, la de una raíz
+        de datos."""
+        return 2 if under_system(path) else 1 if under(path, self.roots) else 0
 
     def mark_canaries(self, libc) -> int:
         """rc8: una marca de inodo FAN_OPEN en cada cebo, en ESTE grupo: la apertura de un cebo para leer llega en la
@@ -1906,7 +1909,8 @@ class Watch:
         if self._temp:
             self._temp = None   # los temporales que se vigilaban, también otra vez
         return not first and (watch_mounts(self.roots + system_roots()) != self._wanted
-                              or not all(fanfd.held(libc, self.fd, how, m) for m, how in self._held))
+                              or not all(fanfd.held(libc, self.fd, how, m) for m, how in self._held)
+                              or not all(fidpaths.held(libc, self.wr_fd, FAN_MARK_FILESYSTEM, m) for m in self._held_fid))
 
     def _canaries_moved(self) -> bool:
         from arx.modules import ransomcanary
@@ -1967,10 +1971,19 @@ class Watch:
     def mark(self, libc) -> None:
         # 0.1.2 (H7): también donde viven /etc, /boot y /usr/lib/systemd (lo que un borrador machaca antes de reiniciar)
         wanted = watch_mounts(self.roots + system_roots())
+        self._locate(wanted)
         self.mark_deletes(libc)
         marked, failed, held = [], [], []
         t_mark = time.time()
+        by_fid = [m for m in wanted if self.wr_fd >= 0
+                  and fidpaths.mark(libc, self.wr_fd, FAN_MARK_FILESYSTEM, FAN_CLOSE_WRITE, m) == 0]
+        volumes = {fidpaths.volume(m) for m in by_fid} - {None}
         for m in wanted:
+            if m in by_fid or fidpaths.volume(m) in volumes:      # el volumen entero, también por otro de sus subvolúmenes
+                marked.append(m)
+                for how in (h for mount, h in self._held if mount == m):   # ya no hace falta la que iba con descriptor
+                    libc.fanotify_mark(self.fd, FAN_MARK_REMOVE | how, FAN_CLOSE_WRITE, AT_FDCWD, os.fsencode(m))
+                continue
             ok = False
             for how in (FAN_MARK_FILESYSTEM, FAN_MARK_MOUNT):   # el de montaje, solo en un kernel anterior a 4.20
                 ctypes.set_errno(0)
@@ -1982,13 +1995,26 @@ class Watch:
             if not ok:
                 failed.append({"path": m, "errno": ctypes.get_errno()})
         _state.update(marks=marked, failed=failed)
-        self._wanted, self._held = wanted, held
+        self._wanted, self._held, self._held_fid = wanted, held, by_fid
         # desde la PRIMERA marca sin fallos, toda escritura de estas raíces pasa por handle(); re-marcar (montajes
         # nuevos) no lo mueve. Con un montaje sin marcar, nada se da por quieto
         if failed:
             _watch.update(since=None, roots=())
         elif _watch.get("since") is None or _watch.get("roots") != tuple(self.roots):
             watched_since(self.roots, t_mark)
+
+    def _locate(self, wanted: list[str]) -> None:
+        if self.places is not None:
+            self.places.watch([*wanted, *self._temps])
+            # lo que no se supo situar, o quedaba fuera, se mira otra vez: con otro montaje puede estar ya dentro
+            for key in [k for k, v in self._inside.items() if not v]:
+                del self._inside[key]
+            for key in [k for k, path in self._dir_paths.items() if not self._is_watched(path)]:
+                del self._dir_paths[key]
+            for seen in (self._dir_owners.keys(), self._dir_shared):
+                for key in [k for k in seen if k not in self._dir_paths]:
+                    self._dir_owners.pop(key, None)
+                    self._dir_shared.discard(key)
 
     def mark_temp(self, libc) -> None:
         """Los temporales que viven en su propio sistema de ficheros, solo mientras alguien recorre datos de otros: ahí se
@@ -1997,72 +2023,55 @@ class Watch:
         if want == self._temp:
             return
         self._temp = want
-        devs = set()
+        devs, temps = set(), []
         for m in watch_mounts(self.roots + system_roots()):
+            devs.add(("vol", fidpaths.volume(m)))
             try:
                 devs.add(os.stat(m).st_dev)
             except OSError:
                 pass
         for m in ("/tmp", "/var/tmp", "/dev/shm"):
             try:
-                if os.stat(m).st_dev in devs or not os.path.ismount(m):
+                if os.stat(m).st_dev in devs or not os.path.ismount(m) or \
+                        ("vol", fidpaths.volume(m) or m) in devs:
                     continue               # ya lo cubre la marca de los datos
             except OSError:
                 continue
+            if want and self.wr_fd >= 0 and fidpaths.mark(libc, self.wr_fd, FAN_MARK_FILESYSTEM, FAN_CLOSE_WRITE, m) == 0:
+                temps.append(m)
+                continue
+            if not want and self.wr_fd >= 0:
+                fidpaths.unmark(libc, self.wr_fd, FAN_MARK_FILESYSTEM, FAN_CLOSE_WRITE, m)
             libc.fanotify_mark(self.fd, (FAN_MARK_ADD if want else FAN_MARK_REMOVE) | FAN_MARK_FILESYSTEM, FAN_CLOSE_WRITE, AT_FDCWD,
                                os.fsencode(m))
+        if temps != list(self._temps):
+            self._temps = temps
+            self._locate(self._wanted)
 
     def mark_deletes(self, libc) -> None:
         """Las marcas de sistema de ficheros del grupo de borrados (las raíces de datos y las del sistema; lo de fuera se
-        descarta en `_outside` con una caché por directorio, antes de contar). De cada montaje se guarda el nombre y no
-        un descriptor: con uno abierto, su administrador no podría desmontar el disco."""
+        descarta en `_outside` con una caché por directorio, antes de contar)."""
         if self.del_fd < 0:
             return
         marked = []
         for m in watch_mounts(self.roots + system_roots()):   # `rm -rf /etc /usr` también (S15)
-            ctypes.set_errno(0)
             # sin FAN_CREATE: en el sistema de ficheros raíz (journald, apt, Docker) son la inmensa mayoría de los
             # eventos y cada uno cuesta leerlo; lo que un proceso escribe ya lo cuenta el grupo de FAN_CLOSE_WRITE
-            if libc.fanotify_mark(self.del_fd, FAN_MARK_ADD | FAN_MARK_FILESYSTEM,
-                                  FAN_DELETE | FAN_MOVED_FROM | FAN_MOVED_TO, AT_FDCWD, os.fsencode(m)) == 0:
+            if fidpaths.mark(libc, self.del_fd, FAN_MARK_FILESYSTEM, FAN_DELETE | FAN_MOVED_FROM | FAN_MOVED_TO, m) == 0:
                 marked.append(m)
-        self._mounts = marked
         _state["delete_marks"] = marked
 
     def dir_path(self, key: bytes) -> str | None:
-        """La ruta del directorio de un evento FID (open_by_handle_at sobre cada montaje marcado), en caché."""
+        """La ruta del directorio de un aviso con identificador, en caché."""
         hit = self._dir_paths.get(key)
         if hit is not None:
             return hit or None
-        path = ""
-        handle = key[8:]
-        try:
-            libc = self._handles = getattr(self, "_handles", None) or _libc_handles()
-        except (OSError, AttributeError):
-            libc = None
-        for mount in self._mounts if libc else []:
-            try:
-                mfd = os.open(mount, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
-            except OSError:                        # desmontado
-                continue
-            try:
-                fd = libc.open_by_handle_at(mfd, handle, O_PATH | os.O_CLOEXEC)
-            finally:
-                os.close(mfd)
-            if fd < 0:
-                continue
-            try:
-                path = os.readlink(f"/proc/self/fd/{fd}")
-                st = os.fstat(fd)
-                self._dir_owners[key] = st.st_uid
-                (self._dir_shared.add if st.st_mode & 0o020 else self._dir_shared.discard)(key)
-                if not st.st_nlink:                # ya borrado, y aún abierto por alguien
-                    path = path.removesuffix(" (deleted)")
-            except OSError:
-                path = ""
-            finally:
-                os.close(fd)
-            break
+        path, found = "", self.places.find(key) if self.places is not None else None
+        if found is not None:
+            os.close(found.fd)
+            path = found.path
+            self._dir_owners[key] = found.st.st_uid
+            (self._dir_shared.add if found.st.st_mode & 0o020 else self._dir_shared.discard)(key)
         self._dir_paths[key] = path
         while len(self._dir_paths) > DELETE_PATHS_MAX:
             old = self._dir_paths.popitem(last=False)[0]
@@ -2087,14 +2096,16 @@ class Watch:
             while len(self._stores) > STORES_MAX:
                 self._stores.popitem(last=False)
 
+    def _is_watched(self, path: str | None) -> bool:
+        """¿Esa carpeta está en las raíces de datos o en el sistema?"""
+        return bool(path) and bool(under(path, self.roots) or under_system(path))
+
     def _outside(self, key: bytes) -> bool:
         """¿Ese directorio queda fuera de las raíces de datos y del sistema? (se resuelve una vez y se recuerda: lo de fuera no cuesta
         nada más en cada evento)"""
         hit = self._inside.get(key)
         if hit is None:
-            path = self.dir_path(key)
-            hit = bool(path) and (under(path, self.roots) or under_system(path))
-            self._inside[key] = hit
+            hit = self._inside[key] = self._is_watched(self.dir_path(key))
             while len(self._inside) > DELETE_PATHS_MAX * 4:
                 self._inside.popitem(last=False)
         return not hit
@@ -2216,7 +2227,12 @@ class Watch:
                 os.close(fd)
 
     def _count_deletes(self, data: bytes, proc, admins, packs: dict) -> None:
-        for mask, pid, key, name in parse_fid(data):
+        notices = list(parse_fid(data))
+        with self.places.batch():         # las carpetas nuevas, todas con los discos abiertos una vez; el juicio, ya cerrados
+            for mask, pid, key, _name in notices:
+                if not mask & FAN_Q_OVERFLOW and pid != os.getpid() and key is not None:
+                    self._outside(key)
+        for mask, pid, key, name in notices:
             if mask & FAN_Q_OVERFLOW:
                 _state["delete_overflow"] = _state.get("delete_overflow", 0) + 1   # se tiraron borrados: se cuenta
                 continue
@@ -2540,6 +2556,10 @@ class Watch:
             return
         finally:
             os.close(efd)
+        self._written(pid, path, mask)
+
+    def _written(self, pid: int, path: str, mask: int = FAN_CLOSE_WRITE) -> None:
+        """Un fichero que se cerró después de escribirlo, ya con su ruta."""
         _state["events"] += 1
         if not under(path, self.roots):
             if mask & FAN_CLOSE_WRITE and pid != os.getpid() and under_system(path):
@@ -2552,6 +2572,76 @@ class Watch:
         if pid == os.getpid():
             return
         self.note(pid, path)
+
+    def _place(self, event) -> str | None:
+        """La ruta de ahora del fichero que se escribió; la que tenía, si ya no está o el núcleo no sabe dónde. Vacía si no se
+        puede saber; None si ya no existen ni él ni su carpeta."""
+        found = self.places.find(event.file)
+        gone = not found.st.st_nlink if found is not None else self.places.gone
+        try:
+            if found is not None:
+                for path in (found.path, *found.also):       # se juzga por una; cambió cada raíz en la que está
+                    wrote(path, self.roots)
+                if found.st.st_nlink > 1 and event.name:      # con varios nombres, el que se escribió
+                    found = found._replace(path=self._same_in(event, found.st) or found.path)
+                if found.st.st_size >= collect.PACK_MIN and event.pid != os.getpid():
+                    _gathered(self._packed, found, event.pid)
+                if found.path and (found.st.st_nlink or not event.name):
+                    return found.path
+            folder = self.dir_path(event.dir) if event.dir and event.name else None
+            if folder:
+                return os.path.join(folder, os.fsdecode(event.name))
+            return None if gone else ""
+        finally:
+            if found is not None:
+                os.close(found.fd)
+
+    def _same_in(self, event, st) -> str:
+        """La ruta por la carpeta y el nombre del aviso, si ahí sigue estando ese mismo fichero."""
+        folder = self.places.find(event.dir)
+        if folder is None:
+            return ""
+        try:
+            there = os.stat(event.name, dir_fd=folder.fd, follow_symlinks=False)
+            same = (there.st_dev, there.st_ino) == (st.st_dev, st.st_ino)
+            return os.path.join(folder.path, os.fsdecode(event.name)) if same and folder.path else ""
+        except OSError:
+            return ""
+        finally:
+            os.close(folder.fd)
+
+    def _packed(self, found, pid: int) -> None:
+        """Un archivo o un volcado, por cómo empieza. Lo que no se deja leer no lo es para quien mira."""
+        try:
+            fd = os.open(f"/proc/self/fd/{found.fd}", os.O_RDONLY | os.O_NONBLOCK | os.O_CLOEXEC)
+        except OSError:
+            return
+        try:
+            collect.wrote(fd, pid, found.path)
+        finally:
+            os.close(fd)
+
+    def handle_writes(self, data: bytes) -> None:
+        """Lo que trajo el grupo de escrituras. Primero la ruta de todo, y con los discos ya cerrados, el juicio."""
+        written = []
+        with self.places.batch():
+            for event in fidpaths.parse(data, _EVENT, FANOTIFY_METADATA_VERSION):
+                if event.mask & FAN_Q_OVERFLOW:
+                    _state["overflow"] += 1
+                    _watch.update(since=None)   # se tiraron escrituras: ninguna raíz se da por quieta
+                elif event.file is not None:
+                    path = self._place(event)
+                    if not path:
+                        _state["unplaced"] = _state.get("unplaced", 0) + 1
+                        if path is not None:
+                            _watch.update(since=None)   # algo cambió y no se sabe dónde
+                    else:
+                        written.append((event.pid, path))
+        for pid, path in written:
+            try:
+                self._written(pid, path)
+            except Exception:  # noqa: BLE001 - un evento raro no para el vigía
+                _state["errors"] += 1
 
     def note(self, pid: int, path: str, proc=None) -> None:
         """Una escritura de una raíz de datos: a su ventana, y a juicio si cruzó el umbral (una vez)."""
@@ -2730,8 +2820,24 @@ class Watch:
                 pass
             except Exception:  # noqa: BLE001 - un evento raro no para el vigía
                 _state["errors"] += 1
-            if not any(fd == self.fd for fd, _ev in ready):
+            if all(fd == self.del_fd for fd, _ev in ready):
                 return
+        written = b""
+        if self.wr_fd >= 0:       # se lee antes que las aperturas de los cebos y se mira después: la que las precedió ya se sabe
+            try:
+                written = os.read(self.wr_fd, WRITES_READ)
+            except BlockingIOError:
+                pass
+            except OSError:
+                _state["errors"] += 1
+        try:
+            self._round_open()
+        finally:
+            if written and not _stop.is_set():
+                self.handle_writes(written)
+
+    def _round_open(self) -> None:
+        """Lo que trajo el grupo con descriptores: las aperturas de los cebos, y las escrituras de los discos sin identificador."""
         try:
             data, _emptied = fanfd.read(self.fd, events=fanfd.NOTICES)
         except BlockingIOError:
@@ -2759,8 +2865,9 @@ class Watch:
                 return
             poll = select.poll()
             poll.register(self.fd, select.POLLIN)
-            if self.del_fd >= 0:
-                poll.register(self.del_fd, select.POLLIN)
+            for fd in (self.del_fd, self.wr_fd):
+                if fd >= 0:
+                    poll.register(fd, select.POLLIN)
             self._marked_at = self._canary_at = time.monotonic()
             if self._canaries_moved():
                 self.mark_canaries(libc)
@@ -2782,11 +2889,25 @@ class Watch:
             _state["mode"] = "off" if _stop.is_set() else _state["mode"]
             fanfd.retire(self.fd)
             fanfd.release(self.fd)
-            if self.del_fd >= 0:
-                try:
-                    os.close(self.del_fd)
-                except OSError:
-                    pass
+            for fd in (self.del_fd, self.wr_fd):
+                if fd >= 0:
+                    try:
+                        os.close(fd)
+                    except OSError:
+                        pass
+
+
+def _by_fid(libc, also: int = 0) -> tuple[int, str]:
+    """Un grupo de avisos con identificador en vez de descriptor, y cuánto trae cada uno: el directorio y el nombre (y `also`), o
+    solo el identificador."""
+    for how, mode in ((FAN_REPORT_DIR_FID | FAN_REPORT_NAME | also, "dir_fid"), (FAN_REPORT_FID, "fid")):
+        try:
+            fd = libc.fanotify_init(FAN_CLASS_NOTIF | FAN_CLOEXEC | FAN_NONBLOCK | how, os.O_RDONLY | os.O_CLOEXEC)
+        except (OSError, AttributeError):
+            fd = -1
+        if fd >= 0:
+            return fd, mode
+    return -1, "unavailable"
 
 
 def start(wake=None, enforce=None, cfg: dict | None = None) -> str:
@@ -2811,17 +2932,12 @@ def start(wake=None, enforce=None, cfg: dict | None = None) -> str:
     if w.fd < 0:
         _state["mode"] = "unavailable"
         return "unavailable"
-    # 0.1.2 (H7): el grupo de borrados. Con el nombre de cada fichero (≥ 5.9) o solo el directorio (≥ 5.1); sin FID, no
-    for how, mode in ((FAN_REPORT_DIR_FID | FAN_REPORT_NAME, "dir_fid"), (FAN_REPORT_FID, "fid")):
-        try:
-            fd = libc.fanotify_init(FAN_CLASS_NOTIF | FAN_CLOEXEC | FAN_NONBLOCK | how, os.O_RDONLY | os.O_CLOEXEC)
-        except (OSError, AttributeError):
-            fd = -1
-        if fd >= 0:
-            w.del_fd, _state["delete_mode"] = fd, mode
-            break
-    else:
-        _state["delete_mode"] = "unavailable"
+    # los grupos de escrituras y de borrados. Con el nombre de cada fichero (≥ 5.9) o solo lo que lo identifica (≥ 5.1); antes,
+    # las escrituras van con descriptor y los borrados no se ven
+    w.wr_fd, _state["write_mode"] = _by_fid(libc, FAN_REPORT_FID)
+    w.del_fd, _state["delete_mode"] = _by_fid(libc)
+    if w.wr_fd < 0:
+        _state["write_mode"] = "fd"
     _stop.clear()
     _state.update(mode="on", fd=w.fd)
     _reader[0] = threading.Thread(target=w.run, args=(libc,), name="arx-ransomware", daemon=True)

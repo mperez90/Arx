@@ -607,15 +607,16 @@ class DestroyedFormat(Base):
 
         def by_handle(mfd, handle, flags):
             seen.append((os.path.samestat(os.fstat(mfd), os.stat(disk)), mfd))
-            return os.open(disk, os.O_RDONLY) if handle == b"si" else -1
+            return os.open(disk, os.O_RDONLY) if handle == b"si" * 4 else -1
         libc.open_by_handle_at = by_handle
-        w._handles = libc
+        w.places._lib = libc
+        w.places.watch([gone, disk])
         with mock.patch.object(ransomware, "watch_mounts", lambda roots: [gone, disk]), \
                 mock.patch.object(ransomware.os, "readlink", lambda p: "/srv/d"), \
                 mock.patch.dict(ransomware._state):
             before = sorted(os.listdir("/dev/fd"))
             w.mark_deletes(libc)
-            self.assertEqual([w.dir_path(b"fsid.uno" + h) for h in (b"si", b"no")], ["/srv/d", None])
+            self.assertEqual([w.dir_path(b"fsid.uno" + h) for h in (b"si" * 4, b"no" * 4)], ["/srv/d", None])
             self.assertEqual(sorted(os.listdir("/dev/fd")), before)
         self.assertEqual([same for same, _fd in seen], [True, True])
 
