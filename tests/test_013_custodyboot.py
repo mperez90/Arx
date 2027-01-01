@@ -447,10 +447,10 @@ class TheGateKeepsTheList(unittest.TestCase):
         self.c._boot_names()
         self.assertIsNone(self.c._book.told)
 
-    def first(self, units):
-        with mock.patch.object(boot, "ran_before", lambda: units):
+    def first(self, units, unsure=()):
+        with mock.patch.object(boot, "ran_before", lambda: (units, list(unsure))), \
+                mock.patch.object(custody.threading, "Thread", Now):
             self.c._look_first()
-            self.c._first.join(5)
         self.c._first = None
 
     def test_what_ran_before_is_said_once(self):
@@ -460,6 +460,16 @@ class TheGateKeepsTheList(unittest.TestCase):
         self.first(["copia.service", "raro.service"])
         self.first(["raro.service"])
         self.assertEqual(self.notes, [("first", {"units": ["raro.service"]})])
+
+    def test_what_could_not_be_checked_is_looked_at_later(self):
+        self.c._first_due, self.c._first_wait, self.c._first_said = 0.0, custody.FIRST_AGAIN_S, False
+        self.first(["raro.service"], ["ssh.service"])
+        self.assertEqual(self.notes, [("first", {"units": ["raro.service"]})])
+        self.assertGreater(self.c._first_due, time.monotonic())
+        self.c._first_due = 0.0
+        self.first(["raro.service"])
+        self.assertEqual(len(self.notes), 1)
+        self.assertEqual(self.c._first_due, 0.0)              # everything is known: nothing else to ask
 
     def test_if_systemd_does_not_answer_it_is_asked_again(self):
         clock, waits, said = [1000.0], [], []
@@ -477,7 +487,7 @@ class TheGateKeepsTheList(unittest.TestCase):
             for _ in range(12):
                 c.tick()
                 waits.append(c._first_due - clock[0])
-                said.append(err.getvalue().count("systemd"))
+                said.append(err.getvalue().count("▸ custod"))
                 clock[0] = c._first_due - 1
                 c.tick()                                      # not yet
                 clock[0] = c._first_due
@@ -587,7 +597,9 @@ class WhatRanBefore(unittest.TestCase):
         with mock.patch.object(sdbus, "_session", self.pid1.session), \
                 mock.patch.object(pkgdb, "owners", owners or (lambda paths, once=False: dict.fromkeys(paths))), \
                 mock.patch.object(earlyunits, "RETRY_WAITS", ()):
-            return boot.ran_before()
+            got = boot.ran_before()
+        self.unsure = got and got[1]
+        return got and got[0]
 
     def test_only_what_began_before_the_closing(self):
         self.assertEqual(self.look({"antes.service": unit(50), "despues.service": unit(150), "nunca.service": unit(0),

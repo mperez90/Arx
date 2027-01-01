@@ -291,7 +291,7 @@ def _packaged(path: str, seen: _Seen) -> bool | None:
 
 
 def _as_installed(real: str, pkg: str | None) -> bool | None:
-    from arx.modules import pkgdb, provenance
+    from arx.modules import pkgdb, pkgseal, provenance
     if not pkg:
         return False
     try:
@@ -299,6 +299,8 @@ def _as_installed(real: str, pkg: str | None) -> bool | None:
             from arx.modules import rpmtrust
             return rpmtrust.intact(real, pkg, provenance._variants)
         want = provenance.expected_digests(real, pkg)
+        if not want and pkgseal.judge()[1] == "tampered":     # with that seal no package can be judged: not known yet
+            return None
     except (pkgdb.NoAnswer, OSError) as e:
         vitals.swallowed("earlyunits._as_installed", e)
         return None

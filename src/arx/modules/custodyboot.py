@@ -237,10 +237,11 @@ ASK_UNITS = 250                                               # in each question
 EARLY_TARGETS = {"sysinit.target", "local-fs.target", "local-fs-pre.target", "swap.target", "cryptsetup.target"}
 
 
-def ran_before() -> list[str] | None:
-    """The units that began before what is in custody was closed at this start of the server, and that are not of the system,
-    of a package or of Arx. Nothing to say when it was not closed by its unit on the way to sysinit.target. None: systemd
-    does not answer. Without running anything, since it is the gate who asks."""
+def ran_before() -> tuple[list[str], list[str]] | None:
+    """(The units that began before what is in custody was closed at this start of the server, and that are not of the system,
+    of a package or of Arx; those of which that could not be found out now). Nothing to say when it was not closed by its
+    unit on the way to sysinit.target. None: systemd does not answer. Without running anything, since it is the gate who
+    asks."""
     from arx import sdbus
     from arx.modules import earlyunits, tpmlock
 
@@ -258,7 +259,7 @@ def ran_before() -> list[str] | None:
         return None
     (closed, stopped), (ready, _never) = times
     if not closed or stopped or not ready or closed > ready:
-        return []                             # it did not close, or later, or this is not its first time
+        return [], []                         # it did not close, or later, or this is not its first time
     units = sdbus.list_units(RUNS)
     if units is None:
         return None
@@ -285,9 +286,9 @@ def ran_before() -> list[str] | None:
         if UNIT not in waits and (u in before or early and "sysinit.target" not in waits):
             seen.add(u)
     if not seen:
-        return []
+        return [], []
     known, unsure = earlyunits.look(seen)
-    return sorted(seen - known - unsure)
+    return sorted(seen - known - unsure), sorted(unsure)
 
 
 def run_unit() -> int:

@@ -10,7 +10,7 @@ os.environ["ARX_LANG"] = "es"
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
 from arx import sdbus  # noqa: E402
-from arx.modules import earlyunits, pkgdb, provenance, service  # noqa: E402
+from arx.modules import earlyunits, pkgdb, pkgseal, provenance, service  # noqa: E402
 
 LIB = "/usr/lib/systemd/system/"
 GEN = "/run/systemd/generator/"
@@ -318,9 +318,17 @@ class AsThePackageInstalledIt(unittest.TestCase):
             for pkg, want, answer in (("pkg", good, True), ("pkg", {("md5", "0" * 32)}, False),
                                       ("pkg", None, False), (None, good, False), ("pkg", silent, None)):
                 with self.subTest(want=want, answer=answer), mock.patch.object(pkgdb, "backend", lambda: "dpkg"), \
+                        mock.patch.object(pkgseal, "judge", lambda: ({}, "ok")), \
                         mock.patch.object(provenance, "expected_digests",
                                           want if callable(want) else lambda p, k, w=want: w):
                     self.assertIs(earlyunits._as_installed(path, pkg), answer)
+
+    def test_with_a_seal_that_cannot_be_judged_it_is_not_known(self):
+        with mock.patch.object(pkgdb, "backend", lambda: "dpkg"), \
+                mock.patch.object(provenance, "expected_digests", lambda p, k: None):
+            for seal, answer in (("tampered", None), ("ok", False), ("fresh", False)):
+                with self.subTest(seal=seal), mock.patch.object(pkgseal, "judge", lambda s=seal: ({}, s)):
+                    self.assertIs(earlyunits._as_installed("/usr/lib/systemd/system/x.service", "pkg"), answer)
 
     def test_a_pipe_in_its_place_does_not_stop_the_gate(self):
         with tempfile.TemporaryDirectory() as d:

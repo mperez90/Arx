@@ -15762,6 +15762,9 @@ class Keeper:
             exp[digest] = time.monotonic()
             while len(exp) > EXPECT_MAX:
                 exp.pop(next(iter(exp)))
+            if key == "pkgseal":
+                from arx.modules import pkgseal
+                pkgseal.coming(digest, EXPECT_S)
             return {"ok": True}
         w = self.watch.setdefault(key, {"sig": None, "since": 0.0, "told": None})
         if key == "accounts":

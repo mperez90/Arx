@@ -84,6 +84,7 @@ _lock = threading.Lock()
 _run_lock = threading.Lock()
 _last = [0.0, None]          # (cuándo, generación)
 _mem: dict = {"sig": None, "store": None, "sha": None}
+_coming: dict[str, float] = {}      # en el gate: {huella que el guardián va a escribir: hasta cuándo vale (monotonic)}
 _vouched: dict = {"sha256": None}   # en el gate: la huella del pkgseal.json que adoptó del guardián (vouch)
 _used_debs: set = set()
 _anchor_mem: dict = {"key": None, "certs": ()}
@@ -107,7 +108,7 @@ def load() -> dict:
     with _lock:
         if _mem["sig"] == sig and _mem["store"] is not None:
             return _mem["store"]
-        vouched = _vouched["sha256"] is not None
+        vouched = _vouched["sha256"] is not None or bool(_coming)
     got = _load_printed(p) if vouched else None
     if got is not None:
         with _lock:
@@ -148,8 +149,28 @@ def vouch(sha256: str | None) -> None:
     ok = isinstance(sha256, str) and re.fullmatch(r"[0-9a-f]{64}", sha256) is not None
     with _lock:
         _vouched["sha256"] = sha256 if ok else None
+        if not ok:
+            _coming.clear()
+        elif sha256 in _coming:              # esa ya está, y las que se anunciaron antes que ella ya no vienen
+            for h in list(_coming)[:list(_coming).index(sha256) + 1]:
+                del _coming[h]
         _mem.update(sig=None, store=None, sha=None)
         _bind.update(key=None)
+
+
+def coming(sha256: str, for_s: float) -> None:
+    """En el gate: la huella del pkgseal.json que el guardián va a escribir. Vale desde que el fichero tiene esos bytes,
+    sin esperar a que el gate lo adopte (vouch): entre lo uno y lo otro no es un sello reescrito."""
+    with _lock:
+        _coming.pop(sha256, None)
+        _coming[sha256] = time.monotonic() + for_s
+        while len(_coming) > COMING_MAX:
+            del _coming[next(iter(_coming))]
+
+
+def _told(sha256: str | None) -> bool:
+    """¿Esos bytes son los que el gate adoptó, o los que el guardián acaba de anunciar? Con `_lock`."""
+    return sha256 is not None and (sha256 == _vouched["sha256"] or time.monotonic() < _coming.get(sha256, 0.0))
 
 
 def root_of(store: dict) -> str:
@@ -311,7 +332,7 @@ def bound(store: dict | None = None) -> str:
     if store is None:
         return judge()[1]
     with _lock:
-        if store and store is _mem["store"] and _vouched["sha256"] is not None and _mem.get("sha") == _vouched["sha256"]:
+        if store and store is _mem["store"] and _told(_mem.get("sha")):
             return "ok"   # en el gate: los bytes que el guardián anunció al escribirlos (vouch)
     seal = last_seal()
     key = (store.get("root"), bool(store), json.dumps(seal, sort_keys=True))
@@ -337,6 +358,7 @@ def bound(store: dict | None = None) -> str:
     return value
 
 
+COMING_MAX = 8                  # anuncios de pkgseal.json sin adoptar que el gate recuerda a la vez
 LOOK_AGAIN_S = 60.0             # con el mismo fichero sin atar, el registro no se relee más a menudo que esto
 _look: dict = {"key": None, "at": 0.0}
 

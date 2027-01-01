@@ -801,16 +801,20 @@ class Desk:
                 if got is None:                       # systemd did not answer: a later turn asks again
                     self._ask_later()
                     return
+                foreign, unsure = got
                 with self.lock:
                     st = self.st()
                     told = [u for u in st.get("first") or [] if isinstance(u, str)]
                     readers = {r["unit"] for r in st.get("readers") or []}
-                    new = [u for u in got if u not in told and u not in readers]
-                    if not new or not self.active():
-                        return
-                    st["first"] = (told + new)[-FIRST_MAX:]
-                    self._save()
-                self._note("first", units=new[:24])
+                    new = [u for u in foreign if u not in told and u not in readers]
+                    new = new if self.active() else []
+                    if new:
+                        st["first"] = (told + new)[-FIRST_MAX:]
+                        self._save()
+                if new:
+                    self._note("first", units=new[:24])
+                if unsure:                            # what could not be checked now is not taken as good nor as foreign
+                    self._ask_later()
             except Exception as e:  # noqa: BLE001 - what is closed does not depend on this
                 vitals.swallowed("custody.first", e)
         self._first = threading.Thread(target=look, name="arx-custody-first", daemon=True)
@@ -820,14 +824,14 @@ class Desk:
             self._first = None
 
     def _ask_later(self) -> None:
-        """systemd did not say what began before the closing: it is asked less and less often, and that is said once."""
+        """What began before the closing is not known, or not whose it is: it is asked less and less often, and that is said once."""
         wait = self._first_wait
         self._first_due, self._first_wait = time.monotonic() + wait, min(FIRST_SLOW_S, wait * 2)
         if wait >= FIRST_SLOW_S and not self._first_said:
             self._first_said = True
             with contextlib.suppress(OSError):        # nobody reads it: it is asked again all the same
-                print(tr("▸ custody: systemd does not say which units began before what is in custody was closed at "
-                         "this start; it is asked again every hour"), file=sys.stderr, flush=True)
+                print(tr("▸ custody: it could not be found out which units began before what is in custody was closed "
+                         "at this start; it is asked again every hour"), file=sys.stderr, flush=True)
         self._first = None                            # the last thing: from here on another turn can start
 
     def _away(self) -> dict:

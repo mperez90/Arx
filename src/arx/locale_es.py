@@ -19480,8 +19480,8 @@ ES = {
         "la carpeta temporal de la sala no se puede abrir",
     "▸ custody: not closed before the services start ({e}); the gate closes it when it arrives":
         "▸ custodia: no se ha cerrado antes de que arranquen los servicios ({e}); la cierra el gate al llegar",
-    "▸ custody: systemd does not say which units began before what is in custody was closed at this start; it is asked again every hour":
-        "▸ custodia: systemd no dice qué unidades empezaron en este arranque antes de que se cerrara lo que está en custodia; se le vuelve a preguntar cada hora",
+    "▸ custody: it could not be found out which units began before what is in custody was closed at this start; it is asked again every hour":
+        "▸ custodia: falta saber qué unidades empezaron en este arranque antes de que se cerrara lo que está en custodia; se vuelve a preguntar cada hora",
     "{p} is not mounted yet":
         "{p} aún no está montada",
     "at the start of the server these units run before the services, and what is in custody may not be closed yet for them: {units}. They are not of the system or of a package. Look at what they do; to have it closed first, add After={ours} to them":

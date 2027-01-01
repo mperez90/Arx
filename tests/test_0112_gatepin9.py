@@ -13,6 +13,7 @@ os.environ["ARX_LANG"] = "es"
 import contextlib  # noqa: E402
 import io  # noqa: E402
 import sys  # noqa: E402
+import time  # noqa: E402
 import types  # noqa: E402
 import unittest  # noqa: E402
 from unittest import mock  # noqa: E402
@@ -1501,7 +1502,7 @@ class TheGateJudgesWithWhatTheGuardianSealed(_Gate):
         self.start()
         accounts._forget_gate()
         for d, v in ((pkgseal._vouched, {"sha256": None}), (pkgseal._mem, {"sig": None, "store": None, "sha": None}),
-                     (pkgseal._bind, {"key": None, "value": None})):
+                     (pkgseal._bind, {"key": None, "value": None}), (pkgseal._coming, {})):
             p = mock.patch.dict(d, v)
             p.start()
             self.addCleanup(p.stop)
@@ -1545,7 +1546,38 @@ class TheGateJudgesWithWhatTheGuardianSealed(_Gate):
 
     def test_the_log_alone_does_not_know_that_seal(self):
         with mock.patch.object(self.k, "_service_file_adopted", lambda key, cur: None):
+            self.guardian_writes(19, _announce_intent=lambda *a, **k: None)
+        self.assertEqual(pkgseal.bound(), "tampered")
+
+    def test_what_the_guardian_announced_is_good_before_it_is_adopted(self):
+        """Del anuncio a la adopción: los bytes viejos y los anunciados valen, y otros no."""
+        self.guardian_writes(18)
+        seen = []
+        real = pkgseal._announce_intent
+
+        def announced(*a, **k):
+            real(*a, **k)
+            seen.append(pkgseal.bound())
+        with mock.patch.object(self.k, "_service_file_adopted", lambda key, cur: None):
+            self.guardian_writes(19, _announce_intent=announced)
+            self.assertEqual((seen, pkgseal.bound()), (["ok"], "ok"))
+            self.assertIs(pkgseal.judge()[1], "ok")
+            config.write_json(config.state_dir() / pkgseal.STATE, self.store(20))
+            self.assertEqual(pkgseal.bound(), "tampered")
+
+    def test_an_announcement_is_not_good_for_ever(self):
+        with mock.patch.object(self.k, "_service_file_adopted", lambda key, cur: None):
             self.guardian_writes(19)
+        late = time.monotonic() + selfprotect.EXPECT_S + 1
+        with mock.patch.object(pkgseal.time, "monotonic", lambda: late):
+            self.assertEqual(pkgseal.bound(), "tampered")
+
+    def test_once_adopted_the_earlier_ones_are_not_expected(self):
+        with mock.patch.object(self.k, "_service_file_adopted", lambda key, cur: None):
+            self.guardian_writes(18)
+        self.guardian_writes(19)
+        self.assertEqual(pkgseal._coming, {})
+        config.write_json(config.state_dir() / pkgseal.STATE, self.store(18))
         self.assertEqual(pkgseal.bound(), "tampered")
 
     def test_what_another_process_writes_after_it_is_not(self):
