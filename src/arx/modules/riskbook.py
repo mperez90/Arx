@@ -361,11 +361,16 @@ def _put(d: dict, subject: str, t: int, cls: str, kind: str, sev, fp: str, refs=
             s.update(t=min(s["t"], t), l=max(s["l"], t), s=max(s["s"], sev), r=_refs(list(dict.fromkeys(kept + refs))))
             return stronger
     same = [s for s in steps if s["c"] == cls and s["t"] // 86400 == t // 86400]
-    if len(same) >= DAY_MAX and sev <= max(s["s"] for s in same):
+    full = sum(s["c"] == cls for s in steps) >= CLASS_MAX
+    if same and (full or len(same) >= DAY_MAX) and sev <= max(s["s"] for s in same):
         same[-1]["n"] += 1
         same[-1]["r"] = _refs(list(dict.fromkeys(same[-1]["r"] + refs)))
         return False
-    steps.append({"t": t, "l": t, "c": cls, "k": kind, "s": sev, "h": fp, "n": 1, "r": refs})
+    one = {"t": t, "l": t, "c": cls, "k": kind, "s": sev, "h": fp, "n": 1, "r": refs}
+    if full or len(steps) >= STEPS_MAX:   # with no room, only what takes the place of something lighter is new
+        if not any(s is one for s in _keep_steps([*steps, one], max(t, *(s["l"] for s in steps)))):
+            return False
+    steps.append(one)
     return True
 
 

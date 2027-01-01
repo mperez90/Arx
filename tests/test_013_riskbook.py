@@ -231,6 +231,31 @@ class Size(Book):
         self.assertEqual(riskbook._mem["book"]["subjects"], {})
 
 
+    def test_many_signals_of_one_day_are_not_one_new_step_per_sweep(self):
+        self.put(step("user:bob", 0, "exec", 2), *(step("user:bob", 6, "exec", 4, n) for n in (1, 2)))
+        many = [step("user:bob", 3 + i / 1000, "exec", 4, 10 + i) for i in range(60)]
+        said = []
+        with mock.patch.object(response, "record", said.append):
+            for start in range(3):
+                for sweep in range(20):
+                    riskbook.add(many, self.at(6) + timedelta(seconds=30 * sweep))
+                riskbook.reset()           # the service starts again: what it had seen is not new either
+        self.assertLessEqual(len(said), riskbook.DAY_MAX)
+
+    def test_with_every_class_full_only_what_weighs_more_comes_in(self):
+        classes = sorted(riskbook.CLASSES)
+        said = []
+        with mock.patch.object(response, "record", said.append):
+            for day in range(1, 5):
+                riskbook.add([step("user:bob", day, c, 3, day) for c in classes], self.at(day))
+            before = len(said)
+            old = [step("user:bob", day, c, 3, day) for day in range(1, 5) for c in classes]
+            for sweep in range(10):
+                riskbook.add(old, self.at(4) + timedelta(seconds=30 * sweep))
+            self.assertEqual(len(said), before)
+            riskbook.add([step("user:bob", 5, classes[0], 3, 77)], self.at(5))
+            self.assertEqual(len(said), before + 1)
+
     def test_what_did_not_fit_is_not_a_new_step_at_every_sweep(self):
         self.put(*(step("user:bob", i, "exec", 3) for i in range(1, 6)))
         said = []
@@ -238,9 +263,9 @@ class Size(Book):
             old = step("user:bob", 2, "exec", 2, 9)
             for sweep in range(3):
                 riskbook.add([old], self.at(5) + timedelta(minutes=11 * sweep))
-            self.assertEqual(len(said), 1)
+            self.assertEqual(said, [])
             riskbook.add([{**old, "sev": 4}], self.at(5.1))   # but it is, when it comes back more serious
-            self.assertEqual(len(said), 2)
+            self.assertEqual(len(said), 1)
         self.assertEqual(max(s["s"] for s in riskbook._mem["book"]["subjects"]["user:bob"]), 4)
 
 
