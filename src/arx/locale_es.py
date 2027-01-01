@@ -12115,6 +12115,8 @@ ES = {
         '  ⚠ ninguna llave nueva se pudo sellar: los cebos se rotaron con la llave que tenían',
     "arx: the guard's answer could not be opened":
         'arx: la respuesta del guardián no se pudo abrir',
+    'arx: the guard has not taken the new configuration yet; it puts the baits right at its next pass':
+        'arx: el guardián aún no ha tomado la configuración nueva; pondrá los cebos como toca en su próxima pasada',
     'arx: the request to the guard was lost':
         'arx: la petición al guardián se perdió',
     'arx: the guard took the request but did not answer in time':

@@ -512,6 +512,9 @@ def fired() -> int:
 
 def serve_op(op: str, args: dict) -> tuple[int, list[str]]:
     """Lo que el guardián hace por la CLI (canaryops.serve)."""
+    if op == "baits":
+        from arx.modules import ransomcanary
+        return ransomcanary.serve_op(bool(args.get("on")))
     locs = [str(x) for x in args.get("locations") or [] if isinstance(x, str)][:256]
     zone = args.get("zone") if isinstance(args.get("zone"), str) else None
     return run_op(op, locs, bool(args.get("new_key")), persist=False, zone=zone)

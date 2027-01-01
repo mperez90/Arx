@@ -10,6 +10,7 @@ import json  # noqa: E402
 import shutil  # noqa: E402
 import sys  # noqa: E402
 import tempfile  # noqa: E402
+import threading  # noqa: E402
 import unittest  # noqa: E402
 import zipfile  # noqa: E402
 from unittest import mock  # noqa: E402
@@ -240,6 +241,65 @@ class Placement(Base):
         done = self.pass_()
         self.assertEqual((done["placed"], done["kept"]), (0, 2))
         self.assertEqual({c["path"]: c["ino"] for c in ransomcanary.load()}, before)
+
+    def test_from_the_command_line_the_guard_does_the_pass(self):
+        from arx.modules import canaryops
+        self.dirs({"a": 5})
+        asked = []
+        with mock.patch.dict(canaryops._cli, {"on": True}), mock.patch.object(canaryops, "_guardian_alive", lambda: True), \
+                mock.patch.object(canaryops, "request", lambda op, args: asked.append((op, args)) or (0, ["done"])), \
+                mock.patch.object(ransomcanary, "place", side_effect=AssertionError("here")), \
+                mock.patch.object(ransomcanary, "remove_all", side_effect=AssertionError("here")), \
+                mock.patch("sys.stdout", io.StringIO()) as out:
+            self.assertEqual(ransomcanary.run_cli("place"), 0)
+            self.assertTrue(ransomcanary.settings()["enabled"])
+            self.assertEqual(ransomcanary.run_cli("remove"), 0)
+            self.assertFalse(ransomcanary.settings()["enabled"])
+        self.assertEqual(asked, [("baits", {"on": True}), ("baits", {"on": False})])
+        self.assertEqual(out.getvalue(), "done\ndone\n")
+
+    def test_the_guard_only_does_what_its_configuration_says(self):
+        from arx.modules import canaries
+        self.dirs({"a": 5})
+        self.pass_()
+        bait = ransomcanary.load()[0]["path"]
+        ransomcanary.set_enabled(True)
+        with mock.patch.object(ransomcanary, "TAKEN_WAIT_S", 0.3), \
+                mock.patch.object(ransomcanary, "roots", lambda *_a: [self.data]):
+            self.assertEqual(canaries.serve_op("baits", {"on": False})[0], 1)
+            self.assertTrue(os.path.exists(bait))
+            ransomcanary.set_enabled(False)
+            self.assertEqual(canaries.serve_op("baits", {"on": True})[0], 1)
+            self.assertEqual(canaries.serve_op("baits", {"on": False})[0], 0)
+        self.assertFalse(os.path.exists(bait))
+        self.assertEqual(ransomcanary.load(), [])
+
+    def test_removing_during_a_pass_leaves_nothing_behind(self):
+        self.dirs({"a": 5, "b": 4})
+        inside, go = threading.Event(), threading.Event()
+
+        def rest():
+            inside.set()
+            go.wait(5)
+        one = threading.Thread(target=lambda: ransomcanary.place([self.data], rest=rest))
+        one.start()
+        self.assertTrue(inside.wait(5))
+        two = threading.Thread(target=ransomcanary.remove_all)
+        two.start()
+        two.join(0.3)
+        go.set()
+        one.join(10)
+        two.join(10)
+        left = [n for _d, _s, names in os.walk(self.data) for n in names if n.startswith(".!")]
+        self.assertEqual((left, ransomcanary.load()), ([], []))
+
+    def test_a_pass_someone_waits_for_does_not_rest(self):
+        rest = ransomcanary.sparing()
+        with mock.patch.object(ransomcanary.time, "sleep") as slept, \
+                mock.patch.object(ransomcanary.time, "thread_time", side_effect=[1.0, 1.5, 2.0]):
+            with mock.patch.object(ransomcanary, "_asked", [1]):
+                rest()
+            self.assertFalse(slept.called)
 
     def test_a_renamed_folder_keeps_the_same_bait(self):
         self.dirs({"a": 5})

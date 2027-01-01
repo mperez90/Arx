@@ -2004,7 +2004,7 @@ def _canaries_start(cfg: dict | None) -> None:
                 tops = ransomcanary.roots(c)
                 mounts.changed(tops)   # lo que se monte desde aquí pide otra pasada
                 if ransomcanary.settings(c)["enabled"]:
-                    done = ransomcanary.place(tops, c, rest=ransomcanary.sparing())
+                    done = ransomcanary.place(tops, rest=ransomcanary.sparing())   # la configuración, al tocarle
                     _canary_last.update(done)
                 elif ransomcanary.load():   # apagados con un disco fuera: se retiran cuando vuelve
                     ransomcanary.remove_all()

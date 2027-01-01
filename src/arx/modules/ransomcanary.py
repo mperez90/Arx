@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import contextlib
 import errno
+import functools
 import hashlib
 import io
 import os
@@ -41,6 +42,8 @@ EXTS = (".xlsx", ".docx", ".pdf")
 
 PLACE_SHARE = 0.15        # de un núcleo, como mucho, para el hilo que coloca los cebos
 PLACE_REST_MAX_S = 2.0    # y ningún descanso más largo: colocarlos no se eterniza en una máquina lenta
+PASS_WAIT_S = 600.0       # lo que se espera a que acabe la pasada en marcha
+TAKEN_WAIT_S = 60.0       # y el guardián, a que entre en vigor la configuración que acaba de guardar la CLI
 BAIT_MODE = 0o644   # solo su dueño puede abrirlo para escribir (y root): lo que cifra sus ficheros
 
 def _path():
@@ -283,12 +286,26 @@ def sparing(share: float = PLACE_SHARE):
 
     def rest():
         spent = time.thread_time() - last[0]
-        if spent >= 0.005:   # menos no merece una llamada a dormir: se junta con lo siguiente
+        if spent >= 0.005 and not _asked[0]:   # con alguien esperando a esta pasada, sin descansos
+            # menos no merece una llamada a dormir: se junta con lo siguiente
             time.sleep(min(spent * (1 / share - 1), PLACE_REST_MAX_S))
             last[0] = time.thread_time()
     return rest
 
 
+_asked = [0]   # quien espera a que acabe la pasada en marcha
+
+
+def _one_pass(fn):
+    """Una pasada cada vez, también entre procesos: cada una lee la lista al empezar y la guarda al acabar."""
+    @functools.wraps(fn)
+    def run(*a, **k):
+        with config.locked("ransom-baits", timeout=PASS_WAIT_S, soft=True):
+            return fn(*a, **k)
+    return run
+
+
+@_one_pass
 def place(roots: list[str], cfg: dict | None = None, now: float | None = None, rest=None) -> dict:
     """Pone los cebos que falten (y repone los que alguien tocó o borró). Devuelve el recuento. `rest` (sparing) se
     llama tras cada directorio y durante la búsqueda del nombre."""
@@ -652,6 +669,7 @@ def _remove_one(c: dict) -> bool:
         os.close(dfd)
 
 
+@_one_pass
 def remove_all() -> int:
     """Retira los que están. Los de un disco que no está montado siguen apuntados: se retiran cuando vuelva."""
     n, left = 0, []
@@ -707,25 +725,50 @@ def set_enabled(on: bool) -> None:
     config.save_config(cfg)
 
 
+def run_op(on: bool) -> tuple[int, list[str]]:
+    """Ponerlos o quitarlos ahora: (código, líneas para quien lo pidió)."""
+    from arx.i18n import tr
+    if on:
+        done = place(roots())
+        return 0, [tr("✓ Ransomware baits: {total} in your data folders ({placed} new), {first} first in their folder.",
+                      total=done.get("total", 0), placed=done["placed"], first=done["first"])]
+    lines = [tr("✓ {n} ransomware bait file(s) removed from your data folders.", n=remove_all())]
+    if left := len(load()):
+        lines.append(tr("  {n} more in a disk or folder that is not here now: Arx removes them when it comes back.",
+                        n=left))
+    return 0, [*lines, tr("  They will not be planted again until:  arx canaries baits place")]
+
+
+def serve_op(on: bool) -> tuple[int, list[str]]:
+    """El guardián, por la CLI: la pasada que pide la configuración en vigor. La petición no decide nada: si la
+    configuración dice otra cosa, no se hace."""
+    from arx.i18n import tr
+    end = time.monotonic() + TAKEN_WAIT_S
+    while settings()["enabled"] != on:
+        if time.monotonic() > end:
+            return 1, [tr("arx: the guard has not taken the new configuration yet; it puts the baits right at its next "
+                          "pass")]
+        time.sleep(0.2)
+    _asked[0] += 1
+    try:
+        return run_op(on)
+    finally:
+        _asked[0] -= 1
+
+
 def run_cli(action: str | None) -> int:
     """list (por defecto) · place: ponerlos ya (y que sigan) · remove: quitarlos y no volver a ponerlos (la palabra la
     pide quien llama)."""
     from arx.i18n import tr
     from arx.redact import printable
-    if action == "place":
-        set_enabled(True)
-        done = place(roots())
-        print(tr("✓ Ransomware baits: {total} in your data folders ({placed} new), {first} first in their folder.",
-                 total=done.get("total", 0), placed=done["placed"], first=done["first"]))
-        return 0
-    if action == "remove":
-        set_enabled(False)
-        n = remove_all()
-        print(tr("✓ {n} ransomware bait file(s) removed from your data folders.", n=n))
-        if left := len(load()):
-            print(tr("  {n} more in a disk or folder that is not here now: Arx removes them when it comes back.", n=left))
-        print(tr("  They will not be planted again until:  arx canaries baits place"))
-        return 0
+    if action in ("place", "remove"):
+        from arx.modules import canaryops
+        on = action == "place"
+        set_enabled(on)
+        rc, lines = canaryops.run("baits", {"on": on}, lambda: run_op(on))
+        for line in lines:
+            print(line)
+        return rc
     items = load()
     s = summary()
     if not items:
