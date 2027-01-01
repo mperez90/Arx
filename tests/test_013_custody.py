@@ -419,8 +419,10 @@ class PonerMientrasSeMira(Base):
         self.ok(self.add())
         self.desk.leave(True)
         log = list(self.book.log)
-        self.desk._apply()
-        self.assertEqual(self.book.log, log)
+        with self.assertRaises(custody.Leaving):
+            self.desk._apply()
+        self.assertFalse(self.desk._arm())
+        self.assertEqual((self.book.log, self.k.said("unarmed")), (log, []))
 
     def test_this_process_is_the_gate(self):
         self.ok(self.add())
@@ -650,6 +652,47 @@ class CambioTerminado(Base):
         for who in ("cus", "cid"):
             self.ok(self.sign(who, rid))
         self.assertEqual(seen[-1:], ["done"])
+
+
+class ElGateSeVaAMedias(Base):
+    """The gate leaves in the middle of a change: the next one finishes it or lets it go."""
+
+    def next_gate(self):
+        self.desk._left = True
+        self.desk = self.new_desk()
+        self.desk.start()
+
+    def test_what_was_signed_is_done_by_the_next_gate(self):
+        self.ok(self.add())
+        rid = self.ok(self.remove())["id"]
+        self.ok(self.sign("cus", rid))
+        real = self.desk._end_rooms
+
+        def leaves(root):
+            real(root)
+            self.desk._left = True
+        with mock.patch.object(self.desk, "_end_rooms", leaves):
+            self.ok(self.sign("cid", rid))
+        self.assertEqual(self.desk._req(rid)["state"], "approved")
+        self.assertEqual(([r["path"] for r in self.desk.roots()], self.k.said("remove")), ([self.path], []))
+        self.next_gate()
+        self.desk.round()
+        self.assertEqual((self.desk._req(rid)["state"], self.desk.roots(), self.book.roots), ("done", [], []))
+        self.assertEqual(len(self.k.said("remove")), 1)
+
+    def test_an_add_that_did_not_finish_is_refused_and_let_go(self):
+        for step in ("_copies", "_away", "holders"):      # before closing it, once closed, and when it is taken back
+            with self.subTest(step):
+                of = self.book if step == "holders" else self.desk
+                real = getattr(of, step)
+
+                def leaves(*a, _real=real, _step=step, **k):
+                    self.desk._left = True
+                    return [Holder(55, "vim", 1001)] if _step == "holders" else _real(*a, **k)
+                with mock.patch.object(of, step, leaves):
+                    self.no(self.add(), "held" if step == "holders" else "kernel")
+                self.next_gate()
+                self.assertEqual((self.desk.roots(), self.book.roots, self.k.said("add")), ([], [], []))
 
 
 class Apagar(Base):

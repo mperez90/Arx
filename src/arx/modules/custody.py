@@ -85,6 +85,10 @@ class No(Exception):
         self.why, self.more = why, more
 
 
+class Leaving(OSError):
+    """This gate is going: what is closed is the next one's, which does what is left to do."""
+
+
 # ── what is signed and asked for ─────────────────────────────────────────────
 def canonical(x) -> bytes:
     return json.dumps(x, sort_keys=True, separators=(",", ":")).encode()
@@ -700,15 +704,15 @@ class Desk:
             self._left_out.add(p)
             self._note("left_out", program=p[:300])
 
-    def _apply(self) -> None:
-        """What the kernel keeps closed becomes what the record says."""
+    def _apply(self, without: int | None = None) -> None:
+        """What the kernel keeps closed becomes what the record says, but for `without`."""
         book = self.book()
         if book is None:
             raise OSError(tr("this Arx does not have the kernel part of custody"))
-        roots = [_root_of(r) for r in self.roots()]
+        roots = [_root_of(r) for r in self.roots() if r["id"] != without]
         with self._going:
-            if self._left:                        # it is the next gate's now
-                return
+            if self._left:
+                raise Leaving(tr("Arx's gate is restarting; repeat it in a moment"))
             if roots:
                 book.set_roots(roots)
             else:
@@ -905,6 +909,8 @@ class Desk:
                     self._boot_names()
                 self._apply()
                 self._readers()
+        except Leaving:
+            return False
         except (OSError, ValueError) as e:
             why = getattr(e, "why", None) or str(e)
         if why is not None:
@@ -1274,10 +1280,14 @@ class Desk:
                 if held:
                     raise No("held", holders=[[h.pid, str(h.comm)[:32], h.uid] for h in held[:20]], n=len(held))
                 self._no_mounts(path)             # what was mounted before it was closed, and after looking
+            except Leaving:                       # it stays marked as new: the next gate lets it go
+                raise
             except BaseException:
                 self._forget_root(rid)
                 raise
-            with self.lock:
+            with self.lock, self._going:
+                if self._left:                    # still marked as new: the next gate lets it go
+                    raise Leaving(tr("Arx's gate is restarting; repeat it in a moment"))
                 self._root(rid).pop("new", None)
                 self._save()
         finally:
@@ -1304,16 +1314,28 @@ class Desk:
             raise No("mount", path=at)
 
     def _forget_root(self, rid: int) -> None:
+        """An `add` taken back. The kernel first: until it lets go of it, the record has it, marked as new."""
+        said = None
+        try:
+            self._apply(without=rid)
+        except Leaving:                           # the next gate lets it go
+            return
+        except (OSError, ValueError) as e:        # the round tries again
+            said = str(getattr(e, "why", None) or e)
         with self.lock:
             s = self.st(True)
             s["roots"] = [r for r in self.roots() if r["id"] != rid]
             s["readers"] = [r for r in s.get("readers") or [] if r["root"] != rid]
             self._save()
-        try:
-            self._apply()
-            self._readers()
-        except (OSError, ValueError) as e:      # the round tries again
-            self.armed, self.why = False, str(getattr(e, "why", None) or e)
+        self._hint()
+        self._boot_list()
+        if said is None:
+            try:
+                self._readers()
+            except (OSError, ValueError) as e:
+                said = str(getattr(e, "why", None) or e)
+        if said is not None:
+            self.armed, self.why = False, said
 
     # ── what needs two signatures ────────────────────────────────────────────
     def _target(self, path) -> dict:
@@ -1477,7 +1499,7 @@ class Desk:
         if not self.work.acquire(timeout=30):
             return                                # still approved: the round does it
         try:
-            if r["state"] != state:
+            if r["state"] != state or self._left:       # still approved: the next gate does it
                 return
             if kind == "remove":
                 if self._root(d["root"]) is not None:
@@ -1503,6 +1525,8 @@ class Desk:
             with self.lock:                       # before anybody who waits for `work` looks at its state
                 r["state"], r["at"] = "done", list(self._now())
                 self._save()
+        except Leaving:                           # still approved: the next gate does it
+            return
         except (OSError, ValueError) as e:
             self._fail(r["id"], str(getattr(e, "why", None) or e))
             return

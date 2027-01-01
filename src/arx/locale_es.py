@@ -19119,6 +19119,8 @@ ES = {
         "el gate no contesta (systemctl status arx-gate)",
     "custody needs systemd 248 or later":
         "la custodia necesita systemd 248 o posterior",
+    "Arx's gate is restarting; repeat it in a moment":
+        "el gate de Arx se está reiniciando; repítelo en un momento",
     "this Arx does not have the kernel part of custody":
         "este Arx no tiene la parte del núcleo de la custodia",
     "the service {unit} can now read {path}, which is in custody: {who} asked for it and it was signed by {names}":
