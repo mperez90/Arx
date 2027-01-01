@@ -8881,6 +8881,8 @@ ES = {
         "vigía del DNS: toma el relevo de la instancia que seguía en marcha",
     "⚠ DNS watch: another process holds its lock and is not Arx's DNS watch":
         "⚠ vigía del DNS: otro proceso tiene su cerrojo y no es el vigía del DNS de Arx",
+    "⚠ DNS watch: could not take its lock ({why})":
+        "⚠ vigía del DNS: no se pudo tomar su cerrojo ({why})",
     "DNS watch: handed over to the new instance":
         "vigía del DNS: relevo dado a la instancia nueva",
     "arx: Arx did not get out of the way for this downgrade (the reason is above): nothing was replaced":

@@ -1659,7 +1659,7 @@ class TheWatchWaitsForTheGatesDirectories(t._Clean):
     de uno de red): hasta que el gate publica los directorios de este arranque no escribe nada en su lugar; si no son
     los que ve (un montaje que llegó después de que arrancara), vuelve a arrancar para verlos."""
 
-    def run_watch(self, published, differ, steps_max=12, away=lambda: [], stale=lambda: []):
+    def run_watch(self, published, differ, steps_max=12, away=lambda: [], stale=lambda: [], lock=lambda ho: True):
         from arx.modules import dnsearly
         clock = [100.0]
         seen = {"resting": [], "steps": 0}
@@ -1710,7 +1710,7 @@ class TheWatchWaitsForTheGatesDirectories(t._Clean):
         with mock.patch.object(dnsearly.sys, "platform", "linux"), \
                 mock.patch.object(dnsearly, "_preload", lambda: None), \
                 mock.patch.object(dnsearly, "Watch", Watch), \
-                mock.patch.object(dnsearly.Handover, "lock", lambda self: True), \
+                mock.patch.object(dnsearly.Handover, "lock", lock), \
                 mock.patch.object(gate, "_no_core_dumps", lambda: None), \
                 mock.patch.object(gate, "_forbid_processes", lambda label=None: None), \
                 mock.patch.object(gate, "_seccomp_no_processes", lambda: True), \
@@ -1741,6 +1741,40 @@ class TheWatchWaitsForTheGatesDirectories(t._Clean):
         self.assertTrue(all(seen["resting"][:3]))             # hasta que el gate los publica, en reposo
         self.assertFalse(any(seen["resting"][5:]))            # después, escribe
         self.assertFalse([x for x in out if "llegó después de que arrancara" in x])
+
+    def test_its_lock_is_taken_once_it_may_write_and_nothing_waits_for_it(self):
+        from arx.modules import dnsearly
+        asked, waited = [], []
+
+        def lock(ho):
+            asked.append(config.disk_resting())
+            if asked[-1]:
+                ho.held, ho.why = False, "the disk is at rest"
+                return False
+            ho.lock_fd = os.open(os.devnull, os.O_RDONLY)
+            return True
+        with mock.patch.object(dnsearly.Handover, "lock_wait", lambda ho, budget=0: waited.append(1) or False), \
+                mock.patch.object(dnsearly.Handover, "take", lambda ho: None):
+            got, seen, out = self.run_watch(lambda steps: steps >= 3, [], lock=lock)
+        self.assertEqual(got, 0)
+        self.assertEqual(waited, [])
+        self.assertEqual(asked, [True, False])                # al arrancar no se puede; en cuanto puede escribir, suyo
+        self.assertFalse([x for x in out if "cerrojo" in x])
+
+    def test_a_lock_someone_else_holds_is_told_once_and_tried_again(self):
+        from arx.modules import dnsearly
+        asked = []
+
+        def lock(ho):
+            asked.append(1)
+            ho.held = True
+            return False
+        with mock.patch.object(dnsearly.Handover, "lock_wait", lambda ho, budget=0: False), \
+                mock.patch.object(dnsearly.Handover, "take", lambda ho: None):
+            got, seen, out = self.run_watch(lambda steps: True, [], lock=lock)
+        self.assertEqual(got, 0)
+        self.assertGreater(len(asked), 2)
+        self.assertEqual(len([x for x in out if "cerrojo" in x]), 1)
 
     def test_started_while_its_directory_was_away_it_starts_again_when_it_is_back(self):
         n = {"stale": 0}

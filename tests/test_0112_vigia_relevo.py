@@ -63,6 +63,34 @@ class TheLock(_Pair):
         self.assertTrue(other.lock())
         other.close()
 
+    def test_it_tells_a_lock_someone_holds_from_one_it_cannot_take(self):
+        import errno
+        other = dnsearly.Handover(self.d)
+        self.assertFalse(other.lock())
+        self.assertTrue(other.held)
+        with mock.patch.object(dnsearly.os, "open", side_effect=OSError(errno.EROFS, "the disk is at rest")):
+            self.assertFalse(other.lock())
+        self.assertFalse(other.held)
+        self.assertIn("at rest", other.why)
+
+    def test_it_waits_only_for_a_lock_someone_holds(self):
+        import errno
+        other = dnsearly.Handover(self.d)
+        slept = []
+        with mock.patch.object(dnsearly.os, "open", side_effect=OSError(errno.EROFS, "the disk is at rest")), \
+                mock.patch.object(dnsearly.time, "sleep", slept.append):
+            self.assertFalse(other.lock_wait())
+        self.assertEqual(slept, [])
+
+    def test_while_it_waits_systemd_hears_from_it(self):
+        other = dnsearly.Handover(self.d)
+        steps = []
+        with mock.patch.dict(dnsearly._loading, {"told": False}), \
+                mock.patch.object(dnsearly, "_loading_step", lambda: steps.append(1)), \
+                mock.patch.object(dnsearly.time, "sleep", lambda s: None):
+            self.assertFalse(other.lock_wait(0.5))
+        self.assertTrue(steps)
+
     def test_a_new_name_each_start_written_only_for_root(self):
         import stat
         first = self.old.addr

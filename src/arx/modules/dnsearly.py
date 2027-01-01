@@ -146,6 +146,7 @@ HANDOVER_FILE = "dnsearly-handover.json"
 HANDOVER_WAIT_S = 10.0       # lo que el viejo espera a que el nuevo escuche, y el nuevo a que el viejo suelte
 HANDOVER_RETRY_S = 1.0       # si aceptar o mirar a quien lo pide falla, lo que se espera antes de seguir
 HANDOVER_LOCK_S = 15.0       # lo que el nuevo espera a que el viejo se vaya del todo (y deje el cerrojo)
+LOCK_AGAIN_S = 15.0       # sin el cerrojo, cada cuánto se vuelve a intentar
 
 
 def _line(conn) -> bytes:
@@ -229,6 +230,8 @@ class Handover:
         self.state = str(state if state is not None else config.state_dir())
         self.addr: str | None = None
         self.lock_fd: int | None = None
+        self.held = False         # la última vez, lo tenía otro proceso
+        self.why = ""             # o por qué no se pudo tomar
         self.sock: socket.socket | None = None
         self.conn: socket.socket | None = None
         self.asked = threading.Event()
@@ -236,18 +239,23 @@ class Handover:
 
     def lock(self) -> bool:
         """True si el cerrojo es de este proceso: el flock de su fichero en el estado; y queda escuchando, en un nombre
-        nuevo al azar que deja escrito, a quien pida el relevo."""
+        nuevo al azar que deja escrito, a quien pida el relevo. Si no, `held` dice si lo tiene otro proceso, y `why`,
+        cualquier otro motivo (con el disco en reposo no se abre para escribir: eso no es que lo tenga otro)."""
         import fcntl
         import secrets
+        self.held, self.why = False, ""
         try:
             fd = os.open(os.path.join(self.state, LOCK_FILE),
                          os.O_RDWR | os.O_CREAT | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0), 0o600)
-        except OSError:
+        except OSError as err:
+            self.why = str(err)
             return False
         try:
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except OSError:
+        except OSError as err:
             os.close(fd)
+            self.held = err.errno in (errno.EWOULDBLOCK, errno.EAGAIN, errno.EACCES)
+            self.why = "" if self.held else str(err)
             return False
         token = secrets.token_hex(16)
         addr = _handover_addr(self.state, token)
@@ -260,6 +268,7 @@ class Handover:
             s.close()
             os.close(fd)
             vitals.counted("dnsearly.handover_lock", err)
+            self.why = str(err)
             return False
         self.lock_fd, self.sock, self.addr = fd, s, addr
         threading.Thread(target=vitals.keep, args=(self._serve,), name="arx-dnse-handover", daemon=True).start()
@@ -371,8 +380,10 @@ class Handover:
         for _ in range(max(1, int(budget / 0.1)) + 1):   # también por vueltas: un reloj que no avanza no lo alarga
             if self.lock():
                 return True
-            if time.monotonic() >= end:
-                return False
+            if not self.held or time.monotonic() >= end:
+                return False                  # esperar solo sirve si lo tiene otro
+            if not _loading["told"]:
+                _loading_step()               # lo que se le espera cuenta para decir a systemd que está listo
             time.sleep(0.1)
         return False
 
@@ -1149,6 +1160,14 @@ def run_service(cfg: dict | None = None) -> int:
     last_dog = float("-inf")
     ho = Handover()
     handed = [False]
+    told_lock = [False]
+
+    def unlocked() -> None:
+        if told_lock[0]:
+            return
+        told_lock[0] = True
+        print(tr("⚠ DNS watch: another process holds its lock and is not Arx's DNS watch") if ho.held else
+              tr("⚠ DNS watch: could not take its lock ({why})", why=ho.why), flush=True)
     try:
         if not ho.lock():
             # otro vigía vivo tiene el cerrojo (uno que negó su parada y quedó en su cgroup): el relevo
@@ -1158,8 +1177,10 @@ def run_service(cfg: dict | None = None) -> int:
                 print(tr("DNS watch: took over from the instance that was still running"), flush=True)
             else:
                 w.bind()
-            if not ho.lock_wait():
-                print(tr("⚠ DNS watch: another process holds its lock and is not Arx's DNS watch"), flush=True)
+            # con el disco en reposo (al arrancar, hasta que el gate publica sus directorios) no se puede tomar: se toma
+            # en cuanto termina, en el bucle; la red y el gate del equipo esperan a que este vigía esté listo
+            if not resting and not ho.lock_wait():
+                unlocked()
         else:
             w.bind()
         if w.sock is not None:
@@ -1169,7 +1190,12 @@ def run_service(cfg: dict | None = None) -> int:
         gate._sd_notify("READY=1")
         print(tr("DNS watch: {state}", state=tr("listening") if w.span is not None else
                  (w.bound_error or tr("waiting for its rule in the inet arx table"))), flush=True)
+        lock_at = time.monotonic() + LOCK_AGAIN_S
         while True:
+            if ho.lock_fd is None and not resting and time.monotonic() >= lock_at:
+                lock_at = time.monotonic() + LOCK_AGAIN_S
+                if not ho.lock():
+                    unlocked()
             if ho.asked.is_set():
                 # el vigía que systemd arrancó por esta unidad pide el relevo: lo visto, guardado; el grupo, suyo
                 def release():
@@ -1211,6 +1237,7 @@ def run_service(cfg: dict | None = None) -> int:
                 if not pending and not awaiting:   # con los directorios de este arranque (config.places_away)
                     config.disk_rest(False)
                     resting = config.disk_resting()
+                    lock_at = time.monotonic()
                     if resting and config.places_stale():
                         # arrancó con su directorio desmontado: su espacio de montajes no ve el montaje que volvió
                         print(tr("DNS watch: the mount of its directory arrived after it started; starting again "
