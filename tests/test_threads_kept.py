@@ -234,7 +234,8 @@ class Rounds(unittest.TestCase):
             if err:
                 raise err
         state = {**ransomware._state, "mode": "on", "marks": ["/srv"], "errors": 0}
-        with mock.patch.multiple(w, create=True, mark=lambda libc: None, _canaries_moved=lambda: False, _round=turn), \
+        with mock.patch.multiple(w, create=True, mark=lambda libc: None, _canaries_moved=lambda: False, _disks_moved=lambda libc: False,
+                                 _round=turn), \
                 mock.patch.object(ransomware, "_state", state), mock.patch.object(ransomware.select, "poll", mock.Mock(), create=True), \
                 mock.patch.object(ransomware.time, "sleep", lambda s: None), mock.patch.dict(vitals._silenced, {}, clear=True):
             self.addCleanup(ransomware._stop.clear)

@@ -740,7 +740,7 @@ class TheProgramOfTheDisk(WithBook):
                 self.assertEqual(self.book.absent(), {1: "no"})
                 if self.tree.call_count > before:
                     waits.append(now)
-        gaps = [int(y - x) for x, y in zip(waits, waits[1:])]
+        gaps = [round(y - x) for x, y in zip(waits, waits[1:])]
         self.assertEqual(self.tree.call_count - n, len(waits))
         self.assertLess(len(waits), 12)
         self.assertEqual(gaps, sorted(gaps))
