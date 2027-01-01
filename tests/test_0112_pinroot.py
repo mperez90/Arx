@@ -25,7 +25,7 @@ from unittest import mock  # noqa: E402
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 sys.path.insert(0, os.path.dirname(__file__))
 
-from arx.modules import bpflsm, hookmode, selfprotect  # noqa: E402
+from arx.modules import bpflsm, hookargs, hookmode, selfprotect  # noqa: E402
 from test_0112_setlinks import ByteVM  # noqa: E402
 
 OFF = {"group_leader": 400, "start": 500, "map_id": 9, "i_ino": 64, "i_sb": 40, "s_dev": 16, "d_inode": 48,
@@ -751,7 +751,7 @@ class _ShapeKernel:
                 mock.patch("builtins.open", mock.mock_open(read_data=b"")), \
                 mock.patch.object(bpflsm, "sec_offsets", lambda btf: off), \
                 mock.patch.object(bpflsm, "SEC_PROGRAMS", progs), \
-                mock.patch.object(bpflsm, "old_builds", lambda link: ()), \
+                mock.patch.object(bpflsm, "old_builds", lambda link: ()), mock.patch.object(hookargs, "of", lambda tid: {}), \
                 mock.patch.object(bpflsm, "obj_get", self.obj_get), \
                 mock.patch.object(bpflsm, "map_info", map_info), \
                 mock.patch.object(bpflsm, "map_create", self.map_create), \

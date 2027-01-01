@@ -181,6 +181,9 @@ class BTF:
         """El id del tipo que se llama así, tal cual."""
         if (kind, name) not in self._found:
             self._found[kind, name] = self._find(kind, name)
+            if kind == self.KIND_FUNC:
+                from arx.modules import hookargs
+                hookargs.learn(self, self._found[kind, name])
         return self._found[kind, name]
 
     def _find(self, kind: int, name: str) -> int | None:
@@ -1056,8 +1059,9 @@ def between_loads(call) -> None:
 
 def prog_load(insns: bytes, attach_btf_id: int, name: bytes = b"arx_gate_tmpfs", flags: int = 0,
               prog_type: int | None = None, attach_type: int | None = None,
-              lic: bytes = b"Dual BSD/GPL", variant: bytes = b"") -> tuple[int, str]:
-    """(fd, registro del verificador). `flags`: prog_flags (BPF_F_SLEEPABLE para los ganchos que pueden dormir).
+              lic: bytes = b"Dual BSD/GPL", variant: bytes = b"", as_is: bool = False) -> tuple[int, str]:
+    """(fd, registro del verificador). `as_is`: las instrucciones van al núcleo tal cual (hookargs.forms).
+    `flags`: prog_flags (BPF_F_SLEEPABLE para los ganchos que pueden dormir).
     `prog_type`/`attach_type`: otro tipo que un LSM (BPF_PROG_TYPE_TRACING + BPF_TRACE_FENTRY para un fentry).
     gate-vuelve (2), con el conjunto del gate (seal_with): uno sellado no se carga (BpfError); antes de cargar, se apunta
     que se está cargando; si el verificador lo rechaza (con su registro), queda sellado. `variant`: cuál de las formas del
@@ -1089,7 +1093,8 @@ def prog_load(insns: bytes, attach_btf_id: int, name: bytes = b"arx_gate_tmpfs",
             key = None
     try:
         with ownprogs.loading() as seen:
-            got = _prog_load(insns, attach_btf_id, name, flags, prog_type, attach_type, lic)
+            got = _prog_load(insns, attach_btf_id, name, flags, prog_type, attach_type, lic, **({"as_is": True} if as_is
+                                                                                                else {}))
             seen(got[0])
         if decides and got[0] in _loaded:    # aunque hookmode lo ponga con otro tipo
             _loaded[got[0]] = (_loaded[got[0]][0], BPF_PROG_TYPE_LSM)
@@ -1146,11 +1151,14 @@ class _quiet:
 
 def _prog_load(insns: bytes, attach_btf_id: int, name: bytes = b"arx_gate_tmpfs", flags: int = 0,
                prog_type: int | None = None, attach_type: int | None = None,
-               lic: bytes = b"Dual BSD/GPL") -> tuple[int, str]:
+               lic: bytes = b"Dual BSD/GPL", as_is: bool = False) -> tuple[int, str]:
     """(fd, registro del verificador, que solo se le pide si no lo acepta: escribirlo cuesta más que comprobar el programa,
     y uno que no le cabe hace que rechace también lo que está bien). Si tampoco carga la segunda vez, el error de la primera
     con ese registro (verifier_error). Si lo llenó, el motivo puede no haber cabido (antes de Linux 6.4 se queda con el
     principio): se pide otra vez sin el paso a paso (BPF_LOG_STATS), y va detrás."""
+    from arx.modules import hookargs
+    if not as_is:
+        insns = hookargs.fitted(insns, attach_btf_id)
     ibuf = ctypes.create_string_buffer(insns, len(insns))
     lbuf = ctypes.create_string_buffer(lic)
     ptype = BPF_PROG_TYPE_LSM if prog_type is None else prog_type
@@ -4122,6 +4130,25 @@ def old_builds(link: str) -> tuple:
     return (*bpflsm_hist.OLD_BUILDS.get(link, ()), *bpflsm_hist.schema_11(link))
 
 
+def _known_programs(link: str, build, off: dict, attach: int | None, kname: bytes, fds: dict):
+    """Los programas de Arx que puede llevar ese enlace: («ok» u «old», la función que carga uno para leer su tag). «ok» es
+    solo el de esta versión como se carga ahora; «old», los de versiones anteriores y el de esta sin ajustar las lecturas de
+    sus argumentos (hookargs.forms). La función lanza BpfError, o KeyError si al conjunto le falta un mapa."""
+    from arx.modules import hookargs
+    for n, bld in enumerate((build, *old_builds(link)) if attach is not None else ()):
+        try:
+            forms = hookargs.forms(bld(off, fds), attach)
+        except (BpfError, KeyError) as e:
+            def fail(e=e):
+                raise e
+            yield "old", fail
+            continue
+        for i, insns in enumerate(forms):
+            form = TO_COMPARE + b"%d" % n + b"w" * i
+            yield "old" if n or i else "ok", lambda insns=insns, form=form: prog_load(
+                insns, attach, kname, variant=form, as_is=True)
+
+
 MEND_SUFFIX = "-new"        # el nombre temporal al reponer un enlace fijado (bpffs niega los nombres con punto)
 BPF_LINK_TYPE_TRACING = 2
 
@@ -5522,11 +5549,9 @@ def set_shape_why(path: str, btf_path: str = BTF_PATH) -> str | None:
                 pfd, linfo, pinfo = link_program(lfd)
                 tag, used = prog_tag(pinfo), prog_map_ids(pfd)
                 want, doubt = None, False
-                for n, bld in enumerate((build, *old_builds(link))):
-                    if off.get(hook) is None:
-                        break
+                for _kind, load in _known_programs(link, build, off, off.get(hook), kname, fds):
                     try:
-                        qfd, _log = prog_load(bld(off, fds), off[hook], kname, variant=TO_COMPARE + b"%d" % n)
+                        qfd, _log = load()
                     except (BpfError, KeyError) as e:
                         doubt = doubt or passing(e)   # sin memoria para el verificador: no dice que no sea este
                         continue
@@ -6241,17 +6266,15 @@ class SecretGuard:
         gancho que dice el núcleo (0 si no lo da). No se enganchan. Los de versiones anteriores, de bpflsm_hist."""
         out: dict[str, dict[bytes, str]] = {}
         for hook, link, build, kname in SEC_PROGRAMS:
-            if off.get(hook) is None:
-                continue
-            for n, (bld, kind) in enumerate([(build, "ok")] + [(b, "old") for b in old_builds(link)]):
+            for kind, load in _known_programs(link, build, off, off.get(hook), kname, self.fds):
                 try:
-                    pfd, _log = prog_load(bld(off, self.fds), off[hook], kname, variant=TO_COMPARE + b"%d" % n)
+                    pfd, _log = load()
                 except (BpfError, KeyError):     # KeyError: un conjunto de antes, sin los mapas de pinroot
                     continue
                 try:
                     pinfo = obj_info(pfd, PROG_INFO_SIZE)
-                    out.setdefault(link, {})[prog_tag(pinfo)] = \
-                        (kind, tuple(prog_map_ids(pfd)), prog_attach_btf_id(pinfo))
+                    out.setdefault(link, {}).setdefault(prog_tag(pinfo), (kind, tuple(prog_map_ids(pfd)),
+                                                                          prog_attach_btf_id(pinfo)))
                 except OSError:
                     pass
                 finally:

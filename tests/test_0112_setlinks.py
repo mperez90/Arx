@@ -20,7 +20,7 @@ from unittest import mock  # noqa: E402
 
 sys.path[:0] = [os.path.join(os.path.dirname(__file__), "..", "src"), os.path.dirname(__file__)]
 
-from arx.modules import bpflsm, bpflsm_hist, selfprotect  # noqa: E402
+from arx.modules import bpflsm, bpflsm_hist, hookargs, selfprotect  # noqa: E402
 from _fakefds import closes_all_but  # noqa: E402
 
 SET = "/sys/fs/bpf/arx-sec-77"
@@ -457,7 +457,7 @@ class TheExpectedTagsComeFromTheKernel(unittest.TestCase):
             loaded[fd] = insns
             return fd, ""
         off = {**HOOK_IDS, **FULL_OFF}
-        with mock.patch.object(bpflsm, "prog_load", prog_load), \
+        with mock.patch.object(bpflsm, "prog_load", prog_load), mock.patch.object(hookargs, "of", lambda tid: {}), \
                 mock.patch.object(bpflsm, "obj_info", lambda fd, size=88: _pinfo(bytes([fd % 256]) * 8, 0)), \
                 mock.patch.object(bpflsm, "prog_map_ids", lambda pfd: [21, 22, pfd]), \
                 mock.patch.object(bpflsm.os, "close", lambda fd: None):

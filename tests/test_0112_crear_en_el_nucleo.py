@@ -44,6 +44,7 @@ NOT_BUILDING = {"selfprotect.Keeper._mine"}          # se le pregunta a la clase
 WHERE_THE_GATE_STARTS = {"modules/gate.py", "modules/gaterelay.py"}
 BY_THE_CALLER = {("modules/ownmark.py", "start"), ("modules/ownmark.py", "Grants"), ("modules/smbprobe.py", "_attach"),
                  ("modules/bpflsm.py", "set_shape_why"),         # pinroot: selfprotect._set_shape_why, dentro
+                 ("modules/bpflsm.py", "_known_programs"),
                  ("modules/smbprobe.py", "_hook_ptrace"), ("modules/smbprobe.py", "_hook_task_free"),
                  ("modules/sysctlguard.py", "new_value_number"),  # prime y _open_to_all, dentro
                  ("modules/sysctlguard.py", "prime"),            # de SecretGuard, al crear el conjunto o arreglarlo

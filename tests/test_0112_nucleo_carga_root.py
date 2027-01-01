@@ -52,7 +52,7 @@ COVERED = {
     ("modules/procguard.py", "ProcGuard"): "test_self_guard",
     ("modules/bpflsm.py", "SecretGuard"): "test_secret_guard",
     ("modules/bpflsm.py", "Cg2Watch"): "test_cg2_watch",
-    ("modules/bpflsm.py", "set_shape_why"): "test_secret_guard",   # los mismos SEC_PROGRAMS, para comparar sus tags
+    ("modules/bpflsm.py", "_known_programs"): "test_secret_guard",   # los mismos SEC_PROGRAMS, para comparar sus tags
     ("modules/kshield.py", "Lineage"): "test_lineage_and_cover",
     ("modules/execscript.py", "Scripts"): "test_lineage_and_cover",
     ("modules/execscript.py", "Kept"): "test_lineage_and_cover",             # lo que cargan Scripts y unithome.Homes
