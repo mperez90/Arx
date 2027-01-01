@@ -60,6 +60,26 @@ def item(name, state="unpackaged", exe=None, **kw):
             "sha256": None, "package": None, "chain": ["systemd"], **kw}
 
 
+class ItsUnit(Home):
+    def test_a_unit_made_from_an_init_script_is_of_the_package_of_its_script(self):
+        from arx.modules import procid, provenance
+        frag, script, of = "/run/systemd/generator.late/x.service", "/etc/init.d/x", {"/etc/init.d/x": "x"}
+        drops: list[str] = []
+        self.patch(procid, "package_state", lambda p: "unowned")
+        for name, fn in (("_unit_files", lambda unit: (frag, drops)), ("init_script", lambda f: script if f == frag else None),
+                         ("package_of", of.get), ("intact", lambda p, pkg: None), ("conffile_intact", lambda p, pkg: same),
+                         ("_risky_dropins", lambda d: d)):
+            self.patch(provenance, name, fn)
+        for same, good in ((True, True), (False, False), (None, False)):
+            self.assertIs(rootpast._packaged_unit("x.service"), good, same)
+        same = True
+        drops.append("/etc/systemd/system/x.service.d/otro.conf")
+        self.assertIs(rootpast._packaged_unit("x.service"), False)
+        drops.clear()
+        of.clear()
+        self.assertIs(rootpast._packaged_unit("x.service"), False)
+
+
 class TheState(unittest.TestCase):
     """Qué se dice del ejecutable de un proceso."""
 

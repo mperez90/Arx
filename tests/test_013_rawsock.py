@@ -323,6 +323,19 @@ class ByItsPackage(unittest.TestCase):
             setattr(self, k, v)
         return netroles.verified("keepalived.service", 10)
 
+    def test_one_with_only_an_init_script(self):
+        """isc-dhcp-server de Debian no trae unidad: systemd la escribe al arrancar a partir de /etc/init.d/isc-dhcp-server."""
+        frag, script = "/run/systemd/generator.late/isc-dhcp-server.service", "/etc/init.d/isc-dhcp-server"
+        self.pkgs.update({"/usr/sbin/dhcpd": "isc-dhcp-server", script: "isc-dhcp-server"})
+        with mock.patch.object(provenance, "init_script", lambda f: script if f == frag else None):
+            self.assertIs(self.ok(exe="/usr/sbin/dhcpd", frag=frag), True)
+            self.pkgs[script] = "otro"
+            self.assertIs(self.ok(), False)
+            del self.pkgs[script]
+            self.assertIs(self.ok(), False)
+        self.pkgs[script] = "isc-dhcp-server"
+        self.assertIs(self.ok(), False)                # una unidad de /run que no viene de un guion
+
     def test_the_one_of_the_package(self):
         self.assertIs(self.ok(), True)
         self.assertIs(netroles.verified("keepalived.service", 10), True)

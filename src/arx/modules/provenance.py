@@ -774,6 +774,30 @@ def verify_file(path: str, deep: bool = False) -> dict:
             "reason": tr("package {pkg} from a signed repository, intact", pkg=pkg)}
 
 
+def init_script(frag: str | None) -> str | None:
+    """El guion de /etc/init.d que envuelve una unidad escrita por systemd al arrancar. Esa unidad no es de ningún paquete: lo
+    es su guion. None si no es una de esas o si lanza algo más que ese guion."""
+    from arx.modules import fsworker, knownunits
+    if not frag or not frag.startswith(f"{knownunits.RUNTIME}/generator.late/"):
+        return None
+    got = fsworker.read(frag, 65536)
+    script = knownunits._script_of(got[1].decode("utf-8", "replace")) if got else None
+    st = fsworker.stat(script, follow=False) if script else None
+    return script if st and stat_mod.S_ISREG(st["mode"]) else None
+
+
+def unit_package(frag: str | None) -> str | None:
+    """El paquete que trae una unidad: el de su fichero o, si la escribió systemd a partir de un guion de arranque, el de ese
+    guion, que tiene que estar como lo trajo."""
+    if not frag:
+        return None
+    if pkg := package_of(frag):
+        return pkg
+    script = init_script(frag)
+    pkg = package_of(script) if script else None
+    return pkg if pkg and (intact(script, pkg) is True or conffile_intact(script, pkg) is True) else None
+
+
 def verify_process(pid: int) -> dict:
     """La prueba completa para un proceso que atiende la red: paquete, firma, integridad y unit."""
     exe = _exe(pid)
@@ -805,7 +829,10 @@ def verify_process(pid: int) -> dict:
         return {**base, "verified": False, "reason": tr("not started by a system service")}
     cg_path, name = unit
     frag, drops = _unit_files(name)
-    upkg = package_of(frag) if frag else None
+    upkg = unit_package(frag)
+    if not upkg and (script := init_script(frag)) and package_of(script):
+        return {**base, "verified": False, "unit": name,
+                "reason": tr("its start script {path} is not as its package shipped it", path=script)}
     if not upkg:
         return {**base, "verified": False, "unit": name,
                 "reason": tr("its unit {unit} is not from any package", unit=name)}

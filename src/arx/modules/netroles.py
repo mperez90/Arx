@@ -94,7 +94,7 @@ def _of_its_package(unit: str, pid: int, exe: str, before: bool) -> bool | None:
     if not pkg or provenance._INTERPRETER_RE.match(name) or provenance.intact(exe, pkg) is False:
         return False
     frag, drops = provenance._unit_files(unit)
-    whose = provenance.package_of(frag) if frag else None
+    whose = provenance.unit_package(frag)
     if not whose or provenance._risky_dropins(drops):
         return False
     return name in HELPERS or provenance.source_package(whose) == provenance.source_package(pkg)

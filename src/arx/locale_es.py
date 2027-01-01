@@ -602,6 +602,8 @@ ES = {
         "su unit {unit} no es de ningún paquete",
     "its unit and its binary come from different packages":
         "su unit y su binario vienen de paquetes distintos",
+    "its start script {path} is not as its package shipped it":
+        "su guion de arranque {path} no está como lo trajo su paquete",
     "a drop-in changes what {unit} runs: {path}":
         "un drop-in cambia lo que ejecuta {unit}: {path}",
     "runs from a temporary directory":

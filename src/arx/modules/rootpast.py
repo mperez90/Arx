@@ -128,7 +128,9 @@ def _packaged_unit(unit: str | None) -> bool:
     from arx.modules import procid, provenance
     try:
         frag, drops = provenance._unit_files(unit)
-        return bool(frag) and procid.package_state(frag) == "intact" and not provenance._risky_dropins(drops)
+        ours = bool(frag) and (procid.package_state(frag) == "intact" or
+                               bool(provenance.init_script(frag) and provenance.unit_package(frag)))
+        return ours and not provenance._risky_dropins(drops)
     except Exception:  # noqa: BLE001 - sin respuesta, no se da por explicado
         return False
 
