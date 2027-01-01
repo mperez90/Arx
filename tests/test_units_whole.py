@@ -20,7 +20,7 @@ from unittest import mock  # noqa: E402
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
 from arx import config  # noqa: E402
-from arx.modules import custodyboot, dnsearly, gate, guard, response, safepath, selfprotect, service, tpmlock  # noqa: E402
+from arx.modules import custodyboot, dnsearly, gate, guard, integrity, response, safepath, selfprotect, service, tpmlock  # noqa: E402
 
 EXE = "/usr/bin/env python3 -I -S /usr/lib/arx/arx.pyz"
 MAIN = {"UNIT_PATH": "arx.service", "EARLY_UNIT_PATH": "arx-firewall.service", "DOWN_UNIT_PATH": "arx-down.service",
@@ -309,6 +309,7 @@ class Orders(Units):
 
     def test_turning_the_gate_on_writes_nothing_that_is_already_the_update_s(self):
         self.without_the_early_read()
+        integrity.register_own(gate.UNIT_PATH, self.read(gate.UNIT_PATH).decode())     # como la deja quien la puso
         self.ctl.clear()
         before = self.seals()
         with mock.patch.object(service, "place_units", side_effect=AssertionError):

@@ -434,6 +434,9 @@ def _run() -> int:
     from arx import accounts
     global _MIGRATION_WORD
     _MIGRATION_WORD = str((_ANSWERS or {}).get("word") or "") or None
+    if _ANSWERS is None:
+        from arx.modules import service
+        service.gate_first()   # cuentas de antes y el servicio sin instalar: sin gate no habría quien las comprobara
     if _ANSWERS is None and (accounts.exist() or cfg.get("auth_word")):
         creds = accounts.authorize_creds("configure", "setup")
         if creds is None:

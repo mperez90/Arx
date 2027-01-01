@@ -395,6 +395,27 @@ class TheServiceLeavesNothingOfArx(unittest.TestCase):
         self.assertIn(("disable", "--now", "arx-gate"), self.calls)
         self.assertFalse(stateseal._st["removing"])                 # y solo mientras dura
 
+    def test_what_goes_once_the_gate_has_stopped_is_forgotten_before(self):
+        """Su regla de auditd y sus drop-ins de vigilancia y de confinamiento se quitan con el gate ya parado: dejan de
+        estar apuntados antes. Lo que se queda en el servidor sigue apuntado."""
+        from arx.modules import custodyready, integrity, sensors
+        goes = {str(sensors.ARX_AUDIT_RULES), "/etc/systemd/system/a.service.d/90-arx-profile.conf",
+                "/etc/systemd/system/b.service.d/90-arx-confine.conf",
+                "/etc/systemd/system/b.service.d/90-arx-nftset.conf"}
+        stays = {"/etc/sysctl.d/90-arx-hardening.conf", "/etc/ssh/sshd_config.d/90-arx.conf"}
+        stop, forgotten, custody, removed = ("disable", "--now", "arx-gate"), set(), [], []
+        with mock.patch.object(integrity, "own_artifacts", lambda: dict.fromkeys(goes | stays, "0" * 64)), \
+                mock.patch.object(custodyready, "release_all", lambda: custody.append(stop in self.calls) or []), \
+                mock.patch.object(service, "_seal_extra",
+                                  lambda paths, add: forgotten.update((p, stop in self.calls) for p in paths)), \
+                mock.patch.object(service, "_taken", lambda p, left, rmdir=False: rmdir or removed.append(str(p))):
+            self.assertEqual(self.run_it(), 0)
+        self.assertLessEqual(goes - {str(sensors.ARX_AUDIT_RULES)}, set(removed))    # aunque su estado no los nombre
+        self.assertFalse(stays & set(removed))
+        self.assertEqual({(p, b) for p, b in forgotten if p in goes | stays}, {(p, False) for p in goes})
+        self.assertEqual(custody, [False])
+        self.assertIn(stop, self.calls)
+
     def test_nothing_of_arx_is_left(self):
         from arx.modules import gate
         self.assertEqual(self.run_it(), 0)

@@ -6370,7 +6370,8 @@ def install_unit(exec_start: str | None = None) -> bool:
         current = textread(Path(UNIT_PATH))
     except OSError:
         current = None
-    if current != text:
+    from arx.modules import integrity
+    if current != text or UNIT_PATH not in integrity.own_artifacts():   # puesta antes que las demás (service.gate_first)
         done, failed = service.place_units({UNIT_PATH: text})
         if failed:
             service.say_not_written(failed)

@@ -194,9 +194,16 @@ def cmd_service(args: argparse.Namespace) -> int:
         if upgrade_permit.governed() and not upgrade_permit.permitted("remove") \
                 and not _account_ok("configure", "service uninstall"):
             return 1
-    if args.saction == "install" and os.path.exists("/etc/systemd/system/arx.service") \
-            and not _account_ok("configure", "service install"):
-        return 1
+    # con cuentas en el servidor y el servicio sin instalar, quien las comprueba va primero (service.gate_first)
+    if args.saction == "install":
+        first = not os.path.exists("/etc/systemd/system/arx.service") \
+            and service.gate_first(getattr(args, "exec_path", None))
+        if (first or os.path.exists("/etc/systemd/system/arx.service")) \
+                and not _account_ok("configure", "service install"):
+            if first:
+                print(tr("The service was not installed. Arx's gate, which checks the accounts, keeps running. To "
+                         "finish:  {cmd}", cmd="sudo arx service install" + (" --enforce" if getattr(args, "enforce", False) else "")))
+            return 1
     if args.saction == "refresh-maintenance" and service.needs_account() \
             and not _account_ok("configure", "service refresh-maintenance"):   # vuelve a escribir las unidades
         return 1

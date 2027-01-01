@@ -19496,4 +19496,8 @@ ES = {
         " · el puerto estaba bloqueado y vuelve a estar abierto: su programa viene de {package}",
     "its program comes from a package": "su programa viene de un paquete",
     "a package": "un paquete",
+    "⚠ Arx's gate does not answer yet: the installation goes on. What it says:  journalctl -u arx-gate":
+        "⚠ El gate de Arx aún no contesta: la instalación sigue. Lo que dice:  journalctl -u arx-gate",
+    "The service was not installed. Arx's gate, which checks the accounts, keeps running. To finish:  {cmd}":
+        "El servicio no se ha instalado. El gate de Arx, que comprueba las cuentas, sigue en marcha. Para terminar:  {cmd}",
 }

@@ -935,6 +935,30 @@ def ensure_needrestart() -> bool:
     return safepath.replace_file(NEEDRESTART_CONF, NEEDRESTART_TEXT.encode(), 0o644) == "ok"
 
 
+def gate_first(exec_start: str | None = None) -> bool:
+    """El servicio se instala en un servidor que el gate ya gobernó con cuentas (se quitó el paquete y se vuelve a poner):
+    el gate las comprueba y firma lo que Arx apunta de sí mismo, así que se pone y se arranca antes que lo demás. True si
+    contesta; False si aquí no hace falta (también con cuentas recién creadas en un servidor nuevo) o no contesta, y la
+    instalación sigue como en un servidor nuevo."""
+    from arx import accounts
+    from arx.modules import gate
+    if not (_systemd_available() and _is_root()) or os.path.exists(UNIT_PATH) or not accounts.governs_mark() \
+            or install_writers():
+        return False
+    up = False
+    try:
+        if not os.path.exists(gate.UNIT_PATH):
+            if place_units({gate.UNIT_PATH: gate.unit_text(exec_start or _default_exec())})[1]:
+                return False      # lo dice install(), que lo vuelve a intentar con las demás
+            systemctl("daemon-reload", check=False)
+        up = accounts.start_installed_gate()
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+    if not up:
+        print(tr("⚠ Arx's gate does not answer yet: the installation goes on. What it says:  journalctl -u arx-gate"))
+    return up
+
+
 def install(exec_start: str | None = None, enforce: bool = False) -> int:
     # R3 (rev-sudopath4): el ExecStart lanza el mismo `python -I -m arx.cli` como root en cada arranque: si otro puede
     # escribir el intérprete o el paquete (pip), sería root; no se instala, como arx remote init
@@ -998,9 +1022,17 @@ def install(exec_start: str | None = None, enforce: bool = False) -> int:
     systemctl("enable", "--now", "arx-txwatch.timer", check=False)
     # 0.1.2: las respuestas DNS desde el arranque, en su proceso propio (antes que la red y que el guardián)
     _install_dnsearly(exe)
+    # encendida en la configuración que quedó de antes: sus drop-ins, antes de que el guardián los busque. Con el guardián en
+    # marcha los mantiene él
+    from arx.modules import selfprotect
+    hold = not was_active and selfprotect.settings(config.load_config())["enabled"]
+    if hold and not selfprotect.write_dropin():
+        print(tr("⚠ Self-protection on, but the systemd drop-in could not be written ({e}).", e=selfprotect.dropin_why()))
     # W5/W8: el proceso de permisos (identidad de quien abre shadow/sudoers/llaves; bloqueo previo si lo activas).
     # Va antes que el guardián: así el guardián nunca abre un grupo de permiso propio.
     systemctl("enable", "--now", "arx-gate", check=False)
+    if hold:
+        selfprotect.dropin_after_install()
     if pending and not was_active:
         # Sin línea base sellada, guard sale con error: arrancarlo sería un bucle de reinicios con un aviso de
         # caída en cada uno durante días de aprendizaje. Queda instalado y sin habilitar; lo arranca el sellado.
@@ -2634,6 +2666,15 @@ def needs_account() -> bool:
         and upgrade_permit.asking_manager(os.getpid()) is None
 
 
+def _own_to_take() -> list[str]:
+    """Lo apuntado como de Arx que la retirada quita con el gate ya parado: su regla de auditd y los drop-ins de
+    vigilancia y de confinamiento. Lo que se queda en el servidor (endurecimiento, sshd, GRUB) sigue apuntado."""
+    from arx.modules import integrity, profile, sensors
+    from arx.modules.response import confinement
+    names = (profile.DROPIN, confinement._CONFINE_DROPIN, confinement._NFTSET_DROPIN)
+    return [p for p in integrity.own_artifacts() if p == str(sensors.ARX_AUDIT_RULES) or os.path.basename(p) in names]
+
+
 def _taken(path, left: list[str], rmdir: bool = False) -> None:
     """Quita algo de Arx; si no se pudo, a la lista de lo que queda."""
     try:
@@ -2737,9 +2778,12 @@ def _uninstall() -> int:
     if keep_gate:
         print(tr("arx-gate keeps running until the package is removed: it holds the permit to remove Arx. Now:  sudo "
                  "apt remove arx  (or dnf remove arx)"))
-    # lo que Arx apunta de sí mismo lo firma el gate: se olvida antes de pararlo, o quedaría como estaba
-    from arx.modules import bpflsm, custodyboot, gate, tpmlock
-    _seal_extra([*(() if keep_gate else (gate.UNIT_PATH,)), tpmlock.UNIT_PATH, custodyboot.UNIT_PATH], add=False)
+    # lo que Arx apunta de sí mismo lo firma el gate: se olvida antes de pararlo, o quedaría como estaba. También lo que se
+    # quita más abajo, ya sin gate
+    from arx.modules import bpflsm, custodyboot, custodyready, gate, tpmlock
+    left += custodyready.release_all()
+    taken = _own_to_take()
+    _seal_extra([*(() if keep_gate else (gate.UNIT_PATH,)), tpmlock.UNIT_PATH, custodyboot.UNIT_PATH, *taken], add=False)
     remove_auto_timer(left)   # el temporizador de learn --auto apuntaría cada hora a un programa que ya no está
     try:   # rc8: los cebos contra ransomware son de Arx: sin Arx no quedan ficheros ocultos en tus carpetas
         from arx.modules import ransomcanary
@@ -2779,12 +2823,16 @@ def _uninstall() -> int:
         os.unlink(PLANNED_STOP)
     except OSError:
         pass
-    from arx.modules import custodyready, profile, response
+    from arx.modules import profile, response
     profile.release_all()  # sin Arx, los drop-ins de vigilancia no tienen sentido
-    left += custodyready.release_all()
     released = response.release_all_confinements()
     if released:
         print(tr("  {n} confined service(s) or program(s) got their network back.", n=released))
+    from arx.modules import sensors
+    for p in taken:        # drop-ins apuntados que su estado ya no nombra, o que no se dejaron quitar
+        if p != str(sensors.ARX_AUDIT_RULES):
+            _taken(p, left)
+            _taken(os.path.dirname(p), left, rmdir=True)
     if runcmd.tool("nft"):  # bloqueos, sets y reglas: sin Arx, nadie los gestionaría
         try:
             runcmd.run(["nft", "delete", "table", "inet", "arx"], capture_output=True, check=False, timeout=30)
@@ -2814,7 +2862,6 @@ def _uninstall() -> int:
             bpflsm.drop_early_custody()
     except OSError:
         pass
-    from arx.modules import sensors
     sensors.remove_loaded_rules()      # las de Arx cargadas en el núcleo, por su clave (las de otros se quedan)
     sensors.remove_audit_rules_file()
     if not keep_gate:   # el gate que sigue anota ahí; con él se va
