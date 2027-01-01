@@ -928,8 +928,8 @@ class GateRescue(unittest.TestCase):
         d = tempfile.mkdtemp(dir=_TMP)
         self.addCleanup(shutil.rmtree, d, True)
         pre = pre.replace("@ARX_DEB_VERSION@", "0.1.2").replace("/run/", d + "/run/").replace("/etc/", d + "/etc/")
-        # un Arx instalado aquí no cuenta: ni sus cgroups, ni su orden, ni su estado
-        for there in ("/sys/fs/cgroup/", "/usr/bin/arx", "/var/lib/"):
+        # un Arx instalado aquí no cuenta: ni sus cgroups, ni su orden, ni sus ficheros, ni su estado
+        for there in ("/sys/fs/cgroup/", "/usr/bin/arx", "/usr/lib/arx/", "/var/lib/"):
             pre = pre.replace(there, d + there)
         os.makedirs(os.path.join(d, "run", "systemd", "system"))
         os.makedirs(os.path.join(d, "bin"))

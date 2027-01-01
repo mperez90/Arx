@@ -396,8 +396,8 @@ class Placement(Base):
                 new = os.path.join(self.data, "z")
                 os.rename(os.path.join(self.data, "a"), new)
                 there = os.path.join(new, os.path.basename(c["path"]))
-                if handle:
-                    ransomcanary._save([{**c, "fs": "A", "handle": {"type": 1, "bytes": "00"}}])
+                c.pop("handle", None)                     # en Linux, el de verdad
+                ransomcanary._save([{**c, "fs": "A", "handle": {"type": 1, "bytes": "00"}} if handle else c])
                 with mock.patch.object(ransomcanary, "_find", lambda c: there if answers else None), \
                         mock.patch.object(ransomcanary.sameinode, "handle",
                                           lambda *_a: {"type": 1, "bytes": "00"} if handle else None), \
