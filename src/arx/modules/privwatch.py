@@ -49,7 +49,7 @@ import time
 
 from arx.i18n import tr
 from arx.modules import fusefence, statsig, vitals, webworkers
-from arx.textio import textlines
+from arx.textio import proc_table, textlines
 from arx.modules import treeops
 
 CN_IDX_PROC = 1
@@ -788,7 +788,7 @@ def _local_system_fs(pid: int, path: str, proc: str) -> bool:
     """¿Vive ese programa en un sistema de ficheros local del sistema (ext4, xfs, btrfs, zfs…) y no extraíble? Tercera
     ronda (S-N4): un set-uid de root servido por NFS (no_root_squash), CIFS, FUSE, iso9660, udf, vfat o exfat, o desde
     un USB montado sin nosuid, no es «sin verificar»: se trata como antes."""
-    text = _read(f"{proc}/{pid}/mountinfo", 1 << 20) or _read(f"{proc}/self/mountinfo", 1 << 20)
+    text = proc_table(f"{proc}/{pid}/mountinfo") or proc_table(f"{proc}/self/mountinfo")
     best = None
     for line in textlines(text):
         pre, sep, post = line.partition(" - ")

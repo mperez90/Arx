@@ -66,7 +66,7 @@ from arx.i18n import tr
 from arx.modules import actorkey, evcursor, fanfd, fusefence, gatebreak, gateown, kept, lastknown, procid, statsig, turns, unitpath, \
     vitals, zonewalk
 from arx.modules.fusefence import Served as _Foreign
-from arx.textio import kernel_set, textlines, textread
+from arx.textio import kernel_set, proc_table, textlines, textread
 from arx.statelock import serialized
 
 FAN_CLASS_CONTENT, FAN_CLOEXEC = 0x4, 0x1
@@ -900,15 +900,10 @@ def _unescape(s: str) -> str:
     return re.sub(r"\\([0-7]{3})", lambda m: chr(int(m.group(1), 8)), s)
 
 
-def _in_memory(table: list[dict] | None) -> set[tuple]:
-    """Los tmpfs de la tabla de montajes, sin tocar ninguno: dónde y con qué número."""
-    return {(m["point"], m["dev"]) for m in table or () if m["fstype"] in ("tmpfs", "ramfs")}
-
-
 def tmpfs_zones(mountinfo: str | None = None) -> list[dict]:
     """Los tmpfs donde cualquiera puede escribir: los de siempre (/tmp, /var/tmp, /dev/shm, /run/lock), los de cada
     usuario (/run/user/<uid>) y cualquier otro cuya raíz sea de escritura para todos. Nunca /run ni /dev enteros."""
-    text = mountinfo if mountinfo is not None else _read("/proc/self/mountinfo", 1 << 20)
+    text = mountinfo if mountinfo is not None else proc_table("/proc/self/mountinfo")
     out, seen = [], set()
     for line in textlines(text):
         head, _, tail = line.partition(" - ")
@@ -5716,8 +5711,7 @@ def _run_service(cfg: dict | None = None) -> int:
                 g.burst_sync()             # si no se pudo cargar, otra vez cuando le toque
                 g.still_sync()
                 if (table := config.mount_table()) is not mounted:   # se montó o desmontó algo: sin esperar al repaso
-                    g.rounds.ask("canaries", *(["data"] if ransomware_on(g.cfg) else []),
-                                 *(["memory"] if _in_memory(table) != _in_memory(mounted) else []))
+                    g.rounds.ask("canaries", "memory", *(["data"] if ransomware_on(g.cfg) else []))
                     mounted = table
                 sig_now = _cfg_sig()
                 due = time.monotonic() - last_files > REMARK_FILES_S

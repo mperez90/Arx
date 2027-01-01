@@ -41,6 +41,15 @@ def textread(path, encoding: str | None = None, errors: str | None = None) -> st
         return f.read()
 
 
+def proc_table(path) -> str:
+    """Una tabla de /proc de muchas líneas (mountinfo), entera; "" si no se puede leer. El núcleo entrega como mucho una
+    página por lectura, así que una sola os.read, por grande que sea lo que pida, da solo las primeras."""
+    try:
+        return textread(path, "utf-8", "replace")
+    except OSError:
+        return ""
+
+
 def mnt_id(path) -> int | None:
     """El `mnt_id:` de un fdinfo (el montaje de un descriptor); None si no se puede leer. De una sola lectura y sin las
     capas de open(): se pide por cada ruta que Arx comprueba. El núcleo lo escribe en las primeras líneas, antes de lo

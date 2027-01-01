@@ -14,8 +14,8 @@ from unittest import mock
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 os.environ.setdefault("ARX_LANG", "es")
 
-from arx import config  # noqa: E402
-from arx.modules import authorwatch, depinstall, execfanwatch, fanfd, gate, ransomcanary, ransomware, webrce, weblog  # noqa: E402
+from arx import config, textio  # noqa: E402
+from arx.modules import authorwatch, depinstall, execfanwatch, fanfd, gate, privwatch, ransomcanary, ransomware, webrce, weblog  # noqa: E402
 
 ADD, REMOVE, FLUSH = 0x1, 0x2, 0x80
 
@@ -234,10 +234,40 @@ class TheGate(unittest.TestCase):
                 self.assertEqual((did, g.tops), (want, tops))
                 del did[:]
 
-    def test_which_ones_are_in_memory(self):
-        a = table(ROOT, "43 30 0:51 / /run/user/1000 rw - tmpfs tmpfs rw")
-        self.assertEqual(gate._in_memory(a), {("/run/user/1000", 51)})
-        self.assertEqual(gate._in_memory(None), set())
+
+class ALongTable(unittest.TestCase):
+    """El núcleo entrega una página por lectura: lo último de una tabla de montajes larga cuenta como lo primero."""
+
+    def setUp(self):
+        self.proc = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.proc)
+        os.mkdir(os.path.join(self.proc, "self"))
+        self.info = os.path.join(self.proc, "self", "mountinfo")
+        lines = [ROOT] + [f"{100 + i} 30 0:{100 + i} / /srv/disk{i} rw,relatime shared:{i} - ext4 /dev/vd{i} rw" for i in range(200)]
+        with open(self.info, "w", encoding="utf-8", newline="\n") as f:
+            f.write("\n".join(lines + ["900 30 0:900 / /run/user/1000 rw - tmpfs tmpfs rw",
+                                       "901 30 0:901 / /opt/shared rw - nfs4 server:/shared rw"]) + "\n")
+        read = os.read
+        p = mock.patch.object(os, "read", lambda fd, n: read(fd, min(n, 4096)))
+        p.start()
+        self.addCleanup(p.stop)
+
+    def test_its_zones(self):
+        real_open, real_os_open = open, os.open
+
+        def where(path):
+            return self.info if path == "/proc/self/mountinfo" else path
+        with mock.patch("builtins.open", lambda path, *a, **k: real_open(where(path), *a, **k)), \
+                mock.patch.object(os, "open", lambda path, *a, **k: real_os_open(where(path), *a, **k)):
+            self.assertEqual([z["path"] for z in gate.tmpfs_zones()], ["/run/user/1000"])
+
+    def test_where_a_program_is(self):
+        self.assertFalse(privwatch._local_system_fs(905, "/opt/shared/tool", self.proc))
+        self.assertTrue(privwatch._local_system_fs(905, "/opt/other/tool", self.proc))
+
+    def test_without_one(self):
+        os.unlink(self.info)
+        self.assertEqual(textio.proc_table(self.info), "")
 
 
 class TheOthers(unittest.TestCase):
