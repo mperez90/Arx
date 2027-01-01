@@ -6954,8 +6954,14 @@ ES = {
         "(apagados:  arx canaries baits place)",
     "Ransomware baits: {n} · first in their folder: {first} · intact: {intact}":
         "Cebos contra ransomware: {n} · los primeros de su carpeta: {first} · intactos: {intact}",
-    "(touched: replaced at the next pass)":
-        "(tocado: se repone en la siguiente pasada)",
+    "(touched or moved: put right at the next pass)":
+        "(tocado o movido: se arregla en la siguiente pasada)",
+    "  {n} more in a disk or folder that is not here now: small hidden documents whose name starts with «.!»; "
+    "delete them when it comes back.":
+        "  {n} más en un disco o una carpeta que ahora no está: documentos pequeños y ocultos cuyo nombre empieza por "
+        "«.!»; bórralos cuando vuelva.",
+    "                 {n} more in a disk or folder that is not here now":
+        "                 {n} más en un disco o una carpeta que ahora no está",
     "ransomware stopped at its first encrypted file: {exe} (pid {pid}) read a bait file and wrote {path} encrypted next to it":
         "ransomware parado en su primer fichero cifrado: {exe} (pid {pid}) leyó un fichero cebo y escribió {path} cifrado a su lado",
     "a process that opened a hidden bait file Arx planted and then wrote something encrypted in that same folder is an encryptor that reads each file and writes its encrypted copy":

@@ -58,6 +58,20 @@ def handle(at: int | str, name: str = "") -> dict | None:
         return None
 
 
+def open_handle(mount_fd: int, kept: dict) -> int:
+    """The inode of a handle, O_PATH, asked to the file system of `mount_fd` (open for reading). OSError otherwise: ESTALE
+    when that file system no longer has it."""
+    import ctypes
+    raw = bytes.fromhex(str(kept.get("bytes")))
+    buf = ctypes.create_string_buffer(len(raw).to_bytes(4, sys.byteorder)
+                                      + int(kept.get("type")).to_bytes(4, sys.byteorder, signed=True) + raw)
+    fd = _load().open_by_handle_at(mount_fd, buf, getattr(os, "O_PATH", 0) | os.O_CLOEXEC)
+    if fd < 0:
+        code = ctypes.get_errno()
+        raise OSError(code, os.strerror(code))
+    return fd
+
+
 def other_subvolume(kept, now) -> bool:
     """¿Son dos identificadores de btrfs que solo se distinguen en el subvolumen?"""
     if not (isinstance(kept, dict) and isinstance(now, dict)) or kept.get("type") != now.get("type") \

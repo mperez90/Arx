@@ -2746,6 +2746,9 @@ def _uninstall() -> int:
         n = ransomcanary.remove_all()
         if n:
             print(tr("✓ {n} ransomware bait file(s) removed from your data folders.", n=n))
+        if left_out := len(ransomcanary.load()):
+            print(tr("  {n} more in a disk or folder that is not here now: small hidden documents whose name starts with "
+                     "«.!»; delete them when it comes back.", n=left_out))
     except Exception:  # noqa: BLE001
         pass
     if not keep_gate:

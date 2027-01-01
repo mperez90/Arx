@@ -15,6 +15,8 @@ Los cebos son de Arx: se registran (dispositivo, inodo, huella), nunca se aprend
 """
 from __future__ import annotations
 
+import contextlib
+import errno
 import hashlib
 import io
 import os
@@ -125,6 +127,8 @@ LOCAL_FS = frozenset({"ext2", "ext3", "ext4", "xfs", "btrfs", "f2fs", "zfs", "jf
 SUBVOL_FS = frozenset({"btrfs", "zfs", "bcachefs"})   # subvolúmenes: otro st_dev sin ser un punto de montaje
 REMOTE_FS = frozenset({"nfs", "nfs4", "cifs", "smb3", "smbfs", "9p", "ceph", "glusterfs", "afs", "davfs", "sshfs",
                        "lustre", "gpfs", "beegfs", "ncpfs"})
+# sin permisos ni números de inodo que duren: un cebo ahí cambiaría en cada montaje
+PLAIN_FS = frozenset({"vfat", "msdos", "exfat", "ntfs", "ntfs3", "hfs", "hfsplus", "iso9660", "udf"})
 
 
 def _remote(kind: str | None) -> bool:
@@ -176,7 +180,9 @@ def candidate_dirs(roots: list[str], limit: int = MAX_DIRS, skip: list[str] | No
         except OSError:
             continue
         kind = fs_of(root, mounts)
-        if _remote(kind):   # la raíz misma: cualquiera local (también overlay, un sistema entero sobre overlay)
+        # la raíz misma: cualquiera local (también overlay, un sistema entero sobre overlay) que guarde los permisos del
+        # cebo y el número de su inodo
+        if _remote(kind) or kind in PLAIN_FS:
             continue
         stack = [(root, 0, dev, kind)]
         while stack and seen < WALK_MAX:
@@ -297,7 +303,7 @@ def place(roots: list[str], cfg: dict | None = None, now: float | None = None, r
     away: dict[str, list[dict]] = {}   # nombre → los que no están en su ruta: su carpeta puede aparecer en otra
     for c in items:
         by_dir.setdefault(os.path.dirname(c["path"]), []).append(c)
-        if _away(c):
+        if _off(c):
             away.setdefault(os.path.basename(c["path"]), []).append(c)
     sbs: dict[int, dict | None] = {}
     placed = kept = first = again = 0
@@ -328,7 +334,7 @@ def place(roots: list[str], cfg: dict | None = None, now: float | None = None, r
             if back is not None:   # su carpeta, con otro nombre o montada en otro sitio
                 name = os.path.basename(back["path"])
                 away[name] = [c for c in away[name] if c is not back]
-                back.update({"path": os.path.join(d, name), "dev": dst.st_dev, "dir": dst.st_ino})
+                back.update({"path": os.path.join(d, name), "dev": dst.st_dev, "dir": dst.st_ino, **_disk(d)})
                 wanted.append(back)
                 again += 1
                 kept += 1
@@ -338,10 +344,10 @@ def place(roots: list[str], cfg: dict | None = None, now: float | None = None, r
                 sbs[dst.st_dev] = ext4hash.superblock(d)
             seed = int(hashlib.sha256(os.fsencode(f"{d}|{now}")).hexdigest()[:8], 16)
             # los apuntados en esta ruta que ahora no se ven (otro disco montado encima) conservan su nombre
-            taken = [os.path.basename(c["path"]) for c in mine if _away(c)]
+            taken = [os.path.basename(c["path"]) for c in mine if _off(c)]
             for seed in range(seed, seed + 32):
                 name, by_hash = choose_name(d, existing + taken, sbs[dst.st_dev], seed, rest)
-                if name not in taken:
+                if name not in existing and name not in taken:
                     break
             path = os.path.join(d, name)
             data = content(os.path.splitext(name)[1], seed)
@@ -363,13 +369,13 @@ def place(roots: list[str], cfg: dict | None = None, now: float | None = None, r
             os.close(dfd)
         wanted.append({"path": path, "dev": st.st_dev, "ino": st.st_ino, "size": st.st_size, "dir": dst.st_ino,
                        "sha256": hashlib.sha256(data).hexdigest(), "at": now, "first": top,
-                       "by_hash": by_hash, **({"handle": fh} if fh else {})})
+                       "by_hash": by_hash, **({"handle": fh} if fh else {}), **_disk(d)})
         placed += 1
         first += top
     still = {id(c) for c in wanted}
     # un directorio que ya no lo merece: el cebo se va. Si su disco no está montado, o su carpeta tiene otro nombre,
     # sigue siendo de Arx y apuntado
-    gone = [c for c in items if id(c) not in still and not _remove_one(c) and _away(c)]
+    gone = [c for c in items if id(c) not in still and _retire(c) is None]
     _save([*wanted, *_newest(gone, s["max_dirs"])])
     if placed or again:
         stateseal.now()
@@ -377,12 +383,101 @@ def place(roots: list[str], cfg: dict | None = None, now: float | None = None, r
 
 
 def _newest(items: list[dict], limit: int) -> list[dict]:
-    return sorted(items, key=lambda c: -float(c.get("at") or 0))[:limit]
+    """Los que se siguen apuntando: antes los de un disco conocido, que se sabrá si vuelven; después, los últimos."""
+    return sorted(items, key=lambda c: (not c.get("fs"), -float(c.get("at") or 0)))[:limit]
+
+
+# ── en qué disco está cada uno ───────────────────────────────────────────────
+_ids: dict = {"table": None, "of": {}}
+
+
+def _fs_id(m: dict | None) -> str:
+    """El nombre del sistema de ficheros de ese montaje, que no cambia al desmontarlo ni al arrancar: su UUID, o en zfs el de
+    su conjunto. "": no se sabe."""
+    if not m:
+        return ""
+    table = config.mount_table()
+    if _ids["table"] is not table:
+        _ids.update(table=table, of={})
+    known = _ids["of"]
+    if m["dev"] not in known:
+        try:
+            from arx.modules import custodybook
+            got = f"zfs:{m['source']}" if m["fstype"] == "zfs" else custodybook._disk_id(m["dev"])
+        except (OSError, ValueError):
+            got = ""
+        if not got:
+            return ""        # udev may not have looked at it yet: asked again next time
+        known[m["dev"]] = got
+    return known[m["dev"]]
+
+
+def _disk(folder: str) -> dict:
+    """Lo que se apunta del disco de esa carpeta: {} si no se sabe cuál es."""
+    fs = _fs_id(config.mount_at(folder)[0])
+    return {"fs": fs} if fs else {}
+
+
+def _find(c: dict) -> str | None:
+    """Dónde está ahora ese cebo, preguntado a su sistema de ficheros por el identificador que le dio: su ruta, "" si ya no
+    existe, o None si su disco no está montado o no se puede saber."""
+    if not c.get("fs") or not c.get("handle"):
+        return None
+    for m in sorted(config.mount_table() or (), key=lambda m: len(m["root"])):
+        if _remote(m["fstype"]) or _fs_id(m) != c["fs"]:
+            continue
+        got = _ask(c, m)
+        if got is not None:
+            return got
+    return None
+
+
+def _ask(c: dict, m: dict) -> str | None:
+    if (config.mount_at(m["point"])[0] or {}).get("id") != m["id"]:      # covered by another mount
+        return None
+    with contextlib.suppress(OSError, ValueError, TypeError, AttributeError):
+        at = os.open(m["point"], os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC | os.O_NONBLOCK)
+        try:
+            fd = sameinode.open_handle(at, c["handle"])
+        except OSError as e:
+            return "" if e.errno == errno.ESTALE else None
+        finally:
+            os.close(at)
+        try:
+            st = os.fstat(fd)
+            if not st.st_nlink:
+                return ""
+            path = os.readlink(f"/proc/self/fd/{fd}")
+            seen = os.lstat(path)        # through this mount it may not be reachable, and then that path is not its own
+            return path if (seen.st_dev, seen.st_ino) == (st.st_dev, st.st_ino) else None
+        finally:
+            os.close(fd)
+    return None
+
+
+def _retire(c: dict) -> bool | None:
+    """Quita ese cebo, también si su carpeta tiene otro nombre o su disco está montado en otro sitio. True: quitado; False:
+    ya no existe o no es él; None: no está a mano, y sigue apuntado."""
+    if _remove_one(c):
+        return True
+    if not _off(c):
+        return False
+    at = _find(c)
+    if not at:
+        return None if at is None else False
+    return _remove_one({**c, "path": at}) or None
 
 
 def _away(c: dict) -> bool:
-    """¿No está su carpeta (un disco sin montar, otro nombre)? Con la carpeta ahí y sin el fichero, alguien lo borró: eso
-    es False."""
+    """¿Está en un disco o una carpeta que no está a mano? Lo borrado, o lo que solo ha cambiado de sitio, no."""
+    return _off(c) and _find(c) is None
+
+
+def _off(c: dict) -> bool:
+    """¿Lo que hay en su ruta no es su carpeta (otro disco o ninguno, otro nombre)? Con la carpeta ahí y sin el fichero,
+    alguien lo borró: eso es False."""
+    if c.get("fs") and _disk(os.path.dirname(c["path"])).get("fs", c["fs"]) != c["fs"]:
+        return True
     try:
         if os.lstat(c["path"]).st_ino == c.get("ino"):
             return False
@@ -465,15 +560,16 @@ def _intact(c: dict) -> bool:
 
 
 def _renumber(c: dict) -> bool:
-    """El número de disco de un cebo que sigue puesto, y su identificador si no se apuntó: los de ahora. True si cambió."""
-    now, fh = identity(c), c.get("handle") or sameinode.handle(c["path"])
+    """El número y el nombre del disco de un cebo que sigue puesto, y su identificador si no se apuntó: los de ahora. True si cambió."""
+    now, fh, folder = identity(c), c.get("handle") or sameinode.handle(c["path"]), os.path.dirname(c["path"])
     try:
-        top = os.stat(os.path.dirname(c["path"])).st_ino
+        top = os.stat(folder).st_ino
     except OSError:
         return False
-    if now is None or (now[0] == c.get("dev") and fh == c.get("handle") and top == c.get("dir")):
+    fs = _disk(folder).get("fs", c.get("fs"))
+    if now is None or (now[0] == c.get("dev") and fh == c.get("handle") and top == c.get("dir") and fs == c.get("fs")):
         return False
-    c.update({"dev": now[0], "dir": top, **({"handle": fh} if fh else {})})
+    c.update({"dev": now[0], "dir": top, **({"handle": fh} if fh else {}), **({"fs": fs} if fs else {})})
     return True
 
 
@@ -494,7 +590,7 @@ def _adopt(c: dict) -> bool:
             os.close(fd)
     except OSError:
         return False
-    c.update(dev=now.st_dev, handle=fh)
+    c.update(dev=now.st_dev, handle=fh, **_disk(os.path.dirname(c["path"])))
     return True
 
 
@@ -537,12 +633,36 @@ def remove_all() -> int:
     """Retira los que están. Los de un disco que no está montado siguen apuntados: se retiran cuando vuelva."""
     n, left = 0, []
     for c in load():
-        if _remove_one(c):
-            n += 1
-        elif _away(c):
+        done = _retire(c)
+        n += done is True
+        if done is None:
             left.append(c)
+    # a los que no se puede preguntar por su identificador se les busca por su nombre en las carpetas de datos
+    if lost := [c for c in left if not (c.get("fs") and c.get("handle"))]:
+        gone = _sweep(lost)
+        n += len(gone)
+        left = [c for c in left if id(c) not in gone]
     _save(left)
     return n
+
+
+def _sweep(items: list[dict]) -> set[int]:
+    by_name: dict[str, list[dict]] = {}
+    for c in items:
+        by_name.setdefault(os.path.basename(c["path"]), []).append(c)
+    gone: set[int] = set()
+    for d, _n in candidate_dirs(roots(), WALK_MAX, skip=web_roots()):
+        dfd = safepath.open_dir(d)
+        if dfd is None:
+            continue
+        try:
+            found = [(c, n) for n in os.listdir(dfd) for c in by_name.get(n, ()) if _same_bait(c, dfd, n)]
+        except OSError:
+            continue
+        finally:
+            os.close(dfd)
+        gone.update(id(c) for c, n in found if _remove_one({**c, "path": os.path.join(d, n)}))
+    return gone
 
 
 def is_canary(path: str) -> bool:
@@ -593,7 +713,7 @@ def run_cli(action: str | None) -> int:
     for c in sorted(items, key=lambda c: c["path"]):
         marks = ("1º " if c.get("first") else "   ") + (
             "" if _intact(c) else tr("(its disk or folder is not here now)") if _away(c)
-            else tr("(touched: replaced at the next pass)"))
+            else tr("(touched or moved: put right at the next pass)"))
         print(f"  {marks} {printable(c['path'])}")
     return 0
 

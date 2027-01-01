@@ -609,6 +609,8 @@ def cmd_status(args: argparse.Namespace) -> int:
     if rb["baits"] or not rb["enabled"]:
         print(tr("  ransom baits   {n} in your data folders · {first} first in their folder", n=rb["baits"],
                  first=rb["first"]) if rb["enabled"] else tr("  ransom baits   off  (arx canaries baits place)"))
+    if rb["away"]:
+        print(tr("                 {n} more in a disk or folder that is not here now", n=rb["away"]))
     gst = config.read_json(config.state_dir() / "gate_state.json", {}) or {}
     from arx.modules import gate as _gate
     zc = _gate.cover_short(gst.get("cover") or {}) if isinstance(gst, dict) else None

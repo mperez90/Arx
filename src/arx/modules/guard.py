@@ -2020,14 +2020,15 @@ def _canaries_wait(mounts, tops: list[str], t0: float) -> None:
     """Hasta la pasada siguiente: la de siempre, o antes si cambió un disco de datos y ya está quieto."""
     end = time.monotonic()
     soonest, latest = end + max(CANARY_GAP_S, 20 * (end - t0)), end + CANARY_EVERY_S
-    moved = None
+    moved = since = None
     while (now := time.monotonic()) < latest:
-        if moved is not None and now >= max(soonest, moved + CANARY_SETTLE_S):
+        if moved is not None and now >= max(soonest, min(moved + CANARY_SETTLE_S, since + CANARY_GAP_S)):
             return
         time.sleep(CANARY_LOOK_S)
         try:
             if mounts.changed(tops):
                 moved = time.monotonic()
+                since = moved if since is None else since      # sin parar de montar (contenedores), no se espera más
         except Exception as _err:  # noqa: BLE001 - sin la tabla de montajes, la pasada de siempre
             vitals.swallowed("guard._canaries_wait", _err)
 

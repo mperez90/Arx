@@ -296,6 +296,15 @@ class Placement(Base):
         self.assertEqual(self.pass_(now=5.0)["placed"], 1)
         self.assertIn(old["ino"], {c["ino"] for c in ransomcanary.load() if c["path"] == old["path"]})
 
+    def test_a_name_already_there_is_not_used_again(self):
+        self.dirs({"a": 5})
+        names = iter([".!taken.pdf", ".!taken.pdf", ".!free.pdf"])
+        with open(os.path.join(self.data, "a", ".!taken.pdf"), "w") as f:
+            f.write("of the person")
+        with mock.patch.object(ransomcanary, "choose_name", lambda *a, **k: (next(names), False)):
+            self.assertEqual(self.pass_()["placed"], 1)
+        self.assertEqual([os.path.basename(c["path"]) for c in ransomcanary.load()], [".!free.pdf"])
+
     def test_the_ones_away_have_a_limit(self):
         items = [{"path": f"/nowhere/{i}/x", "dev": 1, "ino": i, "dir": 1, "at": i} for i in range(1, 8)]
         ransomcanary._save(items)
@@ -314,6 +323,73 @@ class Placement(Base):
         self.assertEqual(ransomcanary.remove_all(), 1)
         self.assertEqual((ransomcanary.load(), self.baits("disk")), ([], []))
 
+    def on_disk(self, name):
+        """Lo que se apunte desde ahora es del disco `name`."""
+        p = mock.patch.object(ransomcanary, "_disk", lambda folder: {"fs": name} if name else {})
+        p.start()
+        self.addCleanup(p.stop)
+
+    def test_two_disks_that_take_turns_in_the_same_place(self):
+        """La raíz de dos discos tiene el mismo número: la carpeta «es la misma» y el cebo de uno no está en el otro."""
+        self.dirs({"disk": 5})
+        disk, out = os.path.join(self.data, "disk"), os.path.join(self.d, "out")
+        os.mkdir(out)
+        self.on_disk("A")
+        self.pass_(now=1.0)
+        (a,) = ransomcanary.load()
+        os.rename(a["path"], os.path.join(out, "a"))
+        self.on_disk("B")
+        self.assertEqual(self.pass_(now=2.0)["placed"], 1)
+        self.assertEqual(ransomcanary.summary()["away"], 1)
+        (b,) = [c for c in ransomcanary.load() if c["fs"] == "B"]
+        self.assertNotEqual(a["path"], b["path"])
+        for now in (3.0, 5.0):
+            os.rename(b["path"], os.path.join(out, "b")), os.rename(os.path.join(out, "a"), a["path"])
+            self.on_disk("A")
+            self.assertEqual(self.pass_(now=now)["placed"], 0)
+            self.assertTrue(ransomcanary._intact(a))
+            os.rename(a["path"], os.path.join(out, "a")), os.rename(os.path.join(out, "b"), b["path"])
+            self.on_disk("B")
+            self.assertEqual(self.pass_(now=now + 1)["placed"], 0)
+            self.assertEqual({c["ino"] for c in ransomcanary.load()}, {a["ino"], b["ino"]})
+        self.assertEqual(len(self.baits("disk")), 1)
+        self.assertTrue(disk)
+
+    def test_a_deleted_folder_is_forgotten_when_its_disk_says_so(self):
+        self.dirs({"2026-01-01": 5, "b": 4})
+        self.pass_()
+        shutil.rmtree(os.path.join(self.data, "2026-01-01"))
+        with mock.patch.object(ransomcanary, "_find", lambda c: None):      # no se sabe: sigue apuntado
+            self.assertEqual(ransomcanary.summary()["away"], 1)
+            self.pass_()
+            self.assertEqual(len(ransomcanary.load()), 2)
+        with mock.patch.object(ransomcanary, "_find", lambda c: ""):
+            self.assertEqual(ransomcanary.summary()["away"], 0)
+            self.pass_()
+        self.assertEqual([os.path.basename(os.path.dirname(c["path"])) for c in ransomcanary.load()], ["b"])
+
+    def test_removal_finds_the_bait_of_a_renamed_folder(self):
+        for handle in (False, True):
+            with self.subTest(handle=handle):
+                self.dirs({"a": 5})
+                self.pass_()
+                (c,) = ransomcanary.load()
+                new = os.path.join(self.data, "z")
+                os.rename(os.path.join(self.data, "a"), new)
+                there = os.path.join(new, os.path.basename(c["path"]))
+                if handle:
+                    ransomcanary._save([{**c, "fs": "A", "handle": {"type": 1, "bytes": "00"}}])
+                with mock.patch.object(ransomcanary, "_find", lambda c: there if handle else None), \
+                        mock.patch.object(ransomcanary, "roots", lambda cfg=None: [self.data]), \
+                        mock.patch.object(ransomcanary, "web_roots", lambda: []):
+                    self.assertEqual(ransomcanary.remove_all(), 1)
+                self.assertEqual((ransomcanary.load(), self.baits("z")), ([], []))
+                shutil.rmtree(new)
+
+    def test_the_limit_keeps_first_what_is_of_a_known_disk(self):
+        items = [{"path": f"/nowhere/{i}/x", "dev": 1, "ino": i, "dir": 1, "at": i, **({"fs": "A"} if i < 3 else {})}
+                 for i in range(1, 8)]
+        self.assertEqual([c["at"] for c in ransomcanary._newest(items, 3)], [2, 1, 7])
 
     def test_data_disks_mounted_below_get_baits_but_never_network_or_fuse(self):
         mounts = {"/": "ext4", "/srv/datos": "xfs", "/srv/nas": "nfs4", "/srv/s3": "fuse.s3fs", "/srv/vol": "btrfs"}
@@ -322,6 +398,8 @@ class Placement(Base):
         self.assertIs(cross("/srv/nas", 3, 1, "ext4", mounts), False)          # en red: el que cifra está en otra
         self.assertIs(cross("/srv/s3", 4, 1, "ext4", mounts), False)
         self.assertEqual(cross("/srv/vol/sub", 9, 5, "btrfs", mounts), "btrfs")  # subvolumen: otro st_dev, sin montaje
+        for plain in ("vfat", "exfat", "ntfs3", "iso9660"):       # sin dueños ni identificadores que duren
+            self.assertIs(cross("/srv/usb", 6, 1, "ext4", {**mounts, "/srv/usb": plain}), False, plain)
         self.assertIs(cross("/srv/raro", 9, 1, "ext4", mounts), False)         # otro dispositivo sin montaje en ext4
         self.assertEqual(cross("/srv/x", 1, 1, "ext4", mounts), "ext4")
         self.dirs({"a": 5})
@@ -744,6 +822,60 @@ class DisksThatComeAndGo(unittest.TestCase):
         self.assertEqual(self.waited([1000, 1020]), 1020 + guard.CANARY_SETTLE_S)
         self.assertEqual(self.waited([10]), guard.CANARY_GAP_S)
         self.assertEqual(self.waited([10], took=60.0), 1200.0)
+        always = [1000 + guard.CANARY_LOOK_S * i for i in range(2000)]       # montajes que no paran: un tope
+        self.assertLessEqual(self.waited(always), 1000 + guard.CANARY_GAP_S + guard.CANARY_LOOK_S)
+        self.assertGreaterEqual(self.waited(always), 1000 + guard.CANARY_SETTLE_S)
+
+    def real(self, *lines):
+        from arx import config
+        return config.parse_mountinfo("".join(f"{line}\n" for line in lines))
+
+    def test_the_name_of_a_disk(self):
+        from arx.modules import custodybook
+        table = self.real("30 1 8:1 / / rw - ext4 /dev/sda1 rw", "40 30 0:44 / /tank/a rw - zfs tank/a rw")
+        names, asked = {os.makedev(8, 1): ""}, []
+        with mock.patch.object(ransomcanary.config, "mount_table", side_effect=lambda *a: table), \
+                mock.patch.object(custodybook, "_disk_id", lambda dev: asked.append(dev) or names[dev]):
+            self.assertEqual(ransomcanary._fs_id(None), "")
+            self.assertEqual(ransomcanary._fs_id(table[1]), "zfs:tank/a")
+            self.assertEqual(ransomcanary._fs_id(table[0]), "")
+            names[os.makedev(8, 1)] = "uuid-1"                      # udev ya lo ha mirado
+            self.assertEqual(ransomcanary._fs_id(table[0]), "uuid-1")
+            self.assertEqual(ransomcanary._fs_id(table[0]), "uuid-1")
+            self.assertEqual(len(asked), 2)
+            table = self.real("30 1 8:1 / / rw - ext4 /dev/sda1 rw")     # otro montaje: el número puede ser de otro
+            names[os.makedev(8, 1)] = "uuid-2"
+            self.assertEqual(ransomcanary._fs_id(table[0]), "uuid-2")
+
+    def test_where_is_it_now(self):
+        table = self.real("30 1 8:1 / / rw - ext4 /dev/sda1 rw", "41 30 8:2 /sub/deep /mnt/part rw - xfs /dev/sda2 rw",
+                          "42 30 8:2 / /mnt/all rw - xfs /dev/sda2 rw", "43 30 0:50 / /mnt/net rw - nfs4 h:/x rw")
+        ids = {30: "A", 41: "B", 42: "B", 43: "B"}
+        c, asked, says = {"fs": "B", "handle": {"type": 1, "bytes": "00"}}, [], {}
+        with mock.patch.object(ransomcanary.config, "mount_table", side_effect=lambda *a: table), \
+                mock.patch.object(ransomcanary, "_fs_id", lambda m: ids[m["id"]]), \
+                mock.patch.object(ransomcanary, "_ask", lambda c, m: asked.append(m["id"]) or says.get(m["id"])):
+            self.assertIsNone(ransomcanary._find(c))
+            self.assertEqual(asked, [42, 41])          # primero el que lo enseña entero; ni otro disco ni la red
+            says[41] = "/mnt/part/x"
+            self.assertEqual(ransomcanary._find(c), "/mnt/part/x")
+            says[42] = ""
+            self.assertEqual(ransomcanary._find(c), "")
+            self.assertIsNone(ransomcanary._find({"fs": "C", "handle": c["handle"]}))
+            self.assertIsNone(ransomcanary._find({"fs": "B"}))
+
+    def test_what_the_disk_answers(self):
+        import errno
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d)
+        m, c = {"id": 7, "point": d}, {"handle": {"type": 1, "bytes": "00"}}
+        for code, want in ((errno.ESTALE, ""), (errno.EPERM, None), (errno.EOPNOTSUPP, None)):
+            with mock.patch.object(ransomcanary.config, "mount_at", lambda p: ({"id": 7}, p)), \
+                    mock.patch.object(ransomcanary.sameinode, "open_handle", side_effect=OSError(code, "x")):
+                self.assertEqual(ransomcanary._ask(c, m), want)
+        with mock.patch.object(ransomcanary.config, "mount_at", lambda p: ({"id": 8}, p)), \
+                mock.patch.object(ransomcanary.sameinode, "open_handle", side_effect=AssertionError("tapado por otro")):
+            self.assertIsNone(ransomcanary._ask(c, m))
 
 
 if __name__ == "__main__":
