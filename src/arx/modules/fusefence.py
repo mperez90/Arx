@@ -688,6 +688,8 @@ def safe_open(path: str, flags: int = os.O_RDONLY, follow: bool = True) -> int |
             st = os.stat(path, follow_symlinks=follow)
             if _stat.S_ISREG(st.st_mode) and _kernel_guarded(st):
                 return _no("guarded")
+            if _stat.S_ISREG(st.st_mode) and _in_custody(st, path=path):
+                return _no("custody")
             return os.open(path, flags | (0 if follow else getattr(os, "O_NOFOLLOW", 0)))
         except OSError as e:
             return _no(_errwhy(e))
@@ -824,6 +826,52 @@ def _kernel_guarded(st) -> bool:
         return False
 
 
+CLOSED_MARK = "/run/arx/custody.on"     # selfprotect.SOCK's folder and custody.HINT: nothing to load when it is not there
+_closed: dict = {"given": None}        # in the worker: the folders in custody, as Arx told it with the request
+_asking = threading.local()
+
+
+def closed_now() -> list[str]:
+    """The folders in custody that this process has no business reading. Empty in the gate, which looks after them."""
+    if _closed["given"] is not None:
+        return _closed["given"]
+    if "arx.modules.custody" not in sys.modules and not os.path.exists(CLOSED_MARK):
+        return []
+    if getattr(_asking, "on", False):       # a file read while asking the gate which folders they are
+        return []
+    _asking.on = True
+    try:
+        from arx.modules import custody
+        return custody.roots_for_readers()
+    except Exception:  # noqa: BLE001 - not known: the kernel decides, as always
+        return []
+    finally:
+        _asking.on = False
+
+
+def adopt_closed(roots) -> None:
+    """In the worker: the folders in custody that Arx knows of."""
+    if isinstance(roots, list):
+        _closed["given"] = [r for r in roots if isinstance(r, str) and r.startswith("/")]
+
+
+def _in_custody(st, pfd: int = -1, path: str = "") -> bool:
+    """Is that file (an O_PATH descriptor, or a path where there is no /proc) in custody? Arx does not ask the kernel to
+    open it: it would be refused, and the refusal is a notice about somebody who tried. Its links are already followed;
+    the same path inside a container is another file, and that one is read as always."""
+    roots = closed_now()
+    if not roots:
+        return False
+    try:
+        at = os.readlink(f"/proc/self/fd/{pfd}") if pfd >= 0 else os.path.realpath(path)
+        if not any(at == r or at.startswith(r.rstrip("/") + "/") for r in roots):
+            return False
+        here = os.stat(at, follow_symlinks=False)
+    except OSError:
+        return False
+    return (here.st_dev, here.st_ino) == (st.st_dev, st.st_ino)
+
+
 def quiet(fd: int) -> int:
     """El mismo descriptor, sin que leer por él cambie la hora de lectura del fichero (O_NOATIME, puesto ya abierto: si
     no se puede, se lee igual). Esa hora es una prueba, y la de un señuelo es un aviso: la lectura de Arx no la toca.
@@ -844,6 +892,8 @@ def _open_checked(pfd: int, st, flags: int) -> int | None:
             return _no("type")
         if _stat.S_ISREG(mode) and _kernel_guarded(st):
             return _no("guarded")   # B111b: lo que el núcleo guarda para el gate no lo abre nadie más de Arx
+        if _stat.S_ISREG(mode) and _in_custody(st, pfd):
+            return _no("custody")
         return quiet(os.open(f"/proc/self/fd/{pfd}", flags))
     return os.open(f"/proc/self/fd/{pfd}", flags)
 

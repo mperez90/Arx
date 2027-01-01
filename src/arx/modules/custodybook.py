@@ -2677,6 +2677,13 @@ class Book:
         if fd >= 0:
             os.close(fd)
 
+    def __del__(self, close=os.close) -> None:
+        """One that is let go without handing over keeps nothing open."""
+        fd, self._mounts_fd = getattr(self, "_mounts_fd", -1), -1
+        if fd >= 0:
+            with contextlib.suppress(OSError):
+                close(fd)
+
     # ── irse ──────────────────────────────────────────────────────────────
     def handover(self) -> None:
         """Este gate se va: cierra lo suyo y lo fijado sigue decidiendo hasta que otro lo recoja."""

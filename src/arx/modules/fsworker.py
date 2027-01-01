@@ -441,6 +441,7 @@ def _do(req: dict) -> tuple[dict | None, bytes]:
     import stat as _stat
     from arx.modules import fusefence
     fusefence.adopt_hung(req.get("hung"))
+    fusefence.adopt_closed(req.get("closed"))
     op, path = req.get("op"), req.get("path")
     follow = bool(req.get("follow", True))
     if op == "stat":
@@ -798,7 +799,8 @@ def call(req: dict, deadline_s: float = DEADLINE_S, anyos: bool = False) -> tupl
         if isinstance(path, str) and path.startswith("/") and fusefence.risky(path) is not None:
             return None   # revisión L4 ronda 2 (N7): a un montaje que no se lee no se manda a nadie
         if not NO_PROCESSES:
-            req = {**req, "hung": fusefence.hung_list()}   # y el trabajador sabe cuáles son (es otro proceso)
+            # y el trabajador sabe cuáles son (es otro proceso), y qué carpetas están en custodia
+            req = {**req, "hung": fusefence.hung_list(), "closed": fusefence.closed_now()}
     slots = _dns_slots if req.get("op") in ("resolve", "fqdn") else _slots   # ronda 3: la DNS, con sus propios
     if not slots.acquire(timeout=deadline_s):
         return None

@@ -13,7 +13,8 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 sys.path.insert(0, os.path.dirname(__file__))
 
 from arx.console import relay
-from arx.modules import custody, custody_cli, doctor, firstcopy, integrity, recovery, response, sandbox, selfprotect
+from arx.modules import (custody, custody_cli, doctor, firstcopy, fsworker, fusefence, integrity, recovery, response,
+                         sandbox, selfprotect)
 from arx.modules.response import vault
 
 
@@ -99,6 +100,83 @@ class CopiesAndAnalysis(_Tree):
             fc._save_now(f.fileno(), os.fstat(f.fileno()), self.site + "/index.html", 1, {}, None, 0, None)
 
 
+class WhatArxReads(_Tree):
+    """The common way to open a file for Arx: what is in custody is not even tried."""
+
+    def setUp(self):
+        super().setUp()
+        self.inside = os.path.join(self.held, "a.c")
+        self.beside = os.path.join(self.site, "motores.txt")
+        p = mock.patch.dict(fusefence._closed, given=None)
+        p.start()
+        self.addCleanup(p.stop)
+
+    def opened(self, path):
+        """What safe_open gives for `path`, and whether its content was asked for (O_PATH opens nothing)."""
+        real, asked = os.open, []
+
+        def seen(p, flags, *a, **k):
+            fd = real(p, flags, *a, **k)
+            if not flags & getattr(os, "O_PATH", 0) and os.fstat(fd).st_ino == os.stat(path).st_ino:
+                asked.append(p)
+            return fd
+        with mock.patch.object(os, "open", seen):
+            fd = fusefence.safe_open(path)
+        if fd is not None:
+            os.close(fd)
+        return fd is not None, bool(asked)
+
+    def test_a_file_in_custody_is_not_asked_for(self):
+        self.assertEqual(self.opened(self.inside), (True, True))
+        self.close_it()
+        self.assertEqual(self.opened(self.inside), (False, False))
+        self.assertEqual(self.opened(self.beside), (True, True))
+
+    def test_nor_through_a_link_from_outside(self):
+        link = os.path.join(self.site, "link.c")
+        os.symlink(self.inside, link)
+        self.close_it()
+        self.assertEqual(self.opened(link), (False, False))
+
+    def test_the_gate_reads_what_it_looks_after(self):
+        self.close_it()
+        with mock.patch.dict(custody._known, here=custody._here(), own=[self.held]):
+            self.assertEqual(self.opened(self.inside), (True, True))
+
+    def test_the_same_path_of_a_container_is_another_file(self):
+        self.close_it()
+        self.assertTrue(fusefence._in_custody(os.stat(self.inside), path=self.inside))
+        self.assertFalse(fusefence._in_custody(os.stat(self.beside), path=self.inside))
+
+    def test_the_helper_process_knows_them_from_the_request(self):
+        got = fsworker.file_hash(self.inside)
+        self.assertTrue(got)
+        self.close_it()
+        self.assertIsNone(fsworker.file_hash(self.inside))
+        self.assertTrue(fsworker.file_hash(self.beside))
+
+    def test_the_helper_process_never_asks_the_gate(self):
+        fusefence.adopt_closed([self.held, 7, "relative"])
+        with mock.patch.object(custody, "roots_now", side_effect=AssertionError("asked")):
+            self.assertEqual(fusefence.closed_now(), [self.held])
+            self.assertEqual(self.opened(self.inside), (False, False))
+
+    def test_while_asking_the_gate_nothing_waits_for_the_answer(self):
+        self.close_it()
+        seen = []
+
+        def gate(_req, **_k):
+            seen.append(fusefence.closed_now())
+            return self.gate
+        with mock.patch.object(selfprotect, "ask_gate", side_effect=gate):
+            self.assertEqual(fusefence.closed_now(), [self.held])
+        self.assertEqual(seen, [[]])
+
+    def test_the_mark_is_the_one_the_gate_leaves(self):
+        self.assertEqual(os.path.basename(fusefence.CLOSED_MARK), custody.HINT)
+        self.assertEqual(os.path.dirname(fusefence.CLOSED_MARK), "/run/arx")
+
+
 class WhatIsWatched(_Tree):
     def _drift(self, path):
         was = {"g": "web", "sha": "a" * 64, "size": 5, "mode": 0o644, "uid": 0, "gid": 0}
@@ -133,7 +211,8 @@ class WhatIsWatched(_Tree):
 
 class WhatDoctorSays(_Tree):
     def look(self):
-        with mock.patch.object(custody_cli, "unencrypted", return_value=getattr(self, "plain", None)):
+        with mock.patch.object(custody_cli, "unencrypted", return_value=getattr(self, "plain", None)), \
+                mock.patch.object(doctor, "_custody_unit", return_value=None):       # no el systemd de esta máquina
             r = doctor.check_custody({"cfg": {}})
         self.assertNotIn("{", r["detail"])
         return r["status"], r["detail"]

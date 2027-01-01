@@ -2125,6 +2125,11 @@ def roots_now() -> list[str]:
     return _known["roots"]
 
 
+def roots_for_readers() -> list[str]:
+    """What is in custody, for the parts of Arx that read files of the server. The gate itself has nothing to avoid."""
+    return [] if _known["own"] is not None else roots_now()
+
+
 UNIT_PREFIX = "arx-custody-"
 _units: dict = {"silent": float("-inf"), "since": {}}      # when the gate did not answer; unit → first time not decided
 
