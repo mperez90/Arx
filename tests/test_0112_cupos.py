@@ -17,7 +17,7 @@ from unittest import mock  # noqa: E402
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 sys.path.insert(0, os.path.dirname(__file__))
 
-from arx.ai import corpus, decisions  # noqa: E402
+from arx.ai import corpus, decisions, fingerprint  # noqa: E402
 from arx.modules import admins, containers, intrusion, privwatch, procsig, proctable, provenance, selfprotect  # noqa: E402
 from arx.modules import response as r  # noqa: E402
 from arx.modules.response import actors  # noqa: E402
@@ -97,6 +97,7 @@ class Base(unittest.TestCase):
                 (r, "quarantine_file", lambda *a, **k: None),
                 (r, "_packaged", lambda exe: False),
                 (r, "record", self.records.append),
+                (fingerprint, "content_hash", lambda path=None, pids=(): None),   # nada del /proc de quien la corre
                 (containers, "of_process", lambda pid: containers.identify(str(h.field(pid, 3)))),
                 (privwatch, "origin_of", lambda pid, proc=None, depth=16: None),
                 (admins, "account_is_admin", lambda name, uid=None, **k: {"ana": True, "bob": False,
