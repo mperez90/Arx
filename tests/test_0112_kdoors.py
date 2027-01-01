@@ -577,6 +577,15 @@ class WhoAsked(Host):
         self.assertIn("40", f["detail"])
         self.assertIn("kernel_module_request", kinds._PLANS)
 
+    def test_many_at_once_from_root(self):
+        """Como una sola: root no necesita que se los pidan y los hilos del núcleo prueban de uno en uno; un servicio que
+        pide por otros sí se dice."""
+        for who in ({"uid": 0, "user": "root", "comm": "cryptomgr_probe", "unit": None}, {"uid": None, "user": None},
+                    {"uid": 0, "user": "root", "unit": "web.service"}):
+            self.assertEqual(kdoors.findings([self.ev(None, n=40, **who)]), [], who)
+        f, = kdoors.findings([self.ev(None, n=40, uid=0, user="root", unit="NetworkManager.service")])
+        self.assertEqual((f["sev"], f["kind"]), ("med", "kernel_module_request"))
+
 
 class KexecLimit(unittest.TestCase):
     def setUp(self):

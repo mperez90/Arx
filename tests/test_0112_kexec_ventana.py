@@ -886,6 +886,17 @@ class Requests(unittest.TestCase):
         self.assertEqual((got[-1]["alias"], got[-1]["n"]), (None, 21))
         self.assertEqual({e["exe"] for e in got}, {f"/x/77-{KEXEC[0]}-{KEXEC[1]}"})
 
+    def test_the_kernel_and_a_service_do_not_share_their_share(self):
+        """Los hilos del núcleo también son uid 0: su ráfaga va aparte. La de una cuenta es una, esté donde esté."""
+        rows = [f"crypto-{i:03}" for i in range(m.REQ_BATCH + 5)]
+        for uid, want in ((0, [(None, 5, 1), ("crypto-zz1", 1, 9)]), (33, [(None, 6, 1)])):
+            g = self.guard([(uid, alias) for alias in (*rows, "crypto-zz1")])
+            items = {k: v[:32] + struct.pack("<Q", 9 if b"zz1" in v else 1) + v[40:] for k, v in b.map_items(REQS).items()}
+            with self.subTest(uid), mock.patch.object(b, "map_items", lambda fd, *a, **k: dict(items) if fd == REQS else {}), \
+                    mock.patch.object(m, "unit_of", lambda cg: cg):
+                got = [(e["alias"], e["n"], e["unit"]) for e in g.requests(now=0.0)]
+            self.assertCountEqual([e for e in got if e[0] not in rows], want)
+
     def test_many_at_once_do_not_hide_a_door(self):
         g = self.guard([(33, f"net-pf-{i}") for i in range(100, 100 + m.REQ_BATCH + 9)] + [(33, "ebt_snat"), (33, "esp6")])
         got = g.requests(now=0.0)

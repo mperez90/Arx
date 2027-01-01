@@ -1383,8 +1383,9 @@ class ModGuard:
 
     def requests(self, now: float | None = None) -> list[dict]:
         """0.1.2 (kdoors): quién pidió qué módulo desde la última vez. La misma cuenta con el mismo alias, una vez cada
-        REQ_AGAIN_S (un servicio que pregunta en bucle por algo que no hay); y de una cuenta, REQ_BATCH alias de cada
-        vez: los demás van juntos, contados (los alias de cifrado los escribe quien pregunta). Los de las puertas de
+        REQ_AGAIN_S (un servicio que pregunta en bucle por algo que no hay); y de cada cuenta, REQ_BATCH alias de cada
+        vez: los demás van juntos, contados (los alias de cifrado los escribe quien pregunta). Los de root se cuentan por
+        cgroup: los hilos del núcleo también son uid 0, y su ráfaga no le quita el sitio a la de un servicio. Los de las
         kdoors, siempre con su nombre."""
         if not self.requests_on:
             return []
@@ -1414,10 +1415,11 @@ class ModGuard:
         for first, alias, pid, n, uid, lu, cg, comm, exe in sorted(rows, key=lambda r: r[:3]):
             if (uid, alias) in self.asked:
                 continue
+            by = (uid, cg if uid == 0 else None)
             if first:
-                count[uid] = count.get(uid, 0) + 1
-            if count.get(uid, 0) > REQ_BATCH:
-                x = extra.setdefault(uid, {"pid": pid, "n": 0, "loginuid": lu, "comm": comm, "cg": cg, "exe": exe})
+                count[by] = count.get(by, 0) + 1
+            if count.get(by, 0) > REQ_BATCH:
+                x = extra.setdefault(by, {"pid": pid, "n": 0, "loginuid": lu, "comm": comm, "cg": cg, "exe": exe})
                 x["n"] += 1
                 continue
             if not first or len(self.asked) < MAX_ASKED:
@@ -1425,7 +1427,7 @@ class ModGuard:
             out.append({"pid": pid, "n": n, "kind": "module_request", "decision": "observed", "alias": alias,
                         "uid": uid, "loginuid": lu, "session_uid": session_uid(cg), "unit": unit_of(cg), "comm": comm,
                         "exe": running_exe(pid, *exe)})
-        for uid, x in extra.items():
+        for (uid, _cg), x in extra.items():
             out.append({"pid": x["pid"], "n": x["n"], "kind": "module_request", "decision": "observed", "alias": None,
                         "uid": uid, "loginuid": x["loginuid"], "session_uid": session_uid(x["cg"]),
                         "unit": unit_of(x["cg"]), "comm": x["comm"], "exe": running_exe(x["pid"], *x["exe"])})

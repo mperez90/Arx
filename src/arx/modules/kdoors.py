@@ -644,6 +644,8 @@ def findings(events: list[dict], now: float | None = None) -> list[dict]:
         who, target = _who(e)
         alias = e.get("alias")
         if alias is None:
+            if e.get("uid") in (0, None) and not _via(e):
+                continue          # root no necesita que se los pidan, y los hilos de cifrado del núcleo prueban de uno en uno
             out.append({"sev": "med", "kind": "kernel_module_request",
                         "detail": tr("{who} asked the kernel for {n} more modules at once", who=who, n=e.get("n")),
                         "why": tr("a program asks for the one it needs; going through a list is looking for what this "
