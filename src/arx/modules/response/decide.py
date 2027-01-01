@@ -346,6 +346,11 @@ def _handle(finding: dict, enforce: bool = False, authorized: bool = False,
             status = tr("observed and logged")
             if finding.get("engine_update") and finding.get("set"):
                 status += tr(" · if legitimate:  arx accept {fp}", fp=fp)
+            status += blocking.lift_proven_port(finding, now)
+            if finding.get("kind") == "listen_ports" and (finding.get("provenance") or {}).get("verified") is True \
+                    and entry.pop("blocked_before", None):   # what was asked when it came back is already answered
+                findings_store.drop_flag(fp, "blocked_before")
+                tier2.drop_pending(lambda p: tier2.pending_is(p, fp), tr("its program comes from a package"))
         elif tier == 1 and reason:
             outcome["tier"] = 0
             status = tr("protected ({reason}): observed only", reason=reason)

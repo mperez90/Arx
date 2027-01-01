@@ -326,6 +326,15 @@ def _flush_batch(entries: dict) -> None:
         _save_findings(cur)
 
 
+def drop_flag(fp: str, flag: str) -> None:
+    """One of `_KEEP_FLAGS` off, on disk too: writing the entry without it would bring it back from there."""
+    with config.locked():
+        cur = _read_findings()
+        if isinstance(cur.get(fp), dict) and cur[fp].get(flag):
+            cur[fp] = {k: v for k, v in cur[fp].items() if k != flag}
+            _save_findings(cur)
+
+
 EXIT_LOCK_S = 3.0      # al salir, lo que se espera al cerrojo del estado (lo demás de la salida también tiene plazo)
 
 

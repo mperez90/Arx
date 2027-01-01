@@ -19486,4 +19486,8 @@ ES = {
         "al arrancar el servidor, estas unidades corren antes que los servicios, y lo que está en custodia puede no estar cerrado aún para ellas: {units}. No son del sistema ni de un paquete. Mira qué hacen; para que se cierre antes, añádeles After={ours}",
     "{u} is not enabled: at the next start what is in custody is closed later, when the gate starts":
         "{u} no está habilitada: en el próximo arranque lo que está en custodia se cierra más tarde, cuando arranca el gate",
+    " · the port was blocked and is open again: its program comes from {package}":
+        " · el puerto estaba bloqueado y vuelve a estar abierto: su programa viene de {package}",
+    "its program comes from a package": "su programa viene de un paquete",
+    "a package": "un paquete",
 }

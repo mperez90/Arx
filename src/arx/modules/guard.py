@@ -199,6 +199,7 @@ def acts_on(finding: dict, enforce: bool, protect: bool) -> bool:
 LLM_MIN_INTERVAL_S = 300     # agrupa lo nuevo de 5 min en una sola consulta
 LLM_DAILY_BUDGET = 48        # consultas/día por host como máximo
 ENRICH_SWEEP_BUDGET_S = 10   # análisis estático por barrido: nunca retrasa la respuesta
+PROVE_SWEEP_BUDGET_S = 20    # and the proof of where a program comes from, which is cheap: until here
 
 
 # ── integridad ───────────────────────────────────────────────────────────────
@@ -2235,14 +2236,12 @@ def sweep(base: dict, enforce: bool = False, include_suid: bool = True,
         findings = _quietly(lambda: snapwrote.absorb(findings, base), findings)   # y lo que trajo cada snap
         # M3: adopta en silencio lo verificado mientras la base madura (si falla, nada se adopta: se avisa como siempre)
         findings = _quietly(lambda: _maturation_step(findings, base), findings)
-    deadline = time.monotonic() + ENRICH_SWEEP_BUDGET_S
     _quietly(lambda: provenance.set_batch_logins(
         str(f.get("item") or "").partition("@")[0] for f in findings
         if f.get("kind") == "login_users" and not response._was_cleared(response.fingerprint(f))), None)
     try:
         with sec("sweep.prepare"):
-            findings = _ready([_quietly(lambda f=f: _prepare(f, enrich=time.monotonic() < deadline), f)
-                               for f in findings])
+            findings = _ready(_prepare_all(findings))
     finally:
         provenance.set_batch_logins(())
     from arx.modules import engineup
@@ -2553,8 +2552,41 @@ def _prepare_remember(key: str, signature: tuple, result: dict) -> None:
     _prepared[key] = (time.monotonic(), signature, copy.deepcopy(result))
 
 
-def _prepare(finding: dict, enrich: bool = True) -> dict:
-    """Limpia lo que controla el atacante y añade el veredicto estático si aplica.
+_PREPARE_ORDER = {"processes": 1, "executables": 2}   # a service in use first, then what runs, then files at rest
+_PACKAGE_DIRS = ("/usr/", "/bin/", "/sbin/", "/lib/", "/lib64/", "/opt/", "/snap/")
+
+
+def _may_be_packaged(finding: dict) -> bool:
+    """Whether a package could own this, so that «not checked yet» is not «of no package»."""
+    target = finding.get("target") or {}
+    if finding.get("kind") == "listen_ports":
+        return bool(target.get("port")) and not target.get("gone")
+    if finding.get("kind") not in ("executables", "processes"):
+        return False
+    exe = str(target.get("exe") or target.get("process") or "")
+    return exe.startswith(_PACKAGE_DIRS) and not exe.startswith("/usr/local/")
+
+
+def _prepare_all(findings: list[dict]) -> list[dict]:
+    """Every finding of a sweep, prepared, in the order they came. Two limits: past the first one the content is no
+    longer analysed, but where the program comes from is still checked; past the second one, what a package could own
+    waits for the next sweep (`_ready`), and the rest is answered without more proof."""
+    start = time.monotonic()
+    out = list(findings)
+    for i in sorted(range(len(findings)), key=lambda i: _PREPARE_ORDER.get(findings[i].get("kind"), 0)):
+        f, spent = findings[i], time.monotonic() - start
+        if spent < PROVE_SWEEP_BUDGET_S:
+            out[i] = _quietly(lambda f=f, full=spent < ENRICH_SWEEP_BUDGET_S: _prepare(f, static=full), f)
+            continue
+        out[i] = _quietly(lambda f=f: _prepare(f, enrich=False), f)
+        if _may_be_packaged(f):
+            out[i] = {**out[i], "postponed": True}
+    return out
+
+
+def _prepare(finding: dict, enrich: bool = True, static: bool = True) -> dict:
+    """Limpia lo que controla el atacante y añade el veredicto estático si aplica. Without `static`, only the proof of
+    where it comes from.
 
     "Estático siempre": un ejecutable nuevo en disco se analiza (no se ejecuta). Un malicioso
     sube a severidad alta, lo que también habilita suspenderlo (sev low no se suspende, B9).
@@ -2572,7 +2604,7 @@ def _prepare(finding: dict, enrich: bool = True) -> dict:
             return copy.deepcopy(hit[2])
         _prepared.pop(key, None)
     try:
-        f = sandbox.enrich_finding(f)
+        f = sandbox.enrich_finding(f) if static else f
     except Exception as _err:  # el análisis es un extra: su fallo jamás frena la respuesta
         vitals.swallowed("guard._prepare", _err)
         pass
@@ -2581,9 +2613,16 @@ def _prepare(finding: dict, enrich: bool = True) -> dict:
     except provenance.NoAnswer:  # dpkg/apt no contestaron: no es «sin paquete»; se decide en otro barrido
         f["postponed"] = True
         return f
-    except Exception:  # sin prueba de procedencia, se contiene como siempre
+    except Exception as _err:  # not checked: what a package could own is looked at again, the rest is contained
+        vitals.swallowed("guard._prepare", _err)
+        if _may_be_packaged(f):
+            f["postponed"] = True
         return f
-    if key and (out.get("provenance") or {}).get("verified") is True and not out.get("harm") and not out.get("postponed"):
+    if not static and f.get("kind") in ("executables", "processes") and not out.get("harm") \
+            and (out.get("provenance") or {}).get("verified") is False \
+            and not any(out.get(k) for k in ("container", "engine_update", "engine_part")):
+        return f   # «no signs of harm» cannot be said of a content nobody analysed: answered without that
+    if static and key and (out.get("provenance") or {}).get("verified") is True and not out.get("harm") and not out.get("postponed"):
         _prepare_remember(key, signature, out)
     return out
 

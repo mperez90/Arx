@@ -253,6 +253,7 @@ def _block_record_wall(finding: dict, revert: dict, ttl_min: int | None, now, de
             "revert": revert,
             **({"hold": True, "fp_key": finding.get("fp_key")} if policy._hold_worthy(finding, revert) else {}),
             **({"origin_of": finding["origin_of"]} if finding.get("origin_of") else {}),
+            **({"by_person": True} if finding.get("by_person") else {}),
             # N1: de dónde viene: solo lo automático por volumen y verificado lleva su fuerza (y solo eso se desaloja)
             **({"evict": int(finding["evictable"])} if isinstance(finding.get("evictable"), int)
                and not isinstance(finding.get("evictable"), bool) else {}),
@@ -1039,6 +1040,45 @@ def _active_block(fp: str, now=None) -> dict | None:
         if b.get("fp") == fp and (_holds_until_human(b) or (exp and exp > now)):
             return copy.deepcopy(b)   # de la lectura de esta decisión: una copia
     return None
+
+
+def _proven_listeners(finding: dict) -> bool:
+    """Every program listening on that port, on any address, has proven where it comes from: the block covers the whole
+    port, and a finding speaks only of the listeners of one scope."""
+    from arx.modules import provenance
+    prov, target = finding.get("provenance") or {}, finding.get("target") or {}
+    if prov.get("verified") is not True:
+        return False
+    proven = {int(p) for p in prov.get("pids") or []}
+    there = provenance._listener_pids(str(target.get("proto", "tcp")), int(target["port"]))
+    return bool(there) and all(p in proven or provenance.verify_process(p).get("verified") is True for p in there)
+
+
+def lift_proven_port(finding: dict, now=None) -> str:
+    """The port Arx closed on its own before knowing whose it was, opened again once every program listening on it has
+    proven to come from a package. What a person decided, or belongs to an intrusion, stays. Returns what to add to the
+    status. Only ports: another program could still be running from the path of a contained one."""
+    target = finding.get("target") or {}
+    if finding.get("kind") != "listen_ports" or not target.get("port") \
+            or (finding.get("provenance") or {}).get("verified") is not True:
+        return ""
+    fp, now = policy.fingerprint(finding), now or _base._now()
+    blk = _active_block(fp, now)
+    rv = blk.get("revert") if blk else None
+    if not isinstance(rv, dict) or rv.get("tool") not in ("nft", "ufw") or rv.get("ip") or rv.get("net") \
+            or str(rv.get("port")) != str(target["port"]) or str(rv.get("proto") or "tcp") != str(target.get("proto") or "tcp") \
+            or blk.get("by_person") or blk.get("decision") or blk.get("held_at") or _holds_until_human(blk) or nft._never_lift(blk):
+        return ""
+    with decide._acting(fp):   # 04-M2
+        undone = _proven_listeners(finding) and (not _base._is_linux_root() or actuators._apply_revert(rv) is not None)
+    if not undone:
+        return ""   # another listener is not proven, or the kernel keeps it: looked at again in the next sweep
+    with config.locked():
+        blocks = _load_blocks()
+        _save_blocks([b for b in blocks if not (b.get("fp") == fp and b.get("revert") == rv)])
+    _base.record({"kind": "block_lifted", "detail": finding.get("detail"), "by": "proven", "fp": fp, "reverted": rv})
+    return tr(" · the port was blocked and is open again: its program comes from {package}",
+              package=str((finding.get("provenance") or {}).get("package") or tr("a package")))
 
 
 # ── freno de seguridad ───────────────────────────────────────────────────────

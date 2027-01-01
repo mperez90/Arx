@@ -47,7 +47,8 @@ def _execute_tier2(finding: dict, accept_lockout: bool = False) -> str:
         # reapareció tras expirar y decidiste tú: la misma contención, otra hora
         cfg = config.load_config()
         reason = policy.protected_reason({**finding, "decided": True}, cfg)   # C1: lo decidiste tú
-        return tr("protected ({reason}): no action taken", reason=reason) if reason else tier1._execute_tier1(finding, cfg)[0]
+        return tr("protected ({reason}): no action taken", reason=reason) if reason \
+            else tier1._execute_tier1({**finding, "by_person": True}, cfg)[0]
     if kind in ("executables", "processes"):
         return quarantine._kill_and_quarantine(finding)
     if kind == "web_script_modified" and target.get("path"):   # 0.1.2 · cobertura-red: lo autorizaste tú
