@@ -317,7 +317,8 @@ def _package_privileged(path: str, bits: bool = True):
     (paquete, True) si se puede afirmar, (paquete, False) si es demasiado reciente y se mira en la pasada siguiente, None si
     no: se avisa como siempre. Tiene que ser el programa del paquete, tal cual, y haber quedado así dentro de una
     transacción suya. En rpm los permisos los dice la cabecera firmada; dpkg no los registra (muchos los pone su postinst),
-    así que allí solo cuenta una instalación nueva, no una actualización de lo que ya estaba."""
+    así que allí solo cuenta una instalación nueva, hasta que termina de configurarse, no una actualización de lo que ya
+    estaba."""
     try:
         if _RUNS_ANYTHING.match(os.path.basename(os.path.realpath(path))):
             return None
@@ -329,7 +330,7 @@ def _package_privileged(path: str, bits: bool = True):
         if window is None:
             return None
         if not (bits and pkgdb.backend() == "rpm"):
-            if window.get("kind") not in ("install", "installed"):
+            if not pkgtx.first_setup(pkg, window):
                 return None
         else:
             from arx.modules import rpmtrust

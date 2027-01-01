@@ -374,6 +374,21 @@ def transaction(name: str, ts: float, pids=None) -> dict | None:
     return open_one
 
 
+def first_setup(name: str, window: dict) -> bool:
+    """¿Es `window` parte de una instalación nueva del paquete, y no de una actualización? Lo es su `install`, y también el
+    `configure` que la termina: ahí corre el postinst, que es quien pone muchos permisos. La línea de `configure` es igual
+    en los dos casos, así que lo dice la última vez que se pusieron los ficheros."""
+    if window["kind"] in ("install", "installed"):
+        return True
+    if window["kind"] != "configure":
+        return False
+    put = None
+    for w in windows().get(name.partition(":")[0], ()):
+        if w["kind"] in _PUTS and w["t0"] <= window["t0"] and (put is None or w["t0"] >= put["t0"]):
+            put = w
+    return put is not None and put["kind"] == "install" and put["ver"] == window["ver"]
+
+
 def changed_since(name: str, ts: float) -> bool | None:
     """¿Cambió de versión ese paquete después de `ts`? None si el registro no dice nada de él desde entonces. Volver a
     instalar la misma no es un cambio: deja los mismos ficheros."""

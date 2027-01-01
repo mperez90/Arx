@@ -101,7 +101,7 @@ class FromAPackage(unittest.TestCase):
         self.path = self.file("crontab")
         self.kind, self.owner, self.whole, self.backend, self.later = "install", "cron", True, "dpkg", 600.0
         self.updated = mock.Mock()
-        real = time.time
+        real, self.transaction = time.time, guard.pkgtx.transaction
         for target, name, value in (
                 (guard.pkgtx, "verified_owner", lambda p: self.owner),
                 (guard.pkgtx, "transaction", lambda pkg, ts, pids=None: self.kind and {"kind": self.kind}),
@@ -150,6 +150,23 @@ class FromAPackage(unittest.TestCase):
                 with mock.patch.multiple(self, **change):
                     self.assertEqual([f["kind"] for f in self.scan([self.path])], ["sgid_new"])
         self.updated.assert_not_called()
+
+    def test_what_its_first_configuration_sets_counts_as_installed(self):
+        """Muchos permisos los pone el postinst, que corre en el `configure`; esa línea no dice si es la primera vez."""
+        def log(*rows):
+            return [time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(born + t)) + " " + text for t, text in rows]
+        born = int(os.lstat(self.path).st_ctime)
+        setup = ((-2, "configure cron:arm64 2 <none>"), (-2, "status half-configured cron:arm64 2"),
+                 (3, "status installed cron:arm64 2"))
+        new = ((-20, "install cron:arm64 <none> 2"), (-19, "status unpacked cron:arm64 2"))
+        update = ((-20, "upgrade cron:arm64 1 2"), (-19, "status unpacked cron:arm64 2"))
+        older = ((-900, "install cron:arm64 <none> 1"), (-899, "status unpacked cron:arm64 1"))
+        for rows, want in ((new + setup, "privileged_files"), (older + update + setup, "sgid_new"), (setup, "sgid_new"),
+                           (older + setup, "sgid_new")):
+            with self.subTest(rows), mock.patch.object(guard.pkgtx, "transaction", self.transaction), \
+                    mock.patch.object(guard.pkgtx, "windows", lambda rows=rows: guard.pkgtx._parse(log(*rows))):
+                self.assertEqual(guard.pkgtx.transaction("cron", born)["kind"], "configure")
+                self.assertEqual([f["kind"] for f in self.scan([self.path])], [want])
 
     def test_a_program_that_runs_anything_is_always_told(self):
         for name in ("bash", "dash", "python3.13", "perl", "find", "vim.basic", "busybox", "env", "gawk", "systemctl"):
