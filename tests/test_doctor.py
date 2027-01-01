@@ -102,7 +102,7 @@ class Host(unittest.TestCase):
             "timedatectl show -p NTPSynchronized --value": (0, "yes\n"),
             "nft list tables": (0, "table inet arx\ntable inet filter\n"),
             "systemctl show arx-dnsearly.service -p ActiveState": (0, "ActiveState=active\n"),
-            "nft -t list sets": (0, "table inet arx {\n\tset block_ipv4 {\n\t}\n\tset ok4 {\n\t}\n\tset watched2 {\n\t}\n}\n"
+            "nft -t list sets": (0, "table inet arx {\n\tset block_ipv4 {\n\t}\n\tset block_ipv6 {\n\t}\n\tset ok4 {\n\t}\n\tset watched2 {\n\t}\n}\n"
                                  "table inet filter {\n\tset blackhole {\n\t}\n}\n"),
         }
 
@@ -1044,8 +1044,8 @@ class EmptiedTableTests(Host):
         self.assertTrue(c["fix"])
 
     def test_the_sets_of_another_table_do_not_count(self):
-        self.answers["nft -t list sets"] = (0, "table inet arx {\n}\ntable inet filter {\n\tset ok4 {\n\t}\n"
-                                            "\tset watched2 {\n\t}\n}\n")
+        self.answers["nft -t list sets"] = (0, "table inet arx {\n}\ntable inet filter {\n\tset block_ipv4 {\n\t}\n"
+                                            "\tset block_ipv6 {\n\t}\n}\n")
         self.assertEqual(self.check("host")["status"], "fail")
 
     def test_without_enforce_it_is_a_warning(self):
@@ -1054,10 +1054,19 @@ class EmptiedTableTests(Host):
         self.assertEqual(self.check("host")["status"], "warn")
 
     def test_one_missing_key_set_is_enough(self):
-        self.answers["nft -t list sets"] = (0, "table inet arx {\n\tset ok4 {\n\t}\n}\n")
+        self.answers["nft -t list sets"] = (0, "table inet arx {\n\tset block_ipv4 {\n\t}\n}\n")
         c = self.check("host")
         self.assertEqual(c["status"], "fail")
-        self.assertIn("watched2", c["detail"])
+        self.assertIn("block_ipv6", c["detail"])
+
+    def test_the_sets_of_the_cut_are_wanted_once_a_service_is_cut(self):
+        from arx.modules import profile
+        self.answers["nft -t list sets"] = (0, "table inet arx {\n\tset block_ipv4 {\n\t}\n\tset block_ipv6 {\n\t}\n}\n")
+        self.assertEqual(self.check("host")["status"], "ok")
+        with mock.patch.object(profile, "enforced_now", lambda: {"/system.slice/shop.service": {}}):
+            c = self.check("host")
+        self.assertEqual(c["status"], "fail")
+        self.assertIn("ok4, watched2", c["detail"])
 
     def test_not_being_able_to_list_the_sets_is_a_warning_never_ok(self):
         self.answers.pop("nft -t list sets")

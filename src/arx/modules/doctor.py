@@ -45,7 +45,8 @@ CGROUP2_MARK = "/sys/fs/cgroup/cgroup.controllers"
 BUDGET_S = 4.5               # plazo total de las comprobaciones locales: lo que no conteste a tiempo sale ⚠ «sin respuesta»
 BUSY_MAX_S = 25.0            # y lo que se añade, como mucho, en un host ocupado o mientras siguen llegando respuestas
 STALL_S = 1.0                # sin respuestas ni trabajo propio en este rato, y con el host libre: lo que falta está colgado
-KEY_SETS = ("ok4", "watched2")   # sin ellos la tabla `inet arx` existe pero no contiene nada de lo que hace falta
+KEY_SETS = ("block_ipv4", "block_ipv6")   # sin ellos la tabla `inet arx` existe pero no contiene nada de lo que hace falta
+CUT_SETS = ("ok4", "watched2")   # y estos, desde que hay un servicio en marcha al que se corta la salida (cutchain)
 AUDIT_KEYS = ("arx_ident", "arx_denied", "arx_cfg")   # arx_canary solo si hay señuelos plantados
 
 
@@ -1068,7 +1069,8 @@ def _missing_key_sets() -> list[str] | None:
         return None
     block = re.search(r"table inet arx \{(.*?)\n\}", out[1], re.S)
     names = set(re.findall(r"\bset (\w+) \{", block.group(1))) if block else set()
-    return [k for k in KEY_SETS if k not in names]
+    from arx.modules import profile
+    return [k for k in KEY_SETS + (CUT_SETS if profile.enforced_now() else ()) if k not in names]
 
 
 def _tool_effects() -> dict[str, str]:
