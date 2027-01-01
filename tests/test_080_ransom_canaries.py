@@ -211,6 +211,109 @@ class Placement(Base):
         self.assertTrue(os.path.exists(second["path"]))
         self.assertEqual(ransomcanary.load(), [])
 
+    def pass_(self, now=None):
+        with mock.patch.object(ext4hash, "superblock", lambda path: None):
+            return ransomcanary.place([self.data], {}, now=now)
+
+    def baits(self, rel):
+        try:
+            return [n for n in os.listdir(os.path.join(self.data, rel)) if n.startswith(".!")]
+        except OSError:
+            return []
+
+    def test_a_folder_that_goes_and_comes_back_keeps_its_bait(self):
+        self.dirs({"disk/papers": 5, "b": 4})
+        self.pass_()
+        before = {c["path"]: c["ino"] for c in ransomcanary.load()}
+        away = os.path.join(self.d, "unplugged")
+        os.rename(os.path.join(self.data, "disk"), away)
+        done = self.pass_()
+        self.assertEqual((done["placed"], done["total"]), (0, 1))
+        self.assertEqual({c["path"]: c["ino"] for c in ransomcanary.load()}, before)
+        s = ransomcanary.summary()
+        self.assertEqual((s["baits"], s["intact"], s["away"]), (1, 1, 1))
+        out = io.StringIO()
+        with mock.patch("sys.stdout", out):
+            ransomcanary.run_cli("list")
+        self.assertIn("(su disco o su carpeta no está ahora)", out.getvalue())
+        os.rename(away, os.path.join(self.data, "disk"))
+        done = self.pass_()
+        self.assertEqual((done["placed"], done["kept"]), (0, 2))
+        self.assertEqual({c["path"]: c["ino"] for c in ransomcanary.load()}, before)
+
+    def test_a_renamed_folder_keeps_the_same_bait(self):
+        self.dirs({"a": 5})
+        self.pass_()
+        (old,) = ransomcanary.load()
+        os.rename(os.path.join(self.data, "a"), os.path.join(self.data, "z"))
+        self.assertEqual(self.pass_()["placed"], 0)
+        (new,) = ransomcanary.load()
+        self.assertEqual((os.path.dirname(new["path"]), new["ino"]), (os.path.join(self.data, "z"), old["ino"]))
+        self.assertEqual(len(self.baits("z")), 1)
+        self.assertEqual(ransomcanary.identity(new), (new["dev"], new["ino"]))
+
+    def test_two_folders_that_swap_names(self):
+        self.dirs({"a": 5, "b": 5})
+        with mock.patch.object(ransomcanary, "choose_name", lambda *a, **k: (".!Same_2026-00000.pdf", False)):
+            self.pass_()
+            inos = {c["ino"] for c in ransomcanary.load()}
+            a, b, t = (os.path.join(self.data, n) for n in ("a", "b", "t"))
+            os.rename(a, t), os.rename(b, a), os.rename(t, b)
+            self.assertEqual(self.pass_()["placed"], 0)
+        got = ransomcanary.load()
+        self.assertEqual({c["ino"] for c in got}, inos)
+        self.assertTrue(all(ransomcanary._intact(c) for c in got))
+
+    def test_another_folder_in_its_place_gets_its_own(self):
+        """What is under the mount point while the disk is out, and the disk back on top of it."""
+        self.dirs({"disk": 5})
+        self.pass_()
+        disk, out, under = os.path.join(self.data, "disk"), os.path.join(self.d, "out"), os.path.join(self.d, "under")
+        os.rename(disk, out)
+        self.dirs({"disk": 4})
+        self.assertEqual(self.pass_()["placed"], 1)
+        self.assertEqual(len(ransomcanary.load()), 2)
+        os.rename(disk, under), os.rename(out, disk)
+        self.assertEqual(self.pass_()["placed"], 0)
+        self.assertEqual(len(ransomcanary.load()), 2)
+        self.assertEqual(len(self.baits("disk")), 1)
+
+    def test_one_that_was_deleted_is_replaced_and_forgotten(self):
+        self.dirs({"a": 5})
+        self.pass_()
+        (old,) = ransomcanary.load()
+        os.unlink(old["path"])
+        self.assertEqual(ransomcanary.summary()["away"], 0)
+        self.assertEqual(self.pass_(now=5.0)["placed"], 1)
+        self.assertEqual(len(ransomcanary.load()), 1)
+
+    def test_a_copy_of_the_folder_is_not_its_bait(self):
+        self.dirs({"a": 5})
+        self.pass_()
+        (old,) = ransomcanary.load()
+        os.rename(os.path.join(self.data, "a"), os.path.join(self.d, "out"))
+        shutil.copytree(os.path.join(self.d, "out"), os.path.join(self.data, "a2"))
+        self.assertEqual(self.pass_(now=5.0)["placed"], 1)
+        self.assertIn(old["ino"], {c["ino"] for c in ransomcanary.load() if c["path"] == old["path"]})
+
+    def test_the_ones_away_have_a_limit(self):
+        items = [{"path": f"/nowhere/{i}/x", "dev": 1, "ino": i, "dir": 1, "at": i} for i in range(1, 8)]
+        ransomcanary._save(items)
+        with mock.patch.object(ext4hash, "superblock", lambda path: None):
+            ransomcanary.place([self.data], {"ransomware": {"canary_max_dirs": 3}})
+        self.assertEqual([c["at"] for c in ransomcanary.load()], [7, 6, 5])
+
+    def test_removal_waits_for_the_disk_that_is_out(self):
+        self.dirs({"disk": 5, "b": 5})
+        self.pass_()
+        disk, out = os.path.join(self.data, "disk"), os.path.join(self.d, "out")
+        os.rename(disk, out)
+        self.assertEqual(ransomcanary.remove_all(), 1)
+        self.assertEqual(len(ransomcanary.load()), 1)
+        os.rename(out, disk)
+        self.assertEqual(ransomcanary.remove_all(), 1)
+        self.assertEqual((ransomcanary.load(), self.baits("disk")), ([], []))
+
 
     def test_data_disks_mounted_below_get_baits_but_never_network_or_fuse(self):
         mounts = {"/": "ext4", "/srv/datos": "xfs", "/srv/nas": "nfs4", "/srv/s3": "fuse.s3fs", "/srv/vol": "btrfs"}
@@ -599,6 +702,48 @@ class PlaceFromTheCommand(Base):
     def test_without_accounts_nothing_is_asked(self):
         self.assertEqual(self.ask(False), (0, [], True))
 
+
+class DisksThatComeAndGo(unittest.TestCase):
+    def table(self, *points):
+        return [{"point": p, "dev": f"0:{i}", "source": f"/dev/v{i}", "root": "/"} for i, p in enumerate(points)]
+
+    def test_only_what_touches_the_data_folders_counts(self):
+        m, was = ransomcanary.Mounts(), ransomcanary.mounts_seen[0]
+        one = self.table("/", "/srv")
+        with mock.patch.object(ransomcanary.config, "mount_table", side_effect=lambda *a: one):
+            self.assertFalse(m.changed(["/srv", "/home"]))   # la primera vez solo se apunta
+            self.assertFalse(m.changed(["/srv", "/home"]))
+            one = self.table("/", "/srv", "/var/lib/docker/overlay2/x/merged")
+            self.assertFalse(m.changed(["/srv", "/home"]))
+            one = self.table("/", "/srv", "/var/lib/docker/overlay2/x/merged", "/srv/disk")
+            self.assertTrue(m.changed(["/srv", "/home"]))
+            self.assertFalse(m.changed(["/srv", "/home"]))
+            one = self.table("/", "/srv")
+            self.assertTrue(m.changed(["/srv", "/home"]))
+            one = None
+            self.assertFalse(m.changed(["/srv", "/home"]))
+        self.assertEqual(ransomcanary.mounts_seen[0], was + 2)
+
+    def waited(self, changes, took=0.0):
+        """Cuánto espera el guardián hasta la pasada siguiente, con un reloj de mentira."""
+        from arx.modules import guard
+        clock = [1000.0]
+
+        class M:
+            def changed(self, tops):
+                return any(c <= clock[0] - 1000.0 < c + guard.CANARY_LOOK_S for c in changes)
+        with mock.patch.object(guard.time, "monotonic", lambda: clock[0]), \
+                mock.patch.object(guard.time, "sleep", lambda s: clock.__setitem__(0, clock[0] + s)):
+            guard._canaries_wait(M(), ["/srv"], 1000.0 - took)
+        return clock[0] - 1000.0
+
+    def test_the_next_pass(self):
+        from arx.modules import guard
+        self.assertEqual(self.waited([]), guard.CANARY_EVERY_S)
+        self.assertEqual(self.waited([1000]), 1000 + guard.CANARY_SETTLE_S)
+        self.assertEqual(self.waited([1000, 1020]), 1020 + guard.CANARY_SETTLE_S)
+        self.assertEqual(self.waited([10]), guard.CANARY_GAP_S)
+        self.assertEqual(self.waited([10], took=60.0), 1200.0)
 
 
 if __name__ == "__main__":

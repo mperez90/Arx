@@ -292,19 +292,26 @@ def place(roots: list[str], cfg: dict | None = None, now: float | None = None, r
         return {"placed": 0, "kept": 0, "first": 0}
     stateseal.ensure("ransom-canaries.json")   # sin poder apuntarlos, no se pone ninguno
     now = time.time() if now is None else now
-    items = {c["path"]: c for c in load()}
-    by_dir: dict[str, dict] = {}
-    for p, c in items.items():
-        by_dir.setdefault(os.path.dirname(p), c)
+    items = load()
+    by_dir: dict[str, list[dict]] = {}
+    away: dict[str, list[dict]] = {}   # nombre → los que no están en su ruta: su carpeta puede aparecer en otra
+    for c in items:
+        by_dir.setdefault(os.path.dirname(c["path"]), []).append(c)
+        if _away(c):
+            away.setdefault(os.path.basename(c["path"]), []).append(c)
     sbs: dict[int, dict | None] = {}
     placed = kept = first = again = 0
-    wanted = set()
+    wanted: list[dict] = []
     for d, _n in candidate_dirs(roots, s["max_dirs"], skip=web_roots()):
         if rest is not None:
             rest()
-        have, adopted = by_dir.get(d), False
-        if have and (_intact(have) or (adopted := _adopt(have))):
-            wanted.add(have["path"])
+        mine, adopted = [c for c in by_dir.get(d) or () if os.path.dirname(c["path"]) == d], False   # ninguno ya movido
+        have = next((c for c in mine if _intact(c)), None)
+        if have is None:
+            have = next((c for c in mine if _adopt(c)), None)
+            adopted = have is not None
+        if have is not None:
+            wanted.append(have)
             again += adopted or _renumber(have)
             kept += 1
             first += bool(have.get("first"))
@@ -317,10 +324,25 @@ def place(roots: list[str], cfg: dict | None = None, now: float | None = None, r
         try:
             dst = os.fstat(dfd)
             existing = os.listdir(dfd)
+            back = next((c for n in existing if n in away for c in away[n] if _same_bait(c, dfd, n)), None)
+            if back is not None:   # su carpeta, con otro nombre o montada en otro sitio
+                name = os.path.basename(back["path"])
+                away[name] = [c for c in away[name] if c is not back]
+                back.update({"path": os.path.join(d, name), "dev": dst.st_dev, "dir": dst.st_ino})
+                wanted.append(back)
+                again += 1
+                kept += 1
+                first += bool(back.get("first"))
+                continue
             if dst.st_dev not in sbs:
                 sbs[dst.st_dev] = ext4hash.superblock(d)
             seed = int(hashlib.sha256(os.fsencode(f"{d}|{now}")).hexdigest()[:8], 16)
-            name, by_hash = choose_name(d, existing, sbs[dst.st_dev], seed, rest)
+            # los apuntados en esta ruta que ahora no se ven (otro disco montado encima) conservan su nombre
+            taken = [os.path.basename(c["path"]) for c in mine if _away(c)]
+            for seed in range(seed, seed + 32):
+                name, by_hash = choose_name(d, existing + taken, sbs[dst.st_dev], seed, rest)
+                if name not in taken:
+                    break
             path = os.path.join(d, name)
             data = content(os.path.splitext(name)[1], seed)
             response.note_own_write("ransomcanary", self_write=True)
@@ -339,19 +361,80 @@ def place(roots: list[str], cfg: dict | None = None, now: float | None = None, r
             continue
         finally:
             os.close(dfd)
-        items[path] = {"path": path, "dev": st.st_dev, "ino": st.st_ino, "size": st.st_size,
+        wanted.append({"path": path, "dev": st.st_dev, "ino": st.st_ino, "size": st.st_size, "dir": dst.st_ino,
                        "sha256": hashlib.sha256(data).hexdigest(), "at": now, "first": top,
-                       "by_hash": by_hash, **({"handle": fh} if fh else {})}
-        by_dir[d] = items[path]
-        wanted.add(path)
+                       "by_hash": by_hash, **({"handle": fh} if fh else {})})
         placed += 1
         first += top
-    for p in [p for p in items if p not in wanted]:   # un directorio que ya no lo merece: el cebo se va
-        _remove_one(items.pop(p))
-    _save(list(items.values()))
+    still = {id(c) for c in wanted}
+    # un directorio que ya no lo merece: el cebo se va. Si su disco no está montado, o su carpeta tiene otro nombre,
+    # sigue siendo de Arx y apuntado
+    gone = [c for c in items if id(c) not in still and not _remove_one(c) and _away(c)]
+    _save([*wanted, *_newest(gone, s["max_dirs"])])
     if placed or again:
         stateseal.now()
-    return {"placed": placed, "kept": kept, "first": first, "total": len(items)}
+    return {"placed": placed, "kept": kept, "first": first, "total": len(wanted)}
+
+
+def _newest(items: list[dict], limit: int) -> list[dict]:
+    return sorted(items, key=lambda c: -float(c.get("at") or 0))[:limit]
+
+
+def _away(c: dict) -> bool:
+    """¿No está su carpeta (un disco sin montar, otro nombre)? Con la carpeta ahí y sin el fichero, alguien lo borró: eso
+    es False."""
+    try:
+        if os.lstat(c["path"]).st_ino == c.get("ino"):
+            return False
+    except OSError:
+        pass
+    try:
+        st = os.stat(os.path.dirname(c["path"]))
+    except OSError:
+        return True
+    return st.st_ino != c["dir"] if c.get("dir") is not None else st.st_dev != c.get("dev")
+
+
+def _same_bait(c: dict, dfd: int, name: str) -> bool:
+    """¿Es el fichero `name` del directorio abierto `dfd` el cebo `c`? Por su inodo, su identificador y su contenido."""
+    try:
+        if not _as_left(c, os.stat(name, dir_fd=dfd, follow_symlinks=False)):
+            return False
+        fd = os.open(name, os.O_RDONLY | safepath.NOFOLLOW | os.O_NONBLOCK, dir_fd=dfd)
+    except OSError:
+        return False
+    try:
+        return _as_left(c, os.fstat(fd)) and (not c.get("handle") or sameinode.handle(fd) == c["handle"]) \
+            and hashlib.sha256(os.read(fd, 1 << 21)).hexdigest() == c.get("sha256")
+    except OSError:
+        return False
+    finally:
+        os.close(fd)
+
+
+# ── los discos que van y vienen ──────────────────────────────────────────────
+mounts_seen = [0]   # sube cuando cambia lo montado en las carpetas de datos: el vigía vuelve a marcar los cebos
+
+
+class Mounts:
+    """Si cambió lo montado en las carpetas de datos o encima de ellas. Sin montajes nuevos en la máquina cuesta una
+    pregunta al núcleo; con ellos, mirar la tabla."""
+
+    def __init__(self):
+        self._table = self._sig = None
+
+    def changed(self, tops: list[str]) -> bool:
+        table = config.mount_table()
+        if table is None or table is self._table:
+            return False
+        sig = {(m["point"], m["dev"], m["source"], m["root"]) for m in table
+               if any(_under(m["point"], [t]) or _under(t, [m["point"]]) for t in tops)}
+        first, old = self._table is None, self._sig
+        self._table, self._sig = table, sig
+        if first or sig == old:
+            return False
+        mounts_seen[0] += 1
+        return True
 
 
 def _as_left(c: dict, st: os.stat_result) -> bool:
@@ -384,9 +467,13 @@ def _intact(c: dict) -> bool:
 def _renumber(c: dict) -> bool:
     """El número de disco de un cebo que sigue puesto, y su identificador si no se apuntó: los de ahora. True si cambió."""
     now, fh = identity(c), c.get("handle") or sameinode.handle(c["path"])
-    if now is None or (now[0] == c.get("dev") and fh == c.get("handle")):
+    try:
+        top = os.stat(os.path.dirname(c["path"])).st_ino
+    except OSError:
         return False
-    c.update({"dev": now[0], **({"handle": fh} if fh else {})})
+    if now is None or (now[0] == c.get("dev") and fh == c.get("handle") and top == c.get("dir")):
+        return False
+    c.update({"dev": now[0], "dir": top, **({"handle": fh} if fh else {})})
     return True
 
 
@@ -447,8 +534,14 @@ def _remove_one(c: dict) -> bool:
 
 
 def remove_all() -> int:
-    n = sum(_remove_one(c) for c in load())
-    _save([])
+    """Retira los que están. Los de un disco que no está montado siguen apuntados: se retiran cuando vuelva."""
+    n, left = 0, []
+    for c in load():
+        if _remove_one(c):
+            n += 1
+        elif _away(c):
+            left.append(c)
+    _save(left)
     return n
 
 
@@ -458,9 +551,10 @@ def is_canary(path: str) -> bool:
 
 # ── terminal ─────────────────────────────────────────────────────────────────
 def summary() -> dict:
-    items = load()
+    every = load()
+    items = [c for c in every if not _away(c)]
     return {"enabled": settings()["enabled"], "baits": len(items), "first": sum(bool(c.get("first")) for c in items),
-            "intact": sum(_intact(c) for c in items)}
+            "intact": sum(_intact(c) for c in items), "away": len(every) - len(items)}
 
 
 def set_enabled(on: bool) -> None:
@@ -485,6 +579,8 @@ def run_cli(action: str | None) -> int:
         set_enabled(False)
         n = remove_all()
         print(tr("✓ {n} ransomware bait file(s) removed from your data folders.", n=n))
+        if left := len(load()):
+            print(tr("  {n} more in a disk or folder that is not here now: Arx removes them when it comes back.", n=left))
         print(tr("  They will not be planted again until:  arx canaries baits place"))
         return 0
     items = load()
@@ -495,7 +591,9 @@ def run_cli(action: str | None) -> int:
     print(tr("Ransomware baits: {n} · first in their folder: {first} · intact: {intact}",
              n=s["baits"], first=s["first"], intact=s["intact"]))
     for c in sorted(items, key=lambda c: c["path"]):
-        marks = ("1º " if c.get("first") else "   ") + ("" if _intact(c) else tr("(touched: replaced at the next pass)"))
+        marks = ("1º " if c.get("first") else "   ") + (
+            "" if _intact(c) else tr("(its disk or folder is not here now)") if _away(c)
+            else tr("(touched: replaced at the next pass)"))
         print(f"  {marks} {printable(c['path'])}")
     return 0
 

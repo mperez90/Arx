@@ -1895,7 +1895,7 @@ class Watch:
         from arx.modules import ransomcanary
         try:
             st = os.stat(ransomcanary._path())
-            sig = (st.st_ino, st.st_mtime_ns, st.st_size)
+            sig = (st.st_ino, st.st_mtime_ns, st.st_size, ransomcanary.mounts_seen[0])
         except OSError:
             sig = None
         if sig == self._canary_sig:

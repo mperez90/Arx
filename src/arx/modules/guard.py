@@ -1981,28 +1981,55 @@ def _recovery_start(cfg: dict | None) -> None:
 
 
 CANARY_EVERY_S = 6 * 3600   # rc8: los cebos contra ransomware se reponen y se adaptan a los directorios nuevos
+CANARY_LOOK_S = 5.0          # cada cuánto se pregunta si se montó o se quitó un disco de datos
+CANARY_SETTLE_S = 30.0       # lo que se espera a que acaben de montarse los demás
+CANARY_GAP_S = 300.0         # entre dos pasadas, como poco; y veinte veces lo que tardó la anterior
 _canary_thread: list = [None]
 
 
 def _canaries_start(cfg: dict | None) -> None:
     """Los cebos, en su propio hilo (recorrer los datos y escribir unos cientos de ficheros no retrasa la guardia)."""
     from arx.modules import ransomcanary
-    if _canary_thread[0] is not None or not ransomcanary.settings(cfg)["enabled"] or not sensors._is_root():
+    if _canary_thread[0] is not None or not sensors._is_root() or \
+            not (ransomcanary.settings(cfg)["enabled"] or ransomcanary.load()):
         return
+    mounts = ransomcanary.Mounts()
 
     def loop():
         while True:
+            t0, tops = time.monotonic(), []
             try:
                 c = config.load_config()
-                done = ransomcanary.place(ransomcanary.roots(c), c, rest=ransomcanary.sparing())
-                _canary_last.update(done)
+                tops = ransomcanary.roots(c)
+                mounts.changed(tops)   # lo que se monte desde aquí pide otra pasada
+                if ransomcanary.settings(c)["enabled"]:
+                    done = ransomcanary.place(tops, c, rest=ransomcanary.sparing())
+                    _canary_last.update(done)
+                elif ransomcanary.load():   # apagados con un disco fuera: se retiran cuando vuelve
+                    ransomcanary.remove_all()
             except Exception as _err:  # noqa: BLE001 - un fallo aquí nunca tumba la guardia; se reintenta en la siguiente vuelta
                 vitals.swallowed("guard._canaries_start.loop", _err)
                 pass
-            time.sleep(CANARY_EVERY_S)
+            _canaries_wait(mounts, tops, t0)
     t = threading.Thread(target=loop, name="arx-canaries", daemon=True)
     t.start()
     _canary_thread[0] = t
+
+
+def _canaries_wait(mounts, tops: list[str], t0: float) -> None:
+    """Hasta la pasada siguiente: la de siempre, o antes si cambió un disco de datos y ya está quieto."""
+    end = time.monotonic()
+    soonest, latest = end + max(CANARY_GAP_S, 20 * (end - t0)), end + CANARY_EVERY_S
+    moved = None
+    while (now := time.monotonic()) < latest:
+        if moved is not None and now >= max(soonest, moved + CANARY_SETTLE_S):
+            return
+        time.sleep(CANARY_LOOK_S)
+        try:
+            if mounts.changed(tops):
+                moved = time.monotonic()
+        except Exception as _err:  # noqa: BLE001 - sin la tabla de montajes, la pasada de siempre
+            vitals.swallowed("guard._canaries_wait", _err)
 
 
 _canary_last: dict = {}
