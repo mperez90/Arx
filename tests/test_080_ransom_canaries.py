@@ -246,7 +246,9 @@ class Placement(Base):
         from arx.modules import canaryops
         self.dirs({"a": 5})
         asked = []
-        with mock.patch.dict(canaryops._cli, {"on": True}), mock.patch.object(canaryops, "_guardian_alive", lambda: True), \
+        with mock.patch.dict(canaryops._cli, {"on": True}), \
+                mock.patch.dict(canaryops._role, {"since": None, "pid": None}), \
+                mock.patch.object(canaryops, "_guardian_alive", lambda: True), \
                 mock.patch.object(canaryops, "request", lambda op, args: asked.append((op, args)) or (0, ["done"])), \
                 mock.patch.object(ransomcanary, "place", side_effect=AssertionError("here")), \
                 mock.patch.object(ransomcanary, "remove_all", side_effect=AssertionError("here")), \

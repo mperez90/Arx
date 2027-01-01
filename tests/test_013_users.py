@@ -2681,6 +2681,8 @@ class Parsing(unittest.TestCase):
 class Cli(unittest.TestCase):
     def test_it_needs_root(self):
         from arx import cli
+        from arx.modules import canaryops
+        self.addCleanup(canaryops._reset_for_tests)
         with mock.patch("sys.stdout") as out:
             self.assertEqual(cli.main(["users"]), 2)
             self.assertEqual(cli.main(["users", "explain", "root"]), 2)

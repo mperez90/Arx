@@ -630,6 +630,7 @@ class TheThreadsThatWaitForAFile(Tmp):
         self.patch(canaryops, "_stamp", lambda: looks.append(1) or real())
         self.patch(canaryops, "_claim_all", lambda: served.set() or [])
         config.write_json(canaryops._path(), {"requests": []})
+        self.addCleanup(canaryops._reset_for_tests)
         stop = canaryops.serve(lambda op, args: (0, []), _stop_for_tests=True)
         self.addCleanup(stop)
         self.assertTrue(served.wait(5))
