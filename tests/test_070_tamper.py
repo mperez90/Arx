@@ -163,6 +163,45 @@ class ContainerRules(unittest.TestCase):
         self.process(20, "net:[2]", v6="fd000000000000000000000000000002 02 40 00 80 eth0\n")
         self.assertEqual(self.change([raw6, six], [raw6]), [("drops", "med")])
 
+    def unread(self, *ports, nat=()):
+        """Lo que escribe nft 1.0.2 para las reglas de esos puertos, con iptables-nft-save a su lado."""
+        rules = [box_rule(not_from("lo"), {"op": "==", "left": {"meta": {"key": "l4proto"}}, "right": "tcp"},
+                          daddr("127.0.0.1")) for _ in ports]
+        for r in rules:
+            r["rule"]["expr"].insert(3, {"xt": None})
+        raw = [f"-A PREROUTING -d 127.0.0.1/32 ! -i lo -p tcp -m tcp --dport {p} -j DROP" for p in ports]
+        sent = [f"-A DOCKER -d 127.0.0.1/32 ! -i docker0 -p tcp -m tcp --dport {p} -j DNAT --to-destination 172.17.0.2:80"
+                for p in nat] + ["-A POSTROUTING -s 172.17.0.0/16 ! -o docker0 -j MASQUERADE"]
+        return rules, {("ip", "raw"): raw, ("ip", "nat"): sent}
+
+    def changed_unread(self, before, after, nat=()):
+        """Como `change`, con los puertos de antes y de después; `nat`: los que siguen redirigidos después."""
+        masq = {"rule": {"family": "ip", "table": "nat", "chain": "POSTROUTING", "expr": [{"xt": None}]}}
+        (one, s1), (two, s2) = self.unread(*before), self.unread(*after, nat=nat)
+        says = [s1, s2]
+        with mock.patch.object(boxrules, "_saved", lambda f, t: (says.pop(0) if t == "raw" and len(says) > 1
+                                                                 else says[0])[(f, t)]):
+            return self.change([self.RAW, *one, masq], [self.RAW, *two, masq])
+
+    def test_a_port_that_nft_cannot_write_is_taken_from_iptables(self):
+        self.assertEqual(self.changed_unread([8080, 8081], [8081]), [])
+        tamper._fw.update(gen=None, snap=None, listed_at=-1e9)
+        self.assertEqual(self.changed_unread([8080], []), [])
+
+    def test_it_is_said_if_that_port_is_still_served_or_redirected(self):
+        self.assertEqual(self.changed_unread([8080, 8081], [8081], nat=[8080]), [("drops", "med")])
+        tamper._fw.update(gen=None, snap=None, listed_at=-1e9)
+        shutil.rmtree(os.path.join(self.proc, "1"))
+        self.process(1, "net:[1]", "10.0.0.5", tcp="   0: 0100007F:1F90 00000000:0000 0A\n")
+        self.assertEqual(self.changed_unread([8080, 8081], [8081]), [("drops", "med")])
+
+    def test_a_port_nobody_can_tell_counts_as_there(self):
+        rules, _ = self.unread(8080, 8081)
+        for answer in (None, [], ["-A PREROUTING -d 127.0.0.1/32 ! -i lo -p tcp -m tcp --dport 8080 -j DROP"]):
+            tamper._fw.update(gen=None, snap=None, listed_at=-1e9)
+            with mock.patch.object(boxrules, "_saved", lambda f, t, a=answer: a):
+                self.assertEqual(self.change([self.RAW, *rules], [self.RAW, rules[0]]), [("drops", "med")])
+
     def test_only_the_exact_form_is_recognised(self):
         t = lambda r: boxrules.token(r["rule"]["expr"])   # noqa: E731
         self.assertEqual(t(self.ONE), ("addr", "172.17.0.2"))

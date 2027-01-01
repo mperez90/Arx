@@ -187,6 +187,7 @@ def summarize(listing: dict) -> dict:
                 box = boxrules.token(r.get("expr"))
                 if box:
                     chains[key].setdefault("boxes", []).append(box)
+    boxrules.name_ports(chains)
     return chains
 
 

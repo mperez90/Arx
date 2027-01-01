@@ -4,13 +4,19 @@ Docker añade en «raw PREROUTING», por cada contenedor, una regla que solo dej
 por cada puerto publicado en el propio equipo. Al parar el contenedor las quita con `iptables`, y el resumen del
 cortafuegos contaba reglas de descarte de menos. Aquí se reconoce una regla así por su forma exacta y se comprueba que lo
 que protegía ya no existe: ningún espacio de red tiene esa dirección, o nadie atiende ya ese puerto. Lo que no se pueda
-comprobar cuenta como que sigue."""
+comprobar cuenta como que sigue.
+
+Las versiones de nft que no conocen las extensiones de iptables escriben «"xt": null» donde va el puerto. Entonces el puerto
+se toma de `iptables-nft-save`, que lee las mismas tablas."""
 from __future__ import annotations
 
 import errno
 import ipaddress
 import os
+import re
+import subprocess
 
+from arx import runcmd
 from arx.modules import vitals
 
 PROC = "/proc"
@@ -18,6 +24,11 @@ READ_MAX = 4 << 20       # una tabla mayor no se lee a medias: no se sabe
 REFUSED_MAX = 64         # procesos cuyo espacio de red no se deja leer, antes de darlo por no sabido
 _ENDED = (errno.ENOENT, errno.ESRCH, errno.ENXIO)
 _TCP_LISTEN = b"0A"
+SAVE_TIMEOUT_S = 10
+_SAVERS = {"ip": "iptables-nft-save", "ip6": "ip6tables-nft-save"}
+_PORT_DROP = re.compile(r"-A (\S+) -d ([0-9A-Fa-f:.]+)/(?:32|128) ! -i lo -p (tcp|udp) -m (?:tcp|udp) --dport (\d+) -j DROP")
+_SENT_ON = re.compile(r" -j (?:DNAT|REDIRECT)(?: |$)")
+_ONE_PORT = re.compile(r" -m (?:tcp|udp) --dport (\d+) ")
 
 
 class _Unknown(Exception):
@@ -36,9 +47,10 @@ def _single(value) -> str | None:
 
 def token(expr) -> tuple | None:
     """Qué protege una regla de `nft -j` con la forma de las de un contenedor: ("addr", dirección) o
-    ("port", protocolo, puerto). None con cualquier otra forma, también con una condición de más."""
+    ("port", protocolo, puerto), con el puerto en None si nft no supo escribirlo. None con cualquier otra forma, también
+    con una condición de más."""
     addr = iif = port = proto = l4 = None
-    dropped = False
+    dropped = unread = False
     for e in expr or ():
         if not isinstance(e, dict) or len(e) != 1:
             return None
@@ -46,6 +58,9 @@ def token(expr) -> tuple | None:
             continue
         if "drop" in e:
             dropped = True
+            continue
+        if "xt" in e and e["xt"] is None and not unread:
+            unread = True
             continue
         m = e.get("match")
         left = m.get("left") if isinstance(m, dict) else None
@@ -70,11 +85,41 @@ def token(expr) -> tuple | None:
     if not dropped or not addr or not iif:
         return None
     loop = ipaddress.ip_address(addr).is_loopback
+    if unread:
+        return ("port", l4, None) if port is None and l4 in ("tcp", "udp") and loop and iif == "lo" else None
     if port is None and l4 is None and not loop and iif != "lo":
         return ("addr", addr)
     if port is not None and l4 in (None, proto) and loop and iif == "lo":
         return ("port", proto, port)
     return None
+
+
+def _saved(family: str, table: str) -> list[str] | None:
+    """Las reglas de una tabla como las escribe iptables; None si no se pudieron leer."""
+    tool = _SAVERS.get(family)
+    if tool is None:
+        return None
+    try:
+        r = runcmd.run([tool, "-t", table], capture_output=True, text=True, timeout=SAVE_TIMEOUT_S, errors="replace",
+                       env={"LC_ALL": "C", "LANG": "C"})
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    return [x for x in (r.stdout or "").split("\n") if x.startswith("-A ")] if r.returncode == 0 else None
+
+
+def name_ports(chains: dict, saved=None) -> None:
+    """Pone en el resumen de cada cadena los puertos que nft no supo escribir. Solo si iptables cuenta las mismas reglas de
+    puerto que nft; si no, se quedan sin saber y cuentan como que siguen."""
+    for key, c in chains.items():
+        boxes = c.get("boxes") or []
+        ports = [t for t in boxes if t[0] == "port"]
+        if all(t[2] is not None for t in ports):
+            continue
+        family, table, chain = key.split(" ", 2)
+        found = [m for m in map(_PORT_DROP.fullmatch, (saved or _saved)(family, table) or ()) if m and m[1] == chain
+                 and _single(m[2]) and ipaddress.ip_address(m[2]).is_loopback]
+        if len(found) == len(ports):
+            c["boxes"] = [t for t in boxes if t[0] != "port"] + [("port", m[3], int(m[4])) for m in found]
 
 
 def _read(path: str) -> bytes:
@@ -158,9 +203,13 @@ def _attended(proc: str, proto: str) -> set[int]:
 
 def _redirected(listing: dict, port: int) -> bool:
     """¿Queda alguna redirección de ese puerto? Una cuyo puerto no se entiende cuenta como que sí."""
+    unread = set()
     for obj in (listing or {}).get("nftables") or ():
         r = obj.get("rule") if isinstance(obj, dict) else None
         expr = [e for e in (r.get("expr") or () if isinstance(r, dict) else ()) if isinstance(e, dict)]
+        if isinstance(r, dict) and r.get("table") == "nat" and any("xt" in e and e["xt"] is None for e in expr):
+            unread.add(str(r.get("family")))
+            continue
         if not any("dnat" in e or "redirect" in e or (isinstance(e.get("xt"), dict) and
                    str(e["xt"].get("name", "")).upper() in ("DNAT", "REDIRECT")) for e in expr):
             continue
@@ -169,6 +218,15 @@ def _redirected(listing: dict, port: int) -> bool:
                  and e["match"]["left"]["payload"].get("field") == "dport" and e["match"].get("op") == "=="]
         if len(ports) != 1 or type(ports[0]) is not int or ports[0] == port:
             return True
+    for family in sorted(unread):
+        lines = _saved(family, "nat")
+        if lines is None:
+            return True
+        for line in lines:
+            if _SENT_ON.search(line):
+                m = _ONE_PORT.search(line)
+                if m is None or int(m[1]) == port:
+                    return True
     return False
 
 
@@ -181,7 +239,8 @@ def gone(tokens, listing: dict, proc: str = PROC) -> set:
             out |= {t for t in tokens if t[0] == "addr" and t[1] not in used}
         for proto in sorted({t[1] for t in tokens if t[0] == "port"}):
             busy = _attended(proc, proto)
-            out |= {t for t in tokens if t[0] == "port" and t[1] == proto and t[2] not in busy
+            out |= {t for t in tokens if t[0] == "port" and t[1] == proto and t[2] is not None
+                    and t[2] not in busy
                     and not _redirected(listing, t[2])}
     except _Unknown:
         pass
