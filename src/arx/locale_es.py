@@ -6938,6 +6938,16 @@ ES = {
         "✓ Cebos contra ransomware: {total} en tus carpetas de datos ({placed} nuevos), {first} los primeros de su carpeta.",
     "  They will not be planted again until:  arx canaries baits place":
         "  No se vuelven a poner hasta:  arx canaries baits place",
+    "the account {name} could not vouch for the gate: it is not one of the accounts the guardian knew before the gate "
+    "restarted":
+        "la cuenta {name} no pudo responder por el gate: no es una de las que el guardián conocía antes de que el gate se "
+        "reiniciara",
+    "an account of before can do it with its own key; if none is left, restart the server":
+        "puede hacerlo una cuenta de antes con su propia clave; si no queda ninguna, reinicia el servidor",
+    "  {n} more in a disk or folder that is not here now: Arx removes them when it comes back.":
+        "  {n} más en un disco o una carpeta que ahora no está: Arx los retira cuando vuelva.",
+    "(its disk or folder is not here now)":
+        "(su disco o su carpeta no está ahora)",
     "No ransomware baits.":
         "No hay cebos contra ransomware.",
     "(turned off:  arx canaries baits place)":

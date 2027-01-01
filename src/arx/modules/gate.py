@@ -4264,7 +4264,8 @@ SESSION_EXEC_GAP_S = 30.0
 WAKE_ACTIONS = (b'"action": "session_exec"', b'"action": "denied"', b'"action": "pending"', b'"action": "bait"',
                 b'"action": "brake_denied"', b'"action": "kernel_code"', b'"action": "break_ask"', b'"action": "break_open"',
                 b'"action": "secrets_wait"', b'"action": "gate_gave_up"', b'"action": "kernel_switch"',
-                b'"action": "resume_denied"', b'"action": "resume_again"', b'"action": "self_version_drop"')
+                b'"action": "resume_denied"', b'"action": "resume_again"', b'"action": "self_version_drop"',
+                b'"action": "custody_request"')          # quien puede firmarla tiene 30 minutos
 # y con estas, solo se apunta qué cuentas tiene el gate y hasta cuándo su ventana (selfprotect.follow_accounts), sin barrer
 ACCOUNT_ACTIONS = (b'"action": "self_account_activated"', b'"action": "self_accounts_adopted"',
                    b'"action": "self_accounts_follow"', b'"action": "self_unlock"', b'"action": "self_lock"')
@@ -6569,6 +6570,9 @@ def fd_intent(pid: int, what: tuple | None, before: set | None, proc_root: str =
     return opener.got(pid, what, before, lambda p: stopped_state(p, proc_root, wait_s=0), proc_root, until=until)
 
 
+KEEPER_EVENTS = ("self_", "custody_", "egress_accepted")   # los que cuenta selfprotect.findings
+
+
 def findings(events: list[dict] | None = None) -> list[dict]:
     """Un hallazgo por costumbre (acción, quién, forma de la ruta), con cuántas veces. Lo denegado es alto; lo que se
     habría denegado en observación, bajo (aprendizaje); lo que rompe varios servicios a la vez, alto (gatebreak)."""
@@ -6791,7 +6795,7 @@ def findings(events: list[dict] | None = None) -> list[dict]:
                                      "{n}): from another Arx or from another program", n=born) if born else ""),
                                  **({"counter": int(born)} if born else {})})
             continue
-        if str(action or "").startswith("self_"):   # B4: lo que negó la autoprotección, y las ventanas de tu palabra
+        if str(action or "").startswith(KEEPER_EVENTS):   # B4: lo que negó la autoprotección, y las ventanas de tu palabra
             selfs.append(e)   # FP (copias): todos juntos al final, para que un programa sea un aviso con todo lo suyo
             continue
         if action not in ("denied", "would_deny", "pending", "untreated"):

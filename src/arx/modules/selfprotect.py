@@ -1261,7 +1261,7 @@ OP_KEYS = {
     "console-actions": ("console.actions_from",),
     "export-add-": ("export.sinks",), "export-rm-": ("export.sinks",),
     "canaries-own-zone": ("canaries.own_zone",), "canaries-trust": ("canaries.trust",), "canaries-known-reader": ("canaries.known_readers",),
-    "canaries-baits-remove": ("ransomware.canaries",),
+    "canaries-baits-remove": ("ransomware.canaries",), "canaries-baits-place": ("ransomware.canaries",),
     "gate-prevent": ("gate.mode",), "gate-observe": ("gate.mode",), "gate-off": ("gate.mode",),
     "gate-allow": ("gate.allow",), "gate-immutable-remove": ("gate.immutable",), "gate-backend-": ("gate.backend",),
     "intel-abuseipdb": ("intel.abuseipdb.report", "intel.abuseipdb.off"),
@@ -1278,7 +1278,7 @@ OP_KEYS = {
 }
 # Las subórdenes cuyo pase no avala nada de config.json (lo suyo va por otro sitio: el gate, las cuentas, el estado)
 NO_CONFIG_OPS = frozenset({
-    "account-", "ai-pending", "authorize", "authorize---accept-lockout", "authorize-upgrade-", "blocks",
+    "account-", "ai-decisions---forget", "ai-pending", "authorize", "authorize---accept-lockout", "authorize-upgrade-", "blocks",
     "close-the-7-day-learning-window-of-the-",
     "change-", "config", "fleet-enroll", "learn", "learn---auto", "learn-as-normal", "learn-on-a-sealed-baseline", "license-", "log-anchor",
     "network-sync", "pause", "proposals-revert", "protect-adopt-accounts", "protect-limits-", "protect-modules-lock",
@@ -23120,6 +23120,12 @@ def findings(events: list[dict]) -> list[dict]:
                         tr("Arx's self-protection now works with the Arx accounts ({names}); the authorization word "
                            "no longer opens it", names=names),
                         "fp_key": f"self_accounts|{int(float(e.get('at') or 0))}"})
+        elif a == "self_trust_refused":
+            out.append({"sev": "med", "kind": "self_accounts",
+                        "detail": tr("the account {name} could not vouch for the gate: it is not one of the accounts the "
+                                     "guardian knew before the gate restarted", name=e.get("account") or "?"),
+                        "why": tr("an account of before can do it with its own key; if none is left, restart the server"),
+                        "fp_key": f"self_accounts|trust_refused|{e.get('account')}|{int(float(e.get('at') or 0)) // 3600}"})
         elif a == "self_unlock":
             until = time.strftime("%H:%M", time.gmtime(float(e.get("until") or 0)))
             out.append({"sev": "info", "kind": "self_unlocked",
