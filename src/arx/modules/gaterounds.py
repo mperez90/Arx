@@ -20,7 +20,7 @@ from arx import fdwait
 from arx.i18n import tr
 from arx.modules import turns, vitals
 
-PIECES = ("data", "files", "privileged", "canaries", "authorship", "zones")   # y en este orden: lo que nadie espera, primero
+PIECES = ("data", "files", "privileged", "canaries", "authorship", "memory", "zones")   # y en este orden: lo que nadie espera, primero
 STUCK_S = 20.0       # un solo paso (una carpeta, una ruta) sin volver en esto
 WAITING_MAX = 3      # hilos que pueden quedarse esperando a la vez: con más, el que sigue solo entra en discos locales
 AGAIN_S = 300.0      # lo que dejó a un hilo esperando sin que se sepa su montaje no se vuelve a pedir en esto
@@ -190,7 +190,7 @@ class Rounds:
         from arx.modules import fusefence
         if self.local:
             return fusefence.markable
-        return self._in_a_zone if piece in ("zones", "new") else None
+        return self._in_a_zone if piece in ("memory", "zones", "new") else None
 
     def _in_a_zone(self, mount: dict) -> bool:
         """Un FUSE, salvo el que tiene dentro una carpeta que se añadió a las zonas: esa se eligió."""
@@ -248,6 +248,7 @@ class Rounds:
     def _round_of(self, piece: str):
         g = self.g
         return {"data": g.mark_data, "files": g.mark_files, "canaries": g.mark_canaries, "zones": g.mark_zones,
+                "memory": lambda: g.mark_zones(tree=False),
                 "privileged": g.mark_privileged, "authorship": lambda: g.authorship is not None and g.authorship.sync()}[piece]
 
     def _do(self, piece: str, fn) -> bool:

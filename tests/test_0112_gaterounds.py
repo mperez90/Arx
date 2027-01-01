@@ -47,7 +47,7 @@ class _Rounds(unittest.TestCase):
         g._not_marked = lambda path, why: g.failed.append(f"{path}: {why}")
         for name in ("mark_data", "mark_files", "mark_privileged", "mark_canaries", "mark_zones", "_walk_dirs",
                      "_dirwatch_read", "look_at_tops"):
-            setattr(g, name, lambda name=name: self.work(name))
+            setattr(g, name, lambda name=name, **_how: self.work(name))
         self.r = g.rounds = gaterounds.Rounds(g)
         self.addCleanup(self.end)
         vitals.reset()

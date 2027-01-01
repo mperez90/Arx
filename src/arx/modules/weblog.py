@@ -110,6 +110,10 @@ def watch(paths, libc=None, now: float | None = None) -> int:
     n = 0
     for path in paths:
         d = os.path.dirname(path)
+        if d in _state["dirs"] and not fanfd.held(libc, _state["fd"], FAN_MARK_DONT_FOLLOW | FAN_MARK_ONLYDIR, d):
+            del _state["dirs"][d]      # su disco se desmontó, o es otro directorio: lo escrito entretanto no se vio
+            for p in [p for p in list(_state["marked"]) if os.path.dirname(p) == d]:
+                _state["marked"][p] = None
         if path not in _state["marked"]:
             _state["marked"][path] = _state["dirs"].get(d, {}).get("since")
         if d in _state["dirs"] or len(_state["dirs"]) >= MARKS_MAX:

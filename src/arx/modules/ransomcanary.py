@@ -523,26 +523,33 @@ def _same_bait(c: dict, dfd: int, name: str) -> bool:
         os.close(fd)
 
 
+def _is_disk(m: dict) -> bool:
+    return m.get("fstype") in LOCAL_FS and m["fstype"] != "tmpfs"
+
+
 # ── los discos que van y vienen ──────────────────────────────────────────────
 mounts_seen = [0]   # sube cuando cambia lo montado en las carpetas de datos: el vigía vuelve a marcar los cebos
 
 
 class Mounts:
-    """Si cambió lo montado en las carpetas de datos o encima de ellas. Sin montajes nuevos en la máquina cuesta una
-    pregunta al núcleo; con ellos, mirar la tabla."""
+    """Si cambió lo montado en las carpetas de datos o encima de ellas, también cuando un disco ocupa el sitio de otro con
+    su mismo número y nombre. Sin montajes nuevos en la máquina cuesta una pregunta al núcleo; con ellos, mirar la tabla."""
 
     def __init__(self):
         self._table = self._sig = None
+        self._again = False   # udev puede no haber escrito aún qué disco es el nuevo: se mira otra vez
 
     def changed(self, tops: list[str]) -> bool:
         table = config.mount_table()
-        if table is None or table is self._table:
+        if table is None or (table is self._table and not self._again):
             return False
-        sig = {(m["point"], m["dev"], m["source"], m["root"]) for m in table
+        self._again = table is not self._table
+        _ids["table"] = None      # lo que se supiera de cada número puede ser del disco anterior
+        sig = {(m["point"], m["dev"], m["source"], m["root"]): _fs_id(m) if _is_disk(m) else "" for m in table
                if any(_under(m["point"], [t]) or _under(t, [m["point"]]) for t in tops)}
-        first, old = self._table is None, self._sig
-        self._table, self._sig = table, sig
-        if first or sig == old:
+        old, self._table = self._sig, table
+        self._sig = {k: name or (old or {}).get(k, "") for k, name in sig.items()}
+        if old is None or (sig.keys() == old.keys() and not any(old[k] and name and old[k] != name for k, name in sig.items())):
             return False
         mounts_seen[0] += 1
         return True

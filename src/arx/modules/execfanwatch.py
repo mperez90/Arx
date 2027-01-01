@@ -677,12 +677,13 @@ def _mounts_notice() -> int:
 def _mark_mounts(libc, fd: int) -> tuple[list[str], list[dict]]:
     marked, failed, at = [], [], {}
     for dev, path, _ in _mounts():
+        kept = fanfd.held(libc, fd, FAN_MARK_FILESYSTEM, path)   # desmontado y vuelto a montar: desde ahora
         ctypes.set_errno(0)
         rc = libc.fanotify_mark(fd, FAN_MARK_ADD | FAN_MARK_FILESYSTEM,
                                 FAN_OPEN_EXEC_PERM if PERMISSION else FAN_OPEN_EXEC, AT_FDCWD, os.fsencode(path))
         if rc == 0:
             marked.append(path)
-            at[dev] = _marked_at.get(dev, time.monotonic())
+            at[dev] = _marked_at[dev] if kept and dev in _marked_at else time.monotonic()
         else:
             failed.append({"path": path, "errno": ctypes.get_errno()})
     if _state["running"] and _state["fd"] == fd:

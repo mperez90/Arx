@@ -18,6 +18,8 @@ libera `release`, y solo lo llama quien lee el grupo, al salir.
 """
 from __future__ import annotations
 
+import ctypes
+import errno
 import os
 import threading
 import time
@@ -30,6 +32,8 @@ RESERVE = 128                 # descriptores que quedan para lo demás del proce
 COUNT_EVERY_S = 0.25          # cada cuánto se cuentan los abiertos si sobran; si no, en cada lectura
 SLACK = 4096                  # una lectura que deja sitio para otro aviso vació la cola
 FDS = "/proc/self/fd"
+AT_FDCWD = -100
+MARK_REMOVE, ACCESS = 0x2, 0x1  # FAN_MARK_REMOVE, FAN_ACCESS
 _free: dict = {"at": float("-inf"), "n": 0, "taking": 0}   # taking: los que pueden traer las lecturas en marcha
 _lock = threading.Lock()
 
@@ -74,6 +78,15 @@ def read(fd: int, fds: int = 1, size: int = EVENT_BYTES, events: int | None = No
             _free["taking"] -= taking
             _free["n"] -= -(-len(data) // size) * fds
     return data, not denied and len(data) <= want - min(SLACK, want // 2)
+
+
+def held(libc, fd: int, how: int, path: str) -> bool:
+    """¿Sigue puesta la marca del grupo `fd` en `path`? El núcleo quita las de un disco al desmontarlo, también si se vuelve a
+    montar en el mismo sitio. `how`: las opciones con las que se puso, sin FAN_MARK_ADD. Se pregunta quitando de ella un aviso
+    que ningún grupo de Arx pide (FAN_ACCESS): con la marca no cambia nada y sin ella contesta ENOENT."""
+    ctypes.set_errno(0)
+    return libc.fanotify_mark(fd, MARK_REMOVE | how, ACCESS, AT_FDCWD, os.fsencode(path)) == 0 \
+        or ctypes.get_errno() != errno.ENOENT
 
 
 def retire(fd: int) -> None:

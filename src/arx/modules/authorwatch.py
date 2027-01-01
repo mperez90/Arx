@@ -147,19 +147,20 @@ def _handle(libc, path: str) -> tuple[int, bytes]:
 
 
 def _mark(libc, path: str) -> bool:
-    """Vigila esa carpeta. Volver a marcarla no cuesta nada, y si es otra con el mismo nombre, es otra marca."""
+    """Vigila esa carpeta. Volver a marcarla no cuesta nada, y si es otra con el mismo nombre, es otra marca. También
+    la que ya lo estaba: si su disco se desmontó y volvió, el núcleo le quitó la marca."""
     st = _state
     try:
         key = _handle(libc, path)
         fsid = os.statvfs(path).f_fsid
     except OSError:
         return False
-    if st["dirs"].get(path) == (key, fsid):
-        return True
     home = HOME.match(path)
     mask = MASK_HOME if home and not any(path == t or path.startswith(t + "/") for t in st["trees"]) else MASK
     if libc.fanotify_mark(st["fd"], FAN_MARK_ADD | FAN_MARK_ONLYDIR, mask, AT_FDCWD, os.fsencode(path)) != 0:
         return False
+    if st["dirs"].get(path) == (key, fsid):
+        return True
     st["dirs"][path] = (key, fsid)
     st["handles"].setdefault(key, {}).setdefault(fsid, set()).add(path)
     return True

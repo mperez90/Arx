@@ -1860,6 +1860,9 @@ class Watch:
         self._who: dict[int, tuple[float, dict]] = {}
         self.canary_ids: set[tuple[int, int]] = set()
         self._canary_sig: tuple | None = None
+        self._table: list | None = None           # los montajes la última vez que se miró
+        self._wanted: list[str] = []              # los discos que se querían marcar la última vez
+        self._held: list[tuple[str, int]] = []    # los que se marcaron, y cómo
         self._temp = False                        # ¿marcados los temporales? (`mark_temp`)
         self.del_fd = -1                          # 0.1.2 (H7): el grupo de borrados (FAN_REPORT_FID)
         self.deletes = Deletes()
@@ -1890,6 +1893,20 @@ class Watch:
         self.canary_ids = ids
         _state["canary_marks"] = len(ids)
         return len(ids)
+
+    def _disks_moved(self, libc) -> bool:
+        """¿Cambió algún disco de los que se vigilan? Uno nuevo, o uno que se desmontó (el núcleo le quitó sus marcas y las de
+        sus cebos) aunque ya esté otra vez, él u otro, en el mismo sitio. Solo se mira cuando cambian los montajes."""
+        from arx import config
+
+        table = config.mount_table()
+        if table is None or table is self._table:
+            return False
+        first, self._table = self._table is None, table
+        if self._temp:
+            self._temp = None   # los temporales que se vigilaban, también otra vez
+        return not first and (watch_mounts(self.roots + system_roots()) != self._wanted
+                              or not all(fanfd.held(libc, self.fd, how, m) for m, how in self._held))
 
     def _canaries_moved(self) -> bool:
         from arx.modules import ransomcanary
@@ -1951,7 +1968,7 @@ class Watch:
         # 0.1.2 (H7): también donde viven /etc, /boot y /usr/lib/systemd (lo que un borrador machaca antes de reiniciar)
         wanted = watch_mounts(self.roots + system_roots())
         self.mark_deletes(libc)
-        marked, failed = [], []
+        marked, failed, held = [], [], []
         t_mark = time.time()
         for m in wanted:
             ok = False
@@ -1959,11 +1976,13 @@ class Watch:
                 ctypes.set_errno(0)
                 if libc.fanotify_mark(self.fd, FAN_MARK_ADD | how, FAN_CLOSE_WRITE, AT_FDCWD, os.fsencode(m)) == 0:
                     marked.append(m if how == FAN_MARK_FILESYSTEM else f"{m} (mount)")
+                    held.append((m, how))
                     ok = True
                     break
             if not ok:
                 failed.append({"path": m, "errno": ctypes.get_errno()})
         _state.update(marks=marked, failed=failed)
+        self._wanted, self._held = wanted, held
         # desde la PRIMERA marca sin fallos, toda escritura de estas raíces pasa por handle(); re-marcar (montajes
         # nuevos) no lo mueve. Con un montaje sin marcar, nada se da por quieto
         if failed:
@@ -2687,12 +2706,17 @@ class Watch:
             time.sleep(0.1)
             return
         now = time.monotonic()
-        if now - self._marked_at >= MARK_EVERY_S:
+        due = now - self._marked_at >= MARK_EVERY_S
+        look = due or now - self._canary_at >= CANARY_CHECK_S
+        if look and self._disks_moved(libc):   # antes de volver a marcar, que borraría la diferencia
+            due, self._canary_sig = True, None
+            _watch.update(since=None)          # lo escrito mientras estuvo sin marca no se vio
+        if due:
             self._marked_at = now
-            self.mark(libc)   # montajes nuevos (un disco de datos que se monta después)
+            self.mark(libc)
         self.mark_temp(libc)
         meet_engines()
-        if now - self._canary_at >= CANARY_CHECK_S:
+        if look:
             self._canary_at = now
             if self._canaries_moved():
                 self.mark_canaries(libc)
@@ -2728,6 +2752,7 @@ class Watch:
 
     def run(self, libc) -> None:
         try:
+            self._disks_moved(libc)   # los montajes de antes de marcar
             self.mark(libc)
             if not _state["marks"]:
                 _state["mode"] = "unavailable"

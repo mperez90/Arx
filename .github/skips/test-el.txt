@@ -24,3 +24,4 @@ test_013_netlog.RealRelay.test_both_signatures_and_one_history  # sin Node 22.13
 test_013_netlog.RealRelay.test_every_page_of_the_feed_has_both_signatures  # sin Node 22.13 o posterior; corre en el trabajo test
 test_013_netlog.RealRelay.test_with_a_new_key_the_master_orders_it  # sin Node 22.13 o posterior; corre en el trabajo test
 test_install_sh.InstallShTests.test_a_stopped_auditd_gets_one_warning_and_still_one_final_message  # el contenedor no lleva systemd; corre en el trabajo test
+test_013_disco_guardado.TheSameFile.test_a_handle_is_of_the_file_and_not_of_its_name  # el disco de capas del contenedor no da identificadores de fichero

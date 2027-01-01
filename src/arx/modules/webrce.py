@@ -298,7 +298,8 @@ def mark_new(libc=None) -> int:
     _state["each"] = collections.Counter(map(_root_of, _state["marked"]))
     for d, ino in now.items():
         have = _state["marked"].get(d)
-        if have is not None and ino in (None, have) and (not follow or d in _state["followed"]):
+        if have is not None and ino in (None, have) and (not follow or d in _state["followed"]) \
+                and fanfd.held(libc, fd, FAN_MARK_DONT_FOLLOW | FAN_MARK_ONLYDIR, d):   # no, si su disco se desmontó
             continue
         n += _mark(d, libc)
     if follow and now and not _state["followed"]:

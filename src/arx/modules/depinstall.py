@@ -655,7 +655,7 @@ class _Groups:
 
     def mark_dir(self, d: str) -> None:
         if self.dirs < 0:                              # antes de 5.9: el fichero ya escrito, por su descriptor
-            if self.files >= 0 and d not in self.by_handle.values() and self.libc.fanotify_mark(
+            if self.files >= 0 and self.libc.fanotify_mark(
                     self.files, FAN_MARK_ADD, FAN_CLOSE_WRITE | FAN_EVENT_ON_CHILD, AT_FDCWD, os.fsencode(d)) == 0:
                 self.by_handle[os.fsencode(d)] = d
             return

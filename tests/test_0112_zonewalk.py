@@ -206,6 +206,7 @@ class ARoot(_Dirs):
         ours, theirs = self.dirs("nuestra", "suya")
         for d in (ours, theirs):
             os.symlink(self.top, os.path.join(d, "enlace"))
+        os.chmod(ours, 0o755)
         os.chmod(theirs, 0o777)
         with mock.patch.object(safepath, "open_parent", self.parent):
             fd = zonewalk.open_top(os.path.join(ours, "enlace"))

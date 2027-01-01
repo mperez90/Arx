@@ -900,6 +900,11 @@ def _unescape(s: str) -> str:
     return re.sub(r"\\([0-7]{3})", lambda m: chr(int(m.group(1), 8)), s)
 
 
+def _in_memory(table: list[dict] | None) -> set[tuple]:
+    """Los tmpfs de la tabla de montajes, sin tocar ninguno: dónde y con qué número."""
+    return {(m["point"], m["dev"]) for m in table or () if m["fstype"] in ("tmpfs", "ramfs")}
+
+
 def tmpfs_zones(mountinfo: str | None = None) -> list[dict]:
     """Los tmpfs donde cualquiera puede escribir: los de siempre (/tmp, /var/tmp, /dev/shm, /run/lock), los de cada
     usuario (/run/user/<uid>) y cualquier otro cuya raíz sea de escritura para todos. Nunca /run ni /dev enteros."""
@@ -2336,15 +2341,15 @@ class Gate:
         except Exception as _err:  # noqa: BLE001
             vitals.swallowed("gate.Gate.mark_data", _err)
             return 0
-        for m in wanted:
-            if m in self.data_marks:
-                continue
+        marked = []
+        for m in wanted:   # también los de antes: a un disco que se desmontó y volvió, el núcleo le quitó la marca
             with self._each(m):
                 self._step(m)
                 if self.libc.fanotify_mark(self.bait_fd, FAN_MARK_FILESYSTEM_ADD, FAN_CLOSE_WRITE, AT_FDCWD,
                                            os.fsencode(m)) == 0:
-                    self.data_marks.append(m)
-        return len(self.data_marks)
+                    marked.append(m)
+        self.data_marks = marked
+        return len(marked)
 
     def data_write(self, efd: int, pid: int, now: float | None = None) -> None:
         """Un fichero de datos cerrado tras escribir. Solo lo que promete un formato se mira (1 KB del descriptor del
@@ -2646,8 +2651,9 @@ class Gate:
         was = self.canary_handles.get(key)      # con su carpeta marcada llega también el que heredó el inodo del cebo borrado
         return was is None or _file_handle(self.libc, efd) in (was, None)
 
-    def mark_zones(self) -> int:
-        """Marca lo que falte. Nada de esto toca a lo del sistema. Sin el bloqueo previo activado, ninguna zona."""
+    def mark_zones(self, tree: bool = True) -> int:
+        """Marca lo que falte. Nada de esto toca a lo del sistema. Sin el bloqueo previo activado, ninguna zona. Sin `tree`,
+        solo los tmpfs, que es inmediato; las carpetas y los contenedores, si alguna de las de arriba dejó de ser la de antes."""
         if self.mode == "off":
             return 0
         n = 0
@@ -2655,7 +2661,9 @@ class Gate:
         for z in tmpfs:
             with self._each(z["path"]):
                 n += self._mark_fs(z, ("fs", z["devno"]))
-        self.tops = list(dict.fromkeys(root_dirs(tmpfs) + settings(self.cfg)["dirs"]))
+        before, self.tops = self.tops, list(dict.fromkeys(root_dirs(tmpfs) + settings(self.cfg)["dirs"]))
+        if not tree and self.tops == before:
+            return n
         n += self._walk_dirs()
         for z in container_zones(self.policy.immutable):
             with self._each(z["path"]):
@@ -2664,9 +2672,8 @@ class Gate:
 
     def _mark_fs(self, z: dict, key: tuple) -> bool:
         """El sistema de ficheros de una zona, entero, por la carpeta donde está montado (o la raíz de su contenedor),
-        abierta: si a esa ruta ya se llega por otro sitio, o es otro que el de la tabla de montajes (`devno`), no se marca."""
-        if key in self.marked:
-            return False
+        abierta: si a esa ruta ya se llega por otro sitio, o es otro que el de la tabla de montajes (`devno`), no se marca.
+        El de antes, también: si se desmontó y volvió (un contenedor reiniciado, otro tmpfs), el núcleo le quitó la marca."""
         self._beat(z["path"])
         try:
             fd = zonewalk.open_root(z["pid"]) if "pid" in z else zonewalk.open_top(z["path"])
@@ -2682,9 +2689,10 @@ class Gate:
                 return False
         finally:
             os.close(fd)
+        new = key not in self.marked or dev not in self.zones
         self.marked.add(key)
         self.zones = {**self.zones, dev: {**z, "dev": dev}}   # entera: el bucle la lee desde otro hilo
-        return True
+        return new
 
     def _its_own_root(self, z: dict, fd: int) -> bool:
         """¿Es la carpeta abierta en `fd` la raíz de ese contenedor? Su proceso puede haber terminado y su número ser ya de
@@ -5623,6 +5631,7 @@ def _run_service(cfg: dict | None = None) -> int:
         _b.between_loads(lambda: beaten.__setitem__(0, selfprotect._advancing(beaten[0])))
         ready_tick()
         last_mark = last_ping = last_files = last_self = time.monotonic()
+        mounted = config.mount_table()
         cfg_sig, behind = _cfg_sig(), False
         sec = selfprofile.section   # rc12: `arx profile --gate` mide cada tramo (nada fuera de un perfilado)
         while not _take_stop_signal(g):
@@ -5706,6 +5715,10 @@ def _run_service(cfg: dict | None = None) -> int:
                         g.bpf_sync()       # servicios nuevos o parados: el mapa del núcleo al día
                 g.burst_sync()             # si no se pudo cargar, otra vez cuando le toque
                 g.still_sync()
+                if (table := config.mount_table()) is not mounted:   # se montó o desmontó algo: sin esperar al repaso
+                    g.rounds.ask("canaries", *(["data"] if ransomware_on(g.cfg) else []),
+                                 *(["memory"] if _in_memory(table) != _in_memory(mounted) else []))
+                    mounted = table
                 sig_now = _cfg_sig()
                 due = time.monotonic() - last_files > REMARK_FILES_S
                 refresh, keeper.cfg_refresh = getattr(keeper, "cfg_refresh", False) or behind, False
