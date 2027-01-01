@@ -291,7 +291,8 @@ if [ "$1" = "abort-upgrade" ] && [ -d /run/systemd/system ] && [ -f /etc/systemd
 fi
 # 0.1.2 (U1): los ficheros que vigila el gate, a la forma que lee el cargador estricto, ANTES de cualquier otra orden
 # de la versión nueva (refresh-maintenance ya lee config.json). Lo que no se pueda pasar se dice aquí.
-if [ -d /etc/arx ]; then
+# Tras un cambio deshecho (abort-upgrade) sigue la misma versión, que ya los dejó en su forma: no hay nada que pasar.
+if [ -d /etc/arx ] && [ "$1" != abort-upgrade ]; then
   /usr/bin/arx migrate-state || true
 fi
 # Actualiza el slice. Si el guardián corría, preinst ya lo detuvo antes de reemplazar
