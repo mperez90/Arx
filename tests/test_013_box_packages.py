@@ -331,7 +331,9 @@ class TheEngineWasUpdated(unittest.TestCase):
         self.wrote = []
         self.session("cron")
         self.kept()
-        os.chmod(self.exe, 0o700)
+        before = os.stat(self.exe).st_ctime_ns
+        while os.stat(self.exe).st_ctime_ns == before:     # el reloj de los ficheros avanza a saltos de milisegundos
+            os.chmod(self.exe, 0o700)
         self.cut("el fichero cambió después")
 
     def test_the_device_number_changes_in_a_reboot(self):
