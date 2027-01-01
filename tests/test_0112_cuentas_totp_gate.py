@@ -679,6 +679,37 @@ class V0c8_TheGuardianHandsOver(_Held):
             selfprotect._try_handover_locked({"started": 5.0, "totp_wait": True})
         self.assertEqual([a for a in asked if not a[1]], [], "nada para escribir")
 
+    def test_it_leaves_while_another_of_its_threads_looks(self):
+        """El hilo del relevo mira el registro y abre para escribir; el principal lo quita al irse: nunca entre medias."""
+        import threading
+        here, looked, late = {"in": True}, threading.Event(), []
+        relay = threading.Thread(target=selfprotect.half_relay_expire, daemon=True)
+
+        def registered(path):
+            if threading.current_thread() is not relay:
+                return True
+            was = here["in"]
+            looked.set()
+            time.sleep(0.2)              # el principal llega aquí a quitar el registro
+            return was
+
+        def opens(p, f=0):
+            if threading.current_thread() is relay and not here["in"]:
+                late.append(p)
+            return 60
+        with mock.patch.object(bpflsm, "secret_sets", lambda root=None: ["/sys/fs/bpf/arx-sec-9"]), \
+                mock.patch.object(bpflsm, "obj_get", opens), \
+                mock.patch.object(bpflsm, "half_take_fd", lambda fd, expired_at=None: None), \
+                mock.patch.object(bpflsm, "map_delete", lambda fd, k: here.update({"in": False}) or True), \
+                mock.patch.object(bpflsm, "map_items", lambda fd, ks, vs, n=0: {}), \
+                mock.patch.object(selfprotect.os, "close", closes_all_but(60)), \
+                mock.patch.object(selfprotect, "_guard_registered", registered):
+            relay.start()
+            self.assertTrue(looked.wait(5))
+            selfprotect.guardian_leave_secrets()
+            relay.join(5)
+        self.assertEqual((here["in"], late, relay.is_alive()), (False, [], False))
+
     def test_the_gate_down_with_the_file_there_is_critical(self):
         self.held_and_scrubbed()
         selfprotect._gate_seen["down"] = False

@@ -24922,13 +24922,13 @@ def _try_handover_locked(st: dict) -> str | None:
         failed.append(f"{os.path.basename(path)}: {type(err).__name__}: {str(err)[:120]}")
         set_trouble(tr("hand it over to the gate"), err, path)
     for path in bpflsm.secret_sets():
-        if not _guard_registered(path):
-            continue    # sin registrar, el núcleo le niega «who» para escribir, y lo apunta como un intento ajeno
         try:
-            who = bpflsm.obj_get(os.path.join(path, "who"))   # para escribir: solo si el guardián está registrado
+            who = _open_registered(path, "who")
         except OSError as e:
             trouble(path, e)
             continue
+        if who is None:
+            continue    # sin registrar, el núcleo le niega «who» para escribir, y lo apunta como un intento ajeno
         try:
             if probe_outsider(path):           # revisión gatepin (H1/H2): solo un conjunto que el núcleo guarda
                 continue
@@ -25302,11 +25302,11 @@ def half_relay_expire() -> None:
     from arx.modules import bpflsm
     now = _boot_clock()
     for path in bpflsm.secret_sets():
-        if not _guard_registered(path):
-            continue
         try:
-            fd = bpflsm.obj_get(os.path.join(path, "half"))
+            fd = _open_registered(path, "half")
         except OSError:
+            continue
+        if fd is None:
             continue
         try:
             if bpflsm.half_take_fd(fd, expired_at=now) is not None:
@@ -25369,6 +25369,18 @@ def _refresh_seen(st: dict) -> None:
 
 _set_holds: dict = {}   # en el guardián (pinguard): {ruta del conjunto: {"dir": fd O_PATH, "links": {nombre: (fd, inodo)}}}
 GUARD_SETS_MAX = 4      # conjuntos que el guardián sujeta como mucho (uno por gate; los de antes, hasta descartarlos)
+
+
+_mine_lock = threading.RLock()     # el registro propio: mirarlo y abrir con él, o quitarlo
+
+
+def _open_registered(path: str, name: str) -> int | None:
+    """Un mapa del conjunto, para escribir, si este guardián está registrado en él; None si no lo está. Las dos cosas
+    van juntas: otro hilo suyo puede estar quitando el registro al irse (guardian_leave_secrets), y lo que se pide sin
+    él el núcleo lo niega y lo cuenta como un intento ajeno."""
+    from arx.modules import bpflsm
+    with _mine_lock:
+        return bpflsm.obj_get(os.path.join(path, name)) if _guard_registered(path) else None
 
 
 def _guard_registered(path: str) -> bool:
@@ -25632,7 +25644,8 @@ def guardian_leave_secrets(why: str | None = None) -> None:
             treeops.leaving()        # sus otros hilos dejan de quitar y poner sin pedirlo antes de que deje de constar
         for path, who, occ in held:
             try:
-                bpflsm.map_delete(who, mine)
+                with _mine_lock:         # ningún otro hilo entre mirar el registro y abrir con él
+                    bpflsm.map_delete(who, mine)
                 if path not in relayed:      # el relevo acaba de registrarse: es quien lo sujeta
                     vacate_if_dead(who, occ)
             except OSError as e:
