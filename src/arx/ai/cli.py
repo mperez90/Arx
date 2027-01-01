@@ -195,6 +195,9 @@ def history(n: int) -> int:
 def decisions_cmd(forget: str | None) -> int:
     from arx.ai import decisions
     if forget:
+        from arx.cli import _account_ok
+        if decisions.known(forget) and not _account_ok("decide", "ai decisions --forget"):
+            return 1
         ok = decisions.forget(forget)
         print(tr("✓ forgotten: Arx will act again on that behavior") if ok else tr("nothing with that fingerprint"))
         return 0 if ok else 1

@@ -859,6 +859,14 @@ class TheWholeActor(Base):
         with contextlib.redirect_stdout(io.StringIO()) as out:
             self.assertEqual(cli.decisions_cmd(None), 0)
         self.assertIn("la cuenta bob", out.getvalue())
+        from arx import accounts
+        with contextlib.redirect_stdout(io.StringIO()), mock.patch.object(accounts, "governed", return_value=True), \
+                mock.patch.object(accounts, "authorize", return_value=None) as ask:   # with accounts, one has to say so
+            self.assertEqual(cli.decisions_cmd("0" * 16), 1)
+            ask.assert_not_called()                                                 # nothing to forget: nothing asked
+            self.assertEqual(cli.decisions_cmd(f["bfp"]), 1)
+            ask.assert_called_once_with("decide", "ai decisions --forget")
+        self.assertTrue(decisions.known(f["bfp"]))
         with contextlib.redirect_stdout(io.StringIO()):
             self.assertEqual(cli.decisions_cmd(f["bfp"]), 0)
         self.assertIsNone(actors.released_by_you(dict(f)))

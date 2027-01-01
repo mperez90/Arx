@@ -122,6 +122,8 @@ def cmd_canaries(args: argparse.Namespace) -> int:
         if args.bait_action == "remove":   # aflojar: con tu palabra
             if not _authorized("configure", "canaries baits remove"):
                 return 1
+        if args.bait_action == "place" and not _account_ok("configure", "canaries baits place"):
+            return 1
         return ransomcanary.run_cli(args.bait_action)
     if args.caction in ("echo", "rotate", "trust", "known-reader", "own-zone") and not _is_root():   # canarios: de root
         print(tr("This needs root:  sudo arx canaries {a}", a=args.caction))

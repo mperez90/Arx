@@ -575,5 +575,31 @@ class TheGuardHears(Base):
         self.assertTrue(json.dumps(out))                       # serializable para el registro
 
 
+class PlaceFromTheCommand(Base):
+    """`arx canaries baits place` writes a list that the gate seals: with accounts it asks for one before starting."""
+
+    def ask(self, governed, who=None):
+        import argparse
+        from arx import accounts, cli
+        from arx.modules import contain
+        asked = []
+        with mock.patch.object(accounts, "governed", return_value=governed), \
+                mock.patch.object(accounts, "authorize", lambda perm, act, **k: asked.append((perm, act)) or who), \
+                mock.patch.object(contain, "bind"), mock.patch.object(cli, "_is_root", return_value=True), \
+                mock.patch.object(ransomcanary, "run_cli", return_value=0) as run:
+            rc = cli.cmd_canaries(argparse.Namespace(caction="baits", bait_action="place"))
+        return rc, asked, run.called
+
+    def test_with_accounts_it_asks_for_one(self):
+        self.assertEqual(self.ask(True, "admin"), (0, [("configure", "canaries baits place")], True))
+
+    def test_refused_places_nothing(self):
+        self.assertEqual(self.ask(True, None), (1, [("configure", "canaries baits place")], False))
+
+    def test_without_accounts_nothing_is_asked(self):
+        self.assertEqual(self.ask(False), (0, [], True))
+
+
+
 if __name__ == "__main__":
     unittest.main()

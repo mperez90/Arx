@@ -140,10 +140,20 @@ def released(who: str, bfp: str | None, sev: str | None = None, procs=(), exact:
     return e
 
 
+def _released_as(data: dict, bfp: str) -> list[str]:
+    return [k for k in data["released"] if k.rpartition("|")[2] == bfp]
+
+
+def known(bfp: str) -> bool:
+    """Is there anything to forget under that fingerprint? (asked before asking for an account)"""
+    data = _load()
+    return bfp in data["reverted"] or bool(_released_as(data, bfp))
+
+
 def forget(bfp: str) -> bool:
     with _lock:
         data = _load()
-        mine = [k for k in data["released"] if k.rpartition("|")[2] == bfp]
+        mine = _released_as(data, bfp)
         if data["reverted"].pop(bfp, None) is None and not mine:
             return False
         for k in mine:
