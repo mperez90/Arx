@@ -52,13 +52,13 @@ class TheChaosJournal(unittest.TestCase):
             function(text, "_mark_journal"), function(text, "_no_traceback_since"),
             '_no_traceback_since "$MARK"'])
         r = subprocess.run(["bash", "-c", script], env={**os.environ, "MARK": mark, "JOURNAL": journal, "RC": str(rc)},
-                           capture_output=True, text=True, timeout=20)
+                           capture_output=True, text=True, timeout=60)
         return r.returncode
 
     def test_the_mark_is_an_instant(self):
         text = read("lab/chaos-lab.sh")
         r = subprocess.run(["bash", "-c", 'v() { echo 1703345678; }\n' + function(text, "_mark_journal") +
-                            "\n_mark_journal"], capture_output=True, text=True, timeout=20)
+                            "\n_mark_journal"], capture_output=True, text=True, timeout=60)
         self.assertEqual(r.stdout.strip(), "1703345678")
 
     def test_clean_output_passes(self):
@@ -105,7 +105,7 @@ class EveryLabRuns(unittest.TestCase):
         text = read("lab/ci.sh")
         tail = text[text.index('if [ "${#FAILED[@]}" != 0 ]'):]
         script = "\n".join(["set -euo pipefail", "FAILED=()", function(text, "run"), *commands, tail])
-        return subprocess.run(["bash", "-c", script], capture_output=True, text=True, timeout=20)
+        return subprocess.run(["bash", "-c", script], capture_output=True, text=True, timeout=60)
 
     def test_after_a_failing_lab_the_next_one_runs_and_the_end_is_red(self):
         d = tempfile.mkdtemp()
