@@ -42,6 +42,7 @@ DISK_READERS = {
     "modules.peers:cli": "edita config.json", "modules.ransomcanary:set_enabled": "edita config.json",
     "modules.selfprotect:run": "arx protect: edita config.json (y su estado enseña lo que no está avalado)",
     "modules.setup:_run": "setup enseña lo que hay en el fichero y lo escribe entero con su pase",
+    "i18n:set_from_disk": "only the language of the messages, before there is a gate to ask",
     "modules.vulns:run_cli": "edita config.json",
     "modules.selfprotect:_off_on_disk_only": "sin nada avalado: solo si el aviso de un drop-in que falta espera al gate",
     "modules.service:_down_cfg": "sin nada avalado: solo los destinos del fichero, para el aviso fijo de la caída",
