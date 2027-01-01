@@ -178,6 +178,36 @@ class TwoThreadsOfTheGuard(_Two):
                 t.join(20)
         self.assertEqual((wrong, stateseal.findings()), ([], []))
 
+    def test_it_changes_at_every_look(self):
+        """Otro lo cambia entre cada mirada y la siguiente: la última se hace con el cerrojo y vale lo que hay."""
+        with mock.patch.object(stateseal, "_judge", lambda *a, **k: stateseal._AGAIN), \
+                mock.patch.object(stateseal, "_good", lambda *a, **k: None):
+            held, real = [], stateseal._holds
+
+            def holds(name, d):
+                held.append((stateseal.config.state_dir().__str__(), stateseal.LOCK) in config._held_locks())
+                return real(name, d) if held[-1] else False
+            with mock.patch.object(stateseal, "_holds", holds), mock.patch.object(stateseal, "_adopt", lambda *a: False):
+                got = stateseal._from_disk("baseline.json", self.base)
+        self.assertEqual(json.loads(got), self.a_baseline())
+        self.assertEqual((held[-1], any(held[:-1])), (True, False))
+
+    def test_the_good_copy_is_replaced_while_it_is_read(self):
+        name, real = "baseline.json", stateseal._good
+        want = stateseal._mem[name]["sha"]
+        asked = []
+
+        def good(n, sha):
+            asked.append(sha)
+            if len(asked) == 1:          # otro hilo guarda otra entre leer cuál es la buena y abrir la copia
+                stateseal._mem[name] = {**stateseal._mem[name], "sha": want}
+                return None
+            return real(n, sha)
+        stateseal._mem[name] = {**stateseal._mem[name], "sha": "0" * 64}
+        with mock.patch.object(stateseal, "_good", good):
+            got = stateseal._last_good(name)
+        self.assertEqual((asked, stateseal._sha(got)), (["0" * 64, want], want))
+
     def test_both_start_at_once(self):
         """El segundo espera a que el primero acabe de comparar: una sola pregunta, y con lo que el gate dice ahora."""
         self.restart_guard()

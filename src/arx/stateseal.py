@@ -501,19 +501,40 @@ def _from_disk(name: str, path: Path) -> bytes | object | None:
         got = _judge(name, path, raw, d)
         if got is not _AGAIN:
             return got
-    return _last_good(name)
+    return _held_still(name, path)
+
+
+def _held_still(name: str, path: Path) -> bytes | object | None:
+    """Cambiaba en cada mirada (otro hilo o proceso de Arx no deja de escribirlo): una más con el cerrojo de los
+    anuncios, que quien escribe tiene mientras renombra. Con él no hay nadie a medias y lo que se ve es firme."""
+    try:
+        with config.locked(LOCK, timeout=JUDGE_LOCK_S):
+            try:
+                raw = _look(name, path)
+            except Unreadable:
+                return _last_good(name)
+            d = _sha(raw)
+            if _holds(name, d):
+                return DEFAULT if raw is None else raw
+            got = _judge(name, path, raw, d)
+            return _last_good(name) if got is _AGAIN else got
+    except config.LockTimeout as err:
+        _note(err, "stateseal._held_still")
+        return _last_good(name)
 
 
 def _last_good(name: str) -> bytes | object:
     """Sin poder leer el fichero: la copia buena, o que no hay nada si eso era lo bueno. Lanza Unreadable si tampoco se
     puede leer la copia (seguir de cero sería escribir encima de lo que sí está)."""
-    want = (_mem.get(name) or {"sha": ""})["sha"]
-    if want is None or name in config.CACHE_NAMES:
-        return DEFAULT
-    good = _good(name, want)
-    if good is None:
-        raise Unreadable(errno.EIO, os.strerror(errno.EIO), name)
-    return good
+    while True:
+        want = (_mem.get(name) or {"sha": ""})["sha"]
+        if want is None or name in config.CACHE_NAMES:
+            return DEFAULT
+        good = _good(name, want)
+        if good is not None:
+            return good
+        if (_mem.get(name) or {"sha": ""})["sha"] == want:      # si no, otro hilo guardó una nueva entre medias
+            raise Unreadable(errno.EIO, os.strerror(errno.EIO), name)
 
 
 def _entries(raw) -> list:
